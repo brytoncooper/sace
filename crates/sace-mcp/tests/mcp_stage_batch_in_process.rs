@@ -149,6 +149,7 @@ fn stage_batch_stages_every_op_kind_then_commits() {
         { "op": "create_container", "path": "src/extra.mock", "container_id": "ctr_extra", "external_imports": ["use x;"] },
         { "op": "create_symbol", "container_id": "ctr_extra", "symbol_id": "sym_new", "display_name": "fresh", "kind": "function", "body": "fn fresh() {}" },
         { "op": "write_symbol", "symbol_id": "sym_a", "body": "fn a() { 1 }" },
+        { "op": "replace_in_symbol", "symbol_id": "sym_a", "old": "{ 1 }", "new": "{ 2 }" },
         { "op": "update_container_imports", "container_id": "ctr_extra", "add": ["use y;"] },
         { "op": "delete_symbol", "symbol_id": "sym_b" },
     ]);
@@ -159,7 +160,7 @@ fn stage_batch_stages_every_op_kind_then_commits() {
         json!({ "tx_id": tx, "ops": ops }),
     );
     assert!(r.ok, "{}", r.result);
-    assert_eq!(r.result["op_count"], json!(5));
+    assert_eq!(r.result["op_count"], json!(6));
     for (i, op) in STAGE_BATCH_OPS.iter().enumerate() {
         let hit = r.result["results"]
             .as_array()
@@ -183,7 +184,7 @@ fn stage_batch_stages_every_op_kind_then_commits() {
     assert!(c.ok, "{}", c.result);
     assert_eq!(
         main_body(&mut server, &mut store, "sym_a").as_deref(),
-        Some("fn a() { 1 }")
+        Some("fn a() { 2 }")
     );
     assert_eq!(
         main_body(&mut server, &mut store, "sym_new").as_deref(),

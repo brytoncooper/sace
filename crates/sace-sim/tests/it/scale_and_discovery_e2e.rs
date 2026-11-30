@@ -1555,12 +1555,16 @@ fn agent_ergonomics_commit_sha_reads_import_wipe_guard_authorship_and_coverage()
     let rs = mcp.ok(
         "x",
         "read_symbol",
-        json!({ "symbol_id": "s1_1", "ref": root_commit }),
+        json!({ "symbol_id": "s1_1", "ref": root_commit, "include_imports": true }),
     );
     assert_eq!(rs["symbol"]["display_name"], "fn1x1");
     assert_eq!(rs["path"], "pkg0/m1.mock");
     assert_eq!(rs["container_imports"], json!([]));
-    let rs0 = mcp.ok("x", "read_symbol", json!({ "symbol_id": "s0_1" }));
+    let rs0 = mcp.ok(
+        "x",
+        "read_symbol",
+        json!({ "symbol_id": "s0_1", "include_imports": true }),
+    );
     assert_eq!(
         rs0["container_imports"].as_array().unwrap().len(),
         3,
@@ -2280,7 +2284,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         let rs = mcp.ok(
             "a",
             "read_symbol",
-            json!({ "symbol_id": "s0_0", "tx_id": tx }),
+            json!({ "symbol_id": "s0_0", "tx_id": tx, "include_outline": true, "include_imports": true }),
         );
         assert_eq!(rs["staged"], true, "{rs:#}");
         assert_eq!(rs["tx_id"], tx);
@@ -2328,7 +2332,7 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         let in_new = mcp.ok(
             "a",
             "read_symbol",
-            json!({ "symbol_id": "s_fresh", "tx_id": tx }),
+            json!({ "symbol_id": "s_fresh", "tx_id": tx, "include_imports": true }),
         );
         assert_eq!(
             (in_new["path"].clone(), in_new["container_imports"].clone()),
@@ -2402,7 +2406,11 @@ fn tx_id_reads_see_own_staged_writes_creates_deletes_and_imports_while_main_is_u
         );
 
         // `main` (no tx_id) never sees uncommitted writes.
-        let main_rs = mcp.ok("a", "read_symbol", json!({ "symbol_id": "s0_0" }));
+        let main_rs = mcp.ok(
+            "a",
+            "read_symbol",
+            json!({ "symbol_id": "s0_0", "include_outline": true, "include_imports": true }),
+        );
         assert_eq!(main_rs["symbol"]["contract"]["surface"], "1.0");
         assert!(main_rs.get("staged").is_none());
         assert_eq!(main_rs["container_imports"].as_array().unwrap().len(), 2);
