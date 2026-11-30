@@ -18,8 +18,8 @@
 ## Measured Outcomes
 
 ### Formal Verification Gate
-- **Quint (`models/`):** 347/347 checks pass across 18 models (including `commit`, `merge`, `gc`, `warnings`, `memory`, `sync`, `delta`, `network_tx_server`, `delta_and_readpool`, and `polyglot`). All 114 planted bugs trigger expected invariant violations.
-- **Lean 4 (`proofs/`):** 40 build jobs across 19 `.lean` files pass in ~3 seconds with zero `sorry` and only standard axioms (`propext`, `Quot.sound`, `Classical.choice`). Proofs cover arbitrary agent counts, arbitrary branch counts, arbitrary graph sizes, and any adapter satisfying the locality and impact axioms.
+- **Quint (`models/`):** 375/375 checks pass across 19 models (including `commit`, `merge`, `gc`, `warnings`, `memory`, `sync`, `delta`, `network_tx_server`, `delta_and_readpool`, `adapter_promotion`, and `polyglot`). All 122 planted bugs trigger expected invariant violations.
+- **Lean 4 (`proofs/`):** 42 build jobs across 20 `.lean` files pass in ~3 seconds with zero `sorry` and only standard axioms (`propext`, `Quot.sound`, `Classical.choice`). Proofs cover arbitrary agent counts, arbitrary branch counts, arbitrary graph sizes, and any adapter satisfying the locality and impact axioms.
 
 ### Bugs Caught Before Production
 1. **Multi-dependency interaction skew (caught by Lean 4):** When untouched caller `g` calls both `f()` and `k()`, Phase 2 must verify outgoing dependencies of Phase-1-checked impacted callers too, not only the written symbols. Fixed in spec, Lean 4 proof, `crates/sace-engine/src/commit.rs`, and a dedicated regression test.
@@ -43,7 +43,7 @@
 - **Storage & Compiler Throughput:** Zstd blob compression, warm `tsgo --api` daemon, 3-tier Rust validator (warm `rust-analyzer` + direct `rustc` + Cargo), SQLite WAL `ReadPool`, `O(k)` FTS5 body grep and BM25 semantic/hybrid search, and `O(k)` delta-native split two-phase commits (`2.0 ms` Phase 2 median on 5,000 symbols, `162 KB` flat WAL vs `4.18 MB` full-snapshot write).
 - **Polyglot Ecosystem (9 Adapters):** TypeScript 7 (`tsgo`), Rust (`adapters/rs`), Python 3 (`adapters/py`), PHP / Laravel 10–13 (`adapters/php` with universal route discovery, first-class method symbols, atomic PSR-4 bulk moves via `move_containers` / `plan_move_containers`, and bounded memory), 5 built-in pure-Rust adapters (Markdown / Cursor Rules `.md`/`.mdc` with downward link ratchet, CSS/Sass/Less, HTML/SVG/Blade, Config/YAML/TOML/JSON/Dockerfile/Makefile/Shell/GHA, and SQL), plus mtime manifest auto-refresh across PHP & TS adapters.
 - **Networked Multi-Repo HTTPS/mTLS Server (`sace-server`):** Pure-Rust `rustls`/`ring` HTTPS/mTLS, scoped Bearer tokens & RBAC, durable lease-backed MCP + REST transactions, prototype branch MCP/REST tools (`create_branch`, `list_branches`, `delete_branch`), read-only lockfile-keyed external dependency index (`include_deps`, `read_dependency`), impact-scoped `run_tests` + `find_impacted_tests` + opt-in Cranelift/LLD flags, parallel `CompilerPool` two-phase commits, unified SSE `EventHub`, `O(k)` VM delta bundles, zero-downtime live reload, Prometheus `/metrics` with process RSS/CPU + A/B worktree-vs-`sace-server` bench harness (`--lang python`; `rust`/`ts` follow-up pending), and stdio-to-HTTPS `proxy` (verified with live HTTPS dogfood swarms and 60/60 50-client HTTPS stress runs).
-- **Formal Verification & Tests:** 18 Quint models (347/347 checks, 114 planted bugs), 19 Lean 4 files (40 build jobs, zero `sorry`), and 564+ automated tests passing with zero Clippy warnings.
+- **Formal Verification & Tests:** 19 Quint models (375/375 checks, 122 planted bugs), 20 Lean 4 files (42 build jobs, zero `sorry`), and 564+ automated tests passing with zero Clippy warnings.
 
 ### Next Planned Work (Near-Term)
 1. **Go language adapter ([#18](https://github.com/brytoncooper/sace/issues/18)):** Stdlib `go/parser` + `go/types` / `gopls` adapter for `.go` repositories.

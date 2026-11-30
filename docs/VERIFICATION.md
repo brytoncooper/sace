@@ -4,7 +4,7 @@ SACE follows a strict verification gate: model every protocol boundary in Quint,
 
 ## 1. Quint Exhaustive Models (`models/`)
 
-Run the full suite with `./models/check.sh all` (**347/347 checks passing across 18 models**). Every protocol guard has a paired planted-bug mutation that must violate its target invariant while leaving unrelated invariants intact.
+Run the full suite with `./models/check.sh all` (**375/375 checks passing across 19 models**). Every protocol guard has a paired planted-bug mutation that must violate its target invariant while leaving unrelated invariants intact.
 
 | # | Model | File | Checks | Core Exhaustive States / Time | Planted Bugs Caught |
 |---|---|---|---|---|---|
@@ -26,10 +26,11 @@ Run the full suite with `./models/check.sh all` (**347/347 checks passing across
 | 16 | Fidelity & Fast Slice (minimal slice, lossless projection, test edges/cache, baseline-delta `TS2307`, empty-tx guard) | `models/fidelity_and_fast_slice.qnt` | 55/55 | `fs_real` 16,013 (10s) | 14/14 |
 | 17 | Networked Tx Server (leases + reaper, idempotency, parallel Phase 1 + Phase 2 CAS, failed-commit survival, staged reads) | `models/network_tx_server.qnt` | 43/43 | `ntx_real` 189,722 (17s) | 12/12 |
 | 18 | O(k) VM Delta Bundles & SQLite WAL ReadPool (equivalence, hard-link/path safety, tx-owner ACL, pinned reads, lock order) | `models/delta_and_readpool.qnt` | 41/41 | `dr_real` 210,618 (12s) | 9/9 |
+| 19 | Atomic Live Adapter Promotion (byte-exact gate, fail-closed `422`, journaled crash recovery, MVCC tx safety, Admin + `*`-for-stdio RBAC) | `models/adapter_promotion.qnt` | 28/28 | `pr_real` 56,966 (17s) | 8/8 |
 
 ## 2. Lean 4 Unbounded Proofs (`proofs/`)
 
-Build all proofs with `cd proofs && lake build` (~5 seconds, **40 build jobs across 19 `.lean` files, zero `sorry`, zero custom axioms**, Lean 4.36.0 core with no Mathlib and only standard axioms `propext`, `Quot.sound`, and `Classical.choice` where finite-subset cardinalities require it). `cargo xtask check-sorry` enforces zero `sorry`, `admit`, or `axiom` tokens in CI.
+Build all proofs with `cd proofs && lake build` (~5 seconds, **42 build jobs across 20 `.lean` files, zero `sorry`, zero custom axioms**, Lean 4.36.0 core with no Mathlib and only standard axioms `propext`, `Quot.sound`, and `Classical.choice` where finite-subset cardinalities require it). `cargo xtask check-sorry` enforces zero `sorry`, `admit`, or `axiom` tokens in CI.
 
 | Module | Unbounded Theorems Proved |
 |---|---|
@@ -51,6 +52,7 @@ Build all proofs with `cd proofs && lake build` (~5 seconds, **40 build jobs acr
 | `SACE/FidelityAndFastSlice.lean` | `minimal_slice_validate_eq`, `minimal_slice_necessary`, `project_import_id`, `crate_name_resolution_exact`, `cfg_test_flag_exact`, `deleted_routing_fail_closed_sound`, `cache_trace_coherent`, `baseline_delta_sound`, `no_empty_commits_trace` + counter-witnesses |
 | `SACE/NetworkTxServer.lean` | Lease-backed tx expiry & reaper pin reclamation, atomic idempotent retry cache, parallel Phase 1 + Phase 2 CAS (`deps(impacted)` soundness + `counter_witness_cas_without_impacted_deps`), failed-commit tx survival, staged-read overlay equivalence |
 | `SACE/DeltaAndReadPool.lean` | `snapshot_delta_sound`, `tx_delta_sound`, `apply_rejected_unchanged`, `exec_preserves_base_image`, `apply_retry_after_partial`, `tx_delta_noninterference`, `pooled_read_single_snapshot`, `readpool_protocol_acyclic`, `readpool_slot_steps_readonly` + counter-witnesses |
+| `SACE/AdapterPromotion.lean` | `promotion_byteExactPreserved`, `promotion_failClosed`, `promotion_registryGraphCoherent`, `promotion_coherentAfterCrash`, `promotion_concurrentTxSafe`, `promotion_adminGated`, `promotion_repoAdminNoStdio` (unbounded containers, agents, languages, promotions, crashes) |
 
 ## 3. Rust Implementation Verification (`cargo xtask ci`)
 

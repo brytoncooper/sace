@@ -185,3 +185,77 @@ A same-symbol edit returns `merged: false` with `SymbolConflict`s: `origin-main`
 `target_ref`, `from`, `fetch` (default `true`), `max_cas_retries` (default `8`). `outcome` is
 `merged`, `fast_forward`, `up_to_date` or `conflicted`. `pull_from_git` and `sync_from_git` are
 Admin-only tools.
+
+## 6. Add a Language Adapter to a Live Repository
+
+Register a new adapter on a repository that is already being served and promote, in place, every container whose path it claims (for example files tracked as opaque `text` documents since Day 0; see the [Collaborator Playbook](./WRITING_AN_ADAPTER.md#collaborator-playbook-adding-a-new-language-adapter-without-split-brain)). No restart, no re-import, no history loss.
+
+### REST: `POST /v1/repos/{repo}/adapters`
+
+```bash
+curl -sS -X POST https://127.0.0.1:8443/v1/repos/myrepo/adapters \
+  -H "Authorization: Bearer $SACE_TOKEN" -H 'content-type: application/json' \
+  -d '{"adapters": ["sql=builtin"], "promote": true}'
+```
+
+Request body (unknown fields are rejected):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `adapters` | array of strings | Adapter specs to add (1 to 16). Exactly one of `adapters` / `adapter` is required. |
+| `adapter` | string | A single adapter spec. |
+| `promote` | bool, default `true` | Promote matching containers on `main`. `false` only registers the adapter (new files at its paths route to it). |
+| `agent_id` | string, optional | Author of the promotion commit (default: the token's agent). |
+
+Adapter specs use the same syntax as `--adapter`: `lang=builtin` (`markdown`, `css`, `html`, `config`, `sql`), `lang=program[,arg...]`, or `lang=["program","arg",...]` (JSON argv, for paths or arguments containing commas). Languages match `[A-Za-z0-9][A-Za-z0-9._+-]{0,63}`.
+
+Successful response (`200`):
+
+```json
+{
+  "ok": true,
+  "repo_id": "myrepo",
+  "adapters_added": [{ "language": "sql", "command": ["builtin"] }],
+  "adapters": [
+    { "language": "text", "command": ["/opt/sace/bin/sace-text-adapter"] },
+    { "language": "sql", "command": ["builtin"] }
+  ],
+  "promoted_containers": [{
+    "path": "db/schema.sql", "from_language": "text", "to_language": "sql",
+    "old_container_id": "ctr_text_db_schema_sql", "new_container_id": "ctr_sql_db_schema_sql",
+    "symbols_removed": 1, "symbols_created": 3, "bytes": 412
+  }],
+  "symbols_created": 3,
+  "commit_id": "9f2c..."
+}
+```
+
+`commit_id` is `null` when nothing needed promotion (no candidate container, or `"promote": false`).
+
+RBAC and errors (checked in this order; every non-`200` leaves `registry.json`, the live routers and `main` untouched):
+
+| Status | `error.code` | When |
+|---|---|---|
+| `401` | `unauthorized` | Missing, invalid, expired or revoked Bearer token (checked before the body is read). |
+| `403` | `forbidden` | Token is not `admin`, or not granted on `{repo}` (checked before the body is read); or a spec runs an external program (any non-`builtin` adapter) and the token is not granted on every repo (`*`). |
+| `400` | `bad_request` | Malformed JSON / unknown field, both or neither of `adapters` / `adapter`, empty or more than 16 specs, malformed spec, unknown builtin, duplicate language, invalid `agent_id`. |
+| `404` | `not_found` | `{repo}` is not registered. |
+| `409` | `conflict` | A requested language is already registered on `{repo}`; another promotion of `{repo}` is running; or a candidate container changed on `main` while the promotion was being validated (retry). |
+| `422` | `promotion_failed` | The new adapter failed to spawn or answer its startup probe, failed to import a candidate, reported a diagnostic, or did not project a candidate byte-for-byte. `error.path` names the container (or `adapter:<lang>` for a spawn failure) and `error.reason` the cause (e.g. ``byte-exact gate: `db/schema.sql` differs at byte 1834``). |
+
+How a promotion runs: the new adapter is spawned alone (rooted at a private `0700` scratch dir) and inside the repo's full router set (the commit guard plus one per compiler worker), and every stdio sidecar must answer a startup probe; candidate bytes are read from the SACE snapshot (never from the host checkout), imported, validated and re-projected; then ONE commit lands on `main` (opaque symbols tombstoned with a `sym_ver` bump, AST symbols created), a write-ahead journal (`{data_dir}/{repo}.promotion.json`) covers the window until `registry.json` is rewritten atomically (`0600` temp file, fsync, rename, directory fsync), and the open repo handle's adapter routers are hot-swapped in place. Open transactions on other files keep committing; a transaction that edited a promoted file before the promotion is refused with a conflict. A crash at any step is recovered on the next start (the journal is rolled forward if its commit landed, otherwise discarded). The promotion commit is published on `/v1/repos/{repo}/events`.
+
+### CLI: `sace-server repo add-adapter`
+
+The same parser and promotion engine, run directly against the data dir (local file access is the authorization):
+
+```bash
+~/.sace/bin/sace-server repo add-adapter \
+  --data-dir ~/.sace/data \
+  --id myrepo \
+  --adapter sql=builtin \
+  --adapter 'go=["/opt/sace/bin/sace-adapter-go","--stdio"]' \
+  --agent ops
+```
+
+`--no-promote` registers without promoting; `--agent` sets the commit author (default `sace-server`). The command prints the same JSON fields as the REST response plus the `registry` path, and exits non-zero (nothing mutated) on any of the errors above. A running `serve` notices the changed `registry.json` within a few seconds (or at once via `POST /v1/admin/reload`) and hot-swaps the repo's adapters without a restart.

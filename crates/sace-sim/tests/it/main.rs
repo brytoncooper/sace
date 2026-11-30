@@ -15,6 +15,7 @@
               clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
 )]
 
+mod adapter_promotion_e2e;
 mod authoring_and_tests_e2e;
 mod bridges_e2e;
 mod dst_and_proptest;

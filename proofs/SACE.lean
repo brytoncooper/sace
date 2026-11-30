@@ -20,3 +20,4 @@ import SACE.DynamicRepoOnboard
 import SACE.TextAndWarmRunner
 import SACE.MergeResolutions
 import SACE.GitProvenance
+import SACE.AdapterPromotion

@@ -3120,3 +3120,326 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
     assert!(stderr(&out).contains("403"), "{}", stderr(&out));
     let _ = std::fs::remove_dir_all(&server.dir);
 }
+
+// ── Live adapter promotion (`POST /v1/repos/{repo}/adapters`) ────────────────────────────────
+
+/// The opaque passthrough stdio fixture (`tests/fixtures/passthrough_adapter.py`) as an
+/// adapter spec claiming `language`; `mangle` breaks its projection.
+fn passthrough_adapter(language: &str, mangle: bool) -> (String, Vec<String>) {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough_adapter.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut argv = vec![
+        python.to_string(),
+        script.display().to_string(),
+        "--language".to_string(),
+        language.to_string(),
+    ];
+    if mangle {
+        argv.push("--mangle".to_string());
+    }
+    (language.to_string(), argv)
+}
+
+/// `lang=["prog","arg",...]` (the JSON-argv spec form).
+fn json_spec((language, argv): &(String, Vec<String>)) -> String {
+    format!("{language}={}", serde_json::to_string(argv).unwrap())
+}
+
+const SHOP_SCHEMA: &str = "-- shop schema\nCREATE TABLE users (\n  id INT PRIMARY KEY,\n  email TEXT NOT NULL\n);\n\nCREATE TABLE orders (\n  id INT PRIMARY KEY,\n  user_id INT REFERENCES users(id)\n);\n";
+
+/// Day 0: every file tracked as ONE opaque `text` document.
+fn day0_text_snapshot(files: &[(&str, &str)]) -> sace_model::Snapshot {
+    let mut snap = sace_model::Snapshot::default();
+    for (path, body) in files {
+        let slug: String = path
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let cid = format!("ctr_text_{slug}");
+        let sid = format!("sym_text_{slug}__document");
+        let mut ctr = sace_model::Container::new(cid.clone(), "text", "file", *path, true);
+        ctr.members.push(sid.clone());
+        ctr.rehash();
+        let mut sv = sace_model::SymbolVersion {
+            symbol_id: sid.clone(),
+            alive: true,
+            language: "text".into(),
+            kind: "document".into(),
+            display_name: (*path).to_string(),
+            namespace: (*path).to_string(),
+            container_id: cid.clone(),
+            parent_id: None,
+            visibility: "public".into(),
+            body: (*body).to_string(),
+            doc: String::new(),
+            contract: sace_model::Contract::new("text", ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        snap.containers.insert(cid, ctr);
+        snap.symbols.insert(sid, sv);
+    }
+    snap.compute_id();
+    snap
+}
+
+/// Serve an EXISTING data dir (a restarted `serve`) behind fresh HTTPS.
+async fn reboot_server(dir: &Path) -> TestServer {
+    let mut config = registry::RegistryConfig::new(dir.join("data"));
+    config.compiler.max_workers = 1;
+    let registry = registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+    let state = AppState::new(
+        ServerConfig {
+            data_dir: dir.join("data"),
+            ..ServerConfig::default()
+        },
+        Arc::new(auth::TokenStore::new()),
+        Arc::new(registry),
+        Arc::new(metrics::ServerMetrics::new()),
+    );
+    let pki = mint_pki();
+    let ca_pem_path = dir.join("ca2.pem");
+    std::fs::write(&ca_pem_path, &pki.ca_pem).unwrap();
+    let addr = serve_https(build_router(state.clone()), server_tls_config(&pki, dir)).await;
+    TestServer {
+        client: HttpsClient::new(addr, &pki.ca_der),
+        state,
+        dir: dir.to_path_buf(),
+        ca_pem_path,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persistence() {
+    let server = boot_server("promote", &[]).await;
+    let registry = &server.state.registry;
+    registry
+        .import_snapshot(
+            registry
+                .new_entry("shop", None, vec![passthrough_adapter("text", false)])
+                .unwrap(),
+            "seed",
+            day0_text_snapshot(&[("db/schema.sql", SHOP_SCHEMA), ("NOTES.txt", "notes v1\n")]),
+        )
+        .unwrap();
+    let root_admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let shop_admin = server.token("shop-admin", auth::Role::Admin, &["shop"]);
+    let other_admin = server.token("other-admin", auth::Role::Admin, &["other"]);
+    let committer = server.token("vm-1", auth::Role::Commit, &["shop"]);
+    let reader = server.token("viewer", auth::Role::Read, &["shop"]);
+    let uri = "/v1/repos/shop/adapters";
+    let client = &server.client;
+    let post = |token: Option<&str>, body: Value| {
+        let token = token.map(str::to_string);
+        async move {
+            client
+                .request(Method::POST, uri, token.as_deref(), &[], Some(&body))
+                .await
+        }
+    };
+    let sql = json!({ "adapters": ["sql=builtin"] });
+
+    // RBAC first (401 / 403), then the wildcard gate on stdio command adapters.
+    assert_eq!(
+        post(None, sql.clone()).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(Some("sace_tok_bogus"), sql.clone()).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    for token in [&reader, &committer, &other_admin] {
+        let resp = post(Some(token), sql.clone()).await;
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.text());
+    }
+    let mangled = json!({ "adapter": json_spec(&passthrough_adapter("sql", true)) });
+    let resp = post(Some(&shop_admin), mangled.clone()).await;
+    assert_eq!(
+        resp.status,
+        StatusCode::FORBIDDEN,
+        "stdio needs `*`: {}",
+        resp.text()
+    );
+    // 400 / 404 / 409.
+    for bad in [
+        json!({}),
+        json!({ "adapters": [] }),
+        json!({ "adapters": ["sql"] }),
+        json!({ "adapters": ["sql=builtin", "sql=builtin"] }),
+        json!({ "adapters": ["lua=builtin"] }),
+    ] {
+        let resp = post(Some(&shop_admin), bad.clone()).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{bad}: {}",
+            resp.text()
+        );
+    }
+    let missing = client
+        .request(
+            Method::POST,
+            "/v1/repos/ghost/adapters",
+            Some(&root_admin),
+            &[],
+            Some(&sql),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text());
+    let dup = json!({ "adapter": json_spec(&passthrough_adapter("text", false)) });
+    let resp = post(Some(&root_admin), dup).await;
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.text());
+
+    // Two MCP agents are mid-transaction when the promotion lands.
+    let mcp = server.mcp("shop", &committer).await;
+    let before_head = head_commit(&mcp).await;
+    let notes_doc = "sym_text_NOTES_txt__document";
+    let schema_doc = "sym_text_db_schema_sql__document";
+    let tx_unrelated = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    mcp.ok(
+        "replace_in_symbol",
+        json!({ "tx_id": tx_unrelated, "symbol_id": notes_doc, "old": "notes v1", "new": "notes v2" }),
+    )
+    .await;
+    let tx_promoted = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    mcp.ok(
+        "replace_in_symbol",
+        json!({ "tx_id": tx_promoted, "symbol_id": schema_doc, "old": "email TEXT NOT NULL", "new": "email TEXT" }),
+    )
+    .await;
+
+    // 422: a byte-mismatching adapter is refused; nothing is mutated anywhere.
+    let registry_json = server.dir.join("data").join("registry.json");
+    let registry_before = std::fs::read(&registry_json).unwrap();
+    let resp = post(Some(&root_admin), mangled).await;
+    assert_eq!(
+        resp.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resp.text()
+    );
+    let body = resp.json();
+    assert_eq!(body["error"]["code"], json!("promotion_failed"));
+    assert_eq!(body["error"]["path"], json!("db/schema.sql"));
+    assert!(
+        body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("byte-exact"),
+        "{body}"
+    );
+    assert_eq!(head_commit(&mcp).await, before_head, "main untouched");
+    assert_eq!(
+        std::fs::read(&registry_json).unwrap(),
+        registry_before,
+        "registry untouched"
+    );
+    assert!(!server.dir.join("data").join("shop.promotion.json").exists());
+
+    // 200: a repo-scoped admin promotes to the builtin SQL adapter, live.
+    let resp = post(Some(&shop_admin), sql.clone()).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let body = resp.json();
+    assert_eq!(body["repo_id"], json!("shop"));
+    assert_eq!(
+        body["adapters_added"],
+        json!([{ "language": "sql", "command": ["builtin"] }])
+    );
+    let promoted = body["promoted_containers"].as_array().unwrap();
+    assert_eq!(promoted.len(), 1, "{body}");
+    assert_eq!(promoted[0]["path"], json!("db/schema.sql"));
+    assert_eq!(promoted[0]["from_language"], json!("text"));
+    assert_eq!(promoted[0]["to_language"], json!("sql"));
+    assert_eq!(promoted[0]["bytes"], json!(SHOP_SCHEMA.len()));
+    assert!(body["symbols_created"].as_u64().unwrap() >= 2, "{body}");
+    let commit_id = body["commit_id"].as_str().unwrap().to_string();
+    assert_eq!(head_commit(&mcp).await, commit_id);
+    let registry_after = String::from_utf8(std::fs::read(&registry_json).unwrap()).unwrap();
+    assert!(registry_after.contains("\"sql\""), "{registry_after}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&registry_json)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Zero restart: the SAME MCP session sees symbol-level SQL at once.
+    let found = mcp.ok("search_symbols", json!({ "query": "users" })).await;
+    let users = "sym_sql_db_schema_sql__table_users";
+    assert!(found.to_string().contains(users), "{found}");
+    let callers = mcp.ok("callers", json!({ "symbol_id": users })).await;
+    assert!(
+        callers
+            .to_string()
+            .contains("sym_sql_db_schema_sql__table_orders"),
+        "callers(users) = {callers}"
+    );
+    let outline = symbol_ids(&mcp, "db/schema.sql").await;
+    assert!(
+        outline.contains_key("users") && outline.contains_key("orders"),
+        "{outline:?}"
+    );
+
+    // The unrelated tx commits; the tx on the promoted container hits a standard conflict.
+    let ok = mcp.tool("commit", json!({ "tx_id": tx_unrelated })).await;
+    assert_eq!(ok["ok"], json!(true), "{ok}");
+    let refused = mcp.tool("commit", json!({ "tx_id": tx_promoted })).await;
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("conflict"),
+        "{refused}"
+    );
+    // ... and a fresh symbol-level edit of the promoted AST commits through the SQL adapter.
+    let edited = "-- shop schema\nCREATE TABLE users (\n  id INT PRIMARY KEY,\n  email TEXT NOT NULL,\n  name TEXT\n);\n";
+    commit_symbol_edit(&mcp, users, edited, "add users.name").await;
+    let read = mcp.ok("read_symbol", json!({ "symbol_id": users })).await;
+    assert!(
+        read["symbol"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("name TEXT"),
+        "{read}"
+    );
+
+    // Restart: registry.json carries the new adapter; MCP symbol queries keep working.
+    let rebooted = reboot_server(&server.dir).await;
+    let ops = rebooted.token("ops", auth::Role::Admin, &["*"]);
+    let mcp2 = rebooted.mcp("shop", &ops).await;
+    let found = mcp2
+        .ok("search_symbols", json!({ "query": "orders" }))
+        .await;
+    assert!(
+        found
+            .to_string()
+            .contains("sym_sql_db_schema_sql__table_orders"),
+        "{found}"
+    );
+    assert_eq!(
+        rebooted.state.registry.get_entry("shop").unwrap().adapters[1],
+        ("sql".to_string(), vec!["builtin".to_string()])
+    );
+    let again = rebooted
+        .client
+        .request(Method::POST, uri, Some(&ops), &[], Some(&sql))
+        .await;
+    assert_eq!(
+        again.status,
+        StatusCode::CONFLICT,
+        "already registered after restart"
+    );
+}

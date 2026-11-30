@@ -25,8 +25,8 @@ We verified the core protocol, workspace DAG, 3-tier Rust validator, networked t
 | PHP / Laravel 12/13 adapter (`adapters/php`, `laravel/framework` 1,500 files / 14,845 symbols incl. 13,232 methods; 5,000-file Laravel benchmark) | Byte-for-byte round-trip, 0 false validation errors, universal route discovery (`7,001` routes), `164 MB` peak import RSS, `.blade.php` excluded |
 | Built-in Markdown & Cursor Rules adapter (`crates/sace-adapter-md`, `--adapter markdown=builtin`) | Section & `.mdc` frontmatter symbols, doc-to-code `callers`, byte-for-byte round-trip across all repo `.md` docs, 3-mode downward link ratchet |
 | Networked HTTPS/mTLS server (`sace-server`, 50-client real-TLS swarm E2E) | 35 concurrent readers + 15 same-file writers pass 60/60 consecutive runs; durable MCP leases, O(k) delta two-phase `CompilerPool` (`2.0 ms` Phase 2 median on 5k symbols, `162 KB` flat WAL vs `4.18 MB` full), unified SSE, live reload, `/metrics` RSS/CPU |
-| Quint model checking (`models/`) | **347/347 checks passing** (18 models, 114 planted bugs caught) |
-| Lean 4 unbounded proofs (`proofs/`) | **40 build jobs, 19 `.lean` files, zero `sorry`** |
+| Quint model checking (`models/`) | **375/375 checks passing** (19 models, 122 planted bugs caught) |
+| Lean 4 unbounded proofs (`proofs/`) | **42 build jobs, 20 `.lean` files, zero `sorry`** |
 | Automated tests (`cargo test --workspace` + adapters + fuzz) | **333/333 workspace tests** (+ 58 `adapters/rs`, 18 `adapters/ts`, 9 `adapters/py`, 143 `adapters/php`, 3 `fuzz` = **564 total**) |
 
 ## Quick Start
@@ -180,7 +180,7 @@ SACE separates the codebase into three rings with different rates of change (see
 | [`adapters/rs/`](./adapters/rs/README.md) | Adapter #3: Rust adapter (`direct rustc`, warm `rust-analyzer`, `hybrid`, `cargo` fallback) | [adapters/rs/README.md](./adapters/rs/README.md) |
 | [`adapters/php/`](./adapters/php/README.md) | Adapter #4: PHP / Laravel 10–13 adapter (`nikic/php-parser` + optional PHPStan/Larastan) | [adapters/php/README.md](./adapters/php/README.md) |
 | [`fuzz/`](./fuzz/README.md) | Standalone `cargo-fuzz` targets for JSON-RPC framing and zstd blob decoding | [fuzz/README.md](./fuzz/README.md) |
-| [`models/`](./models/README.md) | Fast exhaustive Quint models and planted-bug suite (347/347 checks) | [models/README.md](./models/README.md) |
+| [`models/`](./models/README.md) | Fast exhaustive Quint models and planted-bug suite (375/375 checks) | [models/README.md](./models/README.md) |
 | [`proofs/`](./proofs/README.md) | Unbounded Lean 4 proofs over an abstract `LanguageAdapter` boundary | [proofs/README.md](./proofs/README.md) |
 
 ## Run Everything Locally
