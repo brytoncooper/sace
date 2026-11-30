@@ -44,7 +44,7 @@ pub use rename::rename_identifier_in_code;
 pub use router::RouterAdapter;
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
-pub use store::{DeltaCommit, MemoryStore, ObjectStore, StoreError};
+pub use store::{DeltaCommit, ExportProvenance, MemoryStore, ObjectStore, StoreError};
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 
 pub mod adapter;

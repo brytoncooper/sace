@@ -6,7 +6,9 @@
 //!   - `models/delta.qnt`  + `proofs/SACE/Delta.lean`  (delta equivalence, HEAD/edge coherence, delta-GC closure)
 
 use rusqlite::{Connection, OptionalExtension, params};
-use sace_engine::{DeltaCommit, ObjectStore, ScoredSymbol, SearchFilter, StoreError};
+use sace_engine::{
+    DeltaCommit, ExportProvenance, ObjectStore, ScoredSymbol, SearchFilter, StoreError,
+};
 use sace_model::{
     Commit, CommitId, Container, ContainerId, EdgeKind, RefName, ScopeKey, Snapshot, SnapshotId,
     SymbolId, SymbolVersion, VersionHash,
@@ -596,6 +598,28 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS git_commits (
                 git_sha   TEXT PRIMARY KEY,
                 commit_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+
+            -- Tracking ref -> Git SHA it was last synced from + the SACE commit holding that sync
+            -- (#55, `pull_from_git` / `sync_from_git` cursor). Additive: older DBs gain the
+            -- (empty) table on open.
+            CREATE TABLE IF NOT EXISTS git_ref_cursors (
+                ref_name  TEXT PRIMARY KEY,
+                git_sha   TEXT NOT NULL,
+                commit_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+
+            -- Export receipts (#56): provenance of every symbol version an export wrote to Git,
+            -- so `sync_from_git` re-importing that exact version (GitHub squash / rebase merge)
+            -- keeps it causally before newer local edits. Additive: older DBs gain the (empty)
+            -- table on open.
+            CREATE TABLE IF NOT EXISTS export_receipts (
+                symbol_id    TEXT NOT NULL,
+                version_hash TEXT NOT NULL,
+                body_commit  TEXT NOT NULL,
+                meta_commit  TEXT NOT NULL,
+                last_commit  TEXT NOT NULL,
+                PRIMARY KEY (symbol_id, version_hash)
             ) WITHOUT ROWID;
 
             -- Active GC pins
@@ -4616,6 +4640,62 @@ impl ObjectStore for SqliteStore {
         true
     }
 
+    fn record_export_provenance(
+        &mut self,
+        receipts: &[(SymbolId, VersionHash, ExportProvenance)],
+    ) -> Result<(), StoreError> {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO export_receipts(symbol_id, version_hash, body_commit, \
+                     meta_commit, last_commit) VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(symbol_id, version_hash) DO UPDATE SET \
+                     body_commit = excluded.body_commit, meta_commit = excluded.meta_commit, \
+                     last_commit = excluded.last_commit",
+                )
+                .map_err(backend)?;
+            for (sid, vh, p) in receipts {
+                stmt.execute(params![
+                    sid,
+                    vh,
+                    p.body_commit,
+                    p.meta_commit,
+                    p.last_commit
+                ])
+                .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)
+    }
+
+    fn lookup_export_provenance(
+        &self,
+        symbol_id: &str,
+        version_hash: &str,
+    ) -> Result<Option<ExportProvenance>, StoreError> {
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT body_commit, meta_commit, last_commit FROM export_receipts \
+                 WHERE symbol_id = ?1 AND version_hash = ?2",
+            )
+            .map_err(backend)?;
+        stmt.query_row(params![symbol_id, version_hash], |r| {
+            Ok(ExportProvenance {
+                body_commit: r.get(0)?,
+                meta_commit: r.get(1)?,
+                last_commit: r.get(2)?,
+            })
+        })
+        .optional()
+        .map_err(backend)
+    }
+
     fn record_git_sha(&mut self, git_sha: &str, commit_id: &str) -> Result<(), StoreError> {
         let sha = git_sha.trim().to_ascii_lowercase();
         if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -4663,6 +4743,40 @@ impl ObjectStore for SqliteStore {
                     .join(", ")
             ))),
         }
+    }
+
+    fn record_git_ref_cursor(
+        &mut self,
+        ref_name: &str,
+        git_sha: &str,
+        commit_id: &str,
+    ) -> Result<(), StoreError> {
+        let sha = git_sha.trim().to_ascii_lowercase();
+        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::Backend(format!(
+                "not a git commit SHA: `{git_sha}`"
+            )));
+        }
+        self.conn()
+            .execute(
+                "INSERT INTO git_ref_cursors(ref_name, git_sha, commit_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(ref_name) DO UPDATE SET git_sha = excluded.git_sha, \
+                 commit_id = excluded.commit_id",
+                params![ref_name, sha, commit_id],
+            )
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {
+        self.read_conn()
+            .query_row(
+                "SELECT git_sha, commit_id FROM git_ref_cursors WHERE ref_name = ?1",
+                params![ref_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(backend)
     }
 
     fn commit_delta(

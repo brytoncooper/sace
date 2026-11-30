@@ -339,6 +339,41 @@ impl HttpMcpClient {
         Ok(serde_json::from_slice(&response.body)?)
     }
 
+    /// `GET` (`body: None`) or `POST` (`body: Some(json)`) a plain JSON REST resource at `target`
+    /// (origin-relative `/v1/...` or an absolute URL on the configured endpoint's origin) with
+    /// Bearer auth and the same bounded retries, returning the HTTP status and the JSON reply
+    /// (`Null` for an empty 2xx body).
+    ///
+    /// Unlike [`Self::fetch_delta`], a non-2xx reply whose body is JSON is returned as data, so
+    /// callers can surface structured refusals (e.g. a `409` conflict report); a non-2xx reply
+    /// without a JSON body becomes [`ProxyError::Status`].
+    pub async fn request_json(
+        &self,
+        target: &str,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value), ProxyError> {
+        let target = self.endpoint.resolve(target)?;
+        let (method, bytes) = match body {
+            Some(value) => (Method::POST, Bytes::from(serde_json::to_vec(value)?)),
+            None => (Method::GET, Bytes::new()),
+        };
+        let response = self
+            .execute(&method, &target, &bytes, None, "application/json")
+            .await?;
+        if response.body.iter().all(u8::is_ascii_whitespace) {
+            return if response.status.is_success() {
+                Ok((response.status, Value::Null))
+            } else {
+                Err(status_error(&target, &response))
+            };
+        }
+        match serde_json::from_slice::<Value>(&response.body) {
+            Ok(value) => Ok((response.status, value)),
+            Err(e) if response.status.is_success() => Err(ProxyError::Json(e)),
+            Err(_) => Err(status_error(&target, &response)),
+        }
+    }
+
     /// Send one request, retrying transient failures with the identical body and key.
     async fn execute(
         &self,

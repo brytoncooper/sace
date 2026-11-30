@@ -145,8 +145,8 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 /// or moves refs, `run_tests` (one explicit command in an ephemeral sandbox projected from
 /// the agent's own tx or a ref) and the tx dry runs `diff_tx` / `preview_tx` (only ever on the
 /// caller's own open tx), needs `Commit`; tools touching the server's filesystem,
-/// arbitrary processes or GC (`export_git`, `sync_from_git`, `gc_sweep`, and every unknown
-/// tool) need `Admin`.
+/// arbitrary processes or GC (`export_git`, `sync_from_git`, `pull_from_git`, `gc_sweep`, and
+/// every unknown tool) need `Admin`.
 pub fn required_role(tool: &str) -> Role {
     match tool {
         "head"
@@ -1746,7 +1746,7 @@ mod tests {
         assert!(commit_tools.contains("begin_tx") && commit_tools.contains("commit"));
         assert!(commit_tools.contains("run_tests") && !commit_tools.contains("gc_sweep"));
         assert_eq!(super::required_role("run_tests"), Role::Commit);
-        for admin_only in ["export_git", "sync_from_git", "gc_sweep"] {
+        for admin_only in ["export_git", "sync_from_git", "pull_from_git", "gc_sweep"] {
             assert_eq!(
                 super::required_role(admin_only),
                 Role::Admin,

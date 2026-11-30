@@ -2,6 +2,8 @@
 
 `sace-server` serves one or more repositories over Streamable HTTP MCP (`/v1/repos/{repo}/mcp`), REST, SSE `/events`, and Prometheus `/metrics` from a single lightweight process (~12 MB idle RAM).
 
+Working with teammates on GitHub? After setup, follow [GITHUB_WORKFLOW.md](./GITHUB_WORKFLOW.md) to pull merged PRs and export your own.
+
 ## 1. Build & Register a Repository
 
 ```bash
@@ -157,3 +159,29 @@ Errors (envelope `{ "ok": false, "error": { "code", "message" } }`):
 | `422 import_failed` | The adapters could not import `repo_root` (e.g. an unknown `<lang>=builtin` or a sidecar that fails to start); nothing was registered. |
 
 Then point MCP clients at `/v1/repos/myrepo/mcp` exactly as in [§3](#3-connect-mcp-clients-streamable-http). The real-HTTPS end-to-end test `post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_restart` in [`server_e2e.rs`](../crates/sace-server/tests/server_e2e.rs) exercises the whole flow: onboarding with Python + Markdown + config + SQL adapters, `registry.json` persistence, the `403` / `400` / `422` / `409` cases, and an immediate MCP `head` / `search_symbols` / `begin_tx` / `write_symbol` / `commit` round trip on the new repo.
+
+## 5. Multi-Dev GitHub Sync (`pull_from_git`)
+
+When teammates push to GitHub while SACE agents commit to `main`, never `sync_from_git`
+straight onto `main`: re-importing a file overwrites any local SACE edit to that file. The
+clobber guard refuses such a sync (when `main` has SACE commits beyond the Git baseline) unless
+you pass `allow_clobber: true`.
+
+Instead, mirror the remote on a **tracking ref** and symbol-merge it:
+
+```json
+{ "name": "pull_from_git", "arguments": { "repo": "/path/to/checkout" } }
+```
+
+1. `git fetch origin` (the working tree is never touched).
+2. Incrementally sync `origin/main` onto `origin-main`, starting from the Git cursor recorded
+   for it (`sace-server repo register --import` seeds `origin-main` + its cursor from a clean
+   `HEAD`; otherwise pass `from` once).
+3. Merge `origin-main` into `main` symbol-by-symbol with a CAS-retried merge, so a teammate's
+   edit to one function merges cleanly with an agent's edit to another function in the same file.
+
+A same-symbol edit returns `merged: false` with `SymbolConflict`s: `origin-main` is updated,
+`main` is untouched. Optional arguments: `remote`, `remote_branch`, `tracking_ref`,
+`target_ref`, `from`, `fetch` (default `true`), `max_cas_retries` (default `8`). `outcome` is
+`merged`, `fast_forward`, `up_to_date` or `conflicted`. `pull_from_git` and `sync_from_git` are
+Admin-only tools.

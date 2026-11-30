@@ -7,7 +7,10 @@
 //!   [`sace_engine::slice::SlicePlan`] (planned purely by `sace_engine::slice::slice_pr`) as
 //!   stacked Git branches or plain directories.
 //! - [`sync_from_git`]: incrementally re-import ONLY the files `git diff --name-status` reports
-//!   between two Git revisions (or a working tree) into a new SACE commit on a target ref.
+//!   between two Git revisions (or a working tree) into a new SACE commit on a target ref,
+//!   refusing to clobber a ref with local SACE commits unless asked ([`SyncOptions`]).
+//! - [`pull_from_git`]: one-step multi-dev pull: fetch, sync `origin/main` onto the `origin-main`
+//!   tracking ref, then symbol-merge it into `main` with a bounded CAS retry loop.
 //!
 //! Everything pure (diff, closure, splice, slice planning) lives in `sace_engine::slice` and is
 //! proven unbounded in `proofs/SACE/Slice.lean`. This crate is the thin I/O wrapper.
@@ -17,13 +20,19 @@ use sace_engine::slice::{
     parse_name_status_z, projected_header_lines, same_record, splice_container_text, strip_banner,
     text_changed_indexed,
 };
-use sace_engine::{LanguageAdapter, ObjectStore, StoreError, apply_overlay};
-use sace_model::{Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
+use sace_engine::{
+    ExportProvenance, LanguageAdapter, MergeConflict, MergeEngine, ObjectStore, StoreError,
+    apply_overlay,
+};
+use sace_model::{
+    Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion, VersionHash,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -253,6 +262,66 @@ pub fn export_full(
     Ok(written)
 }
 
+/// Export receipts (#56) for an export of `snap` that wrote `files_written`: one
+/// `(symbol_id, version_hash, provenance)` per LIVE symbol whose container's file was written.
+/// Recorded via [`ObjectStore::record_export_provenance`] so [`sync_from_git`] can recognize the
+/// exact same version coming back from Git (e.g. a GitHub squash / rebase merge of the PR).
+pub fn export_receipts(
+    snap: &Snapshot,
+    files_written: &[String],
+) -> Vec<(SymbolId, VersionHash, ExportProvenance)> {
+    let written: BTreeSet<&str> = files_written.iter().map(String::as_str).collect();
+    let ctrs: BTreeSet<&ContainerId> = snap
+        .containers
+        .values()
+        .filter(|c| written.contains(c.path_meta.as_str()))
+        .map(|c| &c.container_id)
+        .collect();
+    snap.symbols
+        .values()
+        .filter(|sv| sv.alive && ctrs.contains(&sv.container_id))
+        .map(|sv| {
+            (
+                sv.symbol_id.clone(),
+                sv.version_hash.clone(),
+                ExportProvenance::of(sv),
+            )
+        })
+        .collect()
+}
+
+/// Fail-closed provenance restoration for [`sync_from_git`] (#56): every live re-imported write
+/// whose canonical `(symbol_id, version_hash)` EXACTLY matches an export receipt whose
+/// (non-empty) commits all still exist keeps the exported provenance. Anything else (a reviewer's edit on GitHub, a
+/// GC'd commit, no receipt) gets the fresh `git-sync` stamp, so a concurrent local edit still
+/// raises a real `SymbolConflict`.
+fn restorable_provenance(
+    store: &dyn ObjectStore,
+    writes: &BTreeMap<SymbolId, SymbolVersion>,
+) -> Result<BTreeMap<SymbolId, ExportProvenance>, GitBridgeError> {
+    let mut out = BTreeMap::new();
+    for (sid, sv) in writes {
+        if !sv.alive {
+            continue;
+        }
+        let mut canon = sv.clone();
+        canon.rehash();
+        let Some(prov) = store.lookup_export_provenance(sid, &canon.version_hash)? else {
+            continue;
+        };
+        // `last_commit` must name a live commit; body / meta lineages may be empty (a root
+        // import never stamps them) but must otherwise exist too (never a GC'd commit).
+        let live = !prov.last_commit.is_empty()
+            && [&prov.body_commit, &prov.meta_commit, &prov.last_commit]
+                .iter()
+                .all(|c| c.is_empty() || store.get_commit(c).is_ok());
+        if live {
+            out.insert(sid.clone(), prov);
+        }
+    }
+    Ok(out)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────────────────
 // Git plumbing
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -306,14 +375,19 @@ fn identity_args(repo: &Path) -> Vec<String> {
     }
 }
 
-/// Deterministic scratch directory (no randomness): `<tmp>/sace-<tag>-<pid>`.
+/// Deterministic, process-unique scratch directory (no randomness):
+/// `<tmp>/sace-<tag>-<pid>-<n>`. The per-process counter `n` keeps concurrent syncs of the
+/// SAME Git SHA in one process (one `sace-server` serving several repos) from sharing, and
+/// force-removing, each other's temporary worktree.
 fn scratch_dir(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let short: String = tag
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(16)
         .collect();
-    std::env::temp_dir().join(format!("sace-{short}-{}", std::process::id()))
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("sace-{short}-{}-{n}", std::process::id()))
 }
 
 /// Temporary `git worktree` that is always removed on drop.
@@ -584,6 +658,10 @@ pub struct SyncReport {
     pub containers_written: BTreeSet<ContainerId>,
     pub containers_removed: BTreeSet<ContainerId>,
     pub symbols_written: BTreeSet<SymbolId>,
+    /// Written symbols whose re-imported version exactly matched an export receipt and so kept
+    /// their exported provenance instead of the fresh `git-sync` stamp (#56).
+    #[serde(default)]
+    pub provenance_restored: BTreeSet<SymbolId>,
     pub commit: Option<Commit>,
     pub snapshot_id: String,
 }
@@ -602,6 +680,7 @@ fn commit_rewrite(
     writes: &BTreeMap<SymbolId, SymbolVersion>,
     containers: &BTreeMap<ContainerId, Container>,
     removed_containers: &BTreeSet<ContainerId>,
+    restored: &BTreeMap<SymbolId, ExportProvenance>,
     agent: &str,
 ) -> Result<Commit, GitBridgeError> {
     let next_seq = expected.map_or(1, |c| c.seq + 1);
@@ -626,7 +705,7 @@ fn commit_rewrite(
         next_seq,
         written,
     );
-    let final_snap = apply_overlay(
+    let mut final_snap = apply_overlay(
         &base,
         writes,
         &empty,
@@ -634,6 +713,15 @@ fn commit_rewrite(
         next_seq,
         Some(&provisional_commit.commit_id),
     );
+    // #56: exact round-trips of an exported version keep their export provenance (never part of
+    // `version_hash` or the snapshot id, so the snapshot id is unchanged).
+    for (sid, prov) in restored {
+        if let Some(sv) = final_snap.symbols.get_mut(sid) {
+            sv.body_commit.clone_from(&prov.body_commit);
+            sv.meta_commit.clone_from(&prov.meta_commit);
+            sv.last_commit.clone_from(&prov.last_commit);
+        }
+    }
     // O(k) delta commit onto `expected` (#79): only the rewritten symbols / containers reach the
     // store, so `SqliteStore` advances its HEAD indexes instead of rebuilding them.
     Ok(sace_engine::store::commit_snapshot_onto(
@@ -652,6 +740,9 @@ fn commit_rewrite(
 /// vanished from modified files, and commits the result onto `target_ref`. Symbols whose
 /// re-imported record is identical keep their existing record (provenance, `sym_ver`). If
 /// `target_ref` does not exist yet it is forked from `parent_ref`.
+///
+/// Equivalent to [`sync_from_git_with_options`] with [`SyncOptions::default`]: the clobber guard
+/// refuses to sync onto a `target_ref` that carries local SACE commits beyond the Git baseline.
 pub fn sync_from_git(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -661,9 +752,85 @@ pub fn sync_from_git(
     target_ref: &str,
     parent_ref: Option<&str>,
 ) -> Result<SyncReport, GitBridgeError> {
+    sync_from_git_with_options(
+        store,
+        adapter,
+        repo,
+        from,
+        to,
+        target_ref,
+        parent_ref,
+        SyncOptions::default(),
+    )
+}
+
+/// Options for [`sync_from_git_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOptions {
+    /// Sync onto `target_ref` even when it has local SACE commits the Git baseline `from` does
+    /// not contain (re-imported files then overwrite those local same-file edits). Default
+    /// `false`: such a sync is refused by the clobber guard.
+    pub allow_clobber: bool,
+}
+
+/// Clobber guard (#55): `Err` when `target_ref` exists and its HEAD is neither the SACE commit
+/// recorded for Git baseline `from_sha` (via `target_ref`'s cursor or [`ObjectStore::resolve_git_sha`])
+/// nor one of its ancestors, i.e. `target_ref` has local SACE commits a re-import of the changed
+/// files would silently overwrite. Unknown baselines (nothing recorded) are not judged.
+fn clobber_guard(
+    store: &dyn ObjectStore,
+    target_ref: &str,
+    from_sha: &str,
+) -> Result<(), GitBridgeError> {
+    let Ok(head) = store.get_ref(target_ref) else {
+        return Ok(());
+    };
+    let mut baselines: Vec<CommitId> = Vec::new();
+    if let Some((sha, cid)) = store.get_git_ref_cursor(target_ref)?
+        && sha.eq_ignore_ascii_case(from_sha)
+    {
+        baselines.push(cid);
+    }
+    if let Some(cid) = store.resolve_git_sha(from_sha)? {
+        baselines.push(cid);
+    }
+    if baselines.is_empty()
+        || baselines
+            .iter()
+            .any(|b| *b == head || store.ancestors(b).is_ok_and(|a| a.contains(&head)))
+    {
+        return Ok(());
+    }
+    Err(GitBridgeError::Invalid(format!(
+        "refusing to sync Git {from_sha} onto SACE ref `{target_ref}`: its HEAD {head} has local \
+         SACE commits that are not part of that Git baseline, and re-importing the changed files \
+         would overwrite their same-file edits. Sync onto a tracking ref instead (e.g. \
+         `origin-main`) and merge it, use `pull_from_git` (does both), or pass \
+         `allow_clobber: true` to overwrite deliberately"
+    )))
+}
+
+/// [`sync_from_git`] with explicit [`SyncOptions`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sync_from_git's argument tuple plus its options; mirrors the MCP tool parameters"
+)]
+pub fn sync_from_git_with_options(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    from: &str,
+    to: Option<&str>,
+    target_ref: &str,
+    parent_ref: Option<&str>,
+    options: SyncOptions,
+) -> Result<SyncReport, GitBridgeError> {
     let repo = fs::canonicalize(repo)?;
     let from_sha = rev_parse_commit(&repo, from)?;
     let to_sha = to.map(|t| rev_parse_commit(&repo, t)).transpose()?;
+    if !options.allow_clobber {
+        clobber_guard(store, target_ref, &from_sha)?;
+    }
     let changes = git_changed_files(&repo, &from_sha, to_sha.as_deref())?;
 
     // Where to read `to` file contents from: the repo itself when it already sits at `to` with a
@@ -790,12 +957,14 @@ pub fn sync_from_git(
         containers_written: containers.keys().cloned().collect(),
         containers_removed: removed_containers.clone(),
         symbols_written: writes.keys().cloned().collect(),
+        provenance_restored: BTreeSet::new(),
         commit: None,
         snapshot_id: head_snap.snapshot_id.clone(),
     };
     if writes.is_empty() && containers.is_empty() && removed_containers.is_empty() {
         return Ok(report);
     }
+    let restored = restorable_provenance(store, &writes)?;
     let agent = format!("git-sync:{}", &report.git_to[..report.git_to.len().min(12)]);
     let commit = commit_rewrite(
         store,
@@ -805,9 +974,229 @@ pub fn sync_from_git(
         &writes,
         &containers,
         &removed_containers,
+        &restored,
         &agent,
     )?;
+    report.provenance_restored = restored.into_keys().collect();
     report.snapshot_id.clone_from(&commit.snapshot_id);
     report.commit = Some(commit);
     Ok(report)
+}
+
+/// Full SHA of `dir`'s Git `HEAD` when `dir` is inside a work tree with no tracked changes (an
+/// import of a dirty tree is not that commit, so it must not be mapped to it).
+pub fn clean_head_sha(dir: &Path) -> Option<String> {
+    let sha = rev_parse_commit(dir, "HEAD").ok()?;
+    let dirty = git(dir, &["status", "--porcelain", "--untracked-files=no"]).ok()?;
+    (dirty.trim().is_empty() && !sha.is_empty()).then_some(sha)
+}
+
+/// Parameters of [`pull_from_git`]; [`Default`] is `origin/main` -> `origin-main` -> `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullOptions<'a> {
+    /// Git remote to fetch (default `origin`).
+    pub remote: &'a str,
+    /// Branch of `remote` to pull (default `main`).
+    pub remote_branch: &'a str,
+    /// SACE ref mirroring `remote/remote_branch` exactly (default `origin-main`).
+    pub tracking_ref: &'a str,
+    /// SACE ref the tracking ref is merged into (default `main`).
+    pub target_ref: &'a str,
+    /// Git baseline to diff from; `None` = the cursor recorded for `tracking_ref`.
+    pub from: Option<&'a str>,
+    /// Run `git fetch <remote>` first (default `true`; never touches the working tree).
+    pub fetch: bool,
+    /// Author of the merge commit on `target_ref`.
+    pub agent: &'a str,
+    /// Extra merge attempts after losing a CAS race on `target_ref` (default 8).
+    pub max_cas_retries: usize,
+}
+
+impl Default for PullOptions<'_> {
+    fn default() -> Self {
+        Self {
+            remote: "origin",
+            remote_branch: "main",
+            tracking_ref: "origin-main",
+            target_ref: "main",
+            from: None,
+            fetch: true,
+            agent: "git-pull",
+            max_cas_retries: 8,
+        }
+    }
+}
+
+/// How [`pull_from_git`] brought the tracking commit into `target_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullOutcome {
+    /// An N-parent symbol merge commit landed on `target_ref`.
+    Merged,
+    /// `target_ref` had no local commits (or did not exist) and now points at the tracking commit.
+    FastForward,
+    /// `target_ref` already contained the tracking commit; nothing was written.
+    UpToDate,
+    /// The merge conflicted; `target_ref` is untouched.
+    Conflicted,
+}
+
+/// Result of [`pull_from_git`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullReport {
+    /// Whether `git fetch <remote>` ran.
+    pub fetched: bool,
+    pub tracking_ref: String,
+    pub target_ref: String,
+    /// The incremental sync of the tracking ref.
+    pub sync: SyncReport,
+    /// SACE commit `tracking_ref` points at after the sync (mapped to `sync.git_to`).
+    pub tracking_commit_id: CommitId,
+    /// `target_ref` now contains the tracking commit (merged, fast-forwarded or already there).
+    pub merged: bool,
+    /// How `target_ref` took the tracking commit.
+    pub outcome: PullOutcome,
+    /// The commit `target_ref` now points at when it moved (merge commit or fast-forward).
+    pub merge_commit: Option<Commit>,
+    /// Non-empty iff the merge conflicted: `tracking_ref` is updated, `target_ref` untouched.
+    pub conflicts: Vec<MergeConflict>,
+    /// CAS races on `target_ref` lost (and retried) before the merge landed.
+    pub cas_retries: usize,
+}
+
+/// One-step multi-dev Git pull (#55): fetch `remote`, incrementally sync
+/// `remote/remote_branch` onto the tracking ref (forked from the SACE commit recorded for the
+/// baseline when missing), record the tracking cursor, then symbol-merge the tracking commit
+/// into `target_ref` with a bounded CAS retry loop so concurrent agents never lose commits.
+///
+/// Conflicts are data (`merged: false`, `conflicts`), not errors: the tracking ref stays
+/// updated and `target_ref` untouched.
+pub fn pull_from_git(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    opts: &PullOptions<'_>,
+) -> Result<PullReport, GitBridgeError> {
+    let repo = fs::canonicalize(repo)?;
+    if opts.fetch {
+        git(&repo, &["fetch", "--quiet", opts.remote])?;
+    }
+    let from_rev = match opts.from {
+        Some(f) => f.to_string(),
+        None => store
+            .get_git_ref_cursor(opts.tracking_ref)?
+            .map(|(sha, _)| sha)
+            .ok_or_else(|| {
+                GitBridgeError::Invalid(format!(
+                    "no Git cursor recorded for tracking ref `{}`; pass `from` (the Git commit \
+                     the SACE graph was imported / last synced from)",
+                    opts.tracking_ref
+                ))
+            })?,
+    };
+    let from_sha = rev_parse_commit(&repo, &from_rev)?;
+    if store.get_ref(opts.tracking_ref).is_err() {
+        let base = match store.resolve_git_sha(&from_sha)? {
+            Some(cid) => cid,
+            None => store
+                .get_git_ref_cursor(opts.tracking_ref)?
+                .filter(|(sha, _)| *sha == from_sha)
+                .map(|(_, cid)| cid)
+                .ok_or_else(|| {
+                    GitBridgeError::Invalid(format!(
+                        "tracking ref `{}` does not exist and no SACE commit is recorded for Git \
+                         {from_sha}; sync it once with sync_from_git (parent_ref) first",
+                        opts.tracking_ref
+                    ))
+                })?,
+        };
+        store.cas_ref(opts.tracking_ref, None, base)?;
+    }
+    let to_rev = format!("{}/{}", opts.remote, opts.remote_branch);
+    let sync = sync_from_git_with_options(
+        store,
+        adapter,
+        &repo,
+        &from_sha,
+        Some(&to_rev),
+        opts.tracking_ref,
+        None,
+        SyncOptions::default(),
+    )?;
+    let tracking_commit_id = match &sync.commit {
+        Some(c) => c.commit_id.clone(),
+        None => store.get_ref(opts.tracking_ref)?,
+    };
+    store.record_git_sha(&sync.git_to, &tracking_commit_id)?;
+    store.record_git_ref_cursor(opts.tracking_ref, &sync.git_to, &tracking_commit_id)?;
+
+    let mut report = PullReport {
+        fetched: opts.fetch,
+        tracking_ref: opts.tracking_ref.to_string(),
+        target_ref: opts.target_ref.to_string(),
+        sync,
+        tracking_commit_id: tracking_commit_id.clone(),
+        merged: false,
+        outcome: PullOutcome::Conflicted,
+        merge_commit: None,
+        conflicts: Vec::new(),
+        cas_retries: 0,
+    };
+    loop {
+        match merge_tracking_once(store, adapter, opts, &tracking_commit_id, &mut report) {
+            Err(GitBridgeError::Store(StoreError::CasFailed { .. }))
+                if report.cas_retries < opts.max_cas_retries =>
+            {
+                report.cas_retries += 1;
+            }
+            other => return other.map(|()| report),
+        }
+    }
+}
+
+/// One merge attempt of [`pull_from_git`] against the current HEAD of `target_ref`.
+fn merge_tracking_once(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    opts: &PullOptions<'_>,
+    tracking: &CommitId,
+    report: &mut PullReport,
+) -> Result<(), GitBridgeError> {
+    let Ok(head) = store.get_ref(opts.target_ref) else {
+        store.cas_ref(opts.target_ref, None, tracking.clone())?;
+        report.merged = true;
+        report.outcome = PullOutcome::FastForward;
+        report.merge_commit = Some(store.get_commit(tracking)?);
+        return Ok(());
+    };
+    if head == *tracking || store.ancestors(&head)?.contains(tracking) {
+        report.merged = true;
+        report.outcome = PullOutcome::UpToDate;
+        return Ok(());
+    }
+    if store.ancestors(tracking)?.contains(&head) {
+        store.cas_ref(opts.target_ref, Some(&head), tracking.clone())?;
+        report.merged = true;
+        report.outcome = PullOutcome::FastForward;
+        report.merge_commit = Some(store.get_commit(tracking)?);
+        return Ok(());
+    }
+    match MergeEngine::merge_into_ref(
+        store,
+        adapter,
+        std::slice::from_ref(tracking),
+        opts.target_ref,
+        opts.agent,
+    )? {
+        Ok(commit) => {
+            report.merged = true;
+            report.outcome = PullOutcome::Merged;
+            report.merge_commit = Some(commit);
+        }
+        Err(conflicts) => {
+            report.outcome = PullOutcome::Conflicted;
+            report.conflicts = conflicts;
+        }
+    }
+    Ok(())
 }
