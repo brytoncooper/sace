@@ -30,6 +30,7 @@ jobs:
     outputs:
       proofs: ${{ steps.filter.outputs.proofs }}
       models: ${{ steps.filter.outputs.models }}
+      quint_models: ${{ steps.filter.outputs.quint_models }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,12 +42,49 @@ jobs:
             # push to main / manual dispatch: always verify everything.
             echo "proofs=true" >> "$GITHUB_OUTPUT"
             echo "models=true" >> "$GITHUB_OUTPUT"
+            echo "quint_models=all" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
           has() { grep -qE "$1" <<<"$changed" && echo true || echo false; }
-          echo "proofs=$(has '^(proofs/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
-          echo "models=$(has '^(models/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
+          proofs=$(has '^(proofs/|\.github/workflows/)')
+          models=$(has '^(models/|\.github/workflows/)')
+          echo "proofs=$proofs" >> "$GITHUB_OUTPUT"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+          if [[ "$models" != "true" ]]; then
+            echo "quint_models=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qE '^(\.github/workflows/|models/package(-lock)?\.json)' <<<"$changed"; then
+            echo "quint_models=all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # PR touched models/*.qnt: run only the changed models (push to main runs all).
+          qnt_models=$(CHANGED="$changed" python3 - <<'PY'
+          import os, re
+          changed = [l.strip() for l in os.environ["CHANGED"].splitlines() if l.strip()]
+          qnts = [c for c in changed if c.startswith("models/") and c.endswith(".qnt") and "/parked/" not in c]
+          if not qnts:
+              print("all")
+              raise SystemExit(0)
+          txt = open("models/check.sh").read()
+          fn_to_arg = {fn: arg for arg, fn in re.findall(r'^\s+([a-z0-9_]+)\)\s+(check_[a-z0-9_]+)\s*;;', txt, re.M)}
+          file_to_arg = {}
+          for m in re.finditer(r'^(check_[a-z0-9_]+)\(\)\s*\{(.*?)\n\}', txt, re.M | re.S):
+              fn, body = m.group(1), m.group(2)
+              fm = re.search(r'local f=([a-z0-9_]+\.qnt)', body)
+              if fm and fn in fn_to_arg:
+                  file_to_arg[f"models/{fm.group(1)}"] = fn_to_arg[fn]
+          mapped = []
+          for q in qnts:
+              if q not in file_to_arg:
+                  print("all")
+                  raise SystemExit(0)
+              mapped.append(file_to_arg[q])
+          print(" ".join(dict.fromkeys(mapped)))
+          PY
+          )
+          echo "quint_models=${qnt_models:-all}" >> "$GITHUB_OUTPUT"
 
   # Fast static checks + doctests (runs in parallel with rust-build).
   rust-lint:
@@ -113,15 +151,44 @@ jobs:
           name: rust-nextest-archive
           path: /tmp
       - uses: taiki-e/install-action@nextest
-      # The E2E suites spawn adapters/ts/dist/index.js and node_modules' tsgo.
+      # The E2E suites spawn adapters/{ts,sfc,quint}/dist/index.js; pre-building avoids
+      # cross-process npm ci races under cargo-nextest.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: adapters/ts/package-lock.json
+          cache-dependency-path: |
+            adapters/ts/package-lock.json
+            adapters/sfc/package-lock.json
+            adapters/quint/package-lock.json
       - name: Build TS adapter
         working-directory: adapters/ts
         run: npm ci --no-audit --no-fund && npm run build
+      - name: Build SFC adapter
+        working-directory: adapters/sfc
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Build Quint adapter
+        working-directory: adapters/quint
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Cache Quint rust-evaluator for quint_adapter_e2e
+        id: quint-eval-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-eval-v1-${{ runner.os }}-${{ hashFiles('adapters/quint/package-lock.json') }}
+      - name: Pre-fetch Quint rust-evaluator (avoids GitHub API rate limit in quint_adapter_e2e)
+        if: steps.quint-eval-cache.outputs.cache-hit != 'true'
+        working-directory: adapters/quint
+        run: |
+          set -euo pipefail
+          ver=$(node -e "console.log(require('./node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION)")
+          eval_dir="$HOME/.quint/rust-evaluator-${ver}"
+          if [ ! -x "$eval_dir/quint_evaluator" ]; then
+            mkdir -p "$eval_dir"
+            url="https://github.com/quint-co/quint/releases/download/evaluator/${ver}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+            curl -fsSL --retry 5 --retry-all-errors "$url" | tar -xz -C "$eval_dir"
+            chmod +x "$eval_dir/quint_evaluator"
+          fi
       - name: Install pytest for Python E2E tests
         run: python3 -m pip install --quiet pytest
       - name: Run test shard ${{ matrix.shard }}/6
@@ -289,7 +356,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.quint
-          key: quint-v2-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
+          key: quint-v3-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
       - name: npm ci
         if: steps.quint-cache.outputs.cache-hit != 'true'
         working-directory: models
@@ -298,10 +365,23 @@ jobs:
         if: steps.quint-cache.outputs.cache-hit != 'true'
         working-directory: models
         run: |
+          set -euo pipefail
+          # Pre-fetch rust-evaluator directly via curl to avoid @informalsystems/quint's
+          # flaky api.github.com redirect (QNT516 jwt:expired).
+          ver=$(node -e "console.log(require('./node_modules/@informalsystems/quint/dist/src/rust/binaryManager.js').QUINT_EVALUATOR_VERSION)")
+          eval_dir="$HOME/.quint/rust-evaluator-${ver}"
+          if [ ! -x "$eval_dir/quint_evaluator" ]; then
+            mkdir -p "$eval_dir"
+            url="https://github.com/quint-co/quint/releases/download/evaluator/${ver}/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+            curl -fsSL --retry 5 --retry-all-errors "$url" | tar -xz -C "$eval_dir"
+            chmod +x "$eval_dir/quint_evaluator"
+          fi
           npx quint verify gc.qnt --main real --invariants noDanglingRef --backend tlc
           npx quint run gc.qnt --main real --invariant noDanglingRef --max-samples 10 --max-steps 5
 
-  # Fan out all Quint formal models dynamically across 8 parallel runners.
+  # Fan out Quint formal models dynamically across 12 parallel runners (1-2 models per runner;
+  # models run sequentially within each runner because Apalache binds localhost:8822).
+  # PRs run only changed models; pushes to main run all models.
   quint-shard:
     needs: [changes, quint-prep]
     if: needs.changes.outputs.models == 'true'
@@ -310,7 +390,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@v4
       # `quint verify --backend tlc` runs TLC on the JVM.
@@ -327,27 +407,41 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.quint
-          key: quint-v2-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
-      - name: npm ci
-        working-directory: models
-        run: npm ci --no-audit --no-fund
-      - name: Quint model checking (shard ${{ matrix.shard }}/8)
+          key: quint-v3-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
+      - name: Select models for shard ${{ matrix.shard }}/12
+        id: select
+        env:
+          QUINT_MODELS: ${{ needs.changes.outputs.quint_models }}
         run: |
           set -euo pipefail
           models=$(python3 - <<'PY'
-          import re
-          txt = open("models/check.sh").read()
-          fn_to_arg = {fn: arg for arg, fn in re.findall(r'^\s+([a-z0-9_]+)\)\s+(check_[a-z0-9_]+)\s*;;', txt, re.M)}
-          m = re.search(r'^\s+all\)\s+(.+?)\s*;;', txt, re.M)
-          assert m, "failed to parse all) from models/check.sh"
-          fns = re.findall(r'check_[a-z0-9_]+', m.group(1))
-          selected = [fn_to_arg[f] for i, f in enumerate(fns) if i % 8 == ${{ matrix.shard }}]
+          import os, re
+          requested = os.environ.get("QUINT_MODELS", "all").strip()
+          if requested == "all" or not requested:
+              txt = open("models/check.sh").read()
+              fn_to_arg = {fn: arg for arg, fn in re.findall(r'^\s+([a-z0-9_]+)\)\s+(check_[a-z0-9_]+)\s*;;', txt, re.M)}
+              m = re.search(r'^\s+all\)\s+(.+?)\s*;;', txt, re.M)
+              assert m, "failed to parse all) from models/check.sh"
+              fns = re.findall(r'check_[a-z0-9_]+', m.group(1))
+              pool = [fn_to_arg[f] for f in fns]
+          else:
+              pool = requested.split()
+          selected = [m for i, m in enumerate(pool) if i % 12 == ${{ matrix.shard }}]
           print(" ".join(selected))
           PY
           )
-          echo "Shard ${{ matrix.shard }}/8 models: ${models:-<none>}"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+          echo "Shard ${{ matrix.shard }}/12 models: ${models:-<none>}"
+      - name: npm ci
+        if: steps.select.outputs.models != ''
+        working-directory: models
+        run: npm ci --no-audit --no-fund
+      - name: Quint model checking (shard ${{ matrix.shard }}/12)
+        if: steps.select.outputs.models != ''
+        run: |
+          set -euo pipefail
           rc=0
-          for m in $models; do
+          for m in ${{ steps.select.outputs.models }}; do
             ./models/check.sh "$m" || rc=1
           done
           if [ "$rc" -ne 0 ]; then
