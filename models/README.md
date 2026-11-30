@@ -33,6 +33,7 @@ npm install
 | `fidelity_and_fast_slice.qnt` | Minimal-slice `validate_scoped` equivalence, lossless order-preserving projection (`sys.path` / `mod` order / JSDoc), `tests/` crate-name & out-of-line `#[cfg(test)]` edges, deleted-file routing + hashed manifest cache, sound baseline-delta `TS2307`, empty-tx guard | 55/55 (14 planted bugs) |
 | `network_tx_server.qnt` | Networked tx server: lease-backed txs + reaper pin reclamation, exactly-once idempotent retries, lock-free Phase 1 + Phase 2 CAS (`tx.deps U impacted U deps(impacted)`), failed-commit tx survival, staged-read overlay isolation | 43/43 (12 planted bugs) |
 | `delta_and_readpool.qnt` | O(k) VM delta bundles (snapshot/tx equivalence, atomic symlink/path/hard-link safe apply, tx-owner ACL) + SQLite WAL ReadPool (single-snapshot pinned reads, strict lock-order deadlock freedom) | 41/41 (9 planted bugs) |
+| `dynamic_repo_onboard.qnt` | Dynamic `POST /v1/repos` onboarding: atomic `registry.json` (tmp + fsync + rename) + live-reload coherence, concurrent `Importing -> Ready \| Failed` never rebuilding/evicting open handles under active txs/leases, fail-closed rollback (nothing half-imported routed or persisted), 409 duplicate `repo_id` (incl. in-flight), `Admin`-only RBAC | 26/26 (8 planted bugs) |
 | `parked/green.qnt` | Parked reference model for optional CI `green` ref auto-revert policy | Parked |
 
 ## Modeling Discipline

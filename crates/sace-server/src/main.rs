@@ -1,7 +1,7 @@
 //! `sace-server` CLI binary (`serve`, `token`, `repo`, `proxy`, `apply-delta`).
 
 use sace_server::auth::{Role, TokenStore};
-use sace_server::registry::{RegistryConfig, RepoRegistry};
+use sace_server::registry::{RegistryConfig, RepoRegistry, parse_adapter_specs};
 use sace_server::tls::{TlsConfig, load_server_config, serve_http, serve_https};
 use sace_server::{AppState, ServerConfig, build_router, metrics};
 use serde_json::json;
@@ -436,11 +436,8 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
                     std::fs::canonicalize(r).map_err(|e| CliError(format!("--root `{r}`: {e}")))
                 })
                 .transpose()?;
-            let adapters = args
-                .all("adapter")
-                .iter()
-                .map(|spec| parse_adapter(spec))
-                .collect::<Result<Vec<_>, _>>()?;
+            // Same parser as `POST /v1/repos` `adapters`: the two can never drift.
+            let adapters = parse_adapter_specs(&args.all("adapter"))?;
             let (entry, commit_id) = if args.flag("import") {
                 let Some(root) = root else {
                     return err("repo register --import requires --root <path>");
@@ -566,22 +563,6 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
         registry_config,
         Arc::new(sace_mcp::SystemClock),
     )?)
-}
-
-/// `--adapter lang=program[,arg...]` (same syntax as `sace-mcp --adapter`).
-fn parse_adapter(spec: &str) -> Result<(String, Vec<String>), CliError> {
-    let (language, command) = spec.split_once('=').ok_or_else(|| {
-        CliError(format!(
-            "--adapter `{spec}`: expected lang=program[,arg...]"
-        ))
-    })?;
-    let argv: Vec<String> = command.split(',').map(str::to_string).collect();
-    if language.trim().is_empty() || argv.first().is_none_or(String::is_empty) {
-        return err(format!(
-            "--adapter `{spec}`: expected lang=program[,arg...]"
-        ));
-    }
-    Ok((language.trim().to_string(), argv))
 }
 
 #[cfg(test)]

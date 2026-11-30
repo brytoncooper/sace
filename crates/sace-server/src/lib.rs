@@ -110,6 +110,8 @@ pub struct AppState {
     pub events: Arc<events::EventHub>,
     /// Injected clock (the registry's): request-duration metrics, never the wall clock directly.
     pub clock: Arc<dyn sace_engine::Clock>,
+    /// Status of `POST /v1/repos` initial imports (`GET /v1/repos/{repo}/import-status`).
+    pub imports: Arc<repo_backend::ImportTracker>,
 }
 
 impl AppState {
@@ -125,6 +127,9 @@ impl AppState {
             config: Arc::new(config),
             events: Arc::clone(registry.event_hub()),
             clock: Arc::clone(registry.clock()),
+            imports: Arc::new(repo_backend::ImportTracker::new(Arc::clone(
+                registry.clock(),
+            ))),
             auth,
             registry,
             metrics,

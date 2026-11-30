@@ -2184,3 +2184,281 @@ async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
         too_deep.text()
     );
 }
+
+/// `POST /v1/repos` over real HTTPS as `token`.
+async fn post_repo(server: &TestServer, token: &str, body: &Value) -> HttpResponse {
+    server
+        .client
+        .request(Method::POST, "/v1/repos", Some(token), &[], Some(body))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_restart() {
+    let server = boot_server("onboard", &["repo-a"]).await;
+    let admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let admin_other_repo = server.token("ops-a", auth::Role::Admin, &["repo-a"]);
+    let committer = server.token("vm-onboard", auth::Role::Commit, &["*"]);
+    let reader = server.token("viewer", auth::Role::Read, &["*"]);
+
+    // A polyglot repo: Python (stdio sidecar) + Markdown + TOML config + SQL (builtins).
+    let root = server.dir.join("src").join("poly");
+    write_fixture_repo(&root);
+    std::fs::write(
+        root.join("README.md"),
+        "# Poly\n\nOnboarded over HTTPS.\n\n## Usage\n\nRun `total()`.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("settings.toml"),
+        "[server]\nport = 8080\nhost = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("schema.sql"),
+        "CREATE TABLE orders (\n    id INTEGER PRIMARY KEY,\n    total INTEGER NOT NULL\n);\n",
+    )
+    .unwrap();
+    let canonical_root = std::fs::canonicalize(&root).unwrap();
+    let (py_lang, py_argv) = python_adapters().remove(0);
+    let specs = vec![
+        "markdown=builtin".to_string(),
+        "config=builtin".to_string(),
+        "sql=builtin".to_string(),
+        format!("{py_lang}={}", py_argv.join(",")),
+    ];
+    let onboard = json!({
+        "repo_id": "poly",
+        "repo_root": root,
+        "adapters": specs,
+        "import": true,
+    });
+    let registry_json = server.dir.join("data").join("registry.json");
+    let not_registered = |why: &str| {
+        let on_disk = std::fs::read_to_string(&registry_json).unwrap_or_default();
+        assert!(!on_disk.contains("\"poly\""), "{why}: {on_disk}");
+    };
+
+    // RBAC: only an Admin token whose scope covers the new repo_id may onboard it.
+    for (token, why) in [
+        (&committer, "commit role"),
+        (&reader, "read role"),
+        (&admin_other_repo, "admin scoped to another repo"),
+    ] {
+        let denied = post_repo(&server, token, &onboard).await;
+        assert_eq!(
+            denied.status,
+            StatusCode::FORBIDDEN,
+            "{why}: {}",
+            denied.text()
+        );
+        assert_eq!(denied.json()["error"]["code"], json!("forbidden"), "{why}");
+    }
+    let anonymous = server
+        .client
+        .request(Method::POST, "/v1/repos", None, &[], Some(&onboard))
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    not_registered("after refused onboarding");
+
+    // Malformed adapter specs (and `import` without a root) are 400 before anything is touched.
+    for (adapters, import, why) in [
+        (json!(["markdown"]), json!(true), "missing `=`"),
+        (json!(["=builtin"]), json!(true), "empty language"),
+        (json!(["python="]), json!(true), "empty command"),
+        (json!(["go=[not json"]), json!(true), "bad JSON argv"),
+        (
+            json!(["sql=builtin", "sql=builtin"]),
+            json!(true),
+            "duplicate language",
+        ),
+        (json!("sql=builtin"), json!(true), "adapters not an array"),
+        (
+            json!([{ "sql": "builtin" }]),
+            json!(true),
+            "spec not a string",
+        ),
+        (json!(["sql=builtin"]), json!("yes"), "import not a bool"),
+    ] {
+        let bad = json!({
+            "repo_id": "poly", "repo_root": root, "adapters": adapters, "import": import,
+        });
+        let resp = post_repo(&server, &admin, &bad).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{why}: {}",
+            resp.text()
+        );
+        assert_eq!(resp.json()["error"]["code"], json!("bad_request"), "{why}");
+    }
+    let rootless = post_repo(
+        &server,
+        &admin,
+        &json!({ "repo_id": "poly", "adapters": ["sql=builtin"], "import": true }),
+    )
+    .await;
+    assert_eq!(
+        rootless.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rootless.text()
+    );
+    // A well-formed route the server cannot run fails the import (422) and is rolled back.
+    let unrunnable = post_repo(
+        &server,
+        &admin,
+        &json!({
+            "repo_id": "poly", "repo_root": root, "adapters": ["klingon=builtin"], "import": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        unrunnable.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        unrunnable.text()
+    );
+    not_registered("after malformed or failed onboarding");
+    let unknown = server.client.get("/v1/repos/poly/head", Some(&admin)).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text());
+
+    // Onboard: register + persist adapters + initial import, answered once `main` exists.
+    let created = post_repo(&server, &admin, &onboard).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let created = created.json();
+    assert_eq!(created["repo_id"], json!("poly"), "{created}");
+    assert_eq!(created["imported"], json!(true), "{created}");
+    let root_commit = created["commit_id"].as_str().unwrap().to_string();
+    assert!(created["containers"].as_u64().unwrap() >= 5, "{created}");
+    assert!(
+        created["symbols"].as_u64().unwrap() > FIXTURE_SYMBOLS as u64,
+        "{created}"
+    );
+    let status = server
+        .client
+        .get("/v1/repos/poly/import-status", Some(&reader))
+        .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.text());
+    assert_eq!(
+        status.json()["import"]["state"],
+        json!("succeeded"),
+        "{}",
+        status.text()
+    );
+
+    // The adapter specs are persisted in registry.json (and survive a fresh registry open).
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&registry_json).unwrap()).unwrap();
+    let persisted = on_disk["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo_id"] == json!("poly"))
+        .unwrap_or_else(|| panic!("poly missing from registry.json: {on_disk}"))
+        .clone();
+    let expected_adapters: Vec<(String, Vec<String>)> = vec![
+        ("markdown".to_string(), vec!["builtin".to_string()]),
+        ("config".to_string(), vec!["builtin".to_string()]),
+        ("sql".to_string(), vec!["builtin".to_string()]),
+        (py_lang.clone(), py_argv.clone()),
+    ];
+    assert_eq!(persisted["adapters"], json!(expected_adapters), "{on_disk}");
+    assert_eq!(persisted["repo_root"], json!(canonical_root), "{on_disk}");
+    let reopened = registry::RepoRegistry::open_at(server.dir.join("data")).unwrap();
+    assert_eq!(
+        reopened.get_entry("poly").unwrap().adapters,
+        expected_adapters
+    );
+    drop(reopened);
+
+    // A duplicate repo_id is 409 (with or without import, any ASCII case) and changes nothing.
+    let dup = post_repo(&server, &admin, &onboard).await;
+    assert_eq!(dup.status, StatusCode::CONFLICT, "{}", dup.text());
+    assert_eq!(dup.json()["error"]["code"], json!("conflict"));
+    for plain in [json!({ "repo_id": "poly" }), json!({ "repo_id": "POLY" })] {
+        let resp = post_repo(&server, &admin, &plain).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::CONFLICT,
+            "{plain}: {}",
+            resp.text()
+        );
+    }
+
+    // ZERO restart: the same running server serves Streamable HTTP MCP on the new repo.
+    let mcp = server.mcp("poly", &committer).await;
+    assert_eq!(head_commit(&mcp).await, root_commit);
+    let containers = mcp.ok("list_containers", json!({})).await;
+    let paths: BTreeSet<String> = containers["containers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("list_containers: {containers}"))
+        .iter()
+        .map(|c| c["path"].as_str().unwrap().to_string())
+        .collect();
+    for path in [
+        "app.py",
+        "util.py",
+        "README.md",
+        "settings.toml",
+        "schema.sql",
+    ] {
+        assert!(paths.contains(path), "{path} not imported: {paths:?}");
+    }
+    let found = mcp
+        .ok(
+            "search_symbols",
+            json!({ "query": "sym_07", "mode": "exact" }),
+        )
+        .await;
+    let hit = &found["matches"][0];
+    assert_eq!(hit["path"], json!("app.py"), "{found}");
+    let sym_07 = hit["symbol_id"].as_str().unwrap().to_string();
+    let sql = mcp
+        .ok(
+            "search_symbols",
+            json!({ "query": "orders", "mode": "exact", "path_prefix": "schema.sql" }),
+        )
+        .await;
+    assert!(
+        !sql["matches"].as_array().unwrap().is_empty(),
+        "SQL builtin indexed nothing: {sql}"
+    );
+
+    // begin_tx -> write_symbol -> commit lands on the freshly onboarded repo.
+    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": sym_07, "body": sym_body(7, 700) }),
+    )
+    .await;
+    let commit_result = mcp
+        .ok(
+            "commit",
+            json!({ "tx_id": tx_id, "message": "first edit after HTTPS onboarding" }),
+        )
+        .await;
+    let new_head = head_commit(&mcp).await;
+    assert_ne!(new_head, root_commit, "{commit_result}");
+    let read = mcp.ok("read_symbol", json!({ "symbol_id": sym_07 })).await;
+    assert!(
+        read["symbol"]["body"].as_str().unwrap().contains("700"),
+        "{read}"
+    );
+    let log = log_commits(&mcp).await;
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0]["agent_id"], json!("vm-onboard"), "{log:?}");
+    assert_eq!(
+        log[1]["agent_id"],
+        json!("ops"),
+        "import authored by the admin: {log:?}"
+    );
+
+    // The REST listing shows the new repo; the pre-existing repo is unaffected.
+    let listed = server.client.get("/v1/repos", Some(&admin)).await.json();
+    assert_eq!(listed["count"], json!(2), "{listed}");
+    let repo_a = server
+        .client
+        .get("/v1/repos/repo-a/head", Some(&reader))
+        .await;
+    assert_eq!(repo_a.status, StatusCode::OK, "{}", repo_a.text());
+}
