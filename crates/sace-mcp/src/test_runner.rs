@@ -1119,6 +1119,8 @@ fn kill_group_args(pid: u32) -> [String; 4] {
 }
 
 /// Kill the child's whole process group (it is its own group leader), then the child itself.
+/// Windows has no process groups here: a still-running child's tree is ended with
+/// `taskkill /T /F`, so a timed-out `cargo` never leaves its `rustc` / test grandchildren behind.
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -1128,6 +1130,18 @@ fn kill_tree(child: &mut Child) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+    #[cfg(windows)]
+    {
+        // An exited child's tree can no longer be walked from its pid; skip the spawn then.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     let _ = child.kill();
 }
@@ -2429,6 +2443,65 @@ mod tests {
         );
         let pid = std::fs::read_to_string(&pid_file)
             .unwrap()
+            .trim()
+            .to_string();
+        assert!(!pid.is_empty());
+        let mut alive = pid_alive(&pid);
+        for _ in 0..100 {
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            alive = pid_alive(&pid);
+        }
+        assert!(!alive, "grandchild {pid} survived the run_tests timeout");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_kill_tests {
+    use super::{ScratchDir, TestRunSpec, spawn_and_wait};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    /// `true` while `pid` is listed by `tasklist`.
+    fn pid_alive(pid: &str) -> bool {
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_tree_including_grandchildren() {
+        let dir = ScratchDir::create().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        // `ping` is a grandchild that inherits the child's stdio pipes, like the Unix test's
+        // background `sleep`.
+        let script = format!(
+            "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' \
+             -PassThru -NoNewWindow; Set-Content -LiteralPath '{}' -Value $p.Id; \
+             Wait-Process -Id $p.Id",
+            pid_file.display()
+        );
+        let spec = TestRunSpec {
+            command: "powershell".to_string(),
+            args: vec!["-NoProfile".to_string(), "-Command".to_string(), script],
+            timeout_ms: 8_000,
+            max_output_bytes: 4096,
+            env: Vec::new(),
+        };
+        let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
+        assert!(outcome.timed_out, "{}", outcome.stderr);
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, None);
+        assert!(
+            !outcome.truncated,
+            "readers hit EOF only once every holder of the pipes (the grandchild) is dead"
+        );
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("the grandchild started before the timeout")
             .trim()
             .to_string();
         assert!(!pid.is_empty());
