@@ -97,6 +97,7 @@ const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", ".mypy_cache", ".ruff_cache"
 /// Files marking a package / project root: source dirs of a package holding a projected file
 /// are mirrored, other packages are symlinked whole.
 const PACKAGE_MANIFESTS: &[&str] = &[
+    "Package.swift",
     "package.json",
     "tsconfig.json",
     "deno.json",
@@ -548,6 +549,7 @@ pub fn prepare_tests(
     target: RunTarget,
     spec: TestRunSpec,
 ) -> Result<PreparedTestRun, String> {
+    let spec = with_local_quint(spec, repo_root);
     if spec.command.trim().is_empty() {
         return Err("run_tests requires a non-empty `command`".into());
     }
@@ -1306,7 +1308,7 @@ fn spawn_and_wait(
         ws,
         child_path_var(spec).as_deref(),
     );
-    cmd.args(&spec.args)
+    cmd.args(child_args(spec, repo_root))
         .current_dir(ws)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1360,6 +1362,11 @@ fn spawn_and_wait(
         WrapperAction::Remove => {
             cmd.env_remove("RUSTC_WRAPPER");
         }
+    }
+    // Go's GOPATH / module cache / build cache: inherited locations are kept, but never one
+    // inside repo_root (redirected to a per-repo dir outside it).
+    for (key, dir) in go_env_overrides(spec, repo_root, &|k| std::env::var_os(k)) {
+        cmd.env(key, dir);
     }
     #[cfg(unix)]
     {
@@ -1494,6 +1501,141 @@ pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf
         .map(|(_, v)| PathBuf::from(v))
         .filter(|dir| target_dir_outside_repo(dir, repo_root))
         .unwrap_or_else(|| isolated_cargo_target_dir(repo_root))
+}
+
+/// The arguments a `run_tests` child of `spec` runs with: `spec.args`, except that a `SwiftPM`
+/// build (`swift build` / `swift test` / `swift run`, or `swift-build` / `swift-test` /
+/// `swift-run`) without the caller's own `--scratch-path` / `--build-path` gets
+/// `--scratch-path <`[`isolated_swift_scratch_dir`]`>` right after its subcommand, so it never
+/// reads or writes `repo_root`'s `.build/` (which the sandbox omits, see [`BUILD_OUTPUT_DIRS`]).
+fn child_args(spec: &TestRunSpec, repo_root: Option<&Path>) -> Vec<String> {
+    let mut args = spec.args.clone();
+    let at = match exe_name(&spec.command) {
+        "swift"
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "build" | "test" | "run")) =>
+        {
+            1
+        }
+        "swift-build" | "swift-test" | "swift-run" => 0,
+        _ => return args,
+    };
+    let explicit = args.iter().any(|a| {
+        matches!(a.as_str(), "--scratch-path" | "--build-path")
+            || a.starts_with("--scratch-path=")
+            || a.starts_with("--build-path=")
+    });
+    if explicit {
+        return args;
+    }
+    let package = (0..args.len())
+        .find_map(|i| flag_value(&args, i, &["--package-path"]))
+        .map_or("", |(path, _)| path);
+    let dir = isolated_swift_scratch_dir(repo_root, package);
+    args.insert(at, dir.to_string_lossy().into_owned());
+    args.insert(at, "--scratch-path".to_string());
+    args
+}
+
+/// Persistent per-repo, per-package, per-process `SwiftPM` scratch directory (the `.build/`
+/// replacement, `--scratch-path`) every `run_tests` `swift build` / `swift test` / `swift run`
+/// builds into: under the system temp dir, never inside `repo_root` (nor the ephemeral workspace,
+/// so repeated runs stay incremental) and scoped like [`isolated_cargo_target_dir`] by repo and
+/// PID, plus the `--package-path` it builds (`""`: the workspace root).
+#[must_use]
+pub fn isolated_swift_scratch_dir(repo_root: Option<&Path>, package_path: &str) -> PathBuf {
+    let repo = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(format!("{repo}\0{package_path}").as_bytes());
+    std::env::temp_dir().join("sace-test-swift").join(format!(
+        "{}-p{}",
+        &hash[..16],
+        std::process::id()
+    ))
+}
+
+/// Go's writable directories (`GOPATH` incl. `pkg/mod`, the module cache, the build cache).
+const GO_CACHE_VARS: [&str; 3] = ["GOPATH", "GOMODCACHE", "GOCACHE"];
+
+/// Persistent per-repo directory a `run_tests` child uses for Go variable `key` (one of
+/// [`GO_CACHE_VARS`]) when the inherited location lies inside `repo_root`: under the system temp
+/// dir, shared across processes (Go's caches are safe for concurrent use), so repeated runs stay
+/// incremental and no `go` command ever writes into the real repository.
+#[must_use]
+pub fn isolated_go_dir(repo_root: Option<&Path>, key: &str) -> PathBuf {
+    let repo = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(repo.as_bytes());
+    std::env::temp_dir()
+        .join("sace-test-go")
+        .join(&hash[..16])
+        .join(key.to_ascii_lowercase())
+}
+
+/// Whether `path` lies inside `root`: lexically, or after resolving symlinks of its nearest
+/// existing ancestor. A relative path counts as inside (it would resolve against the sandbox,
+/// whose untouched directories are symlinks into `root`).
+fn path_inside(path: &Path, root: &Path) -> bool {
+    if path.is_relative() || path.starts_with(root) {
+        return true;
+    }
+    let Ok(real_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    path.ancestors()
+        .find_map(|a| fs::canonicalize(a).ok())
+        .is_some_and(|real| real.starts_with(&real_root))
+}
+
+/// `GOPATH` / `GOMODCACHE` / `GOCACHE` overrides for a `run_tests` child of `spec` (applied to
+/// EVERY command, since `sh -c`, `make` and scripts spawn `go` too). A variable the spec sets
+/// itself is never touched; an inherited (`inherited`) location OUTSIDE `repo_root` is preserved
+/// as is (no override), so the user's module and build caches stay shared and warm. Only a
+/// location Go would write INSIDE `repo_root` (an explicit value, or the default derived from
+/// `HOME` / `XDG_CACHE_HOME` / `GOPATH` when unset) is redirected to [`isolated_go_dir`].
+fn go_env_overrides(
+    spec: &TestRunSpec,
+    repo_root: Option<&Path>,
+    inherited: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, PathBuf)> {
+    let Some(root) = repo_root else {
+        return Vec::new();
+    };
+    let value = |key: &str| {
+        spec_env_value(spec, key)
+            .map(std::ffi::OsString::from)
+            .or_else(|| inherited(key).filter(|v| !v.is_empty()))
+    };
+    let mut overrides = Vec::new();
+    for key in GO_CACHE_VARS {
+        if spec_env_value(spec, key).is_some() {
+            continue;
+        }
+        let dirs: Vec<PathBuf> = match value(key) {
+            Some(v) if key == "GOCACHE" && v == "off" => Vec::new(),
+            Some(v) => std::env::split_paths(&v).collect(),
+            None => {
+                let default_base = match key {
+                    "GOCACHE" => value("XDG_CACHE_HOME").or_else(|| value("HOME")),
+                    "GOMODCACHE" => value("GOPATH").or_else(|| value("HOME")),
+                    _ => value("HOME"),
+                };
+                default_base
+                    .and_then(|v| std::env::split_paths(&v).next())
+                    .into_iter()
+                    .collect()
+            }
+        };
+        if dirs.iter().any(|d| path_inside(d, root)) {
+            overrides.push((key, isolated_go_dir(Some(root), key)));
+        }
+    }
+    overrides
 }
 
 /// The last non-empty value `spec.env` sets for `key`.
@@ -1652,9 +1794,14 @@ impl ImpactRun {
 /// The test runner `spec` invokes, as a key of
 /// [`sace_engine::ImpactTestPlan::suggested_filters`]: `cargo` (`cargo [+tc] test`), `pytest`
 /// (`pytest`, `py.test`, `python -m pytest`), `node` (`node ... --test`) or `phpunit`
-/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`). `None` for anything else
-/// (`sh -c`, `make`, `cargo nextest`, ...), which then always runs in full.
+/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`) or `go` (`go test ...`). `None`
+/// for anything else (`sh -c`, `make`, `cargo nextest`, `go vet`, ...), which then always runs in
+/// full.
 pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
+    // `quint test <module>.qnt` (direct, or `npx` / `bunx` / `pnpx`): see [`quint_test_call`].
+    if quint_test_call(spec).is_some() {
+        return Some("quint");
+    }
     let base = |p: &str| -> String {
         let file = p.rsplit(['/', '\\']).next().unwrap_or(p);
         file.strip_suffix(".exe").unwrap_or(file).to_string()
@@ -1668,6 +1815,9 @@ pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
         }
         "pytest" | "py.test" => Some("pytest"),
         "phpunit" => Some("phpunit"),
+        "go" => (args.first() == Some(&"test")).then_some("go"),
+        "swift" => (args.first() == Some(&"test")).then_some("swift"),
+        "swift-test" => Some("swift"),
         "node" => args.contains(&"--test").then_some("node"),
         "php" => args
             .first()
@@ -1702,12 +1852,16 @@ pub fn apply_impact_plan(
     }
     let Some(runner) = test_runner_kind(&spec) else {
         let note = full(format!(
-            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit; \
-             with repo_root also vitest, nx, xcodebuild test, gradle test)",
+            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit, \
+             go test, quint test, swift test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
             spec.command
         ));
         return (spec, note);
     };
+    if runner == "quint" {
+        // One input module per `quint test`: narrowed per module, not by the merged filter.
+        return quint_selection(spec, plan);
+    }
     let names: Vec<String> = plan
         .tests
         .iter()
@@ -1727,8 +1881,43 @@ pub fn apply_impact_plan(
             )),
         );
     };
+    // `swift test`: repeated `--filter`s are OR-ed, so appending ours to a caller's own selection
+    // would WIDEN it; the caller's command runs as given.
+    if runner == "swift"
+        && spec.args.iter().any(|a| {
+            matches!(a.as_str(), "--filter" | "-s" | "--specifier") || a.starts_with("--filter=")
+        })
+    {
+        return (
+            spec,
+            full("`swift test` already selects tests with its own `--filter`".to_string()),
+        );
+    }
+    // `go test`: arguments after `-args` go to the test binary, so the `-run` filter goes before
+    // it; a caller's own `-run` is kept (a second one would silently replace it).
+    let go_flags_end = (runner == "go").then(|| {
+        spec.args
+            .iter()
+            .position(|a| a == "-args" || a == "--args")
+            .unwrap_or(spec.args.len())
+    });
+    if let Some(end) = go_flags_end
+        && spec.args.iter().take(end).any(|a| {
+            matches!(a.as_str(), "-run" | "--run")
+                || a.starts_with("-run=")
+                || a.starts_with("--run=")
+        })
+    {
+        return (
+            spec,
+            full("`go test` already selects tests with its own `-run`".to_string()),
+        );
+    }
     let skip = usize::from(runner == "cargo" && spec.args.iter().any(|a| a == "--"));
+    let at = go_flags_end.unwrap_or(spec.args.len());
+    let binary_args = spec.args.split_off(at);
     spec.args.extend(filters.iter().skip(skip).cloned());
+    spec.args.extend(binary_args);
     let note = format!(
         "impacted_only: running {} impacted `{runner}` test filter(s) ({} symbols visited)",
         names.len(),
@@ -1802,6 +1991,158 @@ fn full_run(why: &str) -> ImpactRun {
         tests: None,
         note: Some(format!("impacted_only: ran the FULL command: {why}")),
     }
+}
+
+/// A `quint test` invocation ([`quint_test_call`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuintTestCall {
+    /// Index in `spec.args` of the `test` subcommand (`0` when `quint` is the program itself).
+    test_at: usize,
+    /// The input module: the first `*.qnt` argument after `test` (as written, e.g. `./m.qnt`).
+    file: Option<String>,
+}
+
+/// Whether program / launcher argument `tool` is the Quint CLI: `quint`, a path ending in
+/// `/quint` (`models/node_modules/.bin/quint`), or the npm package `@informalsystems/quint`
+/// (optionally `@<version>`).
+fn is_quint_tool(tool: &str) -> bool {
+    let pkg = tool.strip_prefix("@informalsystems/").unwrap_or(tool);
+    pkg == "quint"
+        || pkg.starts_with("quint@")
+        || (!tool.starts_with('@') && exe_name(tool) == "quint")
+}
+
+/// The `quint test` invocation of `spec`: direct (`quint test ...`, `<dir>/node_modules/.bin/quint
+/// test ...`) or through `npx` / `bunx` / `pnpx` with only `-y` / `--yes` / `--no` /
+/// `--no-install` / `-q` / `--quiet` before the tool. `None` for other subcommands (`verify`,
+/// `run`, `typecheck`) and launcher options this parser does not understand.
+fn quint_test_call(spec: &TestRunSpec) -> Option<QuintTestCall> {
+    let args = &spec.args;
+    let test_at = if is_quint_tool(&spec.command) {
+        0
+    } else if matches!(exe_name(&spec.command), "npx" | "bunx" | "pnpx") {
+        let tool = args.iter().position(|a| !a.starts_with('-'))?;
+        let quiet = args.iter().take(tool).all(|a| {
+            matches!(
+                a.as_str(),
+                "-y" | "--yes" | "--no" | "--no-install" | "-q" | "--quiet"
+            )
+        });
+        (quiet && is_quint_tool(args.get(tool)?)).then_some(tool + 1)?
+    } else {
+        return None;
+    };
+    if args.get(test_at).map(String::as_str) != Some("test") {
+        return None;
+    }
+    let file = args
+        .iter()
+        .skip(test_at + 1)
+        .find(|a| !a.starts_with('-') && has_ext(a, &["qnt"]))
+        .cloned();
+    Some(QuintTestCall { test_at, file })
+}
+
+/// Narrow a `quint test <module>.qnt` command to the impacted `run` definitions of THAT module by
+/// appending an anchored `--match ^(a|b)$`. `quint test` takes ONE input module, so impacted runs
+/// of other modules never narrow it; with none in this module, a caller's own `--match` (a second
+/// one would silently replace it) or no `.qnt` input, the FULL command runs (a sound superset) and
+/// the note says why.
+fn quint_selection(
+    mut spec: TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+) -> (TestRunSpec, ImpactRun) {
+    let Some(call) = quint_test_call(&spec) else {
+        return (spec, full_run("not a `quint test` command"));
+    };
+    if spec
+        .args
+        .iter()
+        .skip(call.test_at + 1)
+        .any(|a| a == "--match" || a.starts_with("--match="))
+    {
+        return (
+            spec,
+            full_run("`quint test` already selects runs with `--match`"),
+        );
+    }
+    let Some(file) = call.file else {
+        return (spec, full_run("`quint test` names no `.qnt` input module"));
+    };
+    let module = file.trim_start_matches("./");
+    let names: BTreeSet<String> = plan
+        .tests
+        .iter()
+        .filter(|t| t.runner == "quint" && t.path == module)
+        .flat_map(|t| t.filters.iter().cloned())
+        .collect();
+    if names.is_empty() {
+        let why = format!(
+            "no impacted `quint` runs in `{module}` ({} impacted test(s) in total, {} symbols visited)",
+            plan.tests.len(),
+            plan.visited_symbols
+        );
+        return (spec, full_run(&why));
+    }
+    spec.args
+        .extend(sace_engine::impact::runner_filter_args("quint", &names));
+    let note = format!(
+        "impacted_only: running {} impacted `quint` run(s) of `{module}` ({} symbols visited)",
+        names.len(),
+        plan.visited_symbols
+    );
+    (
+        spec,
+        ImpactRun {
+            tests: Some(names.into_iter().collect()),
+            note: Some(note),
+        },
+    )
+}
+
+/// `<dir>/node_modules/.bin/quint` (relative to `root`) of the nearest ancestor `dir` of
+/// `module` holding an installed Quint CLI under `root` (`models/commit.qnt` ->
+/// `models/node_modules/.bin/quint`, then `node_modules/.bin/quint`). `None` for absolute or
+/// `..` module paths.
+fn local_quint_bin(root: &Path, module: &str) -> Option<String> {
+    let module = module.trim_start_matches("./");
+    if module.starts_with('/') || module.split('/').any(|s| s == "..") {
+        return None;
+    }
+    Path::new(module).ancestors().skip(1).find_map(|dir| {
+        let bin = dir.join("node_modules").join(".bin").join("quint");
+        if root.join(&bin).is_file() {
+            bin.to_str().map(ToString::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// `run_tests` of a `quint test <module>.qnt` command whose program is a bare `quint` missing
+/// from `PATH`, or an `npx` / `bunx` / `pnpx` launch of it: Quint is normally a `devDependency`
+/// of the models package (`models/node_modules/.bin/quint`), and `npx quint` at the sandbox root
+/// resolves no local install (it would fetch an unrelated registry package). Such a command runs
+/// the module's nearest installed `<dir>/node_modules/.bin/quint` ([`local_quint_bin`]) instead,
+/// with the launcher arguments dropped. The sparse overlay mirrors that `node_modules` as ONE
+/// symlink into `repo_root` (nothing copied, never written), so the relative program resolves
+/// inside the sandbox. Every other command (and any run without `repo_root`) is unchanged.
+fn with_local_quint(mut spec: TestRunSpec, repo_root: Option<&Path>) -> TestRunSpec {
+    let (Some(root), Some(call)) = (repo_root, quint_test_call(&spec)) else {
+        return spec;
+    };
+    let launched = call.test_at > 0;
+    let missing = spec.command == "quint"
+        && !program_resolves("quint", root, child_path_var(&spec).as_deref());
+    if !launched && !missing {
+        return spec;
+    }
+    let Some(bin) = call.file.as_deref().and_then(|f| local_quint_bin(root, f)) else {
+        return spec;
+    };
+    spec.command = bin;
+    spec.args = spec.args.split_off(call.test_at);
+    spec
 }
 
 /// A narrowed `impacted_only` command: its new `args`, the selected test names (files, projects
@@ -4348,5 +4689,813 @@ mod warm_target_and_caps_tests {
         for (name, body) in files {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), body);
         }
+    }
+}
+
+#[cfg(test)]
+mod go_runner_tests {
+    #[cfg(unix)]
+    use super::go_env_overrides;
+    use super::{TestRunSpec, apply_impact_plan, isolated_go_dir, test_runner_kind};
+    use sace_engine::impact::runner_filter_args;
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// A non-fallback plan selecting `(runner, name)` tests, with the engine's own filters.
+    fn plan(tests: &[(&str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 3,
+            ..ImpactTestPlan::default()
+        };
+        let mut by_runner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (runner, name) in tests {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("sym_{name}"),
+                name: (*name).to_string(),
+                kind: "function".to_string(),
+                language: "go".to_string(),
+                container_id: "ctr_math_test".to_string(),
+                path: "pkg/math/add_test.go".to_string(),
+                runner: (*runner).to_string(),
+                filters: vec![(*name).to_string()],
+                depth: 1,
+            });
+            by_runner
+                .entry((*runner).to_string())
+                .or_default()
+                .insert((*name).to_string());
+        }
+        plan.suggested_filters = by_runner
+            .iter()
+            .map(|(r, n)| (r.clone(), runner_filter_args(r, n)))
+            .collect();
+        plan
+    }
+
+    #[test]
+    fn go_test_is_a_recognized_runner_but_other_go_subcommands_are_not() {
+        assert_eq!(
+            test_runner_kind(&spec("go", &["test", "./..."])),
+            Some("go")
+        );
+        assert_eq!(
+            test_runner_kind(&spec("/usr/local/go/bin/go", &["test", "-v", "./pkg/..."])),
+            Some("go")
+        );
+        assert_eq!(test_runner_kind(&spec("go", &["build", "./..."])), None);
+        assert_eq!(test_runner_kind(&spec("go", &["vet", "./..."])), None);
+        assert_eq!(test_runner_kind(&spec("go", &[])), None);
+    }
+
+    #[test]
+    fn impacted_go_tests_append_one_anchored_run_filter() {
+        let p = plan(&[("go", "TestB"), ("go", "TestA"), ("cargo", "rust_only")]);
+        let (narrowed, run) = apply_impact_plan(spec("go", &["test", "./..."]), &p);
+        assert_eq!(narrowed.args, ["test", "./...", "-run", "^(TestA|TestB)$"]);
+        assert_eq!(
+            run.tests,
+            Some(vec!["TestA".to_string(), "TestB".to_string()])
+        );
+        assert!(
+            run.note.unwrap_or_default().contains("impacted `go` test"),
+            "narrowed note"
+        );
+    }
+
+    #[test]
+    fn the_run_filter_goes_before_test_binary_args() {
+        let p = plan(&[("go", "FuzzParse")]);
+        let (narrowed, _) = apply_impact_plan(
+            spec("go", &["test", "./...", "-args", "-run", "binary-flag"]),
+            &p,
+        );
+        assert_eq!(
+            narrowed.args,
+            [
+                "test",
+                "./...",
+                "-run",
+                "^(FuzzParse)$",
+                "-args",
+                "-run",
+                "binary-flag"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_callers_own_run_selection_or_no_go_tests_keeps_the_full_command() {
+        let p = plan(&[("go", "TestA")]);
+        for args in [
+            &["test", "-run", "TestX", "./..."][..],
+            &["test", "-run=TestX", "./..."][..],
+            &["test", "--run=TestX", "./..."][..],
+        ] {
+            let (kept, run) = apply_impact_plan(spec("go", args), &p);
+            assert_eq!(kept.args, args);
+            assert!(run.tests.is_none());
+            assert!(
+                run.note.unwrap_or_default().contains("its own `-run`"),
+                "{args:?}"
+            );
+        }
+        let rust_only = plan(&[("cargo", "rust_only")]);
+        let (kept, run) = apply_impact_plan(spec("go", &["test", "./..."]), &rust_only);
+        assert_eq!(kept.args, ["test", "./..."]);
+        assert!(
+            run.note
+                .unwrap_or_default()
+                .contains("no impacted `go` tests")
+        );
+        let fell_back = ImpactTestPlan {
+            fallback_to_full: true,
+            fallback_reason: Some("touched `go.mod`".to_string()),
+            ..p
+        };
+        let (kept, run) = apply_impact_plan(spec("go", &["test", "./..."]), &fell_back);
+        assert_eq!(kept.args, ["test", "./..."]);
+        assert!(run.note.unwrap_or_default().contains("go.mod"));
+    }
+
+    // The cache tests below use `/`-rooted paths and `:`-separated `GOPATH` lists (Unix only).
+    #[cfg(unix)]
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: BTreeMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), OsString::from(v)))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[cfg(unix)]
+    fn keys(overrides: &[(&'static str, PathBuf)]) -> Vec<&'static str> {
+        overrides.iter().map(|(k, _)| *k).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_caches_outside_repo_root_are_preserved_untouched() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let inherited = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            ("GOPATH", "/nonexistent-sace/home/go"),
+            ("GOMODCACHE", "/nonexistent-sace/home/go/pkg/mod"),
+            ("GOCACHE", "/nonexistent-sace/cache/go-build"),
+        ]);
+        let s = spec("go", &["test", "./..."]);
+        assert!(go_env_overrides(&s, Some(root), &inherited).is_empty());
+        // Unset: Go's HOME-based defaults are outside repo_root too.
+        let home_only = env(&[("HOME", "/nonexistent-sace/home")]);
+        assert!(go_env_overrides(&s, Some(root), &home_only).is_empty());
+        // No repo_root: nothing to protect.
+        let inside = env(&[("GOCACHE", "/nonexistent-sace/repo/.gocache")]);
+        assert!(go_env_overrides(&s, None, &inside).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_caches_inside_repo_root_are_redirected_outside_it() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let s = spec("go", &["test", "./..."]);
+        let inherited = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            (
+                "GOPATH",
+                "/nonexistent-sace/other:/nonexistent-sace/repo/.gopath",
+            ),
+            ("GOMODCACHE", "/nonexistent-sace/home/go/pkg/mod"),
+            ("GOCACHE", "/nonexistent-sace/repo/.cache/go-build"),
+        ]);
+        let out = go_env_overrides(&s, Some(root), &inherited);
+        assert_eq!(keys(&out), ["GOPATH", "GOCACHE"]);
+        for (key, dir) in &out {
+            assert_eq!(dir, &isolated_go_dir(Some(root), key));
+            assert!(!dir.starts_with(root), "{}", dir.display());
+        }
+        // HOME inside repo_root: every unset default would land there.
+        let home_inside = env(&[("HOME", "/nonexistent-sace/repo/home")]);
+        assert_eq!(
+            keys(&go_env_overrides(&s, Some(root), &home_inside)),
+            ["GOPATH", "GOMODCACHE", "GOCACHE"]
+        );
+        // Unset GOMODCACHE follows a GOPATH inside repo_root; relative values count as inside.
+        let gopath_inside = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            ("GOPATH", "/nonexistent-sace/repo/go"),
+            ("GOCACHE", "relative/cache"),
+        ]);
+        assert_eq!(
+            keys(&go_env_overrides(&s, Some(root), &gopath_inside)),
+            ["GOPATH", "GOMODCACHE", "GOCACHE"]
+        );
+        // `GOCACHE=off` names no directory.
+        let off = env(&[("HOME", "/nonexistent-sace/home"), ("GOCACHE", "off")]);
+        assert!(go_env_overrides(&s, Some(root), &off).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_cache_dirs_the_spec_sets_itself_are_never_overridden() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let mut s = spec("go", &["test", "./..."]);
+        s.env = vec![(
+            "GOCACHE".to_string(),
+            "/nonexistent-sace/repo/.gocache".to_string(),
+        )];
+        let inherited = env(&[("HOME", "/nonexistent-sace/home")]);
+        assert!(go_env_overrides(&s, Some(root), &inherited).is_empty());
+    }
+
+    #[test]
+    fn isolated_go_dirs_are_per_repo_and_per_variable() {
+        let a = Path::new("/nonexistent-sace/a");
+        let b = Path::new("/nonexistent-sace/b");
+        assert_ne!(
+            isolated_go_dir(Some(a), "GOCACHE"),
+            isolated_go_dir(Some(b), "GOCACHE")
+        );
+        assert_ne!(
+            isolated_go_dir(Some(a), "GOCACHE"),
+            isolated_go_dir(Some(a), "GOMODCACHE")
+        );
+        assert!(isolated_go_dir(Some(a), "GOPATH").starts_with(std::env::temp_dir()));
+    }
+}
+
+#[cfg(test)]
+mod quint_runner_tests {
+    use super::{
+        Overlay, ScratchDir, TestRunSpec, apply_impact_plan_in, quint_test_call, spawn_and_wait,
+        test_runner_kind, with_local_quint,
+    };
+    use sace_engine::impact::{quint_file_filters, runner_filter_args};
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// A non-fallback plan selecting `(path, runner, name)` tests, with the engine's own filters.
+    fn plan(tests: &[(&str, &str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 5,
+            ..ImpactTestPlan::default()
+        };
+        let mut by_runner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, runner, name) in tests {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("sym_{name}"),
+                name: (*name).to_string(),
+                kind: "run".to_string(),
+                language: "quint".to_string(),
+                container_id: format!("ctr:{path}"),
+                path: (*path).to_string(),
+                runner: (*runner).to_string(),
+                filters: vec![(*name).to_string()],
+                depth: 1,
+            });
+            by_runner
+                .entry((*runner).to_string())
+                .or_default()
+                .insert((*name).to_string());
+        }
+        plan.suggested_filters = by_runner
+            .iter()
+            .map(|(r, n)| (r.clone(), runner_filter_args(r, n)))
+            .collect();
+        plan.suggested_filters
+            .extend(quint_file_filters(&plan.tests));
+        plan
+    }
+
+    fn quint_plan() -> ImpactTestPlan {
+        plan(&[
+            ("models/commit.qnt", "quint", "bTest"),
+            ("models/commit.qnt", "quint", "aTest"),
+            ("models/gc.qnt", "quint", "gcTest"),
+            ("src/lib.rs", "cargo", "rust_only"),
+        ])
+    }
+
+    fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+        let p = root.join(rel);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(p, text)
+    }
+
+    #[test]
+    fn quint_test_invocations_are_recognized_and_other_commands_are_not() {
+        for (cmd, args) in [
+            ("quint", &["test", "models/commit.qnt"][..]),
+            (
+                "models/node_modules/.bin/quint",
+                &["test", "models/commit.qnt"][..],
+            ),
+            ("npx", &["quint", "test", "models/commit.qnt"][..]),
+            (
+                "npx",
+                &[
+                    "-y",
+                    "@informalsystems/quint@0.35.0",
+                    "test",
+                    "models/commit.qnt",
+                ][..],
+            ),
+            (
+                "bunx",
+                &[
+                    "--no-install",
+                    "@informalsystems/quint",
+                    "test",
+                    "--main",
+                    "commit",
+                    "models/commit.qnt",
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                test_runner_kind(&spec(cmd, args)),
+                Some("quint"),
+                "{cmd} {args:?}"
+            );
+        }
+        for (cmd, args) in [
+            ("quint", &["verify", "models/commit.qnt"][..]),
+            ("quint", &["run", "models/commit.qnt"][..]),
+            ("quint", &[][..]),
+            ("npx", &["@other/quint", "test", "x.qnt"][..]),
+            ("npx", &["--package", "quint", "quint", "test", "x.qnt"][..]),
+            ("npx", &["vitest", "run"][..]),
+        ] {
+            assert_eq!(test_runner_kind(&spec(cmd, args)), None, "{cmd} {args:?}");
+        }
+        let call = quint_test_call(&spec(
+            "npx",
+            &[
+                "-y",
+                "quint",
+                "test",
+                "--main",
+                "commit",
+                "./models/commit.qnt",
+            ],
+        ));
+        assert_eq!(
+            call.map(|c| (c.test_at, c.file)),
+            Some((2, Some("./models/commit.qnt".to_string())))
+        );
+    }
+
+    #[test]
+    fn impacted_only_appends_an_anchored_match_for_the_commands_own_module() {
+        let p = quint_plan();
+        let (narrowed, run) =
+            apply_impact_plan_in(spec("quint", &["test", "models/commit.qnt"]), &p, None);
+        assert_eq!(
+            narrowed.args,
+            ["test", "models/commit.qnt", "--match", "^(aTest|bTest)$"]
+        );
+        assert_eq!(
+            run.tests,
+            Some(vec!["aTest".to_string(), "bTest".to_string()])
+        );
+        let note = run.note.unwrap_or_default();
+        assert!(
+            note.contains("2 impacted `quint` run(s) of `models/commit.qnt`"),
+            "{note}"
+        );
+        // `npx`, a `./` prefix and options before the module; never another module's runs.
+        let (narrowed, run) = apply_impact_plan_in(
+            spec(
+                "npx",
+                &["-y", "quint", "test", "--main", "gc", "./models/gc.qnt"],
+            ),
+            &p,
+            None,
+        );
+        assert_eq!(
+            narrowed.args,
+            [
+                "-y",
+                "quint",
+                "test",
+                "--main",
+                "gc",
+                "./models/gc.qnt",
+                "--match",
+                "^(gcTest)$"
+            ]
+        );
+        assert_eq!(run.tests, Some(vec!["gcTest".to_string()]));
+        // Exactly the engine's per-module `quint test <file> --match ..` suggestion.
+        assert_eq!(
+            p.suggested_filters["quint:models/gc.qnt"][2..],
+            narrowed.args[6..]
+        );
+    }
+
+    #[test]
+    fn unprovable_quint_selections_keep_the_full_command() {
+        let p = quint_plan();
+        let cases: [(&[&str], &str); 4] = [
+            (
+                &["test", "models/sync.qnt"],
+                "no impacted `quint` runs in `models/sync.qnt`",
+            ),
+            (
+                &["test", "models/commit.qnt", "--match", "aTest"],
+                "already selects runs with `--match`",
+            ),
+            (
+                &["test", "--match=aTest", "models/commit.qnt"],
+                "already selects runs with `--match`",
+            ),
+            (&["test"], "names no `.qnt` input module"),
+        ];
+        for (args, why) in cases {
+            let (kept, run) = apply_impact_plan_in(spec("quint", args), &p, None);
+            assert_eq!(kept.args, args);
+            assert!(run.tests.is_none(), "{args:?}");
+            let note = run.note.unwrap_or_default();
+            assert!(
+                note.contains("ran the FULL command") && note.contains(why),
+                "{note}"
+            );
+        }
+        let mut fell_back = quint_plan();
+        fell_back.fallback_to_full = true;
+        fell_back.fallback_reason = Some("touched `models/package.json`".to_string());
+        let (kept, run) = apply_impact_plan_in(
+            spec("quint", &["test", "models/commit.qnt"]),
+            &fell_back,
+            None,
+        );
+        assert_eq!(kept.args, ["test", "models/commit.qnt"]);
+        assert!(run.tests.is_none());
+        assert!(run.note.unwrap_or_default().contains("fell back"));
+    }
+
+    /// A fake installed Quint CLI that echoes its arguments.
+    #[cfg(unix)]
+    fn fake_quint(root: &Path, rel: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        put(root, rel, "#!/bin/sh\necho \"quint $*\"\n")?;
+        fs::set_permissions(root.join(rel), fs::Permissions::from_mode(0o755))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_models_node_modules_quint_runs_through_the_sparse_overlay_symlink() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "models/package.json", "{}\n").unwrap();
+        put(root, "models/commit.qnt", "module commit {}\n").unwrap();
+        fake_quint(root, "models/node_modules/.bin/quint").unwrap();
+        let empty_path = ScratchDir::create().unwrap();
+        let no_path = |mut s: TestRunSpec| {
+            s.env
+                .push(("PATH".to_string(), empty_path.path().display().to_string()));
+            s
+        };
+
+        // A bare `quint` missing from PATH, and `npx quint`, run the models package's install.
+        let bare = with_local_quint(
+            no_path(spec("quint", &["test", "models/commit.qnt"])),
+            Some(root),
+        );
+        assert_eq!(bare.command, "models/node_modules/.bin/quint");
+        assert_eq!(bare.args, ["test", "models/commit.qnt"]);
+        let npx = with_local_quint(
+            spec(
+                "npx",
+                &[
+                    "-y",
+                    "@informalsystems/quint",
+                    "test",
+                    "./models/commit.qnt",
+                    "--match",
+                    "^(aTest)$",
+                ],
+            ),
+            Some(root),
+        );
+        assert_eq!(npx.command, "models/node_modules/.bin/quint");
+        assert_eq!(
+            npx.args,
+            ["test", "./models/commit.qnt", "--match", "^(aTest)$"]
+        );
+        // Explicit programs, other subcommands, modules outside any install, escaping paths and
+        // runs without a repo_root are left alone.
+        for kept in [
+            spec(
+                "models/node_modules/.bin/quint",
+                &["test", "models/commit.qnt"],
+            ),
+            no_path(spec("quint", &["verify", "models/commit.qnt"])),
+            no_path(spec("quint", &["test", "specs/other.qnt"])),
+            no_path(spec("quint", &["test", "../outside/x.qnt"])),
+            no_path(spec("quint", &["test", "/abs/x.qnt"])),
+        ] {
+            let out = with_local_quint(kept.clone(), Some(root));
+            assert_eq!((out.command, out.args), (kept.command, kept.args));
+        }
+        let unrooted =
+            with_local_quint(no_path(spec("quint", &["test", "models/commit.qnt"])), None);
+        assert_eq!(unrooted.command, "quint");
+
+        // In the sandbox `models/node_modules` is ONE symlink into repo_root (never copied), and
+        // the rewritten relative program resolves and runs through it.
+        let ws = ScratchDir::create().unwrap();
+        let mut overlay = Overlay::default();
+        let owned: BTreeSet<&str> = ["models/commit.qnt"].into();
+        let touched: BTreeSet<String> = [String::new(), "models".to_string()].into();
+        overlay
+            .walk(root, "", ws.path(), &touched, &owned, &owned)
+            .unwrap();
+        let link = fs::symlink_metadata(ws.path().join("models/node_modules")).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(overlay.linked_dirs, 1);
+        let out = spawn_and_wait(&bare, ws.path(), Some(root)).unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), "quint test models/commit.qnt");
+    }
+}
+
+#[cfg(test)]
+mod swift_runner_tests {
+    use super::{
+        BUILD_OUTPUT_DIRS, PACKAGE_MANIFESTS, TestRunSpec, apply_impact_plan, apply_impact_plan_in,
+        child_args, isolated_swift_scratch_dir, test_runner_kind,
+    };
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// An impact plan selecting the Swift tests `(path, name)` plus one unrelated `node` test,
+    /// with the engine's own `suggested_filters`.
+    fn swift_plan(tests: &[(&str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 5,
+            ..ImpactTestPlan::default()
+        };
+        let mut push = |path: &str, runner: &str, name: &str| {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("s:{path}:{name}"),
+                name: name.to_string(),
+                kind: "method".to_string(),
+                language: runner.to_string(),
+                container_id: format!("c:{path}"),
+                path: path.to_string(),
+                runner: runner.to_string(),
+                filters: vec![name.to_string()],
+                depth: 1,
+            });
+        };
+        for (path, name) in tests {
+            push(path, "swift", name);
+        }
+        push("web/a.test.ts", "node", "adds");
+        for runner in ["swift", "node"] {
+            let names: BTreeSet<String> = plan
+                .tests
+                .iter()
+                .filter(|t| t.runner == runner)
+                .map(|t| t.name.clone())
+                .collect();
+            plan.suggested_filters.insert(
+                runner.to_string(),
+                sace_engine::impact::runner_filter_args(runner, &names),
+            );
+        }
+        plan
+    }
+
+    #[test]
+    fn swift_test_is_a_recognized_runner() {
+        assert_eq!(test_runner_kind(&spec("swift", &["test"])), Some("swift"));
+        assert_eq!(
+            test_runner_kind(&spec("/usr/bin/swift", &["test", "--parallel"])),
+            Some("swift")
+        );
+        assert_eq!(test_runner_kind(&spec("swift-test", &[])), Some("swift"));
+        assert_eq!(test_runner_kind(&spec("swift", &["build"])), None);
+        assert_eq!(test_runner_kind(&spec("swift", &["--version"])), None);
+        assert_eq!(test_runner_kind(&spec("swiftc", &["test"])), None);
+    }
+
+    #[test]
+    fn impacted_only_appends_one_swift_filter_regex() {
+        let plan = swift_plan(&[
+            ("Tests/CoreTests/ParserTests.swift", "ParserTests.testParse"),
+            ("Tests/CoreTests/ParserTests.swift", "parsesEmpty"),
+        ]);
+        let (s, run) = apply_impact_plan(spec("swift", &["test", "--parallel"]), &plan);
+        assert_eq!(
+            s.args,
+            [
+                "test",
+                "--parallel",
+                "--filter",
+                "ParserTests[./]testParse|parsesEmpty"
+            ]
+        );
+        assert_eq!(
+            run.tests,
+            Some(vec![
+                "ParserTests.testParse".to_string(),
+                "parsesEmpty".to_string()
+            ])
+        );
+        let note = run.note.unwrap_or_default();
+        assert!(
+            note.contains("running 2 impacted `swift` test filter(s)"),
+            "{note}"
+        );
+        // `apply_impact_plan_in` routes `swift test` through the same runner filters.
+        let (s, _) = apply_impact_plan_in(spec("swift", &["test"]), &plan, None);
+        assert_eq!(
+            s.args,
+            ["test", "--filter", "ParserTests[./]testParse|parsesEmpty"]
+        );
+    }
+
+    #[test]
+    fn swift_runs_in_full_when_it_cannot_narrow_soundly() {
+        let plan = swift_plan(&[("Tests/CoreTests/ParserTests.swift", "ParserTests.testParse")]);
+        // A caller's own selection: a second `--filter` would OR with it and widen the run.
+        for own in [
+            &["test", "--filter", "Foo"][..],
+            &["test", "--filter=Foo"],
+            &["test", "-s", "Core.Foo/testA"],
+            &["test", "--specifier", "Core.Foo"],
+        ] {
+            let (s, run) = apply_impact_plan(spec("swift", own), &plan);
+            assert_eq!(s.args, own, "{own:?}");
+            assert!(run.tests.is_none());
+            let note = run.note.unwrap_or_default();
+            assert!(note.contains("already selects tests"), "{note}");
+        }
+        // Only non-Swift tests impacted.
+        let only_node = swift_plan(&[]);
+        let (s, run) = apply_impact_plan(spec("swift", &["test"]), &only_node);
+        assert_eq!(s.args, ["test"]);
+        assert!(
+            run.note
+                .unwrap_or_default()
+                .contains("no impacted `swift` tests")
+        );
+        // Unsound selection: the full command.
+        let mut fell_back = plan.clone();
+        fell_back.fallback_to_full = true;
+        fell_back.fallback_reason = Some("touched `Package.swift`".to_string());
+        let (s, run) = apply_impact_plan(spec("swift", &["test"]), &fell_back);
+        assert_eq!(s.args, ["test"]);
+        assert!(run.note.unwrap_or_default().contains("Package.swift"));
+    }
+
+    #[test]
+    fn swiftpm_builds_use_an_isolated_scratch_path_outside_repo_root() {
+        let root = Path::new("/work/repo");
+        let dir = isolated_swift_scratch_dir(Some(root), "");
+        assert!(!dir.starts_with(root), "{}", dir.display());
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert_eq!(dir, isolated_swift_scratch_dir(Some(root), ""));
+        assert_ne!(dir, isolated_swift_scratch_dir(Some(root), "Packages/Core"));
+        assert_ne!(
+            dir,
+            isolated_swift_scratch_dir(Some(Path::new("/other")), "")
+        );
+        let scratch = dir.to_string_lossy().into_owned();
+        for (command, args, want) in [
+            (
+                "swift",
+                &["test"][..],
+                &["test", "--scratch-path", &scratch][..],
+            ),
+            (
+                "swift",
+                &["test", "--filter", "X"],
+                &["test", "--scratch-path", &scratch, "--filter", "X"],
+            ),
+            ("swift", &["build"], &["build", "--scratch-path", &scratch]),
+            (
+                "swift-test",
+                &["--parallel"],
+                &["--scratch-path", &scratch, "--parallel"],
+            ),
+        ] {
+            assert_eq!(
+                child_args(&spec(command, args), Some(root)),
+                want,
+                "{args:?}"
+            );
+        }
+        let pkg = isolated_swift_scratch_dir(Some(root), "Packages/Core");
+        assert_eq!(
+            child_args(
+                &spec("swift", &["test", "--package-path", "Packages/Core"]),
+                Some(root)
+            ),
+            [
+                "test",
+                "--scratch-path",
+                &pkg.to_string_lossy(),
+                "--package-path",
+                "Packages/Core"
+            ]
+        );
+        // The caller's own scratch / build path, non-building subcommands and other tools are
+        // left as given.
+        for (command, args) in [
+            ("swift", &["test", "--scratch-path", "/tmp/b"][..]),
+            ("swift", &["test", "--build-path=/tmp/b"]),
+            ("swift", &["package", "resolve"]),
+            ("swift", &["--version"]),
+            ("cargo", &["test"]),
+            ("sh", &["-c", "swift test"]),
+        ] {
+            assert_eq!(
+                child_args(&spec(command, args), Some(root)),
+                args,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn swift_packages_and_build_dirs_are_known_to_the_sandbox() {
+        assert!(PACKAGE_MANIFESTS.contains(&"Package.swift"));
+        assert!(BUILD_OUTPUT_DIRS.contains(&".build"));
+        assert!(BUILD_OUTPUT_DIRS.contains(&"DerivedData"));
+    }
+
+    /// `.build/` of a touched Swift package (a real dir or a symlink) is never linked into the
+    /// sandbox, so `swift test` can never write `repo_root`'s build products.
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_build_dir_of_a_touched_package_is_left_out_of_the_sandbox() {
+        use super::{Overlay, ScratchDir};
+        use std::fs;
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        for rel in [
+            "Pkg/Package.swift",
+            "Pkg/Sources/Core/Parser.swift",
+            "Pkg/.build/debug/stale.o",
+            "Other/.build/debug/other.o",
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x\n").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("Other/.build"), root.join("Pkg/Sources/.build"))
+            .unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let touched: BTreeSet<String> = ["", "Pkg", "Pkg/Sources", "Pkg/Sources/Core"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let owned: BTreeSet<&str> = ["Pkg/Sources/Core/Parser.swift"].into();
+        let mut overlay = Overlay::default();
+        overlay
+            .walk(root, "", ws.path(), &touched, &owned, &owned)
+            .unwrap();
+        assert_eq!(overlay.isolated_build_dirs, 2);
+        assert!(ws.path().join("Pkg/Package.swift").is_file());
+        assert!(fs::symlink_metadata(ws.path().join("Pkg/.build")).is_err());
+        assert!(fs::symlink_metadata(ws.path().join("Pkg/Sources/.build")).is_err());
     }
 }

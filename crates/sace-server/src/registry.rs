@@ -1083,9 +1083,16 @@ fn spawn_adapters(
                     );
                     continue;
                 }
+                "hcl" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_hcl::HclAdapter::new()),
+                    );
+                    continue;
+                }
                 _ => {
                     return Err(RegistryError::Adapter(format!(
-                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql, text)"
+                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql, text, hcl)"
                     )));
                 }
             }
@@ -1093,7 +1100,7 @@ fn spawn_adapters(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mode = match language.as_str() {
             "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-            | "sql" => SoundnessMode::DynamicPartial,
+            | "sql" | "hcl" => SoundnessMode::DynamicPartial,
             _ => SoundnessMode::StaticSound,
         };
         let child = StdioAdapter::spawn_with_env(language.clone(), mode, program, &arg_refs, &envs)

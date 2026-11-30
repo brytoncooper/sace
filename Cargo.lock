@@ -858,6 +858,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sace-adapter-hcl"
+version = "0.1.0"
+dependencies = [
+ "sace-engine",
+ "sace-model",
+ "serde_json",
+]
+
+[[package]]
 name = "sace-adapter-html"
 version = "0.1.0"
 dependencies = [
@@ -924,6 +933,7 @@ version = "0.1.0"
 dependencies = [
  "sace-adapter-config",
  "sace-adapter-css",
+ "sace-adapter-hcl",
  "sace-adapter-html",
  "sace-adapter-md",
  "sace-adapter-sql",
@@ -962,6 +972,7 @@ dependencies = [
  "rustls-pemfile",
  "sace-adapter-config",
  "sace-adapter-css",
+ "sace-adapter-hcl",
  "sace-adapter-html",
  "sace-adapter-md",
  "sace-adapter-sql",

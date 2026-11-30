@@ -42,6 +42,10 @@ const TEST_PROBE_MARKERS: &[&str] = &[
     "function test",
     "#[Test]",
     "@test",
+    "func Test",
+    "func Benchmark",
+    "func Fuzz",
+    "func Example",
 ];
 
 /// File names whose edit can change what ANY test observes (manifests, build scripts, test
@@ -72,6 +76,10 @@ const FALLBACK_FILE_NAMES: &[&str] = &[
     "settings.gradle",
     "settings.gradle.kts",
     "gradle.properties",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
     "Package.swift",
     "project.pbxproj",
 ];
@@ -85,7 +93,7 @@ pub struct ImpactedTest {
     pub language: String,
     pub container_id: ContainerId,
     pub path: String,
-    /// `cargo`, `pytest`, `node` or `phpunit`.
+    /// `cargo`, `pytest`, `node`, `phpunit`, `go`, `quint` or `swift`.
     pub runner: String,
     /// Test names selecting this symbol's tests in `runner` (Rust test-module symbols carry one
     /// name per `#[test]` function in their body).
@@ -103,9 +111,12 @@ pub struct ImpactTestPlan {
     /// `true`: selection is not provably sound, run the FULL suite (see `fallback_reason`).
     pub fallback_to_full: bool,
     pub fallback_reason: Option<String>,
-    /// Runner (`cargo` / `pytest` / `node` / `phpunit`) -> arguments to APPEND to that runner's
-    /// command to run exactly the impacted tests (`cargo`: `-- name...` substring filters;
-    /// `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`).
+    /// Runner (`cargo` / `pytest` / `node` / `phpunit` / `go` / `quint`) -> arguments to APPEND to
+    /// that runner's command to run exactly the impacted tests (`cargo`: `-- name...` substring
+    /// filters; `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`;
+    /// `go`: `-run ^(TestA|TestB)$`; `quint`: `--match ^(runA|runB)$`; `swift`: `--filter Suite[./]method`). Quint also gets one
+    /// `quint:<path>` entry per impacted module holding the whole `quint test` invocation
+    /// (`test <path> --match ^(..)$`, see [`quint_file_filters`]).
     pub suggested_filters: BTreeMap<String, Vec<String>>,
 }
 
@@ -162,7 +173,9 @@ pub fn find_impacted_tests_in_tx(
 /// The test runner owning a test symbol and the names selecting it, or `None` when `sv` (in
 /// the container at `path`) is not a test. A test whose names cannot be derived yields
 /// `Some((runner, []))`. PHP tests keep the adapter's `Class::method` name as their
-/// `phpunit --filter` name.
+/// `phpunit --filter` name. Go tests are top-level `Test*` / `Benchmark*` / `Fuzz*` /
+/// `Example*` functions in `*_test.go` (runner `go`). Quint tests are `run` definitions in a
+/// `.qnt` module (runner `quint`, see [`quint_file_filters`]).
 pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
     if !sv.alive {
         return None;
@@ -184,6 +197,18 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
             file.ends_with("Test.php") || path.starts_with("tests/") || path.contains("/tests/");
         return (test_file && is_phpunit_test(sv))
             .then(|| ("phpunit", vec![sv.display_name.clone()]));
+    }
+    if lang == "go" || ext == "go" {
+        if !file.ends_with("_test.go") {
+            return None;
+        }
+        return go_test_name(sv).map(|name| ("go", vec![name]));
+    }
+    if lang == "quint" || ext == "qnt" {
+        return quint_test_names(sv).map(|names| ("quint", names));
+    }
+    if lang == "swift" || ext == "swift" {
+        return swift_test_names(sv, path).map(|names| ("swift", names));
     }
     let js = matches!(
         ext,
@@ -234,8 +259,45 @@ pub fn runner_filter_args(runner: &str, names: &BTreeSet<String>) -> Vec<String>
         ],
         "node" => vec!["--test-name-pattern".to_string(), alternation()],
         "phpunit" => vec!["--filter".to_string(), alternation()],
+        // Anchored, so `TestA` never also selects `TestAB` (`go test` matches substrings).
+        "go" => vec!["-run".to_string(), format!("^({})$", alternation())],
+        // `quint test --match` is an unanchored JS regex: anchor it.
+        "quint" => vec!["--match".to_string(), format!("^({})$", alternation())],
+        // `swift test --filter` matches `<Target>.<Suite>/<method>` (XCTest) and
+        // `<Module>.<Suite>/<method>()` (Swift Testing): `Suite.method` becomes `Suite[./]method`.
+        "swift" => vec![
+            "--filter".to_string(),
+            names
+                .iter()
+                .map(|n| swift_filter_regex(n))
+                .collect::<Vec<_>>()
+                .join("|"),
+        ],
         _ => Vec::new(),
     }
+}
+
+/// Per-file `quint test` invocations of the impacted Quint `run` tests in `tests`: key
+/// `quint:<path>` -> `["test", <path>, "--match", "^(run_a|run_b)$"]`. `quint test` takes ONE
+/// input file, so (unlike the plain `quint` entry of [`ImpactTestPlan::suggested_filters`],
+/// which only carries `--match`) each impacted `.qnt` module gets its own command.
+pub fn quint_file_filters(tests: &[ImpactedTest]) -> BTreeMap<String, Vec<String>> {
+    let mut by_file: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for t in tests.iter().filter(|t| t.runner == "quint") {
+        by_file
+            .entry(t.path.as_str())
+            .or_default()
+            .extend(t.filters.iter().cloned());
+    }
+    by_file
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(path, names)| {
+            let mut args = vec!["test".to_string(), path.to_string()];
+            args.extend(runner_filter_args("quint", &names));
+            (format!("quint:{path}"), args)
+        })
+        .collect()
 }
 
 fn regex_escape(text: &str) -> String {
@@ -347,6 +409,74 @@ fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
         }
     }
     Some(names)
+}
+
+/// The `go test -run` name of Go symbol `sv` (in a `*_test.go` file) when it is a function `go
+/// test` runs: a top-level (receiver-less) `func` named `Test` / `Benchmark` / `Fuzz` /
+/// `Example` optionally followed by a name that does not start with a lowercase letter
+/// (`TestFoo`, `Test_foo`, `Test`; never `Testify`). Qualified display names (`pkg.TestFoo`)
+/// keep their last segment. Testify suite methods (`func (s *S) TestX`) are not selectable by
+/// `-run` alone, so they yield `None` (a seed there falls back via its test-file path).
+fn go_test_name(sv: &SymbolVersion) -> Option<String> {
+    if sv.kind == "method" {
+        return None;
+    }
+    let name = sv
+        .display_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&sv.display_name);
+    let named = ["Test", "Benchmark", "Fuzz", "Example"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+        });
+    if !named {
+        return None;
+    }
+    let mut rest = sv.body.as_str();
+    while let Some(at) = rest.find("func") {
+        let tail = &rest[at + "func".len()..];
+        let boundary = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let declared = tail
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+            .and_then(|t| t.strip_prefix(name))
+            .is_some_and(|t| t.trim_start().starts_with('('));
+        if boundary && declared {
+            return Some(name.to_string());
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// `quint test --match` names of a Quint `run` definition (`kind == "run"`): `[run_name]`, or
+/// `[]` (no derivable filter: the plan then falls back to a full run) when the name is not a
+/// plain Quint identifier. `None` for every other Quint declaration (`val`, `def`, `action`, ...).
+fn quint_test_names(sv: &SymbolVersion) -> Option<Vec<String>> {
+    if sv.kind != "run" {
+        return None;
+    }
+    let name = sv
+        .display_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(&sv.display_name);
+    let ident = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    Some(if ident {
+        vec![name.to_string()]
+    } else {
+        Vec::new()
+    })
 }
 
 /// The self type and trait names of a Rust `impl` symbol (`impl_Trait_for_Type` / `impl_Type`).
@@ -677,6 +807,9 @@ fn plan(
         .iter()
         .map(|(runner, names)| (runner.clone(), runner_filter_args(runner, names)))
         .collect();
+    result
+        .suggested_filters
+        .extend(quint_file_filters(&result.tests));
     Ok(match reason {
         Some(r) => fallback(result, r),
         None => result,
@@ -858,6 +991,105 @@ fn php_method_modifiers<'a>(body: &'a str, name: &str) -> Option<Vec<&'a str>> {
 /// Whether `path` names a test file or lives under a test directory (`tests/`, `test/`,
 /// `__tests__/`, `*Test.php`, `*_test.*`, `*_spec.*`, `*.test.*`, `*.spec.*`, `test_*.py`,
 /// `tests.rs`). A seed there selecting no test fails safe (see [`find_impacted_tests`]).
+/// Swift test names in `sv` (in the container at `path`), as `swift test --filter` names
+/// (`Suite.method` when the adapter qualifies the method, `::` / `/` separators normalized to
+/// `.`, any `(..)` signature suffix dropped): a Swift Testing `@Test` function / method (any
+/// file), an `XCTestCase` `func test*()` instance method without parameters (test files only),
+/// or a test-bearing type (an `XCTestCase` subclass, an `@Suite`, a type declaring `@Test`
+/// functions, or a test-file type / extension declaring `XCTest` methods), which selects all of
+/// its tests by its own name. `None` for anything else.
+fn swift_test_names(sv: &SymbolVersion, path: &str) -> Option<Vec<String>> {
+    let raw = sv.display_name.split('(').next().unwrap_or_default().trim();
+    let name = raw.replace("::", ".").replace('/', ".");
+    if name.is_empty() {
+        return None;
+    }
+    let header = sv.body.split('{').next().unwrap_or_default();
+    let test_file = is_test_path(path);
+    let is_test = match sv.kind.as_str() {
+        "function" | "method" => {
+            let short = name.rsplit('.').next().unwrap_or_default();
+            has_swift_attr(header, "Test")
+                || has_swift_attr(&sv.doc, "Test")
+                || (test_file && short.starts_with("test") && swift_xctest_method(&sv.body, short))
+        }
+        "class" | "struct" | "actor" | "enum" | "extension" => {
+            let xctest_case = header
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "XCTestCase");
+            xctest_case
+                || has_swift_attr(header, "Suite")
+                || has_swift_attr(&sv.doc, "Suite")
+                || has_swift_attr(&sv.body, "Test")
+                || (test_file && swift_declares_xctest(&sv.body))
+        }
+        _ => false,
+    };
+    is_test.then(|| vec![name])
+}
+
+/// Whether `text` carries the Swift attribute `@<attr>` (bare or with arguments, e.g.
+/// `@Test("adds", .tags(.fast))`), never a longer identifier such as `@TestFixture`.
+fn has_swift_attr(text: &str, attr: &str) -> bool {
+    let needle = format!("@{attr}");
+    text.match_indices(needle.as_str()).any(|(at, m)| {
+        text.get(at + m.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether the `func name(` declaration in the Swift `body` is one `XCTest` runs: no
+/// parameters and no `static` / `class` / `private` / `fileprivate` modifier. `true` when `body`
+/// declares no such function (trust the name: a filter naming no test is harmless).
+fn swift_xctest_method(body: &str, name: &str) -> bool {
+    let mut rest = body;
+    while let Some((head, tail)) = rest.split_once("func ") {
+        rest = tail;
+        let Some(params) = tail
+            .trim_start()
+            .strip_prefix(name)
+            .and_then(|after| after.trim_start().strip_prefix('('))
+        else {
+            continue;
+        };
+        let start = head.rfind(['\n', ';', '{', '}', ')']).map_or(0, |i| i + 1);
+        let excluded = head
+            .get(start..)
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|m| matches!(m, "static" | "class" | "private" | "fileprivate"));
+        return !excluded && params.trim_start().starts_with(')');
+    }
+    true
+}
+
+/// Whether the Swift type `body` declares an `XCTest` method (`func test*()`, see
+/// [`swift_xctest_method`]).
+fn swift_declares_xctest(body: &str) -> bool {
+    body.split("func ").skip(1).any(|tail| {
+        let name: String = tail
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        name.starts_with("test") && swift_xctest_method(body, &name)
+    })
+}
+
+/// The `swift test --filter` regex selecting the Swift test `name` (`Suite.method`): each
+/// `.`-separated segment escaped and joined by `[./]`, so it matches both the `XCTest`
+/// specifier `<Target>.Suite/method` and the Swift Testing id `<Module>.Suite/method()`.
+fn swift_filter_regex(name: &str) -> String {
+    name.split('.')
+        .map(regex_escape)
+        .collect::<Vec<_>>()
+        .join("[./]")
+}
+
+/// Whether `path` names a test file or lives under a test directory (`tests/`, `test/`,
+/// `__tests__/`, `*Test.php`, `*_test.*`, `*_spec.*`, `*.test.*`, `*.spec.*`, `test_*.py`,
+/// `tests.rs`). A seed there selecting no test fails safe (see [`find_impacted_tests`]).
 fn is_test_path(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     let (stem, ext) = file.split_once('.').unwrap_or((file, ""));
@@ -874,6 +1106,19 @@ fn is_test_path(path: &str) -> bool {
         || stem.ends_with("_spec")
         || stem == "tests"
         || (ext == "py" && stem.starts_with("test_"))
+        || (ext == "swift" && is_swift_test_path(path, stem))
+}
+
+/// Whether the Swift file `path` (file stem `stem`) is test code: `*Tests.swift` /
+/// `*Test.swift`, or under a `SwiftPM` / Xcode test target directory (`Tests/`, `*Tests/`).
+fn is_swift_test_path(path: &str, stem: &str) -> bool {
+    stem.ends_with("Tests")
+        || stem.ends_with("Test")
+        || path
+            .split('/')
+            .rev()
+            .skip(1)
+            .any(|dir| dir.ends_with("Tests"))
 }
 
 #[cfg(test)]
@@ -1842,5 +2087,538 @@ mod fallback_path_tests {
         }
         assert!(!is_fallback_path("libs/ui/src/button.test.ts"));
         assert!(!is_fallback_path("app/src/test/java/com/acme/FooTest.java"));
+    }
+}
+
+#[cfg(test)]
+mod go_test_classification_tests {
+    use super::{classify_test, is_fallback_path, is_test_path, runner_filter_args};
+    use sace_model::{Contract, SymbolVersion};
+    use std::collections::BTreeSet;
+
+    fn go_fn(kind: &str, name: &str, body: &str) -> SymbolVersion {
+        SymbolVersion {
+            symbol_id: format!("sym_{name}"),
+            alive: true,
+            language: "go".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: "ctr_go".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("go", name),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{name}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    fn go_names(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
+        classify_test(sv, path)
+    }
+
+    #[test]
+    fn go_test_benchmark_fuzz_and_example_functions_in_test_files_are_tests() {
+        for (name, body) in [
+            ("TestAdd", "func TestAdd(t *testing.T) {\n\tt.Log(1)\n}"),
+            ("Test_sub", "func Test_sub(t *testing.T) {}"),
+            ("Test", "func Test(t *testing.T) {}"),
+            ("BenchmarkAdd", "func BenchmarkAdd(b *testing.B) {}"),
+            ("FuzzParse", "func FuzzParse(f *testing.F) {}"),
+            ("ExampleAdd", "// Output: 3\nfunc ExampleAdd() {}"),
+        ] {
+            let sv = go_fn("function", name, body);
+            assert_eq!(
+                go_names(&sv, "pkg/math/add_test.go"),
+                Some(("go", vec![name.to_string()])),
+                "{name}"
+            );
+        }
+        let qualified = go_fn("function", "math.TestMul", "func TestMul(t *testing.T) {}");
+        assert_eq!(
+            go_names(&qualified, "math_test.go"),
+            Some(("go", vec!["TestMul".to_string()]))
+        );
+    }
+
+    #[test]
+    fn go_non_tests_are_not_classified() {
+        // Lowercase continuation: `Testify` / `Benchmarking` are ordinary helpers.
+        let helper = go_fn("function", "Testify", "func Testify(t *testing.T) {}");
+        assert_eq!(go_names(&helper, "a_test.go"), None);
+        let helper = go_fn("function", "setupDB", "func setupDB(t *testing.T) {}");
+        assert_eq!(go_names(&helper, "a_test.go"), None);
+        // Not a `*_test.go` file.
+        let prod = go_fn("function", "TestAdd", "func TestAdd(t *testing.T) {}");
+        assert_eq!(go_names(&prod, "pkg/math/add.go"), None);
+        // Testify suite methods are not top-level `-run` names.
+        let method = go_fn("method", "TestCreate", "func (s *Suite) TestCreate() {}");
+        assert_eq!(go_names(&method, "suite_test.go"), None);
+        let receiver = go_fn("function", "TestCreate", "func (s *Suite) TestCreate() {}");
+        assert_eq!(go_names(&receiver, "suite_test.go"), None);
+        // A body that merely mentions the name does not declare it.
+        let mention = go_fn("var", "TestTable", "var TestTable = []int{1}");
+        assert_eq!(go_names(&mention, "a_test.go"), None);
+    }
+
+    #[test]
+    fn go_filters_are_one_anchored_run_alternation() {
+        let names: BTreeSet<String> = ["TestB", "TestA", "FuzzC"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            runner_filter_args("go", &names),
+            ["-run", "^(FuzzC|TestA|TestB)$"]
+        );
+        let one: BTreeSet<String> = std::iter::once("TestOnly".to_string()).collect();
+        assert_eq!(runner_filter_args("go", &one), ["-run", "^(TestOnly)$"]);
+    }
+
+    #[test]
+    fn go_manifests_force_a_full_run_and_test_files_are_test_paths() {
+        for p in ["go.mod", "svc/go.sum", "go.work", "go.work.sum"] {
+            assert!(is_fallback_path(p), "{p}");
+        }
+        assert!(!is_fallback_path("pkg/math/add_test.go"));
+        assert!(is_test_path("pkg/math/add_test.go"));
+        assert!(!is_test_path("pkg/math/add.go"));
+    }
+}
+
+#[cfg(test)]
+mod quint_test_classification_tests {
+    use super::*;
+    use crate::store::MemoryStore;
+    use sace_model::{Contract, DependencyEdge, Snapshot};
+
+    fn quint_sym(id: &str, ctr: &str, kind: &str, name: &str, calls: &[&str]) -> SymbolVersion {
+        SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "quint".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: ctr.into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: format!("{kind} {name} = true"),
+            doc: String::new(),
+            contract: Contract::new("quint", name),
+            refs: calls
+                .iter()
+                .map(|t| DependencyEdge {
+                    to: (*t).to_string(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{id}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn impacted(id: &str, runner: &str, path: &str, filter: &str) -> ImpactedTest {
+        ImpactedTest {
+            symbol_id: id.into(),
+            name: filter.into(),
+            kind: "run".into(),
+            language: "quint".into(),
+            container_id: format!("ctr_{id}"),
+            path: path.into(),
+            runner: runner.into(),
+            filters: vec![filter.into()],
+            depth: 1,
+        }
+    }
+
+    #[test]
+    fn quint_run_definitions_are_tests_and_other_declarations_are_not() {
+        let run = quint_sym("r", "c", "run", "commitTest", &[]);
+        assert_eq!(
+            classify_test(&run, "models/commit.qnt"),
+            Some(("quint", vec!["commitTest".to_string()]))
+        );
+        // The `.qnt` extension alone selects the Quint rules.
+        let mut by_ext = run.clone();
+        by_ext.language = "config".into();
+        assert_eq!(
+            classify_test(&by_ext, "models/commit.qnt").map(|(r, _)| r),
+            Some("quint")
+        );
+        for kind in [
+            "val", "def", "pure def", "action", "temporal", "var", "module",
+        ] {
+            let decl = quint_sym("d", "c", kind, "commitTest", &[]);
+            assert_eq!(classify_test(&decl, "models/commit.qnt"), None, "{kind}");
+        }
+        let mut dead = run.clone();
+        dead.alive = false;
+        assert_eq!(classify_test(&dead, "models/commit.qnt"), None);
+        // A module-qualified display name keeps the run's own name.
+        let qualified = quint_sym("q", "c", "run", "commit::replayTest", &[]);
+        assert_eq!(
+            classify_test(&qualified, "models/commit.qnt"),
+            Some(("quint", vec!["replayTest".to_string()]))
+        );
+        // A name that is not a plain identifier yields no filter (the plan then fails open).
+        let odd = quint_sym("o", "c", "run", "bad name", &[]);
+        assert_eq!(
+            classify_test(&odd, "models/commit.qnt"),
+            Some(("quint", Vec::new()))
+        );
+    }
+
+    #[test]
+    fn quint_match_filters_are_anchored_and_split_per_module() {
+        assert_eq!(
+            runner_filter_args("quint", &names(&["bTest", "aTest"])),
+            ["--match", "^(aTest|bTest)$"]
+        );
+        let tests = [
+            impacted("a", "quint", "models/commit.qnt", "aTest"),
+            impacted("b", "quint", "models/commit.qnt", "bTest"),
+            impacted("g", "quint", "models/gc.qnt", "gcTest"),
+            impacted("r", "cargo", "src/lib.rs", "rust_test"),
+        ];
+        let per_file = quint_file_filters(&tests);
+        assert_eq!(per_file.len(), 2, "{per_file:?}");
+        assert_eq!(
+            per_file["quint:models/commit.qnt"],
+            ["test", "models/commit.qnt", "--match", "^(aTest|bTest)$"]
+        );
+        assert_eq!(
+            per_file["quint:models/gc.qnt"],
+            ["test", "models/gc.qnt", "--match", "^(gcTest)$"]
+        );
+        // A run whose filter cannot be derived never yields an invocation selecting nothing.
+        let mut empty = impacted("e", "quint", "models/x.qnt", "eTest");
+        empty.filters.clear();
+        assert!(quint_file_filters(&[empty]).is_empty());
+    }
+
+    #[test]
+    fn impact_plan_selects_reachable_quint_runs_with_quint_test_invocations() {
+        let syms = vec![
+            quint_sym("step", "c", "action", "step", &[]),
+            quint_sym("step_t", "c", "run", "stepTest", &["step"]),
+            quint_sym("other_t", "c", "run", "otherTest", &["init"]),
+            quint_sym("init", "c", "action", "init", &[]),
+            quint_sym("gc_t", "c_gc", "run", "gcTest", &["step"]),
+        ];
+        let mut snap = Snapshot::default();
+        for (cid, path) in [("c", "models/commit.qnt"), ("c_gc", "models/gc.qnt")] {
+            let mut c = Container::new(cid, "quint", "module", path, false);
+            c.members = syms
+                .iter()
+                .filter(|s| s.container_id == cid)
+                .map(|s| s.symbol_id.clone())
+                .collect();
+            c.rehash();
+            snap.containers.insert(cid.to_string(), c);
+        }
+        for s in syms {
+            snap.symbols.insert(s.symbol_id.clone(), s);
+        }
+        snap.compute_id();
+        let snap_id = snap.snapshot_id.clone();
+        let store = MemoryStore::init_with_root(snap, "main").0;
+        let plan =
+            find_impacted_tests(&store, &snap_id, &names(&["step"]), &BTreeSet::new()).unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        let selected: Vec<(&str, &str)> = plan
+            .tests
+            .iter()
+            .map(|t| (t.symbol_id.as_str(), t.runner.as_str()))
+            .collect();
+        assert_eq!(selected, [("step_t", "quint"), ("gc_t", "quint")]);
+        assert_eq!(
+            plan.suggested_filters["quint"],
+            ["--match", "^(gcTest|stepTest)$"]
+        );
+        assert_eq!(
+            plan.suggested_filters["quint:models/commit.qnt"],
+            ["test", "models/commit.qnt", "--match", "^(stepTest)$"]
+        );
+        assert_eq!(
+            plan.suggested_filters["quint:models/gc.qnt"],
+            ["test", "models/gc.qnt", "--match", "^(gcTest)$"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod swift_test_classification_tests {
+    use super::{classify_test, find_impacted_tests, is_fallback_path, is_test_path};
+    use super::{runner_filter_args, swift_filter_regex};
+    use crate::store::MemoryStore;
+    use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+    use std::collections::BTreeSet;
+
+    const TESTS: &str = "Tests/CoreTests/ParserTests.swift";
+
+    fn swift(id: &str, kind: &str, name: &str, body: &str, calls: &[&str]) -> SymbolVersion {
+        let ctr = if id.starts_with("t_") {
+            "c_test"
+        } else {
+            "c_src"
+        };
+        SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "swift".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: ctr.into(),
+            parent_id: None,
+            visibility: "internal".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("swift", name),
+            refs: calls
+                .iter()
+                .map(|t| DependencyEdge {
+                    to: (*t).to_string(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{id}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    /// The `swift` filter names of `(kind, name, body)` in the file at `path`.
+    fn names(kind: &str, name: &str, body: &str, path: &str) -> Option<Vec<String>> {
+        classify_test(&swift("x", kind, name, body, &[]), path).map(|(runner, n)| {
+            assert_eq!(runner, "swift");
+            n
+        })
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compared against `names`, which returns an `Option`"
+    )]
+    fn one(name: &str) -> Option<Vec<String>> {
+        Some(vec![name.to_string()])
+    }
+
+    #[test]
+    fn swift_testing_test_functions_are_tests_anywhere() {
+        let body = "@Test func parsesEmpty() async throws {\n    #expect(parse(\"\") == nil)\n}";
+        assert_eq!(
+            names("function", "parsesEmpty()", body, TESTS),
+            one("parsesEmpty")
+        );
+        assert_eq!(
+            names("function", "parsesEmpty", body, "Sources/Core/Inline.swift"),
+            one("parsesEmpty")
+        );
+        let member = "@Test(\"rejects garbage\", arguments: [\"x\", \"y\"])\n\
+                      func rejectsGarbage(input: String) {\n    #expect(parse(input) == nil)\n}";
+        assert_eq!(
+            names("method", "ParserSuite::rejectsGarbage", member, TESTS),
+            one("ParserSuite.rejectsGarbage")
+        );
+        // `@TestFixture` is not `@Test`.
+        let fixture = "@TestFixture func makeFixture() {}";
+        assert_eq!(names("function", "makeFixture", fixture, TESTS), None);
+    }
+
+    #[test]
+    fn xctest_methods_need_a_test_file_a_test_name_and_no_parameters() {
+        let body = "func testParse() throws {\n    XCTAssertEqual(parse(\"1\"), 1)\n}";
+        let name = "ParserTests.testParse";
+        assert_eq!(names("method", name, body, TESTS), one(name));
+        assert_eq!(
+            names("method", name, body, "Tests/ParserTests/Parser.swift"),
+            one(name)
+        );
+        // Production code never holds XCTest methods.
+        assert_eq!(
+            names("method", name, body, "Sources/Core/Parser.swift"),
+            None
+        );
+        for (short, body) in [
+            ("testWith", "func testWith(value: Int) {}"),
+            ("testParse", "static func testParse() {}"),
+            ("testParse", "class func testParse() {}"),
+            ("testParse", "private func testParse() {}"),
+            ("testParse", "fileprivate func testParse() {}"),
+            ("makeParser", "func makeParser() {}"),
+        ] {
+            let name = format!("ParserTests.{short}");
+            assert_eq!(names("method", &name, body, TESTS), None, "{body}");
+        }
+        // No parsable declaration: trust the `test*` name (a filter matching nothing is harmless).
+        assert_eq!(
+            names("method", "testLegacy()", "", TESTS),
+            one("testLegacy")
+        );
+    }
+
+    #[test]
+    fn test_bearing_types_select_their_whole_suite() {
+        let case = "final class ParserTests: XCTestCase {\n    func helper() {}\n}";
+        assert_eq!(
+            names("class", "ParserTests", case, "Sources/Odd.swift"),
+            one("ParserTests")
+        );
+        let suite = "@Suite(\"Math\") struct MathSuite {\n    func helper() {}\n}";
+        assert_eq!(names("struct", "MathSuite", suite, TESTS), one("MathSuite"));
+        let holder = "struct Checks {\n    @Test func adds() {}\n}";
+        assert_eq!(names("struct", "Checks", holder, TESTS), one("Checks"));
+        let ext = "extension ParserTests {\n    func testExtra() {}\n}";
+        assert_eq!(
+            names("extension", "ParserTests", ext, TESTS),
+            one("ParserTests")
+        );
+        // `XCTestCaseHelpers` is not `XCTestCase`; a plain model type is no test.
+        let lookalike = "class Helper: XCTestCaseHelpers {}";
+        assert_eq!(
+            names("class", "Helper", lookalike, "Sources/Helper.swift"),
+            None
+        );
+        assert_eq!(
+            names("struct", "Point", "struct Point { var x: Int }", TESTS),
+            None
+        );
+    }
+
+    #[test]
+    fn swift_filters_match_xctest_and_swift_testing_specifiers() {
+        assert_eq!(
+            swift_filter_regex("ParserTests.testParse"),
+            "ParserTests[./]testParse"
+        );
+        assert_eq!(
+            swift_filter_regex("Outer.Inner.check"),
+            "Outer[./]Inner[./]check"
+        );
+        assert_eq!(swift_filter_regex("parsesEmpty"), "parsesEmpty");
+        let names: BTreeSet<String> = ["ParserTests.testParse", "parsesEmpty", "MathSuite"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            runner_filter_args("swift", &names),
+            ["--filter", "MathSuite|ParserTests[./]testParse|parsesEmpty"]
+        );
+    }
+
+    #[test]
+    fn swift_test_paths_and_manifests() {
+        for (path, test) in [
+            (TESTS, true),
+            ("Tests/CoreTests/Fixtures.swift", true),
+            ("App/AppTests/LoginTests.swift", true),
+            ("App/UITests/Flow.swift", true),
+            ("Sources/Core/ParserTest.swift", true),
+            ("Sources/Core/Parser.swift", false),
+            ("Sources/Core/Contest.swift", false),
+            ("Sources/Testing/Parser.swift", false),
+        ] {
+            assert_eq!(is_test_path(path), test, "{path}");
+        }
+        assert!(is_fallback_path("Package.swift"));
+        assert!(!is_fallback_path(TESTS));
+    }
+
+    #[test]
+    fn impact_plan_selects_only_reachable_swift_tests_with_a_swift_filter() {
+        let syms = vec![
+            swift(
+                "parse",
+                "function",
+                "parse",
+                "func parse(_ s: String) -> Int? { Int(s) }",
+                &[],
+            ),
+            swift(
+                "format",
+                "function",
+                "format",
+                "func format(_ i: Int) -> String { \"\" }",
+                &[],
+            ),
+            swift(
+                "t_parse",
+                "method",
+                "ParserTests.testParse",
+                "func testParse() {\n    XCTAssertEqual(parse(\"1\"), 1)\n}",
+                &["parse"],
+            ),
+            swift(
+                "t_empty",
+                "function",
+                "parsesEmpty",
+                "@Test func parsesEmpty() {\n    #expect(parse(\"\") == nil)\n}",
+                &["parse"],
+            ),
+            swift(
+                "t_format",
+                "method",
+                "ParserTests.testFormat",
+                "func testFormat() {\n    XCTAssertEqual(format(1), \"1\")\n}",
+                &["format"],
+            ),
+        ];
+        let mut snap = Snapshot::default();
+        for (cid, path) in [("c_src", "Sources/Core/Parser.swift"), ("c_test", TESTS)] {
+            let mut c = Container::new(cid, "swift", "module", path, false);
+            c.members = syms
+                .iter()
+                .filter(|s| s.container_id == cid)
+                .map(|s| s.symbol_id.clone())
+                .collect();
+            c.rehash();
+            snap.containers.insert(cid.to_string(), c);
+        }
+        for s in syms {
+            snap.symbols.insert(s.symbol_id.clone(), s);
+        }
+        snap.compute_id();
+        let snap_id = snap.snapshot_id.clone();
+        let store = MemoryStore::init_with_root(snap, "main").0;
+        let seeds: BTreeSet<String> = std::iter::once("parse".to_string()).collect();
+        let plan = find_impacted_tests(&store, &snap_id, &seeds, &BTreeSet::new()).unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        let ids: Vec<&str> = plan.tests.iter().map(|t| t.symbol_id.as_str()).collect();
+        assert_eq!(ids, ["t_parse", "t_empty"]);
+        assert!(
+            plan.tests
+                .iter()
+                .all(|t| t.runner == "swift" && t.depth == 1)
+        );
+        assert_eq!(
+            plan.suggested_filters["swift"],
+            ["--filter", "ParserTests[./]testParse|parsesEmpty"]
+        );
     }
 }

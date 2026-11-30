@@ -26,6 +26,7 @@
 
 use sace_adapter_config::ConfigAdapter;
 use sace_adapter_css::CssAdapter;
+use sace_adapter_hcl::HclAdapter;
 use sace_adapter_html::HtmlAdapter;
 use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
 use sace_adapter_sql::SqlAdapter;
@@ -86,7 +87,7 @@ fn parse_adapter_spec(raw: &str) -> Result<AdapterSpec, String> {
 /// `--adapter <lang>=builtin`: an in-process pure-Rust adapter.
 const BUILTIN: &str = "builtin";
 
-const BUILTIN_LANGS: &[&str] = &["markdown", "css", "html", "config", "sql", "text"];
+const BUILTIN_LANGS: &[&str] = &["markdown", "css", "html", "config", "sql", "text", "hcl"];
 
 /// `text=builtin` or `text=builtin:<pattern>[,<pattern>...]` (the text fallback route).
 fn is_text_builtin(spec: &AdapterSpec) -> bool {
@@ -149,6 +150,7 @@ fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
         "html" => Some(Box::new(HtmlAdapter::new())),
         "config" => Some(Box::new(ConfigAdapter::new())),
         "sql" => Some(Box::new(SqlAdapter::new())),
+        "hcl" => Some(Box::new(HclAdapter::new())),
         _ => None,
     }
 }
@@ -157,7 +159,7 @@ fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
 fn default_mode(language: &str) -> SoundnessMode {
     match language {
         "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-        | "sql" => SoundnessMode::DynamicPartial,
+        | "sql" | "hcl" | "vue" | "svelte" | "astro" => SoundnessMode::DynamicPartial,
         _ => SoundnessMode::StaticSound,
     }
 }
