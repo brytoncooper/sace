@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, onboard, merge, commit, warnings)
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning & offline GC
@@ -17,6 +17,7 @@
 #        ./check.sh fidelity    Model 16: minimal-slice validation, lossless projection, test edges/deleted-file/cache, baseline-delta TS2307, empty-tx guard
 #        ./check.sh ntx         Model 17: networked tx server (lease-backed txs + reaper, idempotent retry, lock-free Phase 1 + Phase 2 CAS, failed-commit survival, staged-read overlay)
 #        ./check.sh dpool       Model 18: VM delta bundles (snapshot/tx equivalence, safe atomic apply, tx-owner ACL) + SQLite WAL ReadPool (pinned reads, lock order)
+#        ./check.sh twr         Model 19: passthrough text containers (routing priority, fail-closed, atomic mixed commits, lossless) + warm per-slot CARGO_TARGET_DIR isolation
 #        ./check.sh onboard     Model 20: dynamic POST /v1/repos onboarding (atomic registry.json + live reload, undisturbed open txs, fail-closed import, 409 dup, Admin RBAC)
 #
 # Check kinds:
@@ -579,6 +580,46 @@ check_dynamic_repo_onboard() {
   echo
 }
 
+check_text_warm_runner() {
+  local f=text_and_warm_runner.qnt
+  local W="invLanguageWins" F="invFailClosed" M="invMixedAtomic" L="invTextLossless"
+  local SX="invSlotExclusive" DX="invTargetDirExclusive" CC="invNoCrossContamination" RP="invRepoRootPristine"
+  echo "#### Model 19: passthrough text containers (routing priority, fail-closed, atomic mixed commits, lossless) + warm per-slot CARGO_TARGET_DIR isolation ($f)"
+  tlc $f "real (text=builtin): all 4 text invariants"            twr_text_real "invAll" ok
+  tlc $f "real (no text=builtin): all 4 text invariants"         twr_text_real_no_text "invAll" ok
+  tlc $f "real: warm runner slots, all 4 runner invariants"      twr_runner_real "invAll" ok
+  tlc $f "bug: text shadows language  -> README.md as text"      twr_text_bug_text_shadows_language "$W" violation
+  tlc $f "bug: text shadows language  -> other 3 intact"         twr_text_bug_text_shadows_language "$F $M $L" ok
+  tlc $f "bug: text fail-open         -> .lean w/o text=builtin" twr_text_bug_text_fail_open "$F" violation
+  tlc $f "bug: text fail-open         -> other 3 intact"         twr_text_bug_text_fail_open "$W $M $L" ok
+  tlc $f "bug: split text commit      -> half-applied commit"    twr_text_bug_split_text_commit "$M" violation
+  tlc $f "bug: split text commit      -> other 3 intact"         twr_text_bug_split_text_commit "$W $F $L" ok
+  tlc $f "bug: skip text conflict     -> manifest race lands"    twr_text_bug_skip_text_conflict "$M" violation
+  tlc $f "bug: skip text conflict     -> other 3 intact"         twr_text_bug_skip_text_conflict "$W $F $L" ok
+  tlc $f "bug: text normalize         -> CRLF bytes lost"        twr_text_bug_text_normalize "$L" violation
+  tlc $f "bug: text normalize         -> other 3 intact"         twr_text_bug_text_normalize "$W $F $M" ok
+  tlc $f "bug: shared target dir      -> two runs, one dir"      twr_runner_bug_shared_target_dir "$DX" violation
+  tlc $f "bug: shared target dir      -> cross-contaminated"     twr_runner_bug_shared_target_dir "$CC" violation
+  tlc $f "bug: shared target dir      -> slots + repo intact"    twr_runner_bug_shared_target_dir "$SX $RP" ok
+  tlc $f "bug: slot dir in repo_root  -> repo_root written"      twr_runner_bug_slot_dir_in_repo_root "$RP" violation
+  tlc $f "bug: slot dir in repo_root  -> other 3 intact"         twr_runner_bug_slot_dir_in_repo_root "$SX $DX $CC" ok
+  tlc $f "bug: release slot early     -> slot double-booked"     twr_runner_bug_release_slot_early "$SX" violation
+  tlc $f "bug: release slot early     -> two runs, one dir"      twr_runner_bug_release_slot_early "$DX" violation
+  tlc $f "bug: release slot early     -> cross-contaminated"     twr_runner_bug_release_slot_early "$CC" violation
+  tlc $f "bug: release slot early     -> repo_root intact"       twr_runner_bug_release_slot_early "$RP" ok
+  obs $f "reachable: README.md -> markdown despite text=builtin" twr_text_real "obsLanguageWinsOverText"
+  obs $f "reachable: .lean lands as a passthrough text ctr"      twr_text_real "obsTextFallbackLanded"
+  obs $f "reachable: unconfigured ext rejected (no text)"        twr_text_real_no_text "obsUnconfiguredRejected"
+  obs $f "reachable: code + Cargo.toml commit atomically"        twr_text_real "obsMixedCommitAtomic"
+  obs $f "reachable: CRLF bytes round-trip verbatim"             twr_text_real "obsCrlfRoundTrip"
+  obs $f "reachable: concurrent manifest race caught (Ph. 2)"    twr_text_real "obsManifestRaceCaught"
+  obs $f "reachable: code w/o manifest feature rejected"         twr_text_real "obsCodeWithoutManifestRejected"
+  obs $f "reachable: same slot reuses warm target dir"           twr_runner_real "obsWarmReuse"
+  obs $f "reachable: third run blocks on busy slots"             twr_runner_real "obsBlockedOnBusySlot"
+  obs $f "reachable: concurrent runs in isolated slot dirs"      twr_runner_real "obsConcurrentSlotsIsolated"
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -598,9 +639,10 @@ case "$which" in
   fidelity)  check_fidelity_slice ;;
   ntx)       check_network_tx ;;
   dpool)     check_delta_and_readpool ;;
+  twr)       check_text_warm_runner ;;
   onboard)   check_dynamic_repo_onboard ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_dynamic_repo_onboard; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, onboard, merge, commit, warnings or all)"; exit 2 ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

@@ -28,6 +28,7 @@ proptest.workspace = true
 rusqlite.workspace = true
 sace-store-sqlite.workspace = true
 sace-adapter-stdio.workspace = true
+sace-adapter-text.workspace = true
 sace-git.workspace = true
 sace-mcp.workspace = true
 

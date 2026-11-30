@@ -1,0 +1,19 @@
+[package]
+name = "sace-adapter-text"
+description = "SACE built-in pure-Rust generic text / passthrough (.txt, .tmpl, .gotmpl, .nix, .nsi, .ini, .cfg, .csv, custom globs) LanguageAdapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = true
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+
+[lints]
+workspace = true

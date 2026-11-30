@@ -10,13 +10,19 @@
 //!            --adapter typescript=node,adapters/ts/dist/index.js \
 //!            --adapter rust=adapters/rs/target/debug/sace-adapter-rs \
 //!            --adapter 'python=["python3","-B","adapters/py/sace_adapter_py.py"]' \
-//!            --adapter markdown=builtin
+//!            --adapter markdown=builtin \
+//!            --adapter text=builtin:+.lean,.qnt,flake.nix
 //! ```
 //!
 //! `markdown=builtin` is the in-process pure-Rust Markdown / Cursor rules adapter
 //! (`sace-adapter-md`, zero external runtime). It wraps the other routes in a
 //! `MarkdownOverlay`, so docs see the full polyglot snapshot (doc -> code edges, `callers`).
 //! Link ratchet: `$SACE_MD_LINK_RATCHET` = `baseline-delta` (default) | `touched-section` | `strict`.
+//!
+//! `text=builtin` (`$SACE_TEXT_EXTENSIONS`, else the default patterns) / `text=builtin:<pattern>,...`
+//! is the in-process lossless passthrough (`sace-adapter-text`), registered as the router's
+//! FALLBACK: it only gets files it selects that no configured specific adapter (`rust`, `config`,
+//! `markdown`, ...) owns. Without it, files and symbols of unconfigured languages fail closed.
 
 use sace_adapter_config::ConfigAdapter;
 use sace_adapter_css::CssAdapter;
@@ -24,6 +30,7 @@ use sace_adapter_html::HtmlAdapter;
 use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
 use sace_adapter_sql::SqlAdapter;
 use sace_adapter_stdio::StdioAdapter;
+use sace_adapter_text::TextAdapter;
 use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
 use sace_mcp::McpServer;
 use sace_store_sqlite::SqliteStore;
@@ -79,10 +86,61 @@ fn parse_adapter_spec(raw: &str) -> Result<AdapterSpec, String> {
 /// `--adapter <lang>=builtin`: an in-process pure-Rust adapter.
 const BUILTIN: &str = "builtin";
 
-const BUILTIN_LANGS: &[&str] = &["markdown", "css", "html", "config", "sql"];
+const BUILTIN_LANGS: &[&str] = &["markdown", "css", "html", "config", "sql", "text"];
+
+/// `text=builtin` or `text=builtin:<pattern>[,<pattern>...]` (the text fallback route).
+fn is_text_builtin(spec: &AdapterSpec) -> bool {
+    spec.language == sace_adapter_text::LANGUAGE
+        && (spec.program == BUILTIN || spec.program.starts_with("builtin:"))
+}
 
 fn is_builtin(spec: &AdapterSpec) -> bool {
-    spec.program == BUILTIN && spec.args.is_empty()
+    (spec.program == BUILTIN && spec.args.is_empty()) || is_text_builtin(spec)
+}
+
+/// Register every in-process built-in of `specs` on `router` (sidecars are spawned by the
+/// caller) and reject unsupported built-in specs before anything is spawned. `text=builtin`
+/// becomes the router's fallback (specific routes keep their files whatever the flag order);
+/// `markdown=builtin` reserves `markdown` for the overlay. Returns whether `markdown=builtin`
+/// was given.
+fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Result<bool, String> {
+    let mut markdown = false;
+    for spec in specs {
+        if is_text_builtin(spec) {
+            let text = TextAdapter::from_builtin_command(&spec.program, &spec.args)
+                .unwrap_or_else(|| Err("not a built-in text route".into()))
+                .map_err(|e| format!("--adapter {}={}: {e}", spec.language, spec.program))?;
+            router.register_fallback(spec.language.clone(), Box::new(text));
+            continue;
+        }
+        if spec.program.starts_with("builtin:") {
+            return Err(format!(
+                "--adapter {}={}: only `{}=builtin` takes a pattern list",
+                spec.language,
+                spec.program,
+                sace_adapter_text::LANGUAGE
+            ));
+        }
+        if !is_builtin(spec) {
+            continue;
+        }
+        if spec.language == "markdown" {
+            markdown = true;
+            continue;
+        }
+        let child = build_router_builtin(&spec.language).ok_or_else(|| {
+            format!(
+                "--adapter {}=builtin: unsupported built-in adapter (supported: {})",
+                spec.language,
+                BUILTIN_LANGS.join(", ")
+            )
+        })?;
+        router.register(spec.language.clone(), child);
+    }
+    if markdown {
+        router.reserve_language("markdown");
+    }
+    Ok(markdown)
 }
 
 fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
@@ -197,7 +255,11 @@ fn run() -> Result<(), String> {
                           --adapter rust=adapters/rs/target/debug/sace-adapter-rs \\\n                         \
                           --adapter python=python3,-B,adapters/py/sace_adapter_py.py\n                         \
                      --adapter markdown=builtin: in-process .md/.mdc adapter (no sidecar);\n                         \
-                     link ratchet via $SACE_MD_LINK_RATCHET (baseline-delta|touched-section|strict)"
+                     link ratchet via $SACE_MD_LINK_RATCHET (baseline-delta|touched-section|strict)\n                         \
+                     --adapter text=builtin[:<pattern>,...]: in-process lossless passthrough FALLBACK\n                         \
+                     for files no configured adapter owns ($SACE_TEXT_EXTENSIONS or the given\n                         \
+                     .ext / file name / glob list; `+` appends to the defaults); without it\n                         \
+                     unrouted files fail closed"
                 );
                 return Ok(());
             }
@@ -228,27 +290,9 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to spawn language adapter sidecar: {e}"))?,
         )
     } else {
-        if let Some(bad) = specs
-            .iter()
-            .find(|s| is_builtin(s) && !BUILTIN_LANGS.contains(&s.language.as_str()))
-        {
-            return Err(format!(
-                "--adapter {}=builtin: unsupported built-in adapter (supported: {})",
-                bad.language,
-                BUILTIN_LANGS.join(", ")
-            ));
-        }
-        let builtin_md = specs
-            .iter()
-            .any(|s| is_builtin(s) && s.language == "markdown");
         let mut router = RouterAdapter::new();
-        for spec in &specs {
-            if is_builtin(spec) {
-                if let Some(child) = build_router_builtin(&spec.language) {
-                    router.register(spec.language.clone(), child);
-                }
-                continue;
-            }
+        let builtin_md = register_builtins(&mut router, &specs)?;
+        for spec in specs.iter().filter(|s| !is_builtin(s)) {
             let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
             let mode = default_mode(&spec.language);
             let child = StdioAdapter::spawn_with_env(
@@ -260,6 +304,9 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| format!("failed to spawn `{}` adapter sidecar: {e}", spec.language))?;
             router.register_with_mode(spec.language.clone(), Box::new(child), mode);
+        }
+        if let Some(lang) = router.fallback() {
+            eprintln!("[sace-mcp] fallback route: {lang} (builtin lossless passthrough)");
         }
         if builtin_md {
             let mut md = MarkdownAdapter::from_env()?;
@@ -405,4 +452,86 @@ fn git_head_sha(dir: &str) -> Option<String> {
     let sha = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     let dirty = git(&["status", "--porcelain", "--untracked-files=no"])?;
     (dirty.is_empty() && !sha.is_empty()).then_some(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router_for(raw: &[&str]) -> Result<(RouterAdapter, bool), String> {
+        let specs = raw
+            .iter()
+            .map(|r| parse_adapter_spec(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut router = RouterAdapter::new();
+        let md = register_builtins(&mut router, &specs)?;
+        Ok((router, md))
+    }
+
+    fn lang(router: &RouterAdapter, path: &str) -> Option<String> {
+        router.language_for_path(path)
+    }
+
+    #[test]
+    fn text_builtin_is_a_fallback_below_every_specific_builtin() {
+        // The text spec comes FIRST and selects the specific adapters' extensions too: priority
+        // must not depend on flag order.
+        let (router, md) = router_for(&[
+            "text=builtin:.toml,.sql,.lean,.nix,.css",
+            "config=builtin",
+            "sql=builtin",
+            "css=builtin",
+        ])
+        .unwrap();
+        assert!(!md);
+        assert_eq!(router.fallback(), Some("text"));
+        assert_eq!(lang(&router, "Cargo.toml").as_deref(), Some("config"));
+        assert_eq!(lang(&router, "db/001.sql").as_deref(), Some("sql"));
+        assert_eq!(lang(&router, "web/a.css").as_deref(), Some("css"));
+        assert_eq!(lang(&router, "proofs/A.lean").as_deref(), Some("text"));
+        assert_eq!(lang(&router, "flake.nix").as_deref(), Some("text"));
+        assert_eq!(
+            lang(&router, "notes.txt"),
+            None,
+            "explicit list replaces defaults"
+        );
+        assert_eq!(lang(&router, "src/lib.rs"), None);
+    }
+
+    #[test]
+    fn text_builtin_never_takes_markdown_from_the_overlay() {
+        let (router, md) = router_for(&["markdown=builtin", "text=builtin:+.md,.toml"]).unwrap();
+        assert!(md);
+        assert_eq!(lang(&router, "README.md"), None, "owned by MarkdownOverlay");
+        assert_eq!(lang(&router, "docs/GUIDE.MD"), None, "any case");
+        assert_eq!(lang(&router, "notes.txt").as_deref(), Some("text"));
+        // No config adapter configured: the text route may take Cargo.toml.
+        assert_eq!(lang(&router, "Cargo.toml").as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn without_text_builtin_unconfigured_files_fail_closed() {
+        let (router, _) = router_for(&["config=builtin", "sql=builtin"]).unwrap();
+        assert_eq!(router.fallback(), None);
+        for path in ["notes.txt", "flake.nix", "proofs/A.lean", "README.md"] {
+            assert_eq!(lang(&router, path), None, "{path}");
+        }
+        assert!(router.parse_symbol_in_language("text", "x\n").is_err());
+    }
+
+    #[test]
+    fn malformed_builtin_specs_are_rejected_before_spawning() {
+        for raw in [
+            "text=builtin:",
+            "text=builtin:/abs/*.txt",
+            "text=builtin,.lean",
+            "css=builtin:.scss",
+            "cobol=builtin",
+        ] {
+            assert!(router_for(&[raw]).is_err(), "{raw}");
+        }
+        // A sidecar named `text` is still a sidecar, not the built-in.
+        let spec = parse_adapter_spec("text=python3,my_text_adapter.py").unwrap();
+        assert!(!is_builtin(&spec));
+    }
 }
