@@ -316,3 +316,76 @@ fn all_wave1_builtin_adapters_import_via_sace_mcp() {
     drop(c);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn hcl_builtin_imports_projects_and_renames_via_sace_mcp() {
+    const MAIN_TF: &str = "# Inputs.\nvariable \"region\" {\n  type = string\n}\n\nprovider \"aws\" {\n  region = var.region # var.region\n}\n\noutput \"where\" {\n  value = \"in ${var.region}\"\n}\n";
+    let base = std::env::temp_dir().join(format!("sace-mcp-hcl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("infra")).unwrap();
+    fs::write(repo.join("infra/main.tf"), MAIN_TF).unwrap();
+    fs::write(repo.join("infra/prod.tfvars"), "region = \"eu-west-1\"\n").unwrap();
+
+    let mut c = McpClient::spawn(&[
+        "--db",
+        base.join("sace.db").to_str().unwrap(),
+        "--import",
+        repo.to_str().unwrap(),
+        "--adapter",
+        "hcl=builtin",
+    ]);
+    let full = c.tool(
+        "read_container",
+        &json!({"path": "infra/main.tf", "bodies": true}),
+    );
+    assert_eq!(full["ok"], json!(true), "{full}");
+    assert!(
+        full.to_string().contains("var.region # var.region"),
+        "{full}"
+    );
+
+    let hits = c.tool(
+        "search_symbols",
+        &json!({"query": "region", "kind": "variable"}),
+    );
+    let sid = hits["result"]["matches"][0]["symbol_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no variable hit: {hits}"))
+        .to_string();
+    assert!(c.callers(&sid).contains("where"), "callers of {sid}");
+
+    // Renaming the definition alone leaves `var.region` dangling: the HCL check rejects it.
+    let r = c.edit(&[(&sid, "variable \"region\"", "variable \"aws_region\"")]);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(
+        r.to_string().contains("unresolved reference `var.region`"),
+        "{r}"
+    );
+
+    let tx = c.tool("begin_tx", &json!({}))["result"]["tx_id"]
+        .as_u64()
+        .unwrap();
+    let r = c.tool(
+        "rename_symbol",
+        &json!({"tx_id": tx, "symbol_id": sid, "new_name": "aws_region"}),
+    );
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let res = c.tool("commit", &json!({ "tx_id": tx }));
+    assert_eq!(res["ok"], json!(true), "{res}");
+
+    let full = c.tool(
+        "read_container",
+        &json!({"path": "infra/main.tf", "bodies": true}),
+    );
+    let text = full.to_string();
+    assert!(text.contains("variable \\\"aws_region\\\""), "{text}");
+    assert!(
+        text.contains("region = var.aws_region # var.region"),
+        "{text}"
+    );
+    assert!(text.contains("in ${var.aws_region}"), "{text}");
+
+    drop(c);
+    let _ = fs::remove_dir_all(&base);
+}

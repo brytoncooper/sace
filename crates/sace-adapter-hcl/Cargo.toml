@@ -1,0 +1,20 @@
+[package]
+name = "sace-adapter-hcl"
+description = "SACE built-in pure-Rust HCL / Terraform (.tf, .tfvars) LanguageAdapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = true
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
