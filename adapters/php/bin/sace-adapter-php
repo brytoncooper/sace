@@ -1,0 +1,36 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * SACE PHP / Laravel language adapter sidecar (stdio JSON-RPC).
+ *
+ *   sace-mcp --adapter php=php,adapters/php/bin/sace-adapter-php --import ./my-laravel-app
+ *
+ * Extra CLI helpers (not used by SACE):
+ *   bin/sace-adapter-php routes <repo>   print the static HTTP route table as JSON
+ */
+
+if (PHP_VERSION_ID < 80100) {
+    fwrite(STDERR, "[sace-adapter-php] PHP >= 8.1 is required (found " . PHP_VERSION . ")\n");
+    exit(1);
+}
+$autoload = dirname(__DIR__) . '/vendor/autoload.php';
+if (!is_file($autoload)) {
+    fwrite(STDERR, "[sace-adapter-php] missing dependencies: run `composer install` in " . dirname(__DIR__) . "\n");
+    exit(1);
+}
+require $autoload;
+
+// PHP's default 128M is too small for a 4,000+ file Laravel monolith. Raise it (only ever up)
+// to $SACE_PHP_MEMORY_LIMIT, default 1024M, before any import or route scan.
+Sace\PhpAdapter\MemoryLimit::apply();
+
+if (($argv[1] ?? '') === 'routes') {
+    $routes = Sace\PhpAdapter\Server::extractRoutes(['repo_root' => (string) ($argv[2] ?? '.')]);
+    echo json_encode($routes, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    exit(0);
+}
+
+exit(Sace\PhpAdapter\Server::main());

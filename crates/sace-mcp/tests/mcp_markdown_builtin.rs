@@ -1,0 +1,318 @@
+//! The real `sace-mcp` binary with `--adapter markdown=builtin` (in-process Markdown / Cursor
+//! rules adapter, no sidecar) over the persistent `SQLite` store: import, search, `callers`,
+//! heading renames caught through closure slices, `.mdc` frontmatter validation.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test-crate helpers (not only #[test] fns) abort on setup failure by design; \
+              clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
+)]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+struct McpClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl McpClient {
+    fn spawn(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+            .args(args)
+            .env_remove("SACE_MD_LINK_RATCHET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn sace-mcp binary");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn call(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(line.trim()).expect("invalid jsonrpc response");
+        assert_eq!(resp["id"], json!(id));
+        assert!(resp.get("error").is_none(), "jsonrpc error: {resp}");
+        resp["result"].clone()
+    }
+
+    fn tool(&mut self, name: &str, arguments: &Value) -> Value {
+        let res = self.call(
+            "tools/call",
+            &json!({ "name": name, "arguments": arguments }),
+        );
+        let text = res["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).expect("tool response must be JSON")
+    }
+
+    /// One tx of `(symbol_id, old, new)` replacements; returns the commit response.
+    fn edit(&mut self, edits: &[(&str, &str, &str)]) -> Value {
+        let tx = self.tool("begin_tx", &json!({}))["result"]["tx_id"]
+            .as_u64()
+            .unwrap();
+        for (sid, old, new) in edits {
+            let r = self.tool(
+                "replace_in_symbol",
+                &json!({ "tx_id": tx, "symbol_id": sid, "old": old, "new": new }),
+            );
+            assert_ne!(r["ok"], json!(false), "replace_in_symbol {sid}: {r}");
+        }
+        let res = self.tool("commit", &json!({ "tx_id": tx }));
+        if res["ok"] != json!(true) {
+            self.tool("abort", &json!({ "tx_id": tx }));
+        }
+        res
+    }
+
+    fn callers(&mut self, sid: &str) -> String {
+        self.tool("callers", &json!({ "symbol_id": sid }))["result"]["callers"].to_string()
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const A_MD: &str = "# Guide\n\n## Usage\n\nSee [the API](./b.md#old-heading).\n\n## Notes\n\nLegacy [dead](./missing.md) link.\n";
+const B_MD: &str = "# B\n\n## Old Heading\n\nContent.\n";
+const C_MD: &str = "# C\n\n## A\n\nText a.\n";
+const RULE_MDC: &str = "---\ndescription: Docs style\nglobs: \"**/*.md\"\nalwaysApply: false\n---\n\n# Docs rules\n\nKeep links relative.\n";
+
+#[test]
+fn sace_mcp_markdown_builtin_end_to_end() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-md-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let proj = base.join("proj");
+    fs::create_dir_all(proj.join(".cursor/rules")).unwrap();
+    fs::write(proj.join("a.md"), A_MD).unwrap();
+    fs::write(proj.join("b.md"), B_MD).unwrap();
+    fs::write(proj.join("c.md"), C_MD).unwrap();
+    fs::write(proj.join(".cursor/rules/docs.mdc"), RULE_MDC).unwrap();
+    let db = base.join("md.sace.db");
+    let mut c = McpClient::spawn(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--import",
+        proj.to_str().unwrap(),
+        "--adapter",
+        "markdown=builtin",
+        "--cache-cap",
+        "0",
+    ]);
+    c.call(
+        "initialize",
+        &json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "md", "version": "0" } }),
+    );
+
+    let (usage, old, c_a, fm) = (
+        "sym_md_a_md__usage",
+        "sym_md_b_md__old_heading",
+        "sym_md_c_md__a",
+        "sym_md_cursor_rules_docs_mdc__frontmatter",
+    );
+    // Sections are searchable by title, and `.mdc` rules by description.
+    let hits = c.tool("search_symbols", &json!({ "query": "Old Heading" }));
+    assert!(hits.to_string().contains(old), "{hits}");
+    let hits = c.tool(
+        "search_symbols",
+        &json!({ "query": "docs style rules", "mode": "semantic" }),
+    );
+    assert!(hits.to_string().contains(fm), "{hits}");
+    assert!(c.callers(old).contains(usage));
+
+    // A first delta commit (the import snapshot is no longer what HEAD is), then a BRAND-NEW
+    // cross-file link from c.md, whose closure slice does not contain b.md.
+    let r = c.edit(&[(c_a, "Text a.", "Text a, edited.")]);
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let r = c.edit(&[(
+        c_a,
+        "Text a, edited.",
+        "Text a, see [B](./b.md#old-heading).",
+    )]);
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert!(c.callers(old).contains(c_a), "new link recorded as an edge");
+
+    // Renaming the heading while fixing only a.md is rejected through c.md's link.
+    let r = c.edit(&[
+        (old, "## Old Heading", "## New Heading"),
+        (usage, "b.md#old-heading", "b.md#new-heading"),
+    ]);
+    let text = r.to_string();
+    assert_eq!(r["ok"], json!(false), "{text}");
+    assert!(
+        text.contains(c_a) && text.contains("#old-heading"),
+        "{text}"
+    );
+    // Fixing every caller lands.
+    let r = c.edit(&[
+        (old, "## Old Heading", "## New Heading"),
+        (usage, "b.md#old-heading", "b.md#new-heading"),
+        (c_a, "b.md#old-heading", "b.md#new-heading"),
+    ]);
+    assert_eq!(r["ok"], json!(true), "{r}");
+
+    // A new broken link is rejected (baseline-delta), the legacy one is not.
+    let r = c.edit(&[(usage, "See ", "See [gone](./gone.md) and ")]);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(r.to_string().contains("newly broken link"), "{r}");
+    let r = c.edit(&[("sym_md_a_md__notes", "Legacy", "Old legacy")]);
+    assert_eq!(r["ok"], json!(true), "{r}");
+
+    // Cursor rule frontmatter types are enforced.
+    let r = c.edit(&[(fm, "alwaysApply: false", "alwaysApply: maybe")]);
+    assert_eq!(r["ok"], json!(false), "{r}");
+    assert!(r.to_string().contains("must be a boolean"), "{r}");
+
+    drop(c);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn builtin_is_only_for_markdown() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-md-bad-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+        .args([
+            "--db",
+            base.join("x.db").to_str().unwrap(),
+            "--adapter",
+            "rust=builtin",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported built-in adapter"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn markdown_source_line_matches_exact_1_based_file_lines() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-md-lines-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("README.md"),
+        "# First\n\nIntro line.\n\n## Second\n\nBody two.\n\n## Third\n\nBody three.\n",
+    )
+    .unwrap();
+
+    let mut c = McpClient::spawn(&[
+        "--db",
+        base.join("sace.db").to_str().unwrap(),
+        "--import",
+        repo.to_str().unwrap(),
+        "--adapter",
+        "markdown=builtin",
+    ]);
+    let outline = c.tool("read_container", &json!({"path": "README.md"}));
+    assert_eq!(outline["ok"], json!(true), "{outline}");
+    let members = outline["result"]["outline"].as_array().unwrap();
+    let find_id = |needle: &str| {
+        members
+            .iter()
+            .find(|m| m["name"].as_str().unwrap().contains(needle))
+            .unwrap_or_else(|| panic!("missing `{needle}` in {members:?}"))["symbol_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let second_id = find_id("Second");
+    let third_id = find_id("Third");
+
+    let second = c.tool("read_symbol", &json!({"symbol_id": second_id}));
+    assert_eq!(second["ok"], json!(true), "{second}");
+    assert_eq!(second["result"]["source_line"], json!(5), "{second}");
+
+    let third = c.tool("read_symbol", &json!({"symbol_id": third_id}));
+    assert_eq!(third["ok"], json!(true), "{third}");
+    assert_eq!(third["result"]["source_line"], json!(9), "{third}");
+
+    drop(c);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn all_wave1_builtin_adapters_import_via_sace_mcp() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-wave1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("doc.md"), "# Doc\n\nHello.\n").unwrap();
+    fs::write(repo.join("app.css"), ".btn { color: red; }\n").unwrap();
+    fs::write(
+        repo.join("page.html"),
+        "<!DOCTYPE html>\n<html><body><main id=\"app\"><p>Hi</p></main></body></html>\n",
+    )
+    .unwrap();
+    fs::write(repo.join("settings.toml"), "[server]\nport = 8443\n").unwrap();
+    fs::write(
+        repo.join("schema.sql"),
+        "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+    )
+    .unwrap();
+
+    let mut c = McpClient::spawn(&[
+        "--db",
+        base.join("sace.db").to_str().unwrap(),
+        "--import",
+        repo.to_str().unwrap(),
+        "--adapter",
+        "markdown=builtin",
+        "--adapter",
+        "css=builtin",
+        "--adapter",
+        "html=builtin",
+        "--adapter",
+        "config=builtin",
+        "--adapter",
+        "sql=builtin",
+    ]);
+    let res = c.tool("list_containers", &json!({}));
+    assert_eq!(res["ok"], json!(true), "{res}");
+    let paths: Vec<String> = res["result"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect();
+    for expected in [
+        "doc.md",
+        "app.css",
+        "page.html",
+        "settings.toml",
+        "schema.sql",
+    ] {
+        assert!(
+            paths.iter().any(|p| p == expected),
+            "missing {expected} in {paths:?}"
+        );
+    }
+    drop(c);
+    let _ = fs::remove_dir_all(&base);
+}

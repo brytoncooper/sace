@@ -1,0 +1,20 @@
+# Workspace-wide clippy configuration (the nearest clippy.toml wins and files are NOT merged,
+# so this is the only one). Lint LEVELS live in `[workspace.lints]` in the root Cargo.toml.
+
+# `#[test]` functions and `#[cfg(test)]` modules may unwrap/expect/panic: a failed assertion IS
+# a panic. This does NOT cover non-`#[test]` helpers in integration-test crates; those opt in
+# with one documented crate-level `#![allow]` at the top of the test crate root.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = false
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "use BTreeMap/BTreeSet for deterministic hashing and replay" },
+  { path = "std::collections::HashSet", reason = "use BTreeMap/BTreeSet for deterministic hashing and replay" },
+]
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "wall-clock breaks deterministic replay; inject `sace_engine::Clock` (only xtask/benchmarks may opt out with a reasoned #[expect])" },
+  { path = "std::time::Instant::now", reason = "monotonic clock reads break deterministic replay; only benchmark timing may opt out with a reasoned #[expect]" },
+]

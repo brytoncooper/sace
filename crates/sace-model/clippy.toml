@@ -1,0 +1,55 @@
+# GENERATED-BY-HAND MIRROR of the root clippy.toml plus pure-crate bans. Clippy uses the
+# clippy.toml nearest to each crate's manifest and does NOT merge files, so this one must
+# contain every root line verbatim (`cargo xtask check-clippy-config` enforces that).
+# Workspace-wide clippy configuration (the nearest clippy.toml wins and files are NOT merged,
+# so this is the only one). Lint LEVELS live in `[workspace.lints]` in the root Cargo.toml.
+
+# `#[test]` functions and `#[cfg(test)]` modules may unwrap/expect/panic: a failed assertion IS
+# a panic. This does NOT cover non-`#[test]` helpers in integration-test crates; those opt in
+# with one documented crate-level `#![allow]` at the top of the test crate root.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = false
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "use BTreeMap/BTreeSet for deterministic hashing and replay" },
+  { path = "std::collections::HashSet", reason = "use BTreeMap/BTreeSet for deterministic hashing and replay" },
+  # ── pure-crate additions (sace-model, sace-engine): zero OS I/O ──
+  { path = "std::fs::File", reason = "pure crate: no filesystem I/O (lives in sace-git / sace-store-sqlite)" },
+  { path = "std::fs::OpenOptions", reason = "pure crate: no filesystem I/O" },
+  { path = "std::process::Command", reason = "pure crate: no subprocesses (lives in sace-adapter-stdio / sace-git)" },
+  { path = "std::net::TcpStream", reason = "pure crate: no network I/O" },
+  { path = "std::net::TcpListener", reason = "pure crate: no network I/O" },
+  { path = "std::net::UdpSocket", reason = "pure crate: no network I/O" },
+]
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "wall-clock breaks deterministic replay; inject `sace_engine::Clock` (only xtask/benchmarks may opt out with a reasoned #[expect])" },
+  { path = "std::time::Instant::now", reason = "monotonic clock reads break deterministic replay; only benchmark timing may opt out with a reasoned #[expect]" },
+  # ── pure-crate additions (sace-model, sace-engine): zero OS I/O, no threads ──
+  { path = "std::fs::read", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::read_to_string", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::write", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::create_dir", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::create_dir_all", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::remove_file", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::remove_dir", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::remove_dir_all", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::read_dir", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::metadata", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::copy", reason = "pure crate: no filesystem I/O" },
+  { path = "std::fs::rename", reason = "pure crate: no filesystem I/O" },
+  { path = "std::env::var", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::var_os", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::vars", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::args", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::args_os", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::current_dir", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::temp_dir", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::env::set_current_dir", reason = "pure crate: no ambient process state; inject it" },
+  { path = "std::process::id", reason = "pure crate: inject identity (see CommitEngine::with_pin_namespace)" },
+  { path = "std::process::exit", reason = "pure crate: return an error instead" },
+  { path = "std::thread::spawn", reason = "pure crate: no thread spawning (deterministic replay)" },
+  { path = "std::thread::sleep", reason = "pure crate: no wall-clock waits" },
+]

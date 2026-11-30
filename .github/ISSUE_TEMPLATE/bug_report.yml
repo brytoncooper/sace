@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in SACE core, sace-server, or a language adapter
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - "Core (sace-model / sace-engine / sace-store-sqlite / sace-git)"
+        - "Server & MCP (sace-server / sace-mcp)"
+        - "Rust adapter (adapters/rs)"
+        - "TypeScript adapter (adapters/ts)"
+        - "Python adapter (adapters/py)"
+        - "PHP / Laravel adapter (adapters/php)"
+        - "Markdown / MDC adapter (crates/sace-adapter-md)"
+        - "Formal verification (models/ / proofs/)"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including any error message or diagnostic output.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command, repo layout, or test case that reproduces the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "e.g. macOS arm64, Rust 1.96, PHP 8.2, Node 24, commit SHA"

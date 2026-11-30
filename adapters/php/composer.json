@@ -1,0 +1,25 @@
+{
+    "name": "sace/adapter-php",
+    "description": "SACE language adapter sidecar for PHP and Laravel (stdio JSON-RPC).",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.1",
+        "nikic/php-parser": "^5.4"
+    },
+    "autoload": {
+        "psr-4": {
+            "Sace\\PhpAdapter\\": "src/"
+        }
+    },
+    "scripts": {
+        "test": "php tests/run.php",
+        "test:e2e": "php tests/e2e/mcp_e2e.php"
+    },
+    "config": {
+        "sort-packages": true,
+        "platform": {
+            "php": "8.1.0"
+        }
+    }
+}

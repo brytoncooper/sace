@@ -1,0 +1,20 @@
+[package]
+name = "sace-adapter-config"
+description = "SACE built-in pure-Rust Structured Config & Data (.json, .jsonc, .toml, .yaml, .yml, Dockerfile, Makefile, .sh) LanguageAdapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = true
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

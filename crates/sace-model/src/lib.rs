@@ -1,0 +1,478 @@
+//! Core language-agnostic data model (SACE v3 §2).
+//!
+//! Zero OS I/O: this crate's own `clippy.toml` bans `std::fs`, `std::process`, `std::env`,
+//! `std::net` and thread spawning on top of the workspace rules.
+//!
+//! Uses `BTreeMap` / `BTreeSet` everywhere (never `HashMap` / `HashSet`) so iteration order
+//! and content hashing are 100% deterministic across runs, machines, and DST replays.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type SymbolId = String;
+pub type ContainerId = String;
+pub type Namespace = String;
+pub type BodyHash = String;
+pub type VersionHash = String;
+pub type ContractHash = String;
+pub type SnapshotId = String;
+pub type CommitId = String;
+pub type RefName = String;
+pub type AgentId = String;
+
+/// Deterministic hex-encoded SHA-256 helper.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// SHA-256 over the canonical `serde_json` encoding of `value` (the content-address of every
+/// container, snapshot and commit).
+///
+/// The bytes are EXACTLY `serde_json::to_vec(value)`: changing the encoding would re-address
+/// every stored object and break existing databases (see `crates/sace-sim/tests/fixtures`).
+///
+/// # Panics
+///
+/// Never in practice. `serde_json` serialization only fails for a `Serialize` impl that returns
+/// an error or a map with non-string keys; every caller hashes derive-`Serialize` tuples of
+/// `String`, integers, `bool`, `Vec`, and `String`-keyed `BTreeMap`/`BTreeSet`, which cannot
+/// fail. Panicking (rather than hashing a fallback) is deliberate: a silent fallback would let
+/// two distinct objects share one address.
+pub fn content_hash<T: Serialize + ?Sized>(value: &T) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "serde_json cannot fail on the String-keyed derive types hashed here (see doc); \
+                  this is the single audited infallible-encoding site in the workspace"
+    )]
+    let bytes =
+        serde_json::to_vec(value).expect("canonical JSON encoding of a hashable SACE object");
+    sha256_hex(&bytes)
+}
+
+/// Typed dependency edge between symbols or cross-language contract nodes (§2.3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EdgeKind {
+    Calls,
+    References,
+    TypeRef,
+    Instantiates,
+    ChildOf,
+    Implements,
+    Extends,
+    TraitImpl,
+    DerivesContract,
+    CrossLangContract,
+    Unresolved,
+    /// A call observed while executing code (`run_tests(record_runtime_edges: true)`). Never
+    /// stored in `SymbolVersion::refs`: runtime edges live beside the static graph
+    /// ([`RuntimeEdge`]) and are only reported by read tools (`callers`, `find_impacted_tests`).
+    ObservedRuntime,
+}
+
+/// One caller -> callee transition recorded while running tests, with its provenance.
+/// Persisted beside (never inside) the static symbol graph, so symbol hashes never change.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RuntimeEdge {
+    pub from: SymbolId,
+    pub to: SymbolId,
+    /// What observed it (e.g. the `run_tests` command line).
+    pub observed_by: String,
+    /// The commit whose code was executed.
+    pub commit_id: CommitId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DependencyEdge {
+    pub to: SymbolId,
+    pub kind: EdgeKind,
+}
+
+/// Namespace-aware scope uniqueness key (§3.3, §7).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ScopeKey {
+    pub container_id: ContainerId,
+    pub namespace: Namespace,
+    pub display_name: String,
+}
+
+/// Public face of a symbol that callers & structural dependents may rely on (§5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Face {
+    pub alive: bool,
+    pub display_name: String,
+    pub namespace: Namespace,
+    pub container_id: ContainerId,
+    pub parent_id: Option<SymbolId>,
+    pub visibility: String,
+    pub contract_hash: ContractHash,
+}
+
+/// Opaque contract object interpreted by the owning `LanguageAdapter` (§2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contract {
+    pub contract_hash: ContractHash,
+    pub language: String,
+    pub surface: String,
+}
+
+impl Contract {
+    pub fn new(language: impl Into<String>, surface: impl Into<String>) -> Self {
+        let language = language.into();
+        let surface = surface.into();
+        let hash = sha256_hex(format!("{language}\0{surface}").as_bytes());
+        Self {
+            contract_hash: hash,
+            language,
+            surface,
+        }
+    }
+}
+
+/// Immutable versioned symbol record (§2.1).
+///
+/// Strictly separates `body_hash` (canonical body only — invariant across renames/moves)
+/// from `version_hash` (full record including metadata — visible in snapshot history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolVersion {
+    pub symbol_id: SymbolId,
+    pub alive: bool,
+    pub language: String,
+    pub kind: String,
+    pub display_name: String,
+    pub namespace: Namespace,
+    pub container_id: ContainerId,
+    pub parent_id: Option<SymbolId>,
+    pub visibility: String,
+    pub body: String,
+    pub doc: String,
+    pub contract: Contract,
+    pub refs: BTreeSet<DependencyEdge>,
+    pub order_rank: u64,
+    pub body_hash: BodyHash,
+    pub version_hash: VersionHash,
+    /// Commit provenance for causal N-way merge (spec §5.4, `proofs/SACE/Merge.lean`).
+    pub body_commit: CommitId,
+    pub meta_commit: CommitId,
+    pub last_commit: CommitId,
+    /// Monotonic revision counter on a linear ref for fast Phase 2 version checks.
+    pub sym_ver: u64,
+    /// Exact 1-based declaration line in the imported Git file, when the adapter reports one
+    /// (e.g. the TypeScript adapter). Display/location metadata only: deliberately excluded from
+    /// `body_hash`, `version_hash` and the snapshot id, and absent from legacy stored records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<u32>,
+}
+
+impl SymbolVersion {
+    /// Compute canonical `body_hash` solely from the normalized body & language.
+    pub fn compute_body_hash(language: &str, body: &str) -> BodyHash {
+        sha256_hex(format!("body:{language}\0{body}").as_bytes())
+    }
+
+    /// Compute `version_hash` over `body_hash` plus all metadata.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one positional argument per hashed field, in hash order; a struct would hide that order"
+    )]
+    pub fn compute_version_hash(
+        symbol_id: &str,
+        alive: bool,
+        body_hash: &str,
+        kind: &str,
+        display_name: &str,
+        namespace: &str,
+        container_id: &str,
+        parent_id: Option<&str>,
+        visibility: &str,
+        doc: &str,
+        contract_hash: &str,
+        order_rank: u64,
+    ) -> VersionHash {
+        let payload = format!(
+            "ver:{symbol_id}\0{alive}\0{body_hash}\0{kind}\0{display_name}\0{namespace}\0{container_id}\0{}\0{visibility}\0{doc}\0{contract_hash}\0{order_rank}",
+            parent_id.unwrap_or("")
+        );
+        sha256_hex(payload.as_bytes())
+    }
+
+    /// Recompute `body_hash` and `version_hash` deterministically.
+    pub fn rehash(&mut self) {
+        self.body_hash = Self::compute_body_hash(&self.language, &self.body);
+        self.version_hash = Self::compute_version_hash(
+            &self.symbol_id,
+            self.alive,
+            &self.body_hash,
+            &self.kind,
+            &self.display_name,
+            &self.namespace,
+            &self.container_id,
+            self.parent_id.as_deref(),
+            &self.visibility,
+            &self.doc,
+            &self.contract.contract_hash,
+            self.order_rank,
+        );
+    }
+
+    /// Rename a symbol without modifying its body (`body_hash` stays identical; `version_hash` changes).
+    pub fn renamed(&self, new_name: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.display_name = new_name.into();
+        next.rehash();
+        next
+    }
+
+    /// Move a symbol to another container without modifying its body (`body_hash` stays identical).
+    pub fn moved(&self, new_container: impl Into<ContainerId>) -> Self {
+        let mut next = self.clone();
+        next.container_id = new_container.into();
+        next.rehash();
+        next
+    }
+
+    /// Create a tombstone record for a deleted symbol (permanent `symbol_id` is never reused).
+    pub fn deleted(&self) -> Self {
+        let mut next = self.clone();
+        next.alive = false;
+        next.body.clear();
+        next.refs.clear();
+        next.parent_id = None;
+        next.rehash();
+        next
+    }
+
+    pub fn face(&self) -> Face {
+        Face {
+            alive: self.alive,
+            display_name: self.display_name.clone(),
+            namespace: self.namespace.clone(),
+            container_id: self.container_id.clone(),
+            parent_id: self.parent_id.clone(),
+            visibility: self.visibility.clone(),
+            contract_hash: self.contract.contract_hash.clone(),
+        }
+    }
+
+    pub fn scope_key(&self) -> ScopeKey {
+        ScopeKey {
+            container_id: self.container_id.clone(),
+            namespace: self.namespace.clone(),
+            display_name: self.display_name.clone(),
+        }
+    }
+
+    /// Resolved outgoing dependencies (excludes `EdgeKind::Unresolved`).
+    pub fn resolved_deps(&self) -> BTreeSet<SymbolId> {
+        self.refs
+            .iter()
+            .filter(|e| e.kind != EdgeKind::Unresolved)
+            .map(|e| e.to.clone())
+            .collect()
+    }
+}
+
+/// Ordered runtime dependency entry on a container (§2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepOrderEntry {
+    pub container_id: ContainerId,
+    pub side_effect_only: bool,
+}
+
+/// Generic language-agnostic scope/container object (§2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    pub container_id: ContainerId,
+    pub language: String,
+    pub kind: String,
+    pub path_meta: String,
+    pub members: Vec<SymbolId>,
+    pub dep_order: Vec<DepOrderEntry>,
+    /// External/stdlib/package imports & header directives preserved verbatim by the owning
+    /// `LanguageAdapter` (e.g., TS `import ... from "node:fs"`, Go `import "fmt"`, Python `import os`).
+    #[serde(default)]
+    pub external_imports: Vec<String>,
+    pub ordering_sensitive: bool,
+    pub order_ver: u64,
+    pub container_hash: String,
+}
+
+impl Container {
+    pub fn new(
+        container_id: impl Into<ContainerId>,
+        language: impl Into<String>,
+        kind: impl Into<String>,
+        path_meta: impl Into<String>,
+        ordering_sensitive: bool,
+    ) -> Self {
+        let mut c = Self {
+            container_id: container_id.into(),
+            language: language.into(),
+            kind: kind.into(),
+            path_meta: path_meta.into(),
+            members: Vec::new(),
+            dep_order: Vec::new(),
+            external_imports: Vec::new(),
+            ordering_sensitive,
+            order_ver: 0,
+            container_hash: String::new(),
+        };
+        c.rehash();
+        c
+    }
+
+    pub fn rehash(&mut self) {
+        self.container_hash = content_hash(&(
+            &self.container_id,
+            &self.language,
+            &self.kind,
+            &self.path_meta,
+            &self.members,
+            &self.dep_order,
+            &self.external_imports,
+            self.ordering_sensitive,
+            self.order_ver,
+        ));
+    }
+}
+
+/// Immutable point-in-time snapshot of the entire symbol DAG (§2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub snapshot_id: SnapshotId,
+    pub symbols: BTreeMap<SymbolId, SymbolVersion>,
+    pub containers: BTreeMap<ContainerId, Container>,
+}
+
+impl Snapshot {
+    pub fn compute_id(&mut self) {
+        let sym_roots: Vec<(&String, &String)> = self
+            .symbols
+            .iter()
+            .map(|(id, sv)| (id, &sv.version_hash))
+            .collect();
+        let ctr_roots: Vec<(&String, &String)> = self
+            .containers
+            .iter()
+            .map(|(id, c)| (id, &c.container_hash))
+            .collect();
+        self.snapshot_id = content_hash(&(sym_roots, ctr_roots));
+    }
+
+    pub fn from_maps(
+        symbols: BTreeMap<SymbolId, SymbolVersion>,
+        containers: BTreeMap<ContainerId, Container>,
+    ) -> Self {
+        let mut s = Self {
+            snapshot_id: String::new(),
+            symbols,
+            containers,
+        };
+        s.compute_id();
+        s
+    }
+
+    pub fn live_symbols(&self) -> impl Iterator<Item = (&SymbolId, &SymbolVersion)> {
+        self.symbols.iter().filter(|(_, sv)| sv.alive)
+    }
+}
+
+/// Immutable DAG commit supporting both 1-parent normal commits and N-parent N-way merges (§2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub commit_id: CommitId,
+    pub parents: Vec<CommitId>,
+    pub snapshot_id: SnapshotId,
+    pub agent_id: AgentId,
+    pub seq: u64,
+    pub written_symbols: BTreeSet<SymbolId>,
+    /// Optional human/agent commit message (`commit` tool `message`). Absent on legacy commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Commit wall time in ms since the Unix epoch, read from the injected `Clock` by the
+    /// caller (never inside the pure engine). Absent on legacy commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+}
+
+impl Commit {
+    pub fn new(
+        parents: Vec<CommitId>,
+        snapshot_id: SnapshotId,
+        agent_id: impl Into<AgentId>,
+        seq: u64,
+        written_symbols: BTreeSet<SymbolId>,
+    ) -> Self {
+        let agent_id = agent_id.into();
+        Self {
+            commit_id: content_hash(&(&parents, &snapshot_id, &agent_id, seq, &written_symbols)),
+            parents,
+            snapshot_id,
+            agent_id,
+            seq,
+            written_symbols,
+            message: None,
+            timestamp_ms: None,
+        }
+    }
+
+    /// Attach an optional `message` and `timestamp_ms` and re-derive `commit_id`.
+    ///
+    /// With both `None` the commit (and its id) is byte-identical to [`Commit::new`], so every
+    /// pre-existing commit id stays valid; otherwise both fields are part of the content hash.
+    #[must_use]
+    pub fn with_meta(mut self, message: Option<String>, timestamp_ms: Option<u64>) -> Self {
+        self.message = message.filter(|m| !m.trim().is_empty());
+        self.timestamp_ms = timestamp_ms;
+        self.commit_id = if self.message.is_none() && self.timestamp_ms.is_none() {
+            content_hash(&(
+                &self.parents,
+                &self.snapshot_id,
+                &self.agent_id,
+                self.seq,
+                &self.written_symbols,
+            ))
+        } else {
+            content_hash(&(
+                &self.parents,
+                &self.snapshot_id,
+                &self.agent_id,
+                self.seq,
+                &self.written_symbols,
+                &self.message,
+                self.timestamp_ms,
+            ))
+        };
+        self
+    }
+}
+
+/// Structured diagnostic anchored to a `symbol_id` and line-within-symbol (§4, §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub symbol_id: SymbolId,
+    pub line: u32,
+    pub message: String,
+    pub suggestion: Option<String>,
+}
+
+/// One-way projected file + symbol source map (§6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolMapEntry {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub symbol_id: Option<SymbolId>,
+    pub line_offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedContainer {
+    pub files: BTreeMap<String, String>,
+    pub maps: BTreeMap<String, Vec<SymbolMapEntry>>,
+}

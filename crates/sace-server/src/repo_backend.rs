@@ -1,0 +1,2784 @@
+//! Glue binding each registry [`RepoHandle`] to the HTTP seams: the MCP Streamable HTTP backend
+//! ([`McpBackend`]) and VM delta bundles ([`DeltaBackend`]).
+//!
+//! Transaction-id model: MCP `begin_tx` returns the commit engine's `u64` tx id (owned by the MCP
+//! session that opened it and authored by its Bearer agent); `GET /v1/repos/{repo}/tx/{tx_id}/delta`
+//! addresses that same id.
+//!
+//! Durable leases: every MCP tx is ALSO a leased row of the repo's [`DurableTxStore`]
+//! (`active_txs`, `tx_<hex>` id) linked to the engine tx id ([`LeaseLink`]). Every later tool
+//! call carrying that `tx_id` first renews the lease atomically ([`DurableTxStore::heartbeat`]);
+//! an expired (or reaped / REST-aborted) lease is refused with [`rpc_code::LEASE_EXPIRED`]
+//! (HTTP `410`) even before the reaper runs. `commit` / `abort` close both sides, and
+//! [`RepoHandle::reaper_tick`] aborts the engine tx of every lease whose row is gone, so an
+//! abandoned MCP session can never keep a snapshot pinned or a repo handle busy forever.
+//!
+//! Commits: unless `RegistryConfig::two_phase_max_symbols` is `0`, MCP `commit` runs
+//! [`RepoCommitter::two_phase_commit_blocking`] — Phase 1 on a pooled compiler worker holding
+//! neither the runtime's server lock nor its store mutex (bounded by `max_queue_depth`, beyond
+//! which the call is refused with [`rpc_code::OVERLOADED`] / HTTP `429`), so reads and other
+//! sessions' edits proceed while a slow validator runs; Phase 2 is serialized under the repo's
+//! commit lock and takes the runtime's (single, shared) writer connection only for the CAS.
+//! The engine tx is then closed (and unpinned) through the regular `abort` path so `McpServer`
+//! state stays authoritative. On this `SqliteStore` every phase is `O(k)` (closure slices and
+//! a delta commit, never a full snapshot), so the two-phase path has no repo-size cap.
+
+use crate::AppState;
+use crate::auth::AgentClaims;
+use crate::compiler_pool::{
+    CommitOutcome, CompilerPool, CompilerPoolError, Phase2Path, RepoCommitter, SharedStore,
+};
+use crate::delta::{self, DeltaBackend, DeltaBundle, DeltaError};
+use crate::mcp_http::{McpBackend, rpc_code, rpc_error, tool_response};
+use crate::registry::{RegistryError, RepoEntry, RepoHandle};
+use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
+use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
+use sace_mcp::McpServer;
+use sace_mcp::test_runner::RunTestsCall;
+use sace_store_sqlite::SqliteStore;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+/// Commit retries the engine performs on a Phase 2 CAS race before reporting a conflict (also
+/// the two-phase committer's auto-rebase budget).
+const MCP_MAX_RETRIES: u32 = 3;
+
+/// Stale-contract warnings delivered per tool response.
+const MCP_MAX_WARNINGS: usize = 20;
+
+/// Warning-cursor sessions kept per repo (matches the HTTP transport's session cap).
+const MCP_MAX_SESSIONS: usize = 4096;
+
+/// Staged symbol writes allowed in one transaction.
+const MCP_MAX_STAGED_PER_TX: usize = 512;
+
+/// Snapshot cache capacity of the MCP runtime's dedicated store connection.
+const MCP_STORE_CACHE_CAP: usize = 32;
+
+/// Warning-cursor key of server-internal tool calls (reaper teardown).
+const INTERNAL_SESSION: &str = "sace-server-internal";
+
+/// Idle reader servers kept per repo for pooled reads (more concurrent reads build extra ones
+/// on demand and drop them afterwards).
+const MCP_MAX_IDLE_READERS: usize = 64;
+
+/// Read-only tools that run WITHOUT a `tx_id` on the lock-free pooled read path
+/// ([`RepoHandle::mcp_pooled_read`]): reader servers over the repo's pooled read-only WAL
+/// connections, never the runtime's server lock or writer connection. Each one only reads its
+/// `ref` (default `main`) / commit ids; a write attempted through the read path is refused
+/// (`PooledReads`), so listing a writer here fails closed, never racing the writer connection.
+const POOLED_READ_TOOLS: [&str; 15] = [
+    "head",
+    "list_containers",
+    "search_symbols",
+    "grep_graph",
+    "read_symbol",
+    "read_container",
+    "callers",
+    "read_dependency",
+    "log_commits",
+    "commit_info",
+    "list_branches",
+    "find_impacted_tests",
+    "preview_merge",
+    "graph_health",
+    "list_unresolved",
+];
+
+/// Non-Cargo `run_tests` commands (`vitest`, `pytest`, `go test`, `sh -c "echo ok"`, ...) of one
+/// repo allowed to run at once. They never take a Cargo slot (nor wait for one): this cap only
+/// bounds the scratch workspaces and child process trees a burst of them can create.
+const MCP_MAX_NON_CARGO_RUNS: usize = 16;
+
+/// Bounded pool of `run_tests` slots `0..capacity` (stdlib `Mutex` + `Condvar`, no `unsafe`):
+/// [`Self::acquire`] hands out the LOWEST free index and blocks while every slot is taken; the
+/// [`TestSlot`] guard gives its index back on drop (every exit path, panic unwind included) and
+/// wakes one waiter.
+#[derive(Debug)]
+pub struct TestSlotPool {
+    free: Mutex<BTreeSet<usize>>,
+    returned: Condvar,
+    capacity: usize,
+}
+
+impl TestSlotPool {
+    /// A pool of `capacity` slots (`0` behaves as `1`).
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            free: Mutex::new((0..capacity).collect()),
+            returned: Condvar::new(),
+            capacity,
+        }
+    }
+
+    /// Slots in the pool.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Slots free right now.
+    pub fn available(&self) -> usize {
+        self.free_slots().len()
+    }
+
+    /// Take the lowest free slot, waiting for one to be returned while all are taken.
+    pub fn acquire(&self) -> TestSlot<'_> {
+        let mut free = self.free_slots();
+        loop {
+            if let Some(index) = free.pop_first() {
+                return TestSlot { pool: self, index };
+            }
+            free = self
+                .returned
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn free_slots(&self) -> MutexGuard<'_, BTreeSet<usize>> {
+        // The free set is only ever popped or extended: a panicked holder leaves it whole.
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One held slot of a [`TestSlotPool`], returned to it on drop.
+#[derive(Debug)]
+pub struct TestSlot<'a> {
+    pool: &'a TestSlotPool,
+    index: usize,
+}
+
+impl TestSlot<'_> {
+    /// This slot's index (`0..capacity`).
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl Drop for TestSlot<'_> {
+    fn drop(&mut self) {
+        self.pool.free_slots().insert(self.index);
+        self.pool.returned.notify_one();
+    }
+}
+
+/// Private `CARGO_TARGET_DIR` of Cargo `run_tests` slot `index` of the repo at `repo_root`:
+/// `<isolated_cargo_target_dir>/slot-<index>`, outside `repo_root` and persistent across runs,
+/// so each slot stays warm (incremental) and no two concurrent Cargo runs ever share one.
+pub fn slot_target_dir(repo_root: Option<&std::path::Path>, index: usize) -> std::path::PathBuf {
+    sace_mcp::test_runner::isolated_cargo_target_dir(repo_root).join(format!("slot-{index}"))
+}
+
+/// `true` when `word` names a program that builds through Cargo's target dir: `cargo` (and its
+/// `cargo-*` subcommand binaries), `rustc`, `rustup`, by file name (any directory, `.exe`).
+fn is_cargo_program(word: &str) -> bool {
+    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let file = file.strip_suffix(".exe").unwrap_or(file);
+    matches!(file, "cargo" | "rustc" | "rustup") || file.starts_with("cargo-")
+}
+
+/// `true` when a `run_tests` call (its MCP `command` / `args`) is a Cargo / Rust build: the
+/// command itself is `cargo` / `rustc` / `rustup`, or a word of any argument names one, which
+/// covers shell wrappers (`sh -c "cd x && cargo test"`), `env K=V cargo ...` and `xargs cargo`.
+/// Deliberately biased toward Cargo: a false positive only waits for a Cargo slot. Wrappers that
+/// hide their cargo call (`make test`, `npm run test`) count as non-Cargo runs and keep the
+/// shared default target dir.
+fn is_cargo_run(args: &Value) -> bool {
+    let command = args
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let words = args
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    std::iter::once(command).chain(words).any(|arg| {
+        arg.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
+            .any(is_cargo_program)
+    })
+}
+
+/// The durable lease backing one open MCP transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseLink {
+    /// `tx_<hex>` row id in the repo's `active_txs`.
+    pub durable_tx_id: String,
+    /// Owner (the Bearer agent that ran `begin_tx`).
+    pub agent_id: String,
+    /// Lease length granted on `begin_tx` and on every heartbeat.
+    pub lease_ms: u64,
+}
+
+/// Outcome of one [`RepoHandle::reaper_tick`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReaperTick {
+    /// Expired durable leases deleted (and unpinned) by this pass.
+    pub leases_reaped: usize,
+    /// In-memory MCP engine txs aborted (and unpinned) because their lease row is gone.
+    pub mcp_txs_aborted: usize,
+    /// Durable leased txs still open after the pass.
+    pub live_leases: usize,
+}
+
+/// Per-repo MCP runtime: one stateful [`McpServer`] (open txs) plus a dedicated writer
+/// connection to the repo DB, because the engine needs `&mut dyn ObjectStore`. Stateful calls
+/// serialize on one mutex, mirroring the single-threaded `sace-mcp` model, except a commit's
+/// Phase 1 / Phase 2 and a `run_tests` command (planned under the lock, run without it, in a
+/// [`TestSlotPool`] slot).
+/// Tx-free reads ([`POOLED_READ_TOOLS`]) take neither: they run in parallel on idle reader
+/// servers over the repo's pooled read-only WAL connections.
+pub struct McpRuntime {
+    inner: Mutex<McpInner>,
+    /// The runtime's ONE writer connection, shared by tool calls and the committer's Phase 2:
+    /// a second writer connection to the same WAL DB races deferred-transaction upgrades
+    /// (`SQLITE_BUSY` "database is locked") under swarm load.
+    store: Arc<Mutex<SqliteStore>>,
+    /// Slots of Cargo `run_tests` ([`is_cargo_run`]), each held for a whole run (plan +
+    /// command), and ONLY by `run_tests`: up to `test_slots_per_repo` Cargo runs overlap, slot
+    /// `i` building into its own warm `CARGO_TARGET_DIR` ([`slot_target_dir`]), so concurrent
+    /// `cargo test`s of different workspaces never share a target dir (where they would execute
+    /// each other's test binaries). Reads, edits and commits never take one.
+    cargo_slots: TestSlotPool,
+    /// Slots of every other `run_tests` (at most [`MCP_MAX_NON_CARGO_RUNS`] at once): they keep
+    /// the default target dir and never wait for a Cargo slot.
+    other_slots: TestSlotPool,
+    /// Engine tx id -> (durable lease, last known `lease_expires_at_ms`).
+    leases: Mutex<BTreeMap<u64, (LeaseLink, u64)>>,
+    /// Session key -> that session's stale-contract warning cursor (at most
+    /// `MCP_MAX_SESSIONS`, oldest key evicted first). Owned HERE, not by the stateful server,
+    /// so pooled reads (no `inner` lock) and stateful calls advance ONE cursor per session:
+    /// a stateful call holds its session's slot for the whole call, a pooled read only for its
+    /// warnings step. Lock order: `inner` -> `store` -> one slot; the map lock is never held
+    /// while a slot is locked.
+    cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_engine::WarningCursor>>>>,
+    /// Idle reader servers for pooled reads (each keeps its own read-only dependency index).
+    readers: Mutex<Vec<McpServer>>,
+    /// Held for a whole off-lock `export_git`, and ONLY by it: exports of this repo never
+    /// interleave their file writes (they used to serialize on `inner`), while every other
+    /// call proceeds.
+    export_slot: Mutex<()>,
+    /// `run_tests` scaffold root, also given to every reader server.
+    repo_root: Option<std::path::PathBuf>,
+    /// Soft tx-size advisory threshold, also given to every reader server.
+    tx_warn_threshold: usize,
+    /// Two-phase committer: Phase 1 on the pool with no runtime / store lock, Phase 2 under its
+    /// commit lock + the store mutex only (never the `inner` server lock).
+    committer: RepoCommitter,
+    clock: Arc<dyn Clock>,
+    default_lease_ms: u64,
+    /// `commit` via [`RepoCommitter`] unless `0` (debugging). The symbol cap never applies to
+    /// this `SqliteStore`: its two-phase commit is `O(k)` end to end.
+    two_phase_max_symbols: usize,
+    /// Set once a commit saw the repo above `two_phase_max_symbols`: later commits go straight
+    /// to the engine's O(k) delta commit (no wasted full-snapshot load).
+    large_repo: AtomicBool,
+}
+
+/// State guarded by [`McpRuntime`]'s mutex.
+struct McpInner {
+    server: McpServer,
+    /// Engine txs whose commit is in flight: every other call on them is refused until it ends,
+    /// so a staged write can never race (and be lost by) a landing commit.
+    committing: BTreeSet<u64>,
+}
+
+impl std::fmt::Debug for McpRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpRuntime")
+            .field("committer", &self.committer)
+            .field("default_lease_ms", &self.default_lease_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A tx-scoped call refused because the tx is mid-commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxBusy;
+
+/// Marks one engine tx as committing; clears the mark on drop (every exit path).
+struct CommitGuard<'a> {
+    runtime: &'a McpRuntime,
+    tx_id: u64,
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.lock().committing.remove(&self.tx_id);
+    }
+}
+
+/// `(reply, open txs before, open txs after)` of one runtime call.
+type Counted = (Option<Value>, usize, usize);
+
+impl McpRuntime {
+    /// Open the runtime for `entry`: its own `SqliteStore` connection and a fresh `McpServer`,
+    /// plus a two-phase committer (own writer connection) over the repo's `compiler_pool`.
+    /// `tx_warn_threshold` is the server's soft tx-size advisory threshold (`0` = off).
+    pub fn open(
+        entry: &RepoEntry,
+        compiler_pool: &CompilerPool,
+        guard_adapter: &Arc<dyn LanguageAdapter>,
+        clock: &Arc<dyn Clock>,
+        default_lease_ms: u64,
+        two_phase_max_symbols: usize,
+        tx_warn_threshold: usize,
+    ) -> Result<Self, RegistryError> {
+        let open = |cap: usize| {
+            SqliteStore::open(&entry.db_path, cap).map_err(|e| RegistryError::Store {
+                repo_id: entry.repo_id.clone(),
+                message: e.to_string(),
+            })
+        };
+        let store = Arc::new(Mutex::new(open(MCP_STORE_CACHE_CAP)?));
+        let commit_store: SharedStore = store.clone();
+        let server = mcp_server(clock, entry.repo_root.as_ref(), tx_warn_threshold);
+        let committer = RepoCommitter::new(
+            commit_store,
+            compiler_pool.clone(),
+            Arc::clone(guard_adapter),
+        )
+        .with_max_auto_rebases(MCP_MAX_RETRIES)
+        .with_locked_fallback(true)
+        .with_max_symbols(Some(two_phase_max_symbols));
+        Ok(Self {
+            inner: Mutex::new(McpInner {
+                server,
+                committing: BTreeSet::new(),
+            }),
+            store,
+            cargo_slots: TestSlotPool::new(crate::default_test_slots()),
+            other_slots: TestSlotPool::new(MCP_MAX_NON_CARGO_RUNS),
+            leases: Mutex::new(BTreeMap::new()),
+            cursors: Mutex::new(BTreeMap::new()),
+            readers: Mutex::new(Vec::new()),
+            export_slot: Mutex::new(()),
+            repo_root: entry.repo_root.clone(),
+            tx_warn_threshold,
+            committer,
+            clock: Arc::clone(clock),
+            default_lease_ms,
+            two_phase_max_symbols,
+            large_repo: AtomicBool::new(false),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, McpInner> {
+        // Every critical section is a whole `handle_jsonrpc` call; the server stays consistent.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn store_lock(&self) -> MutexGuard<'_, SqliteStore> {
+        // Store calls leave the connection consistent (each write is its own SQL transaction).
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lease_table(&self) -> MutexGuard<'_, BTreeMap<u64, (LeaseLink, u64)>> {
+        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Handle one JSON-RPC message; also returns the open-tx count before and after it.
+    pub fn handle_jsonrpc(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+    ) -> Counted {
+        let mut inner = self.lock();
+        self.run_locked(&mut inner, adapter, session_key, msg)
+    }
+
+    /// Run one message with the server lock held (`inner`) and the store mutex taken inside it
+    /// (lock order: `inner` -> `store`; Phase 2 takes only `store`).
+    fn run_locked(
+        &self,
+        inner: &mut McpInner,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+    ) -> Counted {
+        let server = &mut inner.server;
+        let mut store = self.store_lock();
+        let before = server.commit_engine().active_tx_count();
+        let reply = self.with_session_cursor(server, session_key, |server| {
+            server.handle_jsonrpc(&mut *store, adapter, session_key, msg)
+        });
+        let after = server.commit_engine().active_tx_count();
+        (reply, before, after)
+    }
+
+    /// [`Self::handle_jsonrpc`] for a call scoped to `tx_id`, refused while that tx commits.
+    fn handle_tx_jsonrpc(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+        tx_id: u64,
+    ) -> Result<Counted, TxBusy> {
+        let mut inner = self.lock();
+        if inner.committing.contains(&tx_id) {
+            return Err(TxBusy);
+        }
+        Ok(self.run_locked(&mut inner, adapter, session_key, msg))
+    }
+
+    /// Mark `tx_id` as committing and snapshot its handle (`Ok(None)`: not an open tx).
+    fn begin_commit(&self, tx_id: u64) -> Result<(CommitGuard<'_>, Option<TxHandle>), TxBusy> {
+        let mut inner = self.lock();
+        if !inner.committing.insert(tx_id) {
+            return Err(TxBusy);
+        }
+        let tx = inner.server.commit_engine().active_tx(tx_id).cloned();
+        drop(inner);
+        Ok((
+            CommitGuard {
+                runtime: self,
+                tx_id,
+            },
+            tx,
+        ))
+    }
+
+    /// Clone of open engine tx `tx_id`.
+    pub fn tx_snapshot(&self, tx_id: u64) -> Option<TxHandle> {
+        self.lock().server.commit_engine().active_tx(tx_id).cloned()
+    }
+
+    /// Open engine txs right now.
+    pub fn open_tx_count(&self) -> usize {
+        self.lock().server.commit_engine().active_tx_count()
+    }
+
+    /// The durable lease linked to engine tx `tx_id`.
+    pub fn lease_of(&self, tx_id: u64) -> Option<LeaseLink> {
+        self.lease_table().get(&tx_id).map(|(link, _)| link.clone())
+    }
+
+    /// Every `(engine tx id, lease)` link.
+    pub fn leases_snapshot(&self) -> Vec<(u64, LeaseLink)> {
+        self.lease_table()
+            .iter()
+            .map(|(id, (link, _))| (*id, link.clone()))
+            .collect()
+    }
+
+    fn lease_entry(&self, tx_id: u64) -> Option<(LeaseLink, u64)> {
+        self.lease_table().get(&tx_id).cloned()
+    }
+
+    fn link_lease(&self, tx_id: u64, link: LeaseLink, expires_at_ms: u64) {
+        self.lease_table().insert(tx_id, (link, expires_at_ms));
+    }
+
+    fn renewed_lease(&self, tx_id: u64, expires_at_ms: u64) {
+        if let Some((_, deadline)) = self.lease_table().get_mut(&tx_id) {
+            *deadline = expires_at_ms;
+        }
+    }
+
+    fn unlink_lease(&self, tx_id: u64) -> Option<LeaseLink> {
+        self.lease_table().remove(&tx_id).map(|(link, _)| link)
+    }
+
+    /// The two-phase committer (Phase 1 pool + serialized Phase 2).
+    pub fn committer(&self) -> &RepoCommitter {
+        &self.committer
+    }
+
+    /// Delta bundle of open MCP transaction `tx_id`, which `agent_id` must own.
+    pub fn tx_delta(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        agent_id: &str,
+        tx_id: u64,
+    ) -> Result<DeltaBundle, DeltaError> {
+        let inner = self.lock();
+        let tx = inner
+            .server
+            .commit_engine()
+            .active_tx(tx_id)
+            .ok_or_else(|| DeltaError::TxNotFound(tx_id.to_string()))?;
+        if tx.agent_id != agent_id {
+            return Err(DeltaError::Forbidden(format!(
+                "tx {tx_id} is not an open transaction of agent `{agent_id}`"
+            )));
+        }
+        let store = self.store_lock();
+        delta::compute_tx_delta(
+            &*store,
+            adapter,
+            &tx.base_snapshot_id,
+            &tx.writes,
+            ContainerOps {
+                writes: &tx.container_writes,
+                deleted: &tx.deleted_containers,
+            },
+        )
+    }
+}
+
+impl McpRuntime {
+    /// Allow `slots` concurrent Cargo `run_tests` on this repo (`0` behaves as `1`;
+    /// `RegistryConfig::test_slots_per_repo`). Call it before the runtime serves any call.
+    pub fn with_test_slots(mut self, slots: usize) -> Self {
+        self.cargo_slots = TestSlotPool::new(slots);
+        self
+    }
+
+    /// Hold a `run_tests` slot for a call with MCP `args` until the guard drops: a Cargo run
+    /// ([`is_cargo_run`]) waits for a free Cargo slot and also gets that slot's private
+    /// `CARGO_TARGET_DIR`; any other run takes a non-Cargo slot (`None`: default target dir), so
+    /// it never queues behind a Cargo build.
+    fn test_slot(&self, args: &Value) -> (TestSlot<'_>, Option<std::path::PathBuf>) {
+        if is_cargo_run(args) {
+            let slot = self.cargo_slots.acquire();
+            let dir = slot_target_dir(self.repo_root.as_deref(), slot.index());
+            (slot, Some(dir))
+        } else {
+            (self.other_slots.acquire(), None)
+        }
+    }
+
+    /// Phase A of a lock-free `run_tests`: validate and plan the run under the server lock and
+    /// the store mutex (lock order `inner` -> `store`, as in [`Self::run_locked`]), and return
+    /// with BOTH released. The test command therefore never blocks reads, edits or commits of
+    /// other sessions on this repo. Refused while `tx_id` is committing.
+    fn begin_run_tests(
+        &self,
+        session_key: &str,
+        args: &Value,
+        tx_id: Option<u64>,
+    ) -> Result<RunTestsCall, TxBusy> {
+        let mut inner = self.lock();
+        if tx_id.is_some_and(|id| inner.committing.contains(&id)) {
+            return Err(TxBusy);
+        }
+        let mut store = self.store_lock();
+        Ok(
+            self.with_session_cursor(&mut inner.server, session_key, |server| {
+                server.begin_run_tests(&mut *store, session_key, args)
+            }),
+        )
+    }
+}
+
+impl McpRuntime {
+    /// `session_key`'s warning-cursor slot, created (evicting the oldest key at
+    /// `MCP_MAX_SESSIONS`, like `McpServer`'s own session table) on first use.
+    fn cursor_slot(&self, session_key: &str) -> Arc<Mutex<sace_engine::WarningCursor>> {
+        let mut slots = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = slots.get(session_key) {
+            return Arc::clone(slot);
+        }
+        if slots.len() >= MCP_MAX_SESSIONS
+            && let Some(oldest) = slots.keys().next().cloned()
+        {
+            slots.remove(&oldest);
+        }
+        let slot = Arc::new(Mutex::new(sace_engine::WarningCursor::new(
+            MCP_MAX_WARNINGS,
+        )));
+        slots.insert(session_key.to_string(), Arc::clone(&slot));
+        slot
+    }
+
+    /// Run `call` on `server` with `session_key`'s cursor attached (and detached again after),
+    /// holding that session's slot throughout: the stateful half of the shared-cursor protocol.
+    fn with_session_cursor<R>(
+        &self,
+        server: &mut McpServer,
+        session_key: &str,
+        call: impl FnOnce(&mut McpServer) -> R,
+    ) -> R {
+        let slot = self.cursor_slot(session_key);
+        // A panicked holder left the cursor whole (it was only being read or replaced).
+        let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let attached = std::mem::replace(
+            &mut *cursor,
+            sace_engine::WarningCursor::new(MCP_MAX_WARNINGS),
+        );
+        server.put_warning_cursor(session_key, attached);
+        let out = call(server);
+        if let Some(detached) = server.take_warning_cursor(session_key) {
+            *cursor = detached;
+        }
+        out
+    }
+
+    /// An idle reader server for one pooled read (a new one when every reader is busy).
+    fn checkout_reader(&self) -> McpServer {
+        let idle = self
+            .readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        idle.unwrap_or_else(|| {
+            mcp_server(&self.clock, self.repo_root.as_ref(), self.tx_warn_threshold)
+        })
+    }
+
+    /// The repo's `export_git` slot (one export at a time per repo; see `export_slot`).
+    fn export_slot(&self) -> MutexGuard<'_, ()> {
+        // Guards no data: a panicked holder leaves nothing inconsistent.
+        self.export_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Return `reader` to the idle pool (dropped beyond `MCP_MAX_IDLE_READERS`).
+    fn return_reader(&self, reader: McpServer) {
+        let mut idle = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < MCP_MAX_IDLE_READERS {
+            idle.push(reader);
+        }
+    }
+}
+
+/// A fresh [`McpServer`] with this server's limits: the stateful one of [`McpRuntime::open`]
+/// and every pooled reader.
+fn mcp_server(
+    clock: &Arc<dyn Clock>,
+    repo_root: Option<&std::path::PathBuf>,
+    tx_warn_threshold: usize,
+) -> McpServer {
+    let server = McpServer::with_limits(
+        MCP_MAX_RETRIES,
+        MCP_MAX_WARNINGS,
+        MCP_MAX_SESSIONS,
+        MCP_MAX_STAGED_PER_TX,
+    )
+    .with_clock(Arc::clone(clock))
+    .with_tx_warn_threshold(tx_warn_threshold);
+    match repo_root {
+        Some(root) => server.with_repo_root(root.clone()),
+        None => server,
+    }
+}
+
+/// A parsed `tools/call` request.
+struct ToolCall<'a> {
+    id: Value,
+    tool: &'a str,
+    args: &'a Value,
+    tx_id: Option<u64>,
+}
+
+impl<'a> ToolCall<'a> {
+    fn parse(msg: &'a Value) -> Option<Self> {
+        if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return None;
+        }
+        let id = msg.get("id")?.clone();
+        let params = msg.get("params")?;
+        let tool = params.get("name").and_then(Value::as_str)?;
+        let args = params.get("arguments").unwrap_or(&Value::Null);
+        Some(Self {
+            id,
+            tool,
+            args,
+            tx_id: args.get("tx_id").and_then(Value::as_u64),
+        })
+    }
+}
+
+/// A `tools/call` reply envelope (`ToolResponse` JSON as the single text content item).
+fn tool_reply(id: Value, ok: bool, warnings: Value, result: Value) -> Value {
+    let mut response = Map::new();
+    response.insert("ok".into(), Value::Bool(ok));
+    response.insert("warnings".into(), warnings);
+    response.insert("result".into(), result);
+    let text = serde_json::to_string_pretty(&Value::Object(response)).unwrap_or_default();
+    let mut envelope = Map::new();
+    envelope.insert("jsonrpc".into(), Value::from("2.0"));
+    envelope.insert("id".into(), id);
+    envelope.insert(
+        "result".into(),
+        json!({ "isError": !ok, "content": [{ "type": "text", "text": text }] }),
+    );
+    Value::Object(envelope)
+}
+
+/// Empty `WarningDelivery`.
+fn no_warnings() -> Value {
+    json!({ "shown": [], "overflow_count": 0 })
+}
+
+/// Merge `extra` into the `result` object of a successful tool reply.
+fn with_result_fields(reply: Value, extra: Map<String, Value>) -> Value {
+    let Some(mut response) = tool_response(&reply) else {
+        return reply;
+    };
+    if let Some(Value::Object(result)) = response.get_mut("result") {
+        result.extend(extra);
+    }
+    let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let id = reply.get("id").cloned().unwrap_or(Value::Null);
+    let warnings = response
+        .get("warnings")
+        .cloned()
+        .unwrap_or_else(no_warnings);
+    let result = response.get("result").cloned().unwrap_or(Value::Null);
+    tool_reply(id, ok, warnings, result)
+}
+
+/// `true` when `reply` is a successful tool call.
+fn tool_ok(reply: &Value) -> bool {
+    tool_response(reply)
+        .and_then(|r| r.get("ok").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Error result of a refused commit whose tx stays open (mirrors `sace-mcp`'s shape).
+fn commit_failure(tx_id: u64, message: &str, conflict: bool, extra: Map<String, Value>) -> Value {
+    let mut result = Map::new();
+    result.insert("error".into(), Value::from(message));
+    result.insert("tx_id".into(), json!(tx_id));
+    result.insert("tx_alive".into(), Value::Bool(true));
+    result.insert("conflict".into(), Value::Bool(conflict));
+    result.extend(extra);
+    Value::Object(result)
+}
+
+fn is_conflict(e: &CommitError) -> bool {
+    matches!(
+        e,
+        CommitError::WriteConflict(_)
+            | CommitError::ContainerConflict(_)
+            | CommitError::ScopeCollision { .. }
+            | CommitError::RetriesExhausted { .. }
+    )
+}
+
+fn phase2_path_name(path: Phase2Path) -> &'static str {
+    match path {
+        Phase2Path::FastForward => "fast_forward",
+        Phase2Path::Orthogonal => "orthogonal",
+        Phase2Path::Revalidated => "revalidated",
+    }
+}
+
+fn tx_busy_error(id: Value, tx_id: u64) -> Value {
+    rpc_error(
+        id,
+        rpc_code::TX_BUSY,
+        format!("tx {tx_id} is committing; retry once that commit finishes"),
+    )
+}
+
+fn lease_expired_error(id: Value, tx_id: u64, link: &LeaseLink, expired_at: Option<u64>) -> Value {
+    let mut err = rpc_error(
+        id,
+        rpc_code::LEASE_EXPIRED,
+        format!(
+            "tx {tx_id} lease expired (durable tx {}): the transaction is gone; begin_tx again",
+            link.durable_tx_id
+        ),
+    );
+    if let Some(obj) = err.get_mut("error").and_then(Value::as_object_mut) {
+        obj.insert(
+            "data".into(),
+            json!({
+                "tx_id": tx_id,
+                "durable_tx_id": link.durable_tx_id,
+                "lease_expires_at_ms": expired_at,
+                "http_status": 410,
+            }),
+        );
+    }
+    err
+}
+
+/// `true` when `call` takes the pooled read path: a [`POOLED_READ_TOOLS`] call whose `tx_id` is
+/// absent or `null`. Any other `tx_id` (even a malformed one) stays on the stateful path, which
+/// owns tx-scoped reads and their errors.
+fn is_pooled_read(call: &ToolCall<'_>) -> bool {
+    POOLED_READ_TOOLS.contains(&call.tool) && call.args.get("tx_id").is_none_or(Value::is_null)
+}
+
+/// The `tools/call` envelope [`McpServer::handle_jsonrpc`] builds around `response`, byte for
+/// byte (the `ToolResponse` text keeps its `ok`, `warnings`, `result` field order).
+fn detached_reply(id: &Value, response: &sace_mcp::ToolResponse) -> Value {
+    let text = serde_json::to_string_pretty(response).unwrap_or_default();
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "isError": !response.ok, "content": [{ "type": "text", "text": text }] },
+    })
+}
+
+impl RepoHandle {
+    /// Run `counted` and move this handle's in-flight tx count by the engine's open-tx delta:
+    /// open MCP txs pin the handle against LRU eviction until they commit or abort.
+    fn apply_counts(&self, (reply, before, after): Counted) -> Option<Value> {
+        for _ in before..after {
+            self.tx_opened();
+        }
+        for _ in after..before {
+            self.tx_closed();
+        }
+        reply
+    }
+
+    fn raw_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
+        let counted = self
+            .mcp()
+            .handle_jsonrpc(self.adapter().as_ref(), session_key, msg);
+        self.apply_counts(counted)
+    }
+
+    /// Close engine tx `tx_id` (drop it, release its GC pin) through the counted path.
+    fn engine_abort(&self, session_key: &str, tx_id: u64) -> Option<Value> {
+        let abort = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
+        });
+        self.raw_jsonrpc(session_key, &abort)
+    }
+
+    /// Check `tx_id`'s durable lease and renew it on activity (`Err` = the JSON-RPC refusal).
+    /// Unlinked txs pass. While more than half of the lease remains (by the injected clock and
+    /// the last known deadline) nothing is written; past half-life one atomic `SQLite` heartbeat
+    /// both re-checks liveness and extends it. That bounds lease writes to ~2 per lease period
+    /// per tx instead of one per tool call (1,000+ agents share each repo's WAL writer).
+    /// A row deleted out of band (REST `DELETE`) is noticed at the next renewal, and the
+    /// reaper tears its engine tx down within one tick.
+    fn lease_check(&self, id: &Value, tx_id: u64) -> Result<(), Value> {
+        let Some((link, deadline)) = self.mcp().lease_entry(tx_id) else {
+            return Ok(());
+        };
+        let now = self.mcp().clock.now_ms();
+        if deadline > now && deadline - now > link.lease_ms / 2 {
+            return Ok(());
+        }
+        match self
+            .tx_store()
+            .heartbeat(&link.durable_tx_id, &link.agent_id, link.lease_ms)
+        {
+            Ok(meta) => {
+                self.mcp().renewed_lease(tx_id, meta.lease_expires_at_ms);
+                Ok(())
+            }
+            Err(TxStoreError::LeaseExpired {
+                lease_expires_at_ms,
+                ..
+            }) => Err(lease_expired_error(
+                id.clone(),
+                tx_id,
+                &link,
+                Some(lease_expires_at_ms),
+            )),
+            // Reaped, or aborted over REST: the tx is gone even if the reaper has not yet
+            // torn down the engine side.
+            Err(TxStoreError::NotFound(_)) => {
+                Err(lease_expired_error(id.clone(), tx_id, &link, None))
+            }
+            Err(e) => Err(rpc_error(
+                id.clone(),
+                rpc_code::INTERNAL_ERROR,
+                format!("lease check for tx {tx_id} failed: {e}"),
+            )),
+        }
+    }
+
+    /// `begin_tx`: open the engine tx, then its durable lease (fail closed: no lease, no tx).
+    fn mcp_begin_tx(&self, session_key: &str, msg: &Value, call: &ToolCall<'_>) -> Option<Value> {
+        let lease_ms = match call.args.get("lease_ms") {
+            None | Some(Value::Null) => self.mcp().default_lease_ms,
+            Some(v) => match v.as_u64() {
+                Some(ms) if (1..=MAX_LEASE_MS).contains(&ms) => ms,
+                _ => {
+                    return Some(rpc_error(
+                        call.id.clone(),
+                        rpc_code::INVALID_PARAMS,
+                        format!("`lease_ms` must be an integer in 1..={MAX_LEASE_MS}"),
+                    ));
+                }
+            },
+        };
+        let reply = self.raw_jsonrpc(session_key, msg)?;
+        let Some(tx_id) = tool_response(&reply)
+            .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+            .and_then(|r| r.get("result")?.get("tx_id")?.as_u64())
+        else {
+            return Some(reply);
+        };
+        let Some(tx) = self.mcp().tx_snapshot(tx_id) else {
+            return Some(reply);
+        };
+        let tx_store = self.tx_store();
+        let meta = match tx_store.begin_tx(&tx.agent_id, &tx.base_snapshot_id, lease_ms) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let _closed = self.engine_abort(session_key, tx_id);
+                return Some(rpc_error(
+                    call.id.clone(),
+                    rpc_code::INTERNAL_ERROR,
+                    format!("could not open a durable lease for tx {tx_id}: {e}"),
+                ));
+            }
+        };
+        // Durable tx metadata for operators / crash forensics (best effort: the lease itself
+        // is already durable and pinned).
+        let _saved = tx_store.save_staged(
+            &meta.tx_id,
+            meta.tx_version,
+            &json!({
+                "kind": "mcp",
+                "repo_id": self.repo_id(),
+                "engine_tx_id": tx_id,
+                "base_commit": tx.base_commit,
+                "target_ref": tx.target_ref,
+            }),
+        );
+        self.mcp().link_lease(
+            tx_id,
+            LeaseLink {
+                durable_tx_id: meta.tx_id.clone(),
+                agent_id: tx.agent_id.clone(),
+                lease_ms,
+            },
+            meta.lease_expires_at_ms,
+        );
+        let mut extra = Map::new();
+        extra.insert(
+            "lease".into(),
+            json!({
+                "durable_tx_id": meta.tx_id,
+                "lease_ms": lease_ms,
+                "lease_expires_at_ms": meta.lease_expires_at_ms,
+            }),
+        );
+        Some(with_result_fields(reply, extra))
+    }
+
+    /// `abort`: close the engine tx, then delete its durable lease row (and pin).
+    fn mcp_abort(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        let reply =
+            match self
+                .mcp()
+                .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
+            {
+                Ok(counted) => self.apply_counts(counted),
+                Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
+            };
+        if let Some(link) = self.mcp().unlink_lease(tx_id) {
+            match self
+                .tx_store()
+                .abort_tx(&link.durable_tx_id, &link.agent_id)
+            {
+                Ok(_) | Err(TxStoreError::NotFound(_)) => {}
+                Err(e) => eprintln!(
+                    "sace-server: repo `{}`: releasing lease {} of aborted tx {tx_id} failed \
+                     (the reaper will retry): {e}",
+                    self.repo_id(),
+                    link.durable_tx_id
+                ),
+            }
+        }
+        reply
+    }
+
+    /// `commit`: lease check, then the two-phase commit (legacy in-lock commit outside a Tokio
+    /// runtime). On success both the engine tx and the durable lease are closed and unpinned.
+    fn mcp_commit(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        let (guard, tx) = match self.mcp().begin_commit(tx_id) {
+            Ok(started) => started,
+            Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
+        };
+        if let Err(refusal) = self.lease_check(&call.id, tx_id) {
+            return Some(refusal);
+        }
+        let mcp = self.mcp();
+        let runtime = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|_| mcp.two_phase_max_symbols > 0 && !mcp.large_repo.load(Ordering::Relaxed));
+        let pooled = match (runtime, tx) {
+            (Some(runtime), Some(tx)) => self.two_phase_commit(&runtime, session_key, call, &tx),
+            _ => None,
+        };
+        let reply = if let Some(reply) = pooled {
+            Some(reply)
+        } else {
+            // Not an open tx (the engine reports it), a repo above `two_phase_max_symbols`, or
+            // no runtime to drive the pool: the engine's own single-lock O(k) delta commit
+            // (still atomic, still `tx_alive` on failure).
+            let counted = {
+                let mut inner = self.mcp().lock();
+                self.mcp()
+                    .run_locked(&mut inner, self.adapter().as_ref(), session_key, msg)
+            };
+            self.apply_counts(counted)
+        };
+        if reply.as_ref().is_some_and(tool_ok)
+            && let Some(link) = self.mcp().unlink_lease(tx_id)
+        {
+            match self.tx_store().finish_committed_tx(&link.durable_tx_id) {
+                Ok(_) | Err(TxStoreError::NotFound(_)) => {}
+                Err(e) => eprintln!(
+                    "sace-server: repo `{}`: releasing lease {} of committed tx {tx_id} failed \
+                     (the reaper will retry): {e}",
+                    self.repo_id(),
+                    link.durable_tx_id
+                ),
+            }
+        }
+        drop(guard);
+        reply
+    }
+
+    fn two_phase_commit(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        session_key: &str,
+        call: &ToolCall<'_>,
+        tx: &TxHandle,
+    ) -> Option<Value> {
+        let tx_id = tx.tx_id;
+        let meta = CommitMeta {
+            message: call
+                .args
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            timestamp_ms: Some(self.mcp().clock.now_ms()),
+        };
+        let id = call.id.clone();
+        let outcome = self
+            .mcp()
+            .committer()
+            .two_phase_commit_blocking(runtime, tx, &meta);
+        Some(match outcome {
+            Ok(CommitOutcome::TooLarge { .. }) => {
+                self.mcp().large_repo.store(true, Ordering::Relaxed);
+                return None;
+            }
+            Ok(CommitOutcome::Committed {
+                commit,
+                path,
+                phase1_runs,
+            }) => {
+                // Close the engine tx (drops it, releases its GC pin) through `McpServer`; its
+                // reply carries this session's piggybacked stale-contract warnings.
+                let closed = self.engine_abort(session_key, tx_id);
+                let warnings = closed
+                    .as_ref()
+                    .and_then(tool_response)
+                    .and_then(|r| r.get("warnings").cloned())
+                    .unwrap_or_else(no_warnings);
+                let mut result = serde_json::to_value(&commit).unwrap_or(Value::Null);
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert(
+                        "two_phase".into(),
+                        json!({ "path": phase2_path_name(path), "phase1_runs": phase1_runs }),
+                    );
+                }
+                tool_reply(id, true, warnings, result)
+            }
+            Ok(CommitOutcome::Rejected(e)) => {
+                let mut extra = Map::new();
+                if let CommitError::ValidationFailed(diags) = &e {
+                    extra.insert("diagnostics".into(), json!(diags));
+                }
+                let failure = commit_failure(tx_id, &e.to_string(), is_conflict(&e), extra);
+                tool_reply(id, false, no_warnings(), failure)
+            }
+            Ok(CommitOutcome::NeedsRebase {
+                head_commit,
+                conflicting_symbols,
+                conflicting_containers,
+                reason,
+            }) => {
+                let mut extra = Map::new();
+                extra.insert("needs_rebase".into(), Value::Bool(true));
+                extra.insert("head_commit".into(), Value::from(head_commit));
+                extra.insert("conflicting_symbols".into(), json!(conflicting_symbols));
+                extra.insert(
+                    "conflicting_containers".into(),
+                    json!(conflicting_containers),
+                );
+                let message = format!("commit conflict: {reason}; rebase_tx and retry commit");
+                tool_reply(
+                    id,
+                    false,
+                    no_warnings(),
+                    commit_failure(tx_id, &message, true, extra),
+                )
+            }
+            Err(CompilerPoolError::Overloaded { retry_after_secs }) => {
+                let mut err = rpc_error(
+                    id,
+                    rpc_code::OVERLOADED,
+                    format!("compiler pool overloaded: retry after {retry_after_secs}s"),
+                );
+                if let Some(obj) = err.get_mut("error").and_then(Value::as_object_mut) {
+                    obj.insert(
+                        "data".into(),
+                        json!({
+                            "retry_after_secs": retry_after_secs,
+                            "tx_id": tx_id,
+                            "tx_alive": true,
+                            "http_status": 429,
+                        }),
+                    );
+                }
+                err
+            }
+            Err(e) => tool_reply(
+                id,
+                false,
+                no_warnings(),
+                commit_failure(tx_id, &e.to_string(), false, Map::new()),
+            ),
+        })
+    }
+
+    /// The durable lease of open MCP tx `tx_id`, if any.
+    pub fn mcp_lease(&self, tx_id: u64) -> Option<LeaseLink> {
+        self.mcp().lease_of(tx_id)
+    }
+
+    /// One lease-reaper pass over this repo: reap expired durable leases (releasing their pins,
+    /// pruning stale idempotency records) AND abort + unpin the in-memory MCP engine tx of every
+    /// lease whose row is gone — reaped now, by an earlier pass / `spawn_reaper_task`, or deleted
+    /// over REST. Txs mid-commit are left to their commit and retried next tick.
+    pub fn reaper_tick(&self) -> Result<ReaperTick, TxStoreError> {
+        // Links first: a link is only ever inserted AFTER its row exists, so every link in this
+        // snapshot whose row is missing from the listing below really lost its lease.
+        let links = self.mcp().leases_snapshot();
+        let reaped = self.tx_store().maintenance_pass_ids()?;
+        let live: BTreeSet<String> = self
+            .tx_store()
+            .list_active(None)?
+            .into_iter()
+            .map(|meta| meta.tx_id)
+            .collect();
+        let mut tick = ReaperTick {
+            leases_reaped: reaped.len(),
+            mcp_txs_aborted: 0,
+            live_leases: live.len(),
+        };
+        for (tx_id, link) in links {
+            if live.contains(&link.durable_tx_id) {
+                continue;
+            }
+            let abort = json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "tools/call",
+                "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
+            });
+            // Busy = mid-commit: left to that commit, retried next tick.
+            if let Ok(counted) = self.mcp().handle_tx_jsonrpc(
+                self.adapter().as_ref(),
+                INTERNAL_SESSION,
+                &abort,
+                tx_id,
+            ) {
+                let reply = self.apply_counts(counted);
+                self.mcp().unlink_lease(tx_id);
+                if reply.as_ref().is_some_and(tool_ok) {
+                    tick.mcp_txs_aborted += 1;
+                }
+            }
+        }
+        Ok(tick)
+    }
+}
+
+impl RepoHandle {
+    /// `run_tests`: take a test slot of the repo ([`McpRuntime::test_slot`]: a Cargo run waits
+    /// for one of `test_slots_per_repo` Cargo slots and builds into that slot's own target dir,
+    /// any other run never waits on them; reads, edits and commits take no slot), lease check
+    /// (with `tx_id`), Phase A under the runtime's locks, then Phase B (projection, sandbox
+    /// overlay, the command with its timeout, teardown) holding NO server or store lock.
+    fn mcp_run_tests(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
+        let (_slot, target_dir) = self.mcp().test_slot(call.args);
+        if let Some(tx_id) = call.tx_id
+            && let Err(refusal) = self.lease_check(&call.id, tx_id)
+        {
+            return refusal;
+        }
+        let pending = match self
+            .mcp()
+            .begin_run_tests(session_key, call.args, call.tx_id)
+        {
+            Ok(pending) => pending,
+            Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
+        };
+        let pending = match &target_dir {
+            Some(dir) => pending.with_cargo_target_dir(dir),
+            None => pending,
+        };
+        let response = pending.finish(self.adapter().as_ref());
+        let warnings = serde_json::to_value(&response.warnings).unwrap_or_else(|_| no_warnings());
+        tool_reply(call.id.clone(), response.ok, warnings, response.result)
+    }
+
+    /// `preview_tx`: lease check, then [`sace_mcp::tx_preview::preview_tx_report`] on a CLONE of
+    /// the engine tx over a fresh read connection, holding NO server or store lock (its Phase 1
+    /// may type-check for seconds, like a commit's pooled Phase 1). A tx that is not open is
+    /// answered by the engine (its usual `tx not found` error).
+    fn mcp_preview_tx(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        /// Page-cache size of the short-lived read connection.
+        const PREVIEW_STORE_CACHE_CAP: usize = 4;
+        if let Err(refusal) = self.lease_check(&call.id, tx_id) {
+            return Some(refusal);
+        }
+        let Some(tx) = self.mcp().tx_snapshot(tx_id) else {
+            return match self.mcp().handle_tx_jsonrpc(
+                self.adapter().as_ref(),
+                session_key,
+                msg,
+                tx_id,
+            ) {
+                Ok(counted) => self.apply_counts(counted),
+                Err(TxBusy) => Some(tx_busy_error(call.id.clone(), tx_id)),
+            };
+        };
+        let store = match SqliteStore::open(&self.entry().db_path, PREVIEW_STORE_CACHE_CAP) {
+            Ok(store) => store,
+            Err(e) => {
+                return Some(rpc_error(
+                    call.id.clone(),
+                    rpc_code::INTERNAL_ERROR,
+                    format!("preview_tx: cannot open a read connection: {e}"),
+                ));
+            }
+        };
+        let report = sace_mcp::tx_preview::preview_tx_report(&store, self.adapter().as_ref(), &tx);
+        Some(tool_reply(call.id.clone(), true, no_warnings(), report))
+    }
+}
+
+impl RepoHandle {
+    /// A tx-free [`POOLED_READ_TOOLS`] call on an idle reader server over the repo's pooled
+    /// read-only WAL connections ([`RepoHandle::store`], one read transaction per store call):
+    /// it takes neither the runtime's server lock nor its writer connection, so reads of every
+    /// session run in parallel with each other and with a slow write, `run_tests` or commit.
+    /// Only the warnings step locks this session's cursor slot, so the reply (warnings
+    /// included) is exactly the stateful path's.
+    fn mcp_pooled_read(&self, session_key: &str, msg: &Value, call: &ToolCall<'_>) -> Value {
+        // `McpServer::handle_jsonrpc`'s own argument default.
+        let args = msg
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let mcp = self.mcp();
+        let mut reader = mcp.checkout_reader();
+        let (mut response, reads) = reader.handle_detached_read(
+            &mut pooled_reads::PooledReads(store),
+            self.adapter().as_ref(),
+            call.tool,
+            &args,
+        );
+        mcp.return_reader(reader);
+        let slot = mcp.cursor_slot(session_key);
+        let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        response.warnings = McpServer::piggyback_warnings(store, &mut cursor, &args, &reads);
+        drop(cursor);
+        detached_reply(&call.id, &response)
+    }
+
+    /// `export_git` (Admin) without a `tx_id`: store READS plus an adapter projection of a whole
+    /// snapshot (or a surgical diff) and file writes under `out_dir`, the slowest adapter-bound
+    /// call of all. It runs on the pooled read path, so no other MCP call of the repo waits for
+    /// it, and only other exports of the repo queue behind it (`export_slot`).
+    fn mcp_export_git(&self, session_key: &str, msg: &Value, call: &ToolCall<'_>) -> Value {
+        let _slot = self.mcp().export_slot();
+        self.mcp_pooled_read(session_key, msg, call)
+    }
+}
+
+impl McpBackend for RepoHandle {
+    fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
+        let Some(call) = ToolCall::parse(msg) else {
+            return self.raw_jsonrpc(session_key, msg);
+        };
+        match (call.tool, call.tx_id) {
+            ("begin_tx", _) => self.mcp_begin_tx(session_key, msg, &call),
+            ("abort", Some(tx_id)) => self.mcp_abort(session_key, msg, &call, tx_id),
+            ("commit", Some(tx_id)) => self.mcp_commit(session_key, msg, &call, tx_id),
+            ("run_tests", None) if sace_mcp::runtime_trace::wants_runtime_edges(call.args) => {
+                Some(self.mcp_run_tests_traced(&call))
+            }
+            ("run_tests", _) => Some(self.mcp_run_tests(session_key, &call)),
+            _ if is_pooled_read(&call) => Some(self.mcp_pooled_read(session_key, msg, &call)),
+            ("export_git", _) if call.args.get("tx_id").is_none_or(Value::is_null) => {
+                Some(self.mcp_export_git(session_key, msg, &call))
+            }
+            ("preview_tx", Some(tx_id)) => self.mcp_preview_tx(session_key, msg, &call, tx_id),
+            (_, Some(tx_id)) => {
+                if let Err(refusal) = self.lease_check(&call.id, tx_id) {
+                    return Some(refusal);
+                }
+                match self
+                    .mcp()
+                    .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
+                {
+                    Ok(counted) => self.apply_counts(counted),
+                    Err(TxBusy) => Some(tx_busy_error(call.id, tx_id)),
+                }
+            }
+            _ => self.raw_jsonrpc(session_key, msg),
+        }
+    }
+}
+
+/// Open `repo_id`'s handle, mapping registry failures onto delta HTTP errors.
+fn open_handle(state: &AppState, repo_id: &str) -> Result<Arc<RepoHandle>, DeltaError> {
+    state.registry.open_or_get(repo_id).map_err(|e| match e {
+        RegistryError::NotFound(_) | RegistryError::InvalidRepoId(_) => {
+            DeltaError::RepoNotFound(repo_id.to_string())
+        }
+        other => DeltaError::Internal(other.to_string()),
+    })
+}
+
+impl DeltaBackend for AppState {
+    fn snapshot_delta(
+        &self,
+        _claims: &AgentClaims,
+        repo_id: &str,
+        base_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> Result<DeltaBundle, DeltaError> {
+        let handle = open_handle(self, repo_id)?;
+        delta::compute_snapshot_delta(
+            handle.store().as_ref(),
+            handle.adapter().as_ref(),
+            base_snapshot_id,
+            target_snapshot_id,
+        )
+    }
+
+    fn tx_delta(
+        &self,
+        claims: &AgentClaims,
+        repo_id: &str,
+        tx_id: &str,
+    ) -> Result<DeltaBundle, DeltaError> {
+        let id: u64 = tx_id
+            .parse()
+            .map_err(|_| DeltaError::TxNotFound(tx_id.to_string()))?;
+        let handle = open_handle(self, repo_id)?;
+        handle
+            .mcp()
+            .tx_delta(handle.adapter().as_ref(), &claims.agent_id, id)
+    }
+}
+
+/// [`ObjectStore`] view of the repo's shared pooled-reader store for the pooled read path
+/// ([`McpServer`] tools take `&mut dyn ObjectStore`). Every read forwards to the inner store (on
+/// `SqliteStore`: a pooled read-only WAL connection in its own read transaction, never the
+/// runtime's writer) and every write is REFUSED, so the read path can never open a second
+/// writer. EVERY trait method is forwarded, defaulted ones included: a default here would
+/// silently replace the store's indexed answer (`runtime_edges_to` defaults to empty,
+/// `resolve_git_sha` to `None`); `read_pool_tests` trips when the trait grows.
+mod pooled_reads {
+    use sace_engine::{
+        ContainerTally, DeltaCommit, ObjectStore, ScoredSymbol, SearchFilter, StoreError,
+        UnresolvedEdge,
+    };
+    use sace_model::{
+        Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot,
+        SnapshotId, SymbolId, SymbolVersion, VersionHash,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Read-only view of a shared store.
+    pub(super) struct PooledReads<'a>(pub(super) &'a dyn ObjectStore);
+
+    fn refused(op: &str) -> StoreError {
+        StoreError::Backend(format!("`{op}` refused: the pooled read path is read-only"))
+    }
+
+    impl ObjectStore for PooledReads<'_> {
+        fn put_snapshot(&mut self, _snapshot: Snapshot) -> Result<SnapshotId, StoreError> {
+            Err(refused("put_snapshot"))
+        }
+
+        fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {
+            self.0.get_snapshot(id)
+        }
+
+        fn has_snapshot(&self, id: &str) -> bool {
+            self.0.has_snapshot(id)
+        }
+
+        fn put_commit(&mut self, _commit: Commit) -> Result<CommitId, StoreError> {
+            Err(refused("put_commit"))
+        }
+
+        fn get_commit(&self, id: &str) -> Result<Commit, StoreError> {
+            self.0.get_commit(id)
+        }
+
+        fn get_ref(&self, name: &str) -> Result<CommitId, StoreError> {
+            self.0.get_ref(name)
+        }
+
+        fn list_refs(&self) -> BTreeMap<RefName, CommitId> {
+            self.0.list_refs()
+        }
+
+        fn delete_ref(&mut self, _name: &str) -> Result<CommitId, StoreError> {
+            Err(refused("delete_ref"))
+        }
+
+        fn cas_ref(
+            &mut self,
+            _name: &str,
+            _expected: Option<&str>,
+            _new_commit: CommitId,
+        ) -> Result<(), StoreError> {
+            Err(refused("cas_ref"))
+        }
+
+        fn ancestors(&self, commit_id: &str) -> Result<BTreeSet<CommitId>, StoreError> {
+            self.0.ancestors(commit_id)
+        }
+
+        fn pin_snapshot(
+            &mut self,
+            _pin_id: &str,
+            _snapshot_id: SnapshotId,
+        ) -> Result<(), StoreError> {
+            Err(refused("pin_snapshot"))
+        }
+
+        fn narrow_pin(
+            &mut self,
+            _pin_id: &str,
+            _keep_snapshot: SnapshotId,
+        ) -> Result<(), StoreError> {
+            Err(refused("narrow_pin"))
+        }
+
+        fn unpin(&mut self, _pin_id: &str) {
+            // Read-only view: it never pins, so there is nothing to release.
+        }
+
+        fn gc_sweep(&mut self) -> usize {
+            0
+        }
+
+        fn get_symbol_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            symbol_id: &str,
+        ) -> Result<Option<SymbolVersion>, StoreError> {
+            self.0.get_symbol_in_snapshot(snapshot_id, symbol_id)
+        }
+
+        fn get_symbols_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            symbol_ids: &BTreeSet<SymbolId>,
+        ) -> Result<BTreeMap<SymbolId, SymbolVersion>, StoreError> {
+            self.0.get_symbols_in_snapshot(snapshot_id, symbol_ids)
+        }
+
+        fn symbol_versions_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            symbol_ids: &BTreeSet<SymbolId>,
+        ) -> Result<BTreeMap<SymbolId, VersionHash>, StoreError> {
+            self.0.symbol_versions_in_snapshot(snapshot_id, symbol_ids)
+        }
+
+        fn search_symbols_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<SymbolVersion>, StoreError> {
+            self.0.search_symbols_in_snapshot(snapshot_id, query, limit)
+        }
+
+        fn list_containers_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            prefix: &str,
+        ) -> Result<Vec<Container>, StoreError> {
+            self.0.list_containers_in_snapshot(snapshot_id, prefix)
+        }
+
+        fn container_members_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            container_id: &str,
+        ) -> Result<Vec<SymbolVersion>, StoreError> {
+            self.0
+                .container_members_in_snapshot(snapshot_id, container_id)
+        }
+
+        fn container_paths_in_snapshot(
+            &self,
+            snapshot_id: &str,
+        ) -> Result<BTreeSet<String>, StoreError> {
+            self.0.container_paths_in_snapshot(snapshot_id)
+        }
+
+        fn container_count_in_snapshot(&self, snapshot_id: &str) -> Result<usize, StoreError> {
+            self.0.container_count_in_snapshot(snapshot_id)
+        }
+
+        fn get_closure_snapshot(
+            &self,
+            snapshot_id: &str,
+            seed_containers: &BTreeSet<ContainerId>,
+        ) -> Result<Snapshot, StoreError> {
+            self.0.get_closure_snapshot(snapshot_id, seed_containers)
+        }
+
+        fn get_containers_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            container_ids: &BTreeSet<ContainerId>,
+        ) -> Result<BTreeMap<ContainerId, Container>, StoreError> {
+            self.0
+                .get_containers_in_snapshot(snapshot_id, container_ids)
+        }
+
+        fn reverse_callers_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            target_id: &str,
+        ) -> Result<BTreeSet<SymbolId>, StoreError> {
+            self.0.reverse_callers_in_snapshot(snapshot_id, target_id)
+        }
+
+        fn find_scope_collision_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            key: &ScopeKey,
+            exclude: &BTreeSet<SymbolId>,
+        ) -> Result<Option<SymbolId>, StoreError> {
+            self.0
+                .find_scope_collision_in_snapshot(snapshot_id, key, exclude)
+        }
+
+        fn find_container_by_path_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            path: &str,
+        ) -> Result<Option<ContainerId>, StoreError> {
+            self.0.find_container_by_path_in_snapshot(snapshot_id, path)
+        }
+
+        fn grep_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            pattern: &str,
+            limit: usize,
+        ) -> Result<Vec<SymbolVersion>, StoreError> {
+            self.0.grep_in_snapshot(snapshot_id, pattern, limit)
+        }
+
+        fn changed_containers_between(
+            &self,
+            base_snapshot_id: &str,
+            target_snapshot_id: &str,
+        ) -> Result<Option<BTreeSet<ContainerId>>, StoreError> {
+            self.0
+                .changed_containers_between(base_snapshot_id, target_snapshot_id)
+        }
+
+        fn search_symbols_bm25_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            query: &str,
+            filter: &SearchFilter,
+        ) -> Result<Vec<ScoredSymbol>, StoreError> {
+            self.0
+                .search_symbols_bm25_in_snapshot(snapshot_id, query, filter)
+        }
+
+        fn search_symbols_filtered_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            query: &str,
+            filter: &SearchFilter,
+        ) -> Result<Vec<SymbolVersion>, StoreError> {
+            self.0
+                .search_symbols_filtered_in_snapshot(snapshot_id, query, filter)
+        }
+
+        fn unresolved_edge_stats_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            target_name: &str,
+        ) -> Result<(usize, usize), StoreError> {
+            self.0
+                .unresolved_edge_stats_in_snapshot(snapshot_id, target_name)
+        }
+
+        fn record_runtime_edges(&mut self, _edges: &[RuntimeEdge]) -> Result<usize, StoreError> {
+            Err(refused("record_runtime_edges"))
+        }
+
+        fn runtime_edges_to(&self, target_id: &str) -> Result<Vec<RuntimeEdge>, StoreError> {
+            self.0.runtime_edges_to(target_id)
+        }
+
+        fn runtime_edge_count(&self) -> Result<usize, StoreError> {
+            self.0.runtime_edge_count()
+        }
+
+        fn edge_tallies_in_snapshot(
+            &self,
+            snapshot_id: &str,
+        ) -> Result<Vec<ContainerTally>, StoreError> {
+            self.0.edge_tallies_in_snapshot(snapshot_id)
+        }
+
+        fn unresolved_edges_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            path_prefix: &str,
+        ) -> Result<Vec<UnresolvedEdge>, StoreError> {
+            self.0
+                .unresolved_edges_in_snapshot(snapshot_id, path_prefix)
+        }
+
+        fn record_git_sha(&mut self, _git_sha: &str, _commit_id: &str) -> Result<(), StoreError> {
+            Err(refused("record_git_sha"))
+        }
+
+        fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
+            self.0.resolve_git_sha(sha_or_prefix)
+        }
+
+        fn supports_delta_commit(&self) -> bool {
+            self.0.supports_delta_commit()
+        }
+
+        fn commit_delta(
+            &mut self,
+            _ref_name: &str,
+            _expected_parent_commit: &str,
+            _parent_snapshot_id: &str,
+            _new_snapshot_id: SnapshotId,
+            _commit: Commit,
+            _delta_symbols: &BTreeMap<SymbolId, SymbolVersion>,
+            _delta_containers: &BTreeMap<ContainerId, Container>,
+        ) -> Result<CommitId, StoreError> {
+            Err(refused("commit_delta"))
+        }
+
+        fn commit_delta_full(&mut self, _delta: DeltaCommit<'_>) -> Result<CommitId, StoreError> {
+            Err(refused("commit_delta_full"))
+        }
+    }
+}
+
+impl McpRuntime {
+    /// Phase 1 of `run_tests(record_runtime_edges: true)` under the server lock and the store
+    /// mutex; returns with both released (see [`sace_mcp::runtime_trace`]).
+    fn prepare_traced_run(
+        &self,
+        args: &Value,
+    ) -> Result<sace_mcp::runtime_trace::TracedRun, String> {
+        let inner = self.lock();
+        let mut store = self.store_lock();
+        inner.server.prepare_traced_run(&mut *store, args)
+    }
+
+    /// Phase 3: map and record the observed edges under the store mutex.
+    fn record_traced_run(
+        &self,
+        outcome: sace_mcp::runtime_trace::TracedOutcome,
+        adapter: &dyn LanguageAdapter,
+    ) -> Result<Value, String> {
+        let _inner = self.lock();
+        let mut store = self.store_lock();
+        outcome.record(&mut *store, adapter)
+    }
+}
+
+impl RepoHandle {
+    /// `run_tests(record_runtime_edges: true)`: like [`Self::mcp_run_tests`] (same test slots and
+    /// per-slot Cargo target dirs), the command runs holding NO server or store lock; only
+    /// planning and the final edge recording take them.
+    fn mcp_run_tests_traced(&self, call: &ToolCall<'_>) -> Value {
+        let (_slot, target_dir) = self.mcp().test_slot(call.args);
+        let adapter = self.adapter();
+        let result = self
+            .mcp()
+            .prepare_traced_run(call.args)
+            .map(|run| match &target_dir {
+                Some(dir) => run.with_cargo_target_dir(dir),
+                None => run,
+            })
+            .and_then(|run| run.execute(adapter.as_ref()))
+            .and_then(|outcome| self.mcp().record_traced_run(outcome, adapter.as_ref()));
+        match result {
+            Ok(value) => tool_reply(call.id.clone(), true, no_warnings(), value),
+            Err(msg) => tool_reply(
+                call.id.clone(),
+                false,
+                no_warnings(),
+                json!({ "error": msg }),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LeaseLink, ReaperTick};
+    use crate::mcp_http::{McpBackend, rpc_code, tool_response};
+    use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
+    use sace_engine::{Clock, SimClock};
+    use sace_model::Snapshot;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    const T0: u64 = 1_700_000_000_000;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("sace-repo-backend-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A registry on a deterministic clock with one imported (empty) repo `r`.
+    fn repo(name: &str) -> (Arc<SimClock>, RepoRegistry, Arc<RepoHandle>, PathBuf) {
+        let dir = test_dir(name);
+        let clock = Arc::new(SimClock::new(T0));
+        let shared: Arc<dyn Clock> = clock.clone();
+        let reg = RepoRegistry::open(RegistryConfig::new(&dir), shared).unwrap();
+        reg.import_snapshot(
+            reg.new_entry("r", None, Vec::new()).unwrap(),
+            "seed",
+            Snapshot::default(),
+        )
+        .unwrap();
+        let handle = reg.open_or_get("r").unwrap();
+        (clock, reg, handle, dir)
+    }
+
+    fn call(handle: &RepoHandle, tool: &str, args: &Value) -> Value {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": tool, "arguments": args },
+        });
+        handle.handle_jsonrpc("session-1", &msg).unwrap()
+    }
+
+    fn error_code(reply: &Value) -> Option<i64> {
+        reply.pointer("/error/code").and_then(Value::as_i64)
+    }
+
+    /// `begin_tx` for `vm-1` with `lease_ms`; returns `(engine tx id, durable tx id)`.
+    fn begin(handle: &RepoHandle, lease_ms: u64) -> (u64, String) {
+        let reply = call(
+            handle,
+            "begin_tx",
+            &json!({ "agent_id": "vm-1", "lease_ms": lease_ms }),
+        );
+        let resp = tool_response(&reply).unwrap();
+        assert_eq!(resp["ok"], json!(true), "{resp}");
+        let tx_id = resp["result"]["tx_id"].as_u64().unwrap();
+        let durable = resp["result"]["lease"]["durable_tx_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(resp["result"]["lease"]["lease_ms"], json!(lease_ms));
+        (tx_id, durable)
+    }
+
+    fn lease_deadline(handle: &RepoHandle, durable: &str) -> u64 {
+        handle
+            .tx_store()
+            .list_active(None)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.tx_id == durable)
+            .unwrap()
+            .lease_expires_at_ms
+    }
+
+    #[test]
+    fn mcp_lease_expiry_refuses_late_commit_then_reaper_tears_down_both_sides() {
+        let (clock, _reg, h, dir) = repo("lease-expiry");
+        let pins_before = h.store().stats().active_pins;
+        let (tx_id, durable) = begin(&h, 100);
+        assert_eq!(
+            h.mcp_lease(tx_id),
+            Some(LeaseLink {
+                durable_tx_id: durable.clone(),
+                agent_id: "vm-1".into(),
+                lease_ms: 100,
+            })
+        );
+        assert_eq!(lease_deadline(&h, &durable), T0 + 100);
+        // Engine pin + durable pin, and the handle is busy (never LRU-evicted).
+        assert_eq!(h.store().stats().active_pins, pins_before + 2);
+        assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (1, 1));
+
+        // While more than half the lease is left, activity costs no SQLite write ...
+        clock.advance(40);
+        let _ = call(&h, "rebase_tx", &json!({ "tx_id": tx_id }));
+        assert_eq!(lease_deadline(&h, &durable), T0 + 100);
+        // ... past half-life the next tx-scoped call renews it (heartbeat on activity).
+        clock.advance(20);
+        let _ = call(&h, "rebase_tx", &json!({ "tx_id": tx_id }));
+        assert_eq!(lease_deadline(&h, &durable), T0 + 60 + 100);
+
+        // Lapsed but NOT yet reaped: the late commit is refused with the lease-expired code.
+        clock.advance(150);
+        let late = call(&h, "commit", &json!({ "tx_id": tx_id, "message": "late" }));
+        assert_eq!(error_code(&late), Some(rpc_code::LEASE_EXPIRED), "{late}");
+        assert_eq!(late.pointer("/error/data/http_status"), Some(&json!(410)));
+        let late_write = call(
+            &h,
+            "write_symbol",
+            &json!({ "tx_id": tx_id, "symbol_id": "x", "body": "y" }),
+        );
+        assert_eq!(error_code(&late_write), Some(rpc_code::LEASE_EXPIRED));
+        assert_eq!(h.tx_store().list_active(None).unwrap().len(), 1);
+        assert_eq!(h.mcp().open_tx_count(), 1, "the reaper owns the teardown");
+
+        // One reaper tick releases the durable row AND aborts + unpins the engine tx.
+        let tick = h.reaper_tick().unwrap();
+        assert_eq!(
+            tick,
+            ReaperTick {
+                leases_reaped: 1,
+                mcp_txs_aborted: 1,
+                live_leases: 0,
+            }
+        );
+        assert!(h.tx_store().list_active(None).unwrap().is_empty());
+        assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (0, 0));
+        assert_eq!(h.store().stats().active_pins, pins_before, "no pin leaks");
+        assert_eq!(h.mcp_lease(tx_id), None);
+        // Idempotent: a second tick has nothing left to do.
+        assert_eq!(h.reaper_tick().unwrap(), ReaperTick::default());
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn abort_and_out_of_band_row_deletion_close_both_sides() {
+        let (clock, _reg, h, dir) = repo("lease-abort");
+        let pins_before = h.store().stats().active_pins;
+
+        // `abort` over MCP deletes the durable row too.
+        let (tx_id, _durable) = begin(&h, 10_000);
+        let aborted = call(&h, "abort", &json!({ "tx_id": tx_id }));
+        assert_eq!(tool_response(&aborted).unwrap()["ok"], json!(true));
+        assert!(h.tx_store().list_active(None).unwrap().is_empty());
+        assert_eq!(h.store().stats().active_pins, pins_before);
+        assert_eq!(h.active_txs(), 0);
+
+        // A row deleted behind MCP's back (REST `DELETE /tx/{id}`, another reaper): the next
+        // call is refused, and the reaper reconciles the orphaned engine tx.
+        let (tx_id, durable) = begin(&h, 10_000);
+        h.tx_store().abort_tx(&durable, "vm-1").unwrap();
+        clock.advance(6_000); // past half-life: the next call re-checks the row
+        let refused = call(&h, "rebase_tx", &json!({ "tx_id": tx_id }));
+        assert_eq!(error_code(&refused), Some(rpc_code::LEASE_EXPIRED));
+        let tick = h.reaper_tick().unwrap();
+        assert_eq!((tick.leases_reaped, tick.mcp_txs_aborted), (0, 1));
+        assert_eq!((h.mcp().open_tx_count(), h.active_txs()), (0, 0));
+        assert_eq!(h.store().stats().active_pins, pins_before);
+
+        // Invalid lease lengths are refused before any tx is opened.
+        for bad in [
+            json!(0),
+            json!("soon"),
+            json!(crate::tx_store::MAX_LEASE_MS + 1),
+        ] {
+            let reply = call(
+                &h,
+                "begin_tx",
+                &json!({ "agent_id": "vm-1", "lease_ms": bad }),
+            );
+            assert_eq!(
+                error_code(&reply),
+                Some(rpc_code::INVALID_PARAMS),
+                "{reply}"
+            );
+        }
+        assert_eq!(h.mcp().open_tx_count(), 0);
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calls_on_a_committing_tx_are_refused_busy() {
+        let (_clock, _reg, h, dir) = repo("lease-busy");
+        let (tx_id, _durable) = begin(&h, 10_000);
+        let (guard, snapshot) = h.mcp().begin_commit(tx_id).unwrap();
+        assert_eq!(snapshot.map(|tx| tx.tx_id), Some(tx_id));
+        for tool in ["write_symbol", "commit", "abort"] {
+            let reply = call(
+                &h,
+                tool,
+                &json!({ "tx_id": tx_id, "symbol_id": "x", "body": "y" }),
+            );
+            assert_eq!(
+                error_code(&reply),
+                Some(rpc_code::TX_BUSY),
+                "{tool}: {reply}"
+            );
+        }
+        // The reaper never tears down a tx mid-commit, even when its row is gone.
+        let durable = h.mcp_lease(tx_id).unwrap().durable_tx_id;
+        h.tx_store().abort_tx(&durable, "vm-1").unwrap();
+        assert_eq!(h.reaper_tick().unwrap().mcp_txs_aborted, 0);
+        assert_eq!(h.mcp().open_tx_count(), 1);
+        drop(guard);
+        assert_eq!(h.reaper_tick().unwrap().mcp_txs_aborted, 1);
+        assert_eq!(h.mcp().open_tx_count(), 0);
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Issue #81: tx-free reads on the pooled read path (no server lock, no writer connection),
+/// shared per-session warning cursors, and reply parity with the stateful path.
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOLED_READ_TOOLS, ToolCall, is_pooled_read, pooled_reads::PooledReads};
+    use crate::mcp_http::{McpBackend, tool_response};
+    use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
+    use sace_engine::{Clock, ObjectStore, SimClock};
+    use sace_model::{
+        Commit, Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion,
+    };
+    use sace_store_sqlite::SqliteStore;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Readers racing the held writer lock (the issue asks for 16+).
+    const READERS: usize = 24;
+
+    fn sym(id: &str, ctr: &str, body: &str, calls: &[&str]) -> SymbolVersion {
+        let mut sv = SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "test".into(),
+            kind: "function".into(),
+            display_name: id.into(),
+            namespace: "value".into(),
+            container_id: ctr.into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: body.into(),
+            doc: format!("{id} helper"),
+            contract: Contract::new("test", format!("fn {id}()")),
+            refs: calls
+                .iter()
+                .map(|to| DependencyEdge {
+                    to: (*to).to_string(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    }
+
+    /// `alpha` called by `beta` (same file) and `gamma` (another file).
+    fn seed_snapshot() -> Snapshot {
+        let syms = [
+            sym("alpha", "ctr_a", "fn alpha() {}", &[]),
+            sym("beta", "ctr_a", "fn beta() { alpha() }", &["alpha"]),
+            sym("gamma", "ctr_b", "fn gamma() { alpha() }", &["alpha"]),
+        ];
+        let mut containers = BTreeMap::new();
+        for (cid, path) in [("ctr_a", "src/a.test"), ("ctr_b", "src/b.test")] {
+            let mut ctr = Container::new(cid, "test", "module", path, false);
+            ctr.members = syms
+                .iter()
+                .filter(|sv| sv.container_id == cid)
+                .map(|sv| sv.symbol_id.clone())
+                .collect();
+            ctr.rehash();
+            containers.insert(cid.to_string(), ctr);
+        }
+        let symbols = syms
+            .into_iter()
+            .map(|sv| (sv.symbol_id.clone(), sv))
+            .collect();
+        Snapshot::from_maps(symbols, containers)
+    }
+
+    fn seeded(name: &str) -> (RepoRegistry, Arc<RepoHandle>, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join("sace-read-pool-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let reg = RepoRegistry::open(RegistryConfig::new(&dir), clock).unwrap();
+        reg.import_snapshot(
+            reg.new_entry("r", None, Vec::new()).unwrap(),
+            "seed",
+            seed_snapshot(),
+        )
+        .unwrap();
+        let handle = reg.open_or_get("r").unwrap();
+        (reg, handle, dir)
+    }
+
+    fn msg(tool: &str, args: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": tool, "arguments": args },
+        })
+    }
+
+    fn call_as(handle: &RepoHandle, session: &str, tool: &str, args: &Value) -> Value {
+        handle.handle_jsonrpc(session, &msg(tool, args)).unwrap()
+    }
+
+    /// The `ToolResponse` of a reply, asserting the call succeeded without any `SQLite`
+    /// contention leaking into it.
+    fn ok_response(tool: &str, reply: &Value) -> Value {
+        let text = reply.to_string().to_lowercase();
+        assert!(
+            !text.contains("database is locked") && !text.contains("sqlite_busy"),
+            "{tool}: {reply}"
+        );
+        let resp = tool_response(reply).unwrap_or_else(|| panic!("{tool}: {reply}"));
+        assert_eq!(resp["ok"], json!(true), "{tool}: {resp}");
+        resp
+    }
+
+    /// Another agent's commit, landed through its OWN writer connection: `symbol`'s body
+    /// becomes `body` on `main`.
+    fn external_commit(db: &Path, symbol: &str, body: &str) {
+        let mut writer = SqliteStore::open(db, 4).unwrap();
+        let head = writer.get_commit(&writer.get_ref("main").unwrap()).unwrap();
+        let snap = writer.get_snapshot(&head.snapshot_id).unwrap();
+        let mut symbols = snap.symbols.clone();
+        let sv = symbols.get_mut(symbol).unwrap();
+        sv.body = body.to_string();
+        sv.rehash();
+        let next = Snapshot::from_maps(symbols, snap.containers.clone());
+        let commit = Commit::new(
+            vec![head.commit_id.clone()],
+            next.snapshot_id.clone(),
+            "other-agent",
+            head.seq + 1,
+            BTreeSet::from([symbol.to_string()]),
+        );
+        sace_engine::store::commit_snapshot_onto(
+            &mut writer,
+            "main",
+            Some((&head, &snap)),
+            next,
+            commit,
+        )
+        .unwrap();
+    }
+
+    /// One reader's tx-free calls (every one takes the pooled read path).
+    fn reader_calls() -> Vec<(&'static str, Value)> {
+        vec![
+            ("read_symbol", json!({ "symbol_id": "alpha" })),
+            ("search_symbols", json!({ "query": "alp" })),
+            (
+                "search_symbols",
+                json!({ "query": "alpha helper", "mode": "semantic" }),
+            ),
+            ("log_commits", json!({ "limit": 5 })),
+            ("callers", json!({ "symbol_id": "alpha" })),
+            ("grep_graph", json!({ "pattern": "alpha" })),
+            ("list_containers", json!({})),
+            ("head", json!({ "tx_id": null })),
+        ]
+    }
+
+    #[test]
+    fn pooled_reads_finish_while_a_stateful_call_holds_the_server_lock_and_writer() {
+        let (_reg, h, dir) = seeded("parallel");
+        let db = h.entry().db_path.clone();
+        let calls = reader_calls();
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // A stateful call in flight: the server lock AND the runtime's one writer
+            // connection are held until every pooled read below has answered. (Inside the
+            // scope closure, so a failed assertion releases them before the scope joins.)
+            let inner = h.mcp().lock();
+            let writer = h.mcp().store_lock();
+            // Meanwhile another agent commits 8 times through its own writer connection.
+            let committer = scope.spawn(|| {
+                for i in 0..8 {
+                    external_commit(
+                        &db,
+                        "gamma",
+                        &format!("fn gamma() {{ alpha(); /* {i} */ }}"),
+                    );
+                }
+            });
+            for reader in 0..READERS {
+                let sent = sent.clone();
+                let (h, calls) = (&h, &calls);
+                scope.spawn(move || {
+                    // Every 4th reader shares ONE session (parallel calls on one MCP session).
+                    let session = if reader % 4 == 0 {
+                        "shared-session".to_string()
+                    } else {
+                        format!("reader-{reader}")
+                    };
+                    for (tool, args) in calls {
+                        let reply = call_as(h, &session, tool, args);
+                        if sent.send((*tool, reply)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(sent);
+            for _ in 0..READERS * calls.len() {
+                let (tool, reply) = received
+                    .recv_timeout(Duration::from_mins(2))
+                    .expect("a tx-free read blocked behind the held server lock / writer");
+                let resp = ok_response(tool, &reply);
+                if tool == "read_symbol" {
+                    assert_eq!(resp["result"]["symbol"]["body"], json!("fn alpha() {}"));
+                }
+            }
+            committer.join().unwrap();
+            drop(writer);
+            drop(inner);
+        });
+        // Every external commit landed, and pooled reads see the newest one at once.
+        let log = ok_response(
+            "log_commits",
+            &call_as(&h, "late", "log_commits", &json!({})),
+        );
+        assert_eq!(log["result"]["commits"].as_array().map(Vec::len), Some(9));
+        let gamma = ok_response(
+            "read_symbol",
+            &call_as(&h, "late", "read_symbol", &json!({ "symbol_id": "gamma" })),
+        );
+        assert_eq!(
+            gamma["result"]["symbol"]["body"],
+            json!("fn gamma() { alpha(); /* 7 */ }")
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tx_scoped_reads_stay_on_the_stateful_path() {
+        let (_reg, h, dir) = seeded("tx-reads");
+        let begun = ok_response(
+            "begin_tx",
+            &call_as(&h, "s", "begin_tx", &json!({ "agent_id": "vm-1" })),
+        );
+        let tx_id = begun["result"]["tx_id"].as_u64().unwrap();
+        let read = json!({ "symbol_id": "alpha", "tx_id": tx_id });
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let inner = h.mcp().lock();
+            let (h, read) = (&h, &read);
+            scope.spawn(move || {
+                let _ = sent.send(call_as(h, "s", "read_symbol", read));
+            });
+            // The tx read needs the stateful server: it waits for the held lock ...
+            assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
+            drop(inner);
+            // ... and answers from the tx once it is released.
+            let reply = received.recv_timeout(Duration::from_mins(1)).unwrap();
+            let resp = ok_response("read_symbol", &reply);
+            assert_eq!(resp["result"]["symbol"]["symbol_id"], json!("alpha"));
+        });
+        ok_response(
+            "abort",
+            &call_as(&h, "s", "abort", &json!({ "tx_id": tx_id })),
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn shown(resp: &Value) -> Vec<String> {
+        resp["warnings"]["shown"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["symbol_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn one_warning_cursor_per_session_spans_pooled_and_stateful_calls() {
+        let (_reg, h, dir) = seeded("warnings");
+        let db = h.entry().db_path.clone();
+        // A pooled read records `alpha` in session `s`'s cursor ...
+        let read = ok_response(
+            "read_symbol",
+            &call_as(&h, "s", "read_symbol", &json!({ "symbol_id": "alpha" })),
+        );
+        assert!(shown(&read).is_empty());
+        external_commit(&db, "alpha", "fn alpha() { /* v2 */ }");
+        // ... so the session's next STATEFUL call (begin_tx) delivers the stale warning once.
+        let begun = ok_response(
+            "begin_tx",
+            &call_as(&h, "s", "begin_tx", &json!({ "agent_id": "vm-1" })),
+        );
+        assert_eq!(shown(&begun), ["alpha"]);
+        let tx_id = begun["result"]["tx_id"].as_u64().unwrap();
+        let again = ok_response("head", &call_as(&h, "s", "head", &json!({})));
+        assert!(shown(&again).is_empty(), "delivered once: {again}");
+        // Reverse: a tx-scoped (stateful) read of `beta` records it; the next POOLED call of
+        // the session warns after another agent changes `beta`. Other sessions never do.
+        ok_response(
+            "read_symbol",
+            &call_as(
+                &h,
+                "s",
+                "read_symbol",
+                &json!({ "symbol_id": "beta", "tx_id": tx_id }),
+            ),
+        );
+        external_commit(&db, "beta", "fn beta() { alpha(); alpha() }");
+        let log = ok_response("log_commits", &call_as(&h, "s", "log_commits", &json!({})));
+        assert_eq!(shown(&log), ["beta"]);
+        let other = ok_response("log_commits", &call_as(&h, "t", "log_commits", &json!({})));
+        assert!(shown(&other).is_empty());
+        ok_response(
+            "abort",
+            &call_as(&h, "s", "abort", &json!({ "tx_id": tx_id })),
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pooled_replies_match_the_stateful_path_byte_for_byte() {
+        let (_reg, h, dir) = seeded("parity");
+        external_commit(
+            &h.entry().db_path.clone(),
+            "gamma",
+            "fn gamma() { alpha(); }",
+        );
+        let head = ok_response("head", &call_as(&h, "x", "head", &json!({})));
+        let head_commit = head["result"]["commit_id"].clone();
+        let cases = [
+            ("head", json!({})),
+            ("head", json!({ "ref": "no-such-ref" })),
+            ("list_containers", json!({ "prefix": "src/" })),
+            ("search_symbols", json!({ "query": "a" })),
+            (
+                "search_symbols",
+                json!({ "query": "alpha helper", "mode": "semantic" }),
+            ),
+            (
+                "search_symbols",
+                json!({ "query": "gamma", "mode": "hybrid" }),
+            ),
+            ("grep_graph", json!({ "pattern": "alpha" })),
+            ("read_symbol", json!({ "symbol_id": "beta" })),
+            ("read_symbol", json!({ "symbol_id": "missing" })),
+            ("read_container", json!({ "path": "src/a.test" })),
+            (
+                "read_container",
+                json!({ "path": "src/a.test", "bodies": true }),
+            ),
+            ("callers", json!({ "symbol_id": "alpha" })),
+            ("read_dependency", json!({ "symbol_id": "dep:none" })),
+            ("log_commits", json!({ "limit": 3 })),
+            ("commit_info", json!({})),
+            ("list_branches", json!({})),
+            ("find_impacted_tests", json!({ "symbol_ids": ["alpha"] })),
+            ("preview_merge", json!({ "commits": [head_commit] })),
+            ("graph_health", json!({})),
+            ("graph_health", json!({ "top": 1, "ref": "no-such-ref" })),
+            ("list_unresolved", json!({})),
+            (
+                "list_unresolved",
+                json!({ "path_prefix": "src/", "limit": 1, "language": "rust" }),
+            ),
+        ];
+        let mut covered = BTreeSet::new();
+        for (i, (tool, args)) in cases.iter().enumerate() {
+            let request = msg(tool, args);
+            assert!(
+                is_pooled_read(&ToolCall::parse(&request).unwrap()),
+                "{tool}"
+            );
+            covered.insert(*tool);
+            // Fresh sessions on both sides: identical (empty) cursors.
+            let pooled = h.handle_jsonrpc(&format!("pooled-{i}"), &request).unwrap();
+            let (stateful, _, _) =
+                h.mcp()
+                    .handle_jsonrpc(h.adapter().as_ref(), &format!("stateful-{i}"), &request);
+            assert_eq!(Some(pooled), stateful, "{tool} {args}");
+        }
+        assert_eq!(covered, POOLED_READ_TOOLS.into_iter().collect());
+        // #39's audit tools really answer on the pooled path (not merely identical errors).
+        for tool in ["graph_health", "list_unresolved"] {
+            let request = msg(tool, &json!({}));
+            assert!(
+                is_pooled_read(&ToolCall::parse(&request).unwrap()),
+                "{tool}"
+            );
+            let resp = ok_response(tool, &call_as(&h, "audit", tool, &json!({})));
+            assert!(resp["result"].is_object(), "{tool}: {resp}");
+        }
+        // No `arguments` at all: both paths default them to `{}`.
+        let bare = json!({ "jsonrpc": "2.0", "id": "b", "method": "tools/call",
+                           "params": { "name": "log_commits" } });
+        let pooled = h.handle_jsonrpc("bare-1", &bare);
+        let (stateful, _, _) = h
+            .mcp()
+            .handle_jsonrpc(h.adapter().as_ref(), "bare-2", &bare);
+        assert_eq!(pooled, stateful);
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_tx_free_read_tools_are_routed_to_the_pool() {
+        for (tool, args, pooled) in [
+            ("read_symbol", json!({ "symbol_id": "a" }), true),
+            (
+                "read_symbol",
+                json!({ "symbol_id": "a", "tx_id": null }),
+                true,
+            ),
+            (
+                "read_symbol",
+                json!({ "symbol_id": "a", "tx_id": 4 }),
+                false,
+            ),
+            (
+                "read_symbol",
+                json!({ "symbol_id": "a", "tx_id": "4" }),
+                false,
+            ),
+            ("callers", json!({ "symbol_id": "a", "tx_id": 4 }), false),
+            ("find_impacted_tests", json!({ "tx_id": 4 }), false),
+            ("graph_health", json!({}), true),
+            ("list_unresolved", json!({ "tx_id": null }), true),
+            ("list_unresolved", json!({ "tx_id": 4 }), false),
+            ("write_symbol", json!({ "symbol_id": "a" }), false),
+            ("begin_tx", json!({}), false),
+            ("gc_sweep", json!({}), false),
+            ("export_git", json!({ "out_dir": "x" }), false),
+            ("merge_branches", json!({ "commits": [] }), false),
+            ("run_tests", json!({ "command": "true" }), false),
+        ] {
+            let request = msg(tool, &args);
+            let call = ToolCall::parse(&request).unwrap();
+            assert_eq!(is_pooled_read(&call), pooled, "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn pooled_store_view_refuses_every_write() {
+        let store = SqliteStore::open_in_memory(2).unwrap();
+        let mut view = PooledReads(&store);
+        let snap = seed_snapshot();
+        assert!(view.put_snapshot(snap.clone()).is_err());
+        assert!(
+            view.put_commit(Commit::new(
+                Vec::new(),
+                snap.snapshot_id.clone(),
+                "a",
+                1,
+                BTreeSet::new()
+            ))
+            .is_err()
+        );
+        assert!(view.cas_ref("main", None, "c".into()).is_err());
+        assert!(view.delete_ref("main").is_err());
+        assert!(view.pin_snapshot("p", snap.snapshot_id.clone()).is_err());
+        assert!(view.narrow_pin("p", snap.snapshot_id.clone()).is_err());
+        assert!(view.record_git_sha("abc1234", "c").is_err());
+        assert!(view.record_runtime_edges(&[]).is_err());
+        assert_eq!(view.gc_sweep(), 0);
+        view.unpin("p");
+        assert!(store.list_refs().is_empty(), "nothing reached the store");
+    }
+
+    /// Tripwire: every `ObjectStore` method (defaulted ones included) is forwarded by
+    /// `PooledReads`, so a trait method added later cannot silently fall back to its default.
+    #[test]
+    fn pooled_store_view_forwards_every_trait_method() {
+        let engine = include_str!("../../sace-engine/src/store.rs");
+        let start = engine.find("pub trait ObjectStore").unwrap();
+        let end = start + engine[start..].find("\n}\n").unwrap();
+        let this = include_str!("repo_backend.rs");
+        let view_start = this.find("impl ObjectStore for PooledReads").unwrap();
+        let view = &this[view_start..];
+        let mut methods = 0;
+        for line in engine[start..end].lines() {
+            if let Some(rest) = line.strip_prefix("    fn ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                methods += 1;
+                assert!(
+                    view.contains(&format!("    fn {name}(")),
+                    "PooledReads must forward ObjectStore::{name}"
+                );
+            }
+        }
+        assert!(methods >= 40, "{methods}");
+    }
+
+    #[test]
+    fn export_git_runs_off_the_server_lock_one_export_at_a_time() {
+        let (_reg, h, dir) = seeded("export");
+        let out = dir.join("export-out");
+        let export = json!({ "out_dir": out.to_string_lossy() });
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // A stateful call holds the server lock and the writer: the export still answers.
+            let inner = h.mcp().lock();
+            let writer = h.mcp().store_lock();
+            let sent_first = sent.clone();
+            let (hr, export_ref) = (&h, &export);
+            scope.spawn(move || {
+                let _ = sent_first.send(call_as(hr, "admin", "export_git", export_ref));
+            });
+            let pooled = received
+                .recv_timeout(Duration::from_mins(1))
+                .expect("export_git blocked behind the held server lock / writer");
+            drop(writer);
+            drop(inner);
+            // Same reply as the stateful path gives (fresh sessions, same out_dir).
+            let (stateful, _, _) = h.mcp().handle_jsonrpc(
+                h.adapter().as_ref(),
+                "admin-stateful",
+                &msg("export_git", &export),
+            );
+            let pooled_text = tool_response(&pooled).unwrap();
+            assert_eq!(Some(pooled_text), stateful.as_ref().and_then(tool_response));
+            // While one export runs (its slot is held), a second export queues ...
+            let slot = h.mcp().export_slot();
+            scope.spawn(move || {
+                let _ = sent.send(call_as(hr, "admin-2", "export_git", export_ref));
+            });
+            assert!(received.recv_timeout(Duration::from_millis(300)).is_err());
+            // ... but reads of every session do not.
+            ok_response(
+                "read_symbol",
+                &call_as(
+                    &h,
+                    "reader",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha" }),
+                ),
+            );
+            drop(slot);
+            received.recv_timeout(Duration::from_mins(1)).unwrap();
+        });
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod test_slot_tests {
+    use super::{TestSlotPool, is_cargo_run, slot_target_dir};
+    use crate::mcp_http::{McpBackend, tool_response};
+    use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
+    use sace_engine::{Clock, SimClock};
+    use sace_model::Snapshot;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// Upper bound of every wait below: only ever reached when the code under test is broken.
+    const PATIENCE: Duration = Duration::from_secs(90);
+
+    /// A registry with one imported (empty) repo `r` allowing `slots` concurrent Cargo runs.
+    fn slotted_repo(name: &str, slots: usize) -> (RepoRegistry, Arc<RepoHandle>, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join("sace-test-slot-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = RegistryConfig::new(dir.join("data"));
+        config.test_slots_per_repo = slots;
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let reg = RepoRegistry::open(config, clock).unwrap();
+        reg.import_snapshot(
+            reg.new_entry("r", None, Vec::new()).unwrap(),
+            "seed",
+            Snapshot::default(),
+        )
+        .unwrap();
+        let handle = reg.open_or_get("r").unwrap();
+        (reg, handle, dir)
+    }
+
+    /// `run_tests { command: "sh", args: ["-c", script] }` on a background thread; the receiver
+    /// yields its `ToolResponse` JSON.
+    fn spawn_run(handle: &Arc<RepoHandle>, session: &str, script: String) -> mpsc::Receiver<Value> {
+        let (tx, rx) = mpsc::channel();
+        let handle = Arc::clone(handle);
+        let session = session.to_string();
+        std::thread::spawn(move || {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "run_tests", "arguments": {
+                    "command": "sh", "args": ["-c", script], "timeout_ms": 120_000,
+                } },
+            });
+            let reply = handle.handle_jsonrpc(&session, &msg).unwrap();
+            let _ = tx.send(tool_response(&reply).unwrap());
+        });
+        rx
+    }
+
+    /// Block (bounded by `PATIENCE`) until `path` exists.
+    fn wait_for(path: &Path) {
+        for _ in 0..PATIENCE.as_millis() / 20 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    /// A Cargo-classified script (`cargo` is one of its words; cargo itself never runs): records
+    /// its `CARGO_TARGET_DIR` in `<dir>/started-<tag>`, then holds its slot until `<dir>/release`
+    /// exists (exit 3 after ~60 s instead of hanging).
+    fn held_cargo_script(dir: &Path, tag: &str) -> String {
+        let d = dir.display();
+        format!(
+            ": cargo; echo \"$CARGO_TARGET_DIR\" > '{d}/started-{tag}'; i=0; \
+             while [ ! -f '{d}/release' ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; \
+             sleep 0.05; done; echo done-{tag}"
+        )
+    }
+
+    fn started_dir(dir: &Path, tag: &str) -> PathBuf {
+        PathBuf::from(
+            std::fs::read_to_string(dir.join(format!("started-{tag}")))
+                .unwrap()
+                .trim(),
+        )
+    }
+
+    fn assert_passed(report: &Value) {
+        assert_eq!(report["ok"], json!(true), "{report}");
+        assert_eq!(report["result"]["passed"], json!(true), "{report}");
+    }
+
+    #[test]
+    fn pool_hands_out_the_lowest_free_slot_and_takes_it_back_on_drop() {
+        let pool = TestSlotPool::new(3);
+        assert_eq!((pool.capacity(), pool.available()), (3, 3));
+        let a = pool.acquire();
+        let b = pool.acquire();
+        assert_eq!((a.index(), b.index()), (0, 1));
+        drop(a);
+        assert_eq!(pool.available(), 2);
+        let c = pool.acquire();
+        assert_eq!(c.index(), 0, "the lowest free index first");
+        drop((b, c));
+        assert_eq!(pool.available(), 3);
+        assert_eq!(TestSlotPool::new(0).capacity(), 1, "never below one slot");
+    }
+
+    #[test]
+    fn a_full_pool_blocks_the_next_acquirer_until_a_slot_drops() {
+        let pool = Arc::new(TestSlotPool::new(2));
+        let held = [pool.acquire(), pool.acquire()];
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let slot = pool.acquire();
+                tx.send(slot.index()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "acquired a slot of a full pool"
+        );
+        let [first, second] = held;
+        drop(second);
+        assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), 1, "woken by the drop");
+        waiter.join().unwrap();
+        drop(first);
+        assert_eq!(pool.available(), 2);
+    }
+
+    #[test]
+    fn a_panicking_holder_still_returns_its_slot() {
+        let pool = Arc::new(TestSlotPool::new(1));
+        let holder = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let _slot = pool.acquire();
+                panic!("holder panics while holding slot 0");
+            })
+        };
+        assert!(holder.join().is_err());
+        assert_eq!(pool.available(), 1);
+        assert_eq!(pool.acquire().index(), 0);
+    }
+
+    #[test]
+    fn cargo_runs_are_recognized_by_program_name_and_shell_words() {
+        let run = |command: &str, args: &[&str]| json!({ "command": command, "args": args });
+        for cargo in [
+            run("cargo", &["test", "-p", "x"]),
+            run("/home/u/.cargo/bin/cargo", &["clippy"]),
+            run("cargo.exe", &["test"]),
+            run("cargo-nextest", &["run"]),
+            run("rustc", &["--test", "lib.rs"]),
+            run("rustup", &["run", "nightly", "cargo", "test"]),
+            run("sh", &["-c", "cargo test"]),
+            run("bash", &["-lc", "set -e; cd crates/x && cargo fmt --check"]),
+            run("/bin/sh", &["-c", "(cargo build)|tail"]),
+            run("env", &["RUSTFLAGS=-Dwarnings", "cargo", "test"]),
+            run("sh", &["-c", "X=$(cargo metadata)"]),
+        ] {
+            assert!(is_cargo_run(&cargo), "{cargo}");
+        }
+        for other in [
+            run("vitest", &["run"]),
+            run("npm", &["test"]),
+            run("pnpm", &["exec", "vitest"]),
+            run("node", &["--test"]),
+            run("pytest", &["-q", "tests/test_cargo_parse.py"]),
+            run("phpunit", &[]),
+            run("go", &["test", "./..."]),
+            run("swift", &["test"]),
+            run("gradle", &["test"]),
+            run("/bin/sh", &["-c", "echo ok"]),
+            run("make", &["test"]),
+            json!({ "command": "true" }),
+            json!({}),
+        ] {
+            assert!(!is_cargo_run(&other), "{other}");
+        }
+    }
+
+    /// Issue #82: with 2 Cargo slots, two Cargo runs execute AT THE SAME TIME (both scripts are
+    /// running before either is released) in distinct per-slot target dirs, and a third waits
+    /// until one of them finishes, then reuses that slot's warm dir.
+    #[test]
+    fn two_cargo_slots_run_two_cargo_commands_at_once_and_queue_the_third() {
+        let (_reg, h, dir) = slotted_repo("two-slots", 2);
+        let meet = dir.join("meet");
+        std::fs::create_dir_all(&meet).unwrap();
+        assert_eq!(h.mcp().cargo_slots.capacity(), 2);
+        let first = spawn_run(&h, "s1", held_cargo_script(&meet, "1"));
+        let second = spawn_run(&h, "s2", held_cargo_script(&meet, "2"));
+        // Rendezvous: both commands are running while neither may finish yet.
+        wait_for(&meet.join("started-1"));
+        wait_for(&meet.join("started-2"));
+        assert_eq!(h.mcp().cargo_slots.available(), 0);
+        let third = spawn_run(&h, "s3", held_cargo_script(&meet, "3"));
+        assert!(
+            third.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a third Cargo run finished while both Cargo slots were held"
+        );
+        assert!(
+            !meet.join("started-3").exists(),
+            "a third Cargo run started while both Cargo slots were held"
+        );
+        let slots: Vec<PathBuf> = (0..2).map(|i| slot_target_dir(None, i)).collect();
+        let mut dirs = vec![started_dir(&meet, "1"), started_dir(&meet, "2")];
+        dirs.sort();
+        assert_eq!(dirs, slots, "two concurrent Cargo runs share no target dir");
+        assert!(slots[0].ends_with("slot-0") && slots[1].ends_with("slot-1"));
+        std::fs::write(meet.join("release"), "").unwrap();
+        for run in [first, second, third] {
+            assert_passed(&run.recv_timeout(PATIENCE).unwrap());
+        }
+        assert!(slots.contains(&started_dir(&meet, "3")));
+        assert_eq!(h.mcp().cargo_slots.available(), 2);
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #82: while every Cargo slot is held, a non-Cargo `run_tests` still completes at once
+    /// (in the default target dir, no slot dir), whereas a Cargo run waits for a slot.
+    #[test]
+    fn non_cargo_runs_never_wait_for_busy_cargo_slots() {
+        let (_reg, h, dir) = slotted_repo("bypass", 2);
+        let held: Vec<_> = (0..2).map(|_| h.mcp().cargo_slots.acquire()).collect();
+        assert_eq!(h.mcp().cargo_slots.available(), 0);
+        let quick = spawn_run(
+            &h,
+            "n1",
+            "echo ok; echo \"[$CARGO_TARGET_DIR]\"".to_string(),
+        );
+        let report = quick
+            .recv_timeout(PATIENCE)
+            .expect("a non-Cargo run must not wait for a Cargo slot");
+        assert_passed(&report);
+        let stdout = report["result"]["stdout"].as_str().unwrap();
+        let default_dir = sace_mcp::test_runner::isolated_cargo_target_dir(None);
+        assert_eq!(
+            stdout,
+            format!("ok\n[{}]\n", default_dir.display()),
+            "non-Cargo runs keep the default target dir"
+        );
+        let cargo = spawn_run(&h, "c1", ": cargo; echo \"$CARGO_TARGET_DIR\"".to_string());
+        assert!(
+            cargo.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a Cargo run finished while every Cargo slot was held"
+        );
+        drop(held);
+        let report = cargo.recv_timeout(PATIENCE).unwrap();
+        assert_passed(&report);
+        assert_eq!(
+            report["result"]["stdout"].as_str().unwrap().trim(),
+            slot_target_dir(None, 0).display().to_string()
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

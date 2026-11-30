@@ -1,0 +1,41 @@
+name: Feature or Enhancement
+description: Propose a new capability, adapter improvement, or protocol extension
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - "Core (sace-model / sace-engine / sace-store-sqlite / sace-git)"
+        - "Server & MCP (sace-server / sace-mcp)"
+        - "Rust adapter (adapters/rs)"
+        - "TypeScript adapter (adapters/ts)"
+        - "Python adapter (adapters/py)"
+        - "PHP / Laravel adapter (adapters/php)"
+        - "Markdown / MDC adapter (crates/sace-adapter-md)"
+        - "Formal verification (models/ / proofs/)"
+        - "DX / Benchmarks / IDE"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What workflow or limitation does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed design
+      description: Keep language-specific logic inside adapters and core crates language-agnostic.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: "- [ ] Unit & E2E tests\n- [ ] Quint / Lean model updated (if protocol semantics change)\n- [ ] cargo xtask ci passes"
+    validations:
+      required: true

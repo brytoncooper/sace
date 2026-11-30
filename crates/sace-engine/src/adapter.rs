@@ -1,0 +1,394 @@
+//! Formal `LanguageAdapter` trait & injectable deterministic `Clock` (SACE v3 §3).
+//!
+//! Mirrors the exact axiom boundary proven in `proofs/SACE/Adapter.lean`.
+
+use sace_model::{
+    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+    SymbolVersion,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Injectable deterministic clock (no `SystemTime::now()` inside `sace-engine`).
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// Simple deterministic manual clock for simulations and tests.
+#[derive(Debug, Default)]
+pub struct SimClock {
+    now: std::sync::atomic::AtomicU64,
+}
+
+impl SimClock {
+    pub fn new(start_ms: u64) -> Self {
+        Self {
+            now: std::sync::atomic::AtomicU64::new(start_ms),
+        }
+    }
+
+    pub fn advance(&self, delta_ms: u64) {
+        self.now
+            .fetch_add(delta_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for SimClock {
+    fn now_ms(&self) -> u64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Static soundness capability of a language adapter (§3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundnessMode {
+    /// Scoped `validate_overlay` implies global compile-time soundness (TS strict, Go, Rust, Java).
+    StaticSound,
+    /// Static checks cover resolved edges; dynamic/unresolved edges are flagged explicitly (JS, Python).
+    DynamicPartial,
+}
+
+/// Compatibility classification between two versions of a symbol's contract (§3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompatClass {
+    Identical,
+    Compatible,
+    Breaking,
+    Unknown,
+}
+
+/// Result of [`LanguageAdapter::parse_symbol`]: what an adapter extracts from ONE declaration's
+/// source text, so `create_symbol` can fill `kind` / `namespace` / `display_name` / `visibility` /
+/// `contract` exactly as a re-import of the projected file would.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedSymbol {
+    /// `false` when `body` is not exactly one parseable declaration.
+    pub ok: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub contract: Option<Contract>,
+    /// Cleaned doc comment / docstring of the declaration (`SymbolVersion::doc`), extracted with
+    /// the same rule `import_repo` uses. `None` when the adapter does not report it.
+    #[serde(default)]
+    pub doc: Option<String>,
+    /// Adapter-reported syntax error when `ok` is `false`.
+    #[serde(default)]
+    pub syntax_error: Option<SyntaxError>,
+}
+
+/// A syntax error reported by [`LanguageAdapter::parse_symbol`] (1-based line within the body).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxError {
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The pluggable `LanguageAdapter` contract (§3.1–§3.2).
+///
+/// Any language (TypeScript, JavaScript, Go, Python, Java/Kotlin/C#, Rust, or cross-language
+/// schema adapters) implements this trait. If it satisfies the Locality & Reverse-Impact axioms
+/// from `proofs/SACE/Adapter.lean`, it inherits the Lean 4 global soundness proofs automatically.
+pub trait LanguageAdapter: Send + Sync {
+    /// Language identifier (e.g., `"typescript"`, `"go"`, `"python"`, `"mock"`).
+    fn language(&self) -> &str;
+
+    /// Whether this adapter provides sound static verification or dynamic/partial checking.
+    fn soundness_mode(&self) -> SoundnessMode;
+
+    /// Compute intra-scope derived contract updates triggered by `writes` (e.g. non-exported
+    /// inferred return types in the same module).
+    fn compute_derived_writes(
+        &self,
+        snapshot: &Snapshot,
+        writes: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> BTreeMap<SymbolId, SymbolVersion>;
+
+    /// Classify contract compatibility between `old` and `new`.
+    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass;
+
+    /// Exact reverse-impact query: every live symbol in `snapshot` whose validity can be
+    /// invalidated when `target`'s public face changes (direct callers, structural parents/children,
+    /// implicit interface/trait impls, derived contract consumers, cross-language consumers).
+    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId>;
+
+    /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
+    /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
+    /// type, shadowing, structural, derived-contract, or container-ordering rules.
+    fn validate_scoped(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>>;
+
+    /// Pure deterministic one-way projection of a container into source files + `SymbolMap`.
+    fn project_container(
+        &self,
+        snapshot: &Snapshot,
+        container_id: &ContainerId,
+    ) -> Result<ProjectedContainer, String>;
+
+    /// Re-extract `symbol`'s outgoing dependency edges (`refs`) and public `contract` from its
+    /// current body (`resolve_and_extract` + `extract_contract`, spec §3.1), resolved against its
+    /// container in `overlay_snapshot` (the tx base + every staged write, including `symbol` itself
+    /// with its new body and its previous `refs`).
+    ///
+    /// `CommitEngine::stage_write` calls this on every staged body edit before rehashing, so the
+    /// Phase 2 dependency guards and reverse-impact queries read edges and faces that match the body
+    /// actually being committed (`proofs/SACE/Extract.lean`, `models/extract.qnt`). Must fail
+    /// (`Err`) rather than guess: a dropped edge or stale contract is a soundness hole.
+    ///
+    /// The default keeps the stored values, which is correct ONLY for adapters whose `refs` and
+    /// `contract` are not derived from the body (e.g. the DST `MockAdapter`).
+    fn analyze_symbol(
+        &self,
+        _overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+        Ok((symbol.refs.clone(), symbol.contract.clone()))
+    }
+
+    /// [`Self::analyze_symbol`] plus the symbol's `doc` re-extracted from its current body (the
+    /// doc comment / docstring rule `import_repo` uses), so a body edit that adds, changes or
+    /// removes a doc comment keeps `SymbolVersion::doc` (and the BM25 doc column) in sync.
+    ///
+    /// `doc: None` means "the adapter does not report docs": the stored `doc` is kept.
+    /// `Some(String::new())` means the body has no doc comment and clears it. The default wraps
+    /// [`Self::analyze_symbol`] with `doc: None`.
+    fn analyze_symbol_with_doc(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<SymbolAnalysis, String> {
+        let (refs, contract) = self.analyze_symbol(overlay_snapshot, symbol)?;
+        Ok(SymbolAnalysis {
+            refs,
+            contract,
+            doc: None,
+        })
+    }
+
+    /// Parse ONE declaration's source text (`create_symbol`) into its kind, namespace, name,
+    /// visibility and contract, using the same extraction rules as `import_repo`. The default
+    /// reports the capability as unsupported; callers then require explicit metadata.
+    fn parse_symbol(&self, _body: &str) -> Result<ParsedSymbol, String> {
+        Err(format!(
+            "adapter `{}` does not support parse_symbol",
+            self.language()
+        ))
+    }
+
+    /// [`Self::parse_symbol`] for a declaration destined for a container of `language`
+    /// (`create_symbol` knows the target container). Multi-language routers dispatch on it; the
+    /// default ignores `language`.
+    fn parse_symbol_in_language(
+        &self,
+        _language: &str,
+        body: &str,
+    ) -> Result<ParsedSymbol, String> {
+        self.parse_symbol(body)
+    }
+
+    /// One-time import of a whole repository on disk. The default reports it as unsupported.
+    fn import_repo(&self, _repo_root: &str) -> Result<Snapshot, String> {
+        Err(format!(
+            "adapter `{}` does not support import_repo",
+            self.language()
+        ))
+    }
+
+    /// Language of a new container at relative `path` (e.g. by file extension), when this adapter
+    /// can tell. `None` means "use [`Self::language`]".
+    fn language_for_path(&self, _path: &str) -> Option<String> {
+        None
+    }
+
+    /// Final form of an explicitly overridden contract (`contract_surface`) for `symbol`. The
+    /// default keeps the override verbatim; the polyglot router appends the cross-language schema
+    /// of contract-tagged symbols so an override can never hide a wire-shape change from the
+    /// engine's face-based guards.
+    fn finalize_contract(&self, _symbol: &SymbolVersion, contract: &Contract) -> Contract {
+        contract.clone()
+    }
+
+    /// Body substrings whose matching live symbols must be part of the analysis / validation
+    /// slice of `symbol` even though no stored edge leads to them yet (e.g. the producer of a
+    /// cross-language contract a brand-new consumer binds to). `CommitEngine` resolves them with
+    /// `ObjectStore::grep_in_snapshot` and adds their containers to the closure seeds.
+    fn analysis_seed_patterns(&self, _symbol: &SymbolVersion) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Finish a partial import (`import_files`) against the full `context` snapshot it will be
+    /// merged into, e.g. re-link edges that point outside the partial. Default: nothing to do.
+    fn link_partial_import(
+        &self,
+        _context: &Snapshot,
+        _partial: &mut Snapshot,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Incremental import (`git_bridge::sync_from_git`): parse ONLY `rel_paths` (relative to
+    /// `repo_root`) and return a partial `Snapshot` holding just their containers + symbols, with
+    /// ids identical to a full import of the same root. Adapters without incremental import keep
+    /// this default and `sync_from_git` reports it as unsupported.
+    fn import_files(&self, _repo_root: &str, _rel_paths: &[String]) -> Result<Snapshot, String> {
+        Err(format!(
+            "adapter `{}` does not support incremental import_files",
+            self.language()
+        ))
+    }
+
+    /// Plan a bulk move of containers (files) to new paths, `moves` applied together as ONE
+    /// atomic refactoring over `snapshot` (the tx base + everything staged): the adapter derives
+    /// each moved container's new header (e.g. its namespace), every caller's rewritten imports
+    /// and bodies, and advisory reports (non-container file edits, dynamic-string and runtime
+    /// persistence warnings). Pure: nothing is staged here; `move_containers` stages the plan.
+    /// The default reports the capability as unsupported.
+    fn plan_move_containers(
+        &self,
+        _snapshot: &Snapshot,
+        _moves: &[ContainerMoveRequest],
+    ) -> Result<MovePlan, String> {
+        Err(format!(
+            "adapter `{}` does not support plan_move_containers",
+            self.language()
+        ))
+    }
+
+    /// Language-aware identifier rename of `old_name` -> `new_name` inside one symbol body.
+    ///
+    /// Adapters with a real parser/AST (TypeScript compiler API, Python `tokenize`, Rust
+    /// `proc_macro2`) override this to preserve member names, object keys, JSX attributes, and
+    /// shadowed local bindings. The default falls back to [`crate::rename::rename_identifier_in_code`].
+    fn rename_symbol_body(
+        &self,
+        language: &str,
+        body: &str,
+        old_name: &str,
+        new_name: &str,
+        _is_definition: bool,
+    ) -> Result<(String, usize), String> {
+        Ok(crate::rename::rename_identifier_in_code(
+            language, body, old_name, new_name,
+        ))
+    }
+}
+
+/// Result of [`LanguageAdapter::analyze_symbol_with_doc`]: everything an adapter re-extracts from
+/// ONE symbol's current body before `CommitEngine::stage_write` rehashes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolAnalysis {
+    /// Outgoing dependency edges resolved against the symbol's container.
+    pub refs: BTreeSet<DependencyEdge>,
+    /// Public contract (face) of the new body.
+    pub contract: Contract,
+    /// Cleaned doc comment / docstring of the new body (`SymbolVersion::doc`). `None` keeps the
+    /// stored doc (adapter does not report docs); `Some("")` clears it (doc comment removed).
+    #[serde(default)]
+    pub doc: Option<String>,
+}
+
+/// One `from_path -> to_path` request of [`LanguageAdapter::plan_move_containers`]. An adapter
+/// may also accept a directory prefix as `from_path` and expand it to every container under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerMoveRequest {
+    pub from_path: String,
+    pub to_path: String,
+}
+
+/// A new body for one existing symbol, part of a [`MovePlan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolRewrite {
+    pub symbol_id: SymbolId,
+    pub body: String,
+}
+
+/// A container that moves from `from_path` to `to_path` (every live member moves with it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerRename {
+    pub from_path: String,
+    pub to_path: String,
+    /// New header / import lines of the moved container; `None` keeps the old ones.
+    #[serde(default)]
+    pub external_imports: Option<Vec<String>>,
+    /// Members whose bodies change with the move (e.g. fully-qualified self references).
+    #[serde(default)]
+    pub symbol_rewrites: Vec<SymbolRewrite>,
+}
+
+/// A container that stays where it is but whose imports and / or bodies follow the move.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRewrite {
+    pub path: String,
+    /// New header / import lines; `None` keeps the current ones.
+    #[serde(default)]
+    pub external_imports: Option<Vec<String>>,
+    #[serde(default)]
+    pub symbol_rewrites: Vec<SymbolRewrite>,
+}
+
+/// Advisory edit of a file that is NOT a container (templates, configs the adapter does not
+/// import): reported, never staged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalFileEdit {
+    pub path: String,
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub after: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// A string built at runtime that may still name a moved declaration (not rewritable statically).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicStringWarning {
+    pub path: String,
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// A moved declaration whose old name may be persisted outside the code (database columns,
+/// queued payloads, caches), so the move needs a data-level follow-up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePersistenceWarning {
+    pub symbol: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub suggestion: String,
+}
+
+/// Result of [`LanguageAdapter::plan_move_containers`]: everything a bulk container move stages
+/// (`container_renames`, `file_rewrites`) plus advisory reports the agent must review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovePlan {
+    #[serde(default)]
+    pub container_renames: Vec<ContainerRename>,
+    #[serde(default)]
+    pub file_rewrites: Vec<FileRewrite>,
+    #[serde(default, alias = "blade_edits")]
+    pub external_file_edits: Vec<ExternalFileEdit>,
+    #[serde(default)]
+    pub dynamic_string_warnings: Vec<DynamicStringWarning>,
+    #[serde(default)]
+    pub runtime_persistence_warnings: Vec<RuntimePersistenceWarning>,
+}

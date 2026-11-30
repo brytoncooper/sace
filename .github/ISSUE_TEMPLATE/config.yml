@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Crate DAG
+    url: https://github.com/brytoncooper/sace/blob/main/ARCHITECTURE.md
+    about: Read the Rust crate boundaries and invariants before opening a core change
+  - name: Contributing & CI Gate
+    url: https://github.com/brytoncooper/sace/blob/main/CONTRIBUTING.md
+    about: Strict lint rules, cargo xtask ci, and formal verification requirements

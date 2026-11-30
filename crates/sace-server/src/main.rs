@@ -1,0 +1,683 @@
+//! `sace-server` CLI binary (`serve`, `token`, `repo`, `proxy`, `apply-delta`).
+
+use sace_server::auth::{Role, TokenStore};
+use sace_server::registry::{RegistryConfig, RepoRegistry};
+use sace_server::tls::{TlsConfig, load_server_config, serve_http, serve_https};
+use sace_server::{AppState, ServerConfig, build_router, metrics};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    // Process-wide rustls provider for both the listener and client-side proxy / apply-delta.
+    sace_server::tls::install_crypto_provider();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match run(&raw).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sace-server: error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const USAGE: &str = "\
+sace-server <command> [options]\n
+Commands:
+  serve        Run the multi-repo HTTPS/MCP server
+                 --bind <addr:port> (127.0.0.1:8443)  --data-dir <dir> (./sace-data)
+                 --cert <pem> --key <pem> [--client-ca <pem>] | --insecure-http
+                 [--lease-ms <ms>] [--workers <n> (cores/2 clamped to 4..=16)]
+                 [--two-phase-max-symbols <n> (unlimited, 0=off)]
+                 [--tx-warn-threshold <n> (20, 0=off): soft advisory once a tx stages >= n items]
+                 [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
+                   repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
+  token        Mint, list, or revoke scoped Bearer tokens
+                 token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
+                 token list   --data-dir <dir>
+                 token revoke --data-dir <dir> <token_id>
+  repo         Register or list repositories
+                 repo register --data-dir <dir> --id <repo> [--root <path>]
+                               [--adapter lang=prog[,arg...]]... [--import [--agent <id>]]
+                 repo list     --data-dir <dir>
+  proxy        Stdio-to-HTTPS MCP bridge for local clients
+                 proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
+  apply-delta  Fetch and overlay a tx/snapshot delta inside a VM
+                 apply-delta --url <https://.../delta> (--token <tok> | $SACE_TOKEN) --out <dir>
+                             [--ca <pem>] [--max-retries <n>]";
+
+/// Token store file inside `--data-dir`, shared by `serve` and `token ...`.
+const TOKENS_FILE: &str = "tokens.json";
+
+/// Token mutations are persisted to disk; a running `serve` live-reloads `tokens.json`.
+const RESTART_NOTE: &str = "sace-server: note: a running `serve` picks up token changes (incl. \
+     revocations) within a few seconds, or at once via `POST /v1/admin/reload`";
+
+/// How often `serve` reaps expired transaction leases (durable rows AND MCP engine txs).
+const REAP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often `serve` checks `tokens.json` / `registry.json` for out-of-process edits.
+const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A user-facing CLI failure (printed as `sace-server: error: ...`, exit code 1).
+#[derive(Debug)]
+struct CliError(String);
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, CliError> {
+    Err(CliError(msg.into()))
+}
+
+// `CliError` deliberately does not implement `Error`, so this blanket impl is coherent.
+impl<E: std::error::Error> From<E> for CliError {
+    fn from(e: E) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// Parsed `--flag value` / `--flag=value` options (repeatable) plus positional arguments.
+#[derive(Debug, Default)]
+struct Args {
+    opts: BTreeMap<String, Vec<String>>,
+    flags: Vec<String>,
+    positional: Vec<String>,
+}
+
+impl Args {
+    /// Parse `raw`; `bool_flags` lists the options that take no value.
+    fn parse(raw: &[String], bool_flags: &[&str], value_opts: &[&str]) -> Result<Self, CliError> {
+        let mut args = Self::default();
+        let mut iter = raw.iter();
+        while let Some(arg) = iter.next() {
+            let Some(name) = arg.strip_prefix("--") else {
+                args.positional.push(arg.clone());
+                continue;
+            };
+            let (name, inline) = match name.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (name, None),
+            };
+            if bool_flags.contains(&name) {
+                if inline.is_some() {
+                    return err(format!("--{name} takes no value"));
+                }
+                args.flags.push(name.to_string());
+            } else if value_opts.contains(&name) {
+                let value = match inline {
+                    Some(v) => v,
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| CliError(format!("--{name} requires a value")))?,
+                };
+                args.opts.entry(name.to_string()).or_default().push(value);
+            } else {
+                return err(format!("unknown option --{name}"));
+            }
+        }
+        Ok(args)
+    }
+
+    fn opt(&self, name: &str) -> Option<&str> {
+        self.opts
+            .get(name)
+            .and_then(|v| v.last())
+            .map(String::as_str)
+    }
+
+    fn required(&self, name: &str) -> Result<&str, CliError> {
+        self.opt(name)
+            .ok_or_else(|| CliError(format!("missing required --{name}")))
+    }
+
+    fn all(&self, name: &str) -> Vec<String> {
+        self.opts.get(name).cloned().unwrap_or_default()
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        PathBuf::from(self.opt("data-dir").unwrap_or("./sace-data"))
+    }
+
+    fn parsed<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, CliError> {
+        self.opt(name).map_or(Ok(default), |raw| {
+            raw.parse()
+                .map_err(|_| CliError(format!("invalid --{name} `{raw}`")))
+        })
+    }
+
+    fn no_positional(&self, cmd: &str) -> Result<(), CliError> {
+        match self.positional.first() {
+            Some(extra) => err(format!("unexpected argument `{extra}` for `{cmd}`")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn print_json(value: &serde_json::Value) -> Result<(), CliError> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// Resolves on the first SIGINT (Ctrl-C) or SIGTERM. If a handler cannot be installed, that
+/// signal source simply never fires (the other still works).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+    eprintln!("sace-server: shutdown signal received, draining connections");
+}
+
+fn tls_from_args(args: &Args) -> Result<Option<TlsConfig>, CliError> {
+    let cert = args.opt("cert");
+    let key = args.opt("key");
+    let client_ca = args.opt("client-ca").map(PathBuf::from);
+    if args.flag("insecure-http") {
+        if cert.is_some() || key.is_some() || client_ca.is_some() {
+            return err("--insecure-http conflicts with --cert/--key/--client-ca");
+        }
+        return Ok(None);
+    }
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(TlsConfig {
+            cert_pem: PathBuf::from(cert),
+            key_pem: PathBuf::from(key),
+            client_ca_pem: client_ca,
+        })),
+        _ => err(
+            "serve requires --cert and --key (TLS), or --insecure-http for plain HTTP behind a \
+             TLS-terminating proxy / local dev",
+        ),
+    }
+}
+
+/// `serve`'s [`ServerConfig`]: every flag overrides [`ServerConfig::default`] verbatim. Without
+/// `--workers`, the per-repo compiler pool is sized for this host by
+/// [`sace_server::default_compiler_workers`], and Cargo `run_tests` slots by
+/// [`sace_server::default_test_slots`].
+fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
+    let defaults = ServerConfig::default();
+    let lease_ms: u64 = args.parsed("lease-ms", defaults.default_lease_ms)?;
+    let workers: usize = args.parsed("workers", defaults.compiler_workers_per_repo)?;
+    let test_slots: usize = args.parsed("test-slots", defaults.test_slots_per_repo)?;
+    if lease_ms == 0 || workers == 0 || test_slots == 0 {
+        return err("--lease-ms, --workers and --test-slots must be greater than zero");
+    }
+    Ok(ServerConfig {
+        bind_addr: args.opt("bind").unwrap_or(&defaults.bind_addr).to_string(),
+        data_dir: args.data_dir(),
+        default_lease_ms: lease_ms,
+        compiler_workers_per_repo: workers,
+        two_phase_max_symbols: args
+            .parsed("two-phase-max-symbols", defaults.two_phase_max_symbols)?,
+        tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
+        test_slots_per_repo: test_slots,
+        ..defaults
+    })
+}
+
+async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
+    let args = Args::parse(
+        raw,
+        &["insecure-http"],
+        &[
+            "bind",
+            "data-dir",
+            "cert",
+            "key",
+            "client-ca",
+            "lease-ms",
+            "workers",
+            "two-phase-max-symbols",
+            "tx-warn-threshold",
+            "test-slots",
+        ],
+    )?;
+    args.no_positional("serve")?;
+    let tls = tls_from_args(&args)?;
+    let config = serve_config(&args)?;
+    std::fs::create_dir_all(&config.data_dir)?;
+
+    // Fail closed on bad TLS material BEFORE binding the port.
+    let server_tls = tls.as_ref().map(load_server_config).transpose()?;
+    let auth = TokenStore::load_from_file(config.data_dir.join(TOKENS_FILE))?;
+    let registry = open_serve_registry(&config)?;
+    let state = AppState::new(
+        config.clone(),
+        Arc::new(auth),
+        Arc::new(registry),
+        Arc::new(metrics::ServerMetrics::new()),
+    );
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind(&config.bind_addr).await?;
+    let addr = listener.local_addr()?;
+    let scheme = if server_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let mtls = tls.as_ref().is_some_and(|t| t.client_ca_pem.is_some());
+    eprintln!(
+        "sace-server: listening on {scheme}://{addr} (data-dir {}, mTLS {}, {} token(s), {} repo(s))",
+        config.data_dir.display(),
+        if mtls { "on" } else { "off" },
+        state.auth.token_count(),
+        state.registry.list().len(),
+    );
+
+    let (stop_reaper, reaper_stopped) = watch::channel(false);
+    let reaper = tokio::spawn(reap_leases(state, reaper_stopped));
+    let result = match server_tls {
+        Some(server_tls) => serve_https(listener, server_tls, app, shutdown_signal()).await,
+        None => serve_http(listener, app, shutdown_signal()).await,
+    };
+    stop_reaper.send_replace(true);
+    // A panicked reaper must not mask the server result; it has nothing left to flush.
+    let _reaper_done = reaper.await;
+    result?;
+    eprintln!("sace-server: stopped cleanly");
+    Ok(())
+}
+
+/// Background maintenance until `stop` flips to `true`: reap expired leases every
+/// [`REAP_INTERVAL`] and live-reload admin files every [`RELOAD_INTERVAL`].
+async fn reap_leases(state: AppState, mut stop: watch::Receiver<bool>) {
+    let mut reap = tokio::time::interval(REAP_INTERVAL);
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reload = tokio::time::interval(RELOAD_INTERVAL);
+    reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _tick = reap.tick() => reap_open_repos(&state).await,
+            _tick = reload.tick() => reload_admin_files(&state).await,
+            _changed = stop.changed() => break,
+        }
+    }
+}
+
+/// One live-reload check of `tokens.json` + `registry.json` (file I/O on the blocking pool).
+async fn reload_admin_files(state: &AppState) {
+    let state = state.clone();
+    match tokio::task::spawn_blocking(move || state.reload_changed_admin_files()).await {
+        Ok(Ok(())) => {}
+        // Logged once per bad file version (fingerprints are remembered); live state is kept.
+        Ok(Err(e)) => eprintln!("sace-server: live reload rejected, keeping current state: {e}"),
+        Err(e) => eprintln!("sace-server: live reload task failed: {e}"),
+    }
+}
+
+/// Load the persisted multi-repo registry (`{data_dir}/registry.json`), creating `data_dir`.
+fn open_registry(data_dir: &Path) -> Result<RepoRegistry, CliError> {
+    RepoRegistry::open_at(data_dir).map_err(CliError::from)
+}
+
+fn cmd_token(raw: &[String]) -> Result<(), CliError> {
+    let Some((sub, rest)) = raw.split_first() else {
+        return err("usage: sace-server token <create|list|revoke> ...");
+    };
+    let args = Args::parse(rest, &[], &["data-dir", "agent", "role", "repo"])?;
+    let data_dir = args.data_dir();
+    let path = data_dir.join(TOKENS_FILE);
+    match sub.as_str() {
+        "create" => {
+            args.no_positional("token create")?;
+            let agent = args.required("agent")?;
+            let role: Role = args.required("role")?.parse()?;
+            let repos: Vec<String> = args
+                .all("repo")
+                .iter()
+                .flat_map(|r| r.split(','))
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .collect();
+            if repos.is_empty() {
+                return err("missing required --repo <id|*> (repeatable or comma-separated)");
+            }
+            std::fs::create_dir_all(&data_dir)?;
+            let store = TokenStore::load_from_file(&path)?;
+            let minted = store.mint_token(agent, role, repos)?;
+            store.save_to_file(&path)?;
+            eprintln!("{RESTART_NOTE}");
+            eprintln!(
+                "sace-server: token minted; the raw token is shown ONCE and is not recoverable"
+            );
+            print_json(&json!({
+                "token_id": minted.token_id,
+                "token": minted.token,
+                "agent_id": minted.claims.agent_id,
+                "role": minted.claims.role,
+                "repos": minted.claims.repos,
+            }))
+        }
+        "list" => {
+            args.no_positional("token list")?;
+            let store = TokenStore::load_from_file(&path)?;
+            let rows: Vec<_> = store
+                .list_tokens()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "token_id": t.token_id,
+                        "agent_id": t.agent_id,
+                        "role": t.role,
+                        "repos": t.repos,
+                        "revoked": t.revoked,
+                    })
+                })
+                .collect();
+            print_json(&json!(rows))
+        }
+        "revoke" => {
+            let [token_id] = args.positional.as_slice() else {
+                return err("usage: sace-server token revoke --data-dir <dir> <token_id>");
+            };
+            let store = TokenStore::load_from_file(&path)?;
+            let was_live = store.revoke_token(token_id)?;
+            store.save_to_file(&path)?;
+            eprintln!("{RESTART_NOTE}");
+            print_json(&json!({ "token_id": token_id, "revoked": true, "was_live": was_live }))
+        }
+        other => err(format!(
+            "unknown token subcommand `{other}` (expected create, list, revoke)"
+        )),
+    }
+}
+
+fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
+    let Some((sub, rest)) = raw.split_first() else {
+        return err("usage: sace-server repo <register|list> ...");
+    };
+    let args = Args::parse(
+        rest,
+        &["import"],
+        &["data-dir", "id", "root", "adapter", "agent"],
+    )?;
+    args.no_positional("repo")?;
+    match sub.as_str() {
+        "register" => {
+            let registry = open_registry(&args.data_dir())?;
+            let id = args.required("id")?;
+            let root = args
+                .opt("root")
+                .map(|r| {
+                    std::fs::canonicalize(r).map_err(|e| CliError(format!("--root `{r}`: {e}")))
+                })
+                .transpose()?;
+            let adapters = args
+                .all("adapter")
+                .iter()
+                .map(|spec| parse_adapter(spec))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (entry, commit_id) = if args.flag("import") {
+                let Some(root) = root else {
+                    return err("repo register --import requires --root <path>");
+                };
+                let agent = args.opt("agent").unwrap_or("sace-server");
+                let outcome = registry.import_repo_with_adapters(id, &root, agent, adapters)?;
+                (outcome.entry, Some(outcome.commit_id))
+            } else {
+                let entry = registry.new_entry(id, root, adapters)?;
+                registry.register_repo(entry.clone())?;
+                (entry, None)
+            };
+            eprintln!("{RESTART_NOTE_REPOS}");
+            print_json(&json!({
+                "repo_id": entry.repo_id,
+                "db_path": entry.db_path,
+                "repo_root": entry.repo_root,
+                "adapters": entry.adapters,
+                "imported_commit_id": commit_id,
+                "registry": registry.registry_path(),
+            }))
+        }
+        "list" => {
+            let registry = open_registry(&args.data_dir())?;
+            let rows: Vec<_> = registry
+                .list()
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "repo_id": r.repo_id,
+                        "db_path": r.db_path,
+                        "repo_root": r.repo_root,
+                    })
+                })
+                .collect();
+            print_json(&json!(rows))
+        }
+        other => err(format!(
+            "unknown repo subcommand `{other}` (expected register, list)"
+        )),
+    }
+}
+
+async fn cmd_proxy(raw: &[String]) -> Result<(), CliError> {
+    let args = Args::parse(raw, &[], &["url", "token", "ca", "max-retries"])?;
+    args.no_positional("proxy")?;
+    let cfg = sace_server::proxy::ProxyConfig {
+        endpoint_url: args.required("url")?.to_string(),
+        bearer_token: bearer_token_arg(&args)?,
+        ca_pem: args.opt("ca").map(PathBuf::from),
+        max_retries: args.parsed("max-retries", 3)?,
+    };
+    // stdout carries only JSON-RPC replies; diagnostics go to stderr.
+    sace_server::proxy::run_stdio_proxy(cfg).await?;
+    Ok(())
+}
+
+async fn cmd_apply_delta(raw: &[String]) -> Result<(), CliError> {
+    let args = Args::parse(raw, &[], &["url", "token", "out", "ca", "max-retries"])?;
+    args.no_positional("apply-delta")?;
+    let cfg = sace_server::proxy::ProxyConfig {
+        endpoint_url: args.required("url")?.to_string(),
+        bearer_token: bearer_token_arg(&args)?,
+        ca_pem: args.opt("ca").map(PathBuf::from),
+        max_retries: args.parsed("max-retries", 3)?,
+    };
+    let out = PathBuf::from(args.required("out")?);
+    let report = sace_server::proxy::fetch_and_apply_delta(&cfg, &cfg.endpoint_url, &out).await?;
+    print_json(&serde_json::to_value(report)?)
+}
+
+async fn run(raw: &[String]) -> Result<(), CliError> {
+    let Some((cmd, rest)) = raw.split_first() else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    match cmd.as_str() {
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "serve" => cmd_serve(rest).await,
+        "token" => cmd_token(rest),
+        "repo" => cmd_repo(rest),
+        "proxy" => cmd_proxy(rest).await,
+        "apply-delta" => cmd_apply_delta(rest).await,
+        other => err(format!(
+            "unknown command `{other}` (run `sace-server --help`)"
+        )),
+    }
+}
+
+/// `--token`, else `$SACE_TOKEN` (keeps the secret out of `ps` and shell history).
+fn bearer_token_arg(args: &Args) -> Result<String, CliError> {
+    match args.opt("token") {
+        Some(token) => Ok(token.to_string()),
+        None => std::env::var("SACE_TOKEN")
+            .or_else(|_| err("missing required --token (or set SACE_TOKEN)")),
+    }
+}
+
+/// Registry mutations are persisted to disk; a running `serve` live-reloads `registry.json`.
+const RESTART_NOTE_REPOS: &str = "sace-server: note: a running `serve` serves newly registered \
+     repos on their first request (or at once via `POST /v1/admin/reload`)";
+
+/// One maintenance pass ([`sace_server::maintenance_tick`]): lease reaping (durable rows AND
+/// MCP engine txs) over every open repo handle, plus queue / tx gauges.
+async fn reap_open_repos(state: &AppState) {
+    let _report = sace_server::maintenance_tick(state).await;
+}
+
+/// The registry `serve` hosts: `--lease-ms` / `--workers` / `--test-slots` / queue depth flow
+/// into every repo.
+fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> {
+    let mut registry_config = RegistryConfig::new(&config.data_dir);
+    registry_config.default_lease_ms = config.default_lease_ms;
+    registry_config.compiler.max_workers = config.compiler_workers_per_repo;
+    registry_config.compiler.max_queue_depth = config.max_compile_queue;
+    registry_config.two_phase_max_symbols = config.two_phase_max_symbols;
+    registry_config.tx_warn_threshold = config.tx_warn_threshold;
+    registry_config.test_slots_per_repo = config.test_slots_per_repo;
+    Ok(RepoRegistry::open(
+        registry_config,
+        Arc::new(sace_mcp::SystemClock),
+    )?)
+}
+
+/// `--adapter lang=program[,arg...]` (same syntax as `sace-mcp --adapter`).
+fn parse_adapter(spec: &str) -> Result<(String, Vec<String>), CliError> {
+    let (language, command) = spec.split_once('=').ok_or_else(|| {
+        CliError(format!(
+            "--adapter `{spec}`: expected lang=program[,arg...]"
+        ))
+    })?;
+    let argv: Vec<String> = command.split(',').map(str::to_string).collect();
+    if language.trim().is_empty() || argv.first().is_none_or(String::is_empty) {
+        return err(format!(
+            "--adapter `{spec}`: expected lang=program[,arg...]"
+        ));
+    }
+    Ok((language.trim().to_string(), argv))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, open_serve_registry, serve_config};
+    use sace_server::{
+        ServerConfig, compiler_workers_for_cores, default_compiler_workers, default_test_slots,
+        test_slots_for_cores,
+    };
+
+    fn serve_args(raw: &[&str]) -> Args {
+        let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+        Args::parse(
+            &raw,
+            &["insecure-http"],
+            &["lease-ms", "workers", "test-slots"],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compiler_workers_scale_with_cores_within_bounds() {
+        for (cores, workers) in [
+            (0, 4),
+            (1, 4),
+            (2, 4),
+            (8, 4),
+            (9, 4),
+            (10, 5),
+            (16, 8),
+            (24, 12),
+            (32, 16),
+            (64, 16),
+            (512, 16),
+        ] {
+            assert_eq!(compiler_workers_for_cores(cores), workers, "{cores} cores");
+        }
+        let host = default_compiler_workers();
+        assert!((4..=16).contains(&host), "{host}");
+        assert_eq!(ServerConfig::default().compiler_workers_per_repo, host);
+    }
+
+    #[test]
+    fn workers_flag_overrides_the_host_default_verbatim() {
+        let auto = serve_config(&serve_args(&["--insecure-http"])).unwrap();
+        assert_eq!(auto.compiler_workers_per_repo, default_compiler_workers());
+        for n in ["1", "3", "64"] {
+            let config = serve_config(&serve_args(&["--workers", n])).unwrap();
+            assert_eq!(config.compiler_workers_per_repo.to_string(), n);
+        }
+        let inline = serve_config(&serve_args(&["--workers=7"])).unwrap();
+        assert_eq!(inline.compiler_workers_per_repo, 7);
+        assert!(serve_config(&serve_args(&["--workers", "0"])).is_err());
+        assert!(serve_config(&serve_args(&["--workers", "many"])).is_err());
+    }
+
+    #[test]
+    fn test_slots_scale_with_cores_within_bounds() {
+        for (cores, slots) in [
+            (0, 2),
+            (1, 2),
+            (4, 2),
+            (8, 2),
+            (11, 2),
+            (12, 3),
+            (16, 4),
+            (64, 4),
+        ] {
+            assert_eq!(test_slots_for_cores(cores), slots, "{cores} cores");
+        }
+        let host = default_test_slots();
+        assert!((2..=4).contains(&host), "{host}");
+        assert_eq!(ServerConfig::default().test_slots_per_repo, host);
+    }
+
+    #[test]
+    fn test_slots_flag_overrides_the_host_default_and_reaches_the_registry() {
+        let auto = serve_config(&serve_args(&["--insecure-http"])).unwrap();
+        assert_eq!(auto.test_slots_per_repo, default_test_slots());
+        for n in ["1", "3", "16"] {
+            let config = serve_config(&serve_args(&["--test-slots", n])).unwrap();
+            assert_eq!(config.test_slots_per_repo.to_string(), n);
+        }
+        let inline = serve_config(&serve_args(&["--test-slots=5"])).unwrap();
+        assert_eq!(inline.test_slots_per_repo, 5);
+        assert!(serve_config(&serve_args(&["--test-slots", "0"])).is_err());
+        assert!(serve_config(&serve_args(&["--test-slots", "-1"])).is_err());
+        assert!(serve_config(&serve_args(&["--test-slots", "many"])).is_err());
+
+        let dir = std::env::temp_dir().join(format!("sace-test-slots-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = serve_config(&serve_args(&["--test-slots", "3"])).unwrap();
+        config.data_dir.clone_from(&dir);
+        let registry = open_serve_registry(&config).unwrap();
+        assert_eq!(registry.config().test_slots_per_repo, 3);
+        drop(registry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

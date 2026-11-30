@@ -1,0 +1,453 @@
+//! `cargo xtask` — pure-Rust, std-only automation for the SACE repository.
+//!
+//! ```text
+//! cargo xtask ci [--quint] [--skip-lean] [--skip-ts]   # everything CI runs, in CI order
+//! cargo xtask check-sorry                                # fail on `sorry`/`admit`/`axiom` in proofs/
+//! cargo xtask check-harness                              # fail on unit tests in `test = false` crates
+//! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
+//! ```
+//!
+//! `ci` order: rustfmt → clippy (`-D warnings`) → TS adapter build (the Rust E2E suites spawn
+//! `adapters/ts/dist/index.js`, so it must exist before tests) → `cargo test` → Lean `lake build`
+//! + zero-`sorry` scan → optional Quint (`--quint`, needs `quint` via `models/node_modules`).
+
+use std::env;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+
+/// Lean tokens that weaken a proof: `sorry`/`admit` leave goals open; a user `axiom` adds an
+/// unproven assumption (the proofs may rely only on Lean core's `propext`/`Quot.sound`/...).
+const FORBIDDEN_LEAN_TOKENS: [&str; 3] = ["sorry", "admit", "axiom"];
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let outcome = match args.first().map(String::as_str) {
+        Some("ci") => ci(&args[1..]),
+        Some("check-sorry") => check_sorry(&repo_root().join("proofs")).map(|n| {
+            println!("check-sorry: OK ({n} .lean files, zero sorry/admit/axiom)");
+        }),
+        Some("check-harness") => check_harness(&repo_root()).map(|n| {
+            println!("check-harness: OK ({n} `test = false` crates have no #[cfg(test)] code)");
+        }),
+        Some("check-clippy-config") => check_clippy_config(&repo_root()).map(|n| {
+            println!(
+                "check-clippy-config: OK ({n} per-crate clippy.toml files include every root rule)"
+            );
+        }),
+        Some("-h" | "--help") | None => {
+            print_help();
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown xtask `{other}` (try `cargo xtask --help`)"
+        )),
+    };
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "cargo xtask <task>\n\n\
+         Tasks:\n  \
+         ci [--quint] [--skip-lean] [--skip-ts]  fmt, clippy -D warnings, TS adapter build, tests,\n  \
+         {:38}lake build + zero-sorry scan, optional Quint\n  \
+         check-sorry                             fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
+         check-harness                           fail if a `test = false` crate grows #[cfg(test)] code\n  \
+         check-clippy-config                     fail if a per-crate clippy.toml drops a root rule",
+        ""
+    );
+}
+
+/// Repository root (the parent of this crate's manifest directory).
+fn repo_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().unwrap_or(manifest).to_path_buf()
+}
+
+/// Wall-clock timer for step durations (reported to humans only).
+fn timer() -> Instant {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "xtask reports step timings to humans; it is not engine code and never replays"
+    )]
+    Instant::now()
+}
+
+struct Ci {
+    root: PathBuf,
+    timings: Vec<(String, Duration)>,
+}
+
+impl Ci {
+    /// Run `program args` in `dir` (relative to the repo root), streaming its output.
+    fn run(&mut self, label: &str, dir: &str, program: &str, args: &[&str]) -> Result {
+        println!("\n==> [{label}] {program} {}", args.join(" "));
+        let started = timer();
+        let status = Command::new(program)
+            .args(args)
+            .current_dir(self.root.join(dir))
+            .status()
+            .map_err(|e| format!("[{label}] failed to start `{program}`: {e}"))?;
+        self.timings.push((label.to_string(), started.elapsed()));
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "[{label}] `{program} {}` failed ({status})",
+                args.join(" ")
+            ))
+        }
+    }
+
+    fn record(&mut self, label: &str, started: Instant) {
+        self.timings.push((label.to_string(), started.elapsed()));
+    }
+
+    fn summary(&self) -> String {
+        let mut out = String::from("\nxtask ci timings:\n");
+        let mut total = Duration::ZERO;
+        for (label, d) in &self.timings {
+            total += *d;
+            let _ = writeln!(out, "  {label:<14} {:>8.2}s", d.as_secs_f64());
+        }
+        let _ = write!(out, "  {:<14} {:>8.2}s", "total", total.as_secs_f64());
+        out
+    }
+}
+
+fn ci(flags: &[String]) -> Result {
+    let has = |f: &str| flags.iter().any(|a| a == f);
+    if let Some(bad) = flags
+        .iter()
+        .find(|a| !["--quint", "--skip-lean", "--skip-ts"].contains(&a.as_str()))
+    {
+        return Err(format!("unknown `ci` flag `{bad}`"));
+    }
+    let mut ci = Ci {
+        root: repo_root(),
+        timings: Vec::new(),
+    };
+    let result = ci_steps(
+        &mut ci,
+        has("--quint"),
+        has("--skip-lean"),
+        has("--skip-ts"),
+    );
+    println!("{}", ci.summary());
+    if result.is_ok() {
+        println!("xtask ci: OK");
+    }
+    result
+}
+
+fn ci_steps(ci: &mut Ci, quint: bool, skip_lean: bool, skip_ts: bool) -> Result {
+    ci.run("fmt", ".", "cargo", &["fmt", "--all", "--", "--check"])?;
+    let started = timer();
+    let crates = check_harness(&ci.root)?;
+    ci.record("check-harness", started);
+    println!("check-harness: OK ({crates} `test = false` crates have no #[cfg(test)] code)");
+    let started = timer();
+    let configs = check_clippy_config(&ci.root)?;
+    ci.record("clippy-config", started);
+    println!(
+        "check-clippy-config: OK ({configs} per-crate clippy.toml files include every root rule)"
+    );
+    ci.run(
+        "clippy",
+        ".",
+        "cargo",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    if skip_ts {
+        println!("\n==> [ts-adapter] skipped (--skip-ts); E2E suites need adapters/ts/dist");
+    } else {
+        if needs_npm_ci(&ci.root.join("adapters/ts")) {
+            ci.run(
+                "npm-ci",
+                "adapters/ts",
+                "npm",
+                &["ci", "--no-audit", "--no-fund"],
+            )?;
+        }
+        ci.run("ts-adapter", "adapters/ts", "npm", &["run", "build"])?;
+    }
+    ci.run("test", ".", "cargo", &["test", "--workspace"])?;
+    if skip_lean {
+        println!("\n==> [lean] skipped (--skip-lean)");
+    } else {
+        ci.run("lean", "proofs", "lake", &["build"])?;
+        let started = timer();
+        let files = check_sorry(&ci.root.join("proofs"))?;
+        ci.record("check-sorry", started);
+        println!("check-sorry: OK ({files} .lean files, zero sorry/admit/axiom)");
+    }
+    if quint {
+        ci.run("quint", "models", "./check.sh", &["all"])?;
+    }
+    Ok(())
+}
+
+/// `npm ci` is needed when `node_modules` is missing or older than `package-lock.json`.
+fn needs_npm_ci(pkg_dir: &Path) -> bool {
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (
+        mtime(&pkg_dir.join("node_modules/.package-lock.json")),
+        mtime(&pkg_dir.join("package-lock.json")),
+    ) {
+        (Some(installed), Some(lock)) => installed < lock,
+        _ => true,
+    }
+}
+
+/// Clippy uses the `clippy.toml` nearest to each crate and never merges files, so a per-crate
+/// override (used to add stricter bans to the pure crates) silently DROPS every root rule it
+/// does not repeat. Require every rule line of the root file to appear verbatim in each one.
+fn check_clippy_config(root: &Path) -> Result<usize> {
+    let root_cfg = fs::read_to_string(root.join("clippy.toml"))
+        .map_err(|e| format!("cannot read root clippy.toml: {e}"))?;
+    let rules: Vec<&str> = root_cfg
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let crates_dir = root.join("crates");
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?;
+    let mut configs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path().join("clippy.toml")))
+        .filter(|p| p.is_file())
+        .collect();
+    configs.sort();
+    let mut missing = Vec::new();
+    for cfg in &configs {
+        let text =
+            fs::read_to_string(cfg).map_err(|e| format!("cannot read {}: {e}", cfg.display()))?;
+        let have: Vec<&str> = text.lines().map(str::trim).collect();
+        for rule in &rules {
+            if !have.contains(rule) {
+                let shown = cfg.strip_prefix(root).unwrap_or(cfg);
+                missing.push(format!("{}: missing `{rule}`", shown.display()));
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(configs.len())
+    } else {
+        Err(format!(
+            "per-crate clippy.toml must repeat every root rule (files are not merged):\n  {}",
+            missing.join("\n  ")
+        ))
+    }
+}
+
+/// Crates that set `test = false` (to skip linking an empty unit-test harness) must not contain
+/// `#[cfg(test)]` code, which `cargo test` would otherwise silently never build or run.
+fn check_harness(root: &Path) -> Result<usize> {
+    let crates_dir = root.join("crates");
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|e| format!("cannot read {}: {e}", crates_dir.display()))?;
+    let mut crate_dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    crate_dirs.sort();
+    let mut checked = 0;
+    let mut offenders = Vec::new();
+    for dir in crate_dirs {
+        let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        if !manifest.lines().any(|l| l.trim() == "test = false") {
+            continue;
+        }
+        checked += 1;
+        let mut sources = Vec::new();
+        collect_files(&dir.join("src"), "rs", &mut sources)?;
+        for src in sources {
+            let text = fs::read_to_string(&src)
+                .map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+            if text
+                .lines()
+                .any(|l| l.trim_start().starts_with("#[cfg(test)]"))
+            {
+                let shown = src.strip_prefix(root).unwrap_or(&src);
+                offenders.push(shown.display().to_string());
+            }
+        }
+    }
+    if offenders.is_empty() {
+        Ok(checked)
+    } else {
+        Err(format!(
+            "#[cfg(test)] code in a `test = false` crate would never run; set `test = true` in its \
+             Cargo.toml:\n  {}",
+            offenders.join("\n  ")
+        ))
+    }
+}
+
+/// Scan every `.lean` file under `proofs_dir` (skipping `.lake/` build output) and fail if a
+/// forbidden token appears in CODE. Comments (`--`, nested `/- -/`) and string literals are
+/// stripped first, so prose like "zero `sorry`" in docs does not trip the check.
+fn check_sorry(proofs_dir: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    collect_files(proofs_dir, "lean", &mut files)?;
+    if files.is_empty() {
+        return Err(format!(
+            "no .lean files found under {}",
+            proofs_dir.display()
+        ));
+    }
+    let mut hits = Vec::new();
+    for file in &files {
+        let text =
+            fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        for (line_no, token) in forbidden_tokens(&strip_lean_comments_and_strings(&text)) {
+            let shown = file.strip_prefix(proofs_dir).unwrap_or(file);
+            hits.push(format!("proofs/{}:{line_no}: `{token}`", shown.display()));
+        }
+    }
+    if hits.is_empty() {
+        Ok(files.len())
+    } else {
+        Err(format!(
+            "proofs must not contain sorry/admit/axiom:\n  {}",
+            hits.join("\n  ")
+        ))
+    }
+}
+
+/// Recursively collect `*.{ext}` files under `dir` in sorted order, skipping Lean's `.lake/`.
+fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("cannot read dir {}: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path.file_name() != Some(OsStr::new(".lake")) {
+                collect_files(&path, ext, out)?;
+            }
+        } else if path.extension() == Some(OsStr::new(ext)) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Replace Lean comments and string-literal contents with spaces, preserving newlines so line
+/// numbers stay exact. Block comments nest (`/- /- -/ -/`), as in Lean.
+fn strip_lean_comments_and_strings(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if depth > 0 {
+            if c == '/' && next == Some('-') {
+                depth += 1;
+                out.push_str("  ");
+                i += 2;
+            } else if c == '-' && next == Some('/') {
+                depth -= 1;
+                out.push_str("  ");
+                i += 2;
+            } else {
+                out.push(blank(c));
+                i += 1;
+            }
+        } else if in_string {
+            if c == '\\' {
+                out.push(' ');
+                if let Some(n) = next {
+                    out.push(blank(n));
+                }
+                i += 2;
+            } else {
+                in_string = c != '"';
+                out.push(blank(c));
+                i += 1;
+            }
+        } else if c == '/' && next == Some('-') {
+            depth = 1;
+            out.push_str("  ");
+            i += 2;
+        } else if c == '-' && next == Some('-') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(' ');
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `(1-based line, token)` for every whole-word forbidden token in comment-free Lean code.
+fn forbidden_tokens(code: &str) -> Vec<(usize, &'static str)> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    let mut hits = Vec::new();
+    for (idx, line) in code.lines().enumerate() {
+        for word in line.split(|c: char| !is_ident(c)) {
+            if let Some(tok) = FORBIDDEN_LEAN_TOKENS.iter().find(|t| **t == word) {
+                hits.push((idx + 1, *tok));
+            }
+        }
+    }
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forbidden_tokens, strip_lean_comments_and_strings};
+
+    fn scan(src: &str) -> Vec<(usize, &'static str)> {
+        forbidden_tokens(&strip_lean_comments_and_strings(src))
+    }
+
+    #[test]
+    fn flags_sorry_admit_and_axiom_in_code() {
+        let src =
+            "theorem t : True := by\n  sorry\naxiom bad : False\nexample : True := by admit\n";
+        assert_eq!(scan(src), vec![(2, "sorry"), (3, "axiom"), (4, "admit")]);
+    }
+
+    #[test]
+    fn ignores_comments_strings_and_longer_identifiers() {
+        let src = "/-! zero `sorry`, standard axioms -/\n-- sorry\n/- nested /- sorry -/ axiom -/\n\
+                   def s := \"sorry\"\ntheorem no_sorry_here : True := trivial\ndef axioms := 1\n";
+        assert_eq!(scan(src), vec![]);
+    }
+
+    #[test]
+    fn keeps_line_numbers_across_block_comments() {
+        let src = "/- a\nb\nc -/\nsorry\n";
+        assert_eq!(scan(src), vec![(4, "sorry")]);
+    }
+}

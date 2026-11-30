@@ -1,0 +1,23 @@
+# Dependencies & generated caches
+node_modules/
+models/node_modules/
+models/logs/
+models/_apalache-out/
+proofs/.lake/
+target/
+adapters/ts/node_modules/
+adapters/ts/dist/
+.DS_Store
+*.log
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.pem
+*.key
+.claude/
+.cursor/
+
+# Committed test fixture: a SQLite store written by the pre-zstd build
+!crates/sace-sim/tests/fixtures/*.db

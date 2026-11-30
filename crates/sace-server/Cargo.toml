@@ -1,0 +1,55 @@
+[package]
+name = "sace-server"
+description = "Multi-repo HTTPS/mTLS network server, MCP Streamable HTTP gateway, and VM delta bundler for SACE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "sace_server"
+path = "src/lib.rs"
+test = true
+
+[[bin]]
+name = "sace-server"
+path = "src/main.rs"
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+sace-store-sqlite.workspace = true
+sace-adapter-md.workspace = true
+sace-adapter-css.workspace = true
+sace-adapter-html.workspace = true
+sace-adapter-config.workspace = true
+sace-adapter-sql.workspace = true
+sace-adapter-stdio.workspace = true
+sace-git.workspace = true
+sace-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+axum = { version = "0.8", features = ["json", "query", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util", "fs"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+tower = "0.5"
+tower-service = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[lints]
+workspace = true

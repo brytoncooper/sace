@@ -1,0 +1,226 @@
+# Free-tier CI: standard `ubuntu-latest` runners only (unlimited minutes on public repos), with
+# aggressive caching and superseded runs cancelled. Locally, `cargo xtask ci` runs the same steps.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  # Decide which path-filtered jobs must run (pure git, no third-party action).
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      proofs: ${{ steps.filter.outputs.proofs }}
+      models: ${{ steps.filter.outputs.models }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            # push to main / manual dispatch: always verify everything.
+            echo "proofs=true" >> "$GITHUB_OUTPUT"
+            echo "models=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+          has() { grep -qE "$1" <<<"$changed" && echo true || echo false; }
+          echo "proofs=$(has '^(proofs/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
+          echo "models=$(has '^(models/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # rustup reads rust-toolchain.toml (pinned 1.96.0 + clippy + rustfmt).
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          cache-on-failure: true
+      # The E2E suites spawn adapters/ts/dist/index.js and node_modules' tsgo.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: adapters/ts/package-lock.json
+      - name: Build TS adapter
+        working-directory: adapters/ts
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Install pytest for Python E2E tests
+        run: python3 -m pip install --quiet pytest
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: Unit-test harness + per-crate clippy.toml guards
+        run: cargo xtask check-harness && cargo xtask check-clippy-config
+      - name: clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --workspace --locked
+
+  ts-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: adapters/ts/package-lock.json
+      - name: npm ci && npm run build && npm test
+        working-directory: adapters/ts
+        run: npm ci --no-audit --no-fund && npm run build && npm test
+
+  rs-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: adapters/rs
+          shared-key: rs-adapter
+          cache-on-failure: true
+      - name: rustfmt
+        run: cargo fmt --manifest-path adapters/rs/Cargo.toml -- --check
+      - name: clippy (zero warnings)
+        run: cargo clippy --manifest-path adapters/rs/Cargo.toml --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --manifest-path adapters/rs/Cargo.toml --locked
+
+  py-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python adapter unit tests
+        run: python3 -m unittest adapters/py/test_sace_adapter_py.py
+
+  php-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          tools: composer:v2
+      - name: Install Composer dependencies
+        working-directory: adapters/php
+        run: composer install --no-interaction --no-progress
+      - name: PHP adapter unit tests
+        working-directory: adapters/php
+        run: php tests/run.php
+
+  fuzz-lib:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-lib
+          cache-on-failure: true
+      - name: fuzz lib tests
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib --locked
+
+  lean4:
+    needs: changes
+    if: needs.changes.outputs.proofs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache elan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain') }}
+      - name: Cache .lake build output
+        uses: actions/cache@v4
+        with:
+          path: proofs/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain', 'proofs/lake-manifest.json') }}-
+      - name: Install elan (toolchain from proofs/lean-toolchain)
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: lake build
+        working-directory: proofs
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee lake-build.log
+          if grep -q "declaration uses 'sorry'" lake-build.log; then
+            echo "::error::lake build reported a declaration using sorry"; exit 1
+          fi
+      # Token scan (comments/strings stripped) for sorry/admit/axiom: same check as `cargo xtask ci`.
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
+      - name: Zero-sorry / zero-axiom scan
+        run: cargo xtask check-sorry
+
+  quint:
+    needs: changes
+    if: needs.changes.outputs.models == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # `quint verify --backend tlc` runs TLC on the JVM.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: models/package-lock.json
+      - name: Cache Quint backends (TLC / Apalache jars)
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
+      - name: npm ci
+        working-directory: models
+        run: npm ci --no-audit --no-fund
+      - name: Quint model checking (all models + planted bugs)
+        run: ./models/check.sh all

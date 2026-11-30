@@ -1,0 +1,3309 @@
+//! Sandboxed `run_tests`: project a snapshot (an open staged tx, or a committed ref) into an
+//! ephemeral scratch workspace and run ONE explicit command in it, with a hard timeout and
+//! bounded output.
+//!
+//! **Sparse overlay materialization** (works on 61k-file / multi-GB monorepos): only the
+//! directories that are ancestors of a projected or deleted file, or of any snapshot source file
+//! in the same PACKAGE as one (nearest ancestor holding a manifest such as `package.json` or
+//! `Cargo.toml`; the whole repo when there is none) (`touched dirs`) are real directories in the
+//! scratch workspace. Every other
+//! directory of `repo_root` (`node_modules`, `cdk.out`, `.venv`, docs, assets) is ONE symlink.
+//! Untouched files in touched dirs are COPIED with `std::fs::copy`, which is a copy-on-write
+//! clone where the filesystem supports it (`fclonefileat` on APFS; `copy_file_range`, which
+//! reflinks on btrfs / XFS, on Linux) and a plain byte copy elsewhere; module resolvers that
+//! follow `realpath` (Node, `tsgo`) therefore never escape into `repo_root`. Only files above
+//! [`COPY_MAX_BYTES`] past the per-run [`LARGE_COPY_BUDGET_BYTES`] are still hard-linked
+//! (`hardlinked_files`; a symlink across devices). Projected files are written as brand-new files
+//! (never through a link); deleted containers' files are simply absent. A small snapshot projects every container (`full` mode, so the
+//! workspace always reflects the snapshot even when `repo_root` is stale); above
+//! [`FULL_PROJECTION_MAX_CONTAINERS`] containers only the containers that differ from the
+//! imported root snapshot, the tx's touched containers and their callers are projected
+//! (`delta` mode) from an `O(k)` closure snapshot.
+//!
+//! Delta mode assumes `repo_root` holds the imported root snapshot (what `--import` read). When
+//! `gc_sweep` has reclaimed that snapshot, runs fall back to `full` (with `projection_note`);
+//! files of containers deleted since import can then no longer be told apart from non-source
+//! files and reappear from `repo_root`.
+//!
+//! Safety properties:
+//! - **No shell**: `command` + `args` are passed straight to `execve` (no interpolation).
+//! - **`repo_root` is never written by SACE**: nothing is ever written through a link.
+//! - **Write isolation of touched dirs**: every file in a touched directory (the edited files'
+//!   siblings, the whole package of an edited file, the repo root) is an independent inode, so a
+//!   test command that overwrites, truncates, appends to, renames or deletes it never changes
+//!   `repo_root`. The residual write paths are exactly (a) writes INTO a symlinked untouched
+//!   directory (the price of an `O(touched dirs)` workspace: dependency trees, docs, other
+//!   packages), (b) in-place rewrites of a hard-linked over-budget large file
+//!   (`hardlinked_files`, 0 unless touched dirs hold more than [`LARGE_COPY_BUDGET_BYTES`] of
+//!   files above [`COPY_MAX_BYTES`]) and (c) writes through a symlink that `repo_root` itself
+//!   keeps in a touched dir: it is recreated verbatim, so a relative target resolves inside the
+//!   sandbox but an absolute one (or one climbing out via `..`) still names the real file.
+//!   `.git` / caches are skipped, untouched build-output and
+//!   tool-cache dirs ([`BUILD_OUTPUT_DIRS`]) are recreated in the sandbox, and
+//!   `PYTHONDONTWRITEBYTECODE=1` is set to keep common tools from writing through (a).
+//! - **Build outputs stay in the sandbox**: in every touched directory (the repo root and each
+//!   package holding a projected / deleted file) untouched [`BUILD_OUTPUT_DIRS`] (`target`,
+//!   `dist`, `build`, `.next`, `coverage`, ...) are omitted instead of symlinked, so `tsc` /
+//!   `cargo` / bundlers create fresh ones inside the workspace; and EVERY command (also
+//!   `sh -c "cargo test"`) gets `CARGO_TARGET_DIR` = [`isolated_cargo_target_dir`], outside
+//!   `repo_root`.
+//! - **Zero leaked temp dirs**: the scratch dir is removed by a RAII guard on every exit path
+//!   (success, error, timeout, panic unwind); removal never follows links.
+//! - **GC pin safety**: a committed-ref run pins its snapshot (`test:<pid>:<seq>`) before reading
+//!   it and unpins in a RAII guard. A staged-tx run reads only the tx's own pinned base.
+//! - **Bounded resources**: the child runs in its own process group and the whole group is
+//!   killed on timeout; stdout / stderr are drained on bounded reader threads that are never
+//!   joined unboundedly.
+
+use crate::{McpServer, ToolResponse, str_param, string_list, to_json};
+use sace_engine::slice::{MemberIndex, strip_banner, text_changed_containers};
+use sace_engine::{LanguageAdapter, ObjectStore, WarningDelivery, validate_container_path};
+use sace_model::{Commit, ContainerId, Snapshot};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 65_536;
+pub const MIN_MAX_OUTPUT_BYTES: usize = 1_024;
+pub const MAX_MAX_OUTPUT_BYTES: usize = 262_144;
+
+/// `auto` projection mode projects every container up to this many, else only the delta.
+pub const FULL_PROJECTION_MAX_CONTAINERS: usize = 2_048;
+
+/// Untouched files of touched dirs up to this size are always copied (a copy-on-write clone
+/// where the filesystem supports it); larger ones draw on [`LARGE_COPY_BUDGET_BYTES`].
+pub const COPY_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Per-run byte budget for copying untouched files above [`COPY_MAX_BYTES`] into touched dirs
+/// (free on APFS / reflink filesystems, a real copy on ext4): past it a large file is hard-linked
+/// (`hardlinked_files`), the only file-level write path back into `repo_root`.
+pub const LARGE_COPY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Directories never linked or copied into the scratch workspace (VCS metadata, lint caches).
+/// Build-output directories are handled separately by [`BUILD_OUTPUT_DIRS`].
+const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", ".mypy_cache", ".ruff_cache"];
+
+/// Files marking a package / project root: source dirs of a package holding a projected file
+/// are mirrored, other packages are symlinked whole.
+const PACKAGE_MANIFESTS: &[&str] = &[
+    "package.json",
+    "tsconfig.json",
+    "deno.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+    "composer.json",
+];
+
+/// How long reader threads may take to hit EOF after the child (group) is gone.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// How much of the snapshot to project (`run_tests` `projection` parameter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionMode {
+    /// `full` up to [`FULL_PROJECTION_MAX_CONTAINERS`] containers, else `delta`.
+    Auto,
+    /// Project every container of the snapshot.
+    Full,
+    /// Project only containers that differ from the imported root snapshot (plus a staged tx's
+    /// touched containers and their callers); everything else comes from `repo_root`.
+    Delta,
+}
+
+impl ProjectionMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("auto") => Ok(Self::Auto),
+            Some("full") => Ok(Self::Full),
+            Some("delta") => Ok(Self::Delta),
+            Some(other) => Err(format!(
+                "unknown projection `{other}` (expected auto | full | delta)"
+            )),
+        }
+    }
+}
+
+/// What to project into the workspace.
+#[derive(Debug, Clone)]
+pub struct Materialization {
+    /// Snapshot (full, or an `O(k)` closure) holding every container to project.
+    pub snapshot: Snapshot,
+    /// Containers to project (`None`: every container of `snapshot`).
+    pub project: Option<BTreeSet<ContainerId>>,
+    /// Relative files of `repo_root` the snapshot deleted (left out of the overlay).
+    pub deleted_paths: BTreeSet<String>,
+    /// Every source file path of the snapshot: their directories are mirrored (never symlinked)
+    /// and their untouched files hard-linked.
+    pub source_paths: BTreeSet<String>,
+    pub delta: bool,
+    /// Why the planner picked this mode when it differs from the request (e.g. `delta`
+    /// requested but the imported root snapshot was garbage-collected).
+    pub note: Option<String>,
+}
+
+impl Materialization {
+    /// Every container of `snapshot` (`full` mode); `reference_paths` absent from it were deleted.
+    pub fn full(snapshot: Snapshot, reference_paths: &BTreeSet<String>) -> Self {
+        let live: BTreeSet<String> = snapshot
+            .containers
+            .values()
+            .map(|c| c.path_meta.clone())
+            .collect();
+        Self {
+            deleted_paths: reference_paths.difference(&live).cloned().collect(),
+            source_paths: live,
+            snapshot,
+            project: None,
+            delta: false,
+            note: None,
+        }
+    }
+}
+
+/// Whether a run over `snapshot_id` uses delta projection.
+pub fn use_delta(
+    store: &dyn ObjectStore,
+    snapshot_id: &str,
+    mode: ProjectionMode,
+    has_repo_root: bool,
+) -> Result<bool, String> {
+    Ok(match mode {
+        _ if !has_repo_root => false,
+        ProjectionMode::Full => false,
+        ProjectionMode::Delta => true,
+        ProjectionMode::Auto => {
+            store
+                .container_count_in_snapshot(snapshot_id)
+                .map_err(|e| e.to_string())?
+                > FULL_PROJECTION_MAX_CONTAINERS
+        }
+    })
+}
+
+/// Snapshot of the root (imported) ancestor of `commit_id`: what `repo_root` holds on disk.
+pub fn root_snapshot_of(store: &dyn ObjectStore, commit_id: &str) -> Option<String> {
+    let ancestors = store.ancestors(commit_id).ok()?;
+    ancestors.iter().find_map(|a| {
+        store
+            .get_commit(a)
+            .ok()
+            .filter(|c| c.parents.is_empty())
+            .map(|c| c.snapshot_id)
+    })
+}
+
+/// Delta plan: containers differing between `disk_snapshot` (what `repo_root` holds) and
+/// `snapshot_id` (O(k) via `ObjectStore::changed_containers_between`, else a full-snapshot diff),
+/// plus `extra`; `load` materializes the projected snapshot for that seed set. `Ok(None)` when
+/// the disk reference snapshot no longer exists (e.g. reclaimed by `gc_sweep`): callers then
+/// fall back to a full projection.
+pub fn plan_delta(
+    store: &dyn ObjectStore,
+    disk_snapshot: &str,
+    snapshot_id: &str,
+    extra: BTreeSet<ContainerId>,
+    load: &dyn Fn(&BTreeSet<ContainerId>) -> Result<Snapshot, String>,
+) -> Result<Option<Materialization>, String> {
+    if !store.has_snapshot(disk_snapshot) {
+        return Ok(None);
+    }
+    let changed = store
+        .changed_containers_between(disk_snapshot, snapshot_id)
+        .map_err(|e| e.to_string())?;
+    let mut seeds = if let Some(changed) = changed {
+        changed
+    } else {
+        let disk = store
+            .get_snapshot(disk_snapshot)
+            .map_err(|e| e.to_string())?;
+        let now = store.get_snapshot(snapshot_id).map_err(|e| e.to_string())?;
+        text_changed_containers(&disk, &now)
+    };
+    seeds.extend(extra);
+    let snapshot = load(&seeds)?;
+    let project: BTreeSet<ContainerId> = seeds
+        .iter()
+        .filter(|c| snapshot.containers.contains_key(*c))
+        .cloned()
+        .collect();
+    let projected_paths: BTreeSet<&str> = project
+        .iter()
+        .filter_map(|c| snapshot.containers.get(c))
+        .map(|c| c.path_meta.as_str())
+        .collect();
+    let mut deleted_paths = BTreeSet::new();
+    for (cid, disk_ctr) in store
+        .get_containers_in_snapshot(disk_snapshot, &seeds)
+        .map_err(|e| e.to_string())?
+    {
+        let moved_or_gone = snapshot
+            .containers
+            .get(&cid)
+            .is_none_or(|now| now.path_meta != disk_ctr.path_meta);
+        if moved_or_gone && !projected_paths.contains(disk_ctr.path_meta.as_str()) {
+            deleted_paths.insert(disk_ctr.path_meta);
+        }
+    }
+    let mut source_paths = store
+        .container_paths_in_snapshot(snapshot_id)
+        .map_err(|e| e.to_string())?;
+    source_paths.extend(projected_paths.iter().map(|p| (*p).to_string()));
+    Ok(Some(Materialization {
+        snapshot,
+        project: Some(project),
+        deleted_paths,
+        source_paths,
+        delta: true,
+        note: None,
+    }))
+}
+
+/// Note attached to a full-projection fallback of a requested / automatic delta run.
+pub const DELTA_FALLBACK_NOTE: &str = "delta projection unavailable: the imported root snapshot (what repo_root holds) was garbage-collected; projected every container instead";
+
+/// What to run and how long / how much output to allow (all bounds clamped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRunSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+    /// Extra environment for the command (e.g. the `record_runtime_edges` tracer hook).
+    pub env: Vec<(String, String)>,
+}
+
+impl TestRunSpec {
+    /// Build a spec, clamping `timeout_ms` to `1_000..=300_000` (default `60_000`) and
+    /// `max_output_bytes` to `1_024..=262_144` (default `65_536`).
+    pub fn new(
+        command: impl Into<String>,
+        args: Vec<String>,
+        timeout_ms: Option<u64>,
+        max_output_bytes: Option<u64>,
+    ) -> Self {
+        let max_out = max_output_bytes
+            .map_or(DEFAULT_MAX_OUTPUT_BYTES, |n| {
+                usize::try_from(n).unwrap_or(usize::MAX)
+            })
+            .clamp(MIN_MAX_OUTPUT_BYTES, MAX_MAX_OUTPUT_BYTES);
+        Self {
+            command: command.into(),
+            args,
+            timeout_ms: timeout_ms
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+            max_output_bytes: max_out,
+            env: Vec::new(),
+        }
+    }
+
+    /// Build into `dir` (`CARGO_TARGET_DIR`, e.g. a `sace-server` test slot's private target
+    /// dir) unless `env` already names a `CARGO_TARGET_DIR` of the caller's own.
+    #[must_use]
+    pub fn with_default_cargo_target_dir(mut self, dir: &Path) -> Self {
+        if !self.env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+            self.env.push((
+                "CARGO_TARGET_DIR".to_string(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        self
+    }
+}
+
+/// Which snapshot to test.
+#[derive(Debug, Clone)]
+pub enum RunTarget {
+    /// An open transaction's overlay, already planned by the caller (it owns the tx).
+    Staged { tx_id: u64, plan: Materialization },
+    /// A committed snapshot (resolved from a ref or commit id); pinned for the whole run.
+    Committed {
+        commit: Commit,
+        mode: ProjectionMode,
+    },
+}
+
+/// `run_tests` result (serialized verbatim as the MCP tool result).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestRunReport {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub snapshot_id: String,
+    pub tx_id: Option<u64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    /// The (already removed) scratch workspace the command ran in.
+    pub workspace: String,
+    /// `full` (every container projected) or `delta` (only changed containers).
+    pub projection_mode: String,
+    pub files_projected: usize,
+    /// Untouched `repo_root` files placed in touched dirs (copied + cloned + hard-linked).
+    pub scaffold_files: usize,
+    /// Small (<= [`COPY_MAX_BYTES`]) untouched non-source files copied into touched dirs.
+    pub copied_files: usize,
+    pub copied_bytes: u64,
+    /// Untouched SOURCE files and budgeted large files of touched dirs copied as independent
+    /// inodes (a copy-on-write clone where the filesystem supports it), never linked.
+    pub cloned_files: usize,
+    pub cloned_bytes: u64,
+    /// Over-budget large files hard-linked to `repo_root` (writes to them are NOT isolated).
+    pub hardlinked_files: usize,
+    /// Untouched directories materialized as ONE symlink each.
+    pub linked_dirs: usize,
+    /// Untouched build-output dirs ([`BUILD_OUTPUT_DIRS`]) of touched dirs left out of the
+    /// workspace (never linked to `repo_root`) so builds write only inside the sandbox.
+    pub isolated_build_dirs: usize,
+    /// Files of deleted containers left out of the workspace.
+    pub deleted_files: usize,
+    /// Time spent materializing the workspace (projection + overlay), excluding the command.
+    pub materialize_ms: u64,
+    /// Why the projection mode differs from the requested one, if it does.
+    pub projection_note: Option<String>,
+    /// `impacted_only`: the impacted test names the appended filters selected (absent: the
+    /// full command ran).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impacted_tests: Option<Vec<String>>,
+    /// `impacted_only`: how the run was narrowed, or why it ran in full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_note: Option<String>,
+}
+
+/// RAII scratch directory: removed unconditionally on drop.
+#[derive(Debug)]
+pub(crate) struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl ScratchDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn create() -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("sace-run-tests-{}-{seq}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    // Own the path before anything else can fail, then canonicalize (macOS
+                    // `/var` -> `/private/var`) so reported paths match the child's `pwd`.
+                    let guard = Self(dir);
+                    let canon = fs::canonicalize(&guard.0)
+                        .map_err(|e| format!("canonicalize scratch dir: {e}"))?;
+                    let mut guard = guard;
+                    guard.0 = canon;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("create scratch dir {}: {e}", dir.display())),
+            }
+        }
+        Err("could not allocate a unique scratch dir".into())
+    }
+}
+
+/// RAII GC pin on a committed snapshot for the duration of a run.
+struct PinGuard<'a> {
+    store: &'a mut dyn ObjectStore,
+    pin_id: String,
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        self.store.unpin(&self.pin_id);
+    }
+}
+
+impl<'a> PinGuard<'a> {
+    fn acquire(store: &'a mut dyn ObjectStore, snapshot_id: &str) -> Result<Self, String> {
+        let pin_id = format!(
+            "test:{}:{}",
+            std::process::id(),
+            NEXT_RUN.fetch_add(1, Ordering::Relaxed)
+        );
+        store
+            .pin_snapshot(&pin_id, snapshot_id.to_string())
+            .map_err(|e| format!("failed to pin snapshot {snapshot_id}: {e}"))?;
+        Ok(Self { store, pin_id })
+    }
+
+    fn store(&self) -> &dyn ObjectStore {
+        &*self.store
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "wall-clock read used ONLY for the run_tests timeout and duration telemetry; never \
+              feeds engine state, hashes or snapshot ids"
+)]
+fn wall_clock_now() -> Instant {
+    Instant::now()
+}
+
+/// A `run_tests` call planned by [`prepare_tests`] (Phase A, under the caller's store / server
+/// locks). It owns everything the command needs (the planned snapshot is already read, and a
+/// committed snapshot already unpinned), so [`PreparedTestRun::run`] projects, materializes and
+/// runs it with NO `ObjectStore` and no lock: `sace-server` drops both repo mutexes in between.
+#[derive(Debug, Clone)]
+pub struct PreparedTestRun {
+    plan: Materialization,
+    spec: TestRunSpec,
+    tx_id: Option<u64>,
+    repo_root: Option<PathBuf>,
+    impact: ImpactRun,
+}
+
+impl PreparedTestRun {
+    /// Record an `impacted_only` plan's outcome ([`apply_impact_plan`]) on the final report.
+    #[must_use]
+    pub fn with_impact(mut self, impact: ImpactRun) -> Self {
+        self.impact = impact;
+        self
+    }
+
+    /// Build into `dir` unless the spec names its own `CARGO_TARGET_DIR`
+    /// ([`TestRunSpec::with_default_cargo_target_dir`]).
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, dir: &Path) -> Self {
+        self.spec = self.spec.with_default_cargo_target_dir(dir);
+        self
+    }
+
+    /// Phase B: project the plan through `adapter`, materialize the scratch workspace, run the
+    /// command (hard timeout, process-group kill) and remove the workspace on every exit path.
+    pub fn run(self, adapter: &dyn LanguageAdapter) -> Result<TestRunReport, String> {
+        let report = execute(
+            adapter,
+            self.repo_root.as_deref(),
+            &self.plan,
+            &self.spec,
+            self.tx_id,
+        )?;
+        Ok(self.impact.finish(report))
+    }
+}
+
+/// Phase A of `run_tests`: validate `spec` and plan `target` against `store`. A committed
+/// snapshot is pinned only while it is read here; the result borrows nothing, so the caller can
+/// release every repo lock before [`PreparedTestRun::run`].
+pub fn prepare_tests(
+    store: &mut dyn ObjectStore,
+    repo_root: Option<&Path>,
+    target: RunTarget,
+    spec: TestRunSpec,
+) -> Result<PreparedTestRun, String> {
+    if spec.command.trim().is_empty() {
+        return Err("run_tests requires a non-empty `command`".into());
+    }
+    let (plan, tx_id) = match target {
+        RunTarget::Staged { tx_id, plan } => (plan, Some(tx_id)),
+        RunTarget::Committed { commit, mode } => {
+            let pin = PinGuard::acquire(store, &commit.snapshot_id)?;
+            let st = pin.store();
+            let wants_delta = use_delta(st, &commit.snapshot_id, mode, repo_root.is_some())?;
+            let delta = match root_snapshot_of(st, &commit.commit_id) {
+                Some(disk) if wants_delta => {
+                    plan_delta(st, &disk, &commit.snapshot_id, BTreeSet::new(), &|seeds| {
+                        st.get_closure_snapshot(&commit.snapshot_id, seeds)
+                            .map_err(|e| e.to_string())
+                    })?
+                }
+                _ => None,
+            };
+            let plan = if let Some(plan) = delta {
+                plan
+            } else {
+                let snapshot = st
+                    .get_snapshot(&commit.snapshot_id)
+                    .map_err(|e| e.to_string())?;
+                let mut plan =
+                    Materialization::full(snapshot, &committed_reference_paths(st, &commit));
+                if wants_delta {
+                    plan.note = Some(DELTA_FALLBACK_NOTE.to_string());
+                }
+                plan
+            };
+            // Every byte the run needs is now owned by `plan`: unpin before the command runs.
+            drop(pin);
+            (plan, None)
+        }
+    };
+    Ok(PreparedTestRun {
+        plan,
+        spec,
+        tx_id,
+        repo_root: repo_root.map(Path::to_path_buf),
+        impact: ImpactRun::default(),
+    })
+}
+
+/// Run `spec` against `target`, projecting through `adapter` and overlaying the rest of
+/// `repo_root` (if any): [`prepare_tests`] then [`PreparedTestRun::run`] in one call.
+pub fn run_tests(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo_root: Option<&Path>,
+    target: RunTarget,
+    spec: &TestRunSpec,
+) -> Result<TestRunReport, String> {
+    prepare_tests(store, repo_root, target, spec.clone())?.run(adapter)
+}
+
+impl McpServer {
+    /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
+    /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
+    pub fn prepare_run_tests(
+        &self,
+        store: &mut dyn ObjectStore,
+        params: &Value,
+    ) -> Result<PreparedTestRun, String> {
+        let ref_name = str_param(params, "ref").unwrap_or("main");
+        let command = str_param(params, "command").unwrap_or_default().to_string();
+        let tx_id = params.get("tx_id").and_then(Value::as_u64);
+        let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
+        let max_out = params.get("max_output_bytes").and_then(Value::as_u64);
+        let args = string_list(params, "args")?.unwrap_or_default();
+        let mode = ProjectionMode::parse(str_param(params, "projection"))?;
+        let impacted_only = params
+            .get("impacted_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let spec = TestRunSpec::new(command, args, timeout_ms, max_out);
+        let (spec, impact) = self.impacted_run_spec(store, tx_id, impacted_only, spec)?;
+        let target = match tx_id {
+            Some(tx_id) => RunTarget::Staged {
+                tx_id,
+                plan: self.plan_staged_run(store, tx_id, mode)?,
+            },
+            None => RunTarget::Committed {
+                commit: Self::resolve_commit(store, ref_name)?,
+                mode,
+            },
+        };
+        Ok(prepare_tests(store, self.repo_root(), target, spec)?.with_impact(impact))
+    }
+
+    /// Phase A of a lock-free `run_tests` `tools/call` for `session_id` (`sace-server`): plan
+    /// the run and deliver the session's stale-contract warnings now, under the caller's locks.
+    /// The caller then releases them and calls [`RunTestsCall::finish`].
+    pub fn begin_run_tests(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        session_id: &str,
+        params: &Value,
+    ) -> RunTestsCall {
+        let run = self.prepare_run_tests(store, params);
+        let ref_name = str_param(params, "ref").unwrap_or("main");
+        let warnings = Self::head_snapshot_id(store, ref_name)
+            .map(|snap_id| {
+                self.session_cursor(session_id).on_tool_call_store(
+                    store,
+                    &snap_id,
+                    &BTreeSet::new(),
+                )
+            })
+            .unwrap_or_default();
+        RunTestsCall { run, warnings }
+    }
+}
+
+impl RunTestsCall {
+    /// Build into `dir` unless the spec names its own `CARGO_TARGET_DIR` (a no-op on a refused
+    /// call): `sace-server` gives each concurrent Cargo run its test slot's private target dir.
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, dir: &Path) -> Self {
+        self.run = self.run.map(|run| run.with_cargo_target_dir(dir));
+        self
+    }
+
+    /// Phase B: run the prepared command (no store, no lock) and build exactly the
+    /// [`ToolResponse`] that [`McpServer::handle`] returns for `run_tests`.
+    pub fn finish(self, adapter: &dyn LanguageAdapter) -> ToolResponse {
+        let outcome = self.run.and_then(|run| run.run(adapter)).and_then(to_json);
+        let (ok, result) = match outcome {
+            Ok(result) => (true, result),
+            Err(msg) => (false, json!({ "error": msg })),
+        };
+        ToolResponse {
+            ok,
+            warnings: self.warnings,
+            result,
+        }
+    }
+}
+
+/// A `run_tests` tool call after Phase A ([`McpServer::begin_run_tests`]): the prepared run (or
+/// the validation error) plus the caller's piggybacked stale-contract warnings. It holds no store
+/// and no server borrow, so [`RunTestsCall::finish`] runs the command with every lock released.
+#[derive(Debug)]
+pub struct RunTestsCall {
+    run: Result<PreparedTestRun, String>,
+    warnings: WarningDelivery,
+}
+
+/// Container paths a committed snapshot may have deleted relative to the files in `repo_root`:
+/// those of its parent commits and of its root (imported) ancestors.
+fn committed_reference_paths(store: &dyn ObjectStore, commit: &Commit) -> BTreeSet<String> {
+    let mut snaps: BTreeSet<String> = BTreeSet::new();
+    for p in &commit.parents {
+        if let Ok(c) = store.get_commit(p) {
+            snaps.insert(c.snapshot_id);
+        }
+    }
+    if let Ok(ancestors) = store.ancestors(&commit.commit_id) {
+        for a in ancestors {
+            if let Ok(c) = store.get_commit(&a)
+                && c.parents.is_empty()
+            {
+                snaps.insert(c.snapshot_id);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for sid in snaps {
+        if let Ok(ctrs) = store.list_containers_in_snapshot(&sid, "") {
+            out.extend(ctrs.into_iter().map(|c| c.path_meta));
+        }
+    }
+    out
+}
+
+fn execute(
+    adapter: &dyn LanguageAdapter,
+    repo_root: Option<&Path>,
+    plan: &Materialization,
+    spec: &TestRunSpec,
+    tx_id: Option<u64>,
+) -> Result<TestRunReport, String> {
+    let started = wall_clock_now();
+    let scratch = ScratchDir::create()?;
+    let ws = scratch.0.clone();
+
+    // 1. Project the planned containers (banner stripped) through a one-pass member index.
+    let idx = MemberIndex::new(&plan.snapshot);
+    let all: BTreeSet<ContainerId>;
+    let project = if let Some(p) = &plan.project {
+        p
+    } else {
+        all = plan.snapshot.containers.keys().cloned().collect();
+        &all
+    };
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for cid in project {
+        let proj = idx
+            .project(adapter, cid)
+            .map_err(|e| format!("project_container({cid}) failed: {e}"))?;
+        for (rel, text) in proj.files {
+            validate_container_path(&rel).map_err(|e| e.to_string())?;
+            files.insert(rel, strip_banner(&text));
+        }
+    }
+    let deleted: BTreeSet<&str> = plan
+        .deleted_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !files.contains_key(*p))
+        .collect();
+
+    // 2. Sparse overlay of `repo_root` (never written to), then the projected files.
+    let mut overlay = Overlay::default();
+    if let Some(root) = repo_root {
+        // Package roots of every projected / deleted file: their source dirs are mirrored so a
+        // realpath-resolving module loader never escapes into repo_root.
+        let roots: BTreeSet<String> = files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .map(|rel| package_root(root, rel))
+            .collect();
+        let mirrored: BTreeSet<&str> = plan
+            .source_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                roots.iter().any(|r| {
+                    r.is_empty()
+                        || p.strip_prefix(r.as_str())
+                            .is_some_and(|t| t.starts_with('/'))
+                })
+            })
+            .collect();
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        touched.insert(String::new());
+        for rel in files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .chain(mirrored.iter().copied())
+        {
+            let mut acc = String::new();
+            for seg in rel
+                .split('/')
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+                .skip(1)
+                .rev()
+            {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                touched.insert(acc.clone());
+            }
+        }
+        let owned: BTreeSet<&str> = files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .collect();
+        overlay.walk(root, "", &ws, &touched, &owned, &mirrored)?;
+    }
+    for (rel, text) in &files {
+        write_new_file(&ws, rel, text)?;
+    }
+    let materialize_ms = elapsed_ms(started);
+
+    // 3. Run the command.
+    let outcome = spawn_and_wait(spec, &ws, repo_root)?;
+    let report = TestRunReport {
+        passed: !outcome.timed_out && outcome.success,
+        exit_code: outcome.exit_code,
+        timed_out: outcome.timed_out,
+        duration_ms: outcome.duration_ms,
+        snapshot_id: plan.snapshot.snapshot_id.clone(),
+        tx_id,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+        truncated: outcome.truncated,
+        workspace: ws.display().to_string(),
+        projection_mode: if plan.delta { "delta" } else { "full" }.to_string(),
+        files_projected: files.len(),
+        scaffold_files: overlay.copied_files + overlay.cloned_files + overlay.hardlinked_files,
+        copied_files: overlay.copied_files,
+        copied_bytes: overlay.copied_bytes,
+        cloned_files: overlay.cloned_files,
+        cloned_bytes: overlay.cloned_bytes,
+        hardlinked_files: overlay.hardlinked_files,
+        linked_dirs: overlay.linked_dirs,
+        isolated_build_dirs: overlay.isolated_build_dirs,
+        deleted_files: deleted.len(),
+        materialize_ms,
+        projection_note: plan.note.clone(),
+        impacted_tests: None,
+        impact_note: None,
+    };
+    drop(scratch);
+    Ok(report)
+}
+
+/// Nearest ancestor directory of `rel` (relative to `root`) holding a package manifest, or `""`
+/// (the whole repository) when none does.
+fn package_root(root: &Path, rel: &str) -> String {
+    let mut dir = Path::new(rel).parent();
+    while let Some(d) = dir {
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        if PACKAGE_MANIFESTS
+            .iter()
+            .any(|m| root.join(d).join(m).is_file())
+        {
+            return d.to_string_lossy().replace('\\', "/");
+        }
+        dir = d.parent();
+    }
+    String::new()
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Write `text` to `ws/rel` as a BRAND-NEW file: any pre-existing entry (which can only be a
+/// link if a caller ever broke the overlay invariant) is unlinked first, never written through.
+fn write_new_file(ws: &Path, rel: &str, text: &str) -> Result<(), String> {
+    let dest = ws.join(rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
+        fs::remove_file(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
+    }
+    let mut f =
+        fs::File::create_new(&dest).map_err(|e| format!("write {}: {e}", dest.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write {}: {e}", dest.display()))
+}
+
+/// Sparse overlay builder statistics.
+#[derive(Debug, Default)]
+struct Overlay {
+    copied_files: usize,
+    copied_bytes: u64,
+    cloned_files: usize,
+    cloned_bytes: u64,
+    /// Bytes of files above [`COPY_MAX_BYTES`] copied so far (against the large-copy budget).
+    large_copied_bytes: u64,
+    hardlinked_files: usize,
+    linked_dirs: usize,
+    isolated_build_dirs: usize,
+}
+
+fn is_store_file(name: &str) -> bool {
+    name.contains(".sace.db") || name.ends_with(".db-wal") || name.ends_with(".db-shm")
+}
+
+impl Overlay {
+    /// Mirror `root/rel` into `ws/rel`: touched subdirs recurse, untouched subdirs become ONE
+    /// symlink, untouched [`BUILD_OUTPUT_DIRS`] are omitted (recreated fresh in the sandbox),
+    /// untouched files are copied as independent inodes ([`Overlay::place_file`]), and `owned`
+    /// paths (projected or deleted by the snapshot) are left for the caller.
+    fn walk(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        ws: &Path,
+        touched: &BTreeSet<String>,
+        owned: &BTreeSet<&str>,
+        sources: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let dir = root.join(rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            // A touched dir that only exists in the snapshot (new package): nothing to mirror.
+            return Ok(());
+        };
+        let dst_dir = ws.join(rel);
+        fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir {}: {e}", dst_dir.display()))?;
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        let is_composer_pkg = dir.join("composer.json").is_file();
+        for ent in entries {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let child = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            let src = ent.path();
+            let dst = ws.join(&child);
+            let meta =
+                fs::symlink_metadata(&src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+            if meta.is_dir() {
+                if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if touched.contains(&child) || (is_composer_pkg && name == "bin") {
+                    self.walk(root, &child, ws, touched, owned, sources)?;
+                } else if BUILD_OUTPUT_DIRS.contains(&name.as_str()) {
+                    // Never link a mutable build-output dir into repo_root: `tsc` / `cargo` /
+                    // bundlers recreate it fresh inside the sandbox.
+                    self.isolated_build_dirs += 1;
+                } else if name == "vendor" && src.join("composer").is_dir() {
+                    // Composer's `vendor/composer/autoload_*.php` computes `$baseDir = dirname(__DIR__, 2)`
+                    // using realpath, so symlinking `vendor/` directly to `repo_root/vendor` makes PHP
+                    // autoload `src/` / `app/` from the on-disk checkout instead of the sandbox.
+                    // Copy only `autoload.php` + `composer/` (~20 KB) and symlink each vendor package.
+                    self.mirror_composer_vendor(&src, &dst)?;
+                } else {
+                    link_dir(&src, &dst)?;
+                    self.linked_dirs += 1;
+                }
+            } else if meta.file_type().is_symlink() {
+                if owned.contains(child.as_str()) {
+                    continue;
+                }
+                if BUILD_OUTPUT_DIRS.contains(&name.as_str()) {
+                    // A linked build-output dir (`dist -> ../shared/dist`) would let the command
+                    // write outside the sandbox: omit it too.
+                    self.isolated_build_dirs += 1;
+                } else if let Ok(target) = fs::read_link(&src) {
+                    link_any(&target, &dst)?;
+                }
+            } else if meta.is_file() {
+                if owned.contains(child.as_str()) || is_store_file(&name) {
+                    continue;
+                }
+                self.place_file(&src, &dst, meta.len(), sources.contains(child.as_str()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Place the untouched file `src` (`len` bytes) of a touched dir at `dst` as an INDEPENDENT
+    /// inode: `std::fs::copy` (a copy-on-write clone on APFS / reflink filesystems, so writes by
+    /// the test command never reach `repo_root`). Small non-source files count as `copied`,
+    /// sources and budgeted large files as `cloned`; only a file above [`COPY_MAX_BYTES`] past
+    /// [`LARGE_COPY_BUDGET_BYTES`] is hard-linked (a symlink across devices).
+    fn place_file(&mut self, src: &Path, dst: &Path, len: u64, source: bool) -> Result<(), String> {
+        let large = len > COPY_MAX_BYTES;
+        if large && self.large_copied_bytes.saturating_add(len) > LARGE_COPY_BUDGET_BYTES {
+            if fs::hard_link(src, dst).is_err() {
+                // Cross-device (or no hard-link support): a symlink, still 0 bytes.
+                link_dir(src, dst)?;
+            }
+            self.hardlinked_files += 1;
+            return Ok(());
+        }
+        fs::copy(src, dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        if large {
+            self.large_copied_bytes += len;
+        }
+        if source || large {
+            self.cloned_files += 1;
+            self.cloned_bytes += len;
+        } else {
+            self.copied_files += 1;
+            self.copied_bytes += len;
+        }
+        Ok(())
+    }
+
+    /// Materialize a Composer `vendor/` directory inside the sandbox so `__DIR__` inside
+    /// `vendor/composer/autoload_*.php` resolves to the sandbox root instead of `repo_root`, while
+    /// symlinking every vendor package directory (`vendor/<org>`, `vendor/bin`, ...).
+    fn mirror_composer_vendor(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+        let entries = fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))?;
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for ent in entries {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let child_src = ent.path();
+            let child_dst = dst.join(&name);
+            let meta = fs::symlink_metadata(&child_src)
+                .map_err(|e| format!("stat {}: {e}", child_src.display()))?;
+            if meta.is_dir() && name == "composer" {
+                self.copy_dir_tree(&child_src, &child_dst)?;
+            } else if meta.is_dir() {
+                link_dir(&child_src, &child_dst)?;
+                self.linked_dirs += 1;
+            } else if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&child_src) {
+                    link_any(&target, &child_dst)?;
+                }
+            } else if meta.is_file() {
+                fs::copy(&child_src, &child_dst)
+                    .map_err(|e| format!("copy {}: {e}", child_src.display()))?;
+                self.copied_files += 1;
+                self.copied_bytes += meta.len();
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively copy a small metadata directory (e.g. `vendor/composer/`) into the sandbox.
+    fn copy_dir_tree(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+        let entries = fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))?;
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for ent in entries {
+            let child_src = ent.path();
+            let child_dst = dst.join(ent.file_name());
+            let meta = fs::symlink_metadata(&child_src)
+                .map_err(|e| format!("stat {}: {e}", child_src.display()))?;
+            if meta.is_dir() {
+                self.copy_dir_tree(&child_src, &child_dst)?;
+            } else if meta.is_file() {
+                fs::copy(&child_src, &child_dst)
+                    .map_err(|e| format!("copy {}: {e}", child_src.display()))?;
+                self.copied_files += 1;
+                self.copied_bytes += meta.len();
+            } else if meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(&child_src)
+            {
+                link_any(&target, &child_dst)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, dst).map_err(|e| format!("symlink {}: {e}", dst.display()))
+}
+
+#[cfg(not(unix))]
+fn link_any(_target: &Path, _dst: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn link_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    let abs = fs::canonicalize(src).map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
+    link_any(&abs, dst)
+}
+
+struct Outcome {
+    success: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    duration_ms: u64,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+}
+
+/// Drain `r` on a named thread into at most `cap` bytes (the rest is read and discarded so the
+/// child never blocks on a full pipe). The result arrives on the returned channel at EOF.
+fn spawn_reader<R: Read + Send + 'static>(
+    mut r: R,
+    cap: usize,
+    name: &str,
+) -> Result<mpsc::Receiver<(Vec<u8>, bool)>, String> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name(format!("sace-run-tests-{name}"))
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = cap.saturating_sub(buf.len());
+                        if n > room {
+                            truncated = true;
+                        }
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+            let _ = tx.send((buf, truncated));
+        })
+        .map_err(|e| format!("failed to spawn {name} reader thread: {e}"))?;
+    Ok(rx)
+}
+
+/// `kill` arguments sending SIGKILL to process group `pid`: the POSIX `-s KILL` form, then `--`
+/// so the negative group id is never parsed as an option. Ubuntu's `procps-ng` 4.x `kill` does
+/// not signal the group for `-KILL -<pid>`, which let timed-out grandchildren survive.
+#[cfg(unix)]
+fn kill_group_args(pid: u32) -> [String; 4] {
+    [
+        "-s".to_string(),
+        "KILL".to_string(),
+        "--".to_string(),
+        format!("-{pid}"),
+    ]
+}
+
+/// Kill the child's whole process group (it is its own group leader), then the child itself.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(kill_group_args(child.id()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+fn spawn_and_wait(
+    spec: &TestRunSpec,
+    ws: &Path,
+    repo_root: Option<&Path>,
+) -> Result<Outcome, String> {
+    // Low CPU priority (`SACE_BUILD_NICE`), so concurrent agents' test builds never starve the
+    // interactive machine; `nice` execs in place, so exit codes, output and the process group
+    // `kill_tree` signals are unchanged.
+    let mut cmd = child_command(
+        &spec.command,
+        build_niceness(std::env::var("SACE_BUILD_NICE").ok().as_deref()),
+        Path::new(NICE_BIN),
+        ws,
+        child_path_var(spec).as_deref(),
+    );
+    cmd.args(&spec.args)
+        .current_dir(ws)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Keep Python from writing `__pycache__` into symlinked untouched repo directories.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .envs(spec.env.iter().map(|(k, v)| (k, v)));
+    // For EVERY command (not only `cargo`: `sh -c "cargo test"`, `make`, npm scripts and xtasks
+    // spawn cargo too): scrub the outer cargo's environment (CARGO_MANIFEST_DIR, CARGO_PKG_*, a
+    // CARGO_TARGET_DIR pointing into repo_root, ...) and build into a persistent per-repo target
+    // dir OUTSIDE repo_root and any workspace lock, so repeated runs are incremental and no cargo
+    // build ever writes into the real repository's `target/`.
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().to_string();
+        if k.starts_with("CARGO_") && k != "CARGO_HOME" {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("CARGO_TARGET_DIR", cargo_target_dir(spec, repo_root));
+    // Bounded cargo parallelism (applied after the scrub, which also drops an inherited value).
+    cmd.env(
+        "CARGO_BUILD_JOBS",
+        cargo_build_jobs(
+            spec_env_value(spec, "CARGO_BUILD_JOBS"),
+            std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
+            std::env::var("SACE_CARGO_JOBS").ok().as_deref(),
+            thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        ),
+    );
+    // Opt-in fast Rust dev builds (`SACE_RS_FAST_LINK`, `SACE_RS_CODEGEN_BACKEND`).
+    if let Some(flags) = fast_rust_flags(
+        std::env::var("SACE_RS_FAST_LINK").ok().as_deref(),
+        std::env::var("SACE_RS_CODEGEN_BACKEND").ok().as_deref(),
+        std::env::var("RUSTFLAGS").ok().as_deref(),
+    ) {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let started = wall_clock_now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.command))?;
+    let readers = match (child.stdout.take(), child.stderr.take()) {
+        (Some(out), Some(err)) => spawn_reader(out, spec.max_output_bytes, "stdout")
+            .and_then(|o| spawn_reader(err, spec.max_output_bytes, "stderr").map(|e| (o, e))),
+        _ => Err("child stdio pipes unavailable".to_string()),
+    };
+    let (out_rx, err_rx) = match readers {
+        Ok(r) => r,
+        Err(e) => {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+
+    let timeout = Duration::from_millis(spec.timeout_ms);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                return Err(format!("failed to wait for `{}`: {e}", spec.command));
+            }
+        }
+        if started.elapsed() >= timeout {
+            timed_out = true;
+            kill_tree(&mut child);
+            break child.wait().ok();
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    // Reap any background grandchildren still holding the pipes, then collect bounded output.
+    kill_tree(&mut child);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (stdout, out_trunc) = out_rx
+        .recv_timeout(READER_GRACE)
+        .unwrap_or_else(|_| (Vec::new(), true));
+    let (stderr, err_trunc) = err_rx
+        .recv_timeout(READER_GRACE)
+        .unwrap_or_else(|_| (Vec::new(), true));
+    Ok(Outcome {
+        success: status.is_some_and(|s| s.success()),
+        exit_code: if timed_out {
+            None
+        } else {
+            status.and_then(|s| s.code())
+        },
+        timed_out,
+        duration_ms,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        truncated: out_trunc || err_trunc,
+    })
+}
+
+/// Mutable build-output / tool-cache directory names (`cargo`, `tsc`, bundlers, Next / Nuxt,
+/// Turborepo, Parcel, coverage reporters, `CPython`, `pytest`, the Nx cache, Gradle's project
+/// cache, `SwiftPM` / Xcode build products, test-result reporters). Inside a touched (mirrored)
+/// directory, at the repo root as well as in every package holding a projected / deleted file,
+/// such a directory that holds no snapshot source file is NEVER symlinked (or copied) from
+/// `repo_root`: it is omitted, so the test command creates a fresh one INSIDE the ephemeral
+/// sandbox and its build artifacts never land in the real repository. Read-only dependency dirs
+/// (`node_modules`, `.venv`) stay single symlinks, so dependency resolution stays instant.
+pub const BUILD_OUTPUT_DIRS: &[&str] = &[
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".nx",
+    ".gradle",
+    ".build",
+    "DerivedData",
+    "test-results",
+];
+
+/// Persistent per-repo, per-process `CARGO_TARGET_DIR` every `run_tests` command builds into:
+/// under the system temp dir, never inside `repo_root` (nor the ephemeral workspace, so repeated
+/// runs within one process stay incremental) and scoped by PID so concurrent `sace-mcp` processes
+/// never overwrite each other's test binaries mid-run. Override with `SACE_TEST_TARGET_DIR`.
+#[must_use]
+pub fn isolated_cargo_target_dir(repo_root: Option<&Path>) -> PathBuf {
+    if let Some(dir) = std::env::var_os("SACE_TEST_TARGET_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let key = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(key.as_bytes());
+    std::env::temp_dir().join("sace-test-target").join(format!(
+        "{}-p{}",
+        &hash[..16],
+        std::process::id()
+    ))
+}
+
+/// The `CARGO_TARGET_DIR` a run of `spec` builds into: the spec's own (its last non-empty
+/// `CARGO_TARGET_DIR` env entry, e.g. a `sace-server` test slot's private dir) when it names one,
+/// else [`isolated_cargo_target_dir`].
+#[must_use]
+pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf {
+    spec.env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "CARGO_TARGET_DIR" && !v.is_empty())
+        .map_or_else(
+            || isolated_cargo_target_dir(repo_root),
+            |(_, v)| PathBuf::from(v),
+        )
+}
+
+/// The last non-empty value `spec.env` sets for `key`.
+fn spec_env_value<'a>(spec: &'a TestRunSpec, key: &str) -> Option<&'a str> {
+    spec.env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == key && !v.trim().is_empty())
+        .map(|(_, v)| v.as_str())
+}
+
+/// `CARGO_BUILD_JOBS` for a `run_tests` child: the spec's own value, else the server's inherited
+/// one (both kept verbatim: an explicit caller choice is never overridden), else a positive
+/// `SACE_CARGO_JOBS`, else a third of the cores clamped to `2..=6`, so several agents' concurrent
+/// cargo builds do not each spawn one `rustc` per core.
+fn cargo_build_jobs(
+    from_spec: Option<&str>,
+    inherited: Option<&str>,
+    sace_jobs: Option<&str>,
+    cores: usize,
+) -> String {
+    let set = |v: &&str| !v.trim().is_empty();
+    if let Some(explicit) = from_spec.filter(set).or(inherited.filter(set)) {
+        return explicit.to_string();
+    }
+    sace_jobs
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| (cores / 3).clamp(2, 6))
+        .to_string()
+}
+
+/// The `nice` binary `run_tests` children are started through.
+const NICE_BIN: &str = "/usr/bin/nice";
+
+/// Niceness of `run_tests` children from `SACE_BUILD_NICE`: unset, empty or unparsable means 10,
+/// `0` (or negative) disables it, larger values are capped at 19. Only `nice`: never a quality-of-service
+/// / background policy, so Apple Silicon keeps the work on performance cores.
+fn build_niceness(raw: Option<&str>) -> Option<u8> {
+    let n = raw
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(10);
+    u8::try_from(n.clamp(0, 19)).ok().filter(|n| *n > 0)
+}
+
+/// The `PATH` the child resolves its command with: the spec's own, else the server's.
+fn child_path_var(spec: &TestRunSpec) -> Option<std::ffi::OsString> {
+    spec_env_value(spec, "PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+}
+
+/// Whether `program` names an existing file: a path (relative ones against `cwd`), or a bare
+/// name found in one of `path_var`'s directories.
+fn program_resolves(program: &str, cwd: &Path, path_var: Option<&std::ffi::OsStr>) -> bool {
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        return cwd.join(program).is_file();
+    }
+    path_var.is_some_and(|dirs| std::env::split_paths(dirs).any(|d| d.join(program).is_file()))
+}
+
+/// The child `Command` for `program`: through `nice -n <niceness>` when a niceness is given,
+/// `nice_bin` exists and `program` resolves, else `program` itself, so a missing command still
+/// fails to spawn (instead of becoming `nice`'s exit 127).
+fn child_command(
+    program: &str,
+    niceness: Option<u8>,
+    nice_bin: &Path,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Command {
+    match niceness {
+        Some(n) if cfg!(unix) && nice_bin.is_file() && program_resolves(program, cwd, path_var) => {
+            let mut cmd = Command::new(nice_bin);
+            cmd.arg("-n").arg(n.to_string()).arg(program);
+            cmd
+        }
+        _ => Command::new(program),
+    }
+}
+
+/// Outcome of planning `run_tests(impacted_only: true)`: copied into the
+/// [`TestRunReport`] (`impacted_tests`, `impact_note`) by [`ImpactRun::finish`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImpactRun {
+    /// Impacted test names the appended filters select (`None`: the full command ran).
+    pub tests: Option<Vec<String>>,
+    /// Why the run was narrowed, or why it was NOT (fallback, unknown runner, no tests).
+    pub note: Option<String>,
+}
+
+impl ImpactRun {
+    /// Record this plan's outcome on `report`.
+    pub fn finish(self, mut report: TestRunReport) -> TestRunReport {
+        report.impacted_tests = self.tests;
+        report.impact_note = self.note;
+        report
+    }
+}
+
+/// The test runner `spec` invokes, as a key of
+/// [`sace_engine::ImpactTestPlan::suggested_filters`]: `cargo` (`cargo [+tc] test`), `pytest`
+/// (`pytest`, `py.test`, `python -m pytest`), `node` (`node ... --test`) or `phpunit`
+/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`). `None` for anything else
+/// (`sh -c`, `make`, `cargo nextest`, ...), which then always runs in full.
+pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
+    let base = |p: &str| -> String {
+        let file = p.rsplit(['/', '\\']).next().unwrap_or(p);
+        file.strip_suffix(".exe").unwrap_or(file).to_string()
+    };
+    let cmd = base(&spec.command);
+    let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    match cmd.as_str() {
+        "cargo" => {
+            let sub = args.iter().find(|a| !a.starts_with('+'));
+            (sub == Some(&"test")).then_some("cargo")
+        }
+        "pytest" | "py.test" => Some("pytest"),
+        "phpunit" => Some("phpunit"),
+        "node" => args.contains(&"--test").then_some("node"),
+        "php" => args
+            .first()
+            .is_some_and(|a| base(a) == "phpunit")
+            .then_some("phpunit"),
+        c if c.starts_with("python") => args
+            .windows(2)
+            .any(|w| w[0] == "-m" && w[1] == "pytest")
+            .then_some("pytest"),
+        _ => None,
+    }
+}
+
+/// Narrow `spec` to the impacted tests of `plan` (`run_tests(impacted_only: true)`): append the
+/// plan's filters for the command's runner, or keep the FULL command (and say why in the note)
+/// when the plan fell back, the runner is not recognized, or no test of that runner is impacted.
+/// [`apply_impact_plan_in`] additionally narrows Vitest, Nx, `xcodebuild` and Gradle commands.
+pub fn apply_impact_plan(
+    mut spec: TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+) -> (TestRunSpec, ImpactRun) {
+    let full = |note: String| ImpactRun {
+        tests: None,
+        note: Some(format!("impacted_only: ran the FULL command: {note}")),
+    };
+    if plan.fallback_to_full {
+        let reason = plan
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("fallback_to_full");
+        return (spec, full(format!("impact selection fell back ({reason})")));
+    }
+    let Some(runner) = test_runner_kind(&spec) else {
+        let note = full(format!(
+            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit; \
+             with repo_root also vitest, nx, xcodebuild test, gradle test)",
+            spec.command
+        ));
+        return (spec, note);
+    };
+    let names: Vec<String> = plan
+        .tests
+        .iter()
+        .filter(|t| t.runner == runner)
+        .flat_map(|t| t.filters.iter().cloned())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    let filters = plan.suggested_filters.get(runner).filter(|f| !f.is_empty());
+    let Some(filters) = filters.filter(|_| !names.is_empty()) else {
+        return (
+            spec,
+            full(format!(
+                "no impacted `{runner}` tests ({} impacted test(s) in total, {} symbols visited)",
+                plan.tests.len(),
+                plan.visited_symbols
+            )),
+        );
+    };
+    let skip = usize::from(runner == "cargo" && spec.args.iter().any(|a| a == "--"));
+    spec.args.extend(filters.iter().skip(skip).cloned());
+    let note = format!(
+        "impacted_only: running {} impacted `{runner}` test filter(s) ({} symbols visited)",
+        names.len(),
+        plan.visited_symbols
+    );
+    (
+        spec,
+        ImpactRun {
+            tests: Some(names),
+            note: Some(note),
+        },
+    )
+}
+
+/// [`apply_impact_plan`] with `repo_root` (the `run_tests` overlay source), which also narrows
+/// the test runners selected by FILE / class / project ([`AffectedFrontend`]: Vitest, Nx,
+/// `xcodebuild test`, Gradle) after reading at most a few manifests (`package.json` scripts,
+/// `nx.json`, `project.json`, `build.gradle`) under `repo_root`. Any shape it cannot narrow
+/// soundly runs the FULL command and says why in the note.
+pub fn apply_impact_plan_in(
+    spec: TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+    repo_root: Option<&Path>,
+) -> (TestRunSpec, ImpactRun) {
+    if plan.fallback_to_full || test_runner_kind(&spec).is_some() {
+        return apply_impact_plan(spec, plan);
+    }
+    let call = match tool_call(&spec, repo_root) {
+        Ok(Some(call)) => call,
+        Ok(None) => return apply_impact_plan(spec, plan),
+        Err(why) => return (spec, full_run(&why)),
+    };
+    let selected = match call.frontend {
+        AffectedFrontend::Vitest => vitest_selection(&spec, &call, plan),
+        AffectedFrontend::Nx => nx_selection(&spec, &call, plan, repo_root),
+        AffectedFrontend::Xcode => xcode_selection(&spec, plan),
+        AffectedFrontend::Gradle => gradle_selection(&spec, plan, repo_root),
+    };
+    let key = call.frontend.key();
+    match selected {
+        Ok(Some(Narrowed { args, names, how })) => {
+            let note = format!(
+                "impacted_only: running {} impacted `{key}` {how} ({} symbols visited)",
+                names.len(),
+                plan.visited_symbols
+            );
+            let narrowed = TestRunSpec { args, ..spec };
+            (
+                narrowed,
+                ImpactRun {
+                    tests: Some(names),
+                    note: Some(note),
+                },
+            )
+        }
+        Ok(None) => {
+            let why = format!(
+                "no impacted `{key}` tests ({} impacted test(s) in total, {} symbols visited)",
+                plan.tests.len(),
+                plan.visited_symbols
+            );
+            (spec, full_run(&why))
+        }
+        Err(why) => (spec, full_run(&format!("`{key}`: {why}"))),
+    }
+}
+
+/// The FULL-command outcome of an `impacted_only` run that could not be narrowed.
+fn full_run(why: &str) -> ImpactRun {
+    ImpactRun {
+        tests: None,
+        note: Some(format!("impacted_only: ran the FULL command: {why}")),
+    }
+}
+
+/// A narrowed `impacted_only` command: its new `args`, the selected test names (files, projects
+/// or classes) and how to describe them in the note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Narrowed {
+    args: Vec<String>,
+    names: Vec<String>,
+    how: &'static str,
+}
+
+/// Whether `path` has one of `exts` (ASCII case-insensitive, without the dot).
+fn has_ext(path: &str, exts: &[&str]) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Test runners [`apply_impact_plan_in`] narrows from the plan's impacted test FILES, classes or
+/// projects (beyond the engine's per-runner name filters of [`test_runner_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffectedFrontend {
+    /// `vitest`, `npx vitest`, `pnpm exec vitest`, `pnpm -C pkg vitest run`, or a
+    /// `package.json` script whose last command is `vitest` (`npm run test`, `pnpm dad-test`):
+    /// appends the impacted test FILES (relative to the package dir), a sound superset.
+    Vitest,
+    /// `nx` (with `nx.json`): `affected` becomes `run-many --projects=<impacted>` (the sandbox
+    /// has no `.git` to diff), `run-many` gets `--projects`, `run <p>:<t>` / `<t> <p>` gets
+    /// `-- <files>`.
+    Nx,
+    /// `xcodebuild ... test`: `-only-testing:<Target>/<Class>[/<method>]` per impacted test.
+    Xcode,
+    /// `gradle` / `./gradlew` with one `test` task: `<project>:test --tests <fqcn>` per project.
+    Gradle,
+}
+
+impl AffectedFrontend {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Nx => "nx",
+            Self::Xcode => "xcode",
+            Self::Gradle => "gradle",
+        }
+    }
+
+    fn of_tool(name: &str) -> Option<Self> {
+        match name {
+            "vitest" => Some(Self::Vitest),
+            "nx" => Some(Self::Nx),
+            "xcodebuild" => Some(Self::Xcode),
+            "gradle" | "gradlew" => Some(Self::Gradle),
+            _ => None,
+        }
+    }
+}
+
+/// A recognized test tool inside a (possibly package-manager-wrapped) command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolCall {
+    frontend: AffectedFrontend,
+    /// Index in `spec.args` of the first argument the tool itself receives.
+    args_at: usize,
+    /// Directory the tool runs in, relative to `repo_root` (`""`: the root).
+    cwd: String,
+    /// `npm run <script>`: appended arguments need a `--` separator to reach the script.
+    npm_script: bool,
+    /// Arguments a `package.json` script body itself passes the tool (empty when invoked
+    /// directly): checked like the caller's own arguments before narrowing.
+    script_args: Vec<String>,
+}
+
+/// File name of executable `path` without `.exe` / `.cmd` / `.bat`.
+fn exe_name(path: &str) -> &str {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|ext| file.strip_suffix(ext))
+        .unwrap_or(file)
+}
+
+/// `(value, tokens consumed)` when `args[i]` is one of `names` (`--flag v`, `--flag=v`, `-f v`).
+fn flag_value<'a>(args: &'a [String], i: usize, names: &[&str]) -> Option<(&'a str, usize)> {
+    let arg = args.get(i)?.as_str();
+    for name in names {
+        if arg == *name {
+            return args.get(i + 1).map(|v| (v.as_str(), 2));
+        }
+        if let Some(v) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            return Some((v, 1));
+        }
+    }
+    None
+}
+
+/// `dir` joined to the package-relative `sub` (`""` = the repo root); refuses absolute paths and
+/// `..`.
+fn join_rel(dir: &str, sub: &str) -> Result<String, String> {
+    let sub = sub.trim_start_matches("./").trim_end_matches('/');
+    if sub.starts_with('/') || sub.split('/').any(|s| s == "..") {
+        return Err(format!("directory `{sub}` leaves the repository"));
+    }
+    Ok(match (dir.is_empty(), sub.is_empty() || sub == ".") {
+        (_, true) => dir.to_string(),
+        (true, false) => sub.to_string(),
+        (false, false) => format!("{dir}/{sub}"),
+    })
+}
+
+/// `package.json` `scripts[name]` of `cwd` (relative to `repo_root`).
+fn package_script(repo_root: Option<&Path>, cwd: &str, name: &str) -> Option<String> {
+    let text = fs::read_to_string(repo_root?.join(cwd).join("package.json")).ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    json.get("scripts")?
+        .get(name)?
+        .as_str()
+        .map(ToString::to_string)
+}
+
+/// The tool a `package.json` script body ends with, plus the arguments the body passes it:
+/// appended arguments reach only the LAST command of `a && b; c | d`, after env assignments
+/// (`KEY=value`) and `npx` / `pnpm exec` / `cross-env`. `None` for shell expansion / redirection.
+fn script_tool(body: &str) -> Option<(String, Vec<String>)> {
+    let last = body
+        .rsplit(['&', '|', ';', '\n'])
+        .next()
+        .unwrap_or(body)
+        .trim();
+    if last.contains(['$', '`', '(', '<', '>']) {
+        return None;
+    }
+    let mut words = last.split_whitespace();
+    loop {
+        let word = words.next()?;
+        let env = word.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let launcher = matches!(
+            word,
+            "npx" | "bunx" | "pnpx" | "cross-env" | "exec" | "pnpm" | "yarn"
+        );
+        if !env && !launcher {
+            return Some((
+                exe_name(word).to_string(),
+                words.map(ToString::to_string).collect(),
+            ));
+        }
+    }
+}
+
+/// Locate the test tool of `spec` (direct, via `npx` / `pnpm exec` / `yarn` / `bun x`, or via
+/// a `package.json` script run by `npm` / `pnpm` / `yarn` / `bun`). `Ok(None)`: not a test
+/// tool [`AffectedFrontend`] knows; `Err`: a known tool in a shape that cannot be narrowed.
+fn tool_call(spec: &TestRunSpec, repo_root: Option<&Path>) -> Result<Option<ToolCall>, String> {
+    let args = &spec.args;
+    let command = exe_name(&spec.command);
+    let direct = |frontend, args_at, cwd: String| {
+        Ok(Some(ToolCall {
+            frontend,
+            args_at,
+            cwd,
+            npm_script: false,
+            script_args: Vec::new(),
+        }))
+    };
+    if let Some(frontend) = AffectedFrontend::of_tool(command) {
+        return direct(frontend, 0, String::new());
+    }
+    let manager = match command {
+        "npx" | "bunx" | "pnpx" | "npm" | "pnpm" | "yarn" | "bun" => command,
+        _ => return Ok(None),
+    };
+    let mut cwd = String::new();
+    let mut i = 0;
+    // Package-manager options before the subcommand: only directory switches are understood.
+    while let Some(arg) = args.get(i).filter(|a| a.starts_with('-')) {
+        if let Some((dir, used)) = flag_value(args, i, &["-C", "--dir", "--prefix", "--cwd"]) {
+            cwd = join_rel(&cwd, dir)?;
+            i += used;
+        } else if matches!(
+            arg.as_str(),
+            "-y" | "--yes" | "-s" | "--silent" | "-q" | "--quiet"
+        ) {
+            i += 1;
+        } else {
+            return Err(format!(
+                "`{manager}` option `{arg}` (workspace filters need a package scan; pass `-C <dir>` instead)"
+            ));
+        }
+    }
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return Ok(None);
+    };
+    let (tool, script, at) = match (manager, sub) {
+        ("npm", "exec" | "x") | ("pnpm", "exec" | "dlx") | ("yarn", "exec") | ("bun", "x") => {
+            let at = i + 1 + usize::from(args.get(i + 1).is_some_and(|a| a == "--"));
+            let Some(tool) = args.get(at) else {
+                return Ok(None);
+            };
+            (tool.clone(), None, at + 1)
+        }
+        ("npm", "test" | "t" | "tst") | ("pnpm" | "yarn", "test" | "t") => {
+            (String::new(), Some("test".to_string()), i + 1)
+        }
+        ("npm" | "pnpm" | "yarn" | "bun", "run" | "run-script") => {
+            let Some(name) = args.get(i + 1) else {
+                return Ok(None);
+            };
+            (String::new(), Some(name.clone()), i + 2)
+        }
+        ("pnpm" | "yarn", name) if package_script(repo_root, &cwd, name).is_some() => {
+            (String::new(), Some(name.to_string()), i + 1)
+        }
+        ("npx" | "bunx" | "pnpx" | "pnpm" | "yarn", tool) => (tool.to_string(), None, i + 1),
+        _ => return Ok(None),
+    };
+    let Some(name) = script else {
+        return match AffectedFrontend::of_tool(exe_name(&tool)) {
+            Some(frontend) => direct(frontend, at, cwd),
+            None => Ok(None),
+        };
+    };
+    let Some(body) = package_script(repo_root, &cwd, &name) else {
+        return Ok(None);
+    };
+    let Some((tool, script_args)) = script_tool(&body) else {
+        return Ok(None);
+    };
+    match AffectedFrontend::of_tool(&tool) {
+        Some(AffectedFrontend::Vitest) => Ok(Some(ToolCall {
+            frontend: AffectedFrontend::Vitest,
+            args_at: at,
+            cwd,
+            npm_script: manager == "npm",
+            script_args,
+        })),
+        Some(other) => Err(format!(
+            "script `{name}` runs `{}`, which is only narrowed when invoked directly",
+            other.key()
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Whether `value` may be appended as ONE argument: package-manager scripts and Nx
+/// `run-commands` targets pass appended arguments through a shell, so only a conservative
+/// character set is allowed, and never a leading `-` (it would be read as an option).
+fn safe_arg(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | '+' | '-'))
+}
+
+/// Default Vitest test-file names (`*.test.*` / `*.spec.*` with a JS / TS extension).
+fn is_vitest_file(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
+    (file.contains(".test.") || file.contains(".spec."))
+        && matches!(
+            ext,
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+        )
+}
+
+/// Vitest options taking a separate value (so it is never mistaken for a file filter).
+const VITEST_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "-t",
+    "--testNamePattern",
+    "--project",
+    "--reporter",
+    "--outputFile",
+    "--environment",
+    "--pool",
+    "--shard",
+    "--mode",
+    "--maxWorkers",
+    "--minWorkers",
+    "--testTimeout",
+    "--hookTimeout",
+    "--retry",
+    "--bail",
+];
+
+/// Why Vitest arguments `args` cannot be narrowed by appending file filters (`None`: they can).
+fn vitest_refusal(args: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i).copied() {
+        if matches!(arg, "-r" | "--root" | "--dir")
+            || arg.starts_with("--root=")
+            || arg.starts_with("--dir=")
+        {
+            return Some(format!("`{arg}` moves the Vitest root"));
+        }
+        if arg == "--passWithNoTests" || arg.starts_with("--passWithNoTests=") {
+            return Some(
+                "`--passWithNoTests` would turn a filter matching nothing into a pass".into(),
+            );
+        }
+        if VITEST_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "related" | "watch" | "dev" | "bench" | "list" | "typecheck" | "init"
+        ) {
+            return Some(format!("`vitest {arg}` is not narrowed"));
+        }
+        if !arg.starts_with('-') && arg != "run" && arg != "--" {
+            return Some(format!(
+                "the command already selects `{arg}`; ran it as given"
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Vitest: the impacted `*.test.*` / `*.spec.*` files under the tool's working dir, appended
+/// relative to it (Vitest keeps every test file whose path contains a filter: a superset).
+fn vitest_selection(
+    spec: &TestRunSpec,
+    call: &ToolCall,
+    plan: &sace_engine::ImpactTestPlan,
+) -> Result<Option<Narrowed>, String> {
+    let own = &spec.args[call.args_at.min(spec.args.len())..];
+    // The script body's own vitest arguments, then the caller's.
+    let given: Vec<&str> = call
+        .script_args
+        .iter()
+        .chain(own)
+        .map(String::as_str)
+        .collect();
+    if let Some(why) = vitest_refusal(&given) {
+        return Err(why);
+    }
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    for t in plan.tests.iter().filter(|t| t.runner == "node") {
+        let rel = if call.cwd.is_empty() {
+            Some(t.path.as_str())
+        } else {
+            t.path
+                .strip_prefix(call.cwd.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+        };
+        let Some(rel) = rel else {
+            continue;
+        };
+        if !is_vitest_file(rel) {
+            return Err(format!(
+                "impacted test `{}` is not a Vitest test file (*.test.* / *.spec.*)",
+                t.path
+            ));
+        }
+        if !safe_arg(rel) {
+            return Err(format!("unsafe characters in test path `{}`", t.path));
+        }
+        files.insert(rel.to_string());
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut args = spec.args.clone();
+    if call.npm_script && !own.iter().any(|a| a == "--") {
+        args.push("--".to_string());
+    }
+    let names: Vec<String> = files.into_iter().collect();
+    args.extend(names.iter().cloned());
+    Ok(Some(Narrowed {
+        args,
+        names,
+        how: "test file(s)",
+    }))
+}
+
+/// Nx project `(name, root dir)` owning `path`: the nearest `project.json` (its `name`), else
+/// the nearest non-root `package.json` with a `name`.
+fn nx_project_of(root: &Path, path: &str) -> Result<(String, String), String> {
+    let mut dir = Path::new(path).parent();
+    while let Some(d) = dir {
+        let rel = d.to_string_lossy().replace('\\', "/");
+        for (manifest, root_ok) in [("project.json", true), ("package.json", false)] {
+            if rel.is_empty() && !root_ok {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(root.join(d).join(manifest)) else {
+                continue;
+            };
+            let json: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("{rel}/{manifest} is not JSON: {e}"))?;
+            if let Some(name) = json.get("name").and_then(Value::as_str) {
+                return Ok((name.to_string(), rel));
+            }
+            if manifest == "project.json" {
+                return Err(format!("`{rel}/project.json` has no `name`"));
+            }
+        }
+        dir = d.parent();
+    }
+    Err(format!("no Nx project owns `{path}`"))
+}
+
+/// Nx options of `nx affected` that only drive its git diff (dropped by the rewrite).
+const NX_AFFECTED_ONLY: &[&str] = &["--base", "--head", "--files"];
+
+/// Nx: impacted projects (`affected` -> `run-many --projects`, `run-many` gets `--projects`) or,
+/// for one project (`run <p>:<target>` / `<target> <p>`), its impacted test files after `--`.
+fn nx_selection(
+    spec: &TestRunSpec,
+    call: &ToolCall,
+    plan: &sace_engine::ImpactTestPlan,
+    repo_root: Option<&Path>,
+) -> Result<Option<Narrowed>, String> {
+    let root = repo_root.ok_or("no repo_root to read the Nx workspace from")?;
+    if !root.join(&call.cwd).join("nx.json").is_file() {
+        return Err("no `nx.json` in the Nx working directory".into());
+    }
+    if !call.cwd.is_empty() {
+        return Err("Nx must run from the repository root".into());
+    }
+    // Project -> its root and impacted test files (relative to the project root).
+    let mut projects: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for t in &plan.tests {
+        let (name, dir) = nx_project_of(root, &t.path)?;
+        if !safe_arg(&name) {
+            return Err(format!("unsafe characters in Nx project name `{name}`"));
+        }
+        let rel = if dir.is_empty() {
+            t.path.clone()
+        } else {
+            t.path
+                .strip_prefix(&format!("{dir}/"))
+                .unwrap_or(&t.path)
+                .to_string()
+        };
+        let entry = projects
+            .entry(name)
+            .or_insert_with(|| (dir, BTreeSet::new()));
+        entry.1.insert(rel);
+    }
+    if projects.is_empty() {
+        return Ok(None);
+    }
+    let prefix = &spec.args[..call.args_at.min(spec.args.len())];
+    let own = &spec.args[call.args_at.min(spec.args.len())..];
+    let Some(sub_at) = own.iter().position(|a| !a.starts_with('-')) else {
+        return Err("no Nx command".into());
+    };
+    let sub = own[sub_at].as_str();
+    let rebuild = |tail: Vec<String>| -> Vec<String> {
+        prefix
+            .iter()
+            .chain(own[..sub_at].iter())
+            .cloned()
+            .chain(tail)
+            .collect()
+    };
+    let rest = &own[sub_at + 1..];
+    if sub == "affected" || sub.starts_with("affected:") || sub == "run-many" {
+        let mut tail = vec!["run-many".to_string()];
+        if let Some(target) = sub.strip_prefix("affected:") {
+            tail.extend(["-t".to_string(), target.to_string()]);
+        }
+        let mut targets: Vec<&str> = sub.strip_prefix("affected:").into_iter().collect();
+        let mut wanted: Option<BTreeSet<String>> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            if let Some((list, used)) = flag_value(rest, i, &["--targets", "--target", "-t"]) {
+                targets.extend(list.split(',').map(str::trim));
+                tail.extend(rest[i..i + used].iter().cloned());
+                i += used;
+            } else if let Some((list, used)) = flag_value(rest, i, &["--projects", "-p"]) {
+                wanted = Some(list.split(',').map(str::trim).map(String::from).collect());
+                i += used;
+            } else if let Some((_, used)) = flag_value(rest, i, NX_AFFECTED_ONLY) {
+                i += used;
+            } else if matches!(rest[i].as_str(), "--all" | "--uncommitted" | "--untracked") {
+                i += 1;
+            } else {
+                tail.push(rest[i].clone());
+                i += 1;
+            }
+        }
+        // Other targets (build, lint, e2e) must still run for every affected project.
+        if targets != ["test"] {
+            return Err(format!(
+                "target(s) `{}` are not exactly `test`",
+                targets.join(",")
+            ));
+        }
+        let names: Vec<String> = projects
+            .keys()
+            .filter(|p| wanted.as_ref().is_none_or(|w| w.contains(*p)))
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            return Ok(None);
+        }
+        tail.push(format!("--projects={}", names.join(",")));
+        let how = if sub == "run-many" {
+            "project(s)"
+        } else {
+            "project(s) (`nx affected` rewritten to `nx run-many`: the sandbox has no `.git` to diff)"
+        };
+        return Ok(Some(Narrowed {
+            args: rebuild(tail),
+            names,
+            how,
+        }));
+    }
+    let split = |s: &str| {
+        let mut parts = s.split(':').map(ToString::to_string);
+        (parts.next(), parts.next())
+    };
+    let (project, target) = if sub == "run" {
+        rest.first().map(String::as_str).map_or((None, None), split)
+    } else if sub.contains(':') {
+        split(sub)
+    } else {
+        (
+            rest.iter().find(|a| !a.starts_with('-')).cloned(),
+            Some(sub.to_string()),
+        )
+    };
+    if target.as_deref() != Some("test") {
+        return Err(format!(
+            "target `{}` is not `test`",
+            target.unwrap_or_default()
+        ));
+    }
+    let Some(project) = project else {
+        return Err(format!("unsupported Nx command `{sub}`"));
+    };
+    let Some((_, files)) = projects.get(&project) else {
+        return Ok(None);
+    };
+    if let Some(bad) = files.iter().find(|f| !safe_arg(f)) {
+        return Err(format!("unsafe characters in test path `{bad}`"));
+    }
+    let mut args = spec.args.clone();
+    if !own.iter().any(|a| a == "--") {
+        args.push("--".to_string());
+    }
+    let names: Vec<String> = files.iter().cloned().collect();
+    args.extend(names.iter().cloned());
+    Ok(Some(Narrowed {
+        args,
+        names,
+        how: "test file(s)",
+    }))
+}
+
+/// Whether `s` is a Swift / Java / Kotlin identifier (ASCII).
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `(class, method)` of an impacted test symbol: a class / struct is `(name, None)`; a method
+/// is `(Class, Some(method))` only when its name is qualified (`Class.method` / `Class::method`
+/// / `Class/method`). An unqualified method's class is NOT guessed from its file name.
+fn test_class_of(t: &sace_engine::ImpactedTest) -> Option<(String, Option<String>)> {
+    let name = t.name.as_str();
+    if matches!(t.kind.as_str(), "class" | "struct" | "object") {
+        return is_ident(name).then(|| (name.to_string(), None));
+    }
+    let (class, method) = name
+        .rsplit_once("::")
+        .or_else(|| name.rsplit_once('.'))
+        .or_else(|| name.rsplit_once('/'))?;
+    let class = class.rsplit(['.', ':', '/']).next().unwrap_or(class);
+    (is_ident(class) && is_ident(method)).then(|| (class.to_string(), Some(method.to_string())))
+}
+
+/// `xcodebuild test`: one `-only-testing:<Target>/<Class>[/<method>]` per impacted Swift /
+/// Objective-C test; `<Target>` is the nearest enclosing `*Tests` directory.
+fn xcode_selection(
+    spec: &TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+) -> Result<Option<Narrowed>, String> {
+    if !spec
+        .args
+        .iter()
+        .any(|a| a == "test" || a == "test-without-building")
+    {
+        return Err("no `test` / `test-without-building` action".into());
+    }
+    if spec.args.iter().any(|a| a.starts_with("-only-testing")) {
+        return Err("the command already selects tests with -only-testing; ran it as given".into());
+    }
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for t in &plan.tests {
+        if !has_ext(&t.path, &["swift", "m", "mm"]) {
+            continue;
+        }
+        let target = t
+            .path
+            .split('/')
+            .rev()
+            .skip(1)
+            .find(|d| d.ends_with("Tests") && is_ident(d))
+            .ok_or_else(|| format!("no `*Tests` target directory above `{}`", t.path))?;
+        let (class, method) = test_class_of(t).ok_or_else(|| {
+            format!(
+                "cannot derive the XCTest class of `{}` in `{}`",
+                t.name, t.path
+            )
+        })?;
+        ids.insert(match method {
+            Some(m) => format!("{target}/{class}/{m}"),
+            None => format!("{target}/{class}"),
+        });
+    }
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let mut args = spec.args.clone();
+    args.extend(ids.iter().map(|id| format!("-only-testing:{id}")));
+    Ok(Some(Narrowed {
+        args,
+        names: ids.into_iter().collect(),
+        how: "test class(es) / method(s)",
+    }))
+}
+
+/// Gradle project path (`:`, `:app`, `:libs:core`) and fully-qualified test class of the JVM
+/// test file `path` (`<module>/src/<sourceSet>/<java|kotlin|groovy|scala>/<pkg>/<File>`).
+fn gradle_test_of(
+    t: &sace_engine::ImpactedTest,
+    repo_root: Option<&Path>,
+) -> Result<(String, String), String> {
+    let path = t.path.as_str();
+    let (module, in_src) = if let Some(rest) = path.strip_prefix("src/") {
+        ("", rest)
+    } else {
+        let at = path
+            .find("/src/")
+            .ok_or_else(|| format!("`{path}` is not under a Gradle `src/` dir"))?;
+        (&path[..at], &path[at + 5..])
+    };
+    let mut parts = in_src.splitn(3, '/');
+    let (_set, lang, file) = (parts.next(), parts.next(), parts.next());
+    let (Some(lang), Some(file)) = (lang, file) else {
+        return Err(format!(
+            "`{path}` is not under `src/<sourceSet>/<language>/`"
+        ));
+    };
+    if !matches!(lang, "java" | "kotlin" | "groovy" | "scala") {
+        return Err(format!("`{path}` is not under a JVM source root"));
+    }
+    let (pkg_path, file_name) = file.rsplit_once('/').unwrap_or(("", file));
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    let class = match test_class_of(t) {
+        Some((class, _)) => class,
+        // Java requires a public top-level class to match its file name.
+        None if has_ext(path, &["java"]) && is_ident(stem) => stem.to_string(),
+        None => {
+            return Err(format!(
+                "cannot derive the test class of `{}` in `{path}`",
+                t.name
+            ));
+        }
+    };
+    if !pkg_path
+        .split('/')
+        .all(|p| pkg_path.is_empty() || is_ident(p))
+    {
+        return Err(format!("`{path}` has a non-identifier package directory"));
+    }
+    let fqcn = if pkg_path.is_empty() {
+        class
+    } else {
+        format!("{}.{class}", pkg_path.replace('/', "."))
+    };
+    if let Some(root) = repo_root {
+        let dir = root.join(module);
+        if !dir.join("build.gradle").is_file() && !dir.join("build.gradle.kts").is_file() {
+            return Err(format!("no build.gradle(.kts) in `{module}` for `{path}`"));
+        }
+    }
+    if !module
+        .split('/')
+        .all(|s| module.is_empty() || (safe_arg(s) && !s.contains('.')))
+    {
+        return Err(format!("unsupported Gradle module dir `{module}`"));
+    }
+    let project = if module.is_empty() {
+        String::new()
+    } else {
+        format!(":{}", module.replace('/', ":"))
+    };
+    Ok((project, fqcn))
+}
+
+/// Gradle: exactly one `test` task (`test` -> one `<project>:test --tests <fqcn>...` group per
+/// project owning an impacted JVM test; `:p:test` keeps only that project's classes).
+fn gradle_selection(
+    spec: &TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+    repo_root: Option<&Path>,
+) -> Result<Option<Narrowed>, String> {
+    if spec
+        .args
+        .iter()
+        .any(|a| a == "--tests" || a.starts_with("--tests="))
+    {
+        return Err("the command already selects tests with --tests; ran it as given".into());
+    }
+    let tasks: Vec<usize> = spec
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "test" || (a.ends_with(":test") && !a.starts_with('-')))
+        .map(|(i, _)| i)
+        .collect();
+    let [task_at] = tasks[..] else {
+        return Err(format!(
+            "expected exactly one `test` task, found {}",
+            tasks.len()
+        ));
+    };
+    let mut by_project: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for t in &plan.tests {
+        if !has_ext(&t.path, &["java", "kt", "groovy", "scala"]) {
+            continue;
+        }
+        let (project, fqcn) = gradle_test_of(t, repo_root)?;
+        by_project.entry(project).or_default().insert(fqcn);
+    }
+    let task = spec.args[task_at].as_str();
+    if let Some(project) = task.strip_suffix(":test").filter(|_| task != "test") {
+        by_project.retain(|p, _| p == project);
+    }
+    if by_project.is_empty() {
+        return Ok(None);
+    }
+    let mut group: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for (project, classes) in &by_project {
+        group.push(if task == "test" {
+            format!("{project}:test")
+        } else {
+            task.to_string()
+        });
+        for fqcn in classes {
+            group.extend(["--tests".to_string(), fqcn.clone()]);
+            names.push(fqcn.clone());
+        }
+    }
+    let mut args: Vec<String> = spec.args[..task_at].to_vec();
+    args.extend(group);
+    args.extend(spec.args[task_at + 1..].iter().cloned());
+    Ok(Some(Narrowed {
+        args,
+        names,
+        how: "test class(es)",
+    }))
+}
+
+/// `RUSTFLAGS` for opt-in fast Rust dev builds in `run_tests`, or `None` (leave the environment
+/// untouched) when neither knob is set. OFF by default, so stable toolchains never break.
+///
+/// Set on the SERVER process (every `run_tests` command, also `sh -c "cargo test"`, inherits
+/// the result; `existing` is the server's own `RUSTFLAGS`, kept first):
+/// - `SACE_RS_FAST_LINK=lld | mold | wild`: link with that linker (`-C link-arg=-fuse-ld=lld` /
+///   `-fuse-ld=mold`, `-C link-arg=--ld-path=wild`). The linker must be installed (`lld` on
+///   macOS: `brew install lld`, providing `ld64.lld`). Other values are ignored.
+/// - `SACE_RS_CODEGEN_BACKEND=cranelift`: `-Zcodegen-backend=cranelift` (NIGHTLY only: needs
+///   `rustup component add rustc-codegen-cranelift-preview --toolchain nightly` and a nightly
+///   `cargo +nightly test` command). Other values are ignored.
+///
+/// A non-empty `RUSTFLAGS` overrides `[build] rustflags` from `.cargo/config.toml` (this repo
+/// sets none), and changing it rebuilds the per-process `CARGO_TARGET_DIR` once.
+pub fn fast_rust_flags(
+    fast_link: Option<&str>,
+    codegen_backend: Option<&str>,
+    existing: Option<&str>,
+) -> Option<String> {
+    let mut flags: Vec<&str> = Vec::new();
+    match fast_link.map(str::trim) {
+        Some("lld") => flags.push("-C link-arg=-fuse-ld=lld"),
+        Some("mold") => flags.push("-C link-arg=-fuse-ld=mold"),
+        Some("wild") => flags.push("-C link-arg=--ld-path=wild"),
+        _ => {}
+    }
+    if codegen_backend.map(str::trim) == Some("cranelift") {
+        flags.push("-Zcodegen-backend=cranelift");
+    }
+    if flags.is_empty() {
+        return None;
+    }
+    let mut out: Vec<&str> = existing
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .into_iter()
+        .collect();
+    out.extend(flags);
+    Some(out.join(" "))
+}
+
+// Unix only: process groups and `kill` exist only there.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{ScratchDir, TestRunSpec, spawn_and_wait};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[test]
+    fn kill_group_args_use_the_posix_signal_name_and_end_of_options() {
+        assert_eq!(
+            super::kill_group_args(4242),
+            ["-s", "KILL", "--", "-4242"].map(String::from)
+        );
+    }
+
+    /// `true` while `pid` still exists (a zombie counts until its new parent reaps it).
+    fn pid_alive(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group_including_background_grandchildren() {
+        let dir = ScratchDir::create().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        // The background `sleep` is a grandchild in the child's process group holding both pipes.
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let spec = TestRunSpec {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            timeout_ms: 500,
+            max_output_bytes: 4096,
+            env: Vec::new(),
+        };
+        let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert_eq!(outcome.exit_code, None);
+        assert!(
+            !outcome.truncated,
+            "readers hit EOF only once every holder of the pipes (the grandchild) is dead"
+        );
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!pid.is_empty());
+        let mut alive = pid_alive(&pid);
+        for _ in 0..100 {
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            alive = pid_alive(&pid);
+        }
+        assert!(!alive, "grandchild {pid} survived the run_tests timeout");
+    }
+}
+
+// Write isolation of the sparse overlay (Unix: symlinks, `sh`, inode numbers).
+#[cfg(all(test, unix))]
+mod isolation_tests {
+    use super::{
+        COPY_MAX_BYTES, LARGE_COPY_BUDGET_BYTES, Overlay, ScratchDir, TestRunSpec, spawn_and_wait,
+        write_new_file,
+    };
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+
+    fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+        let p = root.join(rel);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(p, text)
+    }
+
+    /// A file above [`COPY_MAX_BYTES`] (sparse: no bytes written).
+    fn put_large(root: &Path, rel: &str) -> std::io::Result<u64> {
+        let len = COPY_MAX_BYTES + 4096;
+        fs::File::create(root.join(rel))?.set_len(len)?;
+        Ok(len)
+    }
+
+    fn touched(dirs: &[&str]) -> BTreeSet<String> {
+        dirs.iter().map(ToString::to_string).collect()
+    }
+
+    fn sh(ws: &Path, script: &str) -> Result<super::Outcome, String> {
+        let spec = TestRunSpec::new("sh", vec!["-c".to_string(), script.to_string()], None, None);
+        spawn_and_wait(&spec, ws, None)
+    }
+
+    #[test]
+    fn overwriting_untouched_siblings_of_an_edited_file_never_mutates_repo_root() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "pkg/package.json", "{}\n").unwrap();
+        put(root, "pkg/src/edited.ts", "export const a = 1;\n").unwrap();
+        put(root, "pkg/src/sibling.ts", "export const b = 2;\n").unwrap();
+        put(root, "pkg/src/notes.txt", "notes\n").unwrap();
+        put(root, "pkg/src/fixture.json", "{\"k\":1}\n").unwrap();
+        let big_len = put_large(root, "pkg/src/big.bin").unwrap();
+        put(root, "docs/readme.md", "# docs\n").unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let owned: BTreeSet<&str> = ["pkg/src/edited.ts"].into();
+        let sources: BTreeSet<&str> = ["pkg/src/edited.ts", "pkg/src/sibling.ts"].into();
+        let mut overlay = Overlay::default();
+        overlay
+            .walk(
+                root,
+                "",
+                ws.path(),
+                &touched(&["", "pkg", "pkg/src"]),
+                &owned,
+                &sources,
+            )
+            .unwrap();
+        write_new_file(ws.path(), "pkg/src/edited.ts", "export const a = 2;\n").unwrap();
+        // Every sibling is its own inode: nothing in a touched dir is linked to repo_root.
+        assert_eq!(overlay.hardlinked_files, 0);
+        assert_eq!((overlay.cloned_files, overlay.copied_files), (2, 3));
+        assert_eq!(overlay.cloned_bytes, big_len + 20);
+        for rel in ["pkg/src/sibling.ts", "pkg/src/notes.txt", "pkg/src/big.bin"] {
+            let (a, b) = (root.join(rel), ws.path().join(rel));
+            let (ma, mb) = (fs::metadata(&a).unwrap(), fs::symlink_metadata(&b).unwrap());
+            assert!(mb.file_type().is_file(), "{rel} is not a regular file");
+            assert_ne!(
+                (ma.dev(), ma.ino()),
+                (mb.dev(), mb.ino()),
+                "{rel} shares its inode"
+            );
+        }
+        // A misbehaving test: truncating overwrite, append, in-place rewrite, rename + delete.
+        let out = sh(
+            ws.path(),
+            "set -e; cd pkg/src; printf HACKED > sibling.ts; printf X >> notes.txt; \
+             printf Z | dd of=big.bin bs=1 seek=0 conv=notrunc 2>/dev/null; \
+             printf Q | dd of=fixture.json bs=1 seek=1 conv=notrunc 2>/dev/null; \
+             rm -f ../package.json; \
+             cat edited.ts; echo WROTE",
+        )
+        .unwrap();
+        assert!(out.success, "{}{}", out.stdout, out.stderr);
+        assert!(out.stdout.contains("a = 2") && out.stdout.contains("WROTE"));
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/src/sibling.ts")).unwrap(),
+            "export const b = 2;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/src/notes.txt")).unwrap(),
+            "notes\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/src/fixture.json")).unwrap(),
+            "{\"k\":1}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/src/edited.ts")).unwrap(),
+            "export const a = 1;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("pkg/package.json")).unwrap(),
+            "{}\n"
+        );
+        let big = fs::read(root.join("pkg/src/big.bin")).unwrap();
+        assert_eq!(u64::try_from(big.len()).unwrap(), big_len);
+        assert!(
+            big.iter().all(|b| *b == 0),
+            "big.bin was rewritten in place"
+        );
+    }
+
+    #[test]
+    fn only_over_budget_large_files_are_hard_linked() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "src/lib.ts", "x\n").unwrap();
+        put_large(root, "src/huge.bin").unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let mut overlay = Overlay {
+            large_copied_bytes: LARGE_COPY_BUDGET_BYTES,
+            ..Overlay::default()
+        };
+        overlay
+            .walk(
+                root,
+                "",
+                ws.path(),
+                &touched(&["", "src"]),
+                &BTreeSet::new(),
+                &["src/lib.ts"].into(),
+            )
+            .unwrap();
+        // The budget is spent: the large file is the (reported) residual hard link.
+        assert_eq!(
+            (
+                overlay.hardlinked_files,
+                overlay.cloned_files,
+                overlay.copied_files
+            ),
+            (1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn sparse_overlay_materialization_stays_proportional_to_touched_dirs() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "package.json", "{}\n").unwrap();
+        for i in 0..300 {
+            put(root, &format!("pkg/src/m{i}.ts"), "export const x = 1;\n").unwrap();
+        }
+        put(root, "pkg/package.json", "{}\n").unwrap();
+        for i in 0..3_000 {
+            put(root, &format!("docs/p{}/page{i}.md", i % 30), "# doc\n").unwrap();
+        }
+        for i in 0..1_000 {
+            put(root, &format!("node_modules/d{}/f{i}.js", i % 20), "x\n").unwrap();
+        }
+        for i in 0..50 {
+            put(root, &format!("other/src/o{i}.ts"), "y\n").unwrap();
+        }
+        let sources: BTreeSet<String> = (0..300).map(|i| format!("pkg/src/m{i}.ts")).collect();
+        let sources: BTreeSet<&str> = sources.iter().map(String::as_str).collect();
+        let owned: BTreeSet<&str> = ["pkg/src/m0.ts"].into();
+        let ws = ScratchDir::create().unwrap();
+        let mut overlay = Overlay::default();
+        let started = super::wall_clock_now();
+        overlay
+            .walk(
+                root,
+                "",
+                ws.path(),
+                &touched(&["", "pkg", "pkg/src"]),
+                &owned,
+                &sources,
+            )
+            .unwrap();
+        let ms = super::elapsed_ms(started);
+        println!("[sparse-overlay] 300-file touched package + 4,050 untouched files: {ms} ms");
+        // Work is O(files of touched dirs): docs / node_modules / other are ONE symlink each.
+        assert_eq!(overlay.linked_dirs, 3);
+        assert_eq!(overlay.cloned_files, 299);
+        assert_eq!(overlay.copied_files, 2);
+        assert_eq!(overlay.hardlinked_files, 0);
+        for d in ["docs", "node_modules", "other"] {
+            assert!(
+                fs::symlink_metadata(ws.path().join(d))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        assert!(ms < 2_000, "sparse overlay took {ms} ms");
+    }
+}
+
+// `impacted_only` command construction for Vitest / Nx / Xcode / Gradle.
+#[cfg(test)]
+mod affected_runner_tests {
+    use super::{ImpactRun, ScratchDir, TestRunSpec, apply_impact_plan_in};
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::fs;
+    use std::path::Path;
+
+    /// An impact plan selecting `(path, runner, kind, name)` tests.
+    fn plan(tests: &[(&str, &str, &str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 7,
+            ..ImpactTestPlan::default()
+        };
+        for (path, runner, kind, name) in tests {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("s:{path}:{name}"),
+                name: (*name).to_string(),
+                kind: (*kind).to_string(),
+                language: "x".to_string(),
+                container_id: format!("c:{path}"),
+                path: (*path).to_string(),
+                runner: (*runner).to_string(),
+                filters: vec![(*name).to_string()],
+                depth: 1,
+            });
+        }
+        plan
+    }
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    fn run(
+        command: &str,
+        args: &[&str],
+        plan: &ImpactTestPlan,
+        root: Option<&Path>,
+    ) -> (Vec<String>, ImpactRun) {
+        let (s, r) = apply_impact_plan_in(spec(command, args), plan, root);
+        (s.args, r)
+    }
+
+    fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+        let p = root.join(rel);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(p, text)
+    }
+
+    /// The run kept the FULL command; its note contains `why`.
+    fn assert_full(out: &(Vec<String>, ImpactRun), args: &[&str], why: &str) {
+        assert_eq!(out.0, args, "{:?}", out.1);
+        assert!(out.1.tests.is_none(), "{:?}", out.1);
+        let note = out.1.note.clone().unwrap_or_default();
+        assert!(
+            note.contains("ran the FULL command") && note.contains(why),
+            "{note}"
+        );
+    }
+
+    fn js_plan() -> ImpactTestPlan {
+        plan(&[
+            ("src/a.test.ts", "node", "test", "adds"),
+            ("src/ui/b.spec.tsx", "node", "test", "renders"),
+        ])
+    }
+
+    #[test]
+    fn vitest_direct_and_launcher_forms_append_impacted_test_files() {
+        let p = js_plan();
+        let (args, r) = run("vitest", &["run"], &p, None);
+        assert_eq!(args, ["run", "src/a.test.ts", "src/ui/b.spec.tsx"]);
+        assert_eq!(
+            r.tests.as_deref(),
+            Some(&["src/a.test.ts".to_string(), "src/ui/b.spec.tsx".to_string()][..])
+        );
+        assert!(r.note.unwrap().contains("2 impacted `vitest` test file(s)"));
+        let (args, _) = run("npx", &["vitest", "run", "--reporter", "dot"], &p, None);
+        assert_eq!(
+            args,
+            [
+                "vitest",
+                "run",
+                "--reporter",
+                "dot",
+                "src/a.test.ts",
+                "src/ui/b.spec.tsx"
+            ]
+        );
+        let (args, _) = run("pnpm", &["exec", "vitest", "run"], &p, None);
+        assert_eq!(args[..3], ["exec", "vitest", "run"]);
+        let (args, _) = run("./node_modules/.bin/vitest", &[], &p, None);
+        assert_eq!(args, ["src/a.test.ts", "src/ui/b.spec.tsx"]);
+    }
+
+    #[test]
+    fn vitest_monorepo_package_runs_only_its_own_impacted_files() {
+        let p = plan(&[
+            ("packages/web/src/x.test.ts", "node", "test", "x"),
+            ("packages/api/src/y.test.ts", "node", "test", "y"),
+        ]);
+        let (args, r) = run("pnpm", &["-C", "packages/web", "vitest", "run"], &p, None);
+        assert_eq!(
+            args,
+            ["-C", "packages/web", "vitest", "run", "src/x.test.ts"]
+        );
+        assert_eq!(r.tests.as_deref(), Some(&["src/x.test.ts".to_string()][..]));
+        let out = run("pnpm", &["--dir=packages/docs", "vitest", "run"], &p, None);
+        assert_full(
+            &out,
+            &["--dir=packages/docs", "vitest", "run"],
+            "no impacted `vitest`",
+        );
+        // Workspace filters would need a package scan: run in full.
+        let out = run("pnpm", &["--filter", "web", "test"], &p, None);
+        assert_full(&out, &["--filter", "web", "test"], "workspace filters");
+    }
+
+    #[test]
+    fn vitest_package_json_scripts_and_custom_wrappers_are_narrowed() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(
+            root,
+            "package.json",
+            r#"{ "scripts": { "test": "tsc -b && vitest run --coverage",
+                 "dad-test": "cross-env TZ=UTC vitest", "lint": "eslint .",
+                 "e2e": "vitest run && echo done" } }"#,
+        )
+        .unwrap();
+        put(
+            root,
+            "packages/web/package.json",
+            r#"{ "name": "web", "scripts": { "test": "vitest run" } }"#,
+        )
+        .unwrap();
+        let p = plan(&[
+            ("src/a.test.ts", "node", "test", "a"),
+            ("packages/web/src/w.test.tsx", "node", "test", "w"),
+        ]);
+        let r = Some(root);
+        let (args, _) = run("npm", &["test"], &p, r);
+        assert_eq!(
+            args,
+            ["test", "--", "packages/web/src/w.test.tsx", "src/a.test.ts"]
+        );
+        let (args, _) = run("npm", &["run", "test", "--", "--reporter=dot"], &p, r);
+        assert_eq!(
+            args,
+            [
+                "run",
+                "test",
+                "--",
+                "--reporter=dot",
+                "packages/web/src/w.test.tsx",
+                "src/a.test.ts"
+            ]
+        );
+        let (args, _) = run("pnpm", &["dad-test"], &p, r);
+        assert_eq!(
+            args,
+            ["dad-test", "packages/web/src/w.test.tsx", "src/a.test.ts"]
+        );
+        let (args, _) = run("yarn", &["--cwd", "packages/web", "test"], &p, r);
+        assert_eq!(args, ["--cwd", "packages/web", "test", "src/w.test.tsx"]);
+        // Not a Vitest script / appended args would reach `echo`: the full command.
+        let out = run("npm", &["run", "lint"], &p, r);
+        assert_full(&out, &["run", "lint"], "not a recognized test runner");
+        let out = run("npm", &["run", "e2e"], &p, r);
+        assert_full(&out, &["run", "e2e"], "not a recognized test runner");
+    }
+
+    #[test]
+    fn vitest_never_appends_unsafe_paths_or_overrides_an_explicit_selection() {
+        for bad in [
+            "src/$(touch pwned).test.ts",
+            "src/a b.test.ts",
+            "src/`id`.test.ts",
+            "src/a;rm -rf.test.ts",
+            "-c=evil.test.ts",
+        ] {
+            let p = plan(&[
+                (bad, "node", "test", "t"),
+                ("src/ok.test.ts", "node", "test", "o"),
+            ]);
+            let out = run("npm", &["test"], &p, None);
+            // Without repo_root `npm test` cannot read scripts: never narrowed.
+            assert_eq!(out.0, ["test"]);
+            let out = run("vitest", &["run"], &p, None);
+            assert_full(&out, &["run"], "unsafe characters");
+        }
+        let p = js_plan();
+        let out = run("vitest", &["run", "src/only.test.ts"], &p, None);
+        assert_full(&out, &["run", "src/only.test.ts"], "already selects");
+        let out = run("vitest", &["related", "src/a.ts"], &p, None);
+        assert_full(&out, &["related", "src/a.ts"], "not narrowed");
+        let out = run("vitest", &["run", "--root", "web"], &p, None);
+        assert_full(&out, &["run", "--root", "web"], "moves the Vitest root");
+        // A node:test file outside Vitest's default include is never passed as a filter.
+        let p = plan(&[("src/__tests__/a.ts", "node", "test", "a")]);
+        let out = run("vitest", &["run"], &p, None);
+        assert_full(&out, &["run"], "not a Vitest test file");
+        // Fallback plans and engine runners keep their existing behaviour.
+        let mut fb = js_plan();
+        fb.fallback_to_full = true;
+        fb.fallback_reason = Some("touched `vite.config.ts`".into());
+        let out = run("vitest", &["run"], &fb, None);
+        assert_full(&out, &["run"], "vite.config.ts");
+        let out = run("node", &["--test"], &js_plan(), None);
+        assert!(out.1.note.unwrap().contains("no impacted `node` tests"));
+    }
+
+    #[test]
+    fn vitest_script_bodies_are_checked_like_the_callers_arguments() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(
+            root,
+            "package.json",
+            r#"{ "scripts": { "rooted": "vitest run --root web", "unit": "vitest run src/unit",
+                 "pass": "NODE_ENV=test vitest run --passWithNoTests",
+                 "ok": "NODE_ENV=test vitest run --reporter=dot" } }"#,
+        )
+        .unwrap();
+        let p = js_plan();
+        let r = Some(root);
+        let out = run("npm", &["run", "rooted"], &p, r);
+        assert_full(&out, &["run", "rooted"], "moves the Vitest root");
+        let out = run("npm", &["run", "unit"], &p, r);
+        assert_full(&out, &["run", "unit"], "already selects `src/unit`");
+        let out = run("npm", &["run", "pass"], &p, r);
+        assert_full(&out, &["run", "pass"], "--passWithNoTests");
+        let out = run("vitest", &["run", "--passWithNoTests"], &p, None);
+        assert_full(&out, &["run", "--passWithNoTests"], "--passWithNoTests");
+        let (args, _) = run("npm", &["run", "ok"], &p, r);
+        assert_eq!(
+            args,
+            ["run", "ok", "--", "src/a.test.ts", "src/ui/b.spec.tsx"]
+        );
+    }
+
+    fn nx_repo() -> ScratchDir {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "nx.json", "{}").unwrap();
+        put(root, "package.json", r#"{ "name": "acme" }"#).unwrap();
+        put(root, "libs/ui/project.json", r#"{ "name": "ui" }"#).unwrap();
+        put(root, "apps/web/package.json", r#"{ "name": "@acme/web" }"#).unwrap();
+        put(root, "libs/bad/project.json", r#"{ "name": "bad;rm" }"#).unwrap();
+        repo
+    }
+
+    #[test]
+    fn nx_affected_run_many_and_single_project_forms() {
+        let repo = nx_repo();
+        let r = Some(repo.path());
+        let p = plan(&[
+            ("libs/ui/src/b.test.ts", "node", "test", "b"),
+            ("apps/web/src/a.spec.ts", "node", "test", "a"),
+        ]);
+        let (args, run_) = run(
+            "npx",
+            &[
+                "nx",
+                "affected",
+                "-t",
+                "test",
+                "--base=main",
+                "--head",
+                "HEAD",
+                "--parallel=3",
+            ],
+            &p,
+            r,
+        );
+        assert_eq!(
+            args,
+            [
+                "nx",
+                "run-many",
+                "-t",
+                "test",
+                "--parallel=3",
+                "--projects=@acme/web,ui"
+            ]
+        );
+        assert!(run_.note.unwrap().contains("rewritten to `nx run-many`"));
+        let (args, _) = run("nx", &["affected:test"], &p, r);
+        assert_eq!(args, ["run-many", "-t", "test", "--projects=@acme/web,ui"]);
+        let (args, _) = run(
+            "nx",
+            &["run-many", "-t", "test", "--projects=ui,other"],
+            &p,
+            r,
+        );
+        assert_eq!(args, ["run-many", "-t", "test", "--projects=ui"]);
+        let (args, _) = run("nx", &["run", "ui:test"], &p, r);
+        assert_eq!(args, ["run", "ui:test", "--", "src/b.test.ts"]);
+        let (args, run_) = run("pnpm", &["nx", "test", "@acme/web"], &p, r);
+        assert_eq!(args, ["nx", "test", "@acme/web", "--", "src/a.spec.ts"]);
+        assert_eq!(
+            run_.tests.as_deref(),
+            Some(&["src/a.spec.ts".to_string()][..])
+        );
+        let out = run("nx", &["run", "docs:test"], &p, r);
+        assert_full(&out, &["run", "docs:test"], "no impacted `nx`");
+    }
+
+    #[test]
+    fn nx_only_narrows_the_test_target() {
+        let repo = nx_repo();
+        let r = Some(repo.path());
+        let p = plan(&[("libs/ui/src/b.test.ts", "node", "test", "b")]);
+        for args in [
+            &["build", "ui"][..],
+            &["run", "ui:lint"],
+            &["ui:build"],
+            &["affected", "-t", "lint,test"],
+            &["affected:build"],
+            &["run-many", "--target=build", "--all"],
+            &["run-many", "--all"],
+        ] {
+            let out = run("nx", args, &p, r);
+            assert_full(&out, args, "`test`");
+        }
+        let (args, _) = run("nx", &["run", "ui:test:ci"], &p, r);
+        assert_eq!(args, ["run", "ui:test:ci", "--", "src/b.test.ts"]);
+        let (args, _) = run("nx", &["run-many", "--targets=test", "--all"], &p, r);
+        assert_eq!(args, ["run-many", "--targets=test", "--projects=ui"]);
+    }
+
+    #[test]
+    fn nx_refuses_unsafe_projects_and_missing_workspaces() {
+        let repo = nx_repo();
+        let p = plan(&[("libs/bad/src/x.test.ts", "node", "test", "x")]);
+        let out = run("nx", &["affected", "-t", "test"], &p, Some(repo.path()));
+        assert_full(&out, &["affected", "-t", "test"], "unsafe characters");
+        let p = plan(&[("tools/x.test.ts", "node", "test", "x")]);
+        let out = run("nx", &["affected", "-t", "test"], &p, Some(repo.path()));
+        assert_full(&out, &["affected", "-t", "test"], "no Nx project owns");
+        let empty = ScratchDir::create().unwrap();
+        let out = run("nx", &["affected", "-t", "test"], &p, Some(empty.path()));
+        assert_full(&out, &["affected", "-t", "test"], "no `nx.json`");
+        let out = run("nx", &["affected", "-t", "test"], &p, None);
+        assert_full(&out, &["affected", "-t", "test"], "no repo_root");
+    }
+
+    #[test]
+    fn xcodebuild_gets_only_testing_per_impacted_class_or_method() {
+        let p = plan(&[
+            (
+                "App/AppTests/LoginTests.swift",
+                "xcode",
+                "class",
+                "LoginTests",
+            ),
+            (
+                "Tests/CoreTests/ParserTests.swift",
+                "xcode",
+                "method",
+                "ParserTests.testParse",
+            ),
+            ("src/a.test.ts", "node", "test", "ignored"),
+        ]);
+        let base = [
+            "-scheme",
+            "App",
+            "-destination",
+            "platform=iOS Simulator,name=iPhone 16",
+            "test",
+        ];
+        let (args, r) = run("xcodebuild", &base, &p, None);
+        let mut want: Vec<String> = base.iter().map(ToString::to_string).collect();
+        want.push("-only-testing:AppTests/LoginTests".into());
+        want.push("-only-testing:CoreTests/ParserTests/testParse".into());
+        assert_eq!(args, want);
+        assert_eq!(r.tests.as_ref().map(Vec::len), Some(2));
+        // An unqualified method's class is never guessed from its file name.
+        let p = plan(&[("AppTests/FooTests.swift", "xcode", "method", "testFoo")]);
+        let out = run("xcodebuild", &["test"], &p, None);
+        assert_full(&out, &["test"], "cannot derive the XCTest class");
+        let p = plan(&[("AppTests/X.swift", "xcode", "class", "Login;Tests")]);
+        let out = run("xcodebuild", &["test"], &p, None);
+        assert_full(&out, &["test"], "cannot derive");
+        let p = plan(&[("Sources/X.swift", "xcode", "class", "XTests")]);
+        let out = run("xcodebuild", &["test"], &p, None);
+        assert_full(&out, &["test"], "no `*Tests` target directory");
+        let out = run("xcodebuild", &["build"], &p, None);
+        assert_full(&out, &["build"], "no `test`");
+        let out = run("xcodebuild", &["test", "-only-testing:A/B"], &p, None);
+        assert_full(&out, &["test", "-only-testing:A/B"], "already selects");
+    }
+
+    fn gradle_repo() -> ScratchDir {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "settings.gradle", "include 'app', 'libs:core'").unwrap();
+        put(root, "build.gradle", "").unwrap();
+        put(root, "app/build.gradle.kts", "").unwrap();
+        put(root, "libs/core/build.gradle", "").unwrap();
+        repo
+    }
+
+    #[test]
+    fn gradle_test_task_is_split_per_project_with_tests_filters() {
+        let repo = gradle_repo();
+        let r = Some(repo.path());
+        let p = plan(&[
+            (
+                "app/src/test/kotlin/com/acme/LoginTest.kt",
+                "gradle",
+                "class",
+                "LoginTest",
+            ),
+            (
+                "libs/core/src/test/java/com/acme/core/ParserTest.java",
+                "gradle",
+                "method",
+                "testParse",
+            ),
+            ("src/test/java/RootTest.java", "gradle", "class", "RootTest"),
+            ("src/a.test.ts", "node", "test", "ignored"),
+        ]);
+        let (args, run_) = run("./gradlew", &["--offline", "test", "--info"], &p, r);
+        assert_eq!(
+            args,
+            [
+                "--offline",
+                ":test",
+                "--tests",
+                "RootTest",
+                ":app:test",
+                "--tests",
+                "com.acme.LoginTest",
+                ":libs:core:test",
+                "--tests",
+                "com.acme.core.ParserTest",
+                "--info"
+            ]
+        );
+        assert!(
+            run_.note
+                .unwrap()
+                .contains("3 impacted `gradle` test class(es)")
+        );
+        let (args, _) = run("gradle", &[":app:test"], &p, r);
+        assert_eq!(args, [":app:test", "--tests", "com.acme.LoginTest"]);
+        let out = run("gradle", &[":docs:test"], &p, r);
+        assert_full(&out, &[":docs:test"], "no impacted `gradle`");
+    }
+
+    #[test]
+    fn gradle_refuses_ambiguous_or_unsafe_selections() {
+        let repo = gradle_repo();
+        let r = Some(repo.path());
+        let p = plan(&[(
+            "app/src/test/kotlin/com/acme/LoginTest.kt",
+            "gradle",
+            "method",
+            "logs_in",
+        )]);
+        let out = run("gradle", &["test"], &p, r);
+        assert_full(&out, &["test"], "cannot derive the test class");
+        let p = plan(&[(
+            "app/src/test/java/com/ac$me/XTest.java",
+            "gradle",
+            "class",
+            "XTest",
+        )]);
+        let out = run("gradle", &["test"], &p, r);
+        assert_full(&out, &["test"], "non-identifier package");
+        let p = plan(&[(
+            "tools/src/test/java/a/XTest.java",
+            "gradle",
+            "class",
+            "XTest",
+        )]);
+        let out = run("gradle", &["test"], &p, r);
+        assert_full(&out, &["test"], "no build.gradle");
+        let p = plan(&[("app/src/test/java/a/XTest.java", "gradle", "class", "XTest")]);
+        let out = run("gradle", &["test", "--tests", "a.Other"], &p, r);
+        assert_full(&out, &["test", "--tests", "a.Other"], "already selects");
+        let out = run("gradle", &[":app:test", ":libs:core:test"], &p, r);
+        assert_full(
+            &out,
+            &[":app:test", ":libs:core:test"],
+            "exactly one `test` task",
+        );
+        let out = run("gradle", &["build"], &p, r);
+        assert_full(&out, &["build"], "exactly one `test` task");
+    }
+}
+
+#[cfg(test)]
+mod cargo_target_dir_tests {
+    use super::{TestRunSpec, cargo_target_dir, isolated_cargo_target_dir};
+    use std::path::Path;
+
+    #[test]
+    fn the_spec_env_target_dir_wins_over_the_isolated_default() {
+        let root = Path::new("/repo");
+        let plain = TestRunSpec::new("cargo", vec!["test".to_string()], None, None);
+        assert_eq!(
+            cargo_target_dir(&plain, Some(root)),
+            isolated_cargo_target_dir(Some(root))
+        );
+        let slotted = plain
+            .clone()
+            .with_default_cargo_target_dir(Path::new("/t/slot-1"));
+        assert_eq!(
+            cargo_target_dir(&slotted, Some(root)),
+            Path::new("/t/slot-1")
+        );
+        // An explicit caller dir is kept: the slot default never overrides it.
+        let mut explicit = plain;
+        explicit
+            .env
+            .push(("CARGO_TARGET_DIR".to_string(), "/mine".to_string()));
+        let explicit = explicit.with_default_cargo_target_dir(Path::new("/t/slot-0"));
+        assert_eq!(cargo_target_dir(&explicit, Some(root)), Path::new("/mine"));
+        assert_eq!(
+            explicit
+                .env
+                .iter()
+                .filter(|(k, _)| k == "CARGO_TARGET_DIR")
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(test)]
+mod build_budget_tests {
+    use super::{build_niceness, cargo_build_jobs, child_command, program_resolves};
+    use std::path::Path;
+
+    #[test]
+    fn cargo_build_jobs_keeps_explicit_values_and_defaults_from_the_cores() {
+        assert_eq!(cargo_build_jobs(Some("3"), Some("9"), Some("12"), 15), "3");
+        assert_eq!(cargo_build_jobs(None, Some("9"), Some("12"), 15), "9");
+        assert_eq!(cargo_build_jobs(Some(" "), Some("9"), None, 15), "9");
+        assert_eq!(cargo_build_jobs(None, None, Some("12"), 15), "12");
+        for junk in [None, Some(""), Some("0"), Some("-1"), Some("lots")] {
+            assert_eq!(cargo_build_jobs(None, None, junk, 15), "5", "{junk:?}");
+        }
+        assert_eq!(cargo_build_jobs(None, None, None, 1), "2");
+        assert_eq!(cargo_build_jobs(None, None, None, 8), "2");
+        assert_eq!(cargo_build_jobs(None, None, None, 64), "6");
+    }
+
+    #[test]
+    fn build_niceness_defaults_to_ten_and_zero_disables() {
+        assert_eq!(build_niceness(None), Some(10));
+        assert_eq!(build_niceness(Some("nope")), Some(10));
+        assert_eq!(build_niceness(Some("4")), Some(4));
+        assert_eq!(build_niceness(Some("99")), Some(19));
+        assert_eq!(build_niceness(Some("0")), None);
+        assert_eq!(build_niceness(Some("-3")), None);
+    }
+
+    #[test]
+    fn only_a_resolvable_command_is_wrapped_in_nice() {
+        let cwd = std::env::temp_dir();
+        let path = std::env::var_os("PATH");
+        let nice = Path::new(super::NICE_BIN);
+        assert!(program_resolves("sh", &cwd, path.as_deref()));
+        assert!(!program_resolves(
+            "definitely-not-a-binary-sace",
+            &cwd,
+            path.as_deref()
+        ));
+        assert!(!program_resolves("", &cwd, path.as_deref()));
+        let missing = child_command(
+            "definitely-not-a-binary-sace",
+            Some(10),
+            nice,
+            &cwd,
+            path.as_deref(),
+        );
+        assert_eq!(missing.get_program(), "definitely-not-a-binary-sace");
+        let off = child_command("sh", None, nice, &cwd, path.as_deref());
+        assert_eq!(off.get_program(), "sh");
+        if cfg!(unix) && nice.is_file() {
+            let on = child_command("sh", Some(10), nice, &cwd, path.as_deref());
+            assert_eq!(on.get_program(), nice.as_os_str());
+            assert_eq!(on.get_args().collect::<Vec<_>>(), ["-n", "10", "sh"]);
+        }
+    }
+}
+
+// Unix only: `sh`, `ps` and process groups.
+#[cfg(all(test, unix))]
+mod build_budget_spawn_tests {
+    use super::{ScratchDir, TestRunSpec, build_niceness, cargo_build_jobs, spawn_and_wait};
+
+    fn sh(script: &str, env: &[(&str, &str)]) -> Result<super::Outcome, String> {
+        let dir = ScratchDir::create()?;
+        let mut spec = TestRunSpec::new(
+            "sh",
+            vec!["-c".to_string(), script.to_string()],
+            Some(30_000),
+            None,
+        );
+        spec.env = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        spawn_and_wait(&spec, dir.path(), None)
+    }
+
+    #[test]
+    fn run_tests_children_get_bounded_cargo_jobs_unless_the_caller_set_them() {
+        let expected = cargo_build_jobs(
+            None,
+            std::env::var("CARGO_BUILD_JOBS").ok().as_deref(),
+            std::env::var("SACE_CARGO_JOBS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+        );
+        let out = sh("printf %s \"$CARGO_BUILD_JOBS\"", &[]).unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(out.stdout, expected);
+        let out = sh(
+            "printf %s \"$CARGO_BUILD_JOBS\"",
+            &[("CARGO_BUILD_JOBS", "3")],
+        )
+        .unwrap();
+        assert_eq!(out.stdout, "3", "an explicit CARGO_BUILD_JOBS is preserved");
+    }
+
+    #[test]
+    fn niced_children_keep_exit_codes_and_output_and_run_at_lower_priority() {
+        let out = sh("echo out; echo err >&2; exit 7", &[]).unwrap();
+        assert!(!out.success);
+        assert_eq!(out.exit_code, Some(7));
+        assert_eq!(out.stdout, "out\n");
+        assert_eq!(out.stderr, "err\n");
+        let parent = std::process::Command::new("sh")
+            .args(["-c", "ps -o nice= -p $$"])
+            .output()
+            .unwrap();
+        let base: i64 = String::from_utf8_lossy(&parent.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        let child = sh("ps -o nice= -p $$", &[]).unwrap();
+        let level: i64 = child.stdout.trim().parse().unwrap();
+        let bump = match build_niceness(std::env::var("SACE_BUILD_NICE").ok().as_deref()) {
+            Some(n) if std::path::Path::new(super::NICE_BIN).is_file() => i64::from(n),
+            _ => 0,
+        };
+        let max_nice = if cfg!(target_os = "macos") { 20 } else { 19 };
+        assert_eq!(level, (base + bump).min(max_nice));
+    }
+}

@@ -1,0 +1,295 @@
+//! `sace-server` — multi-repo HTTPS/MCP network server for 1,000+ concurrent VM agents.
+
+pub mod auth;
+pub mod compiler_pool;
+pub mod delta;
+pub mod events;
+pub mod mcp_http;
+pub mod metrics;
+pub mod proxy;
+pub mod registry;
+pub mod reload;
+pub mod rest;
+pub mod tls;
+pub mod tx_store;
+
+use axum::Router;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Top-level server configuration.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub data_dir: PathBuf,
+    pub default_lease_ms: u64,
+    pub compiler_workers_per_repo: usize,
+    pub max_compile_queue: usize,
+    pub rate_limit_per_sec: u32,
+    /// See [`registry::RegistryConfig::two_phase_max_symbols`] (`0` disables two-phase commits).
+    pub two_phase_max_symbols: usize,
+    /// See [`registry::RegistryConfig::tx_warn_threshold`] (`0` disables the soft advisory).
+    pub tx_warn_threshold: usize,
+    /// See [`registry::RegistryConfig::test_slots_per_repo`] (`serve --test-slots`).
+    pub test_slots_per_repo: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:8443".to_string(),
+            data_dir: PathBuf::from("./sace-data"),
+            default_lease_ms: 15 * 60 * 1000,
+            compiler_workers_per_repo: default_compiler_workers(),
+            max_compile_queue: 256,
+            rate_limit_per_sec: 120,
+            two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
+            tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            test_slots_per_repo: default_test_slots(),
+        }
+    }
+}
+
+/// Default `--workers` (compiler pool workers per repo) on THIS host:
+/// [`compiler_workers_for_cores`] of [`std::thread::available_parallelism`] (1 core when the
+/// host cannot report it).
+pub fn default_compiler_workers() -> usize {
+    compiler_workers_for_cores(std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// Compiler pool workers per repo for a host with `cores` logical cores: `cores / 2`, clamped to
+/// `4..=16`. Every worker owns its own adapter sidecar set (one `rustc` / `tsc` / ... process
+/// tree per language), and each Phase 1 type check is itself multi-threaded, so half the cores
+/// keeps a busy repo from oversubscribing the host; the floor of 4 is the historical default
+/// (small hosts never shrink), the cap of 16 bounds sidecar memory per repo on big iron.
+/// `--workers <n>` overrides it verbatim.
+pub const fn compiler_workers_for_cores(cores: usize) -> usize {
+    let half = cores / 2;
+    if half < 4 {
+        4
+    } else if half > 16 {
+        16
+    } else {
+        half
+    }
+}
+
+/// Default `--test-slots` (concurrent Cargo `run_tests` slots per repo) on THIS host:
+/// [`test_slots_for_cores`] of [`std::thread::available_parallelism`] (1 core when the host
+/// cannot report it).
+pub fn default_test_slots() -> usize {
+    test_slots_for_cores(std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// Cargo `run_tests` slots per repo for a host with `cores` logical cores: `cores / 4`, clamped
+/// to `2..=4`. Every slot is one concurrent `cargo build` / `cargo test` (itself using every
+/// core) with its own warm target dir on disk, so a quarter of the cores bounds CPU and disk
+/// oversubscription; the floor of 2 lets one long Cargo gate never block a second one, the cap of
+/// 4 bounds per-repo target-dir disk use. `--test-slots <n>` overrides it verbatim.
+pub const fn test_slots_for_cores(cores: usize) -> usize {
+    let quarter = cores / 4;
+    if quarter < 2 {
+        2
+    } else if quarter > 4 {
+        4
+    } else {
+        quarter
+    }
+}
+
+/// Shared application state passed to all Axum handlers. Build it with [`AppState::new`].
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<ServerConfig>,
+    pub auth: Arc<auth::TokenStore>,
+    pub registry: Arc<registry::RepoRegistry>,
+    pub metrics: Arc<metrics::ServerMetrics>,
+    /// Per-repo SSE event buses (commit / contract-staleness fan-out to subscribed VMs). Always
+    /// the registry's own hub ([`registry::RepoRegistry::event_hub`]), so one publish reaches
+    /// `/v1/repos/{repo}/events`, every MCP `GET` stream and [`registry::RepoHandle::events`].
+    pub events: Arc<events::EventHub>,
+    /// Injected clock (the registry's): request-duration metrics, never the wall clock directly.
+    pub clock: Arc<dyn sace_engine::Clock>,
+}
+
+impl AppState {
+    /// Wire the shared state: the event hub and clock are taken FROM the registry, so the HTTP
+    /// layers and every [`registry::RepoHandle`] can never publish into divergent hubs.
+    pub fn new(
+        config: ServerConfig,
+        auth: Arc<auth::TokenStore>,
+        registry: Arc<registry::RepoRegistry>,
+        metrics: Arc<metrics::ServerMetrics>,
+    ) -> Self {
+        Self {
+            config: Arc::new(config),
+            events: Arc::clone(registry.event_hub()),
+            clock: Arc::clone(registry.clock()),
+            auth,
+            registry,
+            metrics,
+        }
+    }
+
+    /// Admin reload: force re-read `tokens.json` (when the token store is file-backed) and
+    /// `registry.json`, swapping both in without a restart. Corrupt files are reported and the
+    /// live state is kept.
+    pub fn reload_admin_files(&self) -> AdminReload {
+        let tokens = match self.auth.source_path() {
+            Some(path) => self.auth.reload_from_path(path).map_err(|e| e.to_string()),
+            None => Ok(false),
+        };
+        let repos = self.registry.reload_from_disk().map_err(|e| e.to_string());
+        AdminReload {
+            tokens,
+            token_count: self.auth.token_count(),
+            repos,
+        }
+    }
+
+    /// Periodic (non-forced) reload: only re-parses files whose fingerprint changed.
+    pub fn reload_changed_admin_files(&self) -> Result<(), String> {
+        let tokens = self.auth.reload_if_changed().map_err(|e| e.to_string());
+        let repos = self.registry.reload_if_changed().map_err(|e| e.to_string());
+        match (tokens, repos) {
+            (Ok(_), Ok(_)) => Ok(()),
+            (Err(t), Ok(_)) => Err(format!("tokens.json: {t}")),
+            (Ok(_), Err(r)) => Err(format!("registry.json: {r}")),
+            (Err(t), Err(r)) => Err(format!("tokens.json: {t}; registry.json: {r}")),
+        }
+    }
+}
+
+/// Outcome of [`AppState::reload_admin_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminReload {
+    /// `Ok(true)` = a new token set was swapped in.
+    pub tokens: Result<bool, String>,
+    pub token_count: usize,
+    pub repos: Result<registry::RegistryReload, String>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("auth", &self.auth)
+            .field("registry", &self.registry)
+            .field("metrics", &self.metrics)
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build the full Axum HTTP/MCP/REST/SSE/Delta router.
+pub fn build_router(state: AppState) -> Router {
+    let delta_backend: Arc<dyn delta::DeltaBackend> = Arc::new(state.clone());
+    let rate = state.config.rate_limit_per_sec;
+    let limiter = if rate > 0 {
+        Some(Arc::new(metrics::AgentRateLimiter::per_second(rate, rate)))
+    } else {
+        None
+    };
+    let mw_state = RequestLayerState {
+        app: state.clone(),
+        limiter,
+        clock: Arc::new(sace_mcp::SystemClock),
+    };
+    Router::new()
+        .merge(rest::routes())
+        .merge(mcp_http::routes())
+        .merge(delta::routes())
+        .merge(delta::routes_with::<AppState>(delta_backend))
+        .merge(events::routes())
+        .merge(metrics::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            mw_state,
+            count_and_rate_limit,
+        ))
+        .with_state(state)
+}
+
+pub mod repo_backend;
+
+/// Totals of one [`maintenance_tick`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    /// Open repo handles visited.
+    pub repos: usize,
+    /// Expired durable leases reaped (added to `sace_leases_reaped_total`).
+    pub leases_reaped: usize,
+    /// In-memory MCP engine txs aborted because their lease row is gone.
+    pub mcp_txs_aborted: usize,
+    /// Durable leased txs still open (`sace_active_txs`).
+    pub live_leases: usize,
+    /// Compiler-pool waiters across open repos (`sace_compiler_queue_depth`).
+    pub compiler_queued: usize,
+}
+
+/// One background maintenance pass, run by `serve` every few seconds: for every currently OPEN
+/// repo handle (closed repos are reaped when next opened; this never opens one), run
+/// [`registry::RepoHandle::reaper_tick`] on the blocking pool — expired durable leases are
+/// deleted and unpinned, and the MCP engine tx of every lease whose row is gone is aborted and
+/// unpinned — then refresh `sace_leases_reaped_total`, `sace_active_txs` and
+/// `sace_compiler_queue_depth`. Uses the registry's non-LRU-touching snapshot, so ticks never
+/// disturb eviction order. A failing repo is logged and retried next tick.
+pub async fn maintenance_tick(state: &AppState) -> MaintenanceReport {
+    let mut report = MaintenanceReport::default();
+    for handle in state.registry.open_repo_handles_snapshot() {
+        report.repos += 1;
+        let repo_id = handle.repo_id().to_string();
+        report.compiler_queued = report
+            .compiler_queued
+            .saturating_add(handle.compiler_pool().queued());
+        match tokio::task::spawn_blocking(move || handle.reaper_tick()).await {
+            Ok(Ok(tick)) => {
+                report.leases_reaped += tick.leases_reaped;
+                report.mcp_txs_aborted += tick.mcp_txs_aborted;
+                report.live_leases += tick.live_leases;
+            }
+            Ok(Err(e)) => eprintln!("sace-server: lease reaper pass failed for `{repo_id}`: {e}"),
+            Err(e) => eprintln!("sace-server: lease reaper task failed for `{repo_id}`: {e}"),
+        }
+    }
+    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    state.metrics.leases_reaped_total.fetch_add(
+        as_u64(report.leases_reaped),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    metrics::ServerMetrics::set(
+        &state.metrics.compiler_queue_depth_gauge,
+        as_u64(report.compiler_queued),
+    );
+    metrics::ServerMetrics::set(&state.metrics.active_txs_gauge, as_u64(report.live_leases));
+    report
+}
+
+#[derive(Clone)]
+struct RequestLayerState {
+    app: AppState,
+    limiter: Option<Arc<metrics::AgentRateLimiter>>,
+    clock: Arc<dyn sace_engine::Clock>,
+}
+
+/// Count every HTTP request (`sace_requests_total`) and enforce the per-agent token bucket
+/// when `ServerConfig::rate_limit_per_sec > 0`.
+async fn count_and_rate_limit(
+    axum::extract::State(layer): axum::extract::State<RequestLayerState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    metrics::ServerMetrics::inc(&layer.app.metrics.requests_total);
+    if let Some(limiter) = &layer.limiter
+        && let Some(raw) = request
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        && let Some(token) = raw.strip_prefix("Bearer ").map(str::trim)
+        && let Ok(claims) = layer.app.auth.verify_bearer(token)
+        && let Err(retry_after) = limiter.check_allow(&claims.agent_id, layer.clock.now_ms())
+    {
+        metrics::ServerMetrics::inc(&layer.app.metrics.rate_limited_total);
+        return metrics::rate_limit_response(retry_after);
+    }
+    next.run(request).await
+}

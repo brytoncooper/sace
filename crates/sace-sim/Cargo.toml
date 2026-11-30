@@ -1,0 +1,35 @@
+[package]
+name = "sace-sim"
+description = "SACE deterministic simulation runner, MockAdapter, and the consolidated integration test binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+# No unit tests here (integration suites live in sace-sim/tests/it); skipping the empty
+# harness saves a link step. `cargo xtask ci` fails if a #[cfg(test)] module appears.
+test = false
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# Exception to "rusqlite only in sace-store-sqlite": the storage tests open the DB directly to
+# assert on-disk schema/compression invariants. Dev-only; never linked into a library.
+rusqlite.workspace = true
+sace-store-sqlite.workspace = true
+sace-adapter-stdio.workspace = true
+sace-git.workspace = true
+sace-mcp.workspace = true
+
+[lints]
+workspace = true

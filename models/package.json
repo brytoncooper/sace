@@ -1,0 +1,16 @@
+{
+  "name": "models",
+  "version": "1.0.0",
+  "description": "Formal Quint protocol models and planted-bug verification suite for SACE",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "devDependencies": {
+    "@informalsystems/quint": "^0.35.0"
+  }
+}

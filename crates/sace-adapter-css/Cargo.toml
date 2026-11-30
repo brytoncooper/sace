@@ -1,0 +1,19 @@
+[package]
+name = "sace-adapter-css"
+description = "SACE built-in pure-Rust Stylesheet (.css, .scss, .sass, .less) LanguageAdapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = true
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+
+[lints]
+workspace = true

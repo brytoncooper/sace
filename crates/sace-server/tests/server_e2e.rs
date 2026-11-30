@@ -1,0 +1,2185 @@
+//! End-to-end HTTPS + multi-repo + 50-agent concurrent swarm stress tests for `sace-server`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use bytes::Bytes;
+use http::{HeaderMap, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::{CertificateDer, ServerName};
+use sace_server::{
+    AppState, ServerConfig, auth, build_router, events, metrics, proxy, registry, tls, tx_store,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_stream::StreamExt as _;
+
+/// Self-signed test PKI: one CA and one `localhost`/`127.0.0.1` server leaf signed by it.
+struct TestPki {
+    ca_der: CertificateDer<'static>,
+    ca_pem: String,
+    server_chain_pem: String,
+    server_key_pem: String,
+}
+
+/// Mint a fresh `rcgen` CA + server certificate for one test server.
+fn mint_pki() -> TestPki {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "sace-e2e test CA");
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "sace-server e2e");
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+    TestPki {
+        ca_der: ca_cert.der().clone(),
+        ca_pem: ca_cert.pem(),
+        server_chain_pem: format!("{}{}", leaf_cert.pem(), ca_cert.pem()),
+        server_key_pem: leaf_key.serialize_pem(),
+    }
+}
+
+/// Write the PKI as PEM files and load them through the server's real `tls::load_server_config`.
+fn server_tls_config(pki: &TestPki, dir: &Path) -> Arc<rustls::ServerConfig> {
+    let cert_pem = dir.join("server.crt.pem");
+    let key_pem = dir.join("server.key.pem");
+    std::fs::write(&cert_pem, &pki.server_chain_pem).unwrap();
+    std::fs::write(&key_pem, &pki.server_key_pem).unwrap();
+    tls::load_server_config(&tls::TlsConfig {
+        cert_pem,
+        key_pem,
+        client_ca_pem: None,
+    })
+    .unwrap()
+}
+
+/// Serve the router via the server's real `tls::serve_https` on `127.0.0.1:0`.
+async fn serve_https(router: axum::Router, tls_cfg: Arc<rustls::ServerConfig>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        tls::serve_https(listener, tls_cfg, router, std::future::pending::<()>())
+            .await
+            .unwrap();
+    });
+    addr
+}
+
+/// A buffered HTTPS response.
+#[derive(Debug)]
+struct HttpResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// Minimal HTTPS/1.1 client that trusts ONLY the test CA (real certificate verification).
+#[derive(Clone)]
+struct HttpsClient {
+    addr: SocketAddr,
+    connector: TlsConnector,
+}
+
+impl HttpsClient {
+    fn new(addr: SocketAddr, ca_der: &CertificateDer<'static>) -> Self {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            addr,
+            connector: TlsConnector::from(Arc::new(cfg)),
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> hyper::Response<hyper::body::Incoming> {
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let tls = self
+            .connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, "localhost");
+        if let Some(t) = token {
+            builder = builder.header(http::header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let payload = match body {
+            Some(v) => {
+                builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+                Bytes::from(serde_json::to_vec(v).unwrap())
+            }
+            None => Bytes::new(),
+        };
+        let req = builder.body(Full::new(payload)).unwrap();
+        sender.send_request(req).await.unwrap()
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> HttpResponse {
+        let resp = self.send(method, path, token, headers, body).await;
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        HttpResponse {
+            status,
+            headers: resp_headers,
+            body: bytes,
+        }
+    }
+
+    async fn get(&self, path: &str, token: Option<&str>) -> HttpResponse {
+        self.request(Method::GET, path, token, &[], None).await
+    }
+}
+
+/// Read SSE `data:` payloads from a streaming body until `want` events arrive or `deadline` passes.
+async fn read_sse_events(
+    resp: hyper::Response<hyper::body::Incoming>,
+    want: usize,
+    deadline: Duration,
+) -> Vec<Value> {
+    let mut body = resp.into_body();
+    let mut buf = String::new();
+    let mut events = Vec::new();
+    let _ = tokio::time::timeout(deadline, async {
+        while events.len() < want {
+            let Some(Ok(frame)) = body.frame().await else {
+                break;
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            buf.push_str(&String::from_utf8_lossy(&data));
+            while let Some(idx) = buf.find("\n\n") {
+                let block: String = buf.drain(..idx + 2).collect();
+                let payload: Vec<&str> = block
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .map(str::trim_start)
+                    .collect();
+                if !payload.is_empty()
+                    && let Ok(v) = serde_json::from_str::<Value>(&payload.join("\n"))
+                {
+                    events.push(v);
+                }
+            }
+        }
+    })
+    .await;
+    events
+}
+
+/// Parse a JSON-RPC result from either a JSON body or an SSE-framed MCP Streamable HTTP body.
+fn parse_mcp_body(resp: &HttpResponse) -> Value {
+    let is_sse = resp
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+    if !is_sse {
+        return resp.json();
+    }
+    resp.text()
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
+        .next_back()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_healthz_and_metrics_over_rcgen_tls() {
+    let server = boot_server("health", &[]).await;
+    let client = &server.client;
+    let health = client.get("/healthz", None).await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text());
+    assert_eq!(health.json()["ok"], json!(true));
+    let scrape = client.get("/metrics", None).await;
+    assert_eq!(scrape.status, StatusCode::OK);
+    assert!(
+        scrape.text().contains("sace_requests_total"),
+        "{}",
+        scrape.text()
+    );
+    let _ = parse_mcp_body(&scrape);
+    assert!(server.dir.is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn https_rejects_clients_that_do_not_trust_the_ca() {
+    let server = boot_server("untrusted", &[]).await;
+    let client = &server.client;
+    let rogue = mint_pki();
+    let untrusting = HttpsClient::new(client.addr, &rogue.ca_der);
+    let tcp = TcpStream::connect(untrusting.addr).await.unwrap();
+    let handshake = untrusting
+        .connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await;
+    assert!(handshake.is_err(), "TLS must fail against an unknown CA");
+}
+
+/// Fresh per-test scratch directory under the OS temp dir (no `tempfile` dev-dependency).
+fn scratch_dir(tag: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sace-e2e-{}-{tag}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// One booted `sace-server` behind real rcgen HTTPS plus the state handles tests poke directly.
+struct TestServer {
+    client: HttpsClient,
+    state: AppState,
+    dir: PathBuf,
+    ca_pem_path: PathBuf,
+}
+
+impl TestServer {
+    /// Mint a scoped bearer token straight from the server's token store.
+    fn token(&self, agent_id: &str, role: auth::Role, repos: &[&str]) -> String {
+        self.state
+            .auth
+            .mint_token(
+                agent_id,
+                role,
+                repos.iter().map(|r| (*r).to_string()).collect(),
+            )
+            .unwrap()
+            .token
+    }
+
+    /// Open (or reuse) the registry handle of `repo_id`.
+    fn repo(&self, repo_id: &str) -> Arc<registry::RepoHandle> {
+        self.state.registry.open_or_get(repo_id).unwrap()
+    }
+
+    /// Open an MCP Streamable HTTP session on `repo_id` with `token`.
+    async fn mcp(&self, repo_id: &str, token: &str) -> McpClient {
+        McpClient::connect(&self.client, repo_id, token)
+            .await
+            .unwrap()
+    }
+}
+
+/// Boot the full router (real registry with one imported Python repo per `repos` entry) behind
+/// the server's real TLS listener on `127.0.0.1:0`.
+async fn boot_server(tag: &str, repos: &[&str]) -> TestServer {
+    boot_server_with(tag, repos, false, |_| {}).await
+}
+
+/// [`boot_server`]; with `file_tokens`, the token store is backed by `<data>/tokens.json`
+/// exactly like `serve` (so out-of-process `token create/revoke` edits can be live-reloaded).
+async fn boot_server_with(
+    tag: &str,
+    repos: &[&str],
+    file_tokens: bool,
+    tune: impl FnOnce(&mut registry::RegistryConfig),
+) -> TestServer {
+    boot_server_on_clock(
+        tag,
+        repos,
+        file_tokens,
+        tune,
+        Arc::new(sace_mcp::SystemClock),
+    )
+    .await
+}
+
+/// [`boot_server_with`] on an injected `clock`: the registry, durable leases, MCP lease
+/// checks and [`sace_server::maintenance_tick`] all read it, so lease tests advance a
+/// `SimClock` instead of racing wall-clock sleeps against server latency.
+async fn boot_server_on_clock(
+    tag: &str,
+    repos: &[&str],
+    file_tokens: bool,
+    tune: impl FnOnce(&mut registry::RegistryConfig),
+    clock: Arc<dyn sace_engine::Clock>,
+) -> TestServer {
+    let dir = scratch_dir(tag);
+    let mut config = registry::RegistryConfig::new(dir.join("data"));
+    config.compiler.max_workers = 1;
+    tune(&mut config);
+    let registry = registry::RepoRegistry::open(config, clock).unwrap();
+    for repo_id in repos {
+        let root = dir.join("src").join(repo_id);
+        write_fixture_repo(&root);
+        registry
+            .import_repo_with_adapters(repo_id, &root, "seed", python_adapters())
+            .unwrap();
+    }
+    let state = AppState::new(
+        ServerConfig {
+            data_dir: dir.join("data"),
+            ..ServerConfig::default()
+        },
+        Arc::new(if file_tokens {
+            auth::TokenStore::load_from_file(dir.join("data").join("tokens.json")).unwrap()
+        } else {
+            auth::TokenStore::new()
+        }),
+        Arc::new(registry),
+        Arc::new(metrics::ServerMetrics::new()),
+    );
+    let pki = mint_pki();
+    let ca_pem_path = dir.join("ca.pem");
+    std::fs::write(&ca_pem_path, &pki.ca_pem).unwrap();
+    let addr = serve_https(build_router(state.clone()), server_tls_config(&pki, &dir)).await;
+    TestServer {
+        client: HttpsClient::new(addr, &pki.ca_der),
+        state,
+        dir,
+        ca_pem_path,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auth_rbac_over_https_401_403_and_scoped_success() {
+    let server = boot_server("auth", &[]).await;
+    let client = &server.client;
+    // Both repos carry history so 404 (unknown repo) never masks an auth decision.
+    server
+        .state
+        .events
+        .publish("repo-a", events::RepoEvent::commit("c-a1", "seed", vec![]));
+    server
+        .state
+        .events
+        .publish("repo-b", events::RepoEvent::commit("c-b1", "seed", vec![]));
+    let scoped_a = server.token("agent-scoped-a", auth::Role::Commit, &["repo-a"]);
+    let reader_all = server.token("agent-reader", auth::Role::Read, &[auth::ALL_REPOS]);
+
+    let unauth = client
+        .get("/v1/repos/repo-a/events?since_seq=0", None)
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "{}", unauth.text());
+    assert!(unauth.headers.contains_key(http::header::WWW_AUTHENTICATE));
+    assert_eq!(unauth.json()["error"], json!("unauthorized"));
+
+    let forged = client
+        .get(
+            "/v1/repos/repo-a/events?since_seq=0",
+            Some("sace_tok_deadbeef"),
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::UNAUTHORIZED, "{}", forged.text());
+
+    let cross_repo = client
+        .get("/v1/repos/repo-b/events?since_seq=0", Some(&scoped_a))
+        .await;
+    assert_eq!(
+        cross_repo.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        cross_repo.text()
+    );
+    assert_eq!(cross_repo.json()["error"], json!("forbidden"));
+
+    let unknown_repo = client
+        .get("/v1/repos/repo-zzz/events?since_seq=0", Some(&reader_all))
+        .await;
+    assert_eq!(unknown_repo.status, StatusCode::NOT_FOUND);
+
+    for token in [&scoped_a, &reader_all] {
+        let ok = client
+            .send(
+                Method::GET,
+                "/v1/repos/repo-a/events?since_seq=0",
+                Some(token),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let events = read_sse_events(ok, 1, Duration::from_secs(5)).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["commit_id"], json!("c-a1"));
+        assert_eq!(events[0]["repo_id"], json!("repo-a"));
+    }
+
+    // Revocation takes effect immediately for subsequent requests.
+    let record = server
+        .state
+        .auth
+        .list_tokens()
+        .into_iter()
+        .find(|r| r.agent_id == "agent-scoped-a")
+        .unwrap();
+    assert!(server.state.auth.revoke_token(&record.token_id).unwrap());
+    let revoked = client
+        .get("/v1/repos/repo-a/events?since_seq=0", Some(&scoped_a))
+        .await;
+    assert_eq!(
+        revoked.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        revoked.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sse_replay_and_live_fanout_to_fifty_https_subscribers_in_order() {
+    const SUBSCRIBERS: usize = 50;
+    const BACKLOG: u64 = 20;
+    const LIVE: u64 = 30;
+    let server = Arc::new(boot_server("sse", &[]).await);
+    for i in 1..=BACKLOG {
+        server.state.events.publish(
+            "repo-a",
+            events::RepoEvent::commit(
+                format!("c{i}"),
+                format!("agent-{}", i % 5),
+                vec![format!("sym_{i}")],
+            ),
+        );
+    }
+    let mut tasks = Vec::new();
+    for n in 0..SUBSCRIBERS {
+        let server = Arc::clone(&server);
+        let token = server.token(&format!("vm-reader-{n}"), auth::Role::Read, &["repo-a"]);
+        tasks.push(tokio::spawn(async move {
+            let resp = server
+                .client
+                .send(
+                    Method::GET,
+                    "/v1/repos/repo-a/events?since_seq=0",
+                    Some(&token),
+                    &[],
+                    None,
+                )
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            read_sse_events(
+                resp,
+                usize::try_from(BACKLOG + LIVE).unwrap(),
+                Duration::from_secs(20),
+            )
+            .await
+        }));
+    }
+    // Wait until every subscriber is attached live, then publish the live tail.
+    let bus = server.state.events.bus("repo-a");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while bus.subscriber_count() < SUBSCRIBERS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all SSE subscribers attach");
+    for i in BACKLOG + 1..=BACKLOG + LIVE {
+        server.state.events.publish(
+            "repo-a",
+            events::RepoEvent::commit(format!("c{i}"), "agent-live", vec![format!("sym_{i}")]),
+        );
+    }
+    let want: Vec<u64> = (1..=BACKLOG + LIVE).collect();
+    for task in tasks {
+        let events = task.await.unwrap();
+        let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert_eq!(
+            seqs, want,
+            "every subscriber sees every seq exactly once, in order"
+        );
+        for e in &events {
+            assert_eq!(e["commit_id"], json!(format!("c{}", e["seq"])));
+        }
+    }
+
+    // Last-Event-ID resume beats ?since_seq and replays only the tail.
+    let token = server.token("vm-resume", auth::Role::Read, &["repo-a"]);
+    let resp = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/repo-a/events?since_seq=0",
+            Some(&token),
+            &[("last-event-id", "45")],
+            None,
+        )
+        .await;
+    let tail = read_sse_events(resp, 5, Duration::from_secs(5)).await;
+    let seqs: Vec<u64> = tail.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, vec![46, 47, 48, 49, 50]);
+}
+
+/// Number of independent `sym_NN` functions in each fixture repo's `app.py`.
+const FIXTURE_SYMBOLS: usize = 20;
+
+/// The repo's real Python adapter sidecar (`adapters/py`), used for import, analysis and commits.
+fn python_adapters() -> Vec<(String, Vec<String>)> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
+    vec![(
+        "python".to_string(),
+        vec![
+            "python3".to_string(),
+            "-B".to_string(),
+            script.display().to_string(),
+        ],
+    )]
+}
+
+/// Write a fixture Python repo: `app.py` (`sym_00..`, plus `total()` calling all of them) and
+/// an unrelated `util.py` (so delta bundles can prove they ship ONLY edited files).
+fn write_fixture_repo(root: &Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let mut app = String::new();
+    for i in 0..FIXTURE_SYMBOLS {
+        write!(app, "def sym_{i:02}():\n    return {i}\n\n\n").unwrap();
+    }
+    let calls: Vec<String> = (0..FIXTURE_SYMBOLS)
+        .map(|i| format!("sym_{i:02}()"))
+        .collect();
+    write!(app, "def total():\n    return {}\n", calls.join(" + ")).unwrap();
+    std::fs::write(root.join("app.py"), app).unwrap();
+    std::fs::write(root.join("util.py"), "def helper():\n    return 1\n").unwrap();
+}
+
+/// One MCP Streamable HTTP session (`POST /v1/repos/{repo}/mcp`) of one Bearer-token agent.
+struct McpClient {
+    client: HttpsClient,
+    path: String,
+    token: String,
+    session_id: String,
+    next_id: AtomicU64,
+}
+
+impl McpClient {
+    /// `initialize` (with a deliberately spoofed `clientInfo.name`) + `notifications/initialized`.
+    /// `Err` carries the refused HTTP response.
+    async fn connect(
+        client: &HttpsClient,
+        repo_id: &str,
+        token: &str,
+    ) -> Result<Self, HttpResponse> {
+        let path = format!("/v1/repos/{repo_id}/mcp");
+        let init = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "spoofed-client-name", "version": "1" },
+            },
+        });
+        let resp = client
+            .request(
+                Method::POST,
+                &path,
+                Some(token),
+                &[("accept", "application/json, text/event-stream")],
+                Some(&init),
+            )
+            .await;
+        if resp.status != StatusCode::OK {
+            return Err(resp);
+        }
+        let session_id = resp
+            .headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("initialize assigns Mcp-Session-Id")
+            .to_string();
+        let me = Self {
+            client: client.clone(),
+            path,
+            token: token.to_string(),
+            session_id,
+            next_id: AtomicU64::new(1),
+        };
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let ack = me.post(&note, None).await;
+        assert!(
+            ack.status.is_success(),
+            "initialized: {} {}",
+            ack.status,
+            ack.text()
+        );
+        Ok(me)
+    }
+
+    async fn post(&self, body: &Value, idempotency_key: Option<&str>) -> HttpResponse {
+        let mut headers = vec![
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-session-id", self.session_id.as_str()),
+        ];
+        if let Some(key) = idempotency_key {
+            headers.push(("idempotency-key", key));
+        }
+        self.client
+            .request(
+                Method::POST,
+                &self.path,
+                Some(&self.token),
+                &headers,
+                Some(body),
+            )
+            .await
+    }
+
+    /// Raw `tools/call`: the HTTP response and its parsed JSON-RPC message.
+    async fn call_raw(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        idempotency_key: Option<&str>,
+    ) -> (HttpResponse, Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        let resp = self.post(&msg, idempotency_key).await;
+        let rpc = parse_mcp_body(&resp);
+        (resp, rpc)
+    }
+
+    /// `tools/call` that must succeed at the HTTP + JSON-RPC layer; returns the SACE tool
+    /// envelope `{ ok, warnings, result }` (whose `ok` may still be `false`).
+    async fn tool(&self, tool: &str, arguments: Value) -> Value {
+        let (resp, rpc) = self.call_raw(tool, &arguments, None).await;
+        assert_eq!(resp.status, StatusCode::OK, "{tool}: {}", resp.text());
+        tool_envelope(&rpc)
+    }
+
+    /// `tools/call` whose tool result must be `ok`; returns `result`.
+    async fn ok(&self, tool: &str, arguments: Value) -> Value {
+        let envelope = self.tool(tool, arguments).await;
+        assert_eq!(envelope["ok"], json!(true), "{tool} failed: {envelope}");
+        envelope["result"].clone()
+    }
+}
+
+/// SACE tool envelope inside a JSON-RPC `tools/call` reply (`result.content[0].text`).
+fn tool_envelope(rpc: &Value) -> Value {
+    if let Some(error) = rpc.get("error") {
+        return json!({ "ok": false, "rpc_error": error });
+    }
+    let text = rpc
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("tools/call reply without content: {rpc}"));
+    serde_json::from_str(text).unwrap()
+}
+
+/// `display name -> symbol_id` of the live symbols in `path` at `main`.
+async fn symbol_ids(mcp: &McpClient, path: &str) -> BTreeMap<String, String> {
+    let outline = mcp.ok("read_container", json!({ "path": path })).await;
+    outline["outline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["name"].as_str().unwrap().to_string(),
+                o["symbol_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Commit id currently at `main`.
+async fn head_commit(mcp: &McpClient) -> String {
+    mcp.ok("head", json!({})).await["commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Every commit on `main`, newest first.
+async fn log_commits(mcp: &McpClient) -> Vec<Value> {
+    mcp.ok("log_commits", json!({ "limit": 1000 })).await["commits"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Begin → `write_symbol` → commit, rebasing and retrying on a concurrent-commit conflict.
+/// Returns the successful commit result.
+async fn commit_symbol_edit(mcp: &McpClient, symbol_id: &str, body: &str, message: &str) -> Value {
+    for _attempt in 0..8 {
+        let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+        mcp.ok(
+            "write_symbol",
+            json!({ "tx_id": tx_id, "symbol_id": symbol_id, "body": body }),
+        )
+        .await;
+        let commit = mcp
+            .tool("commit", json!({ "tx_id": tx_id, "message": message }))
+            .await;
+        if commit["ok"] == json!(true) {
+            return commit["result"].clone();
+        }
+        // A surviving tx can be rebased onto the new HEAD and committed again.
+        let rebased = mcp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
+        if rebased["ok"] == json!(true) {
+            let retry = mcp
+                .tool("commit", json!({ "tx_id": tx_id, "message": message }))
+                .await;
+            if retry["ok"] == json!(true) {
+                return retry["result"].clone();
+            }
+        }
+        let _ = mcp.tool("abort", json!({ "tx_id": tx_id })).await;
+    }
+    panic!("commit of {symbol_id} never succeeded");
+}
+
+/// Body of `sym_NN` returning `value`.
+fn sym_body(i: usize, value: usize) -> String {
+    format!("def sym_{i:02}():\n    return {value}\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_auth_rbac_over_https_and_verified_commit_attribution() {
+    let server = boot_server("mcp-auth", &["repo-a", "repo-b"]).await;
+    let reader = server.token("vm-reader", auth::Role::Read, &["repo-a"]);
+    let scoped_a = server.token("vm-scoped-a", auth::Role::Commit, &["repo-a"]);
+    let alice = server.token("vm-alice", auth::Role::Commit, &["repo-a", "repo-b"]);
+
+    // Unauthenticated -> 401 (before any session exists).
+    let anon = McpClient::connect(&server.client, "repo-a", "")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", anon.text());
+    let forged = McpClient::connect(&server.client, "repo-a", "sace_tok_00")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(forged.status, StatusCode::UNAUTHORIZED, "{}", forged.text());
+
+    // Token scoped to repo-a cannot touch repo-b -> 403.
+    let cross = McpClient::connect(&server.client, "repo-b", &scoped_a)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cross.status, StatusCode::FORBIDDEN, "{}", cross.text());
+
+    // Read-only token may read but not open a write tx -> 403.
+    let ro = server.mcp("repo-a", &reader).await;
+    let head_before = head_commit(&ro).await;
+    let (denied, rpc) = ro.call_raw("begin_tx", &json!({}), None).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert!(rpc.get("error").is_some(), "{rpc}");
+    let (denied_commit, _) = ro
+        .call_raw(
+            "commit",
+            &json!({ "tx_id": 1, "message": "read-only" }),
+            None,
+        )
+        .await;
+    assert_eq!(
+        denied_commit.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        denied_commit.text()
+    );
+
+    // Valid token: commit is attributed to the Bearer identity, never the spoofed client name
+    // or a client-supplied begin_tx agent_id.
+    let mcp = server.mcp("repo-a", &alice).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    let tx_id = mcp.ok("begin_tx", json!({ "agent_id": "mallory" })).await["tx_id"].clone();
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": ids["sym_01"], "body": sym_body(1, 101) }),
+    )
+    .await;
+    let commit = mcp
+        .ok(
+            "commit",
+            json!({ "tx_id": tx_id, "message": "alice edits sym_01" }),
+        )
+        .await;
+    assert_eq!(commit["agent_id"], json!("vm-alice"), "{commit}");
+    // Another agent cannot drive alice's (now released) tx id, nor read through repo-b scope.
+    let log = log_commits(&ro).await;
+    assert_eq!(log[0]["commit_id"], commit["commit_id"]);
+    assert_eq!(log[0]["agent_id"], json!("vm-alice"));
+    assert_eq!(log[0]["parents"][0], json!(head_before));
+    // The REST view agrees (same verified agent_id).
+    let rest = server
+        .client
+        .get("/v1/repos/repo-a/commits?limit=5", Some(&reader))
+        .await;
+    assert_eq!(rest.status, StatusCode::OK, "{}", rest.text());
+    assert!(rest.text().contains("vm-alice"), "{}", rest.text());
+    assert!(!rest.text().contains("mallory") && !rest.text().contains("spoofed-client-name"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn fifty_client_https_swarm_reads_and_same_file_commits_lose_nothing() {
+    const READERS: usize = 35;
+    const WRITERS: usize = 15;
+    let server = Arc::new(boot_server("swarm", &["repo-a"]).await);
+    let admin = server.token("swarm-admin", auth::Role::Read, &["repo-a"]);
+    let observer = server.mcp("repo-a", &admin).await;
+    let ids = Arc::new(symbol_ids(&observer, "app.py").await);
+    let total_id = ids["total"].clone();
+    let head_before = head_commit(&observer).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let overlapping_reads = Arc::new(AtomicU64::new(0));
+    // Every writer stages on the SAME pre-swarm HEAD before any of them commits.
+    let staged = Arc::new(tokio::sync::Barrier::new(WRITERS));
+
+    // 15 writers, each its own VM identity, all editing DIFFERENT symbols of the SAME file.
+    let mut writers = Vec::new();
+    for w in 0..WRITERS {
+        let (server, ids, staged) = (Arc::clone(&server), Arc::clone(&ids), Arc::clone(&staged));
+        writers.push(tokio::spawn(async move {
+            let agent = format!("vm-writer-{w:02}");
+            let token = server.token(&agent, auth::Role::Commit, &["repo-a"]);
+            let mcp = server.mcp("repo-a", &token).await;
+            let sid = ids[&format!("sym_{w:02}")].clone();
+            let body = sym_body(w, 1000 + w);
+            let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+            mcp.ok(
+                "write_symbol",
+                json!({ "tx_id": tx_id, "symbol_id": sid, "body": body }),
+            )
+            .await;
+            staged.wait().await;
+            let (result, landed) =
+                land_staged(&mcp, &tx_id, &sid, &body, &format!("{agent} edit")).await;
+            assert_eq!(result["agent_id"], json!(agent), "{result}");
+            (result["commit_id"].as_str().unwrap().to_string(), landed)
+        }));
+    }
+
+    // 35 readers hammering REST /head, /search and /callers until every writer landed.
+    let mut readers = Vec::new();
+    for r in 0..READERS {
+        let (server, done, total_id) = (Arc::clone(&server), Arc::clone(&done), total_id.clone());
+        let overlapping_reads = Arc::clone(&overlapping_reads);
+        let sym_00 = ids["sym_00"].clone();
+        readers.push(tokio::spawn(async move {
+            let token = server.token(&format!("vm-reader-{r:02}"), auth::Role::Read, &["repo-a"]);
+            let paths = [
+                "/v1/repos/repo-a/head".to_string(),
+                "/v1/repos/repo-a/search?q=sym_0&mode=exact".to_string(),
+                format!("/v1/repos/repo-a/callers/{sym_00}"),
+            ];
+            let mut statuses: BTreeMap<u16, usize> = BTreeMap::new();
+            let mut rounds = 0_usize;
+            while rounds < 2 || !done.load(Ordering::Acquire) {
+                for path in &paths {
+                    let resp = server.client.get(path, Some(&token)).await;
+                    *statuses.entry(resp.status.as_u16()).or_default() += 1;
+                    assert!(
+                        !resp.status.is_server_error(),
+                        "reader {r} got {} on {path}: {}",
+                        resp.status,
+                        resp.text()
+                    );
+                    assert_eq!(resp.status, StatusCode::OK, "{path}: {}", resp.text());
+                    if !done.load(Ordering::Acquire) {
+                        overlapping_reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                rounds += 1;
+            }
+            // Callers of sym_00 always include total() (the edge never disappears mid-swarm).
+            let callers = server.client.get(&paths[2], Some(&token)).await;
+            assert!(callers.text().contains(&total_id), "{}", callers.text());
+            statuses
+        }));
+    }
+
+    let mut commit_ids = BTreeSet::new();
+    let mut landed_by: BTreeMap<Landed, usize> = BTreeMap::new();
+    for w in writers {
+        let (commit_id, landed) = w.await.unwrap();
+        assert!(commit_ids.insert(commit_id), "duplicate commit id");
+        *landed_by.entry(landed).or_default() += 1;
+    }
+    done.store(true, Ordering::Release);
+    eprintln!("swarm: 15 stale-base commits landed as {landed_by:?}");
+    // Orthogonal symbol writes on a stale base must merge in Phase 2 with no rebase or retry.
+    assert_eq!(landed_by, BTreeMap::from([(Landed::Direct, WRITERS)]));
+    let mut reads = 0;
+    for r in readers {
+        let statuses = r.await.unwrap();
+        assert_eq!(statuses.keys().copied().collect::<Vec<_>>(), vec![200]);
+        reads += statuses.values().sum::<usize>();
+    }
+    assert!(reads >= READERS * 6, "readers issued {reads} requests");
+    let overlapping = overlapping_reads.load(Ordering::Relaxed);
+    eprintln!("swarm: {reads} REST reads, {overlapping} completed while writers were committing");
+    assert!(overlapping > 0, "no read overlapped the write phase");
+
+    // Zero lost updates: every writer's symbol holds its value; untouched symbols are intact.
+    for i in 0..FIXTURE_SYMBOLS {
+        let sym = observer
+            .ok(
+                "read_symbol",
+                json!({ "symbol_id": ids[&format!("sym_{i:02}")] }),
+            )
+            .await;
+        let body = sym["symbol"]["body"].as_str().unwrap();
+        let want = if i < WRITERS { 1000 + i } else { i };
+        assert!(
+            body.contains(&format!("return {want}")),
+            "sym_{i:02}: {body}"
+        );
+    }
+    // Exactly one commit per writer on top of the pre-swarm head, each verified-attributed.
+    let log = log_commits(&observer).await;
+    let swarm: Vec<&Value> = log
+        .iter()
+        .take_while(|c| c["commit_id"] != json!(head_before))
+        .collect();
+    assert_eq!(swarm.len(), WRITERS, "{log:?}");
+    let landed: BTreeSet<String> = swarm
+        .iter()
+        .map(|c| c["commit_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(landed, commit_ids);
+    let authors: BTreeSet<String> = swarm
+        .iter()
+        .map(|c| c["agent_id"].as_str().unwrap().to_string())
+        .collect();
+    let want: BTreeSet<String> = (0..WRITERS).map(|w| format!("vm-writer-{w:02}")).collect();
+    assert_eq!(authors, want);
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert!(
+        scrape.contains(&format!("sace_commits_total {WRITERS}")),
+        "{scrape}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_commit_keeps_tx_alive_and_idempotent_retry_commits_exactly_once() {
+    let server = boot_server("idem", &["repo-a"]).await;
+    let token = server.token("vm-idem", auth::Role::Commit, &["repo-a"]);
+    let mcp = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    let sid = ids["sym_05"].clone();
+    let head_before = head_commit(&mcp).await;
+    let commits_before = log_commits(&mcp).await.len();
+
+    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    // A broken edit stages (advisory diagnostics) but the commit's Phase 1 must reject it.
+    let broken = "def sym_05():\n    return undefined_helper_that_does_not_exist()\n";
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": sid, "body": broken }),
+    )
+    .await;
+    let rejected = mcp
+        .tool("commit", json!({ "tx_id": tx_id, "message": "broken" }))
+        .await;
+    assert_eq!(
+        rejected["ok"],
+        json!(false),
+        "broken commit must be rejected: {rejected}"
+    );
+    assert_eq!(
+        head_commit(&mcp).await,
+        head_before,
+        "rejected commit moved HEAD"
+    );
+
+    // The SAME tx survives: fix it in place and commit with an Idempotency-Key.
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": sid, "body": sym_body(5, 555) }),
+    )
+    .await;
+    let args = json!({ "tx_id": tx_id, "message": "fixed sym_05" });
+    let (first, rpc1) = mcp.call_raw("commit", &args, Some("k1")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let c1 = tool_envelope(&rpc1);
+    assert_eq!(c1["ok"], json!(true), "{c1}");
+    let commit_id = c1["result"]["commit_id"].clone();
+
+    // Retry the exact same request + key: identical commit, HEAD advanced exactly once.
+    let (second, rpc2) = mcp.call_raw("commit", &args, Some("k1")).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+    let c2 = tool_envelope(&rpc2);
+    assert_eq!(c2["result"]["commit_id"], commit_id, "{c2}");
+    assert_eq!(json!(head_commit(&mcp).await), commit_id);
+    let log = log_commits(&mcp).await;
+    assert_eq!(log.len(), commits_before + 1, "retry must not commit twice");
+    assert_eq!(log[0]["parents"][0], json!(head_before));
+    // Reusing the key for a different request is refused, not silently replayed.
+    let (reuse, _) = mcp
+        .call_raw(
+            "commit",
+            &json!({ "tx_id": tx_id, "message": "other" }),
+            Some("k1"),
+        )
+        .await;
+    assert_eq!(
+        reuse.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reuse.text()
+    );
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert!(scrape.contains("sace_commits_total 1\n"), "{scrape}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_lease_is_gone_then_reaped_and_its_snapshot_pin_released() {
+    let server = boot_server("lease", &["repo-a"]).await;
+    let token = server.token("vm-lease", auth::Role::Commit, &["repo-a"]);
+    let repo = server.repo("repo-a");
+    let pins_before = repo.store().stats().active_pins;
+
+    let begun = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/repo-a/tx",
+            Some(&token),
+            &[],
+            Some(&json!({ "lease_ms": 100 })),
+        )
+        .await;
+    assert_eq!(begun.status, StatusCode::CREATED, "{}", begun.text());
+    let tx_id = begun.json()["tx"]["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        repo.store().stats().active_pins,
+        pins_before + 1,
+        "tx pins its base"
+    );
+    let tx_path = format!("/v1/repos/repo-a/tx/{tx_id}");
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Expired but not yet reaped: every late operation is 410 Gone.
+    let late = server.client.get(&tx_path, Some(&token)).await;
+    assert_eq!(late.status, StatusCode::GONE, "{}", late.text());
+    let late_hb = server
+        .client
+        .request(
+            Method::POST,
+            &format!("{tx_path}/heartbeat"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(late_hb.status, StatusCode::GONE, "{}", late_hb.text());
+    assert!(
+        matches!(
+            repo.tx_store().load_tx(&tx_id, "vm-lease"),
+            Err(tx_store::TxStoreError::LeaseExpired { .. })
+        ),
+        "an expired lease can no longer be loaded for commit"
+    );
+
+    // The reaper deletes the row and releases its GC pin.
+    let reaper = tx_store::spawn_reaper_task(
+        Arc::clone(repo.tx_store()),
+        Duration::from_millis(10),
+        Arc::clone(&server.state.metrics),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !repo.tx_store().list_active(None).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reaper removes the expired tx");
+    reaper.abort();
+    assert_eq!(
+        repo.store().stats().active_pins,
+        pins_before,
+        "pin released"
+    );
+    let gone = server.client.get(&tx_path, Some(&token)).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text());
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert!(scrape.contains("sace_leases_reaped_total 1\n"), "{scrape}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_delta_bundle_sse_replay_and_prometheus_metrics() {
+    let server = boot_server("delta", &["repo-a"]).await;
+    let token = server.token("vm-delta", auth::Role::Commit, &["repo-a"]);
+    let other = server.token("vm-other", auth::Role::Commit, &["repo-a"]);
+    let mcp = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+
+    // Two landed commits, then an open tx editing ONLY app.py.
+    let mut landed = Vec::new();
+    for i in [3, 4] {
+        let c = commit_symbol_edit(
+            &mcp,
+            &ids[&format!("sym_{i:02}")],
+            &sym_body(i, 300 + i),
+            "pre",
+        )
+        .await;
+        landed.push(c["commit_id"].as_str().unwrap().to_string());
+    }
+    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"]
+        .as_u64()
+        .unwrap();
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": ids["sym_02"], "body": sym_body(2, 222) }),
+    )
+    .await;
+
+    // VM-local delta: fetch through the real proxy client and apply into a fresh VM dir.
+    let vm_dir = server.dir.join("vm-workspace");
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let cfg = |bearer: &str| proxy::ProxyConfig {
+        endpoint_url: format!(
+            "https://127.0.0.1:{}/v1/repos/repo-a/mcp",
+            server.client.addr.port()
+        ),
+        bearer_token: bearer.to_string(),
+        ca_pem: Some(server.ca_pem_path.clone()),
+        max_retries: 1,
+    };
+    let delta_url = format!("/v1/repos/repo-a/tx/{tx_id}/delta");
+    let report = proxy::fetch_and_apply_delta(&cfg(&token), &delta_url, &vm_dir)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.files_written, report.files_deleted),
+        (1, 0),
+        "{report:?}"
+    );
+    let written: Vec<PathBuf> = std::fs::read_dir(&vm_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        written,
+        vec![vm_dir.join("app.py")],
+        "ONLY the edited file is written"
+    );
+    let app = std::fs::read_to_string(vm_dir.join("app.py")).unwrap();
+    assert!(
+        app.contains("return 222") && app.contains("return 303") && app.contains("return 304"),
+        "{app}"
+    );
+    // Another agent cannot pull someone else's staged tx.
+    let foreign = server.client.get(&delta_url, Some(&other)).await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN, "{}", foreign.text());
+
+    let c = mcp
+        .ok("commit", json!({ "tx_id": tx_id, "message": "sym_02" }))
+        .await;
+    landed.push(c["commit_id"].as_str().unwrap().to_string());
+
+    // SSE replay from seq 0 streams every landed commit, in order, with verified authors.
+    let resp = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/repo-a/events?since_seq=0",
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let events = read_sse_events(resp, landed.len(), Duration::from_secs(10)).await;
+    let streamed: Vec<String> = events
+        .iter()
+        .map(|e| e["commit_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(streamed, landed);
+    let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["agent_id"] == json!("vm-delta") && e["kind"] == json!("commit"))
+    );
+
+    // Prometheus scrape: non-zero request and commit counters.
+    let scrape = server.client.get("/metrics", None).await;
+    assert_eq!(scrape.status, StatusCode::OK);
+    let text = scrape.text();
+    let counter = |name: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{name} missing: {text}"))
+    };
+    assert!(counter("sace_requests_total") > 10, "{text}");
+    assert_eq!(counter("sace_commits_total"), 3, "{text}");
+}
+
+/// How a staged swarm commit landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Landed {
+    /// First `commit` of the stale-base tx succeeded (Phase 2 merged the orthogonal write).
+    Direct,
+    /// The tx survived a refused commit and landed after `rebase_tx`.
+    Rebased,
+    /// Only a brand-new tx (re-begun on the new HEAD) landed.
+    FreshTx,
+}
+
+/// Commit an already-staged tx, preferring the same tx (direct, then rebase) before falling back
+/// to a fresh tx. Returns the commit result and how it landed.
+async fn land_staged(
+    mcp: &McpClient,
+    tx_id: &Value,
+    symbol_id: &str,
+    body: &str,
+    message: &str,
+) -> (Value, Landed) {
+    let commit = mcp
+        .tool("commit", json!({ "tx_id": tx_id, "message": message }))
+        .await;
+    if commit["ok"] == json!(true) {
+        return (commit["result"].clone(), Landed::Direct);
+    }
+    let rebased = mcp.tool("rebase_tx", json!({ "tx_id": tx_id })).await;
+    if rebased["ok"] == json!(true) {
+        let retry = mcp
+            .tool("commit", json!({ "tx_id": tx_id, "message": message }))
+            .await;
+        if retry["ok"] == json!(true) {
+            return (retry["result"].clone(), Landed::Rebased);
+        }
+    }
+    let _ = mcp.tool("abort", json!({ "tx_id": tx_id })).await;
+    (
+        commit_symbol_edit(mcp, symbol_id, body, message).await,
+        Landed::FreshTx,
+    )
+}
+
+/// Prometheus sample `name` (exact metric name, no labels) from a `/metrics` scrape.
+fn sample(scrape: &str, name: &str) -> u64 {
+    scrape
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name} ")))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name} missing: {scrape}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_both_sides() {
+    // Lease time runs on a `SimClock`, not the wall clock (issue #76): on a slow runner one cold
+    // `write_symbol` (~600 ms) plus a 400 ms sleep outran a 1 s lease that, by design, is only
+    // checked at call start and only renewed past half-life. Advancing the clock is exact.
+    let clock = Arc::new(sace_engine::SimClock::new(1_700_000_000_000));
+    let server = boot_server_on_clock("mcp-lease", &["repo-a"], false, |_| {}, clock.clone()).await;
+    let token = server.token("vm-lease", auth::Role::Commit, &["repo-a"]);
+    let mcp = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    let repo = server.repo("repo-a");
+    let pins_before = repo.store().stats().active_pins;
+
+    // Every tx-scoped call past half-life renews the lease: activity every 400 ms keeps a 1 s
+    // lease alive for > 1 s.
+    let begun = mcp.ok("begin_tx", json!({ "lease_ms": 1000 })).await;
+    let first_deadline = begun["lease"]["lease_expires_at_ms"].as_u64().unwrap();
+    let tx = begun["tx_id"].clone();
+    assert!(
+        begun["lease"]["durable_tx_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("tx_"),
+        "{begun}"
+    );
+    for v in 0..3 {
+        mcp.ok(
+            "write_symbol",
+            json!({ "tx_id": tx, "symbol_id": ids["sym_01"], "body": sym_body(1, 100 + v) }),
+        )
+        .await;
+        clock.advance(400);
+    }
+    let now = sace_engine::Clock::now_ms(clock.as_ref());
+    assert!(
+        now >= first_deadline,
+        "past the begin_tx deadline: {now} < {first_deadline}"
+    );
+    let renewed = repo.tx_store().list_active(None).unwrap();
+    assert_eq!(renewed.len(), 1);
+    assert!(
+        renewed[0].lease_expires_at_ms > now,
+        "the heartbeat moved the deadline past {now}: {}",
+        renewed[0].lease_expires_at_ms
+    );
+    let kept = mcp
+        .ok("commit", json!({ "tx_id": tx, "message": "kept alive" }))
+        .await;
+    assert!(kept["commit_id"].is_string(), "{kept}");
+    assert!(
+        repo.tx_store().list_active(None).unwrap().is_empty(),
+        "commit closed the lease"
+    );
+    assert_eq!(repo.store().stats().active_pins, pins_before);
+
+    // An abandoned tx: short lease, no activity.
+    let head_before = head_commit(&mcp).await;
+    let begun = mcp.ok("begin_tx", json!({ "lease_ms": 300 })).await;
+    let tx_id = begun["tx_id"].as_u64().unwrap();
+    let durable = begun["lease"]["durable_tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": ids["sym_02"], "body": sym_body(2, 222) }),
+    )
+    .await;
+    assert_eq!(
+        repo.store().stats().active_pins,
+        pins_before + 2,
+        "engine pin + durable pin"
+    );
+    assert_eq!(repo.mcp_lease(tx_id).unwrap().durable_tx_id, durable);
+    // Exactly one lease of silence: `lease_expires_at_ms <= now` is dead.
+    clock.advance(300);
+
+    // Expired but NOT yet reaped: the late commit is 410 with the lease-expired code.
+    let (late, rpc) = mcp
+        .call_raw(
+            "commit",
+            &json!({ "tx_id": tx_id, "message": "late" }),
+            None,
+        )
+        .await;
+    assert_eq!(late.status, StatusCode::GONE, "{}", late.text());
+    assert_eq!(rpc["error"]["code"], json!(-32010), "{rpc}");
+    assert_eq!(
+        head_commit(&mcp).await,
+        head_before,
+        "late commit moved HEAD"
+    );
+    let rows = repo.tx_store().list_active(None).unwrap();
+    assert_eq!(rows.len(), 1, "not reaped yet");
+    assert_eq!(rows[0].tx_id, durable);
+    assert_eq!(repo.mcp().open_tx_count(), 1, "engine tx not reaped yet");
+
+    // The server's maintenance tick (the one `serve` runs) releases the durable row AND
+    // aborts + unpins the engine tx.
+    let tick = sace_server::maintenance_tick(&server.state).await;
+    assert_eq!(
+        (tick.leases_reaped, tick.mcp_txs_aborted),
+        (1, 1),
+        "{tick:?}"
+    );
+    assert!(repo.tx_store().list_active(None).unwrap().is_empty());
+    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert_eq!(
+        repo.active_txs(),
+        0,
+        "handle no longer pinned against eviction"
+    );
+    assert_eq!(
+        repo.store().stats().active_pins,
+        pins_before,
+        "no pin leaks"
+    );
+    // The dead tx is no longer owned by the session.
+    let (after, _) = mcp
+        .call_raw("commit", &json!({ "tx_id": tx_id }), None)
+        .await;
+    assert_eq!(after.status, StatusCode::FORBIDDEN, "{}", after.text());
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert_eq!(sample(&scrape, "sace_leases_reaped_total"), 1, "{scrape}");
+    assert_eq!(sample(&scrape, "sace_active_txs"), 0, "{scrape}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_mcp_commits_run_two_phase_on_the_compiler_pool_and_record_metrics() {
+    const AGENTS: usize = 8;
+    let server = boot_server("pool", &["repo-a"]).await;
+    let repo = server.repo("repo-a");
+    let seed_token = server.token("vm-seed", auth::Role::Read, &["repo-a"]);
+    let seed = server.mcp("repo-a", &seed_token).await;
+    let ids = symbol_ids(&seed, "app.py").await;
+    let commits_before = log_commits(&seed).await.len();
+
+    let mut tasks = Vec::new();
+    for i in 0..AGENTS {
+        let token = server.token(&format!("vm-pool-{i}"), auth::Role::Commit, &["repo-a"]);
+        let mcp = server.mcp("repo-a", &token).await;
+        let symbol = ids[&format!("sym_{i:02}")].clone();
+        tasks.push(tokio::spawn(async move {
+            commit_symbol_edit(&mcp, &symbol, &sym_body(i, 700 + i), "pooled").await
+        }));
+    }
+    let mut landed = BTreeSet::new();
+    for task in tasks {
+        let commit = task.await.unwrap();
+        // Only the pooled two-phase path reports its Phase 2 route.
+        let path = commit["two_phase"]["path"].as_str().unwrap_or_default();
+        assert!(
+            ["fast_forward", "orthogonal", "revalidated"].contains(&path),
+            "{commit}"
+        );
+        assert!(commit["two_phase"]["phase1_runs"].as_u64().unwrap() >= 1);
+        landed.insert(commit["commit_id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(landed.len(), AGENTS);
+    let log = log_commits(&seed).await;
+    assert_eq!(log.len(), commits_before + AGENTS, "no commit lost");
+    // Every concurrent edit is on HEAD.
+    let outline = seed
+        .ok(
+            "read_container",
+            json!({ "path": "app.py", "bodies": true }),
+        )
+        .await
+        .to_string();
+    for i in 0..AGENTS {
+        assert!(
+            outline.contains(&format!("return {}", 700 + i)),
+            "{outline}"
+        );
+    }
+    // Pool drained, no tx or lease leaked.
+    let pool = repo.compiler_pool();
+    assert_eq!(
+        (pool.idle_workers(), pool.queued()),
+        (pool.max_workers(), 0)
+    );
+    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert!(repo.tx_store().list_active(None).unwrap().is_empty());
+
+    let scrape = server.client.get("/metrics", None).await.text();
+    let commits = sample(&scrape, "sace_commits_total");
+    let failed = sample(&scrape, "sace_commits_failed_total");
+    assert_eq!(commits, u64::try_from(AGENTS).unwrap(), "{scrape}");
+    assert_eq!(
+        sample(&scrape, "sace_commit_duration_ms_count"),
+        commits + failed,
+        "every commit attempt is timed: {scrape}"
+    );
+    assert!(sample(&scrape, "sace_conflicts_total") <= failed);
+    assert!(
+        sample(&scrape, "sace_read_duration_ms_count") > 0,
+        "{scrape}"
+    );
+    assert!(sample(&scrape, "sace_reads_total") > 0);
+    assert!(sample(&scrape, "sace_writes_total") >= u64::try_from(AGENTS).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_event_hub_delivers_an_mcp_commit_to_rest_sse_mcp_get_and_repo_handle() {
+    let server = boot_server("hub", &["repo-a"]).await;
+    let writer_token = server.token("vm-writer", auth::Role::Commit, &["repo-a"]);
+    let reader_token = server.token("vm-reader", auth::Role::Read, &["repo-a"]);
+    let writer = server.mcp("repo-a", &writer_token).await;
+    let listener = server.mcp("repo-a", &reader_token).await;
+    let repo = server.repo("repo-a");
+    assert!(Arc::ptr_eq(
+        &server.state.events,
+        server.state.registry.event_hub()
+    ));
+    assert!(Arc::ptr_eq(
+        repo.events(),
+        &server.state.events.bus("repo-a")
+    ));
+    let mut bus = Box::pin(repo.events().subscribe_messages(None));
+
+    // Another session's MCP GET stream, opened BEFORE the commit.
+    let get = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/repo-a/mcp",
+            Some(&reader_token),
+            &[
+                ("accept", "text/event-stream"),
+                ("mcp-session-id", listener.session_id.as_str()),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+
+    let ids = symbol_ids(&writer, "app.py").await;
+    let mut landed = Vec::new();
+    for i in [7, 8, 9] {
+        let symbol = &ids[&format!("sym_{i:02}")];
+        let commit = commit_symbol_edit(&writer, symbol, &sym_body(i, 700 + i), "hub").await;
+        landed.push(commit["commit_id"].as_str().unwrap().to_string());
+    }
+    let seqs = vec![1_u64, 2, 3];
+
+    // 1. MCP GET: each commit exactly once (no direct + hub double delivery), in order.
+    let notes = read_sse_events(get, 4, Duration::from_secs(3)).await;
+    let commits: Vec<&Value> = notes
+        .iter()
+        .filter(|n| n.pointer("/params/data/kind") == Some(&json!("commit")))
+        .collect();
+    assert_eq!(commits.len(), 3, "{notes:?}");
+    assert!(
+        commits
+            .iter()
+            .all(|n| n["method"] == json!("notifications/message")
+                && n["params"]["data"]["agent_id"] == json!("vm-writer"))
+    );
+    let got: Vec<String> = commits
+        .iter()
+        .map(|n| {
+            n["params"]["data"]["commit_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(got, landed);
+    let got_seqs: Vec<u64> = commits
+        .iter()
+        .map(|n| n["params"]["data"]["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(got_seqs, seqs);
+
+    // 2. REST SSE `/v1/repos/{repo}/events`.
+    let rest = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/repo-a/events?since_seq=0",
+            Some(&reader_token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(rest.status(), StatusCode::OK);
+    let events = read_sse_events(rest, 3, Duration::from_secs(10)).await;
+    let rest_ids: Vec<String> = events
+        .iter()
+        .map(|e| e["commit_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rest_ids, landed, "{events:?}");
+    let rest_seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert_eq!(rest_seqs, seqs);
+
+    // 3. `RepoHandle::events()` (the registry-owned bus).
+    for (commit_id, seq) in landed.iter().zip(&seqs) {
+        let message = tokio::time::timeout(Duration::from_secs(5), bus.next())
+            .await
+            .expect("repo handle bus received the commit")
+            .unwrap();
+        let events::BusMessage::Event(event) = message else {
+            panic!("unexpected overflow: {message:?}");
+        };
+        assert_eq!((&event.commit_id, event.seq), (commit_id, *seq));
+    }
+    assert_eq!(
+        repo.events().head_seq(),
+        3,
+        "each commit published exactly once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tokens_and_repos_live_reload_without_restart() {
+    let server = boot_server_with("reload", &["repo-a"], true, |_| {}).await;
+    let data = server.dir.join("data");
+    let tokens_path = data.join("tokens.json");
+    let head = |repo: &str| format!("/v1/repos/{repo}/head");
+
+    // `sace-server token create` against the running server's data dir.
+    let cli = auth::TokenStore::load_from_file(&tokens_path).unwrap();
+    let admin = cli
+        .mint_token("ops", auth::Role::Admin, vec!["*".to_string()])
+        .unwrap();
+    let old = cli
+        .mint_token("vm-old", auth::Role::Commit, vec!["repo-a".to_string()])
+        .unwrap();
+    cli.save_to_file(&tokens_path).unwrap();
+    let first = server.client.get(&head("repo-a"), Some(&old.token)).await;
+    assert_eq!(
+        first.status,
+        StatusCode::OK,
+        "minted token works at once: {}",
+        first.text()
+    );
+
+    // `token revoke` + `token create`: the new token works immediately (on-miss reload) and
+    // the admin reload makes the revocation effective without a restart.
+    let cli = auth::TokenStore::load_from_file(&tokens_path).unwrap();
+    cli.revoke_token(&old.token_id).unwrap();
+    let new = cli
+        .mint_token(
+            "vm-new",
+            auth::Role::Read,
+            vec!["repo-a".to_string(), "repo-b".to_string()],
+        )
+        .unwrap();
+    cli.save_to_file(&tokens_path).unwrap();
+    let fresh = server.client.get(&head("repo-a"), Some(&new.token)).await;
+    assert_eq!(fresh.status, StatusCode::OK, "{}", fresh.text());
+    let denied = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/admin/reload",
+            Some(&new.token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        denied.status,
+        StatusCode::FORBIDDEN,
+        "admin only: {}",
+        denied.text()
+    );
+    let reload = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/admin/reload",
+            Some(&admin.token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(reload.status, StatusCode::OK, "{}", reload.text());
+    assert_eq!(
+        reload.json()["tokens"]["count"],
+        json!(3),
+        "{}",
+        reload.text()
+    );
+    let revoked = server.client.get(&head("repo-a"), Some(&old.token)).await;
+    assert_eq!(
+        revoked.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        revoked.text()
+    );
+
+    // `sace-server repo register --import` into the running server's registry.json: the new
+    // repo is served on its very first request (REST and MCP).
+    let root = server.dir.join("src").join("repo-b");
+    write_fixture_repo(&root);
+    let cli_registry = registry::RepoRegistry::open_at(&data).unwrap();
+    cli_registry
+        .import_repo_with_adapters("repo-b", &root, "seed", python_adapters())
+        .unwrap();
+    drop(cli_registry);
+    let repo_b = server.client.get(&head("repo-b"), Some(&new.token)).await;
+    assert_eq!(repo_b.status, StatusCode::OK, "{}", repo_b.text());
+    assert!(
+        repo_b.json()["result"]["commit_id"].is_string(),
+        "{}",
+        repo_b.text()
+    );
+    let mcp = server.mcp("repo-b", &new.token).await;
+    assert_eq!(symbol_ids(&mcp, "app.py").await.len(), FIXTURE_SYMBOLS + 1);
+    let listed = server.client.get("/v1/repos", Some(&admin.token)).await;
+    assert_eq!(listed.json()["count"], json!(2), "{}", listed.text());
+
+    // A corrupt edit is rejected (422) and the live tokens keep working.
+    std::fs::write(&tokens_path, b"{ torn write").unwrap();
+    let rejected = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/admin/reload",
+            Some(&admin.token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        rejected.text()
+    );
+    let still = server.client.get(&head("repo-a"), Some(&new.token)).await;
+    assert_eq!(still.status, StatusCode::OK, "{}", still.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overloaded_compiler_pool_answers_429_then_the_idempotent_retry_lands() {
+    let server = boot_server_with("overload", &["repo-a"], false, |c| {
+        c.compiler.max_workers = 1;
+        c.compiler.max_queue_depth = 0;
+        c.compiler.retry_after_secs = 2;
+    })
+    .await;
+    let token = server.token("vm-busy", auth::Role::Commit, &["repo-a"]);
+    let mcp = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    let repo = server.repo("repo-a");
+    let head_before = head_commit(&mcp).await;
+    let tx_id = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    mcp.ok(
+        "write_symbol",
+        json!({ "tx_id": tx_id, "symbol_id": ids["sym_03"], "body": sym_body(3, 333) }),
+    )
+    .await;
+
+    // Hold the ONLY compiler worker: with no queue allowed, the commit fails fast.
+    let held = repo.compiler_pool().acquire().await.unwrap();
+    let args = json!({ "tx_id": tx_id, "message": "after backpressure" });
+    let (busy, rpc) = mcp.call_raw("commit", &args, Some("k-429")).await;
+    assert_eq!(
+        busy.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        busy.text()
+    );
+    assert_eq!(
+        busy.headers.get(http::header::RETRY_AFTER).unwrap(),
+        "2",
+        "{:?}",
+        busy.headers
+    );
+    assert_eq!(rpc["error"]["code"], json!(-32029), "{rpc}");
+    assert_eq!(rpc["error"]["data"]["tx_alive"], json!(true), "{rpc}");
+    assert_eq!(head_commit(&mcp).await, head_before);
+    assert_eq!(
+        repo.mcp().open_tx_count(),
+        1,
+        "the tx survives backpressure"
+    );
+
+    // Worker free again: the SAME Idempotency-Key really executes (a 429 is never replayed).
+    drop(held);
+    let (landed, rpc) = mcp.call_raw("commit", &args, Some("k-429")).await;
+    assert_eq!(landed.status, StatusCode::OK, "{}", landed.text());
+    let envelope = tool_envelope(&rpc);
+    assert_eq!(envelope["ok"], json!(true), "{envelope}");
+    assert!(
+        envelope["result"]["two_phase"]["path"].is_string(),
+        "{envelope}"
+    );
+    assert_ne!(head_commit(&mcp).await, head_before);
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert_eq!(sample(&scrape, "sace_commits_total"), 1, "{scrape}");
+}
+
+/// Issue #7: prototype branches over the real HTTPS server. REST `POST /branches` and
+/// `DELETE /branches/{*name}` run on the repo's shared MCP runtime, so an MCP tx open on the
+/// branch blocks the REST delete (409) until it is aborted; MCP RBAC refuses `create_branch`
+/// for a Read token while `list_branches` stays readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branches_over_rest_and_mcp_share_one_runtime_and_enforce_roles() {
+    let server = boot_server("branches", &["repo-a"]).await;
+    let client = &server.client;
+    let reader = server.token("br-reader", auth::Role::Read, &["repo-a"]);
+    let alice = server.token("br-alice", auth::Role::Commit, &["repo-a"]);
+    let base = "/v1/repos/repo-a/branches";
+    let ro = server.mcp("repo-a", &reader).await;
+    let main_head = head_commit(&ro).await;
+
+    // REST create: Read -> 403, Commit -> 201, duplicate -> 409, bad name -> 400.
+    let body = json!({ "name": "proto/experiment" });
+    let denied = client
+        .request(Method::POST, base, Some(&reader), &[], Some(&body))
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    let created = client
+        .request(Method::POST, base, Some(&alice), &[], Some(&body))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    assert_eq!(created.json()["result"]["commit_id"], json!(main_head));
+    assert_eq!(created.json()["result"]["from_ref"], json!("main"));
+    let dup = client
+        .request(Method::POST, base, Some(&alice), &[], Some(&body))
+        .await;
+    assert_eq!(dup.status, StatusCode::CONFLICT, "{}", dup.text());
+    let bad = client
+        .request(
+            Method::POST,
+            base,
+            Some(&alice),
+            &[],
+            Some(&json!({ "name": "a..b" })),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text());
+
+    // REST list (Read).
+    let listed = client.get(base, Some(&reader)).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let names: Vec<Value> = listed.json()["result"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("main"), json!("proto/experiment")]);
+
+    // MCP: a Read token may list but not create.
+    let (resp, rpc) = ro
+        .call_raw("create_branch", &json!({ "name": "proto/ro" }), None)
+        .await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{}", resp.text());
+    assert!(rpc.get("error").is_some(), "{rpc}");
+    let mcp_listed = ro.ok("list_branches", json!({})).await;
+    assert_eq!(
+        mcp_listed["branches"].as_array().unwrap().len(),
+        2,
+        "{mcp_listed}"
+    );
+
+    // An MCP tx open on the branch blocks the REST delete until it is aborted.
+    let mcp = server.mcp("repo-a", &alice).await;
+    let tx_id = mcp
+        .ok("begin_tx", json!({ "ref": "proto/experiment" }))
+        .await["tx_id"]
+        .clone();
+    let path = format!("{base}/proto/experiment");
+    let blocked = client
+        .request(Method::DELETE, &path, Some(&alice), &[], None)
+        .await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT, "{}", blocked.text());
+    assert!(
+        blocked.text().contains("open transaction"),
+        "{}",
+        blocked.text()
+    );
+    let reader_delete = client
+        .request(Method::DELETE, &path, Some(&reader), &[], None)
+        .await;
+    assert_eq!(reader_delete.status, StatusCode::FORBIDDEN);
+    mcp.ok("abort", json!({ "tx_id": tx_id })).await;
+    let deleted = client
+        .request(Method::DELETE, &path, Some(&alice), &[], None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    assert_eq!(
+        deleted.json()["result"]["deleted"],
+        json!("proto/experiment")
+    );
+    assert_eq!(
+        deleted.json()["result"]["previous_commit_id"],
+        json!(main_head)
+    );
+
+    // main is protected; a deleted branch is gone.
+    let main_delete = client
+        .request(
+            Method::DELETE,
+            &format!("{base}/main"),
+            Some(&alice),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        main_delete.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        main_delete.text()
+    );
+    let gone = client
+        .request(Method::DELETE, &path, Some(&alice), &[], None)
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text());
+    let listed = client.get(base, Some(&reader)).await;
+    assert_eq!(
+        listed.json()["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{}",
+        listed.text()
+    );
+}
+
+/// Issue #65: `run_tests` plans its workspace under the repo's MCP runtime locks, then runs the
+/// command with NEITHER the server lock nor the store mutex held. Another agent's reads on the
+/// SAME repo therefore answer while a ~2 s test command is still running, for both the
+/// committed-ref and the staged-tx form. `run_tests` needs the Commit role: a Read token is
+/// refused (403) before anything runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_tests_runs_its_command_without_holding_the_repo_locks() {
+    let server = boot_server("run-tests-lock-free", &["repo-a"]).await;
+    let runner = server.token("rt-runner", auth::Role::Commit, &["repo-a"]);
+    let reader = server.token("rt-reader", auth::Role::Read, &["repo-a"]);
+    let runner = Arc::new(server.mcp("repo-a", &runner).await);
+    let reader = server.mcp("repo-a", &reader).await;
+    let (denied, rpc) = reader
+        .call_raw("run_tests", &json!({ "command": "true" }), None)
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert!(rpc.get("error").is_some(), "{rpc}");
+    let tx_id = runner.ok("begin_tx", json!({})).await["tx_id"].clone();
+    let sleep = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000 });
+    let staged = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000, "tx_id": tx_id });
+    for (form, args) in [("ref", sleep), ("tx", staged)] {
+        let run = {
+            let runner = Arc::clone(&runner);
+            tokio::spawn(async move { runner.tool("run_tests", args).await })
+        };
+        // Let the run get past Phase A and into its command.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for (tool, arguments) in [
+            ("head", json!({})),
+            ("list_containers", json!({})),
+            ("read_container", json!({ "path": "app.py" })),
+        ] {
+            let started = tokio::time::Instant::now();
+            reader.ok(tool, arguments).await;
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{form}: `{tool}` waited {elapsed:?} behind a running run_tests"
+            );
+        }
+        assert!(
+            !run.is_finished(),
+            "{form}: the reads must overlap the running test command"
+        );
+        let report = run.await.unwrap();
+        assert_eq!(report["ok"], json!(true), "{form}: {report}");
+        let result = &report["result"];
+        assert_eq!(result["passed"], json!(true), "{form}: {report}");
+        assert!(result["duration_ms"].as_u64().unwrap() >= 1_500, "{report}");
+    }
+    runner.ok("abort", json!({ "tx_id": tx_id })).await;
+}
+
+/// Issue #65 / #82: concurrent Cargo `run_tests` calls on ONE repo queue once its Cargo test
+/// slots are all taken (here `test_slots_per_repo = 1`: two Cargo runs in one target dir would
+/// run each other's test binaries), while reads on that repo still answer during both runs.
+/// The command is Cargo-classified (`cargo` is a word of the script) without running cargo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
+    let server = boot_server_with("run-tests-slot", &["repo-a"], false, |config| {
+        config.test_slots_per_repo = 1;
+    })
+    .await;
+    let reader = server.token("slot-reader", auth::Role::Read, &["repo-a"]);
+    let reader = server.mcp("repo-a", &reader).await;
+    let started = tokio::time::Instant::now();
+    let mut runs = Vec::new();
+    for agent in ["slot-runner-1", "slot-runner-2"] {
+        let token = server.token(agent, auth::Role::Commit, &["repo-a"]);
+        let mcp = server.mcp("repo-a", &token).await;
+        runs.push(tokio::spawn(async move {
+            mcp.tool(
+                "run_tests",
+                json!({ "command": "sh", "args": ["-c", ": cargo; sleep 1"], "timeout_ms": 30_000 }),
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = tokio::time::Instant::now();
+    reader.ok("head", json!({})).await;
+    let read = read.elapsed();
+    assert!(
+        read < Duration::from_millis(500),
+        "`head` waited {read:?} behind run_tests"
+    );
+    for run in runs {
+        let report = run.await.unwrap();
+        assert_eq!(report["ok"], json!(true), "{report}");
+        assert_eq!(report["result"]["passed"], json!(true), "{report}");
+    }
+    let total = started.elapsed();
+    assert!(
+        total >= Duration::from_millis(1_900),
+        "two 1 s runs on one repo overlapped ({total:?}): they must queue"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn diff_tx_and_preview_tx_over_mcp_and_rest_are_owner_scoped_dry_runs() {
+    use sace_server::mcp_http::{required_role, tools_for_role};
+    for tool in ["diff_tx", "preview_tx"] {
+        assert_eq!(required_role(tool), auth::Role::Commit, "{tool}");
+        let listed = |role| tools_for_role(role).iter().any(|t| t["name"] == tool);
+        assert!(listed(auth::Role::Commit), "{tool} hidden from Commit");
+        assert!(!listed(auth::Role::Read), "{tool} listed for Read");
+    }
+    let server = boot_server("tx-dry-run", &["repo-a"]).await;
+    let client = &server.client;
+    let alice_token = server.token("dry-alice", auth::Role::Commit, &["repo-a"]);
+    let bob_token = server.token("dry-bob", auth::Role::Commit, &["repo-a"]);
+    let reader_token = server.token("dry-reader", auth::Role::Read, &["repo-a"]);
+    let alice = server.mcp("repo-a", &alice_token).await;
+    let bob = server.mcp("repo-a", &bob_token).await;
+    let ids = symbol_ids(&alice, "app.py").await;
+    let head_before = head_commit(&alice).await;
+
+    let begun = alice.ok("begin_tx", json!({})).await;
+    let tx_id = begun["tx_id"].clone();
+    let durable = begun["lease"]["durable_tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    alice
+        .ok(
+            "write_symbol",
+            json!({ "tx_id": tx_id, "symbol_id": ids["sym_03"], "body": sym_body(3, 33) }),
+        )
+        .await;
+
+    // MCP: diff + clean preview, neither moves `main` nor closes the tx.
+    let diff = alice.ok("diff_tx", json!({ "tx_id": tx_id })).await;
+    assert_eq!(diff["summary"]["symbols_modified"], json!(1), "{diff}");
+    let unified = diff["unified_diff"].as_str().unwrap();
+    assert!(
+        unified.contains("diff --git a/app.py b/app.py\n"),
+        "{unified}"
+    );
+    assert!(unified.contains("-    return 3\n"), "{unified}");
+    assert!(unified.contains("+    return 33\n"), "{unified}");
+    let preview = alice.ok("preview_tx", json!({ "tx_id": tx_id })).await;
+    assert_eq!(preview["would_commit"], json!(true), "{preview}");
+    assert_eq!(preview["base_stale"], json!(false), "{preview}");
+    assert_eq!(preview["diagnostics"], json!([]), "{preview}");
+    assert_eq!(
+        head_commit(&alice).await,
+        head_before,
+        "dry runs never move main"
+    );
+
+    // Another agent cannot dry-run alice's tx over MCP.
+    let (resp, rpc) = bob
+        .call_raw("preview_tx", &json!({ "tx_id": tx_id }), None)
+        .await;
+    assert!(rpc.get("error").is_some(), "{} {rpc}", resp.status);
+
+    // REST: both on the durable id, owner only.
+    let diff_path = format!("/v1/repos/repo-a/tx/{durable}/diff?context_lines=0");
+    let rest_diff = client.get(&diff_path, Some(&alice_token)).await;
+    assert_eq!(rest_diff.status, StatusCode::OK, "{}", rest_diff.text());
+    let rest_diff = rest_diff.json();
+    assert_eq!(
+        rest_diff["result"]["context_lines"],
+        json!(0),
+        "{rest_diff}"
+    );
+    assert_eq!(
+        rest_diff["result"]["symbols"][0]["symbol_id"],
+        json!(ids["sym_03"])
+    );
+    let preview_path = format!("/v1/repos/repo-a/tx/{durable}/preview");
+    for token in [&bob_token, &reader_token] {
+        let denied = client
+            .request(Method::POST, &preview_path, Some(token), &[], None)
+            .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    }
+
+    // Stale base: bob lands an unrelated edit; the preview says so, alice still commits.
+    commit_symbol_edit(&bob, &ids["sym_04"], &sym_body(4, 44), "bob edit").await;
+    let stale = client
+        .request(Method::POST, &preview_path, Some(&alice_token), &[], None)
+        .await;
+    assert_eq!(stale.status, StatusCode::OK, "{}", stale.text());
+    let stale = stale.json()["result"].clone();
+    assert_eq!(stale["base_stale"], json!(true), "{stale}");
+    assert_eq!(stale["needs_rebase"], json!(false), "{stale}");
+    assert_eq!(stale["would_commit"], json!(true), "{stale}");
+    let committed = alice
+        .ok("commit", json!({ "tx_id": tx_id, "message": "alice edit" }))
+        .await;
+    assert!(committed["commit_id"].is_string(), "{committed}");
+    let gone = client.get(&diff_path, Some(&alice_token)).await;
+    assert!(gone.status.is_client_error(), "{}", gone.text());
+
+    // A broken staged body: the lock-free preview reports the real Phase 1 diagnostics on
+    // SQLite and the tx stays open (abort closes it).
+    let broken_tx = alice.ok("begin_tx", json!({})).await["tx_id"].clone();
+    let broken = "def sym_05():\n    return undefined_helper_that_does_not_exist()\n";
+    alice
+        .ok(
+            "write_symbol",
+            json!({ "tx_id": broken_tx, "symbol_id": ids["sym_05"], "body": broken }),
+        )
+        .await;
+    let refused = alice.ok("preview_tx", json!({ "tx_id": broken_tx })).await;
+    assert_eq!(refused["would_commit"], json!(false), "{refused}");
+    assert!(
+        !refused["diagnostics"].as_array().unwrap().is_empty(),
+        "{refused}"
+    );
+    alice.ok("abort", json!({ "tx_id": broken_tx })).await;
+
+    // REST callers takes `depth` (1..=5) and reports the honest coverage status.
+    let callers_path = format!("/v1/repos/repo-a/callers/{}?depth=2", ids["sym_00"]);
+    let callers = client.get(&callers_path, Some(&reader_token)).await;
+    assert_eq!(callers.status, StatusCode::OK, "{}", callers.text());
+    let callers = callers.json()["result"].clone();
+    assert_eq!(callers["depth"], json!(2), "{callers}");
+    assert_eq!(callers["callers"][0]["hop"], json!(1), "{callers}");
+    assert_eq!(
+        callers["coverage"]["status"],
+        json!("partial_dynamic"),
+        "{callers}"
+    );
+    let too_deep = format!("/v1/repos/repo-a/callers/{}?depth=6", ids["sym_00"]);
+    let too_deep = client.get(&too_deep, Some(&reader_token)).await;
+    assert_eq!(
+        too_deep.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        too_deep.text()
+    );
+}

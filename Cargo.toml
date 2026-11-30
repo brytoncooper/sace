@@ -1,0 +1,103 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/sace-model",
+  "crates/sace-engine",
+  "crates/sace-store-sqlite",
+  "crates/sace-adapter-stdio",
+  "crates/sace-adapter-md",
+  "crates/sace-adapter-css",
+  "crates/sace-adapter-html",
+  "crates/sace-adapter-config",
+  "crates/sace-adapter-sql",
+  "crates/sace-git",
+  "crates/sace-mcp",
+  "crates/sace-server",
+  "crates/sace-sim",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/brytoncooper/sace"
+rust-version = "1.96"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+proptest = "1"
+zstd = "0.13"
+sace-model = { path = "crates/sace-model" }
+sace-engine = { path = "crates/sace-engine" }
+sace-store-sqlite = { path = "crates/sace-store-sqlite" }
+sace-adapter-stdio = { path = "crates/sace-adapter-stdio" }
+sace-adapter-md = { path = "crates/sace-adapter-md" }
+sace-adapter-css = { path = "crates/sace-adapter-css" }
+sace-adapter-html = { path = "crates/sace-adapter-html" }
+sace-adapter-config = { path = "crates/sace-adapter-config" }
+sace-adapter-sql = { path = "crates/sace-adapter-sql" }
+sace-git = { path = "crates/sace-git" }
+sace-mcp = { path = "crates/sace-mcp" }
+sace-server = { path = "crates/sace-server" }
+
+# ─── Strict lints, inherited by EVERY crate via `[lints] workspace = true` ───────────────
+# CI runs `cargo clippy --workspace --all-targets -- -D warnings`, so every `warn` below is an
+# error in practice; `deny`/`forbid` make that explicit even without `-D warnings`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+missing_debug_implementations = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_qualifications = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+# Restriction lints: production code must surface errors, never abort the process.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+# Documented pedantic opt-outs (each is noise for this codebase, not a hidden defect):
+# - module_name_repetitions: `sqlite_store::SqliteStore`-style names are intentional and grep-able.
+module_name_repetitions = "allow"
+# - missing_errors_doc / missing_panics_doc: every fallible API returns a typed error enum whose
+#   variants ARE the documentation; production code cannot panic (unwrap/expect/panic denied).
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# - must_use_candidate / return_self_not_must_use: would add `#[must_use]` to ~every getter and
+#   builder; real must-use types (Result) are already enforced by rustc.
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+# - too_many_lines: the MCP tool dispatcher and the commit engine are deliberately single,
+#   linear state machines mirroring the Quint/Lean models step-for-step.
+too_many_lines = "allow"
+
+# ─── Profiles ──────────────────────────────────────────────────────────────────────────────
+[profile.dev]
+# Line tables are enough for backtraces; full debuginfo dominates link time.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debuginfo for dependencies at all (rusqlite's bundled SQLite and zstd are large C builds),
+# and optimize dependencies so debug tests and DST runs stay fast locally and on CI.
+debug = false
+opt-level = 2
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 16

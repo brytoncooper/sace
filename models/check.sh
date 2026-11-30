@@ -1,0 +1,570 @@
+#!/usr/bin/env bash
+# Runs the fast, exhaustive SACE formal verification suite.
+#
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, merge, commit, warnings)
+#        ./check.sh commit      Model 1: language-agnostic commit protocol
+#        ./check.sh merge       Model 2: N-way causal DAG branch merge
+#        ./check.sh gc          Model 3: snapshot pinning & offline GC
+#        ./check.sh warnings    Model 4: piggybacked stale warnings
+#        ./check.sh slice       Model 8: PR-ready git bridge (stacked slices + surgical export)
+#        ./check.sh extract     Model 9: refs/contract re-extraction on every staged write
+#        ./check.sh dag         Model 10: workspace crate DAG, purity boundary & impact-scoped tests
+#        ./check.sh rust        Model 11: 3-tier Rust validator (RA filter + direct rustc + cargo)
+#        ./check.sh authoring   Model 12: authoring lifecycle (containers/symbols/imports/members) + sandboxed run_tests
+#        ./check.sh polyglot    Model 13: polyglot router, cross-language contracts & O(k) body FTS5 index
+#        ./check.sh scale       Model 14: barrel/alias resolution, atomic rename_symbol, sparse overlay run_tests & O(k) search FTS
+#        ./check.sh rscale      Model 15: Rust adapter scale & safety (grouped CrateIndex, cycle-safe globs, multi-workspace, mirror +x, tracked target/, inline mod + cfg(test), watchdog)
+#        ./check.sh fidelity    Model 16: minimal-slice validation, lossless projection, test edges/deleted-file/cache, baseline-delta TS2307, empty-tx guard
+#        ./check.sh ntx         Model 17: networked tx server (lease-backed txs + reaper, idempotent retry, lock-free Phase 1 + Phase 2 CAS, failed-commit survival, staged-read overlay)
+#        ./check.sh dpool       Model 18: VM delta bundles (snapshot/tx equivalence, safe atomic apply, tx-owner ACL) + SQLite WAL ReadPool (pinned reads, lock order)
+#
+# Check kinds:
+#   holds      exhaustive TLC invariant check (must be [ok])
+#   bug        planted bug check (must be [violation])
+#   obs        reachability witness via --observation (stops on first match)
+#   sim        high-N randomized stress test via `quint run` (must be [ok])
+set -u
+cd "$(dirname "$0")"
+mkdir -p logs
+failed=0
+which="${1:-all}"
+start_all=$(date +%s)
+
+# tlc <file> <label> <module> <invariants...> <expected: ok|violation> [temporal]
+tlc() {
+  local file="$1" label="$2" module="$3" props="$4" expected="$5" kind="${6:-invariants}"
+  local log="logs/${file%.qnt}-${module}-${props// /+}.log"
+  local t0=$(date +%s)
+  # shellcheck disable=SC2086
+  npx quint verify "$file" --main "$module" "--$kind" $props --backend tlc >"$log" 2>&1
+  local t1=$(date +%s)
+  local got="error"
+  grep -q '^\[ok\]' "$log" && got="ok"
+  grep -q '^\[violation\]' "$log" && got="violation"
+  local states
+  states=$(grep -o '[0-9]* distinct states found' "$log" | tail -1 | grep -o '^[0-9]*')
+  local mark="PASS"
+  if [ "$got" != "$expected" ]; then mark="FAIL"; failed=1; fi
+  printf '%-4s  %-52s %-9s %9s states  %3ds\n' "$mark" "$label" "$got" "${states:-?}" "$((t1 - t0))"
+}
+
+# sim <file> <label> <module> <invariant> <samples> <steps> <expected: ok|violation>
+sim() {
+  local file="$1" label="$2" module="$3" inv="$4" samples="$5" steps="$6" expected="$7"
+  local log="logs/sim-${file%.qnt}-${module}.log"
+  local t0=$(date +%s)
+  npx quint run "$file" --main "$module" --invariant "$inv" --max-samples "$samples" --max-steps "$steps" >"$log" 2>&1
+  local t1=$(date +%s)
+  local got="error"
+  grep -q '^\[ok\]' "$log" && got="ok"
+  grep -q '^\[violation\]' "$log" && got="violation"
+  local mark="PASS"
+  if [ "$got" != "$expected" ]; then mark="FAIL"; failed=1; fi
+  printf '%-4s  %-52s %-9s %9s traces  %3ds\n' "$mark" "$label" "$got" "$samples" "$((t1 - t0))"
+}
+
+# obs <file> <label> <module> <observation>
+obs() {
+  local file="$1" label="$2" module="$3" prop="$4"
+  local log="logs/obs-${file%.qnt}-${module}-${prop}.log"
+  local t0=$(date +%s)
+  # Reachability: check invariant `not(<prop>)` via fast simulation (or TLC) — violation means reachable!
+  npx quint run "$file" --main "$module" --invariant "not($prop)" --max-samples 5000 --max-steps 15 >"$log" 2>&1
+  local t1=$(date +%s)
+  local got="unreachable"
+  grep -q '^\[violation\]' "$log" && got="reached"
+  local mark="PASS"
+  if [ "$got" != "reached" ]; then mark="FAIL"; failed=1; fi
+  printf '%-4s  %-52s %-9s %16s  %3ds\n' "$mark" "$label" "$got" "" "$((t1 - t0))"
+}
+
+check_gc() {
+  local f=gc.qnt
+  echo "#### Model 3: snapshot pinning & GC ($f)"
+  tlc $f "real: no dangling refs or tx bases (exhaustive)"       real          "noDanglingRef noDanglingTxBase" ok
+  tlc $f "bug: no tx pin              -> dangling tx base"     bugNoTxPin    "noDanglingTxBase"               violation
+  tlc $f "bug: unpin before pin       -> dangling tx base"     bugUnpinFirst "noDanglingTxBase"               violation
+  obs $f "reachable: GC reclaims unpinned old snapshots"       real          "obsReclaimed"
+  echo
+}
+
+check_merge() {
+  local f=merge.qnt
+  echo "#### Model 2: N-way causal DAG branch merge ($f)"
+  tlc $f "real3 (3-way + criss-cross): all 4 properties"       real3 "allBranchesSound noSilentOverwrite dominanceNoFalseConflict mergeIsIdempotent" ok
+  sim $f "sim6 (6-way merges + criss-cross, stress test)"      sim6  "allBranchesSound and noSilentOverwrite and dominanceNoFalseConflict and mergeIsIdempotent" 10000 18 ok
+  tlc $f "bug: skip semantic check    -> unsound branch"       bugSkipSemantic   "allBranchesSound"         violation
+  tlc $f "bug: last writer wins       -> silent overwrite"     bugLastWriterWins "noSilentOverwrite"        violation
+  tlc $f "bug: ignore dominance       -> false conflict"       bugIgnoreDom      "dominanceNoFalseConflict" violation
+  obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
+  obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
+  obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"
+  echo
+}
+
+check_commit() {
+  local f=commit.qnt
+  echo "#### Model 1: language-agnostic commit protocol ($f)"
+  tlc $f "realSound: core + full adapter soundness"            realSound   "coreInvariants mainIsSound" ok
+  tlc $f "realDynamic: unconditional core invariants"          realDynamic "coreInvariants"             ok
+  sim $f "simLarge (4 agents, 6 commits, stress test)"         simLarge    "coreInvariants and mainIsSound" 10000 25 ok
+  tlc $f "bug: skip type-check        -> unsound main"         bugSkipTypeCheck    "mainIsSound"    violation
+  tlc $f "bug: skip impacted check    -> unsound main"         bugSkipImpacted     "mainIsSound"    violation
+  tlc $f "bug: skip conflict check    -> lost update"          bugSkipConflict     "coreInvariants" violation
+  tlc $f "bug: skip scope check       -> duplicate name"       bugSkipScope        "coreInvariants" violation
+  tlc $f "bug: scope counts own       -> needless reject"      bugScopeCountsOwn   "coreInvariants" violation
+  tlc $f "bug: skip callee check      -> contract skew"        bugSkipCallee       "mainIsSound"    violation
+  tlc $f "bug: callee ignores name/ctr -> shadowed/moved"      bugCalleeNoNameCtr  "mainIsSound"    violation
+  tlc $f "bug: skip caller check      -> contract skew"        bugSkipCaller       "mainIsSound"    violation
+  tlc $f "bug: trust old check        -> lands unchecked"      bugTrustOldCheck    "mainIsSound"    violation
+  tlc $f "bug: skip derived contract  -> stale inferred type"  bugSkipDerived      "mainIsSound"    violation
+  tlc $f "bug: skip structural parent -> broken implements"    bugSkipStructParent "mainIsSound"    violation
+  tlc $f "bug: blind phase2 reorder   -> broken init order"    bugBlindReorder     "mainIsSound"    violation
+  obs $f "reachable: commit lands"                             realSound "obsLanded"
+  obs $f "reachable: both c1 & c2 created"                     realSound "obsBothCreated"
+  obs $f "reachable: same name in different namespaces"        realSound "obsSameNameDiffNs"
+  obs $f "reachable: symbol moved between containers"          realSound "obsMoved"
+  obs $f "reachable: derived contract propagated"              realSound "obsDerived"
+  obs $f "reachable: interactive rebase_tx"                    realSound "obsRebased"
+  echo
+}
+
+check_warnings() {
+  local f=warnings.qnt
+  echo "#### Model 4: piggybacked stale warnings ($f)"
+  tlc $f "real: never ahead, never silently stale, no dupes"   real "serverNeverAhead neverSilentlyStale neverShownTwice" ok
+  tlc $f "bug: mark overflow as shown -> silently stale"       bugMarkOverflow "neverSilentlyStale" violation
+  tlc $f "bug: no warnings on reads   -> silently stale"       bugNoWarnOnRead "neverSilentlyStale" violation
+  tlc $f "bug: never mark as shown    -> shown twice"          bugNeverMark    "neverShownTwice"    violation
+  echo
+}
+
+check_memory() {
+  local f=memory.qnt
+  echo "#### Model 5: memory efficiency, bounded cache & exact GC ($f)"
+  tlc $f "real: bounded RAM, safe eviction, O(k) alloc, exact GC" real "ramWithinBudget evictionSafe incrementalAllocBound noLeakedPinsAndExactGC" ok
+  tlc $f "bug: unbounded cache        -> RAM budget exceeded"     bugUnboundedCache    "ramWithinBudget"        violation
+  tlc $f "bug: clone full snapshot    -> RAM budget exceeded"     bugCloneFullSnapshot "ramWithinBudget"        violation
+  tlc $f "bug: copy all blobs         -> O(N) alloc exceeded"     bugCopyAllBlobs      "incrementalAllocBound"  violation
+  tlc $f "bug: leak pin on abort      -> leaked GC pin"           bugLeakPinOnAbort    "noLeakedPinsAndExactGC" violation
+  obs $f "reachable: GC reclaims old snapshots"                   real                 "obsReclaimed"
+  echo
+}
+
+check_sync() {
+  local f=sync.qnt
+  echo "#### Model 6: careful synchronization (overlay, slice, fail-closed, export) ($f)"
+  tlc $f "real: no torn overlay/export, no stale shadow/skew, fail-closed" sync_real "invAll" ok
+  tlc $f "bug: under-slice 2-hop dep  -> slice skew"         sync_bug_under_slice  "invNoUnderSliceSkew"   violation
+  tlc $f "bug: stale overlay file     -> stale shadowing"    sync_bug_stale_shadow "invNoStaleShadow"      violation
+  tlc $f "bug: unlocked overlay race  -> torn overlay read"  sync_bug_unlocked_race "invNoTornOverlay"     violation
+  tlc $f "bug: fail-open config err   -> silent approval"    sync_bug_fail_open    "invFailClosedCompiler" violation
+  tlc $f "bug: unpinned export        -> torn disk export"   sync_bug_torn_export  "invNoTornExport"       violation
+  obs $f "reachable: clean synchronized validation finishes" sync_real             "cleanSyncCompleted"
+  echo
+}
+
+check_delta() {
+  local f=delta.qnt
+  echo "#### Model 7: O(k) delta snapshots, materialized HEAD indexes & delta-GC ($f)"
+  tlc $f "real: delta == full, coherent HEAD/edges, delta-GC safe, O(k)" delta_real "invAll" ok
+  tlc $f "bug: stale HEAD index       -> index divergence"               delta_bug_stale_head_idx "invHeadIndexCoherent" violation
+  tlc $f "bug: stale reverse edges    -> missed callers"                 delta_bug_stale_edges    "invHeadIndexCoherent" violation
+  tlc $f "bug: GC drops delta parent  -> dangling delta chain"           delta_bug_gc_parent      "invDeltaGcSafe"       violation
+  tlc $f "bug: wrong delta precedence -> parent overwrites child"        delta_bug_wrong_order    "invDeltaEqualsFull"   violation
+  obs $f "reachable: GC reclaims old snapshots after base compaction"    delta_real               "obsReclaimed"
+  echo
+}
+
+check_slice() {
+  local f=slice.qnt
+  echo "#### Model 8: PR-ready git bridge — stacked PR slices & surgical export ($f)"
+  tlc $f "real: closed slices, complete stack, ordered, surgical == proj" slice_real "invAll" ok
+  tlc $f "bug: 1-hop closure          -> dangling transitive dep"  bugUnderClosedSlice    "invSliceClosed"   violation
+  tlc $f "bug: drop untouched symbols -> lost verbatim code"       bugDropUntouchedSymbol "invSurgicalEquiv" violation
+  tlc $f "bug: reverse stack order    -> branch 1 not closed"      bugReverseStackOrder   "invStackOrder"    violation
+  obs $f "reachable: >= 2-slice stack materialized"               slice_real             "obsMultiSliceStack"
+  echo
+}
+
+check_extract() {
+  local f=extract.qnt
+  echo "#### Model 9: re-extract refs & contract on every staged write ($f)"
+  tlc $f "real: main sound, stored refs/contract match bodies"  extract_real           "invMainSound invCacheConsistent" ok
+  tlc $f "bug: skip refs extract      -> new call invisible"      bugSkipRefExtract      "invMainSound"                    violation
+  tlc $f "bug: skip contract extract  -> sig change invisible"    bugSkipContractExtract "invMainSound"                    violation
+  obs $f "reachable: newly added call lands when compatible"     extract_real           "obsNewCallLanded"
+  obs $f "reachable: signature change lands"                     extract_real           "obsSigChangeLanded"
+  obs $f "reachable: new call + later signature change both land" extract_real          "obsNewCallThenSigChange"
+  obs $f "reachable: stale commit re-checked & rejected"         extract_real           "obsStaleRejected"
+  echo
+}
+
+check_dag() {
+  local f=workspace_dag.qnt
+  echo "#### Model 10: workspace crate DAG, purity boundary & impact-scoped tests ($f)"
+  tlc $f "real: acyclic DAG, pure core, sound inc-check & tests" dag_real                                  "invAll"                   ok
+  tlc $f "bug: cycle in crate graph   -> cycle detected"         dag_bug_cycle                             "invAcyclicDag"            violation
+  tlc $f "bug: pure crate imports I/O -> purity broken"          dag_bug_pure_imports_io                   "invPureBoundary"          violation
+  tlc $f "bug: skip downstream check  -> broken main"            dag_bug_skip_downstream_on_contract_break "invIncrementalCheckSound" violation
+  tlc $f "bug: test edited crate only -> missed failure"         dag_bug_tests_edited_only                 "invImpactTestsSound"      violation
+  obs $f "reachable: single-crate edit lands"                    dag_real                                  "obsSingleCrateLanded"
+  obs $f "reachable: contract change lands with fixup"           dag_real                                  "obsContractChangeLanded"
+  obs $f "reachable: cascading contract change lands"            dag_real                                  "obsCascadeLanded"
+  obs $f "reachable: broken proposal rejected"                   dag_real                                  "obsRejected"
+  obs $f "reachable: two contract changes in sequence"           dag_real                                  "obsTwoContractChanges"
+  echo
+}
+
+check_rust_validator() {
+  local f=rust_validator.qnt
+  echo "#### Model 11: 3-tier Rust validator — warm RA filter, direct rustc, cargo fallback ($f)"
+  tlc $f "real: no stale diag, exact overlay, sound, bounded" rust_real "invAll" ok
+  tlc $f "bug: stale RA version       -> stale diagnostic used" rust_bug_accept_stale_ra_version "invNoStaleDiagnostics"      violation
+  tlc $f "bug: stale RA version       -> still sound" rust_bug_accept_stale_ra_version "invSoundCertification" ok
+  tlc $f "bug: skip overlay cleanup   -> leaked edit in overlay"  rust_bug_skip_vfs_cleanup        "invOverlayMatchesSnapshot"  violation
+  tlc $f "bug: skip overlay cleanup   -> still sound"             rust_bug_skip_vfs_cleanup        "invSoundCertification"      ok
+  tlc $f "bug: stale rustc flags      -> incoherent direct rustc" rust_bug_stale_rustc_flags       "invDirectRustcCoherent"     violation
+  tlc $f "bug: RA certifies borrowck  -> unsound accept"          rust_bug_ra_certifies_borrowck   "invSoundCertification"      violation
+  tlc $f "bug: RA certifies borrowck  -> fault handling intact"   rust_bug_ra_certifies_borrowck   "invFailClosedOnDaemonFault" ok
+  tlc $f "bug: fail open on RA crash  -> approved on fault"       rust_bug_fail_open_on_ra_crash   "invFailClosedOnDaemonFault" violation
+  tlc $f "bug: fail open on RA crash  -> overlays still exact"    rust_bug_fail_open_on_ra_crash   "invOverlayMatchesSnapshot"  ok
+  tlc $f "bug: unbounded VFS leak     -> memory/process bound"    rust_bug_unbounded_vfs_leak      "invMemoryAndProcessBounded" violation
+  tlc $f "bug: unbounded VFS leak     -> still sound"             rust_bug_unbounded_vfs_leak      "invSoundCertification"      ok
+  obs $f "reachable: direct rustc fast hit (no cargo)"            rust_real "obsDirectRustcFastHit"
+  obs $f "reachable: dep change invalidates + refreshes flags"    rust_real "obsFlagInvalidatedAndRefreshed"
+  obs $f "reachable: warm RA fast-rejects a type error"           rust_real "obsRaFastReject"
+  obs $f "reachable: RA Clean on borrowck, rustc rejects"         rust_real "obsBorrowckCaughtByRustc"
+  obs $f "reachable: RA crash escalates, respawns cleanly"        rust_real "obsRaCrashRecovered"
+  obs $f "reachable: RA recycled at RSS budget"                   rust_real "obsRaRecycledAtRssBudget"
+  echo
+}
+
+check_authoring() {
+  local f=authoring.qnt
+  echo "#### Model 12: authoring lifecycle (containers, symbols, imports, members) + sandboxed run_tests ($f)"
+  tlc $f "real: no ghosts, exact members, unique, imports, safe tests" authoring_real "invAll" ok
+  tlc $f "real (move-in config): all 6 invariants"            authoring_real_move "invAll" ok
+  tlc $f "bug: skip live-ctr guard    -> symbol in deleted ctr"   authoring_bug_skip_live_ctr_guard   "invNoGhostContainers"    violation
+  tlc $f "bug: skip live-ctr guard    -> members still exact"     authoring_bug_skip_live_ctr_guard   "invMembersExact"         ok
+  tlc $f "bug: overwrite members      -> sibling dropped"         authoring_bug_overwrite_members     "invMembersExact"         violation
+  tlc $f "bug: overwrite members      -> no ghosts, imports ok"   authoring_bug_overwrite_members     "invNoGhostContainers invImportsSound invDeleteContainerEmpty" ok
+  tlc $f "bug: skip path uniqueness   -> duplicate path"          authoring_bug_skip_path_uniqueness  "invUniquePathsAndScopes" violation
+  tlc $f "bug: skip path uniqueness   -> members/ghosts intact"   authoring_bug_skip_path_uniqueness  "invNoGhostContainers invMembersExact invImportsSound" ok
+  tlc $f "bug: skip import staleness  -> missing import"          authoring_bug_skip_import_staleness "invImportsSound"         violation
+  tlc $f "bug: skip import staleness  -> structure intact"        authoring_bug_skip_import_staleness "invNoGhostContainers invMembersExact invUniquePathsAndScopes" ok
+  tlc $f "bug: delete non-empty ctr   -> deleted with live sym"   authoring_bug_delete_nonempty_ctr   "invDeleteContainerEmpty" violation
+  tlc $f "bug: delete non-empty ctr   -> ghost symbol"            authoring_bug_delete_nonempty_ctr   "invNoGhostContainers"    violation
+  tlc $f "bug: delete non-empty ctr   -> paths/imports intact"    authoring_bug_delete_nonempty_ctr   "invUniquePathsAndScopes invImportsSound" ok
+  tlc $f "bug: unpinned test sandbox  -> unsafe sandbox"          authoring_bug_unpinned_test_sandbox "invTestSandboxSafe"      violation
+  tlc $f "bug: unpinned test sandbox  -> pin not held"            authoring_bug_unpinned_test_sandbox "invTestPinHeld"          violation
+  tlc $f "bug: unpinned test sandbox  -> GC-reclaimed read"       authoring_bug_unpinned_test_sandbox "invTestExactOverlay"     violation
+  tlc $f "bug: unpinned test sandbox  -> leak on timeout"         authoring_bug_unpinned_test_sandbox "invTestNoLeaks"          violation
+  tlc $f "bug: unpinned test sandbox  -> repo + authoring intact" authoring_bug_unpinned_test_sandbox "invTestNoRepoMutation invNoGhostContainers invMembersExact invImportsSound" ok
+  obs $f "reachable: concurrent creates in same ctr both land"   authoring_real "obsConcurrentCreatesSameContainer"
+  obs $f "reachable: new ctr + new symbol commit atomically"     authoring_real "obsCreateContainerAndSymbolAtomic"
+  obs $f "reachable: ctr emptied and cleanly deleted"            authoring_real "obsDeleteContainerClean"
+  obs $f "reachable: import removal rejects stale edit"          authoring_real "obsImportRemovalRejectsStaleEdit"
+  obs $f "reachable: run_tests on staged tx, sandbox cleaned"    authoring_real "obsRunTestsOnStagedTx"
+  obs $f "reachable: run_tests timeout, sandbox + pin cleaned"   authoring_real "obsRunTestsTimeoutCleaned"
+  obs $f "reachable: concurrent move-in caught at Phase 2"     authoring_real_move "obsMoveInCaught"
+  echo
+}
+
+check_polyglot() {
+  local f=polyglot.qnt
+  echo "#### Model 13: polyglot router, cross-language contracts & O(k) body FTS5 index ($f)"
+  tlc $f "real: fail-closed, cross-lang sound, local sound, FTS exact/O(k)" polyglot_real "invAll" ok
+  tlc $f "bug: unknown lang fail-open -> unregistered lang on main" polyglot_bug_unknown_lang_fail_open "invRouterFailClosed" violation
+  tlc $f "bug: unknown lang fail-open -> contracts/local/FTS intact" polyglot_bug_unknown_lang_fail_open "invCrossLangSound invCrossLangNoDangling invLocalSound invBodyFtsExact invBodyFtsIncrementalBound" ok
+  tlc $f "bug: skip cross-lang check  -> broken TS consumer"     polyglot_bug_skip_cross_lang_check  "invCrossLangSound"      violation
+  tlc $f "bug: skip cross-lang check  -> router/local/FTS intact" polyglot_bug_skip_cross_lang_check "invRouterFailClosed invLocalSound invBodyFtsExact invBodyFtsIncrementalBound" ok
+  tlc $f "bug: skip cross-lang impact -> race lands broken"      polyglot_bug_skip_cross_lang_impact "invCrossLangSound"      violation
+  tlc $f "bug: skip cross-lang impact -> router/local/FTS intact" polyglot_bug_skip_cross_lang_impact "invRouterFailClosed invLocalSound invBodyFtsExact invBodyFtsIncrementalBound" ok
+  tlc $f "bug: allow producer delete  -> dangling consumer"      polyglot_bug_allow_producer_delete  "invCrossLangNoDangling" violation
+  tlc $f "bug: allow producer delete  -> unsound consumer"       polyglot_bug_allow_producer_delete  "invCrossLangSound"      violation
+  tlc $f "bug: allow producer delete  -> router/local/FTS intact" polyglot_bug_allow_producer_delete "invRouterFailClosed invLocalSound invBodyFtsExact invBodyFtsIncrementalBound" ok
+  tlc $f "bug: FTS skip delete        -> ghost hits"             polyglot_bug_fts_skip_delete        "invBodyFtsExact"        violation
+  tlc $f "bug: FTS skip delete        -> router/contracts intact" polyglot_bug_fts_skip_delete       "invRouterFailClosed invCrossLangSound invCrossLangNoDangling invLocalSound invBodyFtsIncrementalBound" ok
+  tlc $f "bug: FTS skip update        -> missed hits"            polyglot_bug_fts_skip_update        "invBodyFtsExact"        violation
+  tlc $f "bug: FTS skip update        -> router/contracts intact" polyglot_bug_fts_skip_update       "invRouterFailClosed invCrossLangSound invCrossLangNoDangling invLocalSound invBodyFtsIncrementalBound" ok
+  tlc $f "bug (extra): FTS full rebuild -> O(N), not O(k)"       polyglot_bug_fts_full_rebuild       "invBodyFtsIncrementalBound" violation
+  tlc $f "bug (extra): FTS full rebuild -> still exact"          polyglot_bug_fts_full_rebuild       "invBodyFtsExact invCrossLangSound" ok
+  obs $f "reachable: atomic Rust producer + TS consumer upgrade" polyglot_real "obsAtomicPolyglotUpgrade"
+  obs $f "reachable: Rust-only breaking change rejected (TS)"    polyglot_real "obsBreakingBackendRejected"
+  tlc $f "reachable (TLC, full model): concurrent race caught"  polyglot_real "not(obsConcurrentCrossLangRaceCaught)" violation
+  obs $f "reachable: concurrent cross-lang race caught (Ph. 2)"  polyglot_race "obsConcurrentCrossLangRaceCaught"
+  obs $f "reachable: unknown-language edit rejected"             polyglot_real "obsUnknownLangRejected"
+  obs $f "reachable: FTS body edit t1 -> t2 exact"               polyglot_real "obsBodyFtsEditExact"
+  obs $f "reachable: FTS delete leaves no ghost hit"             polyglot_real "obsBodyFtsDeleteNoGhost"
+  echo
+}
+
+check_scale_discovery() {
+  local f=scale_and_discovery.qnt
+  echo "#### Model 14: barrel/alias resolution, atomic rename, sparse overlay run_tests & O(k) search FTS ($f)"
+  tlc $f "real: barrels, rename, sparse overlay, search FTS, import wipe" scale_real "invAll" ok
+  tlc $f "bug: skip barrel hops       -> 2-hop import dropped"   scale_bug_skip_barrel_hops "invBarrelResolutionSound" violation
+  tlc $f "bug: skip barrel hops       -> other 5 intact"         scale_bug_skip_barrel_hops "invRenameAtomicSound invSparseOverlayIsolated invSearchFtsExact invSearchFtsIncrementalBound invImportWipeGuarded" ok
+  tlc $f "bug: metadata-only rename   -> stale caller on main"   scale_bug_metadata_only_rename "invRenameAtomicSound" violation
+  tlc $f "bug: metadata-only rename   -> other 5 intact"         scale_bug_metadata_only_rename "invBarrelResolutionSound invSparseOverlayIsolated invSearchFtsExact invSearchFtsIncrementalBound invImportWipeGuarded" ok
+  tlc $f "bug: in-place hardlink write -> repo_root corrupted"   scale_bug_in_place_hardlink_write "invSparseOverlayIsolated" violation
+  tlc $f "bug: in-place hardlink write -> other 5 intact"        scale_bug_in_place_hardlink_write "invBarrelResolutionSound invRenameAtomicSound invSearchFtsExact invSearchFtsIncrementalBound invImportWipeGuarded" ok
+  tlc $f "bug: FTS stale on rename    -> ghost + missed hits"    scale_bug_search_fts_stale_on_rename "invSearchFtsExact" violation
+  tlc $f "bug: FTS stale on rename    -> other 5 intact"         scale_bug_search_fts_stale_on_rename "invBarrelResolutionSound invRenameAtomicSound invSparseOverlayIsolated invSearchFtsIncrementalBound invImportWipeGuarded" ok
+  tlc $f "bug: FTS full rebuild       -> O(N), not O(k)"         scale_bug_search_fts_full_rebuild "invSearchFtsIncrementalBound" violation
+  tlc $f "bug: FTS full rebuild       -> other 5 intact"         scale_bug_search_fts_full_rebuild "invBarrelResolutionSound invRenameAtomicSound invSparseOverlayIsolated invSearchFtsExact invImportWipeGuarded" ok
+  tlc $f "bug: unconfirmed import wipe -> imports cleared"       scale_bug_allow_unconfirmed_import_wipe "invImportWipeGuarded" violation
+  tlc $f "bug: unconfirmed import wipe -> other 5 intact"        scale_bug_allow_unconfirmed_import_wipe "invBarrelResolutionSound invRenameAtomicSound invSparseOverlayIsolated invSearchFtsExact invSearchFtsIncrementalBound" ok
+  obs $f "reachable: 2-hop barrel alias resolves to D"           scale_real "obsBarrelResolvedTwoHops"
+  obs $f "reachable: unresolvable alias flagged in coverage"     scale_real "obsUnresolvedCoverageFlagged"
+  obs $f "reachable: D + caller renamed atomically"              scale_real "obsAtomicRenameLanded"
+  tlc $f "reachable (TLC, full model): stale caller rejected"    scale_real "not(obsConcurrentStaleCallerRejected)" violation
+  obs $f "reachable: concurrent stale caller rejected (Ph. 2)"   scale_real "obsConcurrentStaleCallerRejected"
+  obs $f "reachable: sparse run_tests replaces hardlink cleanly" scale_real "obsSparseOverlayTestedClean"
+  obs $f "reachable: search_fts tracks rename old -> new"        scale_real "obsSearchFtsTracksRename"
+  echo
+}
+
+check_rust_scale() {
+  local f=rust_scale_and_safety.qnt
+  local G="invGlobVisitBounded" R="invGlobResolutionExact" W="invMultiWorkspaceRoutingSound" M="invMirrorPreservesExecBits"
+  local T="invTrackedTargetPreserved" I="invInlineModCallersComplete" C="invTestTargetsCheckedSound" O="invNoOrphanOnParentDeath"
+  echo "#### Model 15: Rust scale & safety: grouped CrateIndex, cycle-safe globs, multi-workspace routing, mirror +x, tracked target/, inline mod scope + cfg(test), sidecar watchdog ($f)"
+  tlc $f "real: all 8 invariants (exhaustive)"                  rscale_real "invAll" ok
+  tlc $f "bug 1: no glob visited set   -> revisits, visits > |M|" rscale_bug_no_glob_visited "$G" violation
+  tlc $f "bug 1: no glob visited set   -> other 7 intact"        rscale_bug_no_glob_visited "$R $W $M $T $I $C $O" ok
+  tlc $f "bug (extra): group overwrite -> sibling item dropped"  rscale_bug_group_overwrite "$R" violation
+  tlc $f "bug (extra): group overwrite -> other 7 intact"        rscale_bug_group_overwrite "$G $W $M $T $I $C $O" ok
+  tlc $f "bug 2: walk from import root -> nested crate misrouted" rscale_bug_walk_from_import_root "$W" violation
+  tlc $f "bug 2: walk from import root -> other 7 intact"        rscale_bug_walk_from_import_root "$G $R $M $T $I $C $O" ok
+  tlc $f "bug (extra): any ws passes   -> broken ws lands"       rscale_bug_any_workspace_passes "$W" violation
+  tlc $f "bug (extra): any ws passes   -> other 7 intact"        rscale_bug_any_workspace_passes "$G $R $M $T $I $C $O" ok
+  tlc $f "bug (extra): ignore exclude  -> excluded crate to root" rscale_bug_ignore_ws_exclude "$W" violation
+  tlc $f "bug (extra): ignore exclude  -> other 7 intact"        rscale_bug_ignore_ws_exclude "$G $R $M $T $I $C $O" ok
+  tlc $f "bug 3: fs::write only        -> linker loses +x"       rscale_bug_mirror_write_only "$M" violation
+  tlc $f "bug 3: fs::write only        -> other 7 intact"        rscale_bug_mirror_write_only "$G $R $W $T $I $C $O" ok
+  tlc $f "bug 4: target/ dir skip      -> tracked source dropped" rscale_bug_target_dir_skip "$T" violation
+  tlc $f "bug 4: target/ dir skip      -> other 7 intact"        rscale_bug_target_dir_skip "$G $R $W $M $I $C $O" ok
+  tlc $f "bug 5a: inline mod no scope  -> test caller edge lost" rscale_bug_inline_mod_no_scope "$I" violation
+  tlc $f "bug 5a: inline mod no scope  -> other 7 intact"        rscale_bug_inline_mod_no_scope "$G $R $W $M $T $C $O" ok
+  tlc $f "bug 5a': ignore local glob   -> glob caller edge lost" rscale_bug_ignore_local_glob "$I" violation
+  tlc $f "bug 5a': ignore local glob   -> other 7 intact"        rscale_bug_ignore_local_glob "$G $R $W $M $T $C $O" ok
+  tlc $f "bug 5b: skip cfg(test)       -> test-only error lands" rscale_bug_skip_cfg_test "$C" violation
+  tlc $f "bug 5b: skip cfg(test)       -> other 7 intact"        rscale_bug_skip_cfg_test "$G $R $W $M $T $I $O" ok
+  tlc $f "bug 6: single-thread sidecar -> orphan after EOF"      rscale_bug_single_thread_sidecar "$O" violation
+  tlc $f "bug 6: single-thread sidecar -> other 7 intact"        rscale_bug_single_thread_sidecar "$G $R $W $M $T $I $C" ok
+  tlc $f "bug (extra): exit w/o cancel -> orphan child process"  rscale_bug_exit_without_cancel "$O" violation
+  tlc $f "bug (extra): exit w/o cancel -> other 7 intact"        rscale_bug_exit_without_cancel "$G $R $W $M $T $I $C" ok
+  obs $f "reachable: A <-> B glob cycle resolves, 2 visits"     rscale_real "obsGlobTwoCycleResolved"
+  obs $f "reachable: A -> B -> C -> A resolves, 3 visits each"  rscale_real "obsGlobThreeCycleResolved"
+  obs $f "reachable: glob diamond resolves, C popped once"       rscale_real "obsGlobDiamondResolved"
+  obs $f "reachable: 2 siblings grouped in one module"           rscale_real "obsGroupedSiblings"
+  obs $f "reachable: nested standalone crate -> own manifest"   rscale_real "obsNestedStandaloneRouted"
+  obs $f "reachable: listed member crate -> root workspace"     rscale_real "obsAgentCrateRoutedToRoot"
+  obs $f "reachable: excluded crate -> own manifest"             rscale_real "obsExcludedCrateOwnManifest"
+  obs $f "reachable: multi-workspace commit lands"               rscale_real "obsMultiWorkspaceCommitLanded"
+  obs $f "reachable: 1 broken of 2 workspaces -> rejected"       rscale_real "obsMultiWorkspaceBrokenRejected"
+  obs $f "reachable: stale 0644 mirror regains +x"               rscale_real "obsStaleMirrorExecRepaired"
+  obs $f "reachable: tracked src/target/*.rs imported+mirrored"  rscale_real "obsTrackedTargetIncluded"
+  obs $f "reachable: ignored target/ artifact excluded"          rscale_real "obsIgnoredArtifactExcluded"
+  obs $f "reachable: SACE_EXCLUDE honored on tracked file"       rscale_real "obsUserExcludeHonored"
+  obs $f "reachable: rename_symbol via \`use super::*\`"         rscale_real "obsTestCallerRenamedViaGlob"
+  obs $f "reachable: rename_symbol via \`super::helper\`"        rscale_real "obsTestCallerRenamedViaSuper"
+  obs $f "reachable: partial rename caught by cfg(test)"         rscale_real "obsPartialRenameRejected"
+  obs $f "reachable: test-only type error rejected"              rscale_real "obsTestTypeErrorRejected"
+  obs $f "reachable: parent dies mid-job, clean exit"            rscale_real "obsParentDeathMidJobCleanExit"
+  obs $f "reachable: job completes while parent lives"           rscale_real "obsJobCompleted"
+  echo
+}
+
+check_fidelity_slice() {
+  local f=fidelity_and_fast_slice.qnt
+  local S="invMinimalSliceSound" P="invOrderPreservingProjection" T="invTestEdgesSound" D="invDeletedFileRoutedSound"
+  local W="invWorkspaceCacheCoherent" B="invBaselineDeltaSound" E="invNoEmptyCommits" N="invNonEmptyCommitAccepted"
+  echo "#### Model 16: fidelity & fast slice: minimal-slice validate_scoped, order-preserving projection, test edges + deleted-file routing + manifest cache, baseline-delta TS2307, empty-tx guard ($f)"
+  tlc $f "real: all 8 invariants (exhaustive)"                   fs_real "invAll" ok
+  tlc $f "real: composite test-edges + ws-cache invariant"       fs_real "invTestEdgesAndWorkspaceCacheSound" ok
+  tlc $f "bug 1: drop dep_order        -> dependency unloaded"   fs_bug_drop_dep_order "$S" violation
+  tlc $f "bug 1: drop dep_order        -> other 7 intact"        fs_bug_drop_dep_order "$P $T $D $W $B $E $N" ok
+  tlc $f "bug (extra): one-hop slice   -> transitive dep lost"   fs_bug_one_hop_slice "$S" violation
+  tlc $f "bug (extra): one-hop slice   -> other 7 intact"        fs_bug_one_hop_slice "$P $T $D $W $B $E $N" ok
+  tlc $f "bug 2: hoist imports         -> sys.path import breaks" fs_bug_hoist_imports "$P" violation
+  tlc $f "bug 2: hoist imports         -> other 7 intact"        fs_bug_hoist_imports "$S $T $D $W $B $E $N" ok
+  tlc $f "bug (extra): sort mod decls  -> mod order lost"        fs_bug_sort_mod_decls "$P" violation
+  tlc $f "bug (extra): sort mod decls  -> other 7 intact"        fs_bug_sort_mod_decls "$S $T $D $W $B $E $N" ok
+  tlc $f "bug (extra): drop doc comments -> doc detached"        fs_bug_drop_doc_comments "$P" violation
+  tlc $f "bug (extra): drop doc comments -> other 7 intact"      fs_bug_drop_doc_comments "$S $T $D $W $B $E $N" ok
+  tlc $f "bug 3a: ignore tests/ crate name -> tests/ breaks"     fs_bug_ignore_tests_crate_name "$T" violation
+  tlc $f "bug 3a: ignore tests/ crate name -> other 7 intact"    fs_bug_ignore_tests_crate_name "$S $P $D $W $B $E $N" ok
+  tlc $f "bug (extra): cfg(test) mod x; unmarked -> err lands"   fs_bug_cfg_test_not_propagated "$T" violation
+  tlc $f "bug (extra): cfg(test) mod x; unmarked -> other 7 intact" fs_bug_cfg_test_not_propagated "$S $P $D $W $B $E $N" ok
+  tlc $f "bug (extra): route deleted via after -> dropped"       fs_bug_route_deleted_via_after "$D" violation
+  tlc $f "bug (extra): route deleted via after -> other 7 intact" fs_bug_route_deleted_via_after "$S $P $T $W $B $E $N" ok
+  tlc $f "bug 3b: cache key = path only -> stale workspace"      fs_bug_cache_key_path_only "$W" violation
+  tlc $f "bug 3b: cache key = path only -> other 7 intact"       fs_bug_cache_key_path_only "$S $P $T $D $B $E $N" ok
+  tlc $f "bug 4: TS2307 by code alone  -> new import masked"     fs_bug_baseline_code_only "$B" violation
+  tlc $f "bug 4: TS2307 by code alone  -> other 7 intact"        fs_bug_baseline_code_only "$S $P $T $D $W $E $N" ok
+  tlc $f "bug (extra): ignore touched  -> edited import masked"  fs_bug_baseline_ignore_touched "$B" violation
+  tlc $f "bug (extra): ignore touched  -> other 7 intact"        fs_bug_baseline_ignore_touched "$S $P $T $D $W $E $N" ok
+  tlc $f "bug (extra): ignore external -> internal TS2307 masked" fs_bug_baseline_ignore_external "$B" violation
+  tlc $f "bug (extra): ignore external -> other 7 intact"       fs_bug_baseline_ignore_external "$S $P $T $D $W $E $N" ok
+  tlc $f "bug 5: allow empty commit    -> HEAD advances"         fs_bug_allow_empty_commit "$E" violation
+  tlc $f "bug 5: allow empty commit    -> other 7 intact"        fs_bug_allow_empty_commit "$S $P $T $D $W $B $N" ok
+  tlc $f "bug (extra): partial-kind guard -> import-only rejected" fs_bug_guard_partial_kinds "$N" violation
+  tlc $f "bug (extra): partial-kind guard -> other 7 intact"     fs_bug_guard_partial_kinds "$S $P $T $D $W $B $E" ok
+  obs $f "reachable: strict sub-slice commit lands"              fs_real "obsSliceSmallerLanded"
+  obs $f "reachable: dep_order-only error caught"                fs_real "obsDepOrderErrorCaught"
+  obs $f "reachable: >= 2-hop error caught on sub-slice"         fs_real "obsTransitiveErrorCaught"
+  obs $f "reachable: setup -> sys.path import round-trips"       fs_real "obsSysPathOrderRoundTrips"
+  obs $f "reachable: mod b; mod a; order round-trips"            fs_real "obsModOrderRoundTrips"
+  obs $f "reachable: doc-attached fn + import round-trips"       fs_real "obsDocAttachedRoundTrips"
+  obs $f "reachable: rename_symbol via tests/ mycrate::sym"      fs_real "obsRenamedViaCrateName"
+  obs $f "reachable: rename_symbol via cfg(test) mod x;"         fs_real "obsRenamedViaCfgTestMod"
+  obs $f "reachable: partial rename caught in tests/"            fs_real "obsPartialRenameRejected"
+  obs $f "reachable: cfg(test) mod x; type error rejected"       fs_real "obsCfgTestModErrorRejected"
+  obs $f "reachable: clean file deletion lands"                  fs_real "obsDeleteLanded"
+  obs $f "reachable: deleting core.rs under util.rs rejected"    fs_real "obsBrokenDeleteRejected"
+  obs $f "reachable: membership served from cache"               fs_real "obsCacheHitServed"
+  obs $f "reachable: manifest edit reroutes agent.rs"            fs_real "obsReroutedAfterManifestEdit"
+  obs $f "reachable: pre-existing wasm TS2307 suppressed, lands" fs_real "obsPreexistingWasmSuppressed"
+  obs $f "reachable: new wasm import rejected"                   fs_real "obsNewWasmImportRejected"
+  obs $f "reachable: edited wasm import line rejected"           fs_real "obsEditedImportRejected"
+  obs $f "reachable: internal ./gone TS2307 rejected"            fs_real "obsInternalNotFoundRejected"
+  obs $f "reachable: pre-existing internal TS2307 rejected"    fs_real "obsInternalPreexistingRejected"
+  obs $f "reachable: impacted call error rejected"               fs_real "obsImpactedCallErrorRejected"
+  obs $f "reachable: type error rejected"                        fs_real "obsTypeErrorRejected"
+  obs $f "reachable: empty tx rejected"                          fs_real "obsEmptyTxRejected"
+  obs $f "reachable: import-only tx lands"                       fs_real "obsImportOnlyLanded"
+  obs $f "reachable: container-only tx lands"                    fs_real "obsContainerOnlyLanded"
+  obs $f "reachable: delete-only tx lands"                       fs_real "obsDeleteOnlyLanded"
+  echo
+}
+
+check_network_tx() {
+  local f=network_tx_server.qnt
+  local X="invExpiredTxCannotCommit" P="invLeaseReaperNoDanglingPin" I="invIdempotentRetryExactOnce"
+  local C="invParallelPhase1CasSound" F="invFailedCommitPreservesTxAndPin" S="invStagedReadEquivOverlay"
+  echo "#### Model 17: networked tx server: lease-backed txs + reaper, idempotent retry, lock-free Phase 1 + Phase 2 CAS, failed-commit survival, staged-read overlay ($f)"
+  tlc $f "real: all 6 invariants (exhaustive)"                   ntx_real "invAll" ok
+  tlc $f "bug 1a: commit w/o lease check -> expired tx commits"  ntx_bug_commit_expired "$X" violation
+  tlc $f "bug 1a: commit w/o lease check -> other 5 intact"      ntx_bug_commit_expired "$P $I $C $F $S" ok
+  tlc $f "bug (extra): heartbeat revives -> expired tx commits"  ntx_bug_heartbeat_revives "$X" violation
+  tlc $f "bug (extra): heartbeat revives -> other 5 intact"      ntx_bug_heartbeat_revives "$P $I $C $F $S" ok
+  tlc $f "bug 1b: reaper keeps pin     -> dangling pin wedges GC" ntx_bug_reap_keeps_pin "$P" violation
+  tlc $f "bug 1b: reaper keeps pin     -> other 5 intact"        ntx_bug_reap_keeps_pin "$X $I $C $F $S" ok
+  tlc $f "bug 2: skip idempotency key  -> double commit / op"    ntx_bug_skip_idempotency "$I" violation
+  tlc $f "bug 2: skip idempotency key  -> other 5 intact"        ntx_bug_skip_idempotency "$X $P $C $F $S" ok
+  tlc $f "bug (extra): cache not atomic -> re-exec after crash"  ntx_bug_cache_not_atomic "$I" violation
+  tlc $f "bug (extra): cache not atomic -> other 5 intact"       ntx_bug_cache_not_atomic "$X $P $C $F $S" ok
+  tlc $f "bug 3: trust Phase-1 verdict -> stale validation lands" ntx_bug_trust_phase1 "$C" violation
+  tlc $f "bug 3: trust Phase-1 verdict -> other 5 intact"        ntx_bug_trust_phase1 "$X $P $I $F $S" ok
+  tlc $f "bug (extra): CAS w/o deps(impacted) -> unsound land"   ntx_bug_cas_no_impacted_deps "$C" violation
+  tlc $f "bug (extra): CAS w/o deps(impacted) -> other 5 intact" ntx_bug_cas_no_impacted_deps "$X $P $I $F $S" ok
+  tlc $f "bug 4: drop tx on failed commit -> staged work lost"   ntx_bug_drop_tx_on_fail "$F" violation
+  tlc $f "bug 4: drop tx on failed commit -> other 5 intact"     ntx_bug_drop_tx_on_fail "$X $P $I $C $S" ok
+  tlc $f "bug (extra): unpin on failed commit -> dangling base"  ntx_bug_unpin_on_fail "$F" violation
+  tlc $f "bug (extra): unpin on failed commit -> other 5 intact" ntx_bug_unpin_on_fail "$X $P $I $C $S" ok
+  tlc $f "bug 5: staged read uses main -> overlay mismatch"      ntx_bug_staged_reads_main "$S" violation
+  tlc $f "bug 5: staged read uses main -> other 5 intact"        ntx_bug_staged_reads_main "$X $P $I $C $F" ok
+  tlc $f "bug (extra): leak staged to main -> uncommitted read"  ntx_bug_leak_staged_to_main "$S" violation
+  tlc $f "bug (extra): leak staged to main -> other 5 intact"    ntx_bug_leak_staged_to_main "$X $P $I $C $F" ok
+  tlc $f "bug (extra): delete wins     -> re-created reads absent" ntx_bug_delete_wins "$S" violation
+  tlc $f "bug (extra): delete wins     -> other 5 intact"        ntx_bug_delete_wins "$X $P $I $C $F" ok
+  obs $f "reachable: heartbeat-extended tx commits"              ntx_real "obsHeartbeatExtendedCommit"
+  obs $f "reachable: crashed VM's tx reaped, base GC'd"          ntx_real "obsCrashedTxReapedAndReclaimed"
+  obs $f "reachable: expired tx reaped, pin released"            ntx_real "obsExpiredTxReapedPinReleased"
+  obs $f "reachable: write_symbol retry served from cache"       ntx_real "obsRetryWriteServedFromCache"
+  obs $f "reachable: commit retry served from cache"             ntx_real "obsRetryCommitServedFromCache"
+  obs $f "reachable: retry after server crash from cache"        ntx_real "obsRetryAfterCrashServedFromCache"
+  obs $f "reachable: Phase 1 runs while other holds the lock"    ntx_real "obsPhase1WhileLockHeld"
+  obs $f "reachable: dependency drift rejected at Phase 2"       ntx_real "obsDepDriftRejected"
+  obs $f "reachable: impacted drift rejected at Phase 2"         ntx_real "obsImpactedDriftRejected"
+  obs $f "reachable: both workers' commits land"                 ntx_real "obsBothWorkersLanded"
+  obs $f "reachable: behind-HEAD tx lands (disjoint drift)"      ntx_real "obsBehindHeadDisjointLanded"
+  obs $f "reachable: validation fail -> fix -> retry lands"      ntx_real "obsFixAndRetryLanded"
+  obs $f "reachable: stale base -> rebase -> retry lands"        ntx_real "obsRebaseAndRetryLanded"
+  obs $f "reachable: abandoned tx's base GC'd after expiry"      ntx_real "obsAbandonedTxBaseReclaimed"
+  obs $f "reachable: staged read differs from main read"         ntx_real "obsStagedReadIsolated"
+  obs $f "reachable: staged read sees base, not newer main"      ntx_real "obsStagedReadsBaseNotMain"
+  obs $f "reachable: write after delete visible in tx"           ntx_real "obsWriteAfterDeleteVisible"
+  obs $f "reachable: staged imports visible in read_container"   ntx_real "obsStagedImportsVisible"
+  echo
+}
+
+check_delta_and_readpool() {
+  local f=delta_and_readpool.qnt
+  local Q="invDeltaEquivFullProjection" A="invDeltaApplySafeAndAtomic" O="invTxDeltaOwnerOnly"
+  local P="invReadPoolSingleSnapshot" L="invReadPoolLockOrderSafe"
+  echo "#### Model 18: O(k) VM delta bundles (snapshot/tx equivalence, safe atomic apply, tx-owner ACL) + SQLite WAL ReadPool (single-snapshot reads, lock order) ($f)"
+  tlc $f "real: all 5 invariants (exhaustive)"                    dr_real "invAll" ok
+  tlc $f "real: delta equivalence + apply safety"                 dr_real "$Q $A" ok
+  tlc $f "real: owner ACL + pinned reads + lock order"            dr_real "$O $P $L" ok
+  tlc $f "bug 1a: miss deletes       -> stale VM files"          dr_bug_delta_miss_delete "$Q" violation
+  tlc $f "bug 1a: miss deletes       -> other 4 intact"          dr_bug_delta_miss_delete "$A $O $P $L" ok
+  tlc $f "bug 1b: miss ref container -> stale caller import"     dr_bug_delta_miss_ref_container "$Q" violation
+  tlc $f "bug 1b: miss ref container -> other 4 intact"          dr_bug_delta_miss_ref_container "$A $O $P $L" ok
+  tlc $f "bug 2a: mutate hard link   -> base image corrupted"    dr_bug_apply_mutate_hardlink "$A" violation
+  tlc $f "bug 2a: mutate hard link   -> other 4 intact"          dr_bug_apply_mutate_hardlink "$Q $O $P $L" ok
+  tlc $f "bug 2b: no precheck        -> partial on reject"       dr_bug_apply_no_precheck "$A" violation
+  tlc $f "bug 2b: no precheck        -> other 4 intact"          dr_bug_apply_no_precheck "$Q $O $P $L" ok
+  tlc $f "bug 2c: allow traversal    -> write escapes root"      dr_bug_apply_allow_traversal "$A" violation
+  tlc $f "bug 2c: allow traversal    -> other 4 intact"          dr_bug_apply_allow_traversal "$Q $O $P $L" ok
+  tlc $f "bug 3: no tx owner check   -> staged delta leaks"      dr_bug_tx_delta_no_owner_check "$O" violation
+  tlc $f "bug 3: no tx owner check   -> other 4 intact"          dr_bug_tx_delta_no_owner_check "$Q $A $P $L" ok
+  tlc $f "bug 4: no read tx          -> torn read"               dr_bug_readpool_no_read_tx "$P" violation
+  tlc $f "bug 4: no read tx          -> other 4 intact"          dr_bug_readpool_no_read_tx "$Q $A $O $L" ok
+  tlc $f "bug 5a: backfill holds lease -> lock order / deadlock" dr_bug_backfill_holds_lease "$L" violation
+  tlc $f "bug 5a: backfill holds lease -> other 4 intact"        dr_bug_backfill_holds_lease "$Q $A $O $P" ok
+  tlc $f "bug 5b: read conn writes   -> read-only violated"      dr_bug_read_conn_writes "$L" violation
+  tlc $f "bug 5b: read conn writes   -> other 4 intact"          dr_bug_read_conn_writes "$Q $A $O $P" ok
+  obs $f "reachable: O(k) snapshot delta applied"                 dr_real "obsOkSnapshotDeltaApplied"
+  obs $f "reachable: path move -> full-diff fallback, equal"      dr_real "obsFullDiffFallbackOnPathMove"
+  obs $f "reachable: snapshot delta deletes a file"               dr_real "obsSnapshotDeltaDeletes"
+  obs $f "reachable: tx delta re-projects untouched caller"       dr_real "obsTxDeltaCrossContainerRewrite"
+  obs $f "reachable: tx delta deletes a file"                     dr_real "obsTxDeltaDeletes"
+  obs $f "reachable: hard-linked base untouched after apply"      dr_real "obsHardLinkedBaseUntouched"
+  obs $f "reachable: tampered bundle rejected, dir unchanged"     dr_real "obsTamperedBundleRejected"
+  obs $f "reachable: retry after I/O failure completes"           dr_real "obsRetryAfterIoErrorOk"
+  obs $f "reachable: re-applying a verified bundle is a no-op"    dr_real "obsReapplyIdempotent"
+  obs $f "reachable: If-None-Match revalidation -> 304"           dr_real "obsEtag304"
+  obs $f "reachable: owner reads its own tx delta"                dr_real "obsOwnerReadsOwnTxDelta"
+  obs $f "reachable: admin reads a tx delta"                      dr_real "obsAdminReadsTxDelta"
+  obs $f "reachable: non-owner reader gets 403"                   dr_real "obsNonOwnerForbidden"
+  obs $f "reachable: pooled read pinned across live commit"       dr_real "obsPinnedAcrossLiveCommit"
+  obs $f "reachable: BEGIN DEFERRED pins at first SELECT"         dr_real "obsDeferredPinAtFirstSelect"
+  obs $f "reachable: writer-mutex fallback read consistent"       dr_real "obsWriterFallbackConsistent"
+  obs $f "reachable: backfill release->rebuild->fallback"         dr_real "obsBackfillReleaseRebuildFallback"
+  obs $f "reachable: backfill then index hit"                     dr_real "obsBackfillThenHit"
+  obs $f "reachable: concurrent backfill re-check skips rebuild"  dr_real "obsBackfillRecheckSkipsRebuild"
+  obs $f "reachable: reader blocks on busy pool slot"             dr_real "obsBlockedOnBusySlot"
+  echo
+}
+
+case "$which" in
+  gc)        check_gc ;;
+  merge)     check_merge ;;
+  commit)    check_commit ;;
+  warnings)  check_warnings ;;
+  memory)    check_memory ;;
+  sync)      check_sync ;;
+  delta)     check_delta ;;
+  slice)     check_slice ;;
+  extract)   check_extract ;;
+  dag)       check_dag ;;
+  rust)      check_rust_validator ;;
+  authoring) check_authoring ;;
+  polyglot)  check_polyglot ;;
+  scale)     check_scale_discovery ;;
+  rscale)    check_rust_scale ;;
+  fidelity)  check_fidelity_slice ;;
+  ntx)       check_network_tx ;;
+  dpool)     check_delta_and_readpool ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, merge, commit, warnings or all)"; exit 2 ;;
+esac
+
+end_all=$(date +%s)
+echo "Total elapsed: $((end_all - start_all))s"
+if [ "$failed" -eq 0 ]; then echo "ALL CHECKS PASSED"; else echo "SOME CHECKS FAILED (see logs/)"; fi
+exit "$failed"

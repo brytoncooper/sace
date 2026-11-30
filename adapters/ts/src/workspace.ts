@@ -1,0 +1,1238 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import ts from "typescript";
+
+// ── Source file listing ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Directory (and file) names never imported, on top of `SKIP_DOT_DIRS` (`.next`, `.turbo`, ...).
+ * Only dependency, build, coverage and test-output directories: business code commonly lives in
+ * directories with generic names such as `reports/`, so those are never excluded by default
+ * (`SACE_EXCLUDE` adds more).
+ */
+export const DEFAULT_EXCLUDED_DIRS: ReadonlySet<string> = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  "playwright-report",
+  "test-results",
+  "tmp",
+  "target",
+  "cdk.out",
+  "__pycache__",
+  "local-repos",
+  "benchmark-results",
+  "recordings",
+  "brag-output",
+  "pacts",
+]);
+
+/**
+ * Dot-named directories (and files) never imported: VCS metadata, framework build output, caches,
+ * package-manager state, editor settings and agent / tool state. Every other dot-name IS imported, so
+ * tracked tooling such as `.github/scripts/*.mjs`, `.scripts/` or `.config/` is indexed (issue #70).
+ * Matched case-insensitively (`.DS_Store`, `.IDEA`).
+ */
+export const SKIP_DOT_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  ".next",
+  ".nuxt",
+  ".turbo",
+  ".cache",
+  ".svelte-kit",
+  ".parcel-cache",
+  ".yarn",
+  ".pnpm-store",
+  ".venv",
+  ".idea",
+  ".vscode",
+  ".output",
+  ".vercel",
+  ".netlify",
+  ".angular",
+  ".nx",
+  ".vite",
+  ".storybook-static",
+  ".sace",
+  ".claude",
+  ".cursor",
+  ".ds_store",
+]);
+
+const TS_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/;
+
+const TS_DECLARATION_RE = /\.d\.(?:ts|tsx|mts|cts)$/;
+
+/** `.ts` / `.tsx` / `.mts` / `.cts`, excluding declaration files. */
+export function isTsSourcePath(p: string): boolean {
+  return TS_SOURCE_RE.test(p) && !TS_DECLARATION_RE.test(p);
+}
+
+const JS_SOURCE_RE = /\.(?:js|jsx|mjs|cjs)$/;
+
+/** Plain JavaScript: `.js` / `.jsx` / `.mjs` / `.cjs`. */
+export function isJsSourcePath(p: string): boolean {
+  return JS_SOURCE_RE.test(p);
+}
+
+/** Every source file the adapter imports: TypeScript (no declaration files) and plain JavaScript. */
+export function isSourcePath(p: string): boolean {
+  return isTsSourcePath(p) || isJsSourcePath(p);
+}
+
+export function toPosix(p: string): string {
+  return p.split(path.sep).join("/");
+}
+
+function extraExcludes(): Set<string> {
+  return new Set(
+    (process.env["SACE_EXCLUDE"] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+/** True when a path segment (directory or file name) is excluded from import. */
+export function isExcludedName(name: string, extra: ReadonlySet<string>): boolean {
+  if (name.startsWith(".") && SKIP_DOT_DIRS.has(name.toLowerCase())) return true;
+  return DEFAULT_EXCLUDED_DIRS.has(name) || extra.has(name);
+}
+
+/** `SACE_RESPECT_GITIGNORE` (default ON; `0` / `false` / `no` / `off` disable it). */
+export function respectGitignore(): boolean {
+  const v = (process.env["SACE_RESPECT_GITIGNORE"] ?? "").trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "no" || v === "off");
+}
+
+/**
+ * Repo-relative paths of every tracked or untracked-but-not-ignored file under `root`
+ * (`git ls-files --cached --others --exclude-standard`), or `null` when `root` is not inside a git
+ * worktree, git is unavailable, gitignore support is disabled, or git lists nothing (e.g. `root`
+ * itself is ignored by an enclosing repository).
+ */
+export function gitListFiles(root: string): string[] | null {
+  if (!respectGitignore()) return null;
+  let out: string;
+  try {
+    out = execFileSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      encoding: "utf8",
+      maxBuffer: 1024 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return null;
+  }
+  const seen = new Set<string>();
+  for (const rel of out.split("\0")) {
+    if (rel) seen.add(rel);
+  }
+  return seen.size === 0 ? null : Array.from(seen);
+}
+
+/**
+ * Sorted absolute paths of every file under `rootDir` whose repo-relative POSIX path passes `accept`,
+ * skipping `SKIP_DOT_DIRS`, `DEFAULT_EXCLUDED_DIRS` and `SACE_EXCLUDE` segments. Uses `git ls-files` (so
+ * `.gitignore`, nested ignores, `.git/info/exclude` and global excludes apply) and falls back to a
+ * recursive walk. The git list is filtered with the SAME exclusion rule, so it is always a subset of
+ * what the walk returns.
+ */
+export function collectSourceFiles(rootDir: string, accept: (relPosix: string) => boolean): string[] {
+  const extra = extraExcludes();
+  const results: string[] = [];
+  const listed = gitListFiles(rootDir);
+  if (listed) {
+    for (const rel of listed) {
+      if (!accept(rel)) continue;
+      if (rel.split("/").some((seg) => isExcludedName(seg, extra))) continue;
+      const abs = path.join(rootDir, rel);
+      try {
+        // `--cached` also lists files deleted from the working tree; symlinks are skipped like the walk does.
+        if (fs.lstatSync(abs).isFile()) results.push(abs);
+      } catch {
+        // deleted in the working tree
+      }
+    }
+    results.sort();
+    return results;
+  }
+
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (isExcludedName(entry.name, extra)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && accept(toPosix(path.relative(rootDir, full)))) {
+        results.push(full);
+      }
+    }
+  };
+  walk(rootDir);
+  results.sort();
+  return results;
+}
+
+// ── Config file watching ────────────────────────────────────────────────────────────────────
+
+/** `mtimeMs` + `size` of a watched config file, or `null` while it does not exist. */
+export type FileStamp = { mtimeMs: number; size: number } | null;
+
+export function statStamp(absPath: string): FileStamp {
+  try {
+    const st = fs.statSync(absPath);
+    return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The config files (`tsconfig` chains, `package.json`s, lockfiles) a cached value was derived from,
+ * each with the stamp it had when it was read. Absent files are watched too, so creating one counts.
+ */
+export class ConfigWatch {
+  private readonly stamps = new Map<string, FileStamp>();
+
+  /** Record `absPath` (call BEFORE reading it: a write racing the read then shows up as a change). */
+  track(absPath: string): void {
+    const abs = path.resolve(absPath);
+    if (!this.stamps.has(abs)) this.stamps.set(abs, statStamp(abs));
+  }
+
+  /** One `stat` per watched file and no reads: was any of them created, deleted or rewritten? */
+  changed(): boolean {
+    for (const [abs, old] of this.stamps) {
+      const now = statStamp(abs);
+      if (now === null || old === null ? now !== old : now.mtimeMs !== old.mtimeMs || now.size !== old.size) return true;
+    }
+    return false;
+  }
+
+  files(): string[] {
+    return Array.from(this.stamps.keys()).sort();
+  }
+}
+
+/** Root-level files that change what workspace packages resolve to (installs, workspace globs). */
+const ROOT_MANIFESTS = ["package.json", "package-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock"];
+
+// ── tsconfig ────────────────────────────────────────────────────────────────────────────────
+
+const MAX_EXTENDS_DEPTH = 8;
+
+export interface TsconfigChain {
+  options: Record<string, unknown>;
+  /** Absolute directory `paths` targets are relative to (`baseUrl` if set, else the defining config's dir). */
+  pathsBase: string | null;
+  baseUrlAbs: string | null;
+}
+
+function resolveExtends(fromDir: string, ext: string): string | null {
+  const tryFile = (p: string): string | null => {
+    try {
+      return fs.statSync(p).isFile() ? p : null;
+    } catch {
+      return null;
+    }
+  };
+  if (ext.startsWith(".") || path.isAbsolute(ext)) {
+    const base = path.resolve(fromDir, ext);
+    return tryFile(base) ?? tryFile(`${base}.json`) ?? tryFile(path.join(base, "tsconfig.json"));
+  }
+  // Package extends (`@tsconfig/node20/tsconfig.json`, `@acme/tsconfig`): search node_modules upward.
+  let cur = fromDir;
+  for (let i = 0; i < 32; i++) {
+    const base = path.join(cur, "node_modules", ext);
+    const hit = tryFile(base) ?? tryFile(`${base}.json`) ?? tryFile(path.join(base, "tsconfig.json"));
+    if (hit) return hit;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Merge a tsconfig `extends` chain (depth-capped, cycle-safe). `ts.readConfigFile` is the real TS JSON
+ * parser: it tolerates `//` and `/* *\/` comments and trailing commas without mangling strings such as
+ * `"@command/*"` or `"libs/*\/src/index.ts"`.
+ */
+export function readTsconfigChain(
+  configPath: string,
+  depth: number = 0,
+  visited: Set<string> = new Set<string>(),
+  watch?: ConfigWatch,
+): TsconfigChain {
+  const empty: TsconfigChain = { options: {}, pathsBase: null, baseUrlAbs: null };
+  const abs = path.resolve(configPath);
+  if (depth > MAX_EXTENDS_DEPTH || visited.has(abs)) return empty;
+  watch?.track(abs);
+  if (!fs.existsSync(abs)) return empty;
+  visited.add(abs);
+  const parsed = ts.readConfigFile(abs, ts.sys.readFile);
+  if (parsed.error || !parsed.config || typeof parsed.config !== "object") return empty;
+  const cfg = parsed.config as { extends?: unknown; compilerOptions?: Record<string, unknown> };
+  const dir = path.dirname(abs);
+
+  let merged: TsconfigChain = { options: {}, pathsBase: null, baseUrlAbs: null };
+  const extList = Array.isArray(cfg.extends)
+    ? cfg.extends.filter((e): e is string => typeof e === "string")
+    : typeof cfg.extends === "string"
+      ? [cfg.extends]
+      : [];
+  for (const ext of extList) {
+    const target = resolveExtends(dir, ext);
+    if (!target) continue;
+    const parent = readTsconfigChain(target, depth + 1, visited, watch);
+    merged = {
+      options: { ...merged.options, ...parent.options },
+      pathsBase: parent.pathsBase ?? merged.pathsBase,
+      baseUrlAbs: parent.baseUrlAbs ?? merged.baseUrlAbs,
+    };
+  }
+  const own = cfg.compilerOptions ?? {};
+  merged.options = { ...merged.options, ...own };
+  if (typeof own["baseUrl"] === "string") merged.baseUrlAbs = path.resolve(dir, own["baseUrl"]);
+  if (own["paths"] && typeof own["paths"] === "object") merged.pathsBase = dir;
+  // `rootDirs` entries are relative to the config that sets them: keep them absolute.
+  if (Array.isArray(own["rootDirs"])) {
+    merged.options["rootDirs"] = own["rootDirs"].filter((r): r is string => typeof r === "string").map((r) => path.resolve(dir, r));
+  }
+  return merged;
+}
+
+// ── Workspace configuration ─────────────────────────────────────────────────────────────────
+
+export interface PathsEntry {
+  pattern: string;
+  prefix: string;
+  suffix: string;
+  hasWildcard: boolean;
+  /** Repo-relative POSIX targets (may contain one `*`). */
+  targets: string[];
+}
+
+export interface WorkspacePackage {
+  name: string;
+  /** Repo-relative POSIX directory ("" for the repo root). */
+  dirRel: string;
+  /** Subpath (`.`, `./foo`, `./*`) -> candidate targets relative to `dirRel`. */
+  exports: Map<string, string[]>;
+  /** `types` / `typings` / `module` / `main` targets relative to `dirRel`. */
+  entryFields: string[];
+}
+
+/**
+ * Relative specifier style: `.js` (NodeNext), extensionless (bundlers), or `ts` (the target's own
+ * `.ts` / `.tsx` / `.mts` / `.cts` source extension: Node type stripping, `allowImportingTsExtensions`).
+ */
+export type ImportExtStyle = "js" | "none" | "ts";
+
+export interface WorkspaceConfig {
+  absRoot: string;
+  hasTsconfig: boolean;
+  /** Lower-cased `compilerOptions.moduleResolution` of the nearest tsconfig chain (or null). */
+  moduleResolution: string | null;
+  pathsExact: Map<string, PathsEntry>;
+  /** Wildcard patterns, longest prefix first. */
+  pathsWildcard: PathsEntry[];
+  packages: Map<string, WorkspacePackage>;
+  /** Directories (repo-relative) already probed for a `package.json`. */
+  probedPackageDirs: Set<string>;
+  /** Cached repo-wide import extension style (computed lazily). */
+  extStyle: ImportExtStyle | null;
+  /** `compilerOptions.allowJs` / `checkJs` of the nearest tsconfig chain that sets them (or null). */
+  allowJs: boolean | null;
+  checkJs: boolean | null;
+  /** Effective `noImplicitAny` (`noImplicitAny`, else `strict`) of the nearest chain setting either (or null). */
+  noImplicitAny: boolean | null;
+  /** Every config file this was derived from (see `refreshWorkspaceConfigIfChanged`). */
+  watch: ConfigWatch;
+  /**
+   * `compilerOptions.rootDirs` of the nearest chain that sets it, repo-relative POSIX ("" = the
+   * root): virtual directories merged for relative imports (React Router / Remix `./+types/*`).
+   */
+  rootDirs?: string[];
+}
+
+const workspaceConfigCache = new Map<string, WorkspaceConfig>();
+
+/** Candidate tsconfig files: the root's own, then each ancestor's, up to the git root / $HOME. */
+function tsconfigCandidates(absRoot: string, watch?: ConfigWatch): string[] {
+  const out: string[] = [];
+  let home = "";
+  try {
+    home = fs.realpathSync(os.homedir());
+  } catch {
+    home = os.homedir();
+  }
+  let cur = absRoot;
+  for (let depth = 0; depth < 12; depth++) {
+    for (const name of ["tsconfig.json", "tsconfig.base.json"]) {
+      const p = path.join(cur, name);
+      watch?.track(p);
+      if (fs.existsSync(p)) out.push(p);
+    }
+    if (fs.existsSync(path.join(cur, ".git"))) break;
+    const parent = path.dirname(cur);
+    if (parent === cur || parent === home || cur === home) break;
+    cur = parent;
+  }
+  return out;
+}
+
+function realRoot(repoRoot: string): string {
+  const abs = path.resolve(repoRoot);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** Load (and cache per root) the workspace's tsconfig aliases and module resolution. */
+export function getWorkspaceConfig(repoRoot: string): WorkspaceConfig {
+  const absRoot = path.resolve(repoRoot);
+  const cached = workspaceConfigCache.get(absRoot);
+  if (cached) return cached;
+  const realAbs = realRoot(absRoot);
+
+  const watch = new ConfigWatch();
+  for (const name of ROOT_MANIFESTS) watch.track(path.join(realAbs, name));
+  const candidates = tsconfigCandidates(realAbs, watch);
+  let moduleResolution: string | null = null;
+  let module: string | null = null;
+  let pathsChain: TsconfigChain | null = null;
+  let allowJs: boolean | null = null;
+  let checkJs: boolean | null = null;
+  let noImplicitAny: boolean | null = null;
+  let rootDirs: string[] | undefined;
+  for (const c of candidates) {
+    const chain = readTsconfigChain(c, 0, new Set<string>(), watch);
+    if (allowJs === null && typeof chain.options["allowJs"] === "boolean") allowJs = chain.options["allowJs"] as boolean;
+    if (checkJs === null && typeof chain.options["checkJs"] === "boolean") checkJs = chain.options["checkJs"] as boolean;
+    if (noImplicitAny === null) {
+      const v = chain.options["noImplicitAny"] ?? chain.options["strict"];
+      if (typeof v === "boolean") noImplicitAny = v;
+    }
+    if (rootDirs === undefined && Array.isArray(chain.options["rootDirs"])) {
+      rootDirs = (chain.options["rootDirs"] as string[]).map((r) => toPosix(path.relative(realAbs, r)));
+    }
+    if (moduleResolution === null && typeof chain.options["moduleResolution"] === "string") {
+      moduleResolution = (chain.options["moduleResolution"] as string).toLowerCase();
+    }
+    if (module === null && typeof chain.options["module"] === "string") {
+      module = (chain.options["module"] as string).toLowerCase();
+    }
+    if (!pathsChain && chain.options["paths"] && typeof chain.options["paths"] === "object") {
+      pathsChain = chain;
+    }
+  }
+  if (moduleResolution === null && (module === "nodenext" || module === "node16" || module === "node18")) {
+    moduleResolution = module;
+  }
+
+  const pathsExact = new Map<string, PathsEntry>();
+  const pathsWildcard: PathsEntry[] = [];
+  if (pathsChain) {
+    const base = pathsChain.baseUrlAbs ?? pathsChain.pathsBase ?? realAbs;
+    const raw = pathsChain.options["paths"] as Record<string, unknown>;
+    for (const [pattern, targetsRaw] of Object.entries(raw)) {
+      if (!Array.isArray(targetsRaw)) continue;
+      const targets = targetsRaw
+        .filter((t): t is string => typeof t === "string")
+        .map((t) => toPosix(path.relative(realAbs, path.resolve(base, t))));
+      const star = pattern.indexOf("*");
+      const entry: PathsEntry = {
+        pattern,
+        prefix: star >= 0 ? pattern.slice(0, star) : pattern,
+        suffix: star >= 0 ? pattern.slice(star + 1) : "",
+        hasWildcard: star >= 0,
+        targets,
+      };
+      if (star >= 0) pathsWildcard.push(entry);
+      else pathsExact.set(pattern, entry);
+    }
+    pathsWildcard.sort((a, b) => b.prefix.length - a.prefix.length || a.pattern.localeCompare(b.pattern));
+  }
+
+  const cfg: WorkspaceConfig = {
+    absRoot: realAbs,
+    hasTsconfig: candidates.length > 0,
+    moduleResolution,
+    pathsExact,
+    pathsWildcard,
+    packages: new Map(),
+    probedPackageDirs: new Set(),
+    extStyle: null,
+    allowJs,
+    checkJs,
+    noImplicitAny,
+    watch,
+    ...(rootDirs ? { rootDirs } : {}),
+  };
+  workspaceConfigCache.set(absRoot, cfg);
+  return cfg;
+}
+
+/**
+ * Rebuild the cached configuration of `repoRoot` if one of its tsconfig / package.json / lockfile
+ * inputs changed on disk since it was read, so new `paths` aliases or workspace `exports` apply on
+ * the next call without restarting the sidecar. Unchanged: one `stat` per watched file, no reads.
+ * Returns whether it was rebuilt (callers then drop what they derived from it).
+ */
+export function refreshWorkspaceConfigIfChanged(repoRoot: string): boolean {
+  const absRoot = path.resolve(repoRoot);
+  const cached = workspaceConfigCache.get(absRoot);
+  if (!cached || !cached.watch.changed()) return false;
+  workspaceConfigCache.delete(absRoot);
+  const fresh = getWorkspaceConfig(absRoot);
+  // The import extension style is a property of the sources (seeded from the file list at import):
+  // keep it unless the resolution mode that can force it changed.
+  if (fresh.moduleResolution === cached.moduleResolution) fresh.extStyle = cached.extStyle;
+  return true;
+}
+
+/** Forget cached workspace configuration (a fresh `import_repo` re-reads tsconfig / package.json). */
+export function resetWorkspaceConfig(repoRoot: string): void {
+  workspaceConfigCache.delete(path.resolve(repoRoot));
+}
+
+/** `exports` value -> ordered candidate targets (types first, then ESM, then CJS). */
+function exportConditionTargets(v: unknown, depth = 0): string[] {
+  if (depth > 6) return [];
+  if (typeof v === "string") return [v];
+  if (Array.isArray(v)) return v.flatMap((x) => exportConditionTargets(x, depth + 1));
+  if (!v || typeof v !== "object") return [];
+  const obj = v as Record<string, unknown>;
+  const order = ["types", "typings", "source", "development", "import", "module", "node", "default", "require"];
+  const out: string[] = [];
+  for (const k of order) {
+    if (k in obj) out.push(...exportConditionTargets(obj[k], depth + 1));
+  }
+  for (const [k, val] of Object.entries(obj)) {
+    if (!order.includes(k)) out.push(...exportConditionTargets(val, depth + 1));
+  }
+  return out;
+}
+
+function parsePackageJson(absFile: string, dirRel: string): WorkspacePackage | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(absFile, "utf8");
+  } catch {
+    return null;
+  }
+  let pkg: Record<string, unknown>;
+  try {
+    pkg = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    const loose = ts.parseConfigFileTextToJson(absFile, text);
+    if (loose.error || !loose.config) return null;
+    pkg = loose.config as Record<string, unknown>;
+  }
+  if (typeof pkg["name"] !== "string" || !pkg["name"]) return null;
+  const exportsMap = new Map<string, string[]>();
+  const exp = pkg["exports"];
+  if (typeof exp === "string" || Array.isArray(exp)) {
+    exportsMap.set(".", exportConditionTargets(exp));
+  } else if (exp && typeof exp === "object") {
+    const keys = Object.keys(exp as Record<string, unknown>);
+    if (keys.some((k) => k.startsWith("."))) {
+      for (const k of keys) {
+        if (k.startsWith(".")) exportsMap.set(k, exportConditionTargets((exp as Record<string, unknown>)[k]));
+      }
+    } else {
+      exportsMap.set(".", exportConditionTargets(exp));
+    }
+  }
+  const entryFields: string[] = [];
+  for (const f of ["types", "typings", "source", "module", "main"]) {
+    if (typeof pkg[f] === "string") entryFields.push(pkg[f] as string);
+  }
+  return { name: pkg["name"] as string, dirRel, exports: exportsMap, entryFields };
+}
+
+/**
+ * Register every workspace `package.json` found in the directories (and ancestors up to the root) of
+ * `relFiles`. Each directory is probed once per process, so repeated calls are O(new directories).
+ */
+export function discoverWorkspacePackages(cfg: WorkspaceConfig, relFiles: Iterable<string>): void {
+  for (const rel of relFiles) {
+    let dir = path.posix.dirname(rel);
+    for (let i = 0; i < 64; i++) {
+      const key = dir === "." ? "" : dir;
+      if (key.startsWith("..")) break;
+      if (cfg.probedPackageDirs.has(key)) break;
+      cfg.probedPackageDirs.add(key);
+      const pj = path.join(cfg.absRoot, key, "package.json");
+      if (fs.existsSync(pj)) {
+        cfg.watch.track(pj);
+        const pkg = parsePackageJson(pj, key);
+        // First (shallowest-sorted) wins on duplicate names; keeps resolution deterministic.
+        if (pkg && (!cfg.packages.has(pkg.name) || cfg.packages.get(pkg.name)!.dirRel > key)) {
+          cfg.packages.set(pkg.name, pkg);
+        }
+      }
+      if (key === "") break;
+      dir = path.posix.dirname(key);
+    }
+  }
+}
+
+// ── Import extension style ──────────────────────────────────────────────────────────────────
+
+const JS_EXT_SPEC_RE = /\.(?:[cm]?js|jsx)$/;
+
+const RELATIVE_SPEC_RE = /(?:from\s+|import\s*\(\s*|import\s+|export\s+\*\s+from\s+)["'](\.{1,2}\/[^"']*)["']/g;
+
+/**
+ * Count relative module specifiers in source text: with a `.js`-style extension, with an explicit
+ * TypeScript source extension (`./assets.ts`; never `.d.ts`), and extensionless.
+ */
+export function countSpecifierStyles(text: string): { js: number; none: number; ts: number } {
+  let js = 0;
+  let none = 0;
+  let tsExt = 0;
+  RELATIVE_SPEC_RE.lastIndex = 0;
+  for (let m = RELATIVE_SPEC_RE.exec(text); m; m = RELATIVE_SPEC_RE.exec(text)) {
+    const spec = m[1]!;
+    if (JS_EXT_SPEC_RE.test(spec)) js++;
+    else if (/\.[cm]?tsx?$/.test(spec) && !/\.d\.[cm]?ts$/.test(spec)) tsExt++;
+    else if (!/\.(?:json|css|scss|svg|png|ts|tsx|mts|cts)$/.test(spec)) none++;
+  }
+  return { js, none, ts: tsExt };
+}
+
+function styleFromResolution(cfg: WorkspaceConfig): ImportExtStyle {
+  const mr = cfg.moduleResolution;
+  if (mr === "nodenext" || mr === "node16" || mr === "node18") return "js";
+  if (mr === "bundler" || mr === "node" || mr === "node10" || mr === "classic") return "none";
+  return "js";
+}
+
+/**
+ * Repo-wide import extension style: `nodenext` / `node16` always need `.js`; otherwise the majority
+ * style of relative specifiers in (up to) the first 200 sorted source files decides; with no evidence
+ * the tsconfig resolution decides (`bundler` / `node` -> extensionless), and with no tsconfig `.js`.
+ */
+export function repoImportExtStyle(cfg: WorkspaceConfig, absFiles?: string[]): ImportExtStyle {
+  if (cfg.extStyle) return cfg.extStyle;
+  const byResolution = styleFromResolution(cfg);
+  const mr = cfg.moduleResolution;
+  if (mr === "nodenext" || mr === "node16" || mr === "node18") {
+    cfg.extStyle = "js";
+    return "js";
+  }
+  const files = absFiles ?? collectSourceFiles(cfg.absRoot, isSourcePath);
+  let js = 0;
+  let none = 0;
+  for (const f of files.slice(0, 200)) {
+    try {
+      const c = countSpecifierStyles(fs.readFileSync(f, "utf8"));
+      js += c.js;
+      none += c.none;
+    } catch {
+      // unreadable
+    }
+  }
+  cfg.extStyle = js === none ? byResolution : js > none ? "js" : "none";
+  return cfg.extStyle;
+}
+
+/**
+ * Style evidenced by one container's own stored (verbatim) import lines, if any. Explicit `.ts`
+ * specifiers are always stored verbatim, so a file written for Node type stripping keeps deriving
+ * `./x.ts` imports even in a repository whose majority style is `.js`.
+ */
+export function containerImportExtStyle(importLines: string[]): ImportExtStyle | null {
+  let js = 0;
+  let none = 0;
+  let tsExt = 0;
+  for (const line of importLines) {
+    const c = countSpecifierStyles(line);
+    js += c.js;
+    none += c.none;
+    tsExt += c.ts;
+  }
+  if (tsExt > js && tsExt > none) return "ts";
+  if (js === none) return null;
+  return js > none ? "js" : "none";
+}
+
+/** Whether `module` / `moduleResolution` must be `NodeNext` (else `Bundler`, which accepts extensionless). */
+export function usesNodeNextResolution(cfg: WorkspaceConfig | null): boolean {
+  if (!cfg) return true;
+  const mr = cfg.moduleResolution;
+  if (mr === "nodenext" || mr === "node16" || mr === "node18") return true;
+  if (mr) return false;
+  return repoImportExtStyle(cfg) === "js";
+}
+
+// ── Module resolver ─────────────────────────────────────────────────────────────────────────
+
+export type ResolveResult =
+  /** Resolved to a source file in the file set. */
+  | { kind: "file"; rel: string }
+  /** Relative / alias / workspace specifier that matches nothing in the file set. */
+  | { kind: "unresolved" }
+  /** npm package, `node:` builtin, or anything else outside the repository. */
+  | { kind: "external" };
+
+export function isRelativeSpecifier(spec: string): boolean {
+  return spec === "." || spec === ".." || spec.startsWith("./") || spec.startsWith("../");
+}
+
+/**
+ * The one module resolver: relative specifiers, tsconfig `paths` (exact first, then longest
+ * wildcard prefix — like TypeScript) and workspace packages (`exports` / `types` / `main`, with
+ * `dist/` -> `src/` and `.js` -> `.ts` source mapping). Answers are over repo-relative paths in
+ * `files`; non-relative answers are memoized per specifier.
+ */
+export class ModuleResolver {
+  private readonly bareCache = new Map<string, ResolveResult>();
+
+  /**
+   * @param probeRoot absolute repository root used to recognise relative imports of NON-TypeScript
+   *   files that exist on disk (`./legacy.js`, `./data.json`, `./types.d.ts`, `./logo.svg`): those are
+   *   external to the snapshot, not unresolved.
+   */
+  constructor(
+    readonly files: ReadonlySet<string>,
+    readonly cfg: WorkspaceConfig | null,
+    readonly probeRoot: string | null = null,
+  ) {}
+
+  private existsOnDisk(baseRel: string): boolean {
+    if (!this.probeRoot) return false;
+    const abs = path.join(this.probeRoot, baseRel);
+    const stripped = abs.replace(/\.(?:[cm]?jsx?|[cm]?tsx?)$/, "");
+    for (const c of [
+      abs,
+      `${stripped}.js`,
+      `${stripped}.jsx`,
+      `${stripped}.mjs`,
+      `${stripped}.cjs`,
+      `${stripped}.d.ts`,
+      `${stripped}.d.mts`,
+      `${stripped}.d.cts`,
+      `${stripped}.json`,
+      path.join(abs, "index.js"),
+      path.join(abs, "index.d.ts"),
+    ]) {
+      try {
+        if (fs.statSync(c).isFile()) return true;
+      } catch {
+        // missing
+      }
+    }
+    return false;
+  }
+
+  /**
+   * tsconfig `rootDirs` (issue #78): a relative import that misses is looked up under the same
+   * relative path in every other root dir. A hit in the snapshot is that file; a source that only
+   * exists on disk (gitignored typegen output such as `.react-router/types/app/routes/+types/home.ts`)
+   * is external. A React Router / Remix typegen import (a `+types/` path segment) whose generated
+   * root dir does not exist yet (typegen not run) is external too; any other miss stays
+   * `Unresolved`. `null` = the path is not covered by `rootDirs`.
+   */
+  private resolveViaRootDirs(baseRel: string): ResolveResult | null {
+    const roots = this.cfg?.rootDirs ?? [];
+    const within = (root: string): string | null =>
+      root === "" ? baseRel : baseRel.startsWith(`${root}/`) ? baseRel.slice(root.length + 1) : null;
+    const home = roots.filter((r) => within(r) !== null).sort((a, b) => b.length - a.length)[0];
+    if (home === undefined) return null;
+    const suffix = within(home)!;
+    const probeRoot = this.probeRoot ?? this.cfg?.absRoot ?? null;
+    let generated = false;
+    for (const root of roots) {
+      if (root === home || root.startsWith("..")) continue;
+      const cand = path.posix.normalize(root === "" ? suffix : `${root}/${suffix}`);
+      const hit = this.resolveBase(cand);
+      if (hit) return { kind: "file", rel: hit };
+      if (!probeRoot) continue;
+      const stripped = path.join(probeRoot, cand).replace(/\.(?:[cm]?jsx?|[cm]?tsx?)$/, "");
+      const onDisk = [".ts", ".tsx", ".mts", ".cts", ".d.ts"].some((ext) => {
+        try {
+          return fs.statSync(`${stripped}${ext}`).isFile();
+        } catch {
+          return false;
+        }
+      });
+      if (onDisk || this.existsOnDisk(cand)) return { kind: "external" };
+      if (/(?:^|\/)\+types\//.test(suffix) && !fs.existsSync(path.join(probeRoot, root))) generated = true;
+    }
+    return generated ? { kind: "external" } : null;
+  }
+
+  /** Resolve a repo-relative base path (with or without extension, or a directory) to a file. */
+  resolveBase(baseRel: string): string | null {
+    const files = this.files;
+    const extMatch = /\.(?:[cm]?jsx?|[cm]?tsx?)$/.exec(baseRel);
+    const stripped = extMatch ? baseRel.slice(0, -extMatch[0].length) : baseRel;
+    const ext = extMatch?.[0] ?? "";
+    const preferred: string[] = [];
+    if (ext === ".mjs" || ext === ".mts") preferred.push(`${stripped}.mts`);
+    if (ext === ".cjs" || ext === ".cts") preferred.push(`${stripped}.cts`);
+    if (ext === ".tsx" || ext === ".jsx") preferred.push(`${stripped}.tsx`);
+    const candidates = [
+      ...preferred,
+      `${stripped}.ts`,
+      `${stripped}.tsx`,
+      `${stripped}.mts`,
+      `${stripped}.cts`,
+      `${stripped}/index.ts`,
+      `${stripped}/index.tsx`,
+      `${stripped}/index.mts`,
+      `${stripped}/index.cts`,
+      baseRel,
+      `${baseRel}/index.ts`,
+      `${baseRel}/index.tsx`,
+      // Plain JavaScript sources (TypeScript sources of the same base name win, like `tsc`).
+      `${stripped}.js`,
+      `${stripped}.jsx`,
+      `${stripped}.mjs`,
+      `${stripped}.cjs`,
+      `${baseRel}/index.js`,
+      `${baseRel}/index.jsx`,
+      `${baseRel}/index.mjs`,
+      `${baseRel}/index.cjs`,
+    ];
+    for (const c of candidates) {
+      const n = path.posix.normalize(c);
+      if (files.has(n)) return n;
+    }
+    return null;
+  }
+
+  resolve(fromRel: string, spec: string): ResolveResult {
+    if (isRelativeSpecifier(spec)) {
+      const base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec));
+      const hit = this.resolveBase(base);
+      if (hit) return { kind: "file", rel: hit };
+      if (this.existsOnDisk(base)) return { kind: "external" };
+      return this.resolveViaRootDirs(base) ?? { kind: "unresolved" };
+    }
+    const cached = this.bareCache.get(spec);
+    if (cached) return cached;
+    const res = this.resolveBare(spec);
+    this.bareCache.set(spec, res);
+    return res;
+  }
+
+  private resolveBare(spec: string): ResolveResult {
+    if (spec.startsWith("node:") || spec.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(spec)) {
+      return { kind: "external" };
+    }
+    const cfg = this.cfg;
+    if (!cfg) return { kind: "external" };
+
+    let matchedAlias = false;
+    const exact = cfg.pathsExact.get(spec);
+    const tryTargets = (entry: PathsEntry, star: string): string | null => {
+      for (const t of entry.targets) {
+        const hit = this.resolveBase(t.replace("*", star));
+        if (hit) return hit;
+      }
+      return null;
+    };
+    if (exact) {
+      matchedAlias = true;
+      const hit = tryTargets(exact, "");
+      if (hit) return { kind: "file", rel: hit };
+    } else {
+      for (const entry of cfg.pathsWildcard) {
+        if (spec.length < entry.prefix.length + entry.suffix.length) continue;
+        if (!spec.startsWith(entry.prefix) || !spec.endsWith(entry.suffix)) continue;
+        // A bare `*` catch-all (`"*": ["node_modules/*"]`) does not make every npm import "ours".
+        if (entry.prefix !== "" || entry.suffix !== "") matchedAlias = true;
+        const star = spec.slice(entry.prefix.length, spec.length - entry.suffix.length);
+        const hit = tryTargets(entry, star);
+        if (hit) return { kind: "file", rel: hit };
+        break;
+      }
+    }
+
+    const segs = spec.split("/");
+    const pkgName = spec.startsWith("@") ? segs.slice(0, 2).join("/") : segs[0]!;
+    const pkg = cfg.packages.get(pkgName);
+    if (pkg) {
+      const sub = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : ".";
+      const hit = this.resolvePackageSubpath(pkg, sub);
+      return hit ? { kind: "file", rel: hit } : { kind: "unresolved" };
+    }
+    return matchedAlias ? { kind: "unresolved" } : { kind: "external" };
+  }
+
+  /** Map one package target (`./dist/index.js`) to a source file (`./src/index.ts`) in the file set. */
+  private resolvePackageTarget(pkg: WorkspacePackage, target: string): string | null {
+    const join = (t: string): string => path.posix.normalize(path.posix.join(pkg.dirRel || ".", t));
+    const variants = new Set<string>([target]);
+    const noDecl = target.replace(/\.d\.(?:ts|mts|cts)$/, ".ts");
+    variants.add(noDecl);
+    for (const v of Array.from(variants)) {
+      for (const [from, to] of [
+        ["dist/", "src/"],
+        ["lib/", "src/"],
+        ["build/", "src/"],
+        ["out/", "src/"],
+      ] as const) {
+        if (v.includes(from)) variants.add(v.replace(from, to));
+      }
+    }
+    for (const v of variants) {
+      const hit = this.resolveBase(join(v));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private resolvePackageSubpath(pkg: WorkspacePackage, sub: string): string | null {
+    const direct = pkg.exports.get(sub);
+    if (direct) {
+      for (const t of direct) {
+        const hit = this.resolvePackageTarget(pkg, t);
+        if (hit) return hit;
+      }
+    }
+    for (const [key, targets] of pkg.exports) {
+      const star = key.indexOf("*");
+      if (star < 0) continue;
+      const pre = key.slice(0, star);
+      const post = key.slice(star + 1);
+      if (!sub.startsWith(pre) || !sub.endsWith(post) || sub.length < pre.length + post.length) continue;
+      const mid = sub.slice(pre.length, sub.length - post.length);
+      for (const t of targets) {
+        const hit = this.resolvePackageTarget(pkg, t.replace("*", mid));
+        if (hit) return hit;
+      }
+    }
+    if (sub === ".") {
+      for (const t of pkg.entryFields) {
+        const hit = this.resolvePackageTarget(pkg, t);
+        if (hit) return hit;
+      }
+      for (const t of ["src/index", "index", "lib/index"]) {
+        const hit = this.resolveBase(path.posix.normalize(path.posix.join(pkg.dirRel || ".", t)));
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const rest = sub.slice(2);
+    for (const t of [rest, `src/${rest}`]) {
+      const hit = this.resolveBase(path.posix.normalize(path.posix.join(pkg.dirRel || ".", t)));
+      if (hit) return hit;
+    }
+    return null;
+  }
+}
+
+// ── Export graph (barrels) ──────────────────────────────────────────────────────────────────
+
+export interface ExportTarget {
+  id: string;
+  ns: string;
+}
+
+/** One `export ... from` / `export { ... }` declaration of a module. */
+export interface ReexportDecl {
+  /** Module specifier (`""` for a local `export { a }`). */
+  spec: string;
+  /** The specifier names an npm package / builtin (never reported as unresolved). */
+  external: boolean;
+  /** Resolved target module (repo-relative), `null` when unresolved, `undefined` for local `export { a }`. */
+  targetRel: string | null | undefined;
+  /** `export * from` */
+  star: boolean;
+  /** `export * as ns from` */
+  nsName: string | null;
+  /** `export { imported as exported }` */
+  names: Array<{ exported: string; imported: string }>;
+}
+
+/** How a module binds a local name through an import declaration. */
+export interface ImportBinding {
+  spec: string;
+  /** Resolved target module (repo-relative) or `null` when unresolved; `undefined` = external package. */
+  targetRel: string | null | undefined;
+  /** Imported export name; `default`; or `*` for a namespace import. */
+  imported: string;
+  /** Bound by a CommonJS `require(...)` declaration (JavaScript only) rather than an `import`. */
+  require?: boolean;
+}
+
+export interface ModuleExports {
+  /** Exported local declarations by exported name (`default` for default-exported declarations). */
+  local: Map<string, ExportTarget[]>;
+  /** All top-level declarations by name (for local `export { a }`). */
+  decls: Map<string, ExportTarget[]>;
+  reexports: ReexportDecl[];
+  imports: Map<string, ImportBinding>;
+  /** CommonJS module whose `module.exports` is not a static object literal: any name may exist. */
+  opaque?: boolean;
+}
+
+/**
+ * Cycle-safe, memoized resolution of `(module, exportName)` to canonical declarations through any
+ * number of barrel hops. Returns the targets, `[]` for a namespace re-export (`export * as ns`), or
+ * `null` when the name cannot be resolved.
+ */
+export class ExportGraph {
+  private readonly memo = new Map<string, ExportTarget[] | null>();
+  private readonly inProgress = new Set<string>();
+
+  constructor(private readonly lookup: (rel: string) => ModuleExports | undefined) {}
+
+  resolveExport(rel: string, name: string): ExportTarget[] | null {
+    return this.resolve(rel, name).result;
+  }
+
+  private resolve(rel: string, name: string): { result: ExportTarget[] | null; cyclic: boolean } {
+    const key = `${rel}\0${name}`;
+    const memo = this.memo.get(key);
+    if (memo !== undefined) return { result: memo, cyclic: false };
+    if (this.inProgress.has(key)) return { result: null, cyclic: true };
+    const mod = this.lookup(rel);
+    if (!mod) return { result: null, cyclic: false };
+    this.inProgress.add(key);
+    let cyclic = false;
+    let result: ExportTarget[] | null = null;
+    try {
+      const local = mod.local.get(name);
+      if (local) result = local;
+      if (!result) {
+        for (const re of mod.reexports) {
+          if (re.nsName === name && re.targetRel) {
+            result = [];
+            break;
+          }
+          const hit = re.names.find((n) => n.exported === name);
+          if (!hit) continue;
+          if (re.targetRel === undefined) {
+            // `export { a as b }` of a local declaration or of an imported binding.
+            const decl = mod.decls.get(hit.imported);
+            if (decl) {
+              result = decl;
+              break;
+            }
+            const imp = mod.imports.get(hit.imported);
+            if (imp && imp.targetRel) {
+              if (imp.imported === "*") {
+                result = [];
+                break;
+              }
+              const r = this.resolve(imp.targetRel, imp.imported);
+              cyclic ||= r.cyclic;
+              if (r.result) {
+                result = r.result;
+                break;
+              }
+            }
+          } else if (re.targetRel) {
+            const r = this.resolve(re.targetRel, hit.imported);
+            cyclic ||= r.cyclic;
+            if (r.result) {
+              result = r.result;
+              break;
+            }
+          }
+        }
+      }
+      if (!result && name !== "default") {
+        for (const re of mod.reexports) {
+          if (!re.star || re.nsName !== null || !re.targetRel) continue;
+          const r = this.resolve(re.targetRel, name);
+          cyclic ||= r.cyclic;
+          if (r.result) {
+            result = r.result;
+            break;
+          }
+        }
+      }
+      // `module.exports = value` of a CommonJS module: names are not statically known (never unresolved).
+      if (!result && mod.opaque) result = [];
+    } finally {
+      this.inProgress.delete(key);
+    }
+    // A miss caused by hitting an in-progress cycle is only valid for this traversal: never memoize it.
+    if (result || !cyclic) this.memo.set(key, result);
+    return { result, cyclic };
+  }
+}
+
+// ── Syntactic module facts ──────────────────────────────────────────────────────────────────
+
+/** One local name a CommonJS `require` declaration binds. */
+export interface RequireBinding {
+  local: string;
+  spec: string;
+  /** `*` for the whole `module.exports` (`const m = require("x")`), else the property name. */
+  imported: string;
+}
+
+/** `require("lit")` / `require("lit").prop` -> the specifier and the accessed property (or `null`). */
+function requireCallOf(expr: ts.Expression | undefined): { spec: string; prop: string | null } | null {
+  let prop: string | null = null;
+  if (expr && ts.isPropertyAccessExpression(expr)) {
+    prop = expr.name.text;
+    expr = expr.expression;
+  }
+  if (
+    !expr ||
+    !ts.isCallExpression(expr) ||
+    !ts.isIdentifier(expr.expression) ||
+    expr.expression.text !== "require" ||
+    expr.arguments.length !== 1
+  ) {
+    return null;
+  }
+  const arg = expr.arguments[0]!;
+  if (!ts.isStringLiteral(arg) && !ts.isNoSubstitutionTemplateLiteral(arg)) return null;
+  return { spec: arg.text, prop };
+}
+
+/**
+ * The bindings of a top-level CommonJS import statement — a non-exported `const` / `let` / `var`
+ * whose every declarator is `x = require("m")`, `x = require("m").p` or `{ a, b: c } = require("m")`
+ * (flat object patterns only) — or `null` for any other statement.
+ */
+export function requireBindingsOf(stmt: ts.Statement): RequireBinding[] | null {
+  if (!ts.isVariableStatement(stmt)) return null;
+  if (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return null;
+  const out: RequireBinding[] = [];
+  for (const d of stmt.declarationList.declarations) {
+    const call = requireCallOf(d.initializer);
+    if (!call) return null;
+    if (ts.isIdentifier(d.name)) {
+      out.push({ local: d.name.text, spec: call.spec, imported: call.prop ?? "*" });
+    } else if (ts.isObjectBindingPattern(d.name) && call.prop === null) {
+      for (const el of d.name.elements) {
+        if (el.dotDotDotToken || !ts.isIdentifier(el.name)) return null;
+        const prop = el.propertyName ?? el.name;
+        if (!ts.isIdentifier(prop) && !ts.isStringLiteral(prop)) return null;
+        out.push({ local: el.name.text, spec: call.spec, imported: prop.text });
+      }
+    } else {
+      return null;
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** `import` declarations of a module as bindings (plus whether each spec resolved). */
+export function importBindingsOf(
+  sf: ts.SourceFile,
+  fromRel: string,
+  resolver: ModuleResolver,
+  statements: readonly ts.Statement[] = sf.statements,
+): Map<string, ImportBinding> {
+  const out = new Map<string, ImportBinding>();
+  const js = isJsSourcePath(fromRel);
+  for (const stmt of statements) {
+    if (js) {
+      for (const b of requireBindingsOf(stmt) ?? []) {
+        const r = resolver.resolve(fromRel, b.spec);
+        const targetRel = r.kind === "file" ? r.rel : r.kind === "unresolved" ? null : undefined;
+        out.set(b.local, { spec: b.spec, targetRel, imported: b.imported, require: true });
+      }
+    }
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier) || !stmt.importClause) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const r = resolver.resolve(fromRel, spec);
+    const targetRel = r.kind === "file" ? r.rel : r.kind === "unresolved" ? null : undefined;
+    const clause = stmt.importClause;
+    if (clause.name) out.set(clause.name.text, { spec, targetRel, imported: "default" });
+    if (clause.namedBindings) {
+      if (ts.isNamespaceImport(clause.namedBindings)) {
+        out.set(clause.namedBindings.name.text, { spec, targetRel, imported: "*" });
+      } else {
+        for (const el of clause.namedBindings.elements) {
+          out.set(el.name.text, { spec, targetRel, imported: (el.propertyName ?? el.name).text });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** `export ... from` / `export { ... }` declarations of a module. */
+export function reexportsOf(
+  statements: readonly ts.Statement[],
+  fromRel: string,
+  resolver: ModuleResolver,
+): ReexportDecl[] {
+  const out: ReexportDecl[] = [];
+  for (const stmt of statements) {
+    if (!ts.isExportDeclaration(stmt)) continue;
+    let targetRel: string | null | undefined;
+    let spec = "";
+    let external = false;
+    if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      spec = stmt.moduleSpecifier.text;
+      const r = resolver.resolve(fromRel, spec);
+      targetRel = r.kind === "file" ? r.rel : null;
+      external = r.kind === "external";
+    } else {
+      targetRel = undefined;
+    }
+    const clause = stmt.exportClause;
+    if (!clause) {
+      out.push({ spec, external, targetRel, star: true, nsName: null, names: [] });
+    } else if (ts.isNamespaceExport(clause)) {
+      out.push({ spec, external, targetRel, star: true, nsName: clause.name.text, names: [] });
+    } else {
+      out.push({
+        spec,
+        external,
+        targetRel,
+        star: false,
+        nsName: null,
+        names: clause.elements.map((el) => ({ exported: el.name.text, imported: (el.propertyName ?? el.name).text })),
+      });
+    }
+  }
+  return out;
+}
+
+/** Edge key of an unresolved binding: `<specifier>#<imported name>`. */
+export function unresolvedKey(b: ImportBinding): string {
+  return `${b.spec}#${b.imported}`;
+}
+
+/**
+ * Local names bound to relative / workspace imports that cannot be resolved (unknown module, or a
+ * name the module — through any barrel — does not export), mapped to their `Unresolved` edge target.
+ * External packages never appear here.
+ */
+export function unresolvedBindings(
+  imports: Map<string, ImportBinding>,
+  graph: ExportGraph,
+  localDeclNames: ReadonlySet<string>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [local, b] of imports) {
+    if (localDeclNames.has(local) || b.targetRel === undefined) continue;
+    if (b.targetRel === null) {
+      out.set(local, unresolvedKey(b));
+      continue;
+    }
+    if (b.imported === "*") continue;
+    if (graph.resolveExport(b.targetRel, b.imported) === null) out.set(local, unresolvedKey(b));
+  }
+  return out;
+}
+

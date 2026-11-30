@@ -1,0 +1,6 @@
+# Pinned to the exact toolchain the workspace is verified against (`rustc 1.96.0 (ac68faa20 2026-05-25)`).
+# Bump deliberately: new clippy releases add lints that `-D warnings` turns into errors.
+[toolchain]
+channel = "1.96.0"
+components = ["clippy", "rustfmt", "rust-analyzer"]
+profile = "minimal"

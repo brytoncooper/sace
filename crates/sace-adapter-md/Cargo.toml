@@ -1,0 +1,20 @@
+[package]
+name = "sace-adapter-md"
+description = "SACE built-in pure-Rust Markdown (.md) & Cursor rules (.mdc) LanguageAdapter: lossless section/frontmatter symbols, doc/code links, link ratchet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+# Unit tests live next to the parser / slugger / validator modules.
+test = true
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+
+[lints]
+workspace = true

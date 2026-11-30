@@ -1,0 +1,10 @@
+[alias]
+# `cargo xtask <cmd>`: pure-Rust project automation (see xtask/src/main.rs).
+xtask = "run --package xtask --"
+
+[build]
+# Keep incremental on for dev loops; CI (Swatinem/rust-cache) sets CARGO_INCREMENTAL=0 itself.
+incremental = true
+
+[term]
+color = "auto"

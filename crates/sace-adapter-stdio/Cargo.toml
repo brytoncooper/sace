@@ -1,0 +1,23 @@
+[package]
+name = "sace-adapter-stdio"
+description = "SACE LanguageAdapter client over a JSON-RPC stdio sidecar (the only crate spawning adapter processes)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+# No unit tests here (integration suites live in sace-sim/tests/it); skipping the empty
+# harness saves a link step. `cargo xtask ci` fails if a #[cfg(test)] module appears.
+test = false
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

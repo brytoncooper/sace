@@ -1,0 +1,1489 @@
+//! Multi-repo registry mapping `repo_id` to its isolated `SQLite` WAL DB, read pool, compiler pool, and event bus.
+
+use crate::compiler_pool::{CompilerPool, CompilerPoolConfig};
+use crate::events::{BROADCAST_CAPACITY, EventBus, EventHub, RING_CAPACITY};
+use crate::reload::{FileFingerprint, WatchState};
+use crate::tx_store::DurableTxStore;
+use sace_adapter_stdio::StdioAdapter;
+use sace_engine::{Clock, LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
+use sace_model::{Commit, Snapshot};
+use sace_store_sqlite::SqliteStore;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Descriptor of one registered repository hosted by `sace-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoEntry {
+    pub repo_id: String,
+    /// Always `{data_dir}/{repo_id}.sace.db`; [`RepoRegistry::new_entry`] derives it.
+    pub db_path: PathBuf,
+    pub repo_root: Option<PathBuf>,
+    /// Language adapter sidecars as `(language, [program, args...])`.
+    pub adapters: Vec<(String, Vec<String>)>,
+}
+
+/// Multi-repo registry (one `SQLite` WAL DB per repo, lazy open, bounded LRU eviction).
+pub struct RepoRegistry {
+    config: RegistryConfig,
+    clock: Arc<dyn Clock>,
+    state: Mutex<RegistryState>,
+    /// Per-repo event buses; one bus per registered repo, independent of handle lifetime. The
+    /// SAME hub is shared with [`crate::AppState::events`], so every commit published by the
+    /// HTTP layers reaches [`RepoHandle::events`] subscribers too.
+    events: Arc<EventHub>,
+    /// `false` for [`Self::new`]: metadata lives in memory only.
+    persist_metadata: bool,
+}
+
+impl RepoRegistry {
+    /// Create `data_dir` if needed and load `registry.json`, failing loudly on corrupt metadata.
+    pub fn open(config: RegistryConfig, clock: Arc<dyn Clock>) -> Result<Self, RegistryError> {
+        let events = Arc::new(EventHub::with_capacity(
+            config.event_ring_capacity,
+            config.event_broadcast_capacity,
+        ));
+        Self::open_with_events(config, clock, events)
+    }
+
+    /// [`Self::open`] publishing into an existing (shared) [`EventHub`].
+    pub fn open_with_events(
+        config: RegistryConfig,
+        clock: Arc<dyn Clock>,
+        events: Arc<EventHub>,
+    ) -> Result<Self, RegistryError> {
+        fs::create_dir_all(&config.data_dir).map_err(|source| RegistryError::Io {
+            path: config.data_dir.clone(),
+            source,
+        })?;
+        let registry_path = config.data_dir.join(REGISTRY_FILE);
+        let fingerprint =
+            FileFingerprint::of(&registry_path).map_err(|source| RegistryError::Io {
+                path: registry_path.clone(),
+                source,
+            })?;
+        let entries = load_entries(&config.data_dir)?;
+        let mut watch = WatchState::default();
+        watch.applied(fingerprint);
+        Ok(Self {
+            config,
+            clock,
+            events,
+            persist_metadata: true,
+            state: Mutex::new(RegistryState {
+                entries,
+                watch,
+                ..RegistryState::default()
+            }),
+        })
+    }
+
+    /// Ephemeral registry for tests and scaffolding: metadata is never written, repo DBs live in a
+    /// fresh `{temp_dir}/sace-registry-ephemeral-{pid}-{n}` created on first open. Production
+    /// servers use [`Self::open`] / [`Self::open_at`].
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let data_dir = std::env::temp_dir().join(format!(
+            "sace-registry-ephemeral-{}-{n}",
+            std::process::id()
+        ));
+        let config = RegistryConfig::new(data_dir);
+        let events = Arc::new(EventHub::with_capacity(
+            config.event_ring_capacity,
+            config.event_broadcast_capacity,
+        ));
+        Self {
+            config,
+            clock: Arc::new(sace_mcp::SystemClock),
+            state: Mutex::new(RegistryState::default()),
+            events,
+            persist_metadata: false,
+        }
+    }
+
+    /// [`Self::open`] at `data_dir` with default limits and the wall clock for commit timestamps.
+    pub fn open_at(data_dir: impl Into<PathBuf>) -> Result<Self, RegistryError> {
+        Self::open(
+            RegistryConfig::new(data_dir),
+            Arc::new(sace_mcp::SystemClock),
+        )
+    }
+
+    fn state(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn config(&self) -> &RegistryConfig {
+        &self.config
+    }
+
+    /// The registry-wide event hub (shared with [`crate::AppState::events`]).
+    pub fn event_hub(&self) -> &Arc<EventHub> {
+        &self.events
+    }
+
+    /// The injected clock (commit timestamps, lease math, duration metrics).
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub fn registry_path(&self) -> PathBuf {
+        self.config.data_dir.join(REGISTRY_FILE)
+    }
+
+    /// `{data_dir}/{repo_id}.sace.db` for a valid `repo_id`.
+    pub fn db_path_for(&self, repo_id: &str) -> Result<PathBuf, RegistryError> {
+        validate_repo_id(repo_id)?;
+        Ok(db_path_in(&self.config.data_dir, repo_id))
+    }
+
+    /// Build a [`RepoEntry`] whose `db_path` is derived from `repo_id`.
+    pub fn new_entry(
+        &self,
+        repo_id: &str,
+        repo_root: Option<PathBuf>,
+        adapters: Vec<(String, Vec<String>)>,
+    ) -> Result<RepoEntry, RegistryError> {
+        Ok(RepoEntry {
+            repo_id: repo_id.to_string(),
+            db_path: self.db_path_for(repo_id)?,
+            repo_root,
+            adapters,
+        })
+    }
+
+    fn check_entry(&self, entry: &RepoEntry) -> Result<(), RegistryError> {
+        let expected = self.db_path_for(&entry.repo_id)?;
+        if entry.db_path == expected {
+            Ok(())
+        } else {
+            Err(RegistryError::DbPathMismatch {
+                repo_id: entry.repo_id.clone(),
+                expected,
+            })
+        }
+    }
+
+    /// All registered repos, sorted by `repo_id`.
+    pub fn list(&self) -> Vec<RepoEntry> {
+        self.state().entries.values().cloned().collect()
+    }
+
+    pub fn get_entry(&self, repo_id: &str) -> Option<RepoEntry> {
+        self.state().entries.get(repo_id).cloned()
+    }
+
+    /// Ids of the repos whose handles are currently open, sorted.
+    pub fn open_repo_ids(&self) -> Vec<String> {
+        self.state().open.keys().cloned().collect()
+    }
+
+    /// Every currently open handle WITHOUT refreshing its LRU stamp (for background work such
+    /// as the lease reaper, which must not make idle repos look recently used). Holding the
+    /// returned `Arc`s pins the handles; drop them promptly.
+    pub fn open_repo_handles_snapshot(&self) -> Vec<Arc<RepoHandle>> {
+        self.state()
+            .open
+            .values()
+            .map(|open| Arc::clone(&open.handle))
+            .collect()
+    }
+
+    /// Register `entry` and persist `registry.json`. The DB file is opened lazily.
+    pub fn register_repo(&self, entry: RepoEntry) -> Result<(), RegistryError> {
+        self.check_entry(&entry)?;
+        let mut state = self.state();
+        let repo_id = entry.repo_id.clone();
+        if state.entries.contains_key(&repo_id) || state.importing.contains(&repo_id) {
+            return Err(RegistryError::AlreadyRegistered(repo_id));
+        }
+        state.entries.insert(repo_id.clone(), entry);
+        if let Err(e) = self.persist(&mut state) {
+            state.entries.remove(&repo_id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Unregister `repo_id` and persist. Refused with [`RegistryError::Busy`] while its handle is
+    /// in use. The repo's DB file is kept on disk (re-register to serve it again).
+    pub fn unregister_repo(&self, repo_id: &str) -> Result<RepoEntry, RegistryError> {
+        validate_repo_id(repo_id)?;
+        let (closed, removed) = {
+            let mut state = self.state();
+            if !state.entries.contains_key(repo_id) {
+                return Err(RegistryError::NotFound(repo_id.to_string()));
+            }
+            if state.open.get(repo_id).is_some_and(|o| !o.is_idle()) {
+                return Err(RegistryError::Busy(repo_id.to_string()));
+            }
+            let Some(entry) = state.entries.remove(repo_id) else {
+                return Err(RegistryError::NotFound(repo_id.to_string()));
+            };
+            if let Err(e) = self.persist(&mut state) {
+                state.entries.insert(repo_id.to_string(), entry);
+                return Err(e);
+            }
+            (state.open.remove(repo_id), entry)
+        };
+        // Close the SQLite connection outside the registry lock; live subscribers end.
+        drop(closed);
+        self.events.remove(repo_id);
+        Ok(removed)
+    }
+
+    /// Return the open handle for `repo_id`, opening its DB lazily. When `max_open_repos` handles
+    /// are open, the least-recently-used idle one is evicted; with none idle, `Saturated`.
+    ///
+    /// A repo missing from the in-memory registry triggers one [`Self::reload_if_changed`] (a
+    /// `stat` of `registry.json`), so a repo registered by `sace-server repo register` while the
+    /// server runs is served on its first request.
+    pub fn open_or_get(&self, repo_id: &str) -> Result<Arc<RepoHandle>, RegistryError> {
+        match self.open_or_get_loaded(repo_id) {
+            Err(RegistryError::NotFound(missing)) => match self.reload_if_changed() {
+                Ok(Some(report)) if !report.added.is_empty() => self.open_or_get_loaded(repo_id),
+                Ok(_) => Err(RegistryError::NotFound(missing)),
+                Err(e) => {
+                    eprintln!(
+                        "sace-server: registry.json reload rejected, keeping the live registry: {e}"
+                    );
+                    Err(RegistryError::NotFound(missing))
+                }
+            },
+            other => other,
+        }
+    }
+
+    /// Why the newest on-disk `registry.json` version was rejected (`None` once one applies).
+    pub fn last_reload_error(&self) -> Option<String> {
+        self.state().watch.last_error.clone()
+    }
+
+    /// [`Self::open_or_get`] against the in-memory entries only.
+    fn open_or_get_loaded(&self, repo_id: &str) -> Result<Arc<RepoHandle>, RegistryError> {
+        validate_repo_id(repo_id)?;
+        let entry = {
+            let mut state = self.state();
+            let tick = state.next_tick();
+            if let Some(open) = state.open.get_mut(repo_id) {
+                open.last_used = tick;
+                return Ok(Arc::clone(&open.handle));
+            }
+            state
+                .entries
+                .get(repo_id)
+                .cloned()
+                .ok_or_else(|| RegistryError::NotFound(repo_id.to_string()))?
+        };
+        // Open the SQLite DB without holding the registry lock: other repos never wait on it.
+        let store = open_store(&entry, self.config.store_cache_cap)?;
+        let events = self.events.bus(&entry.repo_id);
+        let fresh = Arc::new(RepoHandle::open(
+            entry,
+            store,
+            events,
+            &self.config,
+            &self.clock,
+        )?);
+        let (result, discarded) = self.install(fresh);
+        drop(discarded);
+        result
+    }
+
+    /// Insert a freshly opened handle (or adopt one a racing caller installed first). Returns the
+    /// handles to close outside the lock.
+    fn install(
+        &self,
+        fresh: Arc<RepoHandle>,
+    ) -> (Result<Arc<RepoHandle>, RegistryError>, Vec<Arc<RepoHandle>>) {
+        let repo_id = fresh.repo_id().to_string();
+        let mut state = self.state();
+        if !state.entries.contains_key(&repo_id) {
+            return (Err(RegistryError::NotFound(repo_id)), vec![fresh]);
+        }
+        let tick = state.next_tick();
+        if let Some(open) = state.open.get_mut(&repo_id) {
+            open.last_used = tick;
+            return (Ok(Arc::clone(&open.handle)), vec![fresh]);
+        }
+        let mut discarded = Vec::new();
+        let max_open = self.config.max_open_repos.max(1);
+        while state.open.len() >= max_open {
+            let victim = state
+                .open
+                .iter()
+                .filter(|(_, o)| o.is_idle())
+                .min_by_key(|(_, o)| o.last_used)
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                discarded.push(fresh);
+                return (Err(RegistryError::Saturated { max_open }), discarded);
+            };
+            if let Some(evicted) = state.open.remove(&victim) {
+                discarded.push(evicted.handle);
+            }
+        }
+        state.open.insert(
+            repo_id,
+            OpenRepo {
+                handle: Arc::clone(&fresh),
+                last_used: tick,
+            },
+        );
+        (Ok(fresh), discarded)
+    }
+
+    /// Register `repo_id` and import `repo_root` into its isolated DB with the configured
+    /// `default_adapters`; the root `main` commit is authored by `agent_id`.
+    pub fn import_repo(
+        &self,
+        repo_id: &str,
+        repo_root: &Path,
+        agent_id: &str,
+    ) -> Result<ImportOutcome, RegistryError> {
+        self.import_repo_with_adapters(
+            repo_id,
+            repo_root,
+            agent_id,
+            self.config.default_adapters.clone(),
+        )
+    }
+
+    /// [`Self::import_repo`] with an explicit adapter config (persisted with the entry).
+    pub fn import_repo_with_adapters(
+        &self,
+        repo_id: &str,
+        repo_root: &Path,
+        agent_id: &str,
+        adapters: Vec<(String, Vec<String>)>,
+    ) -> Result<ImportOutcome, RegistryError> {
+        let entry = self.new_entry(repo_id, Some(repo_root.to_path_buf()), adapters)?;
+        if entry.adapters.is_empty() {
+            return Err(RegistryError::NoAdapters(entry.repo_id));
+        }
+        let _reservation = self.reserve_import(&entry.repo_id)?;
+        let adapter = spawn_adapters(&entry.adapters, Some(repo_root))?;
+        let root = repo_root.to_string_lossy();
+        let snapshot = adapter.import_repo(&root).map_err(|e| {
+            RegistryError::Adapter(format!("failed to import `{}`: {e}", repo_root.display()))
+        })?;
+        drop(adapter);
+        self.finish_import(entry, agent_id, snapshot)
+    }
+
+    /// Register `entry` and write `snapshot` as the root `main` commit of its fresh DB. Refused if
+    /// the repo is registered or its DB already has a `main` ref.
+    pub fn import_snapshot(
+        &self,
+        entry: RepoEntry,
+        agent_id: &str,
+        snapshot: Snapshot,
+    ) -> Result<ImportOutcome, RegistryError> {
+        self.check_entry(&entry)?;
+        let _reservation = self.reserve_import(&entry.repo_id)?;
+        self.finish_import(entry, agent_id, snapshot)
+    }
+
+    /// Reserve `repo_id` for an import so concurrent imports / registers of it are refused.
+    fn reserve_import(&self, repo_id: &str) -> Result<ImportReservation<'_>, RegistryError> {
+        let mut state = self.state();
+        if state.entries.contains_key(repo_id) || !state.importing.insert(repo_id.to_string()) {
+            return Err(RegistryError::AlreadyRegistered(repo_id.to_string()));
+        }
+        Ok(ImportReservation {
+            registry: self,
+            repo_id: repo_id.to_string(),
+        })
+    }
+
+    fn finish_import(
+        &self,
+        entry: RepoEntry,
+        agent_id: &str,
+        snapshot: Snapshot,
+    ) -> Result<ImportOutcome, RegistryError> {
+        let store_err = |e: sace_engine::StoreError| RegistryError::Store {
+            repo_id: entry.repo_id.clone(),
+            message: e.to_string(),
+        };
+        let mut store = open_store(&entry, self.config.store_cache_cap)?;
+        if store.get_ref("main").is_ok() {
+            return Err(RegistryError::AlreadyImported(entry.repo_id.clone()));
+        }
+        let source = entry
+            .repo_root
+            .as_ref()
+            .map_or_else(|| entry.repo_id.clone(), |p| p.display().to_string());
+        let snapshot_id = store.put_snapshot(snapshot).map_err(store_err)?;
+        let root = Commit::new(vec![], snapshot_id, agent_id, 0, BTreeSet::new()).with_meta(
+            Some(format!("initial import of {source}")),
+            Some(self.clock.now_ms()),
+        );
+        let commit_id = store.put_commit(root).map_err(store_err)?;
+        store
+            .cas_ref("main", None, commit_id.clone())
+            .map_err(store_err)?;
+        drop(store);
+        let mut state = self.state();
+        state.entries.insert(entry.repo_id.clone(), entry.clone());
+        if let Err(e) = self.persist(&mut state) {
+            state.entries.remove(&entry.repo_id);
+            return Err(e);
+        }
+        Ok(ImportOutcome { entry, commit_id })
+    }
+
+    /// Atomically rewrite `registry.json` (write temp file, fsync, rename, fsync dir).
+    fn persist(&self, state: &mut RegistryState) -> Result<(), RegistryError> {
+        if !self.persist_metadata {
+            return Ok(());
+        }
+        let path = self.registry_path();
+        let file = RegistryFile {
+            version: REGISTRY_FORMAT_VERSION,
+            repos: state
+                .entries
+                .values()
+                .map(|e| PersistedRepo {
+                    repo_id: e.repo_id.clone(),
+                    repo_root: e.repo_root.clone(),
+                    adapters: e.adapters.clone(),
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|e| RegistryError::Metadata {
+            path: path.clone(),
+            message: e.to_string(),
+        })?;
+        write_atomic(&path, &bytes)?;
+        // Our own write is the live version: a reload must not treat it as an external edit.
+        state
+            .watch
+            .applied(FileFingerprint::of(&path).ok().flatten());
+        Ok(())
+    }
+
+    /// Re-read `registry.json` if its fingerprint changed (e.g. `sace-server repo register` ran
+    /// against this data dir) and swap in the new repo set. `Ok(None)` = nothing changed (also
+    /// for the ephemeral registry and a missing file). Corrupt metadata is an `Err` reported
+    /// once per file version; live entries are kept.
+    pub fn reload_if_changed(&self) -> Result<Option<RegistryReload>, RegistryError> {
+        self.reload(false)
+    }
+
+    /// Force a re-read of `registry.json` regardless of its fingerprint (admin reload).
+    pub fn reload_from_disk(&self) -> Result<RegistryReload, RegistryError> {
+        Ok(self.reload(true)?.unwrap_or_default())
+    }
+
+    /// Reload under the registry lock (so it never interleaves with this process's own
+    /// `persist`). Removed repos whose handle is busy stay registered (`deferred`) until a later
+    /// reload; idle removed handles are closed outside the lock. Open handles of entries that
+    /// are still registered are never touched.
+    fn reload(&self, force: bool) -> Result<Option<RegistryReload>, RegistryError> {
+        if !self.persist_metadata {
+            return Ok(None);
+        }
+        let path = self.registry_path();
+        let (report, closed) = {
+            let mut state = self.state();
+            let current = FileFingerprint::of(&path).map_err(|source| RegistryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !state.watch.check(current.as_ref(), force) {
+                return Ok(None);
+            }
+            let fresh = match load_entries(&self.config.data_dir) {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    state.watch.rejected(&e);
+                    return Err(e);
+                }
+            };
+            let mut report = RegistryReload::default();
+            let mut closed = Vec::new();
+            let mut next = fresh.clone();
+            for (repo_id, old) in &state.entries {
+                if fresh.contains_key(repo_id) {
+                    continue;
+                }
+                if state.open.get(repo_id).is_some_and(|o| !o.is_idle()) {
+                    next.insert(repo_id.clone(), old.clone());
+                    report.deferred.push(repo_id.clone());
+                } else {
+                    report.removed.push(repo_id.clone());
+                }
+            }
+            for repo_id in &report.removed {
+                if let Some(open) = state.open.remove(repo_id) {
+                    closed.push(open.handle);
+                }
+            }
+            report.added = fresh
+                .keys()
+                .filter(|id| !state.entries.contains_key(*id))
+                .cloned()
+                .collect();
+            report.changed = fresh
+                .iter()
+                .filter(|(id, e)| state.entries.get(*id).is_some_and(|old| old != *e))
+                .map(|(id, _)| id.clone())
+                .collect();
+            state.entries = next;
+            report.repo_count = state.entries.len();
+            if report.deferred.is_empty() {
+                state.watch.applied(current);
+            } else {
+                // Re-check this same file version on the next tick until the deferred removals
+                // can be applied (their handles go idle).
+                state.watch.attempted = None;
+            }
+            (report, closed)
+        };
+        drop(closed);
+        for repo_id in &report.removed {
+            self.events.remove(repo_id);
+        }
+        Ok(Some(report))
+    }
+}
+
+/// Outcome of a [`RepoRegistry`] reload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RegistryReload {
+    /// Repos newly registered on disk (served immediately).
+    pub added: Vec<String>,
+    /// Repos unregistered on disk (their idle handles were closed).
+    pub removed: Vec<String>,
+    /// Repos unregistered on disk but still in use: kept until a later reload.
+    pub deferred: Vec<String>,
+    /// Repos whose root / adapters changed (applied the next time their handle opens).
+    pub changed: Vec<String>,
+    /// Registered repos after the reload.
+    pub repo_count: usize,
+}
+
+/// Name of the registry metadata file inside `data_dir`.
+pub const REGISTRY_FILE: &str = "registry.json";
+
+/// Current on-disk format version of [`REGISTRY_FILE`].
+pub const REGISTRY_FORMAT_VERSION: u32 = 1;
+
+/// Longest accepted `repo_id` (keeps `{repo_id}.sace.db` far below every filesystem name limit).
+pub const MAX_REPO_ID_LEN: usize = 128;
+
+/// Validate a `repo_id`: 1..=[`MAX_REPO_ID_LEN`] chars of `[A-Za-z0-9._-]`, not starting with `.`
+/// (so `.`, `..` and hidden files are impossible). No `/`, `\`, NUL or non-ASCII can appear, so the
+/// id can never escape `data_dir` when it becomes the file name `{repo_id}.sace.db`.
+pub fn validate_repo_id(repo_id: &str) -> Result<(), RegistryError> {
+    let well_formed = !repo_id.is_empty()
+        && repo_id.len() <= MAX_REPO_ID_LEN
+        && !repo_id.starts_with('.')
+        && repo_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if well_formed {
+        Ok(())
+    } else {
+        Err(RegistryError::InvalidRepoId(repo_id.to_string()))
+    }
+}
+
+/// Every failure the registry can report.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error(
+        "invalid repo_id `{0}`: expected 1..=128 chars of [A-Za-z0-9._-] not starting with `.`"
+    )]
+    InvalidRepoId(String),
+    #[error("repo `{0}` is not registered")]
+    NotFound(String),
+    #[error("repo `{0}` is already registered")]
+    AlreadyRegistered(String),
+    #[error("repo `{0}` is in use (active transactions or outstanding handles)")]
+    Busy(String),
+    #[error("registry is at capacity: {max_open} repos open and none is idle")]
+    Saturated { max_open: usize },
+    #[error("db_path of repo `{repo_id}` must be `{}`", expected.display())]
+    DbPathMismatch { repo_id: String, expected: PathBuf },
+    #[error("repo `{0}` has no language adapters configured for import")]
+    NoAdapters(String),
+    #[error("repo `{0}` database already has a `main` ref; register it instead of importing")]
+    AlreadyImported(String),
+    #[error("language adapter error: {0}")]
+    Adapter(String),
+    #[error("store error for repo `{repo_id}`: {message}")]
+    Store { repo_id: String, message: String },
+    #[error("i/o error on `{}`: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid registry metadata `{}`: {message}", path.display())]
+    Metadata { path: PathBuf, message: String },
+}
+
+/// Registry tuning knobs.
+#[derive(Debug, Clone)]
+pub struct RegistryConfig {
+    pub data_dir: PathBuf,
+    /// Upper bound on simultaneously open repo handles (values below 1 behave as 1).
+    pub max_open_repos: usize,
+    /// Snapshot cache capacity of each repo's `SqliteStore`.
+    pub store_cache_cap: usize,
+    pub default_lease_ms: u64,
+    pub compiler: CompilerPoolConfig,
+    /// Replay ring size of each repo's [`EventBus`].
+    pub event_ring_capacity: usize,
+    /// Live broadcast depth of each repo's [`EventBus`].
+    pub event_broadcast_capacity: usize,
+    /// Adapters used by [`RepoRegistry::import_repo`].
+    pub default_adapters: Vec<(String, Vec<String>)>,
+    /// Route MCP `commit` through the pooled two-phase committer (lock-free parallel Phase 1,
+    /// serialized Phase 2); `0` uses the engine's single-lock O(k) delta commit instead (for
+    /// debugging). On a repo's `SqliteStore` every two-phase step is `O(k)` (closure slices +
+    /// [`sace_engine::commit::phase2_cas_delta`]), so the symbol count only caps full-snapshot
+    /// stores. Default [`DEFAULT_TWO_PHASE_MAX_SYMBOLS`] (unlimited).
+    pub two_phase_max_symbols: usize,
+    /// Soft tx-size advisory threshold of every repo's MCP server (`serve --tx-warn-threshold`,
+    /// `0` = off): staging calls on a tx holding at least this many staged items carry a
+    /// non-blocking `result.warnings` advisory. Default
+    /// [`sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD`].
+    pub tx_warn_threshold: usize,
+    /// Concurrent Cargo `run_tests` slots per repo (`serve --test-slots`, values below 1 behave
+    /// as 1): slot `i` builds into its own warm `CARGO_TARGET_DIR`
+    /// (`<isolated_cargo_target_dir>/slot-<i>`), so up to this many Cargo runs of one repo
+    /// overlap without ever sharing a target dir; non-Cargo runs never take one. Default
+    /// [`crate::default_test_slots`].
+    pub test_slots_per_repo: usize,
+}
+
+/// Default [`RegistryConfig::two_phase_max_symbols`]: unlimited (the two-phase commit is `O(k)`
+/// on `SqliteStore`; `0` still disables it).
+pub const DEFAULT_TWO_PHASE_MAX_SYMBOLS: usize = usize::MAX;
+
+impl RegistryConfig {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            max_open_repos: 64,
+            store_cache_cap: 32,
+            default_lease_ms: 15 * 60 * 1000,
+            compiler: CompilerPoolConfig::default(),
+            event_ring_capacity: RING_CAPACITY,
+            event_broadcast_capacity: BROADCAST_CAPACITY,
+            default_adapters: Vec::new(),
+            two_phase_max_symbols: DEFAULT_TWO_PHASE_MAX_SYMBOLS,
+            tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            test_slots_per_repo: crate::default_test_slots(),
+        }
+    }
+}
+
+/// Result of a successful [`RepoRegistry::import_repo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportOutcome {
+    pub entry: RepoEntry,
+    /// Root commit now at the repo's `main` ref.
+    pub commit_id: String,
+}
+
+/// Isolated per-repo runtime: its own `SQLite` WAL store, tx store, compiler pool and event bus.
+pub struct RepoHandle {
+    entry: RepoEntry,
+    store: Arc<SqliteStore>,
+    /// Polyglot adapter for commit guards / one-off analysis (pool workers have their own).
+    adapter: Arc<dyn LanguageAdapter>,
+    tx_store: Arc<DurableTxStore>,
+    compiler_pool: Arc<CompilerPool>,
+    events: Arc<EventBus>,
+    active_txs: AtomicUsize,
+    /// MCP JSON-RPC runtime (open MCP txs, warning cursors) over its own writer connection.
+    mcp: crate::repo_backend::McpRuntime,
+}
+
+impl std::fmt::Debug for RepoHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoHandle")
+            .field("entry", &self.entry)
+            .field("store", &self.store)
+            .field("tx_store", &self.tx_store)
+            .field("compiler_pool", &self.compiler_pool)
+            .field("events", &self.events)
+            .field("active_txs", &self.active_txs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RepoHandle {
+    /// Spawn the repo's adapter sidecars (one guard + one per pool worker) and wire its runtime.
+    fn open(
+        entry: RepoEntry,
+        store: SqliteStore,
+        events: Arc<EventBus>,
+        config: &RegistryConfig,
+        clock: &Arc<dyn Clock>,
+    ) -> Result<Self, RegistryError> {
+        let adapters = if entry.adapters.is_empty() {
+            &config.default_adapters
+        } else {
+            &entry.adapters
+        };
+        let root = entry.repo_root.as_deref();
+        let spawn = || -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
+            let router: Arc<dyn LanguageAdapter> = Arc::from(spawn_adapters(adapters, root)?);
+            Ok(router)
+        };
+        let adapter = spawn()?;
+        let workers = (0..config.compiler.max_workers.max(1))
+            .map(|_| spawn())
+            .collect::<Result<Vec<_>, _>>()?;
+        let compiler_pool = CompilerPool::new(config.compiler.clone(), |i| {
+            Arc::clone(workers.get(i).unwrap_or(&adapter))
+        });
+        let mcp = crate::repo_backend::McpRuntime::open(
+            &entry,
+            &compiler_pool,
+            &adapter,
+            clock,
+            config.default_lease_ms,
+            config.two_phase_max_symbols,
+            config.tx_warn_threshold,
+        )?
+        .with_test_slots(config.test_slots_per_repo);
+        let store = Arc::new(store);
+        let tx_store = DurableTxStore::new(
+            Arc::clone(&store),
+            Arc::clone(clock),
+            config.default_lease_ms,
+        );
+        Ok(Self {
+            entry,
+            store,
+            adapter,
+            tx_store: Arc::new(tx_store),
+            compiler_pool: Arc::new(compiler_pool),
+            events,
+            active_txs: AtomicUsize::new(0),
+            mcp,
+        })
+    }
+
+    /// This repo's MCP JSON-RPC runtime (see [`crate::repo_backend`]).
+    pub fn mcp(&self) -> &crate::repo_backend::McpRuntime {
+        &self.mcp
+    }
+
+    pub fn repo_id(&self) -> &str {
+        &self.entry.repo_id
+    }
+
+    pub fn entry(&self) -> &RepoEntry {
+        &self.entry
+    }
+
+    pub fn store(&self) -> &Arc<SqliteStore> {
+        &self.store
+    }
+
+    pub fn adapter(&self) -> &Arc<dyn LanguageAdapter> {
+        &self.adapter
+    }
+
+    pub fn tx_store(&self) -> &Arc<DurableTxStore> {
+        &self.tx_store
+    }
+
+    pub fn compiler_pool(&self) -> &Arc<CompilerPool> {
+        &self.compiler_pool
+    }
+
+    /// This repo's commit / invalidation event bus. It is owned by the registry's [`EventHub`],
+    /// so seq numbering and live subscribers survive LRU eviction of the handle.
+    pub fn events(&self) -> &Arc<EventBus> {
+        &self.events
+    }
+
+    /// Record an in-flight (request-scoped) transaction; blocks LRU eviction until released.
+    /// Durable leased txs in [`Self::tx_store`] block eviction on their own.
+    pub fn tx_opened(&self) {
+        self.active_txs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Record that a transaction finished (commit, abort or lease expiry); saturates at 0.
+    pub fn tx_closed(&self) {
+        let _ = self
+            .active_txs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    pub fn active_txs(&self) -> usize {
+        self.active_txs.load(Ordering::Acquire)
+    }
+}
+
+/// One open handle plus its LRU stamp.
+#[derive(Debug)]
+struct OpenRepo {
+    handle: Arc<RepoHandle>,
+    last_used: u64,
+}
+
+impl OpenRepo {
+    /// Idle = no handle held outside the registry, no in-flight tx and no durable leased tx
+    /// (a tx-store read error counts as busy).
+    fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.handle) == 1
+            && self.handle.active_txs() == 0
+            && self
+                .handle
+                .tx_store
+                .list_active(None)
+                .is_ok_and(|txs| txs.is_empty())
+    }
+}
+
+#[derive(Debug, Default)]
+struct RegistryState {
+    entries: BTreeMap<String, RepoEntry>,
+    open: BTreeMap<String, OpenRepo>,
+    /// Repo ids reserved by an in-flight import.
+    importing: BTreeSet<String>,
+    /// Monotonic LRU counter (deterministic; no wall clock).
+    tick: u64,
+    /// `registry.json` version last applied / attempted (live reload).
+    watch: WatchState,
+}
+
+impl RegistryState {
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+}
+
+/// On-disk form of one registered repo (`db_path` is re-derived on load, never trusted).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedRepo {
+    repo_id: String,
+    #[serde(default)]
+    repo_root: Option<PathBuf>,
+    #[serde(default)]
+    adapters: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RegistryFile {
+    version: u32,
+    repos: Vec<PersistedRepo>,
+}
+
+impl Default for RepoRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RepoRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoRegistry")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Releases an import reservation on every exit path.
+struct ImportReservation<'a> {
+    registry: &'a RepoRegistry,
+    repo_id: String,
+}
+
+impl Drop for ImportReservation<'_> {
+    fn drop(&mut self) {
+        self.registry.state().importing.remove(&self.repo_id);
+    }
+}
+
+fn db_path_in(data_dir: &Path, repo_id: &str) -> PathBuf {
+    data_dir.join(format!("{repo_id}.sace.db"))
+}
+
+fn open_store(entry: &RepoEntry, cache_cap: usize) -> Result<SqliteStore, RegistryError> {
+    if let Some(dir) = entry.db_path.parent() {
+        fs::create_dir_all(dir).map_err(|source| RegistryError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+    }
+    SqliteStore::open(&entry.db_path, cache_cap).map_err(|e| RegistryError::Store {
+        repo_id: entry.repo_id.clone(),
+        message: e.to_string(),
+    })
+}
+
+/// Spawn one stdio sidecar per `(language, [program, args...])` behind a polyglot router (an
+/// empty config yields an empty router that reports every language as unsupported).
+/// `("markdown", ["builtin"])` wraps the router in [`sace_adapter_md::MarkdownOverlay`] so `.md`
+/// and `.mdc` docs see code symbols for cross-references without spawning a subprocess.
+fn spawn_adapters(
+    adapters: &[(String, Vec<String>)],
+    repo_root: Option<&Path>,
+) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
+    let root = repo_root.map(|p| p.to_string_lossy().into_owned());
+    let envs: Vec<(&str, &str)> = root
+        .as_deref()
+        .map(|r| vec![("SACE_REPO_ROOT", r)])
+        .unwrap_or_default();
+    let mut router = RouterAdapter::new();
+    let mut enable_markdown = false;
+    for (language, command) in adapters {
+        let Some((program, args)) = command.split_first() else {
+            return Err(RegistryError::Adapter(format!(
+                "adapter `{language}` has an empty command"
+            )));
+        };
+        if program == "builtin" && args.is_empty() {
+            match language.as_str() {
+                "markdown" => {
+                    enable_markdown = true;
+                    continue;
+                }
+                "css" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_css::CssAdapter::new()),
+                    );
+                    continue;
+                }
+                "html" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_html::HtmlAdapter::new()),
+                    );
+                    continue;
+                }
+                "config" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_config::ConfigAdapter::new()),
+                    );
+                    continue;
+                }
+                "sql" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_sql::SqlAdapter::new()),
+                    );
+                    continue;
+                }
+                _ => {
+                    return Err(RegistryError::Adapter(format!(
+                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql)"
+                    )));
+                }
+            }
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mode = match language.as_str() {
+            "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
+            | "sql" => SoundnessMode::DynamicPartial,
+            _ => SoundnessMode::StaticSound,
+        };
+        let child = StdioAdapter::spawn_with_env(language.clone(), mode, program, &arg_refs, &envs)
+            .map_err(|e| {
+                RegistryError::Adapter(format!("failed to spawn `{language}` adapter: {e}"))
+            })?;
+        router.register_with_mode(language.clone(), Box::new(child), mode);
+    }
+    if enable_markdown {
+        let mut md = sace_adapter_md::MarkdownAdapter::from_env().map_err(|e| {
+            RegistryError::Adapter(format!("invalid markdown adapter configuration: {e}"))
+        })?;
+        if let Some(root_path) = repo_root {
+            md = md.with_repo_root(root_path.to_path_buf());
+        }
+        Ok(Box::new(sace_adapter_md::MarkdownOverlay::new(
+            Box::new(router),
+            md,
+        )))
+    } else {
+        Ok(Box::new(router))
+    }
+}
+
+/// Load and validate `{data_dir}/registry.json` (missing file = empty registry).
+fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, RegistryError> {
+    let path = data_dir.join(REGISTRY_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(RegistryError::Io { path, source }),
+    };
+    let bad = |message: String| RegistryError::Metadata {
+        path: path.clone(),
+        message,
+    };
+    let file: RegistryFile = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    if file.version != REGISTRY_FORMAT_VERSION {
+        return Err(bad(format!(
+            "unsupported version {} (expected {REGISTRY_FORMAT_VERSION})",
+            file.version
+        )));
+    }
+    let mut entries = BTreeMap::new();
+    for repo in file.repos {
+        validate_repo_id(&repo.repo_id).map_err(|e| bad(e.to_string()))?;
+        let entry = RepoEntry {
+            db_path: db_path_in(data_dir, &repo.repo_id),
+            repo_id: repo.repo_id.clone(),
+            repo_root: repo.repo_root,
+            adapters: repo.adapters,
+        };
+        if entries.insert(repo.repo_id.clone(), entry).is_some() {
+            return Err(bad(format!("duplicate repo_id `{}`", repo.repo_id)));
+        }
+    }
+    Ok(entries)
+}
+
+/// Crash-safe replace: readers see either the old or the new file, never a torn one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
+    let tmp = path.with_extension("json.tmp");
+    let io = |p: &Path| {
+        let p = p.to_path_buf();
+        move |source| RegistryError::Io { path: p, source }
+    };
+    {
+        let mut file = fs::File::create(&tmp).map_err(io(&tmp))?;
+        file.write_all(bytes).map_err(io(&tmp))?;
+        file.sync_all().map_err(io(&tmp))?;
+    }
+    fs::rename(&tmp, path).map_err(io(path))?;
+    // Best effort: persist the rename itself (directory fsync is unsupported on some platforms).
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::RepoEvent;
+    use sace_engine::SimClock;
+
+    /// Fresh, empty per-test directory (no wall clock: pid + test name make it unique).
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("sace-registry-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn registry(dir: &Path, max_open: usize) -> RepoRegistry {
+        let mut config = RegistryConfig::new(dir);
+        config.max_open_repos = max_open;
+        RepoRegistry::open(config, Arc::new(SimClock::new(1_700_000_000_000))).unwrap()
+    }
+
+    fn register(reg: &RepoRegistry, repo_id: &str) {
+        reg.register_repo(reg.new_entry(repo_id, None, Vec::new()).unwrap())
+            .unwrap();
+    }
+
+    fn event(commit_id: &str) -> RepoEvent {
+        RepoEvent::commit(commit_id, "agent", Vec::new())
+    }
+
+    #[test]
+    fn rejects_invalid_repo_ids_without_touching_disk() {
+        let dir = test_dir("invalid-ids");
+        let reg = registry(&dir.join("data"), 4);
+        let long = "a".repeat(MAX_REPO_ID_LEN + 1);
+        for bad in [
+            "../escape",
+            "..",
+            ".",
+            "",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "nul\0byte",
+            "spa ce",
+            "répo",
+            long.as_str(),
+        ] {
+            assert!(
+                matches!(validate_repo_id(bad), Err(RegistryError::InvalidRepoId(_))),
+                "{bad:?} must be rejected"
+            );
+            assert!(matches!(
+                reg.new_entry(bad, None, Vec::new()),
+                Err(RegistryError::InvalidRepoId(_))
+            ));
+            assert!(matches!(
+                reg.open_or_get(bad),
+                Err(RegistryError::InvalidRepoId(_))
+            ));
+            assert!(matches!(
+                reg.unregister_repo(bad),
+                Err(RegistryError::InvalidRepoId(_))
+            ));
+        }
+        // A hand-built entry smuggling a traversal id (or a foreign db_path) is refused too.
+        let smuggled = RepoEntry {
+            repo_id: "../escape".to_string(),
+            db_path: dir.join("escape.sace.db"),
+            repo_root: None,
+            adapters: Vec::new(),
+        };
+        assert!(matches!(
+            reg.register_repo(smuggled.clone()),
+            Err(RegistryError::InvalidRepoId(_))
+        ));
+        assert!(matches!(
+            reg.import_snapshot(smuggled, "agent", Snapshot::default()),
+            Err(RegistryError::InvalidRepoId(_))
+        ));
+        let mut redirected = reg.new_entry("ok", None, Vec::new()).unwrap();
+        redirected.db_path = dir.join("elsewhere.sace.db");
+        assert!(matches!(
+            reg.register_repo(redirected),
+            Err(RegistryError::DbPathMismatch { .. })
+        ));
+        assert!(!dir.join("escape.sace.db").exists());
+        assert!(!dir.join("elsewhere.sace.db").exists());
+        assert!(reg.list().is_empty());
+        for good in ["acme-api_v2.1", "A", "repo..dots", "-dash"] {
+            validate_repo_id(good).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_repos_use_isolated_databases_and_never_contend() {
+        let dir = test_dir("isolation");
+        let reg = registry(&dir, 8);
+        let alpha = reg
+            .import_snapshot(
+                reg.new_entry("alpha", None, Vec::new()).unwrap(),
+                "agent-a",
+                Snapshot::default(),
+            )
+            .unwrap();
+        let beta = reg
+            .import_snapshot(
+                reg.new_entry("beta", None, Vec::new()).unwrap(),
+                "agent-b",
+                Snapshot::default(),
+            )
+            .unwrap();
+        assert_ne!(alpha.commit_id, beta.commit_id);
+        assert_eq!(alpha.entry.db_path, dir.join("alpha.sace.db"));
+        assert_eq!(beta.entry.db_path, dir.join("beta.sace.db"));
+
+        let ha = reg.open_or_get("alpha").unwrap();
+        let hb = reg.open_or_get("beta").unwrap();
+        assert!(Arc::ptr_eq(&ha, &reg.open_or_get("alpha").unwrap()));
+        assert!(!Arc::ptr_eq(ha.store(), hb.store()));
+        assert!(!Arc::ptr_eq(ha.tx_store(), hb.tx_store()));
+        assert!(!Arc::ptr_eq(ha.compiler_pool(), hb.compiler_pool()));
+        assert_eq!(ha.store().get_ref("main").unwrap(), alpha.commit_id);
+        assert_eq!(hb.store().get_ref("main").unwrap(), beta.commit_id);
+        let (alpha_root, _) = ha.store().head_snapshot("main").unwrap();
+        assert_eq!(alpha_root.agent_id, "agent-a");
+
+        // Event buses are per repo.
+        assert!(!Arc::ptr_eq(ha.events(), hb.events()));
+        assert_eq!(ha.events().publish(event("c1")), 1);
+        let (seen_a, _) = ha.events().replay_since(0);
+        assert_eq!(seen_a.len(), 1);
+        assert_eq!(seen_a[0].repo_id, "alpha");
+        assert_eq!(hb.events().head_seq(), 0);
+        assert!(hb.events().replay_since(0).0.is_empty());
+
+        // Concurrent writers on the two repos: separate DB files, so no SQLITE_BUSY ever.
+        std::thread::scope(|s| {
+            for (entry, head) in [
+                (&alpha.entry, &alpha.commit_id),
+                (&beta.entry, &beta.commit_id),
+            ] {
+                s.spawn(move || {
+                    let mut writer = SqliteStore::open(&entry.db_path, 4).unwrap();
+                    for i in 0..50 {
+                        writer
+                            .cas_ref(&format!("{}/{i}", entry.repo_id), None, head.clone())
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert!(ha.store().get_ref("alpha/49").is_ok());
+        assert!(hb.store().get_ref("beta/49").is_ok());
+        assert!(ha.store().get_ref("beta/0").is_err());
+        assert!(hb.store().get_ref("alpha/0").is_err());
+
+        // Re-importing or re-registering an existing repo is refused.
+        assert!(matches!(
+            reg.import_snapshot(
+                reg.new_entry("alpha", None, Vec::new()).unwrap(),
+                "x",
+                Snapshot::default()
+            ),
+            Err(RegistryError::AlreadyRegistered(_))
+        ));
+        drop((ha, hb));
+        reg.unregister_repo("alpha").unwrap();
+        assert!(matches!(
+            reg.import_snapshot(
+                reg.new_entry("alpha", None, Vec::new()).unwrap(),
+                "x",
+                Snapshot::default()
+            ),
+            Err(RegistryError::AlreadyImported(_))
+        ));
+        assert!(reg.get_entry("alpha").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn registry_metadata_survives_restart() {
+        let dir = test_dir("persistence");
+        let adapters = vec![(
+            "typescript".to_string(),
+            vec!["node".to_string(), "dist/index.js".to_string()],
+        )];
+        let expected = {
+            let reg = registry(&dir, 4);
+            reg.register_repo(
+                reg.new_entry("web", Some(dir.join("src/web")), adapters.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+            register(&reg, "api");
+            register(&reg, "gone");
+            assert!(matches!(
+                reg.register_repo(reg.new_entry("api", None, Vec::new()).unwrap()),
+                Err(RegistryError::AlreadyRegistered(_))
+            ));
+            reg.unregister_repo("gone").unwrap();
+            assert!(matches!(
+                reg.unregister_repo("gone"),
+                Err(RegistryError::NotFound(_))
+            ));
+            reg.list()
+        };
+        assert!(dir.join(REGISTRY_FILE).exists());
+        assert!(!dir.join("registry.json.tmp").exists());
+
+        let reopened = registry(&dir, 4);
+        assert_eq!(reopened.list(), expected);
+        let ids: Vec<String> = expected.iter().map(|e| e.repo_id.clone()).collect();
+        assert_eq!(ids, ["api", "web"]);
+        let web = reopened.get_entry("web").unwrap();
+        assert_eq!(web.repo_root, Some(dir.join("src/web")));
+        assert_eq!(web.adapters, adapters);
+        assert_eq!(web.db_path, dir.join("web.sace.db"));
+        reopened.open_or_get("web").unwrap();
+
+        // The ephemeral registry never writes metadata.
+        let ephemeral = RepoRegistry::default();
+        register(&ephemeral, "scratch");
+        let scratch = ephemeral.open_or_get("scratch").unwrap();
+        assert!(scratch.entry().db_path.exists());
+        assert!(!ephemeral.registry_path().exists());
+        let ephemeral_dir = ephemeral.config().data_dir.clone();
+        drop((scratch, ephemeral));
+        fs::remove_dir_all(ephemeral_dir).unwrap();
+
+        // Corrupt or tampered metadata fails loudly instead of silently dropping repos.
+        fs::write(dir.join(REGISTRY_FILE), b"{not json").unwrap();
+        assert!(matches!(
+            RepoRegistry::open(RegistryConfig::new(&dir), Arc::new(SimClock::new(0))),
+            Err(RegistryError::Metadata { .. })
+        ));
+        fs::write(
+            dir.join(REGISTRY_FILE),
+            br#"{"version":1,"repos":[{"repo_id":"../escape"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            RepoRegistry::open(RegistryConfig::new(&dir), Arc::new(SimClock::new(0))),
+            Err(RegistryError::Metadata { .. })
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_lru_evicts_only_idle_handles() {
+        let dir = test_dir("lru");
+        let reg = registry(&dir, 2);
+        for id in ["r1", "r2"] {
+            register(&reg, id);
+        }
+        reg.import_snapshot(
+            reg.new_entry("r3", None, Vec::new()).unwrap(),
+            "agent",
+            Snapshot::default(),
+        )
+        .unwrap();
+        assert!(reg.open_repo_ids().is_empty());
+        drop(reg.open_or_get("r1").unwrap());
+        let r2 = reg.open_or_get("r2").unwrap();
+        assert_eq!(r2.events().publish(event("c1")), 1);
+        drop(r2);
+        drop(reg.open_or_get("r1").unwrap()); // r2 is now least recently used
+        drop(reg.open_or_get("r3").unwrap());
+        assert_eq!(reg.open_repo_ids(), ["r1", "r3"]);
+
+        // r1 held by a caller, r3 has an open durable tx: neither may be evicted.
+        let held = reg.open_or_get("r1").unwrap();
+        let r3 = reg.open_or_get("r3").unwrap();
+        let (_, base) = r3.store().head_snapshot("main").unwrap();
+        let durable = r3
+            .tx_store()
+            .begin_tx_default("agent", &base.snapshot_id)
+            .unwrap();
+        drop(r3);
+        assert!(matches!(
+            reg.open_or_get("r2"),
+            Err(RegistryError::Saturated { max_open: 2 })
+        ));
+        assert!(matches!(
+            reg.unregister_repo("r3"),
+            Err(RegistryError::Busy(_))
+        ));
+        assert!(matches!(
+            reg.unregister_repo("r1"),
+            Err(RegistryError::Busy(_))
+        ));
+        assert_eq!(reg.open_repo_ids(), ["r1", "r3"]);
+
+        // An in-flight (request-scoped) tx also pins the handle.
+        let r3 = reg.open_or_get("r3").unwrap();
+        r3.tx_store().abort_tx(&durable.tx_id, "agent").unwrap();
+        r3.tx_opened();
+        drop(r3);
+        assert!(matches!(
+            reg.open_or_get("r2"),
+            Err(RegistryError::Saturated { max_open: 2 })
+        ));
+
+        // Once r3's txs close it becomes the only idle victim.
+        let r3 = reg.open_or_get("r3").unwrap();
+        r3.tx_closed();
+        r3.tx_closed(); // saturates at zero
+        assert_eq!(r3.active_txs(), 0);
+        drop(r3);
+        let r2 = reg.open_or_get("r2").unwrap();
+        assert_eq!(reg.open_repo_ids(), ["r1", "r2"]);
+        assert_eq!(r2.repo_id(), "r2");
+        // r2's event bus outlived its evicted handle: seq numbering continues.
+        assert_eq!(r2.events().head_seq(), 1);
+        assert_eq!(r2.events().publish(event("c2")), 2);
+        assert!(Arc::ptr_eq(&held, &reg.open_or_get("r1").unwrap()));
+        assert!(matches!(
+            reg.open_or_get("missing"),
+            Err(RegistryError::NotFound(_))
+        ));
+        drop((held, r2));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn live_reload_picks_up_out_of_process_registrations_without_wiping_state() {
+        let dir = test_dir("reload");
+        let hub = Arc::new(EventHub::new());
+        let server = RepoRegistry::open_with_events(
+            RegistryConfig::new(&dir),
+            Arc::new(SimClock::new(0)),
+            Arc::clone(&hub),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(server.event_hub(), &hub));
+        register(&server, "live");
+        let live = server.open_or_get("live").unwrap();
+        assert!(
+            Arc::ptr_eq(live.events(), &hub.bus("live")),
+            "one shared hub"
+        );
+        drop(live);
+        // Our own persist is not an external change.
+        assert_eq!(server.reload_if_changed().unwrap(), None);
+
+        // `sace-server repo register` from another process (a second registry on the dir).
+        let cli = registry(&dir, 4);
+        register(&cli, "fresh");
+        // A repo-not-found miss reloads on demand: served on its very first request.
+        let fresh = server.open_or_get("fresh").unwrap();
+        assert_eq!(fresh.repo_id(), "fresh");
+        drop(fresh);
+        assert_eq!(server.reload_if_changed().unwrap(), None, "already applied");
+
+        // Unregistered on disk while busy: deferred, never yanked from under its users.
+        let busy = server.open_or_get("live").unwrap();
+        cli.unregister_repo("live").unwrap();
+        let report = server.reload_if_changed().unwrap().unwrap();
+        assert_eq!(report.deferred, ["live"]);
+        assert!(report.removed.is_empty());
+        assert!(server.get_entry("live").is_some());
+        drop(busy);
+        let report = server.reload_from_disk().unwrap();
+        assert_eq!(
+            (report.removed.clone(), report.repo_count),
+            (vec!["live".to_string()], 1)
+        );
+        assert!(server.open_repo_ids().iter().all(|id| id != "live"));
+
+        // Corrupt metadata first seen by a repo miss is rejected AND recorded; the live
+        // registry is kept.
+        fs::write(dir.join(REGISTRY_FILE), b"{torn").unwrap();
+        assert!(matches!(
+            server.open_or_get("nope"),
+            Err(RegistryError::NotFound(_))
+        ));
+        assert!(
+            server.last_reload_error().is_some(),
+            "miss-path rejection recorded"
+        );
+        assert_eq!(server.reload_if_changed().unwrap(), None, "logged once");
+        fs::write(dir.join(REGISTRY_FILE), b"{torn again").unwrap();
+        assert!(matches!(
+            server.reload_if_changed(),
+            Err(RegistryError::Metadata { .. })
+        ));
+        assert_eq!(server.list().len(), 1);
+        assert!(server.open_or_get("fresh").is_ok());
+        // The ephemeral registry never reloads.
+        assert_eq!(RepoRegistry::new().reload_if_changed().unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reaper_snapshot_does_not_touch_lru_order() {
+        let dir = test_dir("snapshot-lru");
+        let reg = registry(&dir, 2);
+        for id in ["a", "b", "c"] {
+            register(&reg, id);
+        }
+        drop(reg.open_or_get("a").unwrap());
+        drop(reg.open_or_get("b").unwrap()); // `a` is now least recently used
+        // A background pass over every open handle must not make `a` look fresh.
+        let snapshot = reg.open_repo_handles_snapshot();
+        assert_eq!(snapshot.len(), 2);
+        drop(snapshot);
+        drop(reg.open_or_get("c").unwrap());
+        assert_eq!(reg.open_repo_ids(), ["b", "c"], "`a` stayed the LRU victim");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

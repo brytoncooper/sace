@@ -1,0 +1,891 @@
+//! Lock-free atomic Prometheus `/metrics` exporter and per-agent token-bucket rate limiter.
+
+use crate::AppState;
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Server-wide lock-free telemetry: monotonic counters, up/down gauges and latency
+/// histograms, rendered in Prometheus text exposition format at `GET /metrics`.
+///
+/// Every field is a plain atomic, so recording a sample never takes a lock.
+#[derive(Debug, Default)]
+pub struct ServerMetrics {
+    pub requests_total: AtomicU64,
+    pub reads_total: AtomicU64,
+    pub writes_total: AtomicU64,
+    pub commits_total: AtomicU64,
+    pub commits_failed_total: AtomicU64,
+    pub conflicts_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
+    pub idempotency_hits_total: AtomicU64,
+    pub leases_reaped_total: AtomicU64,
+    pub active_txs_gauge: AtomicU64,
+    pub compiler_queue_depth_gauge: AtomicU64,
+    pub sse_subscribers_gauge: AtomicU64,
+    /// Resident set size of this process in bytes, refreshed on `GET /metrics` scrapes.
+    pub process_rss_bytes_gauge: AtomicU64,
+    /// Cumulative user + system CPU time of this process in microseconds, refreshed on
+    /// `GET /metrics` scrapes and never moved backwards.
+    pub process_cpu_micros_total: AtomicU64,
+    /// `now_ms + 1` of the last process sample (`0` = never sampled), so refreshes are
+    /// spaced at least [`PROCESS_SAMPLE_MIN_INTERVAL_MS`] apart.
+    process_sampled_at_ms: AtomicU64,
+    pub read_duration_ms: LatencyHistogram,
+    pub commit_duration_ms: LatencyHistogram,
+}
+
+impl ServerMetrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one to a counter or gauge.
+    pub fn inc(metric: &AtomicU64) {
+        metric.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Subtract one from a gauge, saturating at zero so an unmatched decrement can never
+    /// wrap the gauge around to `u64::MAX`.
+    pub fn dec(gauge: &AtomicU64) {
+        // `Err` only means the gauge was already zero, which is exactly the saturation we want.
+        let _ = gauge.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+    }
+
+    /// Overwrite a gauge with a freshly sampled value (e.g. a queue depth).
+    pub fn set(gauge: &AtomicU64, value: u64) {
+        gauge.store(value, Ordering::Relaxed);
+    }
+
+    /// Re-sample this process's RSS and CPU time, unless the previous sample is less than
+    /// [`PROCESS_SAMPLE_MIN_INTERVAL_MS`] old. Blocking (it may spawn `ps`), so async
+    /// callers run it on a blocking thread. Only `GET /metrics` calls it, so request paths
+    /// never pay for it. A failed sample keeps the last good values (`0` before the first),
+    /// which also keeps the CPU counter monotonic. Returns whether a sample was recorded.
+    pub fn refresh_process_sample(&self, now_ms: u64) -> bool {
+        let stamp = now_ms.saturating_add(1);
+        let last = self.process_sampled_at_ms.load(Ordering::Relaxed);
+        if last != 0 && stamp.abs_diff(last) < PROCESS_SAMPLE_MIN_INTERVAL_MS {
+            return false;
+        }
+        // Losing the race means a concurrent scrape is already taking this sample.
+        if self
+            .process_sampled_at_ms
+            .compare_exchange(last, stamp, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(sample) = sample_process() else {
+            return false;
+        };
+        Self::set(&self.process_rss_bytes_gauge, sample.rss_bytes);
+        self.process_cpu_micros_total
+            .fetch_max(sample.cpu_micros, Ordering::Relaxed);
+        true
+    }
+
+    /// Render every metric in Prometheus text exposition format (`version=0.0.4`).
+    pub fn render_prometheus(&self) -> String {
+        let counters: [(&str, &str, &AtomicU64); 9] = [
+            (
+                "sace_requests_total",
+                "HTTP/MCP requests received.",
+                &self.requests_total,
+            ),
+            (
+                "sace_reads_total",
+                "Read operations served.",
+                &self.reads_total,
+            ),
+            (
+                "sace_writes_total",
+                "Write operations staged.",
+                &self.writes_total,
+            ),
+            (
+                "sace_commits_total",
+                "Transactions committed.",
+                &self.commits_total,
+            ),
+            (
+                "sace_commits_failed_total",
+                "Commit attempts that failed validation or storage.",
+                &self.commits_failed_total,
+            ),
+            (
+                "sace_conflicts_total",
+                "Commit conflicts detected.",
+                &self.conflicts_total,
+            ),
+            (
+                "sace_rate_limited_total",
+                "Requests rejected with 429 by the per-agent rate limiter.",
+                &self.rate_limited_total,
+            ),
+            (
+                "sace_idempotency_hits_total",
+                "Requests answered from the idempotency cache.",
+                &self.idempotency_hits_total,
+            ),
+            (
+                "sace_leases_reaped_total",
+                "Expired transaction leases reaped.",
+                &self.leases_reaped_total,
+            ),
+        ];
+        let gauges: [(&str, &str, &AtomicU64); 4] = [
+            (
+                "sace_active_txs",
+                "Currently open transactions.",
+                &self.active_txs_gauge,
+            ),
+            (
+                "sace_compiler_queue_depth",
+                "Jobs waiting in the compiler queue.",
+                &self.compiler_queue_depth_gauge,
+            ),
+            (
+                "sace_sse_subscribers",
+                "Connected SSE subscribers.",
+                &self.sse_subscribers_gauge,
+            ),
+            (
+                "sace_process_rss_bytes",
+                "Resident set size of the server process in bytes.",
+                &self.process_rss_bytes_gauge,
+            ),
+        ];
+        let mut out = String::with_capacity(4096);
+        // `fmt::Write` for `String` is infallible, so the discarded results can never be `Err`.
+        for (kind, family) in [("counter", &counters[..]), ("gauge", &gauges[..])] {
+            for &(name, help, value) in family {
+                let _ = writeln!(out, "# HELP {name} {help}");
+                let _ = writeln!(out, "# TYPE {name} {kind}");
+                let _ = writeln!(out, "{name} {}", value.load(Ordering::Relaxed));
+            }
+        }
+        // Integer microseconds rendered as `<secs>.<micros>`: exact, no float rounding.
+        let cpu_micros = self.process_cpu_micros_total.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP sace_process_cpu_seconds_total User + system CPU time of the server process in seconds."
+        );
+        let _ = writeln!(out, "# TYPE sace_process_cpu_seconds_total counter");
+        let _ = writeln!(
+            out,
+            "sace_process_cpu_seconds_total {}.{:06}",
+            cpu_micros / 1_000_000,
+            cpu_micros % 1_000_000
+        );
+        self.read_duration_ms.render_prometheus(
+            &mut out,
+            "sace_read_duration_ms",
+            "Read request latency in milliseconds.",
+        );
+        self.commit_duration_ms.render_prometheus(
+            &mut out,
+            "sace_commit_duration_ms",
+            "Commit latency in milliseconds.",
+        );
+        out
+    }
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let metrics = Arc::clone(&state.metrics);
+    let now_ms = state.clock.now_ms();
+    // Sampling may spawn `ps`, so keep it off the async workers. A failed join only loses
+    // this refresh; the last cached process values are still served.
+    let _ = tokio::task::spawn_blocking(move || metrics.refresh_process_sample(now_ms)).await;
+    prometheus_response(&state.metrics)
+}
+
+/// Mount Prometheus `/metrics`.
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/metrics", get(metrics_handler))
+}
+
+/// Inclusive upper bounds (milliseconds) of the finite latency buckets; a final `+Inf`
+/// bucket catches everything slower.
+pub const LATENCY_BUCKET_BOUNDS_MS: [u64; 6] = [1, 5, 20, 50, 200, 1000];
+
+/// Content type of the Prometheus text exposition format served at `GET /metrics`.
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Fixed-bucket, lock-free latency histogram in milliseconds.
+///
+/// Slot `i` counts observations in `(bound[i-1], bound[i]]` (Prometheus `le` is inclusive);
+/// the last slot is the `+Inf` overflow. Rendering accumulates the slots into Prometheus'
+/// cumulative buckets.
+#[derive(Debug, Default)]
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; LATENCY_BUCKET_BOUNDS_MS.len() + 1],
+    sum_ms: AtomicU64,
+    count: AtomicU64,
+}
+
+impl LatencyHistogram {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one observation of `ms` milliseconds.
+    pub fn observe_ms(&self, ms: u64) {
+        let slot = LATENCY_BUCKET_BOUNDS_MS
+            .iter()
+            .position(|&bound| ms <= bound)
+            .unwrap_or(LATENCY_BUCKET_BOUNDS_MS.len());
+        if let Some(bucket) = self.buckets.get(slot) {
+            bucket.fetch_add(1, Ordering::Relaxed);
+        }
+        self.sum_ms.fetch_add(ms, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Number of observations recorded.
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Sum of all observed milliseconds.
+    pub fn sum_ms(&self) -> u64 {
+        self.sum_ms.load(Ordering::Relaxed)
+    }
+
+    /// Append this histogram to `out` in Prometheus text format.
+    ///
+    /// `_count` is emitted as the cumulative `+Inf` bucket, so the exposition invariant
+    /// `le="+Inf" == _count` holds even while other threads are recording.
+    pub fn render_prometheus(&self, out: &mut String, name: &str, help: &str) {
+        // `fmt::Write` for `String` is infallible, so the discarded results can never be `Err`.
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        let mut cumulative: u64 = 0;
+        for (slot, bucket) in self.buckets.iter().enumerate() {
+            cumulative = cumulative.wrapping_add(bucket.load(Ordering::Relaxed));
+            match LATENCY_BUCKET_BOUNDS_MS.get(slot) {
+                Some(bound) => {
+                    let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+                }
+                None => {
+                    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cumulative}");
+                }
+            }
+        }
+        let _ = writeln!(out, "{name}_sum {}", self.sum_ms());
+        let _ = writeln!(out, "{name}_count {cumulative}");
+    }
+}
+
+/// Build the `GET /metrics` response: Prometheus text with its versioned content type.
+pub fn prometheus_response(metrics: &ServerMetrics) -> Response {
+    (
+        [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
+        metrics.render_prometheus(),
+    )
+        .into_response()
+}
+
+/// One agent's token bucket in fixed-point units: one token is `units_per_token` units and
+/// each elapsed millisecond adds `refill_units_per_ms` units, so refill is exact integer math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bucket {
+    units: u64,
+    last_ms: u64,
+}
+
+/// Mutable limiter state guarded by the [`AgentRateLimiter`] mutex.
+#[derive(Debug, Default)]
+struct LimiterState {
+    buckets: BTreeMap<String, Bucket>,
+    next_sweep_ms: u64,
+}
+
+/// Per-agent token-bucket rate limiter with an injected clock (`now_ms`), so behaviour is
+/// fully deterministic under test and replay.
+///
+/// Each agent gets `burst` tokens, refilled at `tokens_per_window` tokens every `window_ms`.
+/// Idle buckets are evicted once they would have refilled to capacity; that eviction is
+/// lossless (a returning agent gets a fresh, full bucket, exactly what it would have had), so
+/// memory is bounded by the agents active within roughly two full-refill periods and 10,000
+/// ephemeral agent ids cannot leak.
+#[derive(Debug)]
+pub struct AgentRateLimiter {
+    capacity_units: u64,
+    units_per_token: u64,
+    refill_units_per_ms: u64,
+    full_refill_ms: u64,
+    state: Mutex<LimiterState>,
+}
+
+impl AgentRateLimiter {
+    /// `burst` tokens of capacity, refilled at `tokens_per_window` tokens per `window_ms`.
+    /// Zero arguments are clamped to 1 so a misconfiguration can never wedge the limiter shut.
+    pub fn new(burst: u32, tokens_per_window: u32, window_ms: u64) -> Self {
+        let units_per_token = window_ms.max(1);
+        let refill_units_per_ms = u64::from(tokens_per_window.max(1));
+        let capacity_units = u64::from(burst.max(1)).saturating_mul(units_per_token);
+        Self {
+            capacity_units,
+            units_per_token,
+            refill_units_per_ms,
+            full_refill_ms: capacity_units.div_ceil(refill_units_per_ms),
+            state: Mutex::new(LimiterState::default()),
+        }
+    }
+
+    /// `rate_per_sec` sustained requests per second with bursts of up to `burst`.
+    pub fn per_second(rate_per_sec: u32, burst: u32) -> Self {
+        Self::new(burst, rate_per_sec, 1000)
+    }
+
+    /// Spend one token for `agent_id` at `now_ms`, or return `Err(retry_after_secs)`: the
+    /// whole seconds (at least 1, rounded up) until the next token is available.
+    pub fn check_allow(&self, agent_id: &str, now_ms: u64) -> Result<(), u64> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if now_ms >= state.next_sweep_ms {
+            state
+                .buckets
+                .retain(|_, bucket| self.refilled_units(bucket, now_ms) < self.capacity_units);
+            state.next_sweep_ms = now_ms.saturating_add(self.full_refill_ms);
+        }
+        if let Some(bucket) = state.buckets.get_mut(agent_id) {
+            return self.take_token(bucket, now_ms);
+        }
+        let mut bucket = Bucket {
+            units: self.capacity_units,
+            last_ms: now_ms,
+        };
+        let verdict = self.take_token(&mut bucket, now_ms);
+        state.buckets.insert(agent_id.to_owned(), bucket);
+        verdict
+    }
+
+    /// Number of agents currently holding a bucket (for tests and diagnostics).
+    pub fn tracked_agents(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .buckets
+            .len()
+    }
+
+    /// Units `bucket` holds at `now_ms`; a clock that went backwards mints nothing.
+    fn refilled_units(&self, bucket: &Bucket, now_ms: u64) -> u64 {
+        let elapsed_ms = now_ms.saturating_sub(bucket.last_ms);
+        bucket
+            .units
+            .saturating_add(elapsed_ms.saturating_mul(self.refill_units_per_ms))
+            .min(self.capacity_units)
+    }
+
+    fn take_token(&self, bucket: &mut Bucket, now_ms: u64) -> Result<(), u64> {
+        bucket.units = self.refilled_units(bucket, now_ms);
+        bucket.last_ms = bucket.last_ms.max(now_ms);
+        if let Some(rest) = bucket.units.checked_sub(self.units_per_token) {
+            bucket.units = rest;
+            return Ok(());
+        }
+        let deficit_units = self.units_per_token - bucket.units;
+        let wait_ms = deficit_units.div_ceil(self.refill_units_per_ms);
+        Err(wait_ms.div_ceil(1000).max(1))
+    }
+}
+
+/// HTTP `429 Too Many Requests` with a `Retry-After` header (whole seconds, at least 1) and a
+/// JSON error body.
+pub fn rate_limit_response(retry_after_secs: u64) -> Response {
+    let retry_after_secs = retry_after_secs.max(1);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(json!({
+            "ok": false,
+            "error": {
+                "code": "rate_limited",
+                "message": format!(
+                    "agent exceeded its request budget; retry after {retry_after_secs}s"
+                ),
+                "retry_after_secs": retry_after_secs,
+            },
+        })),
+    )
+        .into_response()
+}
+
+/// Minimum spacing between two process samples, so scrape bursts cannot fork-storm `ps`.
+pub const PROCESS_SAMPLE_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// Linux reports `/proc/<pid>/stat` CPU times in `USER_HZ` ticks, fixed at 100 by the ABI.
+const PROC_STAT_TICKS_PER_SEC: u64 = 100;
+
+/// One reading of this process's resident memory and cumulative CPU time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessSample {
+    /// Resident set size in bytes.
+    pub rss_bytes: u64,
+    /// User + system CPU time in microseconds.
+    pub cpu_micros: u64,
+}
+
+/// Sample this process with no `unsafe` FFI: Linux `/proc/self/status` + `/proc/self/stat`,
+/// else `ps -o rss=,cputime= -p <pid>` (macOS, BSDs). `None` when neither source works.
+pub fn sample_process() -> Option<ProcessSample> {
+    sample_from_procfs().or_else(sample_from_ps)
+}
+
+fn sample_from_procfs() -> Option<ProcessSample> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    Some(ProcessSample {
+        rss_bytes: parse_proc_status_rss_bytes(&status)?,
+        cpu_micros: parse_proc_stat_cpu_micros(&stat)?,
+    })
+}
+
+fn sample_from_ps() -> Option<ProcessSample> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=,cputime=", "-p"])
+        .arg(std::process::id().to_string())
+        // The decimal separator of `cputime` is locale dependent.
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_ps_rss_cputime(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `VmRSS:  1234 kB` from `/proc/self/status`, in bytes. Read instead of `statm` resident
+/// pages because std has no safe page-size query, and pages are 16 or 64 KiB on some kernels.
+fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    let mut parts = line.split_whitespace();
+    let kib: u64 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        Some("kB") | None => kib.checked_mul(1024),
+        Some(_) => None,
+    }
+}
+
+/// `utime + stime` (fields 14 and 15) of `/proc/self/stat`, in microseconds. Fields are
+/// counted after the LAST `)`, because the `comm` field can contain spaces and parentheses.
+fn parse_proc_stat_cpu_micros(stat: &str) -> Option<u64> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    // Field 3 (`state`) is the first one after `comm`, so field 14 is 11 further on.
+    let mut fields = after_comm.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    utime
+        .checked_add(stime)?
+        .checked_mul(1_000_000 / PROC_STAT_TICKS_PER_SEC)
+}
+
+/// Parse `ps -o rss=,cputime=` output such as `"  13856   0:00.08"`: RSS in KiB, then
+/// cumulative CPU time (see [`parse_cputime_micros`]).
+fn parse_ps_rss_cputime(stdout: &str) -> Option<ProcessSample> {
+    let mut parts = stdout.split_whitespace();
+    let rss_kib: u64 = parts.next()?.parse().ok()?;
+    let cpu_micros = parse_cputime_micros(parts.next()?)?;
+    Some(ProcessSample {
+        rss_bytes: rss_kib.checked_mul(1024)?,
+        cpu_micros,
+    })
+}
+
+/// `[DD-][[HH:]MM:]SS[.frac]` to microseconds. macOS lets minutes run past 59 (`125:07.50`);
+/// Linux procps prints `[DD-]HH:MM:SS`. Fractions beyond microseconds are truncated.
+fn parse_cputime_micros(text: &str) -> Option<u64> {
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let (whole, frac) = clock.split_once('.').unwrap_or((clock, ""));
+    let mut secs: u64 = 0;
+    for part in whole.split(':') {
+        secs = secs.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac = frac.get(..6).unwrap_or(frac);
+    let mut frac_micros: u64 = if frac.is_empty() {
+        0
+    } else {
+        frac.parse().ok()?
+    };
+    for _ in frac.len()..6 {
+        frac_micros *= 10;
+    }
+    days.checked_mul(86_400)?
+        .checked_add(secs)?
+        .checked_mul(1_000_000)?
+        .checked_add(frac_micros)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AgentRateLimiter, LatencyHistogram, PROMETHEUS_CONTENT_TYPE, ProcessSample, ServerMetrics,
+        parse_cputime_micros, parse_proc_stat_cpu_micros, parse_proc_status_rss_bytes,
+        parse_ps_rss_cputime, prometheus_response, rate_limit_response,
+    };
+    use axum::http::{StatusCode, header};
+    use http_body_util::BodyExt;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn burst_is_spent_then_rejected_with_exact_retry_after() {
+        // Burst 3, one token every 10 s.
+        let limiter = AgentRateLimiter::new(3, 1, 10_000);
+        for _ in 0..3 {
+            assert_eq!(limiter.check_allow("a", 0), Ok(()));
+        }
+        assert_eq!(limiter.check_allow("a", 0), Err(10));
+        assert_eq!(limiter.check_allow("a", 2_500), Err(8)); // 7.5 s left, rounded up
+        assert_eq!(limiter.check_allow("a", 9_999), Err(1)); // 1 ms left still means 1 s
+        assert_eq!(limiter.check_allow("a", 10_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 10_000), Err(10));
+    }
+
+    #[test]
+    fn refill_is_exact_and_capped_at_burst() {
+        // 4 tokens/s (one per 250 ms), burst 2.
+        let limiter = AgentRateLimiter::per_second(4, 2);
+        assert_eq!(limiter.check_allow("a", 1_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 1_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 1_000), Err(1));
+        assert_eq!(limiter.check_allow("a", 1_249), Err(1));
+        assert_eq!(limiter.check_allow("a", 1_250), Ok(()));
+        assert_eq!(limiter.check_allow("a", 1_250), Err(1));
+        // A long idle period refills to the burst and never beyond it.
+        assert_eq!(limiter.check_allow("a", 60_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 60_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 60_000), Err(1));
+    }
+
+    #[test]
+    fn agents_are_isolated() {
+        let limiter = AgentRateLimiter::new(1, 1, 1_000);
+        assert_eq!(limiter.check_allow("a", 0), Ok(()));
+        assert_eq!(limiter.check_allow("a", 0), Err(1));
+        assert_eq!(limiter.check_allow("b", 0), Ok(()));
+        assert_eq!(limiter.check_allow("b", 0), Err(1));
+        assert_eq!(limiter.check_allow("a", 999), Err(1));
+        assert_eq!(limiter.tracked_agents(), 2);
+    }
+
+    #[test]
+    fn clock_going_backwards_never_mints_tokens() {
+        let limiter = AgentRateLimiter::new(1, 1, 1_000);
+        assert_eq!(limiter.check_allow("a", 5_000), Ok(()));
+        assert_eq!(limiter.check_allow("a", 4_000), Err(1));
+        assert_eq!(limiter.check_allow("a", 5_999), Err(1));
+        assert_eq!(limiter.check_allow("a", 6_000), Ok(()));
+    }
+
+    #[test]
+    fn idle_buckets_are_evicted_so_ephemeral_agents_do_not_leak() {
+        // 10 tokens/s, burst 5: an empty-ish bucket is full again after 500 ms.
+        let limiter = AgentRateLimiter::per_second(10, 5);
+        for i in 0..10_000 {
+            assert_eq!(limiter.check_allow(&format!("ephemeral-{i}"), 0), Ok(()));
+        }
+        for _ in 0..5 {
+            assert_eq!(limiter.check_allow("hot", 400), Ok(()));
+        }
+        assert_eq!(limiter.check_allow("hot", 400), Err(1));
+        assert_eq!(limiter.tracked_agents(), 10_001);
+
+        // The sweep at 500 ms drops every bucket that has refilled to capacity, keeps "hot".
+        assert_eq!(limiter.check_allow("survivor", 500), Ok(()));
+        assert_eq!(limiter.tracked_agents(), 2);
+
+        // "hot" kept its partially drained state: 100 ms * 10/s = exactly one token.
+        assert_eq!(limiter.check_allow("hot", 500), Ok(()));
+        assert_eq!(limiter.check_allow("hot", 500), Err(1));
+
+        // Eviction is lossless: a returning ephemeral agent has its full burst.
+        for _ in 0..5 {
+            assert_eq!(limiter.check_allow("ephemeral-0", 500), Ok(()));
+        }
+        assert_eq!(limiter.check_allow("ephemeral-0", 500), Err(1));
+    }
+
+    #[test]
+    fn zero_configuration_is_clamped_instead_of_wedging_shut() {
+        let limiter = AgentRateLimiter::new(0, 0, 0);
+        assert_eq!(limiter.check_allow("a", 0), Ok(()));
+        assert_eq!(limiter.check_allow("a", 0), Err(1));
+        assert_eq!(limiter.check_allow("a", 1), Ok(()));
+    }
+
+    #[test]
+    fn histogram_buckets_are_cumulative_and_le_inclusive() {
+        let histogram = LatencyHistogram::new();
+        for ms in [0, 1, 2, 5, 50, 999, 1_000, 1_001, 60_000] {
+            histogram.observe_ms(ms);
+        }
+        assert_eq!(histogram.count(), 9);
+        assert_eq!(histogram.sum_ms(), 63_058);
+        let mut out = String::new();
+        histogram.render_prometheus(&mut out, "x_ms", "Test latency.");
+        let expected = "# HELP x_ms Test latency.\n\
+                        # TYPE x_ms histogram\n\
+                        x_ms_bucket{le=\"1\"} 2\n\
+                        x_ms_bucket{le=\"5\"} 4\n\
+                        x_ms_bucket{le=\"20\"} 4\n\
+                        x_ms_bucket{le=\"50\"} 5\n\
+                        x_ms_bucket{le=\"200\"} 5\n\
+                        x_ms_bucket{le=\"1000\"} 7\n\
+                        x_ms_bucket{le=\"+Inf\"} 9\n\
+                        x_ms_sum 63058\n\
+                        x_ms_count 9\n";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn histogram_is_lock_free_and_loses_no_samples_under_contention() {
+        let histogram = LatencyHistogram::new();
+        std::thread::scope(|scope| {
+            for t in 0..8_u64 {
+                let histogram = &histogram;
+                scope.spawn(move || {
+                    for i in 0..1_000_u64 {
+                        histogram.observe_ms((t * 1_000 + i) % 1_500);
+                    }
+                });
+            }
+        });
+        assert_eq!(histogram.count(), 8_000);
+        let mut out = String::new();
+        histogram.render_prometheus(&mut out, "y_ms", "Contended.");
+        assert!(out.contains("y_ms_bucket{le=\"+Inf\"} 8000\n"));
+        assert!(out.contains("y_ms_count 8000\n"));
+    }
+
+    #[test]
+    fn gauges_move_both_ways_and_saturate_at_zero() {
+        let metrics = ServerMetrics::new();
+        ServerMetrics::inc(&metrics.active_txs_gauge);
+        ServerMetrics::inc(&metrics.active_txs_gauge);
+        ServerMetrics::dec(&metrics.active_txs_gauge);
+        ServerMetrics::dec(&metrics.sse_subscribers_gauge);
+        ServerMetrics::set(&metrics.compiler_queue_depth_gauge, 7);
+        let text = metrics.render_prometheus();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"sace_active_txs 1"));
+        assert!(lines.contains(&"sace_sse_subscribers 0"));
+        assert!(lines.contains(&"sace_compiler_queue_depth 7"));
+    }
+
+    #[test]
+    fn prometheus_exposition_is_well_formed() {
+        let metrics = ServerMetrics::new();
+        for _ in 0..3 {
+            ServerMetrics::inc(&metrics.requests_total);
+        }
+        ServerMetrics::inc(&metrics.rate_limited_total);
+        metrics.read_duration_ms.observe_ms(3);
+        metrics.commit_duration_ms.observe_ms(250);
+        let text = metrics.render_prometheus();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<&str> = text.lines().collect();
+        for expected in [
+            "# TYPE sace_requests_total counter",
+            "sace_requests_total 3",
+            "sace_rate_limited_total 1",
+            "sace_commits_failed_total 0",
+            "# TYPE sace_active_txs gauge",
+            "# TYPE sace_read_duration_ms histogram",
+            "sace_read_duration_ms_bucket{le=\"1\"} 0",
+            "sace_read_duration_ms_bucket{le=\"5\"} 1",
+            "sace_read_duration_ms_bucket{le=\"+Inf\"} 1",
+            "sace_read_duration_ms_sum 3",
+            "sace_read_duration_ms_count 1",
+            "# TYPE sace_commit_duration_ms histogram",
+            "sace_commit_duration_ms_bucket{le=\"200\"} 0",
+            "sace_commit_duration_ms_bucket{le=\"1000\"} 1",
+            "sace_commit_duration_ms_sum 250",
+            "sace_commit_duration_ms_count 1",
+        ] {
+            assert!(
+                lines.contains(&expected),
+                "missing line {expected:?} in:\n{text}"
+            );
+        }
+
+        // Structure: each family has exactly one `# TYPE`, declared before its samples, and
+        // every sample is `<family>[_bucket|_sum|_count][{labels}] <u64>`.
+        let mut families: BTreeMap<&str, &str> = BTreeMap::new();
+        for line in &lines {
+            if let Some(decl) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = decl.split_once(' ').expect("TYPE has a kind");
+                assert!(matches!(kind, "counter" | "gauge" | "histogram"));
+                assert!(
+                    families.insert(name, kind).is_none(),
+                    "duplicate TYPE {name}"
+                );
+                continue;
+            }
+            if line.starts_with("# HELP ") {
+                continue;
+            }
+            let (series, value) = line.rsplit_once(' ').expect("sample has a value");
+            value.parse::<f64>().expect("sample value is a number");
+            let name = series.split('{').next().expect("series has a name");
+            let family = ["_bucket", "_sum", "_count"]
+                .iter()
+                .find_map(|suffix| {
+                    name.strip_suffix(suffix)
+                        .filter(|base| families.get(base) == Some(&"histogram"))
+                })
+                .unwrap_or(name);
+            assert!(
+                families.contains_key(family),
+                "sample {line:?} precedes its TYPE"
+            );
+        }
+        assert_eq!(families.len(), 16);
+    }
+
+    #[test]
+    fn ps_output_parses_macos_and_linux_cputime_forms() {
+        assert_eq!(
+            parse_ps_rss_cputime("  13856   0:00.08\n"),
+            Some(ProcessSample {
+                rss_bytes: 13_856 * 1024,
+                cpu_micros: 80_000,
+            })
+        );
+        // macOS lets minutes run past 59; Linux procps prints `[DD-]HH:MM:SS`.
+        assert_eq!(parse_cputime_micros("125:07.50"), Some(7_507_500_000));
+        assert_eq!(parse_cputime_micros("01:02:03"), Some(3_723_000_000));
+        assert_eq!(parse_cputime_micros("1-02:03:04"), Some(93_784_000_000));
+        assert_eq!(parse_cputime_micros("0:01.1234567"), Some(1_123_456));
+        for bad in ["", "1::2", "0:0x", "0:01.5e", "-1:00"] {
+            assert_eq!(parse_cputime_micros(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_ps_rss_cputime(""), None);
+        assert_eq!(parse_ps_rss_cputime("abc 0:00.01"), None);
+        assert_eq!(parse_ps_rss_cputime("1024"), None);
+    }
+
+    #[test]
+    fn procfs_rss_and_cpu_parse_without_page_size_or_unsafe() {
+        let status = "Name:\tsace-server\nVmPeak:\t  99999 kB\nVmRSS:\t   20480 kB\nThreads:\t9\n";
+        assert_eq!(parse_proc_status_rss_bytes(status), Some(20_480 * 1024));
+        assert_eq!(parse_proc_status_rss_bytes("Name:\tx\n"), None);
+        // `comm` may hold spaces and parens; fields 14/15 are counted after the last `)`.
+        let stat = "4242 (sace (srv) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 9 0";
+        assert_eq!(parse_proc_stat_cpu_micros(stat), Some(3_000_000));
+        assert_eq!(parse_proc_stat_cpu_micros("4242 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn live_process_rss_and_cpu_are_exported_and_refreshes_are_time_gated() {
+        let metrics = ServerMetrics::new();
+        assert!(
+            metrics.refresh_process_sample(10_000),
+            "first sample is taken"
+        );
+        assert!(!metrics.refresh_process_sample(10_500), "gated within 1 s");
+        assert!(
+            metrics.refresh_process_sample(11_000),
+            "due again after 1 s"
+        );
+        let text = metrics.render_prometheus();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"# TYPE sace_process_rss_bytes gauge"));
+        assert!(lines.contains(&"# TYPE sace_process_cpu_seconds_total counter"));
+        let sample = |name: &str| -> f64 {
+            let prefix = format!("{name} ");
+            lines
+                .iter()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .and_then(|v| v.parse().ok())
+                .expect("metric sample present")
+        };
+        let rss = sample("sace_process_rss_bytes");
+        assert!(
+            rss > 1_000_000.0,
+            "live test process RSS is positive: {rss}"
+        );
+        assert!(sample("sace_process_cpu_seconds_total") >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn metrics_response_uses_prometheus_content_type() {
+        let metrics = ServerMetrics::new();
+        ServerMetrics::inc(&metrics.commits_total);
+        let response = prometheus_response(&metrics);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.lines().any(|line| line == "sace_commits_total 1"));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_response_is_429_with_retry_after_and_json_body() {
+        let response = rate_limit_response(7);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "rate_limited");
+        assert_eq!(json["error"]["retry_after_secs"], 7);
+
+        let clamped = rate_limit_response(0);
+        assert_eq!(
+            clamped
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn limiter_verdict_feeds_the_429_response() {
+        let limiter = AgentRateLimiter::new(1, 1, 30_000);
+        assert_eq!(limiter.check_allow("a", 0), Ok(()));
+        let retry_after = limiter.check_allow("a", 0).unwrap_err();
+        assert_eq!(retry_after, 30);
+        let response = rate_limit_response(retry_after);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("30")
+        );
+    }
+}

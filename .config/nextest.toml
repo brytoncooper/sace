@@ -1,0 +1,59 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/).
+#
+#   cargo nextest run --workspace                  # default: local dev loop
+#   cargo nextest run --workspace --profile fast   # pure-core inner loop, skips process-level E2E
+#   cargo nextest run --workspace --profile ci     # CI: run everything, JUnit report
+#
+# SACE tests are deterministic (seeded SplitMix64, BTreeMap everywhere), so no profile retries:
+# a test that passes on retry is a bug, not flakiness to paper over.
+
+[store]
+dir = "target/nextest"
+
+# Tests that spawn real `node` / `tsgo` / `python3` adapter subprocesses or time-sensitive
+# benchmarks. Running them in a small group keeps parallel subprocess storms from skewing
+# latency assertions.
+[test-groups]
+process-e2e = { max-threads = 2 }
+
+[profile.default]
+retries = 0
+fail-fast = true
+test-threads = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 2 }
+status-level = "fail"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"
+
+[[profile.default.overrides]]
+filter = "binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/)"
+test-group = "process-e2e"
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+[profile.ci]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "fail"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"
+
+[[profile.ci.overrides]]
+filter = "binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/)"
+test-group = "process-e2e"
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.ci.junit]
+path = "junit.xml"   # written to target/nextest/ci/junit.xml
+
+[profile.fast]
+retries = 0
+fail-fast = true
+slow-timeout = { period = "10s", terminate-after = 3 }
+status-level = "fail"
+final-status-level = "slow"
+failure-output = "immediate"
+success-output = "never"
+default-filter = "not (binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/))"

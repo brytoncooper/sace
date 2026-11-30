@@ -1,0 +1,23 @@
+[package]
+name = "sace-git"
+description = "SACE Git bridge: surgical export, stacked-branch materialization, incremental sync (the only crate shelling out to git)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+# No unit tests here (integration suites live in sace-sim/tests/it); skipping the empty
+# harness saves a link step. `cargo xtask ci` fails if a #[cfg(test)] module appears.
+test = false
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

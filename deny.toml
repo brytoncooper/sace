@@ -1,0 +1,44 @@
+# cargo-deny configuration: `cargo deny check` (advisories, bans, licenses, sources).
+# Install with `cargo install --locked cargo-deny`. Not part of `cargo xtask ci` because it
+# needs network access to the RustSec advisory DB.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Exactly the license set the current dependency graph uses (all permissive).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[licenses.private]
+# Workspace crates are `publish = false`.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies are versionless by design.
+allow-wildcard-paths = true
+# Architectural invariants from ARCHITECTURE.md, enforced on the dependency graph itself:
+deny = [
+  { crate = "rusqlite", wrappers = ["sace-store-sqlite", "sace-sim"], reason = "only sace-store-sqlite talks to SQLite (sace-sim: dev-only on-disk schema assertions)" },
+  { crate = "zstd", wrappers = ["sace-store-sqlite"], reason = "only sace-store-sqlite compresses blobs" },
+  { crate = "openssl-sys", reason = "no native TLS anywhere in the workspace" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

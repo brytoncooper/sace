@@ -1,0 +1,36 @@
+# Standalone cargo-fuzz harness. The empty `[workspace]` table keeps this package out of the root
+# workspace, so root `cargo build/test` never compiles libFuzzer and this crate never touches
+# the root Cargo.lock.
+[package]
+name = "sace-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"
+
+[[bin]]
+name = "fuzz_jsonrpc_framing"
+path = "fuzz_targets/fuzz_jsonrpc_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_zstd_blob_decode"
+path = "fuzz_targets/fuzz_zstd_blob_decode.rs"
+test = false
+doc = false
+bench = false

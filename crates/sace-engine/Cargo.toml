@@ -1,0 +1,19 @@
+[package]
+name = "sace-engine"
+description = "SACE pure deterministic state machine: commit, rebase, N-way merge, warnings, PR slicing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+sace-model.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

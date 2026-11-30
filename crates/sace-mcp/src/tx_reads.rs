@@ -1,0 +1,506 @@
+//! `tx_id` reads: `read_symbol` / `read_container` / `callers` over an OPEN transaction's
+//! `tx.base + staged` overlay, so an agent can inspect its own staged writes, creates, deletes
+//! and import edits before committing. The overlay is built in memory and never stored: reads
+//! without `tx_id` (`main`, a commit id, ...) can never observe uncommitted writes.
+
+use crate::callers_trace::{
+    call_site, callers_coverage, callers_depth, expanded_hops, expanded_unresolved, trace_callers,
+};
+use crate::{McpServer, str_param, to_json, tx_param};
+use sace_engine::{LanguageAdapter, MemberIndex, ObjectStore, TxHandle};
+use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Record `sid` for stale-contract tracking unless it is the tx's OWN staged write (an
+/// uncommitted version no other agent can change under it).
+fn note_read(tx: &TxHandle, reads: &mut BTreeSet<SymbolId>, sid: &str) {
+    if !tx.writes.contains_key(sid) {
+        reads.insert(sid.to_string());
+    }
+}
+
+/// `(member_index, source_line)` of `sid` among the live `members` (projection order) of `ctr`,
+/// preferring exact 1-based lines from the adapter's projected symbol map.
+fn position_of(
+    ctr: &Container,
+    members: &[&SymbolVersion],
+    sid: &str,
+    exact_lines: Option<&BTreeMap<SymbolId, usize>>,
+) -> Option<(usize, usize)> {
+    let mut fallback_line = 1usize;
+    if !ctr.external_imports.is_empty() {
+        fallback_line += ctr.external_imports.len() + 1;
+    }
+    for (i, sv) in members.iter().enumerate() {
+        if sv.symbol_id == sid {
+            let line = exact_lines
+                .and_then(|m| m.get(sid).copied())
+                .unwrap_or(fallback_line);
+            return Some((i, line));
+        }
+        fallback_line += sv.body.lines().count().max(1) + 1;
+    }
+    None
+}
+
+/// Exact 1-based Git declaration lines (`SymbolVersion::source_line`) of `ctr`'s live `members`,
+/// only while the container is still exactly as imported: no SACE commit bumped its `order_ver`
+/// or any live member's `sym_ver`. `None` once it was edited there, so callers fall back to the
+/// adapter's projected-file lines. Members without a `source_line` are absent from the map.
+pub(crate) fn imported_lines<'a>(
+    ctr: &Container,
+    members: impl IntoIterator<Item = &'a SymbolVersion>,
+) -> Option<BTreeMap<SymbolId, usize>> {
+    if ctr.order_ver > 0 {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for sv in members {
+        if sv.sym_ver > 0 {
+            return None;
+        }
+        if let Some(line) = sv.source_line.filter(|l| *l > 0) {
+            out.insert(sv.symbol_id.clone(), usize::try_from(line).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Whether open `tx` stages anything that moves container `cid`'s projected lines: a symbol
+/// written into it, an order change (create / move / delete), or a container create, imports
+/// update or delete.
+fn tx_edits_container(tx: &TxHandle, cid: &str) -> bool {
+    tx.order_touched.contains(cid)
+        || tx.container_writes.contains_key(cid)
+        || tx.deleted_containers.contains(cid)
+        || tx.writes.values().any(|sv| sv.container_id == cid)
+}
+
+/// The `source_line` map of `ctr`'s live `members`: the exact Git declaration line of every member
+/// that has one while the container is untouched since import (and not `edited_in_tx`), else the
+/// exact line in the adapter's `projected` file.
+pub(crate) fn location_lines<'a>(
+    ctr: &Container,
+    members: impl IntoIterator<Item = &'a SymbolVersion>,
+    projected: Option<BTreeMap<SymbolId, usize>>,
+    edited_in_tx: bool,
+) -> BTreeMap<SymbolId, usize> {
+    let mut lines = projected.unwrap_or_default();
+    if !edited_in_tx && let Some(git) = imported_lines(ctr, members) {
+        lines.extend(git);
+    }
+    lines
+}
+
+impl McpServer {
+    /// `read_symbol` / `read_container` / `callers` called WITH `tx_id`: answered from the open
+    /// tx's `tx.base + staged` overlay (mutually exclusive with `ref`). Every result carries
+    /// `tx_id` and the tx's `base_commit`.
+    pub(crate) fn read_in_tx(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tool: &str,
+        params: &Value,
+        reads: &mut BTreeSet<SymbolId>,
+    ) -> Result<Value, String> {
+        if params.get("ref").is_some_and(|r| !r.is_null()) {
+            return Err(format!(
+                "`{tool}`: `tx_id` and `ref` are mutually exclusive (a tx reads its own base + staged overlay)"
+            ));
+        }
+        let tx_id = tx_param(params);
+        let tx = self
+            .commit_engine
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        let mut out = match tool {
+            "read_symbol" => self.tx_read_symbol(store, adapter, tx, params, reads),
+            "read_container" => self.tx_read_container(store, adapter, tx, params, reads),
+            "callers" => self.tx_callers(store, adapter, tx, params, reads),
+            other => Err(format!("`{other}` does not accept tx_id")),
+        }?;
+        if let Value::Object(o) = &mut out {
+            o.insert("tx_id".into(), json!(tx_id));
+            o.insert("base_commit".into(), json!(tx.base_commit));
+        }
+        Ok(out)
+    }
+
+    /// `tx.base + staged` over the closure of `seeds` plus every container the tx touches.
+    fn tx_overlay(
+        &self,
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        seeds: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, String> {
+        self.commit_engine
+            .tx_overlay_closure(store, tx.tx_id, seeds)
+            .map_err(|e| e.to_string())
+    }
+
+    /// `read_symbol(tx_id)`: the STAGED version (`symbol not found` when tombstoned in the tx),
+    /// `staged` = written in the tx, and the container's staged `path` / `external_imports` /
+    /// outline.
+    fn tx_read_symbol(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        params: &Value,
+        reads: &mut BTreeSet<SymbolId>,
+    ) -> Result<Value, String> {
+        let sid = str_param(params, "symbol_id").unwrap_or_default();
+        let cid = match tx.writes.get(sid) {
+            Some(sv) => sv.container_id.clone(),
+            None => {
+                store
+                    .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("symbol not found: {sid}"))?
+                    .container_id
+            }
+        };
+        let snap = self.tx_overlay(store, tx, &BTreeSet::from([cid]))?;
+        let sv = snap
+            .symbols
+            .get(sid)
+            .filter(|s| s.alive)
+            .ok_or_else(|| format!("symbol not found: {sid} (deleted in tx {})", tx.tx_id))?;
+        let ctr = snap.containers.get(&sv.container_id).ok_or_else(|| {
+            format!(
+                "symbol not found: {sid} (container `{}` deleted in tx {})",
+                sv.container_id, tx.tx_id
+            )
+        })?;
+        note_read(tx, reads, sid);
+        let dep_ids = sv.resolved_deps();
+        let missing: BTreeSet<SymbolId> = dep_ids
+            .iter()
+            .filter(|d| !snap.symbols.contains_key(*d))
+            .cloned()
+            .collect();
+        let base_deps = store
+            .get_symbols_in_snapshot(&tx.base_snapshot_id, &missing)
+            .map_err(|e| e.to_string())?;
+        let deps: Vec<Value> = dep_ids
+            .iter()
+            .filter_map(|d| {
+                note_read(tx, reads, d);
+                snap.symbols.get(d).or_else(|| base_deps.get(d)).map(|dep| {
+                    json!({
+                        "symbol_id": dep.symbol_id,
+                        "display_name": dep.display_name,
+                        "namespace": dep.namespace,
+                        "contract": dep.contract.surface,
+                    })
+                })
+            })
+            .collect();
+        let index = MemberIndex::new(&snap);
+        let members = index.live(&sv.container_id);
+        let outline: Vec<Value> = members
+            .iter()
+            .filter(|other| other.symbol_id != sv.symbol_id)
+            .map(|other| {
+                json!({
+                    "symbol_id": other.symbol_id,
+                    "display_name": other.display_name,
+                    "contract": other.contract.surface,
+                    "staged": tx.writes.contains_key(&other.symbol_id),
+                })
+            })
+            .collect();
+        let projected = index
+            .project(adapter, &ctr.container_id)
+            .ok()
+            .map(|proj| Self::projected_lines(&proj));
+        let lines = location_lines(
+            ctr,
+            members.iter().copied(),
+            projected,
+            tx_edits_container(tx, &ctr.container_id),
+        );
+        let pos = position_of(ctr, members, sid, Some(&lines));
+        Ok(json!({
+            "symbol": sv,
+            "staged": tx.writes.contains_key(sid),
+            "container_staged": tx.container_writes.contains_key(&sv.container_id),
+            "path": ctr.path_meta,
+            "container_imports": ctr.external_imports,
+            "member_index": pos.map(|p| p.0),
+            "source_line": pos.map(|p| p.1),
+            "dependency_contracts": deps,
+            "container_outline": outline,
+        }))
+    }
+
+    /// `read_container(tx_id)`: the STAGED container (staged `external_imports`, created and
+    /// modified members, deleted members omitted; `container not found` when deleted in the tx).
+    fn tx_read_container(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        params: &Value,
+        reads: &mut BTreeSet<SymbolId>,
+    ) -> Result<Value, String> {
+        let bodies = params
+            .get("bodies")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cid = Self::resolve_container_param(store, tx, params)?;
+        if tx.deleted_containers.contains(&cid) {
+            return Err(format!(
+                "container not found: {cid} (deleted in tx {})",
+                tx.tx_id
+            ));
+        }
+        let snap = self.tx_overlay(store, tx, &BTreeSet::from([cid.clone()]))?;
+        let ctr = snap
+            .containers
+            .get(&cid)
+            .ok_or_else(|| format!("container not found: {cid}"))?;
+        let index = MemberIndex::new(&snap);
+        let members = index.live(&cid);
+        for sv in members {
+            note_read(tx, reads, &sv.symbol_id);
+        }
+        let staged_symbols: Vec<&SymbolId> = members
+            .iter()
+            .filter(|sv| tx.writes.contains_key(&sv.symbol_id))
+            .map(|sv| &sv.symbol_id)
+            .collect();
+        let deleted_in_tx: Vec<&SymbolId> = tx
+            .writes
+            .values()
+            .filter(|sv| !sv.alive && sv.container_id == cid)
+            .map(|sv| &sv.symbol_id)
+            .collect();
+        let created_in_tx = tx.container_bases.get(&cid).is_some_and(Option::is_none);
+        let imports_staged = tx.container_writes.contains_key(&cid);
+        let staged = imports_staged || !staged_symbols.is_empty() || !deleted_in_tx.is_empty();
+        let mut out = if bodies {
+            to_json(index.project(adapter, &cid)?)?
+        } else {
+            let outline: Vec<Value> = members
+                .iter()
+                .map(|sv| {
+                    json!({
+                        "symbol_id": sv.symbol_id,
+                        "name": sv.display_name,
+                        "namespace": sv.namespace,
+                        "kind": sv.kind,
+                        "contract": sv.contract.surface,
+                        "staged": tx.writes.contains_key(&sv.symbol_id),
+                    })
+                })
+                .collect();
+            json!({ "outline": outline })
+        };
+        if let Value::Object(o) = &mut out {
+            o.insert("container_id".into(), json!(cid));
+            o.insert("path".into(), json!(ctr.path_meta));
+            o.insert("language".into(), json!(ctr.language));
+            o.insert("external_imports".into(), json!(ctr.external_imports));
+            o.insert("staged".into(), json!(staged));
+            o.insert("created_in_tx".into(), json!(created_in_tx));
+            o.insert("container_staged".into(), json!(imports_staged));
+            o.insert("staged_symbols".into(), json!(staged_symbols));
+            o.insert("deleted_in_tx".into(), json!(deleted_in_tx));
+        }
+        Ok(out)
+    }
+
+    /// `callers(tx_id)`: live dependents of `symbol_id` at `tx.base + staged` (a staged caller
+    /// that drops the reference, or is deleted, disappears; a staged new caller appears), traced
+    /// `depth` hops (see [`crate::callers_trace`]). `coverage` is measured at the tx base
+    /// snapshot.
+    fn tx_callers(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        params: &Value,
+        reads: &mut BTreeSet<SymbolId>,
+    ) -> Result<Value, String> {
+        let sid = str_param(params, "symbol_id")
+            .unwrap_or_default()
+            .to_string();
+        let depth = callers_depth(params)?;
+        let base = &tx.base_snapshot_id;
+        let (traced, truncated) = trace_callers(&sid, depth, |callee| {
+            let at_base = store
+                .reverse_callers_in_snapshot(base, callee)
+                .map_err(|e| e.to_string())?;
+            let base_syms = store
+                .get_symbols_in_snapshot(base, &at_base)
+                .map_err(|e| e.to_string())?;
+            let mut found: BTreeMap<&SymbolId, &SymbolVersion> = BTreeMap::new();
+            for (id, sv) in &base_syms {
+                found.insert(id, tx.writes.get(id).unwrap_or(sv));
+            }
+            for (id, sv) in &tx.writes {
+                found.insert(id, sv);
+            }
+            found.retain(|_, sv| sv.alive && Self::references(sv, callee));
+            Ok(found.into_values().cloned().collect())
+        })?;
+        let seeds: BTreeSet<ContainerId> =
+            traced.iter().map(|t| t.sv.container_id.clone()).collect();
+        let snap = self.tx_overlay(store, tx, &seeds)?;
+        let index = MemberIndex::new(&snap);
+        let mut exact_by_ctr: BTreeMap<ContainerId, BTreeMap<SymbolId, usize>> = BTreeMap::new();
+        for cid in &seeds {
+            let Some(ctr) = snap.containers.get(cid) else {
+                continue;
+            };
+            let projected = index
+                .project(adapter, cid)
+                .ok()
+                .map(|proj| Self::projected_lines(&proj));
+            let lines = location_lines(
+                ctr,
+                index.live(cid).iter().copied(),
+                projected,
+                tx_edits_container(tx, cid),
+            );
+            exact_by_ctr.insert(cid.clone(), lines);
+        }
+        let target = match tx.writes.get(&sid) {
+            Some(sv) => Some(sv.clone()),
+            None => store
+                .get_symbol_in_snapshot(base, &sid)
+                .map_err(|e| e.to_string())?,
+        };
+        let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+        if let Some(t) = &target {
+            names.insert(&t.symbol_id, &t.display_name);
+        }
+        for t in &traced {
+            names.insert(&t.sv.symbol_id, &t.sv.display_name);
+        }
+        let list: Vec<Value> = traced
+            .iter()
+            .map(|t| {
+                let sv = &t.sv;
+                note_read(tx, reads, &sv.symbol_id);
+                let ctr = snap.containers.get(&sv.container_id);
+                let pos = ctr.and_then(|c| {
+                    position_of(
+                        c,
+                        index.live(&sv.container_id),
+                        &sv.symbol_id,
+                        exact_by_ctr.get(&sv.container_id),
+                    )
+                });
+                let line = pos.map(|p| p.1);
+                let via_name = names.get(t.via.as_str()).copied().unwrap_or_default();
+                json!({
+                    "symbol_id": sv.symbol_id,
+                    "name": sv.display_name,
+                    "container_id": sv.container_id,
+                    "path": ctr.map(|c| c.path_meta.clone()),
+                    "source_line": line,
+                    "edge_kinds": Self::edge_kinds(sv, &t.via),
+                    "contract": sv.contract.surface,
+                    "staged": tx.writes.contains_key(&sv.symbol_id),
+                    "hop": t.hop,
+                    "via": t.via,
+                    "call_path": t.call_path,
+                    "call_site": call_site(sv, via_name, line),
+                })
+            })
+            .collect();
+        let target_name = target
+            .as_ref()
+            .map(|sv| sv.display_name.clone())
+            .unwrap_or_default();
+        let target_stats = store
+            .unresolved_edge_stats_in_snapshot(base, &target_name)
+            .map_err(|e| e.to_string())?;
+        let expanded = expanded_hops(&traced, &sid, depth);
+        let expanded_stats = expanded_unresolved(store, base, &expanded)?;
+        Ok(json!({
+            "symbol_id": sid,
+            "depth": depth,
+            "callers": list,
+            "truncated": truncated,
+            "target_staged": tx.writes.contains_key(&sid),
+            "target_alive": target.as_ref().is_some_and(|sv| sv.alive),
+            "coverage": callers_coverage(
+                adapter,
+                target.as_ref(),
+                &expanded,
+                target_stats,
+                expanded_stats,
+                depth,
+                "tx.base + staged (unresolved counts at the tx base snapshot)",
+            ),
+        }))
+    }
+}
+
+/// Session key of a detached read's scratch cursor: never a real MCP session id (the HTTP
+/// transport mints UUIDs; the leading NUL cannot appear in one).
+const DETACHED_READ_SESSION: &str = "\u{0}sace-detached-read";
+
+/// Detached (lock-free) reads, issue #81: a host such as `sace-server` runs tx-free read-only
+/// tool calls on reusable READER servers over pooled read connections, outside the stateful
+/// server's lock. Each session's stale-contract [`sace_engine::WarningCursor`] is owned by the
+/// host and attached to whichever server runs that session's next stateful call, so warning
+/// delivery is identical on both paths.
+impl McpServer {
+    /// Run one tool call on THIS (reader) server against `store`, with an empty scratch cursor.
+    /// Returns the response with NO warnings, plus the symbols the call returned: the read set
+    /// [`Self::piggyback_warnings`] records in the caller's real session cursor.
+    pub fn handle_detached_read(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tool: &str,
+        params: &Value,
+    ) -> (crate::ToolResponse, BTreeSet<SymbolId>) {
+        self.sessions.remove(DETACHED_READ_SESSION);
+        let request = crate::ToolRequest {
+            session_id: DETACHED_READ_SESSION.to_string(),
+            tool: tool.to_string(),
+            params: params.clone(),
+        };
+        let mut response = self.handle(store, adapter, &request);
+        // A fresh cursor records exactly the call's returned reads (nothing was stale yet).
+        let reads = self
+            .sessions
+            .remove(DETACHED_READ_SESSION)
+            .map(|cursor| cursor.recorded().keys().cloned().collect())
+            .unwrap_or_default();
+        response.warnings = sace_engine::WarningDelivery::default();
+        (response, reads)
+    }
+
+    /// The stale-contract warnings `cursor` piggybacks on a call with `params` that returned
+    /// `reads`: exactly the epilogue every [`Self::handle`] call runs (against `params.ref`,
+    /// default `main`), and it advances `cursor` the same way.
+    pub fn piggyback_warnings(
+        store: &dyn ObjectStore,
+        cursor: &mut sace_engine::WarningCursor,
+        params: &Value,
+        reads: &BTreeSet<SymbolId>,
+    ) -> sace_engine::WarningDelivery {
+        let ref_name = str_param(params, "ref").unwrap_or("main");
+        Self::head_snapshot_id(store, ref_name)
+            .map(|snap_id| cursor.on_tool_call_store(store, &snap_id, reads))
+            .unwrap_or_default()
+    }
+
+    /// Detach `session_id`'s stale-contract cursor (`None`: the session has none here).
+    pub fn take_warning_cursor(&mut self, session_id: &str) -> Option<sace_engine::WarningCursor> {
+        self.sessions.remove(session_id)
+    }
+
+    /// Attach `cursor` as `session_id`'s stale-contract cursor, replacing any it had.
+    pub fn put_warning_cursor(&mut self, session_id: &str, cursor: sace_engine::WarningCursor) {
+        self.sessions.insert(session_id.to_string(), cursor);
+    }
+}

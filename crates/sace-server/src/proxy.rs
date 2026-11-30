@@ -1,0 +1,1329 @@
+//! Stdio-to-HTTPS MCP proxy client and VM delta-apply helper.
+//!
+//! `sace-server proxy` lets any local stdio MCP client (Claude Code, Codex, Cursor, T3 Code, or a
+//! remote VM agent) talk to a remote `sace-server` over MCP Streamable HTTP. Each newline-delimited
+//! JSON-RPC message read from stdin is `POST`ed with `Authorization: Bearer <token>`; the
+//! `Mcp-Session-Id` the server assigns on `initialize` is forwarded on every later request; and
+//! every `tools/call` carries a deterministic `Idempotency-Key` that is reused verbatim on each
+//! retry, so a call retried after a lost reply or an HTTP 429/502/503 executes exactly once.
+//!
+//! The client is hyper's low-level HTTP/1.1 connection API over `tokio-rustls` with the `ring`
+//! provider (zero `openssl-sys`). `https://` endpoints are verified against the PEM bundle in
+//! [`ProxyConfig::ca_pem`] (this build ships no public root store, so the bundle is required);
+//! plain `http://` is accepted for local development.
+
+use crate::delta::{self, DeltaBundle};
+use bytes::Bytes;
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+/// Configuration for `sace-server proxy` and `sace-server apply-delta`.
+///
+/// `Debug` redacts [`ProxyConfig::bearer_token`] so the config can be logged safely.
+#[derive(Clone)]
+pub struct ProxyConfig {
+    /// MCP endpoint, e.g. `https://host:8443/v1/repos/worth/mcp` (`http://` for local dev).
+    pub endpoint_url: String,
+    /// Sent as `Authorization: Bearer <token>` on every request.
+    pub bearer_token: String,
+    /// PEM bundle of trusted CA certificates; required for `https://` endpoints.
+    pub ca_pem: Option<PathBuf>,
+    /// Retries after the first attempt for transport errors and HTTP 429/502/503.
+    pub max_retries: u32,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("bearer_token", &"<redacted>")
+            .field("ca_pem", &self.ca_pem)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+/// Header carrying the MCP Streamable HTTP session id the server assigns on `initialize`.
+pub const MCP_SESSION_ID: &str = "mcp-session-id";
+
+/// Header carrying the negotiated MCP protocol version on every request after `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
+
+/// Header carrying the exact-once key of a `tools/call` request.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// JSON-RPC error code the proxy answers with when the upstream request fails.
+pub const UPSTREAM_ERROR_CODE: i64 = -32000;
+
+/// First retry delay; doubles per attempt up to [`BACKOFF_MAX_MS`].
+const BACKOFF_BASE_MS: u64 = 25;
+
+/// Upper bound of one exponential backoff delay.
+const BACKOFF_MAX_MS: u64 = 2_000;
+
+/// Upper bound honoured for a server-sent `Retry-After` (seconds).
+const RETRY_AFTER_MAX_SECS: u64 = 30;
+
+/// Upper bound of one buffered response body (a delta bundle can be large).
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Every way the proxy client can fail.
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyError {
+    #[error("invalid url `{url}`: {reason}")]
+    InvalidUrl { url: String, reason: String },
+    #[error("invalid proxy configuration: {0}")]
+    Config(String),
+    #[error("tls: {0}")]
+    Tls(String),
+    /// Connection, handshake or mid-request failure; retried up to `max_retries`.
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("http {status} from {url}: {body}")]
+    Status {
+        status: u16,
+        url: String,
+        body: String,
+    },
+    #[error("invalid json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("i/o: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("delta apply: {0}")]
+    Delta(String),
+}
+
+impl ProxyError {
+    /// Whether retrying the same request may succeed.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+/// A parsed `http://` / `https://` origin plus request target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Endpoint {
+    tls: bool,
+    host: String,
+    port: u16,
+    authority: String,
+    path_and_query: String,
+}
+
+impl Endpoint {
+    fn parse(url: &str) -> Result<Self, ProxyError> {
+        let invalid = |reason: String| ProxyError::InvalidUrl {
+            url: url.to_string(),
+            reason,
+        };
+        let uri: Uri = url
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| invalid(e.to_string()))?;
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(invalid("scheme must be http or https".to_string())),
+        };
+        let authority = uri
+            .authority()
+            .ok_or_else(|| invalid("missing host".to_string()))?;
+        if authority.as_str().contains('@') {
+            return Err(invalid("userinfo is not supported".to_string()));
+        }
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if host.is_empty() {
+            return Err(invalid("missing host".to_string()));
+        }
+        let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        let path_and_query = uri
+            .path_and_query()
+            .map_or_else(|| "/".to_string(), |p| p.as_str().to_string());
+        Ok(Self {
+            tls,
+            host,
+            port,
+            authority: authority.as_str().to_string(),
+            path_and_query,
+        })
+    }
+
+    fn url(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}{}", self.authority, self.path_and_query)
+    }
+
+    /// Resolve `target` (an origin-relative `/path` or an absolute URL) against this endpoint.
+    ///
+    /// An absolute URL must share this endpoint's origin: the bearer token is never sent to
+    /// another host.
+    fn resolve(&self, target: &str) -> Result<Self, ProxyError> {
+        if target.starts_with('/') {
+            let path: http::uri::PathAndQuery =
+                target
+                    .parse()
+                    .map_err(|e: http::uri::InvalidUri| ProxyError::InvalidUrl {
+                        url: target.to_string(),
+                        reason: e.to_string(),
+                    })?;
+            return Ok(Self {
+                path_and_query: path.as_str().to_string(),
+                ..self.clone()
+            });
+        }
+        let resolved = Self::parse(target)?;
+        if resolved.tls != self.tls || resolved.host != self.host || resolved.port != self.port {
+            return Err(ProxyError::InvalidUrl {
+                url: target.to_string(),
+                reason: format!(
+                    "origin differs from the configured endpoint `{}`; refusing to send the bearer token there",
+                    self.url()
+                ),
+            });
+        }
+        Ok(resolved)
+    }
+}
+
+/// One buffered HTTP response.
+#[derive(Debug)]
+struct HttpResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// MCP Streamable HTTP client used by `sace-server proxy` and `sace-server apply-delta`.
+///
+/// Every request carries `Authorization: Bearer <token>`. The `Mcp-Session-Id` (and the
+/// negotiated protocol version) returned by `initialize` are captured and forwarded on every
+/// later request. Each `tools/call` carries a deterministic [`idempotency_key`]. Transport errors
+/// and HTTP 429/502/503 are retried with bounded exponential backoff (or the server's
+/// `Retry-After`) up to `max_retries` times, resending the exact same body and key; a keyed call
+/// also retries `409` (the same key still executing server-side). A non-2xx reply carrying a
+/// JSON-RPC error is returned as that reply.
+pub struct HttpMcpClient {
+    endpoint: Endpoint,
+    bearer_token: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    max_retries: u32,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl fmt::Debug for HttpMcpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpMcpClient")
+            .field("endpoint", &self.endpoint.url())
+            .field("bearer_token", &"<redacted>")
+            .field("tls", &self.tls.is_some())
+            .field("max_retries", &self.max_retries)
+            .field("session_id", &self.session_id)
+            .field("protocol_version", &self.protocol_version)
+            .finish()
+    }
+}
+
+impl TryFrom<ProxyConfig> for HttpMcpClient {
+    type Error = ProxyError;
+
+    fn try_from(cfg: ProxyConfig) -> Result<Self, ProxyError> {
+        let endpoint = Endpoint::parse(&cfg.endpoint_url)?;
+        if HeaderValue::from_str(&format!("Bearer {}", cfg.bearer_token)).is_err() {
+            return Err(ProxyError::Config(
+                "bearer token contains characters not allowed in an HTTP header".to_string(),
+            ));
+        }
+        let tls = match (endpoint.tls, cfg.ca_pem.as_deref()) {
+            (false, _) => None,
+            (true, Some(ca_pem)) => Some(tls_client_config(ca_pem)?),
+            (true, None) => {
+                return Err(ProxyError::Tls(format!(
+                    "`{}` is https but no ca_pem was given; this build ships no public root store, so pass the server's CA bundle",
+                    endpoint.url()
+                )));
+            }
+        };
+        Ok(Self {
+            endpoint,
+            bearer_token: cfg.bearer_token,
+            tls,
+            max_retries: cfg.max_retries,
+            session_id: None,
+            protocol_version: None,
+        })
+    }
+}
+
+impl HttpMcpClient {
+    pub fn new(cfg: &ProxyConfig) -> Result<Self, ProxyError> {
+        Self::try_from(cfg.clone())
+    }
+
+    /// The `Mcp-Session-Id` captured from the server, once `initialize` has been answered.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// `POST` one JSON-RPC message (request, notification, response or batch) and return every
+    /// JSON-RPC message the server answered with: none for `202 Accepted`, one for an
+    /// `application/json` body, any number for a `text/event-stream` body.
+    pub async fn send(&mut self, message: &Value) -> Result<Vec<Value>, ProxyError> {
+        let body = Bytes::from(serde_json::to_vec(message)?);
+        let key = idempotency_key(self.session_id.as_deref(), message);
+        let response = self
+            .execute(
+                &Method::POST,
+                &self.endpoint,
+                &body,
+                key.as_deref(),
+                "application/json, text/event-stream",
+            )
+            .await?;
+        if let Some(session_id) = header_string(&response.headers, MCP_SESSION_ID) {
+            self.session_id = Some(session_id);
+        }
+        if !response.status.is_success() {
+            // A refusal that carries a JSON-RPC error (bad session, idempotency conflict, auth)
+            // reaches the client verbatim; anything else becomes a proxy error.
+            return match serde_json::from_slice::<Value>(&response.body) {
+                Ok(reply) if reply.get("jsonrpc").is_some() && reply.get("error").is_some() => {
+                    Ok(vec![reply])
+                }
+                _ => Err(status_error(&self.endpoint, &response)),
+            };
+        }
+        let replies = parse_messages(&response)?;
+        if message.get("method").and_then(Value::as_str) == Some("initialize") {
+            let negotiated = replies
+                .iter()
+                .find_map(|reply| reply.pointer("/result/protocolVersion")?.as_str());
+            if let Some(version) = negotiated {
+                self.protocol_version = Some(version.to_string());
+            }
+        }
+        Ok(replies)
+    }
+
+    /// `GET` a [`DeltaBundle`] from `delta_url` (origin-relative `/v1/...` or an absolute URL on
+    /// the configured endpoint's origin) with Bearer auth and the same bounded retries.
+    pub async fn fetch_delta(&self, delta_url: &str) -> Result<DeltaBundle, ProxyError> {
+        let target = self.endpoint.resolve(delta_url)?;
+        let response = self
+            .execute(
+                &Method::GET,
+                &target,
+                &Bytes::new(),
+                None,
+                "application/json",
+            )
+            .await?;
+        if !response.status.is_success() {
+            return Err(status_error(&target, &response));
+        }
+        Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    /// Send one request, retrying transient failures with the identical body and key.
+    async fn execute(
+        &self,
+        method: &Method,
+        target: &Endpoint,
+        body: &Bytes,
+        idempotency_key: Option<&str>,
+        accept: &str,
+    ) -> Result<HttpResponse, ProxyError> {
+        let mut attempt: u32 = 0;
+        loop {
+            let request =
+                self.build_request(method, target, body.clone(), idempotency_key, accept)?;
+            let outcome = round_trip(target, self.tls.as_ref(), request).await;
+            let delay = match &outcome {
+                Ok(response) if is_retryable_status(response.status, idempotency_key.is_some()) => {
+                    Some(retry_after(&response.headers).unwrap_or_else(|| backoff(attempt)))
+                }
+                Err(error) if error.is_transient() => Some(backoff(attempt)),
+                _ => None,
+            };
+            match delay {
+                Some(delay) if attempt < self.max_retries => {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                _ => return outcome,
+            }
+        }
+    }
+
+    fn build_request(
+        &self,
+        method: &Method,
+        target: &Endpoint,
+        body: Bytes,
+        idempotency_key: Option<&str>,
+        accept: &str,
+    ) -> Result<Request<Full<Bytes>>, ProxyError> {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(target.path_and_query.as_str())
+            .header(HOST, target.authority.as_str())
+            .header(AUTHORIZATION, format!("Bearer {}", self.bearer_token))
+            .header(ACCEPT, accept);
+        if *method == Method::POST {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        if let Some(session_id) = &self.session_id {
+            builder = builder.header(MCP_SESSION_ID, session_id.as_str());
+        }
+        if let Some(version) = &self.protocol_version {
+            builder = builder.header(MCP_PROTOCOL_VERSION, version.as_str());
+        }
+        if let Some(key) = idempotency_key {
+            builder = builder.header(IDEMPOTENCY_KEY, key);
+        }
+        builder
+            .body(Full::new(body))
+            .map_err(|e| ProxyError::Config(format!("cannot build request: {e}")))
+    }
+}
+
+/// Deterministic `Idempotency-Key` for a `tools/call` request; `None` for every other message.
+///
+/// The key is `sace-` + hex SHA-256 over the session id, the JSON-RPC id and the canonical
+/// params, so the same call in the same session always maps to the same key and a retried call
+/// is deduplicated by the server.
+pub fn idempotency_key(session_id: Option<&str>, message: &Value) -> Option<String> {
+    if message.get("method")?.as_str()? != "tools/call" {
+        return None;
+    }
+    let id = message.get("id")?;
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let mut hasher = Sha256::new();
+    hasher.update(b"sace-proxy/idempotency/v1\0");
+    hasher.update(session_id.unwrap_or_default().as_bytes());
+    hasher.update([0]);
+    hasher.update(id.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(params.to_string().as_bytes());
+    Some(format!("sace-{}", lower_hex(&hasher.finalize())))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// 429/502/503 are always retried. A keyed `tools/call` also retries 409: the server answers it
+/// while the same `Idempotency-Key` is still executing, and replays the recorded reply once done.
+fn is_retryable_status(status: StatusCode, keyed: bool) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503) || (keyed && status == StatusCode::CONFLICT)
+}
+
+/// Exponential backoff: `25ms * 2^attempt`, capped at [`BACKOFF_MAX_MS`].
+fn backoff(attempt: u32) -> Duration {
+    let factor = 1_u64 << attempt.min(16);
+    Duration::from_millis(BACKOFF_BASE_MS.saturating_mul(factor).min(BACKOFF_MAX_MS))
+}
+
+/// A `Retry-After: <seconds>` delay, capped at [`RETRY_AFTER_MAX_SECS`].
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds: u64 = header_string(headers, RETRY_AFTER.as_str())?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds.min(RETRY_AFTER_MAX_SECS)))
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    let value = headers.get(name)?.to_str().ok()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn status_error(target: &Endpoint, response: &HttpResponse) -> ProxyError {
+    let body: String = String::from_utf8_lossy(&response.body)
+        .chars()
+        .take(512)
+        .collect();
+    ProxyError::Status {
+        status: response.status.as_u16(),
+        url: target.url(),
+        body,
+    }
+}
+
+/// Load `ca_pem` into a `ring`-backed rustls client config (HTTP/1.1 ALPN).
+fn tls_client_config(ca_pem: &Path) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+    let shown = ca_pem.display();
+    let pem = std::fs::read(ca_pem)
+        .map_err(|e| ProxyError::Tls(format!("cannot read ca_pem {shown}: {e}")))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        let cert = cert.map_err(|e| ProxyError::Tls(format!("invalid PEM in {shown}: {e}")))?;
+        roots
+            .add(cert)
+            .map_err(|e| ProxyError::Tls(format!("bad CA certificate in {shown}: {e}")))?;
+    }
+    if roots.is_empty() {
+        return Err(ProxyError::Tls(format!("no certificates found in {shown}")));
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| ProxyError::Tls(e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// One HTTP/1.1 exchange on a fresh connection (TLS-wrapped when `tls` is set).
+async fn round_trip(
+    target: &Endpoint,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    request: Request<Full<Bytes>>,
+) -> Result<HttpResponse, ProxyError> {
+    let tcp = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(|e| ProxyError::Transport(format!("connect {}: {e}", target.authority)))?;
+    let Some(config) = tls else {
+        return exchange(TokioIo::new(tcp), request).await;
+    };
+    let server_name = ServerName::try_from(target.host.clone())
+        .map_err(|e| ProxyError::Tls(format!("invalid server name `{}`: {e}", target.host)))?;
+    let stream = TlsConnector::from(Arc::clone(config))
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| {
+            // A certificate or protocol rejection is permanent; anything else is transport.
+            let rejected = e
+                .get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<rustls::Error>().is_some());
+            if rejected {
+                ProxyError::Tls(format!("handshake with {} failed: {e}", target.authority))
+            } else {
+                ProxyError::Transport(format!("tls handshake with {}: {e}", target.authority))
+            }
+        })?;
+    exchange(TokioIo::new(stream), request).await
+}
+
+async fn exchange<T>(
+    io: TokioIo<T>,
+    request: Request<Full<Bytes>>,
+) -> Result<HttpResponse, ProxyError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| ProxyError::Transport(format!("http handshake: {e}")))?;
+    let driver = tokio::spawn(connection);
+    let result = async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| ProxyError::Transport(format!("send request: {e}")))?;
+        let (parts, body) = response.into_parts();
+        let body = Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|e| ProxyError::Transport(format!("read response body: {e}")))?
+            .to_bytes();
+        Ok::<HttpResponse, ProxyError>(HttpResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        })
+    }
+    .await;
+    drop(sender);
+    driver.abort();
+    result
+}
+
+/// Decode the JSON-RPC messages of a `POST` reply (`202`/empty, JSON, or an SSE stream).
+fn parse_messages(response: &HttpResponse) -> Result<Vec<Value>, ProxyError> {
+    if response.status == StatusCode::ACCEPTED || response.body.iter().all(u8::is_ascii_whitespace)
+    {
+        return Ok(Vec::new());
+    }
+    let content_type = header_string(&response.headers, CONTENT_TYPE.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if content_type.starts_with("text/event-stream") {
+        return parse_event_stream(&response.body);
+    }
+    Ok(vec![serde_json::from_slice(&response.body)?])
+}
+
+/// Collect the JSON payload of every `data:` event in a buffered `text/event-stream` body.
+fn parse_event_stream(body: &[u8]) -> Result<Vec<Value>, ProxyError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|e| ProxyError::Transport(format!("event stream is not utf-8: {e}")))?;
+    let mut messages = Vec::new();
+    let mut data = String::new();
+    for line in text.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if !data.is_empty() {
+                messages.push(serde_json::from_str(&data)?);
+                data.clear();
+            }
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    Ok(messages)
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// Ids of the requests in `message` (a single request or a batch) that expect a reply.
+fn request_ids(message: &Value) -> Vec<Value> {
+    let is_request = |m: &Value| m.get("method").is_some();
+    match message {
+        Value::Array(batch) => batch
+            .iter()
+            .filter(|m| is_request(m))
+            .filter_map(|m| m.get("id").cloned())
+            .collect(),
+        single if is_request(single) => single.get("id").cloned().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Run the stdio proxy on this process's stdin/stdout until stdin reaches EOF.
+///
+/// Tokio's `io-std` feature is not enabled, so stdin/stdout are duplicated into
+/// `tokio::fs::File`s served by the blocking pool.
+pub async fn run_stdio_proxy(cfg: ProxyConfig) -> Result<(), ProxyError> {
+    #[cfg(unix)]
+    let (input, output) = {
+        use std::os::fd::AsFd;
+        (
+            std::io::stdin().as_fd().try_clone_to_owned()?,
+            std::io::stdout().as_fd().try_clone_to_owned()?,
+        )
+    };
+    #[cfg(windows)]
+    let (input, output) = {
+        use std::os::windows::io::AsHandle;
+        (
+            std::io::stdin().as_handle().try_clone_to_owned()?,
+            std::io::stdout().as_handle().try_clone_to_owned()?,
+        )
+    };
+    let mut client = HttpMcpClient::try_from(cfg)?;
+    let stdin = tokio::fs::File::from_std(std::fs::File::from(input));
+    let mut stdout = tokio::fs::File::from_std(std::fs::File::from(output));
+    proxy_lines(&mut client, BufReader::new(stdin), &mut stdout).await
+}
+
+/// Forward newline-delimited JSON-RPC from `input` through `client`, writing every reply to
+/// `output` as one line. A request that fails upstream is answered with a JSON-RPC error
+/// ([`UPSTREAM_ERROR_CODE`]) instead of ending the proxy; diagnostics go to stderr, never to
+/// `output`. Returns cleanly at EOF.
+pub async fn proxy_lines<R, W>(
+    client: &mut HttpMcpClient,
+    input: R,
+    output: &mut W,
+) -> Result<(), ProxyError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = input.lines();
+    while let Some(line) = lines.next_line().await? {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let replies = match serde_json::from_str::<Value>(line) {
+            Err(error) => vec![rpc_error(
+                &Value::Null,
+                -32700,
+                &format!("parse error: {error}"),
+            )],
+            Ok(message) => match client.send(&message).await {
+                Ok(replies) => replies,
+                Err(error) => {
+                    let text = format!("sace-server proxy: {error}");
+                    eprintln!("{text}");
+                    request_ids(&message)
+                        .iter()
+                        .map(|id| rpc_error(id, UPSTREAM_ERROR_CODE, &text))
+                        .collect()
+                }
+            },
+        };
+        for reply in &replies {
+            let mut bytes = serde_json::to_vec(reply)?;
+            bytes.push(b'\n');
+            output.write_all(&bytes).await?;
+        }
+        output.flush().await?;
+    }
+    output.flush().await?;
+    Ok(())
+}
+
+/// Fetch the [`DeltaBundle`] at `delta_url` with Bearer auth and apply it to `out_dir` with
+/// [`delta::apply_delta_to_dir`], so a VM can overlay a staged tx before running local tests.
+pub async fn fetch_and_apply_delta(
+    cfg: &ProxyConfig,
+    delta_url: &str,
+    out_dir: &Path,
+) -> Result<delta::ApplyDeltaReport, ProxyError> {
+    let bundle = HttpMcpClient::new(cfg)?.fetch_delta(delta_url).await?;
+    let out_dir = out_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || delta::apply_delta_to_dir(&bundle, &out_dir))
+        .await
+        .map_err(|e| ProxyError::Delta(format!("apply task failed: {e}")))?
+        .map_err(|e| ProxyError::Delta(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Endpoint, HttpMcpClient, IDEMPOTENCY_KEY, MCP_PROTOCOL_VERSION, MCP_SESSION_ID,
+        ProxyConfig, ProxyError, UPSTREAM_ERROR_CODE, fetch_and_apply_delta, idempotency_key,
+        lower_hex, parse_event_stream, proxy_lines,
+    };
+    use crate::delta::{ApplyDeltaReport, DeltaBundle, DeltaFile};
+    use bytes::Bytes;
+    use http::{Request, Response};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Incoming;
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, VecDeque};
+    use std::convert::Infallible;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    /// One request the scripted server received.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn json(&self) -> Value {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+    }
+
+    /// One scripted reply.
+    #[derive(Debug, Clone)]
+    struct Reply {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    }
+
+    impl Reply {
+        fn json(status: u16, body: &Value) -> Self {
+            Self {
+                status,
+                headers: vec![("content-type", "application/json".to_string())],
+                body: body.to_string(),
+            }
+        }
+
+        fn sse(body: &Value) -> Self {
+            Self {
+                status: 200,
+                headers: vec![("content-type", "text/event-stream".to_string())],
+                body: format!("event: message\ndata: {body}\n\n"),
+            }
+        }
+
+        fn status(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: String::new(),
+            }
+        }
+
+        fn with_header(mut self, name: &'static str, value: &str) -> Self {
+            self.headers.push((name, value.to_string()));
+            self
+        }
+    }
+
+    /// Scripted HTTP(S) server state: replies served in order, every request recorded.
+    #[derive(Debug, Clone, Default)]
+    struct Script {
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl Script {
+        async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+            let (parts, body) = request.into_parts();
+            let body = body.collect().await.unwrap().to_bytes().to_vec();
+            let headers = parts
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap().to_string()))
+                .collect();
+            self.seen.lock().unwrap().push(Seen {
+                method: parts.method.to_string(),
+                path: parts.uri.to_string(),
+                headers,
+                body,
+            });
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Reply::status(500));
+            let mut builder = Response::builder().status(reply.status);
+            for (name, value) in &reply.headers {
+                builder = builder.header(*name, value.as_str());
+            }
+            builder.body(Full::new(Bytes::from(reply.body))).unwrap()
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// Start a scripted server on `127.0.0.1` (TLS when `tls` is set); returns its port.
+    async fn start(tls: Option<TlsAcceptor>, replies: Vec<Reply>) -> (u16, Script) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = Script {
+            replies: Arc::new(Mutex::new(replies.into())),
+            seen: Arc::default(),
+        };
+        let server_script = script.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let tls = tls.clone();
+                let script = server_script.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request| {
+                        let script = script.clone();
+                        async move { Ok::<_, Infallible>(script.answer(request).await) }
+                    });
+                    let http = hyper::server::conn::http1::Builder::new();
+                    match tls {
+                        None => {
+                            let _ = http.serve_connection(TokioIo::new(tcp), service).await;
+                        }
+                        Some(acceptor) => {
+                            if let Ok(stream) = acceptor.accept(tcp).await {
+                                let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, script)
+    }
+
+    /// A private CA plus a server certificate for `localhost` / `127.0.0.1` signed by it.
+    struct Pki {
+        ca_pem: String,
+        acceptor: TlsAcceptor,
+    }
+
+    fn pki() -> Pki {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "sace proxy test ca");
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                .unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap();
+        Pki {
+            ca_pem: ca.pem(),
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sace-proxy-test-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_ca(pem: &str, tag: &str) -> (PathBuf, PathBuf) {
+        let dir = scratch_dir(tag);
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, pem).unwrap();
+        (dir, path)
+    }
+
+    fn config(endpoint_url: String, ca_pem: Option<PathBuf>, max_retries: u32) -> ProxyConfig {
+        ProxyConfig {
+            endpoint_url,
+            bearer_token: "tok-19".to_string(),
+            ca_pem,
+            max_retries,
+        }
+    }
+
+    fn output_lines(output: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn tools_call(id: u64, path: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "read_container", "arguments": { "path": path } }
+        })
+    }
+
+    #[tokio::test]
+    async fn https_custom_ca_bearer_and_session_id_round_trip() {
+        let pki = pki();
+        let (dir, ca_path) = write_ca(&pki.ca_pem, "session");
+        let initialize_reply = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": { "name": "sace-server", "version": "0" } }
+        });
+        let (port, script) = start(
+            Some(pki.acceptor.clone()),
+            vec![
+                Reply::json(200, &initialize_reply).with_header("mcp-session-id", "sess-42"),
+                Reply::status(202),
+                Reply::sse(&json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })),
+            ],
+        )
+        .await;
+        let cfg = config(
+            format!("https://127.0.0.1:{port}/v1/repos/worth/mcp"),
+            Some(ca_path),
+            0,
+        );
+        let mut client = HttpMcpClient::new(&cfg).unwrap();
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+
+        let replies = output_lines(&output);
+        assert_eq!(
+            replies,
+            vec![
+                initialize_reply,
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })
+            ]
+        );
+        assert_eq!(client.session_id(), Some("sess-42"));
+
+        let seen = script.seen();
+        assert_eq!(seen.len(), 3, "initialize, notification, tools/list");
+        for request in &seen {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/repos/worth/mcp");
+            assert_eq!(request.header("authorization"), Some("Bearer tok-19"));
+            assert_eq!(request.header("content-type"), Some("application/json"));
+            assert_eq!(
+                request.header("host"),
+                Some(format!("127.0.0.1:{port}").as_str())
+            );
+            assert!(request.header(IDEMPOTENCY_KEY).is_none());
+        }
+        assert_eq!(seen[0].header(MCP_SESSION_ID), None);
+        assert_eq!(seen[0].json()["method"], "initialize");
+        assert_eq!(seen[1].header(MCP_SESSION_ID), Some("sess-42"));
+        assert_eq!(seen[2].header(MCP_SESSION_ID), Some("sess-42"));
+        assert_eq!(seen[2].header(MCP_PROTOCOL_VERSION), Some("2025-03-26"));
+        assert_eq!(seen[2].json()["method"], "tools/list");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_rejects_a_server_not_signed_by_the_configured_ca() {
+        let server_pki = pki();
+        let other_pki = pki();
+        let (dir, other_ca) = write_ca(&other_pki.ca_pem, "wrong-ca");
+        let (port, script) = start(Some(server_pki.acceptor.clone()), vec![]).await;
+        let cfg = config(format!("https://127.0.0.1:{port}/mcp"), Some(other_ca), 3);
+        let mut client = HttpMcpClient::new(&cfg).unwrap();
+        let error = client
+            .send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProxyError::Tls(_)), "{error}");
+        assert!(
+            script.seen().is_empty(),
+            "no request may reach an unverified server"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn https_without_a_ca_bundle_is_refused_and_tokens_are_redacted() {
+        let cfg = config(
+            "https://sace.example:8443/v1/repos/worth/mcp".to_string(),
+            None,
+            0,
+        );
+        assert!(matches!(HttpMcpClient::new(&cfg), Err(ProxyError::Tls(_))));
+        assert!(!format!("{cfg:?}").contains("tok-19"));
+        let client =
+            HttpMcpClient::new(&config("http://127.0.0.1:1/mcp".to_string(), None, 0)).unwrap();
+        assert!(!format!("{client:?}").contains("tok-19"));
+    }
+
+    #[tokio::test]
+    async fn retries_503_429_and_in_flight_409_reusing_the_exact_same_idempotency_key() {
+        let ok = json!({ "jsonrpc": "2.0", "id": 7, "result": { "content": [] } });
+        let in_flight = json!({ "jsonrpc": "2.0", "id": 7, "error": { "code": -32009, "message": "still executing" } });
+        let (port, script) = start(
+            None,
+            vec![
+                Reply::status(503).with_header("content-type", "text/plain"),
+                Reply::status(429).with_header("retry-after", "0"),
+                Reply::json(409, &in_flight),
+                Reply::json(200, &ok),
+            ],
+        )
+        .await;
+        let cfg = config(
+            format!("http://127.0.0.1:{port}/v1/repos/worth/mcp"),
+            None,
+            3,
+        );
+        let mut client = HttpMcpClient::new(&cfg).unwrap();
+        let call = tools_call(7, "crates/sace-server/src/proxy.rs");
+        assert_eq!(client.send(&call).await.unwrap(), vec![ok]);
+
+        let seen = script.seen();
+        assert_eq!(seen.len(), 4, "503 -> 429 -> 409 -> 200");
+        let expected = idempotency_key(None, &call).unwrap();
+        assert!(expected.starts_with("sace-") && expected.len() == 5 + 64);
+        for request in &seen {
+            assert_eq!(request.header(IDEMPOTENCY_KEY), Some(expected.as_str()));
+            assert_eq!(request.json(), call);
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_exhaustion_becomes_a_json_rpc_error() {
+        let (port, script) = start(
+            None,
+            vec![Reply::status(502), Reply::status(503), Reply::status(503)],
+        )
+        .await;
+        let cfg = config(format!("http://127.0.0.1:{port}/mcp"), None, 1);
+        let mut client = HttpMcpClient::new(&cfg).unwrap();
+        let input = format!("{}\n", tools_call(9, "a.rs"));
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        let replies = output_lines(&output);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 9);
+        assert_eq!(replies[0]["error"]["code"], UPSTREAM_ERROR_CODE);
+        assert!(
+            replies[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("503")
+        );
+        assert_eq!(script.seen().len(), 2, "one attempt + max_retries=1");
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_retried_then_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let cfg = config(format!("http://127.0.0.1:{port}/mcp"), None, 2);
+        let mut client = HttpMcpClient::new(&cfg).unwrap();
+        let error = client.send(&tools_call(1, "a.rs")).await.unwrap_err();
+        assert!(error.is_transient(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn malformed_lines_get_a_parse_error_and_notifications_get_no_reply() {
+        let (port, _script) = start(None, vec![Reply::status(202)]).await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = "{not json\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        let replies = output_lines(&output);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], Value::Null);
+        assert_eq!(replies[0]["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn idempotency_keys_are_deterministic_and_only_on_tools_call() {
+        let call = tools_call(3, "a.rs");
+        let key = idempotency_key(Some("s1"), &call).unwrap();
+        assert_eq!(
+            idempotency_key(Some("s1"), &call.clone()),
+            Some(key.clone())
+        );
+        assert_ne!(idempotency_key(Some("s2"), &call), Some(key.clone()));
+        assert_ne!(
+            idempotency_key(Some("s1"), &tools_call(4, "a.rs")),
+            Some(key.clone())
+        );
+        assert_ne!(
+            idempotency_key(Some("s1"), &tools_call(3, "b.rs")),
+            Some(key)
+        );
+        let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+        assert_eq!(idempotency_key(Some("s1"), &list), None);
+        let no_id = json!({ "jsonrpc": "2.0", "method": "tools/call", "params": {} });
+        assert_eq!(idempotency_key(Some("s1"), &no_id), None);
+    }
+
+    #[test]
+    fn endpoints_parse_and_resolve_only_on_the_same_origin() {
+        let https = Endpoint::parse("https://host:8443/v1/repos/worth/mcp").unwrap();
+        assert!(https.tls);
+        assert_eq!((https.host.as_str(), https.port), ("host", 8443));
+        assert_eq!(https.path_and_query, "/v1/repos/worth/mcp");
+        let http = Endpoint::parse("http://localhost").unwrap();
+        assert_eq!((http.port, http.path_and_query.as_str()), (80, "/"));
+        assert_eq!(Endpoint::parse("https://h/x").unwrap().port, 443);
+        assert!(Endpoint::parse("ftp://h/x").is_err());
+        assert!(Endpoint::parse("https://user:pw@h/x").is_err());
+
+        let relative = https.resolve("/v1/repos/worth/tx/5/delta").unwrap();
+        assert_eq!(
+            relative.url(),
+            "https://host:8443/v1/repos/worth/tx/5/delta"
+        );
+        let absolute = https
+            .resolve("https://host:8443/v1/repos/worth/tx/6/delta")
+            .unwrap();
+        assert_eq!(absolute.path_and_query, "/v1/repos/worth/tx/6/delta");
+        assert!(
+            https
+                .resolve("https://evil:8443/v1/repos/worth/tx/6/delta")
+                .is_err()
+        );
+        assert!(
+            https
+                .resolve("http://host:8443/v1/repos/worth/tx/6/delta")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn event_streams_yield_every_data_message() {
+        let body = b"event: message\r\ndata: {\"id\":1}\r\n\r\n: keep-alive\n\nid: 7\ndata: {\"id\":\ndata: 2}\n";
+        assert_eq!(
+            parse_event_stream(body).unwrap(),
+            vec![json!({ "id": 1 }), json!({ "id": 2 })]
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_json_rpc_refusals_are_forwarded_verbatim_and_not_retried() {
+        let refusal = json!({ "jsonrpc": "2.0", "id": 4, "error": { "code": -32009, "message": "`Idempotency-Key` was already used for a different request" } });
+        let gone = json!({ "jsonrpc": "2.0", "id": 5, "error": { "code": -32002, "message": "session not found" } });
+        let (port, script) = start(
+            None,
+            vec![Reply::json(422, &refusal), Reply::json(404, &gone)],
+        )
+        .await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 3)).unwrap();
+        assert_eq!(
+            client.send(&tools_call(4, "a.rs")).await.unwrap(),
+            vec![refusal]
+        );
+        let list = json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" });
+        assert_eq!(client.send(&list).await.unwrap(), vec![gone]);
+        assert_eq!(script.seen().len(), 2, "422 and 404 are final");
+    }
+
+    fn sha256_of(text: &str) -> String {
+        lower_hex(&Sha256::digest(text.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn fetch_and_apply_delta_downloads_and_applies_a_bundle_over_https() {
+        let pki = pki();
+        let (dir, ca_path) = write_ca(&pki.ca_pem, "delta");
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("src/old.rs"), "fn old() {}\n").unwrap();
+        std::fs::write(checkout.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        let content = "pub fn proxied() -> u32 {\n    19\n}\n";
+        let bundle = DeltaBundle::new(
+            "snap-base",
+            "snap-target",
+            vec![DeltaFile {
+                path: "src/new.rs".to_string(),
+                sha256: sha256_of(content),
+                content: content.to_string(),
+            }],
+            vec!["src/old.rs".to_string(), "src/never-existed.rs".to_string()],
+        );
+        let (port, script) = start(
+            Some(pki.acceptor.clone()),
+            vec![
+                Reply::status(503),
+                Reply::json(200, &serde_json::to_value(&bundle).unwrap()),
+            ],
+        )
+        .await;
+        let cfg = config(
+            format!("https://127.0.0.1:{port}/v1/repos/worth/mcp"),
+            Some(ca_path),
+            2,
+        );
+        let report = fetch_and_apply_delta(&cfg, "/v1/repos/worth/tx/5/delta", &checkout)
+            .await
+            .unwrap();
+        assert_eq!(
+            report,
+            ApplyDeltaReport {
+                etag: bundle.etag.clone(),
+                files_written: 1,
+                files_deleted: 1,
+                files_already_absent: 1,
+                bytes_written: u64::try_from(content.len()).unwrap(),
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("src/new.rs")).unwrap(),
+            content
+        );
+        assert!(!checkout.join("src/old.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("src/keep.rs")).unwrap(),
+            "fn keep() {}\n"
+        );
+
+        let seen = script.seen();
+        assert_eq!(seen.len(), 2, "503 retried once");
+        for request in &seen {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/v1/repos/worth/tx/5/delta");
+            assert_eq!(request.header("authorization"), Some("Bearer tok-19"));
+            assert_eq!(request.header("accept"), Some("application/json"));
+            assert!(request.header(IDEMPOTENCY_KEY).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_and_apply_delta_rejects_a_tampered_bundle_before_touching_disk() {
+        let dir = scratch_dir("tampered");
+        let mut bundle = DeltaBundle::new(
+            "a",
+            "b",
+            vec![DeltaFile {
+                path: "src/x.rs".to_string(),
+                sha256: sha256_of("fn x() {}\n"),
+                content: "fn x() {}\n".to_string(),
+            }],
+            Vec::new(),
+        );
+        bundle.files_written[0].content = "fn evil() {}\n".to_string();
+        let (port, _script) = start(
+            None,
+            vec![Reply::json(200, &serde_json::to_value(&bundle).unwrap())],
+        )
+        .await;
+        let cfg = config(
+            format!("http://127.0.0.1:{port}/v1/repos/worth/mcp"),
+            None,
+            0,
+        );
+        let error = fetch_and_apply_delta(&cfg, "/v1/repos/worth/tx/9/delta", &dir)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProxyError::Delta(_)), "{error}");
+        assert!(!dir.join("src/x.rs").exists());
+        let other_origin = fetch_and_apply_delta(&cfg, "http://elsewhere:1/v1/x", &dir).await;
+        assert!(matches!(other_origin, Err(ProxyError::InvalidUrl { .. })));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

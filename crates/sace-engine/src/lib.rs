@@ -1,0 +1,62 @@
+//! # `sace-engine` — pure deterministic SACE state machine
+//!
+//! Deterministic-by-construction engine matching the formally verified SACE v3 specification
+//! (`SACE-v2-spec.md`), Quint models (`models/`) and Lean 4 proofs (`proofs/`).
+//!
+//! Invariants (see `ARCHITECTURE.md`):
+//! - zero storage-backend or language assumptions: storage plugs in via [`ObjectStore`], every
+//!   language via [`LanguageAdapter`]. Enforced by the crate DAG (this crate cannot name
+//!   `rusqlite`, `sace-store-sqlite`, `sace-adapter-stdio` or `sace-git`) and `deny.toml`.
+//! - zero wall-clock access: time flows only through the injected [`Clock`]. Enforced by
+//!   `clippy.toml` (`SystemTime::now` / `Instant::now` are disallowed methods).
+//! - deterministic collections only (`BTreeMap`/`BTreeSet`). Enforced by `clippy.toml`.
+//! - zero OS I/O, ambient process state and thread spawning. Enforced by this crate's own
+//!   `clippy.toml` (root rules + bans on `std::fs`, `std::process`, `std::env`, `std::net`,
+//!   `std::thread::spawn`).
+
+pub use adapter::{
+    Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
+    ExternalFileEdit, FileRewrite, LanguageAdapter, MovePlan, ParsedSymbol,
+    RuntimePersistenceWarning, SimClock, SoundnessMode, SymbolAnalysis, SymbolRewrite, SyntaxError,
+};
+pub use commit::{
+    CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
+    load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
+    reanalyze_tx_delta,
+};
+pub use commit::{
+    CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, RebaseReport, TxHandle, TxId,
+    apply_overlay, apply_overlay_full, merge_imports, reconcile_members, same_container_meta,
+    validate_container_path,
+};
+pub use cross_lang::{
+    CanonicalField, CanonicalSchema, CanonicalType, ContractBinding, ContractRole,
+};
+pub use graph_audit::{
+    Completeness, ContainerTally, GraphHealth, UnresolvedCategory, UnresolvedEdge,
+    UnresolvedRatchet,
+};
+pub use impact::{
+    ImpactTestPlan, ImpactedTest, classify_test, find_impacted_tests, find_impacted_tests_in_tx,
+};
+pub use merge::{MergeConflict, MergeEngine, MergeOutcome};
+pub use rename::rename_identifier_in_code;
+pub use router::RouterAdapter;
+pub use search::{ScoredSymbol, SearchFilter};
+pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
+pub use store::{DeltaCommit, MemoryStore, ObjectStore, StoreError};
+pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
+
+pub mod adapter;
+pub mod bridges;
+pub mod commit;
+pub mod cross_lang;
+pub mod graph_audit;
+pub mod impact;
+pub mod merge;
+pub mod rename;
+pub mod router;
+pub mod search;
+pub mod slice;
+pub mod store;
+pub mod warnings;

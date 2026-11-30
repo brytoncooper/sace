@@ -1,0 +1,6 @@
+name = "sace-proofs"
+version = "0.1.0"
+defaultTargets = ["SACE"]
+
+[[lean_lib]]
+name = "SACE"

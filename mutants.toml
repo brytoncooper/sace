@@ -1,0 +1,47 @@
+# cargo-mutants configuration (https://mutants.rs/).
+#
+# cargo-mutants only auto-loads `.cargo/mutants.toml`, so pass this file explicitly:
+#
+#   cargo mutants --config mutants.toml --list            # preview mutants, no builds
+#   cargo mutants --config mutants.toml -j 4              # full run (copies the tree per job)
+#   cargo mutants --config mutants.toml --in-diff <(git diff main) # only lines changed vs main
+#   cargo mutants --config mutants.toml --re 'warnings.rs'          # one file (-f does not narrow
+#                                                                   # below examine_globs)
+#
+# Targets the deterministic core logic. Tests, benches, fuzz harness, xtask and binary entry
+# points are excluded: mutating them measures nothing about the core's test suite.
+
+# Pure core: sace-model + sace-engine once the crate split lands, sace-core today.
+examine_globs = [
+  "crates/sace-model/src/**/*.rs",
+  "crates/sace-engine/src/**/*.rs",
+  "crates/sace-core/src/**/*.rs",
+]
+
+exclude_globs = [
+  "**/tests/**",
+  "**/benches/**",
+  "**/examples/**",
+  "**/main.rs",
+  "**/bin/**",
+  "xtask/**",
+  "fuzz/**",
+]
+
+# Never mutate formatting / debug output: survivors there are noise, not missing tests.
+exclude_re = [
+  "impl (Debug|Display) for",
+  "<impl (std::fmt::)?(Debug|Display)",
+]
+
+# The core suite includes SQLite-backed property tests; mutants that create infinite loops must
+# time out well before they stall the run.
+timeout_multiplier = 3.0
+
+# Most core tests live in sace-sim (DST, proptest, SQLite GC), not in the mutated crate, so test
+# the whole workspace; by default cargo-mutants would only run the mutated package's tests.
+test_workspace = true
+
+# Run each mutant's tests with nextest (see .config/nextest.toml) using the fast profile.
+test_tool = "nextest"
+additional_cargo_test_args = ["--profile", "fast"]

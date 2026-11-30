@@ -1,0 +1,65 @@
+# Contributing to SACE
+
+SACE (*Symbol-Addressed Code Engine*, pronounced "sayce") is MIT-licensed. Contributions from both humans and AI coding agents are welcome. Read [`AGENTS.md`](./AGENTS.md) if you are using an AI agent to work in this repository.
+
+## Maintainers
+
+- **Bryton Cooper** (`@brytoncooper`)
+- **Spencer Hepworth** (`@recnepspencer`)
+
+Pull requests targeting `main` require at least one maintainer approval (`.github/CODEOWNERS`) and a green CI run.
+
+## Repository Rules (Enforced by CI)
+
+1. **Zero `unsafe` code:** `unsafe_code = "forbid"` applies across all workspace crates.
+2. **Zero Clippy warnings:** `cargo clippy --workspace --all-targets -- -D warnings` with pedantic lints (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, `wildcard_imports` denied in production code).
+3. **Harness boundary:** `test = false` crates (`sace-model`, `sace-adapter-stdio`, `sace-git`, `sace-mcp`, `sace-sim` lib) must not contain `#[cfg(test)]` modules (`cargo xtask check-harness`).
+4. **Minimal-dependency bias:** Strongly prefer Rust/language stdlib and existing workspace crates over adding new third-party dependencies. `rusqlite` and `zstd` belong only in `crates/sace-store-sqlite` (`deny.toml`). Any proposed new dependency must justify why stdlib is insufficient, use a permissive license (MIT, Apache-2.0, BSD, ISC, Zlib, or Public Domain; no GPL, LGPL, or AGPL), and get maintainer approval.
+5. **Language-agnostic core:** Never put language-specific logic (TypeScript, Rust, PHP/Laravel, Python, etc.) in `sace-model` or `sace-engine`. See [`docs/WRITING_AN_ADAPTER.md`](./docs/WRITING_AN_ADAPTER.md).
+6. **Clean PR boundaries:** Keep each PR focused on one issue. Do not modify `.github/workflows/` inside a feature or bug-fix PR (CI changes belong in their own PR). Never commit scratch files, `.claude/`, `.cursor/`, secrets, or pass `--no-verify`.
+
+## Local Verification Commands
+
+```bash
+# Full workspace CI: fmt, check-harness, check-clippy-config, clippy, TS build, workspace tests, Lean 4
+cargo xtask ci
+
+# Standalone adapters & fuzz
+cargo clippy --manifest-path adapters/rs/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path adapters/rs/Cargo.toml
+(cd adapters/ts && npm test)
+python3 -m unittest adapters/py/test_sace_adapter_py.py
+(cd adapters/php && php tests/run.php)
+cargo test --manifest-path fuzz/Cargo.toml --lib
+
+# Quint models (when touching models/ or core protocol)
+(cd models && ./check.sh all)
+```
+
+By submitting a pull request, you agree to license your contribution under the repository's [MIT License](./LICENSE).
+
+
+
+## Claiming Issues Before Starting Work
+
+To avoid duplicate pull requests and wasted effort:
+
+1. **Check before coding:** Read the issue comments and search open and closed pull requests for `#N` to make sure nobody is already working on it or has already fixed it.
+2. **Claim by commenting:** Leave a short comment on the issue before starting (for example, `Working on this.`). An open pull request referencing `Fixes #N` or `Part of #N` also counts as a claim. Reactions or messages outside GitHub do not count as claims.
+3. **24-hour liveness:** A comment-only claim stays live for 24 hours unless you show visible progress (a draft PR, pushed commit, or status update). After 24 hours with no progress, another contributor may take over by commenting on the issue.
+4. **Handoffs and credit:** If you stop or get stuck, leave a short note on the issue with what you learned. If you build on someone else's draft or commits, keep their authorship or credit them with `Co-authored-by`.
+5. **Do not duplicate live claims:** Do not open a competing pull request on an issue with an active claim.
+
+
+
+## Proof and Verification Standard (Quint, Lean 4, and DST)
+
+Do not write code and hope it works. SACE is a concurrent database and protocol engine, so correctness claims must be backed by proof and deterministic tests:
+
+1. **Core protocol, storage, concurrency, branching, merge, GC, auth, or engine changes MUST include:**
+   - **Quint model + planted bug** (`models/*.qnt`, passing `./models/check.sh`) verifying state-machine invariants and proving the planted bug triggers a violation.
+   - **Lean 4 unbounded proof** (`proofs/SACE/*.lean`, passing `lake build` and `cargo xtask check-sorry` with zero `sorry`, `admit`, or custom axioms).
+   - **Deterministic Simulation Test (DST) or property test** (`crates/sace-sim/tests/it/`).
+2. **Bug fixes MUST add a regression test** that fails without the fix. Parser, decoder, or crash fixes must also add their trigger input to hostile-input or fuzz tests (`fuzz/`).
+3. **Never weaken or skip tests:** Never delete, weaken, or `#[ignore]` an existing test to make a check pass. Never report a check that did not run as passed.
+4. **No silent stubs:** Never present partial or placeholder behavior as working. If something is out of scope, fail explicitly with a clear error and state what remains in the PR description.

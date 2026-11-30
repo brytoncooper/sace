@@ -1,0 +1,2338 @@
+//! MCP Streamable HTTP transport (`2025-03-26` spec) over `/v1/repos/{repo}/mcp`.
+//!
+//! * `POST` carries one JSON-RPC message (or a batch). `initialize` mints an `Mcp-Session-Id`
+//!   bound to the authenticated agent and repo; every later request must present it. Replies are
+//!   plain JSON (`Accept: application/json`) or one SSE `message` event per reply
+//!   (`Accept: text/event-stream` only).
+//! * `GET` opens the session's server-initiated SSE notification stream (commits landing on the
+//!   repo, stale-contract warnings piggybacked on this session's tool calls).
+//! * `DELETE` terminates the session and aborts the transactions it still holds open.
+//!
+//! Identity is never taken from the client: `begin_tx` is always authored by the Bearer-token
+//! agent, and every `tx_id`-scoped tool is refused unless that agent opened the tx over this
+//! transport. `Idempotency-Key` makes `tools/call` retries exactly-once per (repo, agent, key).
+
+use crate::AppState;
+use crate::auth::{AgentClaims, Role};
+use crate::events::{BusMessage, RepoEvent};
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json, Router, routing::post};
+use futures_util::stream::BoxStream;
+use sace_model::sha256_hex;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::sync::broadcast;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::BroadcastStream;
+
+/// Mount MCP Streamable HTTP routes (`POST`/`GET`/`DELETE /v1/repos/{repo}/mcp`).
+pub fn routes() -> Router<AppState> {
+    router::<AppState>()
+}
+
+/// Newest MCP protocol revision this transport speaks (Streamable HTTP).
+pub const PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Protocol revisions accepted from `initialize` (anything else negotiates down to ours).
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = [PROTOCOL_VERSION, "2024-11-05"];
+
+/// Session header assigned on `initialize` and required on every later request.
+pub const SESSION_HEADER: &str = "mcp-session-id";
+
+/// Exactly-once retry header for `tools/call`.
+pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+
+/// Live sessions kept across all repos; the oldest is evicted beyond this.
+const MAX_SESSIONS: usize = 4096;
+
+/// Live sessions one agent may hold (across repos); its oldest is evicted beyond this, and
+/// every transaction the evicted session still held is aborted.
+pub const MAX_SESSIONS_PER_AGENT: usize = 64;
+
+/// Remembered `Idempotency-Key` outcomes (FIFO eviction).
+const MAX_IDEMPOTENCY_ENTRIES: usize = 4096;
+
+/// Longest accepted `Idempotency-Key` value.
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
+
+/// Open-transaction ownership records kept (the oldest tx ids are forgotten beyond this).
+const MAX_TX_OWNERS: usize = 65_536;
+
+/// Per-session buffered notifications before a slow `GET` stream starts dropping (lagging).
+const NOTIFY_BUFFER: usize = 256;
+
+/// JSON-RPC error codes used by this transport (server-defined range `-32000..=-32099`).
+pub mod rpc_code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    pub const UNAUTHORIZED: i64 = -32001;
+    pub const SESSION_NOT_FOUND: i64 = -32002;
+    pub const FORBIDDEN: i64 = -32003;
+    pub const REPO_NOT_FOUND: i64 = -32004;
+    pub const IDEMPOTENCY_CONFLICT: i64 = -32009;
+    /// The tx's durable lease expired (or was reaped / aborted): HTTP `410 Gone`.
+    pub const LEASE_EXPIRED: i64 = -32010;
+    /// The tx is mid-commit; retry once that commit finishes: HTTP `409 Conflict`.
+    pub const TX_BUSY: i64 = -32011;
+    /// The repo's compiler pool queue is full: HTTP `429` + `Retry-After`.
+    pub const OVERLOADED: i64 = -32029;
+}
+
+/// HTTP status a single-message `POST` answers with for a backend JSON-RPC error `code`.
+fn status_for_backend_code(code: i64) -> Option<StatusCode> {
+    match code {
+        rpc_code::LEASE_EXPIRED => Some(StatusCode::GONE),
+        rpc_code::TX_BUSY => Some(StatusCode::CONFLICT),
+        rpc_code::OVERLOADED => Some(StatusCode::TOO_MANY_REQUESTS),
+        _ => None,
+    }
+}
+
+/// Executes standard MCP JSON-RPC (`initialize`, `tools/call`, ...) against ONE repository,
+/// e.g. a registry `RepoHandle` wrapping its `McpServer`, `ObjectStore` and adapter. Called from
+/// a blocking thread: implementations may block on the store or the compiler adapter.
+pub trait McpBackend: Send + Sync {
+    /// Handle one message for warning-cursor session `session_key`; `None` for notifications.
+    fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value>;
+}
+
+/// What the transport needs from the server: Bearer-token verification and repo lookup.
+pub trait McpEnv: Clone + Send + Sync + 'static {
+    /// Claims of a valid, unrevoked Bearer token (`None` = 401).
+    fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims>;
+    /// The repo's MCP backend (`None` = 404). Called only after the repo ACL check passed.
+    fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>>;
+    /// Fan a commit made over MCP out to the repo's event subscribers. `true` = published on a
+    /// hub that [`McpEnv::repo_events`] streams (so `GET` listeners get it from there); `false`
+    /// (default) = the transport notifies this repo's MCP sessions directly.
+    fn publish_commit(
+        &self,
+        _repo_id: &str,
+        _commit_id: &str,
+        _agent_id: &str,
+        _changed_symbols: Vec<String>,
+    ) -> bool {
+        false
+    }
+
+    /// Live repo events (commits from ANY transport / session) as MCP notifications, merged
+    /// into every `GET` stream of the repo (default: none).
+    fn repo_events(&self, _repo_id: &str) -> Option<BoxStream<'static, Value>> {
+        None
+    }
+
+    /// Clock for request-duration metrics (default: no clock, durations read as 0).
+    fn now_ms(&self) -> u64 {
+        0
+    }
+
+    /// Record one executed `tools/call` (`response` = its `ToolResponse`, if any) for metrics.
+    fn record_tool(&self, _tool: &str, _response: Option<&Value>, _elapsed_ms: u64) {}
+}
+
+/// Minimum role a tool needs. Read-only graph queries need `Read`; anything that stages, commits
+/// or moves refs, `run_tests` (one explicit command in an ephemeral sandbox projected from
+/// the agent's own tx or a ref) and the tx dry runs `diff_tx` / `preview_tx` (only ever on the
+/// caller's own open tx), needs `Commit`; tools touching the server's filesystem,
+/// arbitrary processes or GC (`export_git`, `sync_from_git`, `gc_sweep`, and every unknown
+/// tool) need `Admin`.
+pub fn required_role(tool: &str) -> Role {
+    match tool {
+        "head"
+        | "list_containers"
+        | "search_symbols"
+        | "grep_graph"
+        | "read_symbol"
+        | "read_dependency"
+        | "read_container"
+        | "callers"
+        | "preview_merge"
+        | "log_commits"
+        | "commit_info"
+        | "find_impacted_tests"
+        | "graph_health"
+        | "list_unresolved"
+        | "list_branches" => Role::Read,
+        "begin_tx"
+        | "write_symbol"
+        | "replace_in_symbol"
+        | "rename_symbol"
+        | "move_symbol"
+        | "delete_symbol"
+        | "rebase_tx"
+        | "commit"
+        | "abort"
+        | "merge_branches"
+        | "create_branch"
+        | "delete_branch"
+        | "create_container"
+        | "delete_container"
+        | "update_container_imports"
+        | "move_containers"
+        | "plan_move_containers"
+        | "create_symbol"
+        | "stage_batch"
+        | "diff_tx"
+        | "preview_tx"
+        | "run_tests" => Role::Commit,
+        _ => Role::Admin,
+    }
+}
+
+/// `sace-mcp` tool schemas visible to `role` (`tools/list` hides what the caller cannot call).
+pub fn tools_for_role(role: Role) -> Vec<Value> {
+    match sace_mcp::McpServer::tool_schemas() {
+        Value::Array(tools) => tools
+            .into_iter()
+            .filter(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| required_role(name) <= role)
+            })
+            .map(with_server_params)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Advertise the parameters this server adds on top of `sace-mcp` (`begin_tx.lease_ms`).
+fn with_server_params(mut tool: Value) -> Value {
+    if tool.get("name").and_then(Value::as_str) == Some("begin_tx")
+        && let Some(props) = tool
+            .pointer_mut("/inputSchema/properties")
+            .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "lease_ms".to_string(),
+            json!({
+                "type": "integer",
+                "description": "Durable lease (ms, default: server --lease-ms). Every tx-scoped \
+                    call renews it; once it lapses the tx is gone (410) and is reaped",
+            }),
+        );
+    }
+    tool
+}
+
+/// Owner of a transaction opened through this transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TxOwner {
+    agent_id: String,
+    session_id: String,
+}
+
+/// One live MCP session.
+#[derive(Debug)]
+struct McpSession {
+    agent_id: String,
+    repo_id: String,
+    notify: broadcast::Sender<Value>,
+}
+
+/// Recorded state of one `Idempotency-Key`.
+#[derive(Debug, Clone)]
+enum IdempotencyEntry {
+    InFlight { fingerprint: String },
+    Done { fingerprint: String, reply: Value },
+}
+
+/// Outcome of claiming an `Idempotency-Key` for a new request.
+#[derive(Debug)]
+enum IdempotencyClaim {
+    /// First use: execute, then [`SessionTable::finish_idempotent`].
+    Fresh,
+    /// Already executed with the same request: replay this reply.
+    Replay(Value),
+    /// The same key is executing right now.
+    InFlight,
+    /// The key was used for a different request.
+    Mismatch,
+}
+
+/// Why a presented `Mcp-Session-Id` was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRefusal {
+    /// Unknown or terminated (404: the client must re-`initialize`).
+    NotFound,
+    /// Belongs to another agent or another repo (403).
+    Foreign,
+}
+
+/// `(repo_id, agent_id, idempotency key)`.
+type IdempotencyScope = (String, String, String);
+
+/// Mutable transport state (guarded by one mutex; every critical section is short and sync).
+#[derive(Debug, Default)]
+struct Tables {
+    sessions: BTreeMap<String, McpSession>,
+    session_order: VecDeque<String>,
+    tx_owners: BTreeMap<(String, u64), TxOwner>,
+    idempotency: BTreeMap<IdempotencyScope, IdempotencyEntry>,
+    idempotency_order: VecDeque<IdempotencyScope>,
+    next_seq: u64,
+}
+
+/// Sessions, transaction ownership and idempotency records shared by every MCP HTTP handler.
+#[derive(Debug)]
+pub struct SessionTable {
+    tables: Mutex<Tables>,
+    salt: u64,
+}
+
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionTable {
+    pub fn new() -> Self {
+        Self {
+            tables: Mutex::new(Tables::default()),
+            salt: RandomState::new().hash_one(0_u64),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Tables> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Number of live sessions.
+    pub fn session_count(&self) -> usize {
+        self.lock().sessions.len()
+    }
+
+    /// Live sessions of `agent_id` (all repos).
+    pub fn agent_session_count(&self, agent_id: &str) -> usize {
+        self.lock()
+            .sessions
+            .values()
+            .filter(|s| s.agent_id == agent_id)
+            .count()
+    }
+
+    /// Mint an unguessable session id bound to `agent_id` and `repo_id`. Also returns the
+    /// `(repo_id, tx_id)`s still held by sessions evicted to make room (the oldest beyond
+    /// [`MAX_SESSIONS`], and this agent's oldest beyond [`MAX_SESSIONS_PER_AGENT`]): the caller
+    /// must abort them, or they would pin their snapshots until their leases lapse.
+    fn create_session(&self, agent_id: &str, repo_id: &str) -> (String, Vec<(String, u64)>) {
+        let mut t = self.lock();
+        t.next_seq += 1;
+        let seq = t.next_seq;
+        let nonce = RandomState::new().hash_one(seq);
+        let session_id = sha256_hex(
+            format!("{:016x}:{nonce:016x}:{seq}:{agent_id}:{repo_id}", self.salt).as_bytes(),
+        );
+        let mut evicted = Vec::new();
+        let own: Vec<String> = t
+            .session_order
+            .iter()
+            .filter(|sid| t.sessions.get(*sid).is_some_and(|s| s.agent_id == agent_id))
+            .cloned()
+            .collect();
+        let excess = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_AGENT);
+        for oldest in own.into_iter().take(excess) {
+            t.session_order.retain(|s| *s != oldest);
+            evicted.extend(Self::drop_session(&mut t, &oldest));
+        }
+        while t.sessions.len() >= MAX_SESSIONS {
+            let Some(oldest) = t.session_order.pop_front() else {
+                break;
+            };
+            evicted.extend(Self::drop_session(&mut t, &oldest));
+        }
+        let (notify, _) = broadcast::channel(NOTIFY_BUFFER);
+        t.sessions.insert(
+            session_id.clone(),
+            McpSession {
+                agent_id: agent_id.to_string(),
+                repo_id: repo_id.to_string(),
+                notify,
+            },
+        );
+        t.session_order.push_back(session_id.clone());
+        (session_id, evicted)
+    }
+
+    /// Remove a session and forget its tx ownership; returns the `(repo_id, tx_id)`s it still
+    /// held.
+    fn drop_session(t: &mut Tables, session_id: &str) -> Vec<(String, u64)> {
+        t.sessions.remove(session_id);
+        let held: Vec<(String, u64)> = t
+            .tx_owners
+            .iter()
+            .filter(|(_, owner)| owner.session_id == session_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &held {
+            t.tx_owners.remove(key);
+        }
+        held
+    }
+
+    fn check_session(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        repo_id: &str,
+    ) -> Result<(), SessionRefusal> {
+        let t = self.lock();
+        match t.sessions.get(session_id) {
+            None => Err(SessionRefusal::NotFound),
+            Some(s) if s.agent_id != agent_id || s.repo_id != repo_id => {
+                Err(SessionRefusal::Foreign)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Terminate a session; returns the `(repo_id, tx_id)`s it still held open.
+    fn terminate(&self, session_id: &str) -> Vec<(String, u64)> {
+        let mut t = self.lock();
+        t.session_order.retain(|s| s != session_id);
+        Self::drop_session(&mut t, session_id)
+    }
+
+    fn subscribe(&self, session_id: &str) -> Option<broadcast::Receiver<Value>> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .map(|s| s.notify.subscribe())
+    }
+
+    fn notify_session(&self, session_id: &str, notification: &Value) {
+        if let Some(s) = self.lock().sessions.get(session_id) {
+            // No open GET stream is fine: notifications are best-effort.
+            let _ = s.notify.send(notification.clone());
+        }
+    }
+
+    fn notify_repo(&self, repo_id: &str, notification: &Value) {
+        for s in self.lock().sessions.values() {
+            if s.repo_id == repo_id {
+                let _ = s.notify.send(notification.clone());
+            }
+        }
+    }
+
+    fn record_tx(&self, repo_id: &str, tx_id: u64, agent_id: &str, session_id: &str) {
+        let mut t = self.lock();
+        while t.tx_owners.len() >= MAX_TX_OWNERS {
+            if t.tx_owners.pop_first().is_none() {
+                break;
+            }
+        }
+        t.tx_owners.insert(
+            (repo_id.to_string(), tx_id),
+            TxOwner {
+                agent_id: agent_id.to_string(),
+                session_id: session_id.to_string(),
+            },
+        );
+    }
+
+    fn release_tx(&self, repo_id: &str, tx_id: u64) {
+        self.lock().tx_owners.remove(&(repo_id.to_string(), tx_id));
+    }
+
+    fn owns_tx(&self, repo_id: &str, tx_id: u64, agent_id: &str) -> bool {
+        self.lock()
+            .tx_owners
+            .get(&(repo_id.to_string(), tx_id))
+            .is_some_and(|owner| owner.agent_id == agent_id)
+    }
+
+    fn claim_idempotent(&self, scope: &IdempotencyScope, fingerprint: &str) -> IdempotencyClaim {
+        let mut t = self.lock();
+        match t.idempotency.get(scope) {
+            Some(IdempotencyEntry::Done {
+                fingerprint: seen,
+                reply,
+            }) => {
+                if seen == fingerprint {
+                    IdempotencyClaim::Replay(reply.clone())
+                } else {
+                    IdempotencyClaim::Mismatch
+                }
+            }
+            Some(IdempotencyEntry::InFlight { fingerprint: seen }) => {
+                if seen == fingerprint {
+                    IdempotencyClaim::InFlight
+                } else {
+                    IdempotencyClaim::Mismatch
+                }
+            }
+            None => {
+                while t.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                    let Some(oldest) = t.idempotency_order.pop_front() else {
+                        break;
+                    };
+                    t.idempotency.remove(&oldest);
+                }
+                t.idempotency.insert(
+                    scope.clone(),
+                    IdempotencyEntry::InFlight {
+                        fingerprint: fingerprint.to_string(),
+                    },
+                );
+                t.idempotency_order.push_back(scope.clone());
+                IdempotencyClaim::Fresh
+            }
+        }
+    }
+
+    fn finish_idempotent(&self, scope: &IdempotencyScope, fingerprint: &str, reply: &Value) {
+        let mut t = self.lock();
+        if !t.idempotency.contains_key(scope) {
+            t.idempotency_order.push_back(scope.clone());
+        }
+        t.idempotency.insert(
+            scope.clone(),
+            IdempotencyEntry::Done {
+                fingerprint: fingerprint.to_string(),
+                reply: reply.clone(),
+            },
+        );
+    }
+
+    /// Forget an in-flight key whose execution failed before producing a reply (retry allowed).
+    fn abandon_idempotent(&self, scope: &IdempotencyScope) {
+        let mut t = self.lock();
+        t.idempotency.remove(scope);
+        t.idempotency_order.retain(|s| s != scope);
+    }
+}
+
+/// JSON-RPC success envelope.
+fn rpc_result(id: Value, result: Value) -> Value {
+    let mut msg = Map::new();
+    msg.insert("jsonrpc".to_string(), Value::from("2.0"));
+    msg.insert("id".to_string(), id);
+    msg.insert("result".to_string(), result);
+    Value::Object(msg)
+}
+
+/// JSON-RPC error envelope.
+pub(crate) fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    let mut msg = Map::new();
+    msg.insert("jsonrpc".to_string(), Value::from("2.0"));
+    msg.insert("id".to_string(), id);
+    msg.insert(
+        "error".to_string(),
+        json!({ "code": code, "message": message.into() }),
+    );
+    Value::Object(msg)
+}
+
+/// HTTP error carrying a JSON-RPC error body (`id: null`).
+fn http_error(status: StatusCode, code: i64, message: impl Into<String>) -> Response {
+    let mut resp = (status, Json(rpc_error(Value::Null, code, message))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"sace\""),
+        );
+    }
+    resp
+}
+
+/// Bearer secret from `Authorization: Bearer <token>` (scheme case-insensitive).
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// Authenticate the caller (401), enforce the repo ACL (403), then resolve the repo (404).
+fn authorize<E: McpEnv>(
+    env: &E,
+    headers: &HeaderMap,
+    repo_id: &str,
+) -> Result<(AgentClaims, Arc<dyn McpBackend>), Box<Response>> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(Box::new(http_error(
+            StatusCode::UNAUTHORIZED,
+            rpc_code::UNAUTHORIZED,
+            "missing `Authorization: Bearer <token>`",
+        )));
+    };
+    let Some(claims) = env.authenticate(token) else {
+        return Err(Box::new(http_error(
+            StatusCode::UNAUTHORIZED,
+            rpc_code::UNAUTHORIZED,
+            "invalid or revoked Bearer token",
+        )));
+    };
+    // Every role includes `Read`: this is the repo ACL check; tools re-check their own role.
+    if !claims.can_access(repo_id, Role::Read) {
+        return Err(Box::new(http_error(
+            StatusCode::FORBIDDEN,
+            rpc_code::FORBIDDEN,
+            format!(
+                "agent `{}` is not allowed on repo `{repo_id}`",
+                claims.agent_id
+            ),
+        )));
+    }
+    let Some(backend) = env.repo_backend(repo_id) else {
+        return Err(Box::new(http_error(
+            StatusCode::NOT_FOUND,
+            rpc_code::REPO_NOT_FOUND,
+            format!("unknown repo `{repo_id}`"),
+        )));
+    };
+    Ok((claims, backend))
+}
+
+/// How a `POST` reply is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyFormat {
+    Json,
+    EventStream,
+}
+
+/// Every `Accept` value, lower-cased and comma-joined.
+fn accept_list(headers: &HeaderMap) -> String {
+    headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
+        .to_ascii_lowercase()
+}
+
+/// JSON when the client accepts it (or sends no `Accept`), else SSE when it accepts
+/// `text/event-stream`; `None` = 406.
+fn reply_format(headers: &HeaderMap) -> Option<ReplyFormat> {
+    let accept = accept_list(headers);
+    if accept.trim().is_empty()
+        || accept.contains("application/json")
+        || accept.contains("application/*")
+        || accept.contains("*/*")
+    {
+        Some(ReplyFormat::Json)
+    } else if accept.contains("text/event-stream") {
+        Some(ReplyFormat::EventStream)
+    } else {
+        None
+    }
+}
+
+/// The presented `Mcp-Session-Id`, if any.
+fn session_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Validate the presented session against the caller (400 / 404 / 403).
+fn require_session(
+    table: &SessionTable,
+    headers: &HeaderMap,
+    claims: &AgentClaims,
+    repo_id: &str,
+) -> Result<String, Box<Response>> {
+    let Some(session_id) = session_header(headers) else {
+        return Err(Box::new(http_error(
+            StatusCode::BAD_REQUEST,
+            rpc_code::INVALID_REQUEST,
+            "missing `Mcp-Session-Id` header (call `initialize` first)",
+        )));
+    };
+    match table.check_session(&session_id, &claims.agent_id, repo_id) {
+        Ok(()) => Ok(session_id),
+        Err(SessionRefusal::NotFound) => Err(Box::new(http_error(
+            StatusCode::NOT_FOUND,
+            rpc_code::SESSION_NOT_FOUND,
+            "unknown or terminated MCP session; re-`initialize`",
+        ))),
+        Err(SessionRefusal::Foreign) => Err(Box::new(http_error(
+            StatusCode::FORBIDDEN,
+            rpc_code::FORBIDDEN,
+            "MCP session belongs to another agent or repo",
+        ))),
+    }
+}
+
+/// The `Idempotency-Key` (visible ASCII, at most [`MAX_IDEMPOTENCY_KEY_LEN`] bytes).
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Box<Response>> {
+    let Some(raw) = headers.get(IDEMPOTENCY_HEADER) else {
+        return Ok(None);
+    };
+    match raw.to_str() {
+        Ok(key)
+            if !key.is_empty()
+                && key.len() <= MAX_IDEMPOTENCY_KEY_LEN
+                && key.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            Ok(Some(key.to_string()))
+        }
+        _ => Err(Box::new(http_error(
+            StatusCode::BAD_REQUEST,
+            rpc_code::INVALID_REQUEST,
+            format!("`Idempotency-Key` must be 1..={MAX_IDEMPOTENCY_KEY_LEN} visible ASCII bytes"),
+        ))),
+    }
+}
+
+/// Attach `Mcp-Session-Id` to a response.
+fn with_session_header(mut resp: Response, session_id: &str) -> Response {
+    if let Ok(value) = HeaderValue::from_str(session_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(SESSION_HEADER), value);
+    }
+    resp
+}
+
+/// Per-request context shared by every message of one `POST`.
+struct CallCtx<E> {
+    env: E,
+    claims: AgentClaims,
+    repo_id: String,
+    session_id: String,
+    backend: Arc<dyn McpBackend>,
+    table: Arc<SessionTable>,
+    idempotency_key: Option<String>,
+}
+
+/// Result of dispatching one inbound JSON-RPC message.
+#[derive(Debug)]
+enum Dispatch {
+    /// Notification or client response: nothing to send back.
+    NoReply,
+    /// A JSON-RPC response (success or protocol-level error) sent with the batch status.
+    Reply(Value),
+    /// A refused request: its status becomes the HTTP status of a single-message `POST`.
+    Refused(StatusCode, Value),
+}
+
+/// Run a JSON-RPC message on the repo backend off the async runtime.
+async fn run_backend(
+    backend: Arc<dyn McpBackend>,
+    session_id: String,
+    msg: Value,
+) -> Option<Value> {
+    tokio::task::spawn_blocking(move || backend.handle_jsonrpc(&session_id, &msg))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The `ToolResponse` (`{ok, warnings, result}`) inside a backend `tools/call` reply.
+pub(crate) fn tool_response(reply: &Value) -> Option<Value> {
+    let text = reply
+        .get("result")?
+        .get("content")?
+        .get(0)?
+        .get("text")?
+        .as_str()?;
+    serde_json::from_str(text).ok()
+}
+
+/// MCP `notifications/message` carrying an SACE event.
+fn sace_notification(level: &str, data: Value) -> Value {
+    let mut params = Map::new();
+    params.insert("level".to_string(), Value::from(level));
+    params.insert("logger".to_string(), Value::from("sace"));
+    params.insert("data".to_string(), data);
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": Value::Object(params),
+    })
+}
+
+/// `initialize`: negotiate the protocol revision and register the authenticated agent as the
+/// backend session's default commit author (the client's `clientInfo.name` is ignored).
+async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(PROTOCOL_VERSION);
+    let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+        requested
+    } else {
+        PROTOCOL_VERSION
+    };
+    let backend_init = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": negotiated,
+            "capabilities": {},
+            "clientInfo": { "name": ctx.claims.agent_id, "version": "sace-server" },
+        },
+    });
+    let _ = run_backend(ctx.backend.clone(), ctx.session_id.clone(), backend_init).await;
+    rpc_result(
+        id,
+        json!({
+            "protocolVersion": negotiated,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": format!(
+                "SACE symbol graph for repo `{}`; you are agent `{}` (role {:?}). Commits are \
+                 authored by your Bearer-token identity.",
+                ctx.repo_id, ctx.claims.agent_id, ctx.claims.role
+            ),
+        }),
+    )
+}
+
+/// Record tx ownership and emit notifications after a backend `tools/call`.
+fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, response: &Value) {
+    let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let result = response.get("result").cloned().unwrap_or(Value::Null);
+    if ok {
+        match tool {
+            "begin_tx" => {
+                if let Some(tx_id) = result.get("tx_id").and_then(Value::as_u64) {
+                    ctx.table
+                        .record_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id, &ctx.session_id);
+                }
+            }
+            "commit" | "abort" => {
+                if let Some(tx_id) = args.get("tx_id").and_then(Value::as_u64) {
+                    ctx.table.release_tx(&ctx.repo_id, tx_id);
+                }
+            }
+            _ => {}
+        }
+        if matches!(tool, "commit" | "merge_branches")
+            && let Some(commit_id) = result.get("commit_id").and_then(Value::as_str)
+        {
+            let changed: Vec<String> = result
+                .get("written_symbols")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let via_hub =
+                ctx.env
+                    .publish_commit(&ctx.repo_id, commit_id, &ctx.claims.agent_id, changed);
+            // With a hub, every `GET` stream already merges the repo's live events: notifying
+            // here too would deliver each commit twice.
+            if !via_hub {
+                ctx.table.notify_repo(
+                &ctx.repo_id,
+                &sace_notification(
+                    "info",
+                    json!({
+                        "kind": "commit",
+                        "repo_id": ctx.repo_id,
+                        "agent_id": ctx.claims.agent_id,
+                        "tool": tool,
+                        "commit_id": commit_id,
+                        "snapshot_id": result.get("snapshot_id").cloned().unwrap_or(Value::Null),
+                    }),
+                ),
+            );
+            }
+        }
+    }
+    let shown = response
+        .get("warnings")
+        .and_then(|w| w.get("shown"))
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty());
+    if let Some(shown) = shown {
+        ctx.table.notify_session(
+            &ctx.session_id,
+            &sace_notification(
+                "warning",
+                json!({
+                    "kind": "stale_contracts",
+                    "repo_id": ctx.repo_id,
+                    "tool": tool,
+                    "warnings": shown,
+                }),
+            ),
+        );
+    }
+}
+
+/// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
+async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Dispatch {
+    let Some(tool) = params.get("name").and_then(Value::as_str) else {
+        return Dispatch::Reply(rpc_error(
+            id,
+            rpc_code::INVALID_PARAMS,
+            "`tools/call` requires `params.name`",
+        ));
+    };
+    let mut args = match params.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Dispatch::Reply(rpc_error(
+                id,
+                rpc_code::INVALID_PARAMS,
+                "`params.arguments` must be an object",
+            ));
+        }
+    };
+    let needed = required_role(tool);
+    if ctx.claims.role < needed {
+        return Dispatch::Refused(
+            StatusCode::FORBIDDEN,
+            rpc_error(
+                id,
+                rpc_code::FORBIDDEN,
+                format!(
+                    "tool `{tool}` requires role {needed:?}; agent `{}` has {:?}",
+                    ctx.claims.agent_id, ctx.claims.role
+                ),
+            ),
+        );
+    }
+    if tool == "begin_tx" {
+        // Never let a client author commits as someone else.
+        args.insert(
+            "agent_id".to_string(),
+            Value::String(ctx.claims.agent_id.clone()),
+        );
+    }
+    let args = Value::Object(args);
+    let fingerprint = sha256_hex(
+        json!({ "name": tool, "arguments": args })
+            .to_string()
+            .as_bytes(),
+    );
+    let scope = ctx.idempotency_key.as_ref().map(|key| {
+        (
+            ctx.repo_id.clone(),
+            ctx.claims.agent_id.clone(),
+            key.clone(),
+        )
+    });
+    if let Some(scope) = &scope {
+        match ctx.table.claim_idempotent(scope, &fingerprint) {
+            IdempotencyClaim::Fresh => {}
+            IdempotencyClaim::Replay(mut reply) => {
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("id".to_string(), id);
+                }
+                return Dispatch::Reply(reply);
+            }
+            IdempotencyClaim::InFlight => {
+                return Dispatch::Refused(
+                    StatusCode::CONFLICT,
+                    rpc_error(
+                        id,
+                        rpc_code::IDEMPOTENCY_CONFLICT,
+                        "a request with this `Idempotency-Key` is still executing",
+                    ),
+                );
+            }
+            IdempotencyClaim::Mismatch => {
+                return Dispatch::Refused(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    rpc_error(
+                        id,
+                        rpc_code::IDEMPOTENCY_CONFLICT,
+                        "`Idempotency-Key` was already used for a different request",
+                    ),
+                );
+            }
+        }
+    }
+    // Ownership is checked after the idempotency lookup: a replayed `commit` must return its
+    // recorded reply even though the original call already released the tx.
+    if let Some(tx) = args.get("tx_id") {
+        let refusal = match tx.as_u64() {
+            None => Some(Dispatch::Reply(rpc_error(
+                id.clone(),
+                rpc_code::INVALID_PARAMS,
+                "`tx_id` must be a non-negative integer",
+            ))),
+            Some(tx_id) if !ctx.table.owns_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id) => {
+                Some(Dispatch::Refused(
+                    StatusCode::FORBIDDEN,
+                    rpc_error(
+                        id.clone(),
+                        rpc_code::FORBIDDEN,
+                        format!(
+                            "tx {tx_id} is not an open transaction of agent `{}`",
+                            ctx.claims.agent_id
+                        ),
+                    ),
+                ))
+            }
+            Some(_) => None,
+        };
+        if let Some(refusal) = refusal {
+            if let Some(scope) = &scope {
+                ctx.table.abandon_idempotent(scope);
+            }
+            return refusal;
+        }
+    }
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args },
+    });
+    let started_ms = ctx.env.now_ms();
+    let Some(reply) = run_backend(ctx.backend.clone(), ctx.session_id.clone(), msg).await else {
+        if let Some(scope) = &scope {
+            ctx.table.abandon_idempotent(scope);
+        }
+        return Dispatch::Reply(rpc_error(
+            id,
+            rpc_code::INTERNAL_ERROR,
+            format!("tool `{tool}` failed to execute"),
+        ));
+    };
+    let elapsed_ms = ctx.env.now_ms().saturating_sub(started_ms);
+    let response = tool_response(&reply);
+    ctx.env.record_tool(tool, response.as_ref(), elapsed_ms);
+    if let Some(response) = &response {
+        after_tool_call(ctx, tool, &args, response);
+    }
+    let refused = reply
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_i64)
+        .and_then(|code| status_for_backend_code(code).map(|status| (code, status)));
+    if let Some((code, status)) = refused {
+        if code == rpc_code::LEASE_EXPIRED
+            && let Some(tx_id) = args.get("tx_id").and_then(Value::as_u64)
+        {
+            // The tx is gone for good: stop treating it as owned by this session.
+            ctx.table.release_tx(&ctx.repo_id, tx_id);
+        }
+        if let Some(scope) = &scope {
+            if code == rpc_code::LEASE_EXPIRED {
+                // Final: a retry of the same request gets the same answer.
+                ctx.table.finish_idempotent(scope, &fingerprint, &reply);
+            } else {
+                // Transient (busy / overloaded): the retry must really execute.
+                ctx.table.abandon_idempotent(scope);
+            }
+        }
+        return Dispatch::Refused(status, reply);
+    }
+    if let Some(scope) = &scope {
+        ctx.table.finish_idempotent(scope, &fingerprint, &reply);
+    }
+    Dispatch::Reply(reply)
+}
+
+/// Dispatch one inbound JSON-RPC message.
+async fn dispatch<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
+    let Some(obj) = msg.as_object() else {
+        return Dispatch::Reply(rpc_error(
+            Value::Null,
+            rpc_code::INVALID_REQUEST,
+            "JSON-RPC message must be an object",
+        ));
+    };
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        // A response to a server-initiated request (none are issued) needs no reply.
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return Dispatch::NoReply;
+        }
+        return Dispatch::Reply(rpc_error(
+            id.unwrap_or(Value::Null),
+            rpc_code::INVALID_REQUEST,
+            "missing `method`",
+        ));
+    };
+    // Notifications (`notifications/initialized`, `notifications/cancelled`, ...) are accepted.
+    let Some(id) = id else {
+        return Dispatch::NoReply;
+    };
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    match method {
+        "initialize" => Dispatch::Reply(initialize(ctx, id, &params).await),
+        "ping" => Dispatch::Reply(rpc_result(id, json!({}))),
+        "tools/list" => Dispatch::Reply(rpc_result(
+            id,
+            json!({ "tools": tools_for_role(ctx.claims.role) }),
+        )),
+        "tools/call" => call_tool(ctx, id, &params).await,
+        other => Dispatch::Reply(rpc_error(
+            id,
+            rpc_code::METHOD_NOT_FOUND,
+            format!("method not found: {other}"),
+        )),
+    }
+}
+
+/// SSE event framing one JSON-RPC message.
+fn sse_event(msg: &Value) -> Event {
+    Event::default().event("message").data(msg.to_string())
+}
+
+/// `POST /v1/repos/{repo}/mcp`.
+async fn post_mcp<E: McpEnv>(
+    State(env): State<E>,
+    Extension(table): Extension<Arc<SessionTable>>,
+    Path(repo_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (claims, backend) = match authorize(&env, &headers, &repo_id) {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let Some(format) = reply_format(&headers) else {
+        return http_error(
+            StatusCode::NOT_ACCEPTABLE,
+            rpc_code::INVALID_REQUEST,
+            "`Accept` must include application/json or text/event-stream",
+        );
+    };
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return http_error(
+                StatusCode::BAD_REQUEST,
+                rpc_code::PARSE_ERROR,
+                format!("parse error: {e}"),
+            );
+        }
+    };
+    let (messages, batched) = match parsed {
+        Value::Array(items) if items.is_empty() => {
+            return http_error(
+                StatusCode::BAD_REQUEST,
+                rpc_code::INVALID_REQUEST,
+                "empty JSON-RPC batch",
+            );
+        }
+        Value::Array(items) => (items, true),
+        single => (vec![single], false),
+    };
+    let idempotency_key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(resp) => return *resp,
+    };
+    if batched && idempotency_key.is_some() {
+        return http_error(
+            StatusCode::BAD_REQUEST,
+            rpc_code::INVALID_REQUEST,
+            "`Idempotency-Key` applies to a single `tools/call`, not a batch",
+        );
+    }
+    let is_initialize = messages
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some("initialize"));
+    let session_id = if is_initialize {
+        if batched {
+            return http_error(
+                StatusCode::BAD_REQUEST,
+                rpc_code::INVALID_REQUEST,
+                "`initialize` must not be part of a JSON-RPC batch",
+            );
+        }
+        let (session_id, evicted) = table.create_session(&claims.agent_id, &repo_id);
+        abort_evicted(&env, evicted).await;
+        session_id
+    } else {
+        match require_session(&table, &headers, &claims, &repo_id) {
+            Ok(sid) => sid,
+            Err(resp) => return *resp,
+        }
+    };
+    let ctx = CallCtx {
+        env,
+        claims,
+        repo_id,
+        session_id,
+        backend,
+        table,
+        idempotency_key,
+    };
+    let mut status = StatusCode::OK;
+    let mut retry_after: Option<u64> = None;
+    let mut replies = Vec::new();
+    for msg in &messages {
+        match dispatch(&ctx, msg).await {
+            Dispatch::NoReply => {}
+            Dispatch::Reply(reply) => replies.push(reply),
+            Dispatch::Refused(refused, reply) => {
+                if !batched {
+                    status = refused;
+                    retry_after = reply
+                        .pointer("/error/data/retry_after_secs")
+                        .and_then(Value::as_u64);
+                }
+                replies.push(reply);
+            }
+        }
+    }
+    let resp = if replies.is_empty() {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        match format {
+            ReplyFormat::Json => {
+                let payload = if batched {
+                    Value::Array(replies)
+                } else {
+                    replies.into_iter().next().unwrap_or(Value::Null)
+                };
+                (status, Json(payload)).into_response()
+            }
+            ReplyFormat::EventStream => {
+                let events: Vec<Result<Event, Infallible>> =
+                    replies.iter().map(|r| Ok(sse_event(r))).collect();
+                (status, Sse::new(tokio_stream::iter(events))).into_response()
+            }
+        }
+    };
+    let mut resp = with_session_header(resp, &ctx.session_id);
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && let Some(secs) = retry_after
+        && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(RETRY_AFTER, value);
+    }
+    resp
+}
+
+/// Abort every `(repo_id, tx_id)` an evicted session still held (best effort: an unreachable
+/// repo's tx is torn down by its lease reaper instead).
+async fn abort_evicted<E: McpEnv>(env: &E, evicted: Vec<(String, u64)>) {
+    for (repo_id, tx_id) in evicted {
+        let Some(backend) = env.repo_backend(&repo_id) else {
+            continue;
+        };
+        let abort = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
+        });
+        let _ = run_backend(backend, "sace-server-evicted".to_string(), abort).await;
+    }
+}
+
+/// `GET /v1/repos/{repo}/mcp`: the session's server-initiated notification stream.
+async fn get_mcp<E: McpEnv>(
+    State(env): State<E>,
+    Extension(table): Extension<Arc<SessionTable>>,
+    Path(repo_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (claims, _backend) = match authorize(&env, &headers, &repo_id) {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    if !accept_list(&headers).contains("text/event-stream") {
+        return http_error(
+            StatusCode::NOT_ACCEPTABLE,
+            rpc_code::INVALID_REQUEST,
+            "`GET` requires `Accept: text/event-stream`",
+        );
+    }
+    let session_id = match require_session(&table, &headers, &claims, &repo_id) {
+        Ok(sid) => sid,
+        Err(resp) => return *resp,
+    };
+    let Some(rx) = table.subscribe(&session_id) else {
+        return http_error(
+            StatusCode::NOT_FOUND,
+            rpc_code::SESSION_NOT_FOUND,
+            "unknown or terminated MCP session; re-`initialize`",
+        );
+    };
+    // Lagged notifications are dropped; the stream ends when the session is terminated (the
+    // `None` sentinel after the session channel closes stops the merged stream too).
+    let session = BroadcastStream::new(rx)
+        .filter_map(Result::ok)
+        .map(Some)
+        .chain(tokio_stream::once(None));
+    let merged: BoxStream<'static, Option<Value>> = match env.repo_events(&repo_id) {
+        Some(repo_events) => Box::pin(session.merge(repo_events.map(Some))),
+        None => Box::pin(session),
+    };
+    let stream = merged
+        .take_while(Option::is_some)
+        .filter_map(|msg| msg)
+        .map(|msg| Ok::<Event, Infallible>(sse_event(&msg)));
+    let resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    with_session_header(resp, &session_id)
+}
+
+/// `DELETE /v1/repos/{repo}/mcp`: terminate the session and abort the txs it left open.
+async fn delete_mcp<E: McpEnv>(
+    State(env): State<E>,
+    Extension(table): Extension<Arc<SessionTable>>,
+    Path(repo_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (claims, backend) = match authorize(&env, &headers, &repo_id) {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let session_id = match require_session(&table, &headers, &claims, &repo_id) {
+        Ok(sid) => sid,
+        Err(resp) => return *resp,
+    };
+    for (_, tx_id) in table.terminate(&session_id) {
+        let abort = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
+        });
+        let _ = run_backend(backend.clone(), session_id.clone(), abort).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// MCP Streamable HTTP routes for any [`McpEnv`] (tests mount it on a fake env).
+pub fn router<E: McpEnv>() -> Router<E> {
+    Router::new()
+        .route(
+            "/v1/repos/{repo}/mcp",
+            post(post_mcp::<E>)
+                .get(get_mcp::<E>)
+                .delete(delete_mcp::<E>),
+        )
+        .layer(Extension(Arc::new(SessionTable::new())))
+}
+
+/// Production environment: Bearer tokens from [`crate::auth`], repos from [`crate::registry`].
+impl McpEnv for AppState {
+    fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
+        self.auth.verify_bearer(bearer_token).ok()
+    }
+
+    fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
+        // Unknown / unregistered repos (and registry failures) fail closed as 404.
+        let handle: Arc<dyn McpBackend> = self.registry.open_or_get(repo_id).ok()?;
+        Some(handle)
+    }
+
+    fn publish_commit(
+        &self,
+        repo_id: &str,
+        commit_id: &str,
+        agent_id: &str,
+        changed_symbols: Vec<String>,
+    ) -> bool {
+        // The ONE increment site of `sace_commits_total` (every landed MCP commit / merge).
+        crate::metrics::ServerMetrics::inc(&self.metrics.commits_total);
+        // `self.events` IS the registry's hub, so this single publish reaches
+        // `/v1/repos/{repo}/events`, every MCP `GET` stream and `RepoHandle::events()`.
+        self.events.publish(
+            repo_id,
+            RepoEvent::commit(commit_id, agent_id, changed_symbols),
+        );
+        true
+    }
+
+    fn repo_events(&self, repo_id: &str) -> Option<BoxStream<'static, Value>> {
+        let stream = self
+            .events
+            .bus(repo_id)
+            .subscribe_messages(None)
+            .map(|message| bus_notification(&message));
+        Some(Box::pin(stream))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn record_tool(&self, tool: &str, response: Option<&Value>, elapsed_ms: u64) {
+        use crate::metrics::ServerMetrics;
+        let Some(response) = response else {
+            return;
+        };
+        let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let metrics = &self.metrics;
+        if tool == "commit" {
+            metrics.commit_duration_ms.observe_ms(elapsed_ms);
+            if !ok {
+                ServerMetrics::inc(&metrics.commits_failed_total);
+                let result = response.get("result");
+                let conflict = result
+                    .and_then(|r| r.get("conflict"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        result
+                            .and_then(|r| r.get("error"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|e| e.to_ascii_lowercase().contains("conflict"))
+                    });
+                if conflict {
+                    ServerMetrics::inc(&metrics.conflicts_total);
+                }
+            }
+        } else if required_role(tool) == Role::Read {
+            ServerMetrics::inc(&metrics.reads_total);
+            metrics.read_duration_ms.observe_ms(elapsed_ms);
+        } else if ok
+            && matches!(
+                tool,
+                "write_symbol"
+                    | "replace_in_symbol"
+                    | "rename_symbol"
+                    | "move_symbol"
+                    | "delete_symbol"
+                    | "create_symbol"
+                    | "create_container"
+                    | "delete_container"
+                    | "update_container_imports"
+                    | "move_containers"
+                    | "stage_batch"
+            )
+        {
+            ServerMetrics::inc(&metrics.writes_total);
+        }
+    }
+}
+
+/// One repo event-bus message as an MCP `notifications/message`.
+fn bus_notification(message: &BusMessage) -> Value {
+    match message {
+        BusMessage::Event(event) => sace_notification(
+            "info",
+            json!({
+                "kind": event.kind.as_str(),
+                "repo_id": event.repo_id,
+                "agent_id": event.agent_id,
+                "commit_id": event.commit_id,
+                "seq": event.seq,
+                "changed_symbols": event.changed_symbols,
+            }),
+        ),
+        BusMessage::Overflow(notice) => {
+            let mut data = serde_json::to_value(notice).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("kind".to_string(), Value::from("overflow"));
+            }
+            sace_notification("warning", data)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IDEMPOTENCY_HEADER, McpBackend, McpEnv, PROTOCOL_VERSION, SESSION_HEADER, router};
+    use crate::auth::{AgentClaims, Role};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
+    use sace_mcp::McpServer;
+    use sace_model::{
+        Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+        SymbolVersion,
+    };
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    const REPO: &str = "demo";
+    const SYM: &str = "sym_greet";
+
+    /// Accept-everything adapter: the transport, not validation, is under test.
+    #[derive(Debug)]
+    struct OpenAdapter;
+
+    impl LanguageAdapter for OpenAdapter {
+        fn language(&self) -> &'static str {
+            "mock"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::StaticSound
+        }
+        fn compute_derived_writes(
+            &self,
+            _snapshot: &Snapshot,
+            _writes: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+            if old.contract_hash == new.contract_hash {
+                CompatClass::Identical
+            } else {
+                CompatClass::Compatible
+            }
+        }
+        fn impacted(&self, _snapshot: &Snapshot, _target: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validate_scoped(
+            &self,
+            _snapshot: &Snapshot,
+            _to_check: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            _snapshot: &Snapshot,
+            _container_id: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Err("projection not needed".into())
+        }
+    }
+
+    /// A real `McpServer` over an in-memory store holding one symbol.
+    struct MemBackend {
+        state: Mutex<(McpServer, MemoryStore)>,
+    }
+
+    impl McpBackend for MemBackend {
+        fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
+            let mut guard = self.state.lock().unwrap();
+            let (server, store) = &mut *guard;
+            server.handle_jsonrpc(store, &OpenAdapter, session_key, msg)
+        }
+    }
+
+    fn seeded_backend() -> Arc<dyn McpBackend> {
+        seeded_mem_backend()
+    }
+
+    fn seeded_mem_backend() -> Arc<MemBackend> {
+        let mut sv = SymbolVersion {
+            symbol_id: SYM.into(),
+            alive: true,
+            language: "mock".into(),
+            kind: "function".into(),
+            display_name: "greet".into(),
+            namespace: "value".into(),
+            container_id: "ctr_demo".into(),
+            parent_id: None,
+            visibility: "exported".into(),
+            body: "fn greet() {}".into(),
+            doc: String::new(),
+            contract: Contract::new("mock", "fn greet()"),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        let mut ctr = Container::new("ctr_demo", "mock", "module", "src/demo.mock", false);
+        ctr.members = vec![SYM.into()];
+        ctr.rehash();
+        let snap = Snapshot::from_maps(
+            BTreeMap::from([(SYM.into(), sv)]),
+            BTreeMap::from([("ctr_demo".into(), ctr)]),
+        );
+        let (store, _root) = MemoryStore::init_with_root(snap, "main");
+        Arc::new(MemBackend {
+            state: Mutex::new((McpServer::new(2, 10), store)),
+        })
+    }
+
+    #[derive(Clone)]
+    struct TestEnv {
+        tokens: Arc<BTreeMap<String, AgentClaims>>,
+        backend: Arc<dyn McpBackend>,
+    }
+
+    impl McpEnv for TestEnv {
+        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
+            self.tokens.get(bearer_token).cloned()
+        }
+        fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
+            (repo_id == REPO).then(|| self.backend.clone())
+        }
+    }
+
+    fn claims(agent: &str, role: Role, repos: &[&str]) -> AgentClaims {
+        AgentClaims {
+            agent_id: agent.into(),
+            role,
+            repos: repos.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// Tokens: `t-alice` (commit), `t-bob` (commit), `t-reader` (read), `t-outsider` (other repo).
+    fn app() -> Router {
+        app_with(seeded_backend())
+    }
+
+    fn app_with(backend: Arc<dyn McpBackend>) -> Router {
+        let tokens = BTreeMap::from([
+            (
+                "t-alice".to_string(),
+                claims("alice", Role::Commit, &[REPO]),
+            ),
+            ("t-bob".to_string(), claims("bob", Role::Commit, &["*"])),
+            (
+                "t-reader".to_string(),
+                claims("reader", Role::Read, &[REPO]),
+            ),
+            (
+                "t-outsider".to_string(),
+                claims("outsider", Role::Admin, &["other"]),
+            ),
+        ]);
+        router::<TestEnv>().with_state(TestEnv {
+            tokens: Arc::new(tokens),
+            backend,
+        })
+    }
+
+    struct Reply {
+        status: StatusCode,
+        session: Option<String>,
+        content_type: String,
+        text: String,
+    }
+
+    impl Reply {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.text).unwrap()
+        }
+        /// The `ToolResponse` inside a `tools/call` result.
+        fn tool(&self) -> Value {
+            let v = self.json();
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+    }
+
+    fn request(
+        method: Method,
+        token: Option<&str>,
+        session: Option<&str>,
+        extra: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/v1/repos/{REPO}/mcp"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(session) = session {
+            req = req.header(SESSION_HEADER, session);
+        }
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> Reply {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let session = resp
+            .headers()
+            .get(SESSION_HEADER)
+            .map(|v| v.to_str().unwrap().to_string());
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            session,
+            content_type,
+            text: String::from_utf8(bytes.to_vec()).unwrap(),
+        }
+    }
+
+    async fn rpc(app: &Router, token: &str, session: &str, method: &str, params: Value) -> Reply {
+        let body = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params });
+        send(
+            app,
+            request(Method::POST, Some(token), Some(session), &[], Some(&body)),
+        )
+        .await
+    }
+
+    async fn call(app: &Router, token: &str, session: &str, tool: &str, args: Value) -> Reply {
+        rpc(
+            app,
+            token,
+            session,
+            "tools/call",
+            json!({ "name": tool, "arguments": args }),
+        )
+        .await
+    }
+
+    async fn initialize(app: &Router, token: &str) -> String {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                        "clientInfo": { "name": "spoofed-name", "version": "1" } },
+        });
+        let reply = send(
+            app,
+            request(Method::POST, Some(token), None, &[], Some(&body)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        assert_eq!(reply.json()["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let session = reply.session.expect("initialize assigns Mcp-Session-Id");
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let ack = send(
+            app,
+            request(
+                Method::POST,
+                Some(token),
+                Some(&session),
+                &[],
+                Some(&initialized),
+            ),
+        )
+        .await;
+        assert_eq!(ack.status, StatusCode::ACCEPTED);
+        session
+    }
+
+    fn tool_names(reply: &Reply) -> BTreeSet<String> {
+        reply.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn initialize_session_then_role_filtered_tools_list_and_read_call() {
+        let app = app();
+        let reader = initialize(&app, "t-reader").await;
+        let alice = initialize(&app, "t-alice").await;
+        assert_ne!(reader, alice, "each initialize mints a fresh session");
+
+        let pong = rpc(&app, "t-reader", &reader, "ping", json!({})).await;
+        assert_eq!(pong.json()["result"], json!({}));
+
+        let read_tools = tool_names(&rpc(&app, "t-reader", &reader, "tools/list", json!({})).await);
+        assert!(read_tools.contains("head") && read_tools.contains("read_symbol"));
+        assert!(!read_tools.contains("begin_tx") && !read_tools.contains("export_git"));
+        assert!(!read_tools.contains("run_tests"), "Read must not run tests");
+        let commit_tools = tool_names(&rpc(&app, "t-alice", &alice, "tools/list", json!({})).await);
+        assert!(commit_tools.contains("begin_tx") && commit_tools.contains("commit"));
+        assert!(commit_tools.contains("run_tests") && !commit_tools.contains("gc_sweep"));
+        assert_eq!(super::required_role("run_tests"), Role::Commit);
+        for admin_only in ["export_git", "sync_from_git", "gc_sweep"] {
+            assert_eq!(
+                super::required_role(admin_only),
+                Role::Admin,
+                "{admin_only}"
+            );
+        }
+
+        let head = call(&app, "t-reader", &reader, "head", json!({})).await;
+        assert_eq!(head.status, StatusCode::OK);
+        let tool = head.tool();
+        assert_eq!(tool["ok"], true, "{tool}");
+        assert!(tool["result"]["commit_id"].is_string());
+
+        let unknown = rpc(&app, "t-reader", &reader, "resources/list", json!({})).await;
+        assert_eq!(unknown.json()["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn auth_failures_are_401_and_403_and_sessions_are_bound() {
+        let app = app();
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+
+        let anon = send(&app, request(Method::POST, None, None, &[], Some(&ping))).await;
+        assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+        let bad = send(
+            &app,
+            request(Method::POST, Some("nope"), None, &[], Some(&ping)),
+        )
+        .await;
+        assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+        let outsider = send(
+            &app,
+            request(Method::POST, Some("t-outsider"), None, &[], Some(&ping)),
+        )
+        .await;
+        assert_eq!(outsider.status, StatusCode::FORBIDDEN, "repo ACL");
+
+        let no_session = send(
+            &app,
+            request(Method::POST, Some("t-alice"), None, &[], Some(&ping)),
+        )
+        .await;
+        assert_eq!(no_session.status, StatusCode::BAD_REQUEST);
+        let stale = rpc(&app, "t-alice", "deadbeef", "ping", json!({})).await;
+        assert_eq!(stale.status, StatusCode::NOT_FOUND);
+
+        let reader = initialize(&app, "t-reader").await;
+        let write = call(&app, "t-reader", &reader, "begin_tx", json!({})).await;
+        assert_eq!(write.status, StatusCode::FORBIDDEN, "{}", write.text);
+        assert_eq!(write.json()["error"]["code"], -32003);
+
+        let alice = initialize(&app, "t-alice").await;
+        let hijack = rpc(&app, "t-bob", &alice, "ping", json!({})).await;
+        assert_eq!(
+            hijack.status,
+            StatusCode::FORBIDDEN,
+            "session bound to alice"
+        );
+        let fs = call(&app, "t-alice", &alice, "gc_sweep", json!({})).await;
+        assert_eq!(fs.status, StatusCode::FORBIDDEN, "admin-only tool");
+    }
+
+    #[tokio::test]
+    async fn write_flow_pins_identity_and_tx_ownership() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+
+        let begin = call(
+            &app,
+            "t-alice",
+            &alice,
+            "begin_tx",
+            json!({ "agent_id": "mallory" }),
+        )
+        .await;
+        let begin = begin.tool();
+        assert_eq!(begin["ok"], true, "{begin}");
+        assert_eq!(
+            begin["result"]["agent_id"], "alice",
+            "client cannot spoof the author"
+        );
+        let tx_id = begin["result"]["tx_id"].as_u64().unwrap();
+
+        let staged = call(
+            &app,
+            "t-alice",
+            &alice,
+            "write_symbol",
+            json!({ "tx_id": tx_id, "symbol_id": SYM, "body": "fn greet() { hello() }" }),
+        )
+        .await;
+        assert_eq!(staged.tool()["ok"], true, "{}", staged.text);
+
+        let stolen = call(&app, "t-bob", &bob, "commit", json!({ "tx_id": tx_id })).await;
+        assert_eq!(
+            stolen.status,
+            StatusCode::FORBIDDEN,
+            "bob cannot commit alice's tx"
+        );
+
+        let committed = call(
+            &app,
+            "t-alice",
+            &alice,
+            "commit",
+            json!({ "tx_id": tx_id, "message": "greet says hello" }),
+        )
+        .await;
+        let committed = committed.tool();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let commit_id = committed["result"]["commit_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let head = call(&app, "t-bob", &bob, "head", json!({})).await.tool();
+        assert_eq!(head["result"]["commit_id"], commit_id.as_str());
+        assert_eq!(head["result"]["agent_id"], "alice");
+
+        let reused = call(&app, "t-alice", &alice, "abort", json!({ "tx_id": tx_id })).await;
+        assert_eq!(
+            reused.status,
+            StatusCode::FORBIDDEN,
+            "a committed tx is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_replays_exactly_once() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let begin_body = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "begin_tx", "arguments": {} },
+        });
+        let keyed = |id: u64, body: &Value| {
+            let mut body = body.clone();
+            body["id"] = json!(id);
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "begin-1")],
+                Some(&body),
+            )
+        };
+        let first = send(&app, keyed(11, &begin_body)).await;
+        let retry = send(&app, keyed(12, &begin_body)).await;
+        assert_eq!(retry.json()["id"], 12, "replay echoes the retry's own id");
+        let tx_id = first.tool()["result"]["tx_id"].as_u64().unwrap();
+        assert_eq!(
+            retry.tool()["result"]["tx_id"].as_u64(),
+            Some(tx_id),
+            "no second tx"
+        );
+
+        let staged = call(
+            &app,
+            "t-alice",
+            &alice,
+            "write_symbol",
+            json!({ "tx_id": tx_id, "symbol_id": SYM, "body": "fn greet() { 1 }" }),
+        )
+        .await;
+        assert_eq!(staged.tool()["ok"], true, "{}", staged.text);
+
+        let commit_body = json!({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": { "name": "commit", "arguments": { "tx_id": tx_id } },
+        });
+        let commit = |id: u64| {
+            let mut body = commit_body.clone();
+            body["id"] = json!(id);
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "commit-1")],
+                Some(&body),
+            )
+        };
+        let c1 = send(&app, commit(21)).await.tool();
+        let c2 = send(&app, commit(22)).await.tool();
+        assert_eq!(c1["ok"], true, "{c1}");
+        assert_eq!(c1, c2, "retried commit replays the original outcome");
+
+        let log = call(&app, "t-alice", &alice, "log_commits", json!({}))
+            .await
+            .tool();
+        assert_eq!(
+            log["result"]["commits"].as_array().unwrap().len(),
+            2,
+            "root + ONE commit"
+        );
+
+        let mut other = commit_body.clone();
+        other["params"]["arguments"]["message"] = json!("different");
+        let mismatch = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "commit-1")],
+                Some(&other),
+            ),
+        )
+        .await;
+        assert_eq!(mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn sse_reply_framing_notification_stream_and_delete() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+
+        let ping = json!({ "jsonrpc": "2.0", "id": 5, "method": "ping" });
+        let sse = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[("accept", "text/event-stream")],
+                Some(&ping),
+            ),
+        )
+        .await;
+        assert_eq!(sse.status, StatusCode::OK);
+        assert!(
+            sse.content_type.starts_with("text/event-stream"),
+            "{}",
+            sse.content_type
+        );
+        assert!(
+            sse.text.contains("event: message\ndata: {") && sse.text.contains("\"id\":5"),
+            "{}",
+            sse.text
+        );
+
+        // Bob listens for server-initiated notifications on the repo.
+        let stream = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                Some("t-bob"),
+                Some(&bob),
+                &[("accept", "text/event-stream")],
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stream.status(), StatusCode::OK);
+        let mut body = stream.into_body();
+
+        let tx_id = call(&app, "t-alice", &alice, "begin_tx", json!({}))
+            .await
+            .tool()["result"]["tx_id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &app,
+            "t-alice",
+            &alice,
+            "write_symbol",
+            json!({ "tx_id": tx_id, "symbol_id": SYM, "body": "fn greet() { 2 }" }),
+        )
+        .await;
+        let committed = call(&app, "t-alice", &alice, "commit", json!({ "tx_id": tx_id })).await;
+        let commit_id = committed.tool()["result"]["commit_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let text = String::from_utf8(frame.to_vec()).unwrap();
+        assert!(text.contains("notifications/message"), "{text}");
+        assert!(
+            text.contains(&commit_id) && text.contains("\"agent_id\":\"alice\""),
+            "{text}"
+        );
+
+        // DELETE terminates bob's session: the stream ends and the id is dead.
+        let hijack = send(
+            &app,
+            request(Method::DELETE, Some("t-alice"), Some(&bob), &[], None),
+        )
+        .await;
+        assert_eq!(hijack.status, StatusCode::FORBIDDEN);
+        let deleted = send(
+            &app,
+            request(Method::DELETE, Some("t-bob"), Some(&bob), &[], None),
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        assert!(
+            body.frame().await.is_none(),
+            "stream closes with its session"
+        );
+        let dead = rpc(&app, "t-bob", &bob, "ping", json!({})).await;
+        assert_eq!(dead.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_aborts_open_transactions_of_the_session() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let tx_id = call(&app, "t-alice", &alice, "begin_tx", json!({}))
+            .await
+            .tool()["result"]["tx_id"]
+            .as_u64()
+            .unwrap();
+        let deleted = send(
+            &app,
+            request(Method::DELETE, Some("t-alice"), Some(&alice), &[], None),
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        let again = initialize(&app, "t-alice").await;
+        let orphan = call(&app, "t-alice", &again, "commit", json!({ "tx_id": tx_id })).await;
+        assert_eq!(
+            orphan.status,
+            StatusCode::FORBIDDEN,
+            "tx died with its session"
+        );
+    }
+    #[tokio::test]
+    async fn per_agent_session_cap_evicts_the_oldest_and_aborts_its_transactions() {
+        let backend = seeded_mem_backend();
+        let open_txs = {
+            let backend = Arc::clone(&backend);
+            move || {
+                backend
+                    .state
+                    .lock()
+                    .unwrap()
+                    .0
+                    .commit_engine()
+                    .active_tx_count()
+            }
+        };
+        let app = app_with(backend);
+        let bob = initialize(&app, "t-bob").await;
+        let oldest = initialize(&app, "t-alice").await;
+        let begun = call(&app, "t-alice", &oldest, "begin_tx", json!({})).await;
+        assert_eq!(begun.tool()["ok"], json!(true));
+        assert_eq!(open_txs(), 1);
+        let mut newest = String::new();
+        for _ in 0..super::MAX_SESSIONS_PER_AGENT {
+            newest = initialize(&app, "t-alice").await;
+        }
+        // Alice's 65th session evicted her oldest one AND aborted the tx it still held.
+        let gone = call(&app, "t-alice", &oldest, "head", json!({})).await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
+        assert_eq!(
+            open_txs(),
+            0,
+            "evicted session's tx was aborted, not leaked"
+        );
+        let alive = call(&app, "t-alice", &newest, "head", json!({})).await;
+        assert_eq!(alive.status, StatusCode::OK);
+        // Other agents are untouched by alice's cap.
+        let other = call(&app, "t-bob", &bob, "head", json!({})).await;
+        assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    }
+
+    /// Backend answering `begin_tx` with tx 5, `commit` with an expired lease and
+    /// `write_symbol` with an overloaded compiler pool; counts `write_symbol` executions.
+    struct RefusingBackend {
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl McpBackend for RefusingBackend {
+        fn handle_jsonrpc(&self, _session_key: &str, msg: &Value) -> Option<Value> {
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let tool = msg.pointer("/params/name").and_then(Value::as_str);
+            Some(match tool {
+                Some("begin_tx") => {
+                    let text = json!({ "ok": true, "warnings": { "shown": [] },
+                                       "result": { "tx_id": 5 } })
+                    .to_string();
+                    json!({ "jsonrpc": "2.0", "id": id,
+                            "result": { "content": [{ "type": "text", "text": text }] } })
+                }
+                Some("commit") => json!({ "jsonrpc": "2.0", "id": id, "error": {
+                    "code": super::rpc_code::LEASE_EXPIRED, "message": "lease expired" } }),
+                Some("write_symbol") => {
+                    self.writes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({ "jsonrpc": "2.0", "id": id, "error": {
+                        "code": super::rpc_code::OVERLOADED, "message": "overloaded",
+                        "data": { "retry_after_secs": 3 } } })
+                }
+                _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_lease_expiry_and_overload_map_to_410_and_429() {
+        let backend = Arc::new(RefusingBackend {
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let app = app_with(backend.clone());
+        let alice = initialize(&app, "t-alice").await;
+        let begun = call(&app, "t-alice", &alice, "begin_tx", json!({})).await;
+        assert_eq!(begun.tool()["result"]["tx_id"], json!(5));
+
+        // Overloaded: 429 + Retry-After, and the Idempotency-Key is released for the retry.
+        let write = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "write_symbol",
+                        "arguments": { "tx_id": 5, "symbol_id": SYM, "body": "x" } } });
+        for attempt in 1..=2 {
+            let resp = app
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    Some("t-alice"),
+                    Some(&alice),
+                    &[(IDEMPOTENCY_HEADER, "retry-me")],
+                    Some(&write),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "3");
+            assert_eq!(
+                backend.writes.load(std::sync::atomic::Ordering::SeqCst),
+                attempt,
+                "a 429 is never replayed from the idempotency cache"
+            );
+        }
+
+        // Lease expired: 410, and the dead tx is no longer owned by the session.
+        let late = call(&app, "t-alice", &alice, "commit", json!({ "tx_id": 5 })).await;
+        assert_eq!(late.status, StatusCode::GONE, "{}", late.text);
+        assert_eq!(
+            late.json()["error"]["code"],
+            json!(super::rpc_code::LEASE_EXPIRED)
+        );
+        let after = call(&app, "t-alice", &alice, "commit", json!({ "tx_id": 5 })).await;
+        assert_eq!(after.status, StatusCode::FORBIDDEN, "{}", after.text);
+    }
+
+    #[tokio::test]
+    async fn production_state_verifies_real_bearer_tokens_and_fails_closed_on_repos() {
+        let state = crate::AppState::new(
+            crate::ServerConfig::default(),
+            Arc::new(crate::auth::TokenStore::new()),
+            Arc::new(crate::registry::RepoRegistry::new()),
+            Arc::new(crate::metrics::ServerMetrics::new()),
+        );
+        let minted = state
+            .auth
+            .mint_token("vm-1", Role::Commit, vec![REPO.to_string()])
+            .unwrap();
+        let app = crate::build_router(state);
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+
+        let forged = send(
+            &app,
+            request(
+                Method::POST,
+                Some("sace_tok_forged"),
+                None,
+                &[],
+                Some(&init),
+            ),
+        )
+        .await;
+        assert_eq!(forged.status, StatusCode::UNAUTHORIZED);
+        let real = send(
+            &app,
+            request(Method::POST, Some(&minted.token), None, &[], Some(&init)),
+        )
+        .await;
+        assert_eq!(
+            real.status,
+            StatusCode::NOT_FOUND,
+            "unregistered repo: {}",
+            real.text
+        );
+        assert!(real.session.is_none(), "no session for an unknown repo");
+    }
+    #[tokio::test]
+    async fn stage_batch_is_refused_for_read_and_stages_for_commit() {
+        let app = app();
+        let reader = initialize(&app, "t-reader").await;
+        let refused = call(
+            &app,
+            "t-reader",
+            &reader,
+            "stage_batch",
+            json!({ "tx_id": 1, "ops": [] }),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+        assert_eq!(refused.json()["error"]["code"], -32003);
+
+        let alice = initialize(&app, "t-alice").await;
+        let begin = call(&app, "t-alice", &alice, "begin_tx", json!({}))
+            .await
+            .tool();
+        let tx_id = begin["result"]["tx_id"].as_u64().unwrap();
+        let ops =
+            json!([{ "op": "write_symbol", "symbol_id": SYM, "body": "fn greet() { batch() }" }]);
+        let batch = call(
+            &app,
+            "t-alice",
+            &alice,
+            "stage_batch",
+            json!({ "tx_id": tx_id, "ops": ops }),
+        )
+        .await;
+        assert_eq!(batch.status, StatusCode::OK, "{}", batch.text);
+        let batch = batch.tool();
+        assert_eq!(batch["ok"], true, "{batch}");
+        assert_eq!(batch["result"]["op_count"], 1, "{batch}");
+        let committed = call(&app, "t-alice", &alice, "commit", json!({ "tx_id": tx_id }))
+            .await
+            .tool();
+        assert_eq!(committed["ok"], true, "{committed}");
+    }
+}
+
+#[cfg(test)]
+mod branch_role_tests {
+    //! RBAC of the prototype branch tools (issue #7).
+    use super::*;
+
+    #[test]
+    fn branch_tools_need_read_to_list_and_commit_to_create_or_delete() {
+        assert!(required_role("list_branches") == Role::Read);
+        assert!(required_role("create_branch") == Role::Commit);
+        assert!(required_role("delete_branch") == Role::Commit);
+        let names = |role: Role| -> Vec<String> {
+            tools_for_role(role)
+                .iter()
+                .filter_map(|t| {
+                    t.get("name")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect()
+        };
+        let read = names(Role::Read);
+        assert!(read.iter().any(|n| n == "list_branches"), "{read:?}");
+        assert!(
+            !read
+                .iter()
+                .any(|n| n == "create_branch" || n == "delete_branch"),
+            "{read:?}"
+        );
+        let commit = names(Role::Commit);
+        for tool in sace_mcp::branches::BRANCH_TOOLS {
+            assert!(
+                commit.iter().any(|n| n == tool),
+                "{tool} hidden from Commit: {commit:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage_batch_role_tests {
+    //! RBAC of `stage_batch` (issue #40): it stages, so it needs `Commit` like every staging tool.
+    use super::*;
+
+    #[test]
+    fn stage_batch_needs_commit_and_is_hidden_from_read() {
+        assert!(required_role("stage_batch") == Role::Commit);
+        for op in sace_mcp::stage_batch::STAGE_BATCH_OPS {
+            assert!(
+                required_role(op) == Role::Commit,
+                "{op} must need exactly Commit, as stage_batch does"
+            );
+        }
+        let visible = |role: Role| {
+            tools_for_role(role)
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("stage_batch"))
+        };
+        assert!(!visible(Role::Read), "stage_batch hidden from Read");
+        assert!(visible(Role::Commit), "stage_batch listed for Commit");
+        assert!(visible(Role::Admin), "stage_batch listed for Admin");
+    }
+}
