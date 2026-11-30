@@ -3,7 +3,11 @@
 //! * `POST` carries one JSON-RPC message (or a batch). `initialize` mints an `Mcp-Session-Id`
 //!   bound to the authenticated agent and repo; every later request must present it. Replies are
 //!   plain JSON (`Accept: application/json`) or one SSE `message` event per reply
-//!   (`Accept: text/event-stream` only).
+//!   (`Accept: text/event-stream` only). A single `tools/call` carrying
+//!   `params._meta.progressToken` from a client that accepts `text/event-stream` is answered as a
+//!   live SSE stream instead: `notifications/progress` every [`McpEnv::progress_interval`] while
+//!   the tool runs, then the reply (SSE-only clients without a token get `: keepalive` comments),
+//!   so long `commit` / `run_tests` calls never trip a client's inactivity timeout.
 //! * `GET` opens the session's server-initiated SSE notification stream (commits landing on the
 //!   repo, stale-contract warnings piggybacked on this session's tool calls).
 //! * `DELETE` terminates the session and aborts the transactions it still holds open.
@@ -29,9 +33,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::sync::broadcast;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
 /// Mount MCP Streamable HTTP routes (`POST`/`GET`/`DELETE /v1/repos/{repo}/mcp`).
 pub fn routes() -> Router<AppState> {
@@ -55,7 +60,17 @@ const MAX_SESSIONS: usize = 4096;
 
 /// Live sessions one agent may hold (across repos); its oldest is evicted beyond this, and
 /// every transaction the evicted session still held is aborted.
-pub const MAX_SESSIONS_PER_AGENT: usize = 64;
+/// Sized for swarms of 150+ concurrent agents sharing one Bearer token (well under
+/// `MAX_SESSIONS`).
+pub const MAX_SESSIONS_PER_AGENT: usize = 512;
+
+/// Default interval between `notifications/progress` (or `: keepalive`) events on a streamed
+/// `tools/call` reply (see [`McpEnv::progress_interval`]).
+pub const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Buffered SSE events of one streamed `tools/call` reply before ticks are dropped (a stalled
+/// reader never delays the call itself).
+const STREAM_BUFFER: usize = 16;
 
 /// Remembered `Idempotency-Key` outcomes (FIFO eviction).
 const MAX_IDEMPOTENCY_ENTRIES: usize = 4096;
@@ -139,6 +154,12 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 
     /// Record one executed `tools/call` (`response` = its `ToolResponse`, if any) for metrics.
     fn record_tool(&self, _tool: &str, _response: Option<&Value>, _elapsed_ms: u64) {}
+
+    /// Interval between `notifications/progress` (or `: keepalive`) events while a streamed
+    /// `tools/call` is still executing (default [`DEFAULT_PROGRESS_INTERVAL`]).
+    fn progress_interval(&self) -> Duration {
+        DEFAULT_PROGRESS_INTERVAL
+    }
 }
 
 /// Minimum role a tool needs. Read-only graph queries need `Read`; anything that stages, commits
@@ -872,29 +893,45 @@ fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, respon
     }
 }
 
-/// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
-async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Dispatch {
+/// A `tools/call` that passed every pre-execution check and holds its idempotency claim.
+struct PreparedCall {
+    tool: String,
+    args: Value,
+    fingerprint: String,
+    scope: Option<IdempotencyScope>,
+    /// The JSON-RPC message the backend executes.
+    msg: Value,
+    started_ms: u64,
+}
+
+/// `tools/call` pre-execution checks: params, RBAC, identity pinning, the idempotency claim and
+/// tx ownership. `Err` is the final answer (a refusal or an idempotent replay).
+fn prepare_tool_call<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    id: Value,
+    params: &Value,
+) -> Result<PreparedCall, Dispatch> {
     let Some(tool) = params.get("name").and_then(Value::as_str) else {
-        return Dispatch::Reply(rpc_error(
+        return Err(Dispatch::Reply(rpc_error(
             id,
             rpc_code::INVALID_PARAMS,
             "`tools/call` requires `params.name`",
-        ));
+        )));
     };
     let mut args = match params.get("arguments") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
         Some(_) => {
-            return Dispatch::Reply(rpc_error(
+            return Err(Dispatch::Reply(rpc_error(
                 id,
                 rpc_code::INVALID_PARAMS,
                 "`params.arguments` must be an object",
-            ));
+            )));
         }
     };
     let needed = required_role(tool);
     if ctx.claims.role < needed {
-        return Dispatch::Refused(
+        return Err(Dispatch::Refused(
             StatusCode::FORBIDDEN,
             rpc_error(
                 id,
@@ -904,7 +941,7 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Di
                     ctx.claims.agent_id, ctx.claims.role
                 ),
             ),
-        );
+        ));
     }
     if tool == "begin_tx" {
         // Never let a client author commits as someone else.
@@ -933,27 +970,27 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Di
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("id".to_string(), id);
                 }
-                return Dispatch::Reply(reply);
+                return Err(Dispatch::Reply(reply));
             }
             IdempotencyClaim::InFlight => {
-                return Dispatch::Refused(
+                return Err(Dispatch::Refused(
                     StatusCode::CONFLICT,
                     rpc_error(
                         id,
                         rpc_code::IDEMPOTENCY_CONFLICT,
                         "a request with this `Idempotency-Key` is still executing",
                     ),
-                );
+                ));
             }
             IdempotencyClaim::Mismatch => {
-                return Dispatch::Refused(
+                return Err(Dispatch::Refused(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     rpc_error(
                         id,
                         rpc_code::IDEMPOTENCY_CONFLICT,
                         "`Idempotency-Key` was already used for a different request",
                     ),
-                );
+                ));
             }
         }
     }
@@ -985,7 +1022,7 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Di
             if let Some(scope) = &scope {
                 ctx.table.abandon_idempotent(scope);
             }
-            return refusal;
+            return Err(refusal);
         }
     }
     let msg = json!({
@@ -994,22 +1031,46 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Di
         "method": "tools/call",
         "params": { "name": tool, "arguments": args },
     });
-    let started_ms = ctx.env.now_ms();
-    let Some(reply) = run_backend(ctx.backend.clone(), ctx.session_id.clone(), msg).await else {
+    Ok(PreparedCall {
+        tool: tool.to_string(),
+        args,
+        fingerprint,
+        scope,
+        msg,
+        started_ms: ctx.env.now_ms(),
+    })
+}
+
+/// Settle an executed `tools/call` (`reply` = `None` when the backend task failed): metrics,
+/// tx ownership, notifications, HTTP status mapping and the idempotency record.
+fn finish_tool_call<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    call: PreparedCall,
+    reply: Option<Value>,
+) -> Dispatch {
+    let PreparedCall {
+        tool,
+        args,
+        fingerprint,
+        scope,
+        msg,
+        started_ms,
+    } = call;
+    let Some(reply) = reply else {
         if let Some(scope) = &scope {
             ctx.table.abandon_idempotent(scope);
         }
         return Dispatch::Reply(rpc_error(
-            id,
+            msg.get("id").cloned().unwrap_or(Value::Null),
             rpc_code::INTERNAL_ERROR,
             format!("tool `{tool}` failed to execute"),
         ));
     };
     let elapsed_ms = ctx.env.now_ms().saturating_sub(started_ms);
     let response = tool_response(&reply);
-    ctx.env.record_tool(tool, response.as_ref(), elapsed_ms);
+    ctx.env.record_tool(&tool, response.as_ref(), elapsed_ms);
     if let Some(response) = &response {
-        after_tool_call(ctx, tool, &args, response);
+        after_tool_call(ctx, &tool, &args, response);
     }
     let refused = reply
         .get("error")
@@ -1038,6 +1099,21 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Di
         ctx.table.finish_idempotent(scope, &fingerprint, &reply);
     }
     Dispatch::Reply(reply)
+}
+
+/// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
+async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Dispatch {
+    let call = match prepare_tool_call(ctx, id, params) {
+        Ok(call) => call,
+        Err(answer) => return answer,
+    };
+    let reply = run_backend(
+        ctx.backend.clone(),
+        ctx.session_id.clone(),
+        call.msg.clone(),
+    )
+    .await;
+    finish_tool_call(ctx, call, reply)
 }
 
 /// Dispatch one inbound JSON-RPC message.
@@ -1167,11 +1243,34 @@ async fn post_mcp<E: McpEnv>(
         table,
         idempotency_key,
     };
+    if !batched
+        && let Some(single) = messages.first()
+        && let Some(mode) = stream_mode(&headers, format, single)
+    {
+        let session_id = ctx.session_id.clone();
+        let resp = stream_tool_call(ctx, single, mode, format);
+        return with_session_header(resp, &session_id);
+    }
+    let mut outcomes = Vec::with_capacity(messages.len());
+    for msg in &messages {
+        outcomes.push(dispatch(&ctx, msg).await);
+    }
+    dispatch_response(format, batched, outcomes, &ctx.session_id)
+}
+
+/// Frame the dispatch outcomes of one `POST` (in message order) as its HTTP response: `202`
+/// when nothing needs a reply; a single refused message lends its status (and `Retry-After`).
+fn dispatch_response(
+    format: ReplyFormat,
+    batched: bool,
+    outcomes: Vec<Dispatch>,
+    session_id: &str,
+) -> Response {
     let mut status = StatusCode::OK;
     let mut retry_after: Option<u64> = None;
     let mut replies = Vec::new();
-    for msg in &messages {
-        match dispatch(&ctx, msg).await {
+    for outcome in outcomes {
+        match outcome {
             Dispatch::NoReply => {}
             Dispatch::Reply(reply) => replies.push(reply),
             Dispatch::Refused(refused, reply) => {
@@ -1204,7 +1303,7 @@ async fn post_mcp<E: McpEnv>(
             }
         }
     };
-    let mut resp = with_session_header(resp, &ctx.session_id);
+    let mut resp = with_session_header(resp, session_id);
     if status == StatusCode::TOO_MANY_REQUESTS
         && let Some(secs) = retry_after
         && let Ok(value) = HeaderValue::from_str(&secs.to_string())
@@ -1212,6 +1311,109 @@ async fn post_mcp<E: McpEnv>(
         resp.headers_mut().insert(RETRY_AFTER, value);
     }
     resp
+}
+
+/// What a streamed `tools/call` reply emits while the call is still executing.
+#[derive(Debug, Clone, PartialEq)]
+enum StreamMode {
+    /// MCP `notifications/progress` echoing the request's `params._meta.progressToken`.
+    Progress(Value),
+    /// SSE `: keepalive` comments (an SSE-only client that sent no progress token).
+    KeepAlive,
+}
+
+/// Whether a single-message `POST` gets a streamed SSE reply: a `tools/call` request whose
+/// client accepts `text/event-stream` and either sent a `params._meta.progressToken` (string or
+/// number) or accepts ONLY `text/event-stream`. Everything else keeps the buffered reply.
+fn stream_mode(headers: &HeaderMap, format: ReplyFormat, msg: &Value) -> Option<StreamMode> {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") || msg.get("id").is_none() {
+        return None;
+    }
+    if !accept_list(headers).contains("text/event-stream") {
+        return None;
+    }
+    match msg.pointer("/params/_meta/progressToken") {
+        Some(token @ (Value::String(_) | Value::Number(_))) => {
+            Some(StreamMode::Progress(token.clone()))
+        }
+        _ if format == ReplyFormat::EventStream => Some(StreamMode::KeepAlive),
+        _ => None,
+    }
+}
+
+/// MCP `notifications/progress` for a call that is still executing.
+fn progress_notification(token: &Value, progress: u64, tool: &str, elapsed: Duration) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": progress,
+            "message": format!("{tool} running ({}s)", elapsed.as_secs()),
+        },
+    })
+}
+
+/// Answer one `tools/call` as an SSE stream: pre-execution refusals and idempotent replays are
+/// answered as usual (with their HTTP status); otherwise the response is `200 text/event-stream`
+/// carrying a progress event (or keepalive comment) every [`McpEnv::progress_interval`] while the
+/// backend executes, then the final JSON-RPC reply, after which the stream closes.
+///
+/// Execution and its bookkeeping (idempotency record, tx ownership, notifications, metrics) run
+/// on a detached task that owns the call: a client that disconnects mid-call never leaves its
+/// `Idempotency-Key` in flight, and a stalled reader only drops ticks.
+fn stream_tool_call<E: McpEnv>(
+    ctx: CallCtx<E>,
+    msg: &Value,
+    mode: StreamMode,
+    format: ReplyFormat,
+) -> Response {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    let call = match prepare_tool_call(&ctx, id, &params) {
+        Ok(call) => call,
+        Err(answer) => return dispatch_response(format, false, vec![answer], &ctx.session_id),
+    };
+    let interval = ctx.env.progress_interval().max(Duration::from_millis(1));
+    let (events, rx) = mpsc::channel::<Event>(STREAM_BUFFER);
+    tokio::spawn(async move {
+        let backend = ctx.backend.clone();
+        let session_id = ctx.session_id.clone();
+        let backend_msg = call.msg.clone();
+        let mut execution =
+            tokio::task::spawn_blocking(move || backend.handle_jsonrpc(&session_id, &backend_msg));
+        let started = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval_at(started + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks: u64 = 0;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                joined = &mut execution => break joined.ok().flatten(),
+                _ = ticker.tick() => {
+                    ticks += 1;
+                    let event = match &mode {
+                        StreamMode::Progress(token) => sse_event(&progress_notification(
+                            token,
+                            ticks,
+                            &call.tool,
+                            started.elapsed(),
+                        )),
+                        StreamMode::KeepAlive => Event::default().comment("keepalive"),
+                    };
+                    // Full (stalled reader) or closed (client gone): drop the tick, keep going.
+                    let _ = events.try_send(event);
+                }
+            }
+        };
+        let answer = match finish_tool_call(&ctx, call, reply) {
+            Dispatch::Reply(reply) | Dispatch::Refused(_, reply) => reply,
+            Dispatch::NoReply => return,
+        };
+        let _ = events.send(sse_event(&answer)).await;
+    });
+    let stream = ReceiverStream::new(rx).map(Ok::<Event, Infallible>);
+    (StatusCode::OK, Sse::new(stream)).into_response()
 }
 
 /// Abort every `(repo_id, tx_id)` an evicted session still held (best effort: an unreachable
@@ -1452,6 +1654,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tower::ServiceExt;
 
     const REPO: &str = "demo";
@@ -1560,6 +1763,7 @@ mod tests {
     struct TestEnv {
         tokens: Arc<BTreeMap<String, AgentClaims>>,
         backend: Arc<dyn McpBackend>,
+        progress_interval: Duration,
     }
 
     impl McpEnv for TestEnv {
@@ -1568,6 +1772,9 @@ mod tests {
         }
         fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
             (repo_id == REPO).then(|| self.backend.clone())
+        }
+        fn progress_interval(&self) -> Duration {
+            self.progress_interval
         }
     }
 
@@ -1585,6 +1792,10 @@ mod tests {
     }
 
     fn app_with(backend: Arc<dyn McpBackend>) -> Router {
+        app_with_interval(backend, super::DEFAULT_PROGRESS_INTERVAL)
+    }
+
+    fn app_with_interval(backend: Arc<dyn McpBackend>, progress_interval: Duration) -> Router {
         let tokens = BTreeMap::from([
             (
                 "t-alice".to_string(),
@@ -1603,6 +1814,7 @@ mod tests {
         router::<TestEnv>().with_state(TestEnv {
             tokens: Arc::new(tokens),
             backend,
+            progress_interval,
         })
     }
 
@@ -2100,7 +2312,8 @@ mod tests {
         for _ in 0..super::MAX_SESSIONS_PER_AGENT {
             newest = initialize(&app, "t-alice").await;
         }
-        // Alice's 65th session evicted her oldest one AND aborted the tx it still held.
+        // Alice's (MAX_SESSIONS_PER_AGENT + 1)th session evicted her oldest one AND aborted the
+        // tx it still held.
         let gone = call(&app, "t-alice", &oldest, "head", json!({})).await;
         assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
         assert_eq!(
@@ -2113,6 +2326,331 @@ mod tests {
         // Other agents are untouched by alice's cap.
         let other = call(&app, "t-bob", &bob, "head", json!({})).await;
         assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    }
+
+    #[tokio::test]
+    async fn a_swarm_of_150_sessions_for_one_agent_keeps_the_first_alive() {
+        let app = app();
+        let first = initialize(&app, "t-alice").await;
+        let mut sessions = vec![first.clone()];
+        for _ in 1..150 {
+            sessions.push(initialize(&app, "t-alice").await);
+        }
+        let first_call = call(&app, "t-alice", &first, "head", json!({})).await;
+        assert_eq!(first_call.status, StatusCode::OK, "{}", first_call.text);
+        for session in &sessions {
+            let alive = rpc(&app, "t-alice", session, "ping", json!({})).await;
+            assert_eq!(alive.status, StatusCode::OK, "{}", alive.text);
+        }
+    }
+
+    /// Wraps [`MemBackend`]: `run_tests` sleeps `delay` and then answers; `done` flips when it
+    /// returns and `runs` counts its executions.
+    struct SlowBackend {
+        inner: Arc<MemBackend>,
+        delay: Duration,
+        done: std::sync::atomic::AtomicBool,
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl McpBackend for SlowBackend {
+        fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
+            if msg.pointer("/params/name").and_then(Value::as_str) != Some("run_tests") {
+                return self.inner.handle_jsonrpc(session_key, msg);
+            }
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            let text = json!({ "ok": true, "warnings": { "shown": [] },
+                               "result": { "passed": true } })
+            .to_string();
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(json!({ "jsonrpc": "2.0", "id": msg["id"],
+                         "result": { "content": [{ "type": "text", "text": text }] } }))
+        }
+    }
+
+    fn slow_backend(delay_ms: u64) -> Arc<SlowBackend> {
+        Arc::new(SlowBackend {
+            inner: seeded_mem_backend(),
+            delay: Duration::from_millis(delay_ms),
+            done: std::sync::atomic::AtomicBool::new(false),
+            runs: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn run_tests_call(id: u64, meta: Option<Value>) -> Value {
+        let mut params = json!({ "name": "run_tests", "arguments": { "command": "cargo test" } });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params })
+    }
+
+    /// `data:` payloads of every SSE event in `text` (comments and other fields skipped).
+    fn sse_messages(text: &str) -> Vec<Value> {
+        text.split("\n\n")
+            .filter_map(|event| {
+                let data: Vec<&str> = event
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect();
+                (!data.is_empty()).then(|| serde_json::from_str(&data.join("\n")).unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn progress_token_streams_progress_notifications_before_the_final_reply() {
+        let backend = slow_backend(350);
+        let app = app_with_interval(backend.clone(), Duration::from_millis(50));
+        let alice = initialize(&app, "t-alice").await;
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[
+                    ("accept", "application/json, text/event-stream"),
+                    (IDEMPOTENCY_HEADER, "stream-key-1"),
+                ],
+                Some(&run_tests_call(
+                    11,
+                    Some(json!({ "progressToken": "tok-run" })),
+                )),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        assert_eq!(resp.headers()[SESSION_HEADER].to_str().unwrap(), alice);
+        let mut body = resp.into_body();
+        // The first progress event arrives while the backend is still executing.
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(
+            !backend.done.load(std::sync::atomic::Ordering::SeqCst),
+            "progress must stream while the call runs"
+        );
+        let remaining = body.collect().await.unwrap().to_bytes();
+        let text = format!(
+            "{}{}",
+            String::from_utf8(first.to_vec()).unwrap(),
+            String::from_utf8(remaining.to_vec()).unwrap()
+        );
+        let messages = sse_messages(&text);
+        let (last, progress) = messages.split_last().unwrap();
+        assert!(progress.len() >= 2, "{text}");
+        let mut previous = 0;
+        for note in progress {
+            assert_eq!(note["method"], "notifications/progress", "{text}");
+            assert_eq!(note["params"]["progressToken"], json!("tok-run"));
+            let value = note["params"]["progress"].as_u64().unwrap();
+            assert!(value > previous, "progress must increase: {text}");
+            previous = value;
+            assert!(
+                note["params"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("run_tests running (")
+            );
+        }
+        assert_eq!(last["id"], 11);
+        let tool: Value =
+            serde_json::from_str(last["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tool["result"]["passed"], true);
+
+        // The streamed call recorded its Idempotency-Key: a retry replays without re-running.
+        let replay = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "stream-key-1")],
+                Some(&run_tests_call(12, None)),
+            ),
+        )
+        .await;
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+        assert_eq!(replay.json()["id"], 12);
+        assert_eq!(replay.tool()["result"]["passed"], true);
+        assert_eq!(backend.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn numeric_progress_tokens_echo_with_their_type() {
+        let app = app_with_interval(slow_backend(200), Duration::from_millis(40));
+        let alice = initialize(&app, "t-alice").await;
+        let reply = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[("accept", "application/json, text/event-stream")],
+                Some(&run_tests_call(3, Some(json!({ "progressToken": 42 })))),
+            ),
+        )
+        .await;
+        assert!(reply.content_type.starts_with("text/event-stream"));
+        let messages = sse_messages(&reply.text);
+        assert!(messages.len() >= 2, "{}", reply.text);
+        assert_eq!(messages[0]["params"]["progressToken"], json!(42));
+        assert_eq!(messages.last().unwrap()["id"], 3);
+    }
+
+    #[tokio::test]
+    async fn calls_without_a_progress_token_keep_the_plain_json_reply() {
+        let backend = slow_backend(150);
+        let app = app_with_interval(backend.clone(), Duration::from_millis(20));
+        let alice = initialize(&app, "t-alice").await;
+        for meta in [
+            None,
+            Some(json!({})),
+            Some(json!({ "progressToken": null })),
+        ] {
+            let reply = send(
+                &app,
+                request(
+                    Method::POST,
+                    Some("t-alice"),
+                    Some(&alice),
+                    &[("accept", "application/json, text/event-stream")],
+                    Some(&run_tests_call(4, meta)),
+                ),
+            )
+            .await;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert!(
+                reply.content_type.starts_with("application/json"),
+                "{}",
+                reply.content_type
+            );
+            assert_eq!(reply.json()["id"], 4);
+            assert_eq!(reply.tool()["result"]["passed"], true);
+        }
+        // A progress token without SSE in `Accept` cannot stream either.
+        let json_only = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[("accept", "application/json")],
+                Some(&run_tests_call(5, Some(json!({ "progressToken": "t" })))),
+            ),
+        )
+        .await;
+        assert!(json_only.content_type.starts_with("application/json"));
+        assert_eq!(json_only.json()["id"], 5);
+    }
+
+    #[tokio::test]
+    async fn sse_only_clients_get_keepalive_comments_then_the_reply() {
+        let app = app_with_interval(slow_backend(200), Duration::from_millis(40));
+        let alice = initialize(&app, "t-alice").await;
+        let reply = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[("accept", "text/event-stream")],
+                Some(&run_tests_call(6, None)),
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.content_type.starts_with("text/event-stream"));
+        assert!(reply.text.contains(": keepalive\n\n"), "{}", reply.text);
+        assert!(!reply.text.contains("notifications/progress"));
+        let messages = sse_messages(&reply.text);
+        assert_eq!(messages.len(), 1, "{}", reply.text);
+        assert_eq!(messages[0]["id"], 6);
+    }
+
+    #[tokio::test]
+    async fn streamed_calls_refused_before_execution_keep_their_http_status() {
+        let backend = slow_backend(100);
+        let app = app_with_interval(backend.clone(), Duration::from_millis(20));
+        let reader = initialize(&app, "t-reader").await;
+        let refused = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-reader"),
+                Some(&reader),
+                &[("accept", "application/json, text/event-stream")],
+                Some(&run_tests_call(8, Some(json!({ "progressToken": "p" })))),
+            ),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+        assert!(refused.content_type.starts_with("application/json"));
+        assert_eq!(refused.json()["error"]["code"], super::rpc_code::FORBIDDEN);
+        assert_eq!(refused.session.as_deref(), Some(reader.as_str()));
+        assert_eq!(backend.runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_dropping_the_stream_still_settles_its_idempotency_key() {
+        let backend = slow_backend(150);
+        let app = app_with_interval(backend.clone(), Duration::from_millis(20));
+        let alice = initialize(&app, "t-alice").await;
+        let headers = [
+            ("accept", "application/json, text/event-stream"),
+            (IDEMPOTENCY_HEADER, "dropped-key"),
+        ];
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &headers,
+                Some(&run_tests_call(9, Some(json!({ "progressToken": "gone" })))),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(resp);
+        // The detached task settles the key once the backend returns: until then a retry is
+        // told the key is still in flight (409); afterwards it replays the recorded reply.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let replay = loop {
+            let replay = send(
+                &app,
+                request(
+                    Method::POST,
+                    Some("t-alice"),
+                    Some(&alice),
+                    &[(IDEMPOTENCY_HEADER, "dropped-key")],
+                    Some(&run_tests_call(10, None)),
+                ),
+            )
+            .await;
+            if replay.status != StatusCode::CONFLICT {
+                break replay;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "key never settled: {}",
+                replay.text
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+        assert_eq!(replay.tool()["result"]["passed"], true);
+        assert_eq!(
+            backend.runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "replayed, not re-run"
+        );
     }
 
     /// Backend answering `begin_tx` with tx 5, `commit` with an expired lease and
