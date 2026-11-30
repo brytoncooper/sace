@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
+import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
 import type { Container, Contract, DepOrderEntry, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion } from "./protocol.js";
 import type { ExportTarget, ImportBinding, ImportExtStyle, ModuleExports, ReexportDecl, WorkspaceConfig } from "./workspace.js";
 
@@ -783,7 +783,7 @@ function isDefaultExportSymbol(snapshot: Snapshot, target: SymbolVersion): boole
 let lastImportUsedSyntacticContracts = false;
 
 let configuredRepoRoot: string | null = process.env["SACE_REPO_ROOT"]
-  ? path.resolve(process.env["SACE_REPO_ROOT"])
+  ? resolveRepoRoot(process.env["SACE_REPO_ROOT"])
   : null;
 
 function streamingThreshold(): number {
@@ -1041,7 +1041,7 @@ function reexportEdges(
 }
 
 export function importRepo(repoRoot: string): Snapshot {
-  const absRoot = path.resolve(repoRoot);
+  const absRoot = resolveRepoRoot(repoRoot);
   configuredRepoRoot = absRoot;
   resetWorkspaceConfig(absRoot);
   const files = collectTsFiles(absRoot);
@@ -1056,7 +1056,7 @@ export function importRepo(repoRoot: string): Snapshot {
 }
 
 export function importFiles(repoRoot: string, relPaths: string[]): Snapshot {
-  const absRoot = path.resolve(repoRoot);
+  const absRoot = resolveRepoRoot(repoRoot);
   refreshRepoConfigIfChanged(absRoot);
   const wanted = new Set<string>();
   for (const rel of relPaths) {
@@ -2331,7 +2331,7 @@ function readRawTsconfigChain(configPath: string, visited = new Set<string>(), w
 
 function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, watch?: ConfigWatch): DiscoveredRepoEnv | null {
   if (!repoRoot || !fs.existsSync(repoRoot)) return null;
-  const absRepo = fs.realpathSync(path.resolve(repoRoot));
+  const absRepo = fs.realpathSync(resolveRepoRoot(repoRoot));
   const homeDir = fs.realpathSync(os.homedir());
   const tmpDir = fs.realpathSync(os.tmpdir());
 
@@ -2909,10 +2909,24 @@ function validateViaTsgoApi(st: TsgoOverlayState): Diagnostic[] {
   return diagnostics;
 }
 
+/**
+ * The command that runs the `node_modules/.bin/tsgo` wrapper `bin` with `args`. On Windows that
+ * wrapper is a POSIX sh script (beside a `.cmd` shim Node refuses to spawn without a shell), so
+ * the package's JS entry runs under this Node instead.
+ */
+export function tsgoInvocation(bin: string, args: string[], platform: NodeJS.Platform = process.platform): [string, string[]] {
+  if (platform === "win32") {
+    const entry = path.resolve(path.dirname(bin), "../@typescript/native-preview/bin/tsgo");
+    if (fs.existsSync(entry)) return [process.execPath, [entry, ...args]];
+  }
+  return [bin, args];
+}
+
 function validateViaTsgoCli(st: TsgoOverlayState, tsgoBin: string): Diagnostic[] {
   let output = "";
   try {
-    execFileSync(tsgoBin, ["--noEmit", "--pretty", "false", "-p", st.cfgPath], {
+    const [file, args] = tsgoInvocation(tsgoBin, ["--noEmit", "--pretty", "false", "-p", st.cfgPath]);
+    execFileSync(file, args, {
       cwd: st.wsDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],

@@ -90,6 +90,20 @@ export function toPosix(p: string): string {
   return p.split(path.sep).join("/");
 }
 
+/**
+ * `p` resolved to an absolute path, minus a Windows verbatim prefix (`\\?\C:\x` -> `C:\x`,
+ * `\\?\UNC\srv\share` -> `\\srv\share`). Rust's `fs::canonicalize` produces verbatim paths and
+ * hosts pass them as `repo_root`, but Node's `fs.realpathSync` throws on them
+ * (`EISDIR: illegal operation on a directory, lstat 'C:'`).
+ */
+export function resolveRepoRoot(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return path.posix.resolve(p);
+  const unc = /^\\\\\?\\UNC\\(.+)$/i.exec(p);
+  const drive = /^\\\\\?\\([A-Za-z]:\\.*)$/.exec(p);
+  const plain = unc ? `\\\\${unc[1]}` : drive ? drive[1] : p;
+  return path.win32.resolve(plain);
+}
+
 function extraExcludes(): Set<string> {
   return new Set(
     (process.env["SACE_EXCLUDE"] ?? "")
