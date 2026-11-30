@@ -127,7 +127,7 @@ class GitignoreTest(unittest.TestCase):
             }.items():
                 p = root / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(text)
+                p.write_text(text, encoding="utf-8")
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             rels = lambda: [p.relative_to(root).as_posix() for p in adapter.collect_py_files(root)]  # noqa: E731
             self.assertEqual(rels(), ["pkg/__init__.py", "pkg/app.py"])
@@ -183,7 +183,7 @@ class ImportOrderDocAndIdTest(unittest.TestCase):
         for rel, text in files.items():
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+            p.write_text(text, encoding="utf-8")
         self.snap = adapter.import_repo(str(self.root))
 
     def by_name(self, path: str) -> dict:
@@ -219,7 +219,7 @@ class ImportOrderDocAndIdTest(unittest.TestCase):
         for c in self.snap["containers"].values():
             for rel, text in adapter.project_container(self.snap, c["container_id"])["files"].items():
                 (out / rel).parent.mkdir(parents=True, exist_ok=True)
-                (out / rel).write_text(text)
+                (out / rel).write_text(text, encoding="utf-8")
         run = subprocess.run([sys.executable, "-I", str(out / "tests/test_frame.py")], capture_output=True, text=True)
         self.assertEqual((run.returncode, run.stdout.strip()), (0, "6"), run.stderr)
 

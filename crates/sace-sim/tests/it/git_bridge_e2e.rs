@@ -49,12 +49,6 @@ fn spawn_tsgo(repo_root: &Path) -> StdioAdapter {
     .expect("spawn tsgo adapter sidecar")
 }
 
-fn tsgo_bin() -> PathBuf {
-    let bin = workspace_root().join("adapters/ts/node_modules/.bin/tsgo");
-    assert!(bin.exists(), "missing tsgo binary at {}", bin.display());
-    bin
-}
-
 /// Run git hermetically (no global hooks, no signing, fixed identity).
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -75,7 +69,12 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_gitbridge_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(&dir).unwrap()
+    let canon = fs::canonicalize(&dir).unwrap();
+    // Windows: drop the verbatim `\\?\` prefix, which Node tools (`tsgo -p`) cannot read.
+    match canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if cfg!(windows) => PathBuf::from(plain),
+        _ => canon,
+    }
 }
 
 fn write(dir: &Path, rel: &str, text: &str) {
@@ -293,7 +292,7 @@ fn surgical_export_git_touches_only_the_modified_file() {
     assert_eq!(live_body_hashes(&oracle), live_body_hashes(&head));
 
     // The exported tree still typechecks with the real tsgo CLI.
-    let st = Command::new(tsgo_bin())
+    let st = crate::tsgo_command()
         .arg("-p")
         .arg(repo.join("tsconfig.json"))
         .status()
@@ -511,7 +510,7 @@ fn slice_pr_splits_feature_into_two_stacked_typechecking_slices() {
             ],
         );
         assert!(!tracked_text_has_banner(&wt), "{branch}: no SACE banner");
-        let out = Command::new(tsgo_bin())
+        let out = crate::tsgo_command()
             .arg("-p")
             .arg(wt.join("tsconfig.json"))
             .output()

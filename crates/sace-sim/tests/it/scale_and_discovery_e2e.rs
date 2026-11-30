@@ -156,7 +156,11 @@ fn small_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         ents.sort_by_key(fs::DirEntry::file_name);
         for e in ents {
             let p = e.path();
-            let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let meta = fs::symlink_metadata(&p).unwrap();
             if meta.file_type().is_symlink() {
                 out.insert(
@@ -171,11 +175,15 @@ fn small_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
                 walk(root, &p, out);
             } else if meta.len() > 1024 * 1024 {
                 // Big (possibly sparse) blobs: identity by size + mtime + inode, not content.
-                use std::os::unix::fs::MetadataExt as _;
-                out.insert(
-                    rel,
-                    format!("{}:{}:{}", meta.len(), meta.mtime_nsec(), meta.ino()).into_bytes(),
-                );
+                #[cfg(unix)]
+                let identity = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    format!("{}:{}:{}", meta.len(), meta.mtime_nsec(), meta.ino())
+                };
+                // Windows exposes no stable file index on stable Rust: size + last-write time.
+                #[cfg(not(unix))]
+                let identity = format!("{}:{:?}", meta.len(), meta.modified().unwrap());
+                out.insert(rel, identity.into_bytes());
             } else {
                 out.insert(rel, fs::read(&p).unwrap());
             }
@@ -670,11 +678,10 @@ fn sparse_overlay_delta_mode_keeps_node_module_resolution_inside_the_workspace()
             ("docs/readme.md", "# docs\n"),
         ],
     );
-    std::os::unix::fs::symlink(
+    crate::symlink(
         workspace_root().join("adapters/ts/node_modules"),
         repo.join("node_modules"),
-    )
-    .unwrap();
+    );
     let digest0 = small_tree(&repo);
     let ts = ts_adapter(&repo);
     let root = ts.import_repo(repo.to_str().unwrap()).unwrap();
@@ -872,7 +879,7 @@ fn copy_dir(src: &Path, dst: &Path) {
         let to = dst.join(e.file_name());
         let meta = fs::symlink_metadata(&p).unwrap();
         if meta.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&p).unwrap(), &to).unwrap();
+            crate::symlink(fs::read_link(&p).unwrap(), &to);
         } else if meta.is_dir() {
             if e.file_name() != "target" {
                 copy_dir(&p, &to);
@@ -915,18 +922,18 @@ fn rename_symbol_refactors_definition_and_all_callers_atomically() {
             ),
         ],
     );
-    std::os::unix::fs::symlink(
+    crate::symlink(
         workspace_root().join("adapters/ts/node_modules"),
         repo.join("node_modules"),
-    )
-    .unwrap();
+    );
     let ts = ts_adapter(&repo);
     let tsgo = workspace_root().join("adapters/ts/node_modules/.bin/tsgo");
     let node_test = vec![
         "-c".to_string(),
         format!(
-            "{} --noEmit -p . && node --import ./ts-resolve.mjs --test test/money.test.ts",
-            tsgo.display()
+            "'{}' --noEmit -p . && node --import ./ts-resolve.mjs --test test/money.test.ts",
+            // Quoted, `/`-separated: the checkout path may hold spaces, and Windows `sh` eats `\`.
+            tsgo.display().to_string().replace('\\', "/")
         ),
     ];
     rename_case(
@@ -2151,7 +2158,7 @@ fn sparse_overlay_build_outputs_never_reach_repo_root() {
         ],
     );
     // A build-output dir that is itself a symlink out of the package.
-    std::os::unix::fs::symlink("../shared_build", repo.join("pkg1/build")).unwrap();
+    crate::symlink("../shared_build", repo.join("pkg1/build"));
     let digest0 = small_tree(&repo);
     let repo_str = repo.to_string_lossy().to_string();
 

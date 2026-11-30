@@ -796,6 +796,8 @@ mod tests {
         assert_eq!(parse_proc_stat_cpu_micros("4242 (x) S 1 2"), None);
     }
 
+    // `sample_process` reads procfs or `ps`, so it has no source on Windows.
+    #[cfg(unix)]
     #[test]
     fn live_process_rss_and_cpu_are_exported_and_refreshes_are_time_gated() {
         let metrics = ServerMetrics::new();

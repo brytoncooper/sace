@@ -64,7 +64,11 @@ pub(crate) fn tree_digest(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         ents.sort_by_key(fs::DirEntry::file_name);
         for e in ents {
             let p = e.path();
-            let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             let meta = fs::symlink_metadata(&p).unwrap();
             if meta.file_type().is_symlink() {
                 out.insert(
@@ -96,7 +100,7 @@ fn copy_tree(src: &Path, dst: &Path) {
         let to = dst.join(e.file_name());
         let meta = fs::symlink_metadata(&p).unwrap();
         if meta.file_type().is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&p).unwrap(), &to).unwrap();
+            crate::symlink(fs::read_link(&p).unwrap(), &to);
         } else if meta.is_dir() {
             copy_tree(&p, &to);
         } else {
@@ -127,7 +131,8 @@ pub(crate) fn ts_adapter(repo: &Path) -> StdioAdapter {
 
 fn py_adapter() -> StdioAdapter {
     let script = workspace_root().join("adapters/py/sace_adapter_py.py");
-    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let python =
+        std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().to_string());
     StdioAdapter::spawn(
         "python",
         SoundnessMode::DynamicPartial,
@@ -809,7 +814,7 @@ fn materialize(case: &LangCase) -> PathBuf {
     let files: Vec<(&str, &str)> = case.fixture.iter().map(|(p, t)| (*p, t.as_str())).collect();
     write_files(&repo, &files);
     for (rel, target) in &case.links {
-        std::os::unix::fs::symlink(target, repo.join(rel)).unwrap();
+        crate::symlink(target, repo.join(rel));
     }
     repo
 }
@@ -1274,6 +1279,9 @@ fn mock_root() -> Snapshot {
     Snapshot::from_maps(syms, ctrs)
 }
 
+// POSIX `echo` / `sh` / `sleep` semantics (Git for Windows' `echo.exe` expands `*` itself);
+// the Windows process-tree kill is covered by `sace-mcp`'s `windows_kill_tests`.
+#[cfg(unix)]
 #[test]
 fn run_tests_timeout_truncation_no_shell_scaffolding_and_cleanup() {
     let repo = unique_tmp("bounds_repo");

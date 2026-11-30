@@ -787,7 +787,10 @@ function runSidecar(
 }
 
 for (const mode of ["stdin EOF", "SIGTERM"] as const) {
-  test(`sidecar removes its sace-tsgo-* overlay dir on ${mode}`, async () => {
+  // Windows has no catchable SIGTERM: `kill("SIGTERM")` terminates the process outright, so no
+  // handler can clean up there. The stdin-EOF case still runs on every platform.
+  const skip = mode === "SIGTERM" && process.platform === "win32" ? "no catchable SIGTERM on Windows" : false;
+  test(`sidecar removes its sace-tsgo-* overlay dir on ${mode}`, { skip }, async () => {
     const root = scratch("leak-repo");
     writeTree(root, { "src/a.ts": "export function a(): number {\n  return 1;\n}\n" });
     const tmpDir = scratch("leak-tmp");

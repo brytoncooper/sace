@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // Harness
@@ -60,12 +59,6 @@ fn spawn_tsgo_adapter() -> StdioAdapter {
         &["SACE_TS_ENGINE=tsgo", "node", script.to_str().unwrap()],
     )
     .expect("spawn tsgo adapter sidecar")
-}
-
-fn tsgo_binary() -> PathBuf {
-    let bin = workspace_root().join("adapters/ts/node_modules/.bin/tsgo");
-    assert!(bin.exists(), "missing tsgo binary at {}", bin.display());
-    bin
 }
 
 /// One persistent `SQLite` WAL store + one MCP server + one real `tsgo` adapter, shared by many
@@ -275,7 +268,7 @@ fn tsgo_compile_dir(dir: &Path) -> (bool, String) {
         .unwrap(),
     )
     .unwrap();
-    let out = Command::new(tsgo_binary())
+    let out = crate::tsgo_command()
         .args(["--noEmit", "--pretty", "false", "-p", "tsconfig.json"])
         .current_dir(dir)
         .output()

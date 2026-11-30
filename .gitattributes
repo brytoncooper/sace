@@ -1,0 +1,4 @@
+# Check text files out with LF on every platform. rustfmt enforces `newline_style = "Unix"`,
+# and tests compare source text and fixtures byte for byte, so a CRLF checkout (Git for
+# Windows' default `core.autocrlf=true`) fails `cargo fmt --check` and those tests.
+* text=auto eol=lf

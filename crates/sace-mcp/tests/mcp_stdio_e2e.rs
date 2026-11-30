@@ -332,7 +332,7 @@ fn polyglot_sace_mcp_binary_with_repeated_adapter_flags() {
     let py = format!(
         "python={}",
         json!([
-            "python3",
+            if cfg!(windows) { "python" } else { "python3" },
             "-B",
             root.join("adapters/py/sace_adapter_py.py")
                 .to_str()

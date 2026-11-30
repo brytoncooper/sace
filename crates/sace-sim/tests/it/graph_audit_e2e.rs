@@ -527,7 +527,8 @@ const TEST_DYN_PY: &str = "import handlers\n\n\ndef test_dynamic_dispatch():\n  
 
 #[test]
 fn python_run_tests_records_a_getattr_runtime_edge() {
-    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let python =
+        std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().to_string());
     let script = workspace_root().join("adapters/py/sace_adapter_py.py");
     let adapter = StdioAdapter::spawn(
         "python",
