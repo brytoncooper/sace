@@ -85,13 +85,44 @@ pub fn read_frame<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
+/// RFC 8089 `file:` URI of `p`, percent-encoded. On Windows a drive path becomes
+/// `file:///C:/...` and a UNC path `file://server/share/...`, after any verbatim `\\?\` prefix
+/// is dropped, because rust-analyzer matches documents by these exact URIs.
 pub fn path_to_uri(p: &Path) -> String {
+    path_text_to_uri(&p.to_string_lossy(), cfg!(windows))
+}
+
+/// [`path_to_uri`] over the path's text; `windows` selects Windows path syntax.
+fn path_text_to_uri(text: &str, windows: bool) -> String {
     let mut out = String::from("file://");
-    for b in p.to_string_lossy().bytes() {
+    let mut path = text.to_string();
+    let mut drive = false;
+    if windows {
+        let plain = match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest
+                .strip_prefix(r"UNC\")
+                .map_or_else(|| rest.to_string(), |unc| format!(r"\\{unc}")),
+            None => text.to_string(),
+        };
+        path = plain.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//") {
+            // The UNC server is the URI authority: `file://server/share/...`.
+            path = unc.to_string();
+        } else {
+            let b = path.as_bytes();
+            drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            if drive {
+                path.insert(0, '/');
+            }
+        }
+    }
+    for (i, b) in path.bytes().enumerate() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 out.push(char::from(b));
             }
+            // The drive colon of `/C:/...` stays literal.
+            b':' if drive && i == 2 => out.push(':'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -804,8 +835,17 @@ impl Drop for RaDaemon {
     }
 }
 
-/// Resident set size of `pid` in KiB.
+/// Resident set size of `pid` in KiB (on Windows its working set, from `tasklist`).
 pub fn rss_kib(pid: u32) -> Option<u64> {
+    if cfg!(windows) {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        return tasklist_mem_kib(&String::from_utf8_lossy(&out.stdout));
+    }
     if cfg!(target_os = "linux")
         && let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/status"))
     {
@@ -821,6 +861,20 @@ pub fn rss_kib(pid: u32) -> Option<u64> {
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The `Mem Usage` column (KiB) of a `tasklist /FO CSV /NH` row such as
+/// `"rust-analyzer.exe","4242","Console","1","17,896 K"`. Only its digits are kept, because the
+/// thousands separator depends on the locale. `None` when no process matched (an `INFO:` line).
+fn tasklist_mem_kib(csv: &str) -> Option<u64> {
+    let row = csv.lines().find(|l| l.starts_with('"'))?;
+    let mem = row
+        .trim_end()
+        .trim_end_matches('"')
+        .rsplit("\",\"")
+        .next()?;
+    let digits: String = mem.chars().filter(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -864,6 +918,45 @@ mod tests {
             path_to_uri(Path::new("/tmp/a b/src/lib.rs")),
             "file:///tmp/a%20b/src/lib.rs"
         );
+    }
+
+    #[test]
+    fn windows_drive_verbatim_and_unc_paths_become_rfc8089_file_uris() {
+        let uri = |p| path_text_to_uri(p, true);
+        assert_eq!(uri(r"C:\a b\src\lib.rs"), "file:///C:/a%20b/src/lib.rs");
+        assert_eq!(uri(r"\\?\C:\ws\src\lib.rs"), "file:///C:/ws/src/lib.rs");
+        assert_eq!(uri(r"\\server\share\lib.rs"), "file://server/share/lib.rs");
+        assert_eq!(
+            uri(r"\\?\UNC\server\share\lib.rs"),
+            "file://server/share/lib.rs"
+        );
+        assert_eq!(uri("/tmp/x.rs"), "file:///tmp/x.rs");
+        // Only the drive colon stays literal; a backslash is a separator on Windows alone.
+        assert_eq!(uri(r"C:\a:b.rs"), "file:///C:/a%3Ab.rs");
+        assert_eq!(
+            path_text_to_uri(r"/tmp/a\b.rs", false),
+            "file:///tmp/a%5Cb.rs"
+        );
+    }
+
+    #[test]
+    fn tasklist_csv_mem_usage_parses_across_locales_and_misses() {
+        let row =
+            |mem: &str| format!("\"rust-analyzer.exe\",\"4242\",\"Console\",\"1\",\"{mem}\"\r\n");
+        assert_eq!(tasklist_mem_kib(&row("17,896 K")), Some(17_896));
+        assert_eq!(tasklist_mem_kib(&row("1.234.567 K")), Some(1_234_567));
+        assert_eq!(tasklist_mem_kib(&row("912 K")), Some(912));
+        assert_eq!(
+            tasklist_mem_kib("INFO: No tasks are running which match the specified criteria.\r\n"),
+            None
+        );
+        assert_eq!(tasklist_mem_kib(""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rss_of_this_process_is_sampled_on_windows() {
+        assert!(rss_kib(std::process::id()).is_some_and(|kib| kib > 0));
     }
 
     #[test]
