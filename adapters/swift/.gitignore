@@ -1,0 +1,5 @@
+# SwiftPM build output and local state (the adapter and Tests/Fixtures/SamplePkg).
+.build/
+.swiftpm/
+# swift-syntax resolves per toolchain within the Package.swift range; never pinned in git.
+Package.resolved

@@ -97,6 +97,7 @@ const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", ".mypy_cache", ".ruff_cache"
 /// Files marking a package / project root: source dirs of a package holding a projected file
 /// are mirrored, other packages are symlinked whole.
 const PACKAGE_MANIFESTS: &[&str] = &[
+    "Package.swift",
     "package.json",
     "tsconfig.json",
     "deno.json",
@@ -1307,7 +1308,7 @@ fn spawn_and_wait(
         ws,
         child_path_var(spec).as_deref(),
     );
-    cmd.args(&spec.args)
+    cmd.args(child_args(spec, repo_root))
         .current_dir(ws)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1500,6 +1501,60 @@ pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf
         .map(|(_, v)| PathBuf::from(v))
         .filter(|dir| target_dir_outside_repo(dir, repo_root))
         .unwrap_or_else(|| isolated_cargo_target_dir(repo_root))
+}
+
+/// The arguments a `run_tests` child of `spec` runs with: `spec.args`, except that a `SwiftPM`
+/// build (`swift build` / `swift test` / `swift run`, or `swift-build` / `swift-test` /
+/// `swift-run`) without the caller's own `--scratch-path` / `--build-path` gets
+/// `--scratch-path <`[`isolated_swift_scratch_dir`]`>` right after its subcommand, so it never
+/// reads or writes `repo_root`'s `.build/` (which the sandbox omits, see [`BUILD_OUTPUT_DIRS`]).
+fn child_args(spec: &TestRunSpec, repo_root: Option<&Path>) -> Vec<String> {
+    let mut args = spec.args.clone();
+    let at = match exe_name(&spec.command) {
+        "swift"
+            if args
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "build" | "test" | "run")) =>
+        {
+            1
+        }
+        "swift-build" | "swift-test" | "swift-run" => 0,
+        _ => return args,
+    };
+    let explicit = args.iter().any(|a| {
+        matches!(a.as_str(), "--scratch-path" | "--build-path")
+            || a.starts_with("--scratch-path=")
+            || a.starts_with("--build-path=")
+    });
+    if explicit {
+        return args;
+    }
+    let package = (0..args.len())
+        .find_map(|i| flag_value(&args, i, &["--package-path"]))
+        .map_or("", |(path, _)| path);
+    let dir = isolated_swift_scratch_dir(repo_root, package);
+    args.insert(at, dir.to_string_lossy().into_owned());
+    args.insert(at, "--scratch-path".to_string());
+    args
+}
+
+/// Persistent per-repo, per-package, per-process `SwiftPM` scratch directory (the `.build/`
+/// replacement, `--scratch-path`) every `run_tests` `swift build` / `swift test` / `swift run`
+/// builds into: under the system temp dir, never inside `repo_root` (nor the ephemeral workspace,
+/// so repeated runs stay incremental) and scoped like [`isolated_cargo_target_dir`] by repo and
+/// PID, plus the `--package-path` it builds (`""`: the workspace root).
+#[must_use]
+pub fn isolated_swift_scratch_dir(repo_root: Option<&Path>, package_path: &str) -> PathBuf {
+    let repo = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(format!("{repo}\0{package_path}").as_bytes());
+    std::env::temp_dir().join("sace-test-swift").join(format!(
+        "{}-p{}",
+        &hash[..16],
+        std::process::id()
+    ))
 }
 
 /// Go's writable directories (`GOPATH` incl. `pkg/mod`, the module cache, the build cache).
@@ -1761,6 +1816,8 @@ pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
         "pytest" | "py.test" => Some("pytest"),
         "phpunit" => Some("phpunit"),
         "go" => (args.first() == Some(&"test")).then_some("go"),
+        "swift" => (args.first() == Some(&"test")).then_some("swift"),
+        "swift-test" => Some("swift"),
         "node" => args.contains(&"--test").then_some("node"),
         "php" => args
             .first()
@@ -1796,7 +1853,7 @@ pub fn apply_impact_plan(
     let Some(runner) = test_runner_kind(&spec) else {
         let note = full(format!(
             "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit, \
-             go test, quint test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
+             go test, quint test, swift test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
             spec.command
         ));
         return (spec, note);
@@ -1824,6 +1881,18 @@ pub fn apply_impact_plan(
             )),
         );
     };
+    // `swift test`: repeated `--filter`s are OR-ed, so appending ours to a caller's own selection
+    // would WIDEN it; the caller's command runs as given.
+    if runner == "swift"
+        && spec.args.iter().any(|a| {
+            matches!(a.as_str(), "--filter" | "-s" | "--specifier") || a.starts_with("--filter=")
+        })
+    {
+        return (
+            spec,
+            full("`swift test` already selects tests with its own `--filter`".to_string()),
+        );
+    }
     // `go test`: arguments after `-args` go to the test binary, so the `-run` filter goes before
     // it; a caller's own `-run` is kept (a second one would silently replace it).
     let go_flags_end = (runner == "go").then(|| {
@@ -5173,5 +5242,260 @@ mod quint_runner_tests {
         let out = spawn_and_wait(&bare, ws.path(), Some(root)).unwrap();
         assert!(out.success, "{}", out.stderr);
         assert_eq!(out.stdout.trim(), "quint test models/commit.qnt");
+    }
+}
+
+#[cfg(test)]
+mod swift_runner_tests {
+    use super::{
+        BUILD_OUTPUT_DIRS, PACKAGE_MANIFESTS, TestRunSpec, apply_impact_plan, apply_impact_plan_in,
+        child_args, isolated_swift_scratch_dir, test_runner_kind,
+    };
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// An impact plan selecting the Swift tests `(path, name)` plus one unrelated `node` test,
+    /// with the engine's own `suggested_filters`.
+    fn swift_plan(tests: &[(&str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 5,
+            ..ImpactTestPlan::default()
+        };
+        let mut push = |path: &str, runner: &str, name: &str| {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("s:{path}:{name}"),
+                name: name.to_string(),
+                kind: "method".to_string(),
+                language: runner.to_string(),
+                container_id: format!("c:{path}"),
+                path: path.to_string(),
+                runner: runner.to_string(),
+                filters: vec![name.to_string()],
+                depth: 1,
+            });
+        };
+        for (path, name) in tests {
+            push(path, "swift", name);
+        }
+        push("web/a.test.ts", "node", "adds");
+        for runner in ["swift", "node"] {
+            let names: BTreeSet<String> = plan
+                .tests
+                .iter()
+                .filter(|t| t.runner == runner)
+                .map(|t| t.name.clone())
+                .collect();
+            plan.suggested_filters.insert(
+                runner.to_string(),
+                sace_engine::impact::runner_filter_args(runner, &names),
+            );
+        }
+        plan
+    }
+
+    #[test]
+    fn swift_test_is_a_recognized_runner() {
+        assert_eq!(test_runner_kind(&spec("swift", &["test"])), Some("swift"));
+        assert_eq!(
+            test_runner_kind(&spec("/usr/bin/swift", &["test", "--parallel"])),
+            Some("swift")
+        );
+        assert_eq!(test_runner_kind(&spec("swift-test", &[])), Some("swift"));
+        assert_eq!(test_runner_kind(&spec("swift", &["build"])), None);
+        assert_eq!(test_runner_kind(&spec("swift", &["--version"])), None);
+        assert_eq!(test_runner_kind(&spec("swiftc", &["test"])), None);
+    }
+
+    #[test]
+    fn impacted_only_appends_one_swift_filter_regex() {
+        let plan = swift_plan(&[
+            ("Tests/CoreTests/ParserTests.swift", "ParserTests.testParse"),
+            ("Tests/CoreTests/ParserTests.swift", "parsesEmpty"),
+        ]);
+        let (s, run) = apply_impact_plan(spec("swift", &["test", "--parallel"]), &plan);
+        assert_eq!(
+            s.args,
+            [
+                "test",
+                "--parallel",
+                "--filter",
+                "ParserTests[./]testParse|parsesEmpty"
+            ]
+        );
+        assert_eq!(
+            run.tests,
+            Some(vec![
+                "ParserTests.testParse".to_string(),
+                "parsesEmpty".to_string()
+            ])
+        );
+        let note = run.note.unwrap_or_default();
+        assert!(
+            note.contains("running 2 impacted `swift` test filter(s)"),
+            "{note}"
+        );
+        // `apply_impact_plan_in` routes `swift test` through the same runner filters.
+        let (s, _) = apply_impact_plan_in(spec("swift", &["test"]), &plan, None);
+        assert_eq!(
+            s.args,
+            ["test", "--filter", "ParserTests[./]testParse|parsesEmpty"]
+        );
+    }
+
+    #[test]
+    fn swift_runs_in_full_when_it_cannot_narrow_soundly() {
+        let plan = swift_plan(&[("Tests/CoreTests/ParserTests.swift", "ParserTests.testParse")]);
+        // A caller's own selection: a second `--filter` would OR with it and widen the run.
+        for own in [
+            &["test", "--filter", "Foo"][..],
+            &["test", "--filter=Foo"],
+            &["test", "-s", "Core.Foo/testA"],
+            &["test", "--specifier", "Core.Foo"],
+        ] {
+            let (s, run) = apply_impact_plan(spec("swift", own), &plan);
+            assert_eq!(s.args, own, "{own:?}");
+            assert!(run.tests.is_none());
+            let note = run.note.unwrap_or_default();
+            assert!(note.contains("already selects tests"), "{note}");
+        }
+        // Only non-Swift tests impacted.
+        let only_node = swift_plan(&[]);
+        let (s, run) = apply_impact_plan(spec("swift", &["test"]), &only_node);
+        assert_eq!(s.args, ["test"]);
+        assert!(
+            run.note
+                .unwrap_or_default()
+                .contains("no impacted `swift` tests")
+        );
+        // Unsound selection: the full command.
+        let mut fell_back = plan.clone();
+        fell_back.fallback_to_full = true;
+        fell_back.fallback_reason = Some("touched `Package.swift`".to_string());
+        let (s, run) = apply_impact_plan(spec("swift", &["test"]), &fell_back);
+        assert_eq!(s.args, ["test"]);
+        assert!(run.note.unwrap_or_default().contains("Package.swift"));
+    }
+
+    #[test]
+    fn swiftpm_builds_use_an_isolated_scratch_path_outside_repo_root() {
+        let root = Path::new("/work/repo");
+        let dir = isolated_swift_scratch_dir(Some(root), "");
+        assert!(!dir.starts_with(root), "{}", dir.display());
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert_eq!(dir, isolated_swift_scratch_dir(Some(root), ""));
+        assert_ne!(dir, isolated_swift_scratch_dir(Some(root), "Packages/Core"));
+        assert_ne!(
+            dir,
+            isolated_swift_scratch_dir(Some(Path::new("/other")), "")
+        );
+        let scratch = dir.to_string_lossy().into_owned();
+        for (command, args, want) in [
+            (
+                "swift",
+                &["test"][..],
+                &["test", "--scratch-path", &scratch][..],
+            ),
+            (
+                "swift",
+                &["test", "--filter", "X"],
+                &["test", "--scratch-path", &scratch, "--filter", "X"],
+            ),
+            ("swift", &["build"], &["build", "--scratch-path", &scratch]),
+            (
+                "swift-test",
+                &["--parallel"],
+                &["--scratch-path", &scratch, "--parallel"],
+            ),
+        ] {
+            assert_eq!(
+                child_args(&spec(command, args), Some(root)),
+                want,
+                "{args:?}"
+            );
+        }
+        let pkg = isolated_swift_scratch_dir(Some(root), "Packages/Core");
+        assert_eq!(
+            child_args(
+                &spec("swift", &["test", "--package-path", "Packages/Core"]),
+                Some(root)
+            ),
+            [
+                "test",
+                "--scratch-path",
+                &pkg.to_string_lossy(),
+                "--package-path",
+                "Packages/Core"
+            ]
+        );
+        // The caller's own scratch / build path, non-building subcommands and other tools are
+        // left as given.
+        for (command, args) in [
+            ("swift", &["test", "--scratch-path", "/tmp/b"][..]),
+            ("swift", &["test", "--build-path=/tmp/b"]),
+            ("swift", &["package", "resolve"]),
+            ("swift", &["--version"]),
+            ("cargo", &["test"]),
+            ("sh", &["-c", "swift test"]),
+        ] {
+            assert_eq!(
+                child_args(&spec(command, args), Some(root)),
+                args,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn swift_packages_and_build_dirs_are_known_to_the_sandbox() {
+        assert!(PACKAGE_MANIFESTS.contains(&"Package.swift"));
+        assert!(BUILD_OUTPUT_DIRS.contains(&".build"));
+        assert!(BUILD_OUTPUT_DIRS.contains(&"DerivedData"));
+    }
+
+    /// `.build/` of a touched Swift package (a real dir or a symlink) is never linked into the
+    /// sandbox, so `swift test` can never write `repo_root`'s build products.
+    #[cfg(unix)]
+    #[test]
+    fn swiftpm_build_dir_of_a_touched_package_is_left_out_of_the_sandbox() {
+        use super::{Overlay, ScratchDir};
+        use std::fs;
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        for rel in [
+            "Pkg/Package.swift",
+            "Pkg/Sources/Core/Parser.swift",
+            "Pkg/.build/debug/stale.o",
+            "Other/.build/debug/other.o",
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x\n").unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("Other/.build"), root.join("Pkg/Sources/.build"))
+            .unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let touched: BTreeSet<String> = ["", "Pkg", "Pkg/Sources", "Pkg/Sources/Core"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let owned: BTreeSet<&str> = ["Pkg/Sources/Core/Parser.swift"].into();
+        let mut overlay = Overlay::default();
+        overlay
+            .walk(root, "", ws.path(), &touched, &owned, &owned)
+            .unwrap();
+        assert_eq!(overlay.isolated_build_dirs, 2);
+        assert!(ws.path().join("Pkg/Package.swift").is_file());
+        assert!(fs::symlink_metadata(ws.path().join("Pkg/.build")).is_err());
+        assert!(fs::symlink_metadata(ws.path().join("Pkg/Sources/.build")).is_err());
     }
 }
