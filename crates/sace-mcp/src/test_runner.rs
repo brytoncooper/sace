@@ -289,12 +289,35 @@ pub struct TestRunSpec {
     pub max_output_bytes: usize,
     /// Extra environment for the command (e.g. the `record_runtime_edges` tracer hook).
     pub env: Vec<(String, String)>,
+    /// Operator knobs (scaffold caps, timeout ceiling, `RUSTC_WRAPPER`) this run honours.
+    pub config: TestRunConfig,
 }
 
 impl TestRunSpec {
-    /// Build a spec, clamping `timeout_ms` to `1_000..=300_000` (default `60_000`) and
-    /// `max_output_bytes` to `1_024..=262_144` (default `65_536`).
+    /// Build a spec under the environment's [`TestRunConfig::from_env`]: `timeout_ms` is
+    /// clamped to `1_000..=300_000` (default `60_000`) unless `SACE_RUN_TESTS_MAX_TIMEOUT_MS`
+    /// raises the ceiling, and `max_output_bytes` to `1_024..=262_144` (default `65_536`).
     pub fn new(
+        command: impl Into<String>,
+        args: Vec<String>,
+        timeout_ms: Option<u64>,
+        max_output_bytes: Option<u64>,
+    ) -> Self {
+        Self::configured(
+            TestRunConfig::from_env(),
+            command,
+            args,
+            timeout_ms,
+            max_output_bytes,
+        )
+    }
+
+    /// Build a spec under an explicit `config`: `timeout_ms` is clamped to
+    /// `1_000..=config.max_timeout_ms` (itself bounded by [`HARD_MAX_TIMEOUT_MS`]; default
+    /// `60_000`, never above the ceiling) and `max_output_bytes` to `1_024..=262_144`.
+    #[must_use]
+    pub fn configured(
+        config: TestRunConfig,
         command: impl Into<String>,
         args: Vec<String>,
         timeout_ms: Option<u64>,
@@ -305,14 +328,18 @@ impl TestRunSpec {
                 usize::try_from(n).unwrap_or(usize::MAX)
             })
             .clamp(MIN_MAX_OUTPUT_BYTES, MAX_MAX_OUTPUT_BYTES);
+        let ceiling = config
+            .max_timeout_ms
+            .clamp(MIN_TIMEOUT_MS, HARD_MAX_TIMEOUT_MS);
         Self {
             command: command.into(),
             args,
             timeout_ms: timeout_ms
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+                .clamp(MIN_TIMEOUT_MS, ceiling),
             max_output_bytes: max_out,
             env: Vec::new(),
+            config,
         }
     }
 
@@ -735,7 +762,10 @@ fn execute(
         .collect();
 
     // 2. Sparse overlay of `repo_root` (never written to), then the projected files.
-    let mut overlay = Overlay::default();
+    let mut overlay = Overlay {
+        caps: spec.config.scaffold,
+        ..Overlay::default()
+    };
     if let Some(root) = repo_root {
         // Package roots of every projected / deleted file: their source dirs are mirrored so a
         // realpath-resolving module loader never escapes into repo_root.
@@ -877,6 +907,8 @@ struct Overlay {
     hardlinked_files: usize,
     linked_dirs: usize,
     isolated_build_dirs: usize,
+    /// Scaffold caps this run enforces ([`Overlay::admit`]).
+    caps: ScaffoldCaps,
 }
 
 fn is_store_file(name: &str) -> bool {
@@ -959,6 +991,30 @@ impl Overlay {
         Ok(())
     }
 
+    /// Refuse one more scaffold file of `len` bytes (`0` for a hard link) when placing it would
+    /// exceed the run's [`ScaffoldCaps`]: more than `max_files` files, or more than `max_bytes`
+    /// copied bytes. The error names the knob that raises the cap.
+    fn admit(&self, len: u64) -> Result<(), String> {
+        let files = self.copied_files + self.cloned_files + self.hardlinked_files;
+        if files >= self.caps.max_files {
+            return Err(format!(
+                "run_tests scaffold cap exceeded: more than {} untouched repo_root files would be \
+                 placed into the workspace (raise SACE_RUN_TESTS_MAX_SCAFFOLD_FILES, or run from \
+                 a narrower package)",
+                self.caps.max_files
+            ));
+        }
+        let bytes = self.copied_bytes.saturating_add(self.cloned_bytes);
+        if bytes.saturating_add(len) > self.caps.max_bytes {
+            return Err(format!(
+                "run_tests scaffold cap exceeded: more than {} bytes of untouched repo_root files \
+                 would be copied into the workspace (raise SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES)",
+                self.caps.max_bytes
+            ));
+        }
+        Ok(())
+    }
+
     /// Place the untouched file `src` (`len` bytes) of a touched dir at `dst` as an INDEPENDENT
     /// inode: `std::fs::copy` (a copy-on-write clone on APFS / reflink filesystems, so writes by
     /// the test command never reach `repo_root`). Small non-source files count as `copied`,
@@ -967,6 +1023,7 @@ impl Overlay {
     fn place_file(&mut self, src: &Path, dst: &Path, len: u64, source: bool) -> Result<(), String> {
         let large = len > COPY_MAX_BYTES;
         if large && self.large_copied_bytes.saturating_add(len) > LARGE_COPY_BUDGET_BYTES {
+            self.admit(0)?;
             if fs::hard_link(src, dst).is_err() {
                 // Cross-device (or no hard-link support): a symlink, still 0 bytes.
                 link_dir(src, dst)?;
@@ -974,6 +1031,7 @@ impl Overlay {
             self.hardlinked_files += 1;
             return Ok(());
         }
+        self.admit(len)?;
         fs::copy(src, dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
         if large {
             self.large_copied_bytes += len;
@@ -1012,6 +1070,7 @@ impl Overlay {
                     link_any(&target, &child_dst)?;
                 }
             } else if meta.is_file() {
+                self.admit(meta.len())?;
                 fs::copy(&child_src, &child_dst)
                     .map_err(|e| format!("copy {}: {e}", child_src.display()))?;
                 self.copied_files += 1;
@@ -1035,6 +1094,7 @@ impl Overlay {
             if meta.is_dir() {
                 self.copy_dir_tree(&child_src, &child_dst)?;
             } else if meta.is_file() {
+                self.admit(meta.len())?;
                 fs::copy(&child_src, &child_dst)
                     .map_err(|e| format!("copy {}: {e}", child_src.display()))?;
                 self.copied_files += 1;
@@ -1284,6 +1344,23 @@ fn spawn_and_wait(
     ) {
         cmd.env("RUSTFLAGS", flags);
     }
+    // Opt-in compiler cache (`SACE_RUSTC_WRAPPER`, e.g. `sccache`), else the server's own
+    // `RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC_WRAPPER` passes through (the scrub above drops the
+    // latter, so it is re-exported). Never resolved against the workspace (absolute or PATH only).
+    match rustc_wrapper_action(
+        &spec.config.rustc_wrapper,
+        spec_env_value(spec, "RUSTC_WRAPPER"),
+        std::env::var("RUSTC_WRAPPER").ok().as_deref(),
+        std::env::var("CARGO_BUILD_RUSTC_WRAPPER").ok().as_deref(),
+    ) {
+        WrapperAction::Keep => {}
+        WrapperAction::Set(wrapper) => {
+            cmd.env("RUSTC_WRAPPER", wrapper);
+        }
+        WrapperAction::Remove => {
+            cmd.env_remove("RUSTC_WRAPPER");
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1378,42 +1455,45 @@ pub const BUILD_OUTPUT_DIRS: &[&str] = &[
     "test-results",
 ];
 
-/// Persistent per-repo, per-process `CARGO_TARGET_DIR` every `run_tests` command builds into:
-/// under the system temp dir, never inside `repo_root` (nor the ephemeral workspace, so repeated
-/// runs within one process stay incremental) and scoped by PID so concurrent `sace-mcp` processes
-/// never overwrite each other's test binaries mid-run. Override with `SACE_TEST_TARGET_DIR`.
+/// Persistent `CARGO_TARGET_DIR` every `run_tests` command builds into (unless its spec names a
+/// safe one of its own): never inside `repo_root` (nor the ephemeral workspace, so repeated runs
+/// stay incremental).
+///
+/// - `SACE_CARGO_TARGET_DIR` (opt-in WARM dir, shared verbatim across processes and restarts;
+///   Cargo's own build-directory lock serializes concurrent builds into it), then the legacy
+///   `SACE_TEST_TARGET_DIR`, each used only when [`warm_cargo_target_dir`] accepts it (absolute,
+///   no `..`, outside `repo_root`);
+/// - else the per-repo, per-process default [`per_process_target_dir`] under the system temp dir,
+///   scoped by PID so concurrent `sace-mcp` processes never overwrite each other's test binaries.
 #[must_use]
 pub fn isolated_cargo_target_dir(repo_root: Option<&Path>) -> PathBuf {
-    if let Some(dir) = std::env::var_os("SACE_TEST_TARGET_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    let key = repo_root.map_or_else(
-        || "no-repo-root".to_string(),
-        |r| r.to_string_lossy().to_string(),
-    );
-    let hash = sace_model::sha256_hex(key.as_bytes());
-    std::env::temp_dir().join("sace-test-target").join(format!(
-        "{}-p{}",
-        &hash[..16],
-        std::process::id()
-    ))
+    warm_cargo_target_dir(
+        std::env::var_os("SACE_CARGO_TARGET_DIR").as_deref(),
+        repo_root,
+    )
+    .or_else(|| {
+        warm_cargo_target_dir(
+            std::env::var_os("SACE_TEST_TARGET_DIR").as_deref(),
+            repo_root,
+        )
+    })
+    .unwrap_or_else(|| per_process_target_dir(repo_root, std::process::id()))
 }
 
 /// The `CARGO_TARGET_DIR` a run of `spec` builds into: the spec's own (its last non-empty
-/// `CARGO_TARGET_DIR` env entry, e.g. a `sace-server` test slot's private dir) when it names one,
-/// else [`isolated_cargo_target_dir`].
+/// `CARGO_TARGET_DIR` env entry, e.g. a `sace-server` test slot's private dir) when it names one
+/// that [`target_dir_outside_repo`] accepts, else [`isolated_cargo_target_dir`] (the warm
+/// `SACE_CARGO_TARGET_DIR` when configured). A spec dir inside `repo_root` (or relative, or with
+/// `..`) is ignored, so no `run_tests` build ever writes into the real repository.
 #[must_use]
 pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf {
     spec.env
         .iter()
         .rev()
         .find(|(k, v)| k == "CARGO_TARGET_DIR" && !v.is_empty())
-        .map_or_else(
-            || isolated_cargo_target_dir(repo_root),
-            |(_, v)| PathBuf::from(v),
-        )
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|dir| target_dir_outside_repo(dir, repo_root))
+        .unwrap_or_else(|| isolated_cargo_target_dir(repo_root))
 }
 
 /// The last non-empty value `spec.env` sets for `key`.
@@ -2567,6 +2647,7 @@ mod tests {
             timeout_ms: 500,
             max_output_bytes: 4096,
             env: Vec::new(),
+            config: super::TestRunConfig::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
         assert!(outcome.timed_out);
@@ -2626,6 +2707,7 @@ mod windows_kill_tests {
             timeout_ms: 8_000,
             max_output_bytes: 4096,
             env: Vec::new(),
+            config: super::TestRunConfig::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
         assert!(outcome.timed_out, "{}", outcome.stderr);
@@ -3690,5 +3772,581 @@ mod build_budget_spawn_tests {
         };
         let max_nice = if cfg!(target_os = "macos") { 20 } else { 19 };
         assert_eq!(level, (base + bump).min(max_nice));
+    }
+}
+
+/// Upper bound of the opt-in `run_tests` timeout ceiling (`SACE_RUN_TESTS_MAX_TIMEOUT_MS`): the
+/// default ceiling stays [`MAX_TIMEOUT_MS`].
+pub const HARD_MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Default cap on untouched `repo_root` files one run places into its touched dirs (copied,
+/// cloned and hard-linked); raise it with `SACE_RUN_TESTS_MAX_SCAFFOLD_FILES`.
+pub const DEFAULT_MAX_SCAFFOLD_FILES: usize = 50_000;
+
+/// Default cap on bytes one run copies into its touched dirs (copied + cloned, 512 MiB); raise it
+/// with `SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES`.
+pub const DEFAULT_MAX_SCAFFOLD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Upper bound of an opt-in `SACE_RUN_TESTS_MAX_SCAFFOLD_FILES`.
+pub const HARD_MAX_SCAFFOLD_FILES: usize = 5_000_000;
+
+/// Upper bound of an opt-in `SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES` (64 GiB).
+pub const HARD_MAX_SCAFFOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Per-run caps on the sparse overlay's scaffold: untouched `repo_root` files placed into touched
+/// dirs. A run that would exceed either cap is refused (the scratch dir is removed) instead of
+/// copying an unbounded slice of a monorepo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScaffoldCaps {
+    /// Max files placed (copied + cloned + hard-linked).
+    pub max_files: usize,
+    /// Max bytes copied (copied + cloned; hard links cost no bytes).
+    pub max_bytes: u64,
+}
+
+impl Default for ScaffoldCaps {
+    fn default() -> Self {
+        Self {
+            max_files: DEFAULT_MAX_SCAFFOLD_FILES,
+            max_bytes: DEFAULT_MAX_SCAFFOLD_BYTES,
+        }
+    }
+}
+
+/// `RUSTC_WRAPPER` policy for `run_tests` children (`SACE_RUSTC_WRAPPER`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RustcWrapper {
+    /// Pass the server's own `RUSTC_WRAPPER` through unchanged (and re-export a
+    /// `CARGO_BUILD_RUSTC_WRAPPER` the `CARGO_*` scrub would otherwise drop).
+    #[default]
+    Inherit,
+    /// Build through this wrapper (e.g. `sccache`): a bare program name or an absolute path.
+    Set(String),
+    /// Build without any wrapper, even one the server inherited.
+    Disable,
+}
+
+impl RustcWrapper {
+    /// Parse `SACE_RUSTC_WRAPPER`: unset / empty inherits, `off` / `none` / `0` / `false`
+    /// disables, a safe program ([`safe_rustc_wrapper`]) is used verbatim, anything else (a
+    /// relative path, whitespace, control characters) is ignored and inherits.
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Self::Inherit;
+        };
+        if matches!(
+            value.to_ascii_lowercase().as_str(),
+            "off" | "none" | "0" | "false"
+        ) {
+            Self::Disable
+        } else if safe_rustc_wrapper(value) {
+            Self::Set(value.to_string())
+        } else {
+            Self::Inherit
+        }
+    }
+}
+
+/// Operator knobs every `run_tests` run honours, read from the environment
+/// ([`TestRunConfig::from_env`]); the defaults are the conservative built-in bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRunConfig {
+    /// Scaffold caps (`SACE_RUN_TESTS_MAX_SCAFFOLD_FILES` / `SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES`).
+    pub scaffold: ScaffoldCaps,
+    /// Ceiling for a requested `timeout_ms` (`SACE_RUN_TESTS_MAX_TIMEOUT_MS`, clamped to
+    /// `MIN_TIMEOUT_MS..=HARD_MAX_TIMEOUT_MS`; default [`MAX_TIMEOUT_MS`]).
+    pub max_timeout_ms: u64,
+    /// `RUSTC_WRAPPER` policy (`SACE_RUSTC_WRAPPER`).
+    pub rustc_wrapper: RustcWrapper,
+}
+
+impl Default for TestRunConfig {
+    fn default() -> Self {
+        Self {
+            scaffold: ScaffoldCaps::default(),
+            max_timeout_ms: MAX_TIMEOUT_MS,
+            rustc_wrapper: RustcWrapper::Inherit,
+        }
+    }
+}
+
+impl TestRunConfig {
+    /// Read the knobs from the process environment (see [`TestRunConfig::from_lookup`]).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Read the knobs through `get`: unset, empty, zero or unparsable values keep the
+    /// conservative default; numbers may use `_` separators and are clamped to the hard bounds
+    /// ([`HARD_MAX_SCAFFOLD_FILES`], [`HARD_MAX_SCAFFOLD_BYTES`], [`HARD_MAX_TIMEOUT_MS`]).
+    #[must_use]
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let defaults = Self::default();
+        let num = |key: &str| {
+            get(key)
+                .and_then(|v| v.trim().replace('_', "").parse::<u64>().ok())
+                .filter(|n| *n > 0)
+        };
+        let max_files =
+            num("SACE_RUN_TESTS_MAX_SCAFFOLD_FILES").map_or(defaults.scaffold.max_files, |n| {
+                usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(HARD_MAX_SCAFFOLD_FILES)
+            });
+        let max_bytes = num("SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES")
+            .map_or(defaults.scaffold.max_bytes, |n| {
+                n.min(HARD_MAX_SCAFFOLD_BYTES)
+            });
+        let max_timeout_ms = num("SACE_RUN_TESTS_MAX_TIMEOUT_MS")
+            .map_or(defaults.max_timeout_ms, |n| {
+                n.clamp(MIN_TIMEOUT_MS, HARD_MAX_TIMEOUT_MS)
+            });
+        Self {
+            scaffold: ScaffoldCaps {
+                max_files,
+                max_bytes,
+            },
+            max_timeout_ms,
+            rustc_wrapper: RustcWrapper::parse(get("SACE_RUSTC_WRAPPER").as_deref()),
+        }
+    }
+}
+
+/// The default isolated target dir of `repo_root` for process `pid`:
+/// `<temp>/sace-test-target/<sha256(repo_root)[..16]>-p<pid>`.
+#[must_use]
+pub fn per_process_target_dir(repo_root: Option<&Path>, pid: u32) -> PathBuf {
+    let key = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(key.as_bytes());
+    let short = hash.get(..16).unwrap_or(hash.as_str());
+    std::env::temp_dir()
+        .join("sace-test-target")
+        .join(format!("{short}-p{pid}"))
+}
+
+/// A configured warm `CARGO_TARGET_DIR` (`raw`, e.g. `SACE_CARGO_TARGET_DIR`) when it is safe to
+/// build into: non-empty and [`target_dir_outside_repo`]. `None` (fall back to the isolated
+/// default) otherwise, so a misconfigured value can never point builds into `repo_root`.
+#[must_use]
+pub fn warm_cargo_target_dir(
+    raw: Option<&std::ffi::OsStr>,
+    repo_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = PathBuf::from(raw.filter(|d| !d.is_empty())?);
+    target_dir_outside_repo(&dir, repo_root).then_some(dir)
+}
+
+/// `true` when `dir` is absolute, has no `..` component and lies outside `repo_root`, both
+/// lexically and after resolving symlinks (its nearest existing ancestor is canonicalized, so an
+/// alias that resolves into `repo_root` is refused too). Always `true` without a `repo_root`
+/// for an absolute, `..`-free `dir`.
+#[must_use]
+pub fn target_dir_outside_repo(dir: &Path, repo_root: Option<&Path>) -> bool {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(root) = repo_root else {
+        return true;
+    };
+    if dir.starts_with(root) {
+        return false;
+    }
+    let root_real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let dir_real = dir
+        .ancestors()
+        .find_map(|a| {
+            let rest = dir.strip_prefix(a).ok()?;
+            fs::canonicalize(a).ok().map(|real| real.join(rest))
+        })
+        .unwrap_or_else(|| dir.to_path_buf());
+    !dir_real.starts_with(&root_real)
+}
+
+/// `true` when `value` is a safe `RUSTC_WRAPPER`: one program (no whitespace, control characters
+/// or leading `-`) that is either a bare name resolved through `PATH` (`sccache`) or an absolute,
+/// `..`-free path. A relative path is refused: it would resolve inside the scratch workspace,
+/// i.e. against snapshot content.
+#[must_use]
+pub fn safe_rustc_wrapper(value: &str) -> bool {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let path = Path::new(value);
+    if !value.contains(['/', '\\']) {
+        return true;
+    }
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// What [`spawn_and_wait`] does to a child's `RUSTC_WRAPPER` ([`rustc_wrapper_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WrapperAction {
+    /// Leave the child's environment as is (inherited or spec-provided value passes through).
+    Keep,
+    /// Set `RUSTC_WRAPPER` to this program.
+    Set(String),
+    /// Remove any inherited `RUSTC_WRAPPER`.
+    Remove,
+}
+
+/// `RUSTC_WRAPPER` for a `run_tests` child: the spec's own value always wins (already applied);
+/// else the configured policy ([`RustcWrapper::Set`] / [`RustcWrapper::Disable`]); else
+/// ([`RustcWrapper::Inherit`]) an inherited `RUSTC_WRAPPER` passes through untouched and an
+/// inherited `CARGO_BUILD_RUSTC_WRAPPER` (dropped by the `CARGO_*` scrub) is re-exported as
+/// `RUSTC_WRAPPER` when [`safe_rustc_wrapper`] accepts it.
+fn rustc_wrapper_action(
+    config: &RustcWrapper,
+    from_spec: Option<&str>,
+    inherited: Option<&str>,
+    inherited_build: Option<&str>,
+) -> WrapperAction {
+    if from_spec.is_some_and(|v| !v.trim().is_empty()) {
+        return WrapperAction::Keep;
+    }
+    match config {
+        RustcWrapper::Set(w) => WrapperAction::Set(w.clone()),
+        RustcWrapper::Disable => WrapperAction::Remove,
+        RustcWrapper::Inherit => {
+            if inherited.is_some_and(|v| !v.trim().is_empty()) {
+                return WrapperAction::Keep;
+            }
+            inherited_build
+                .map(str::trim)
+                .filter(|v| safe_rustc_wrapper(v))
+                .map_or(WrapperAction::Keep, |v| WrapperAction::Set(v.to_string()))
+        }
+    }
+}
+
+// Warm `CARGO_TARGET_DIR`, `RUSTC_WRAPPER` pass-through and scaffold caps (Unix: `sh`, symlinks).
+#[cfg(all(test, unix))]
+mod warm_target_and_caps_tests {
+    use super::{
+        DEFAULT_MAX_SCAFFOLD_BYTES, DEFAULT_MAX_SCAFFOLD_FILES, DEFAULT_TIMEOUT_MS,
+        HARD_MAX_SCAFFOLD_BYTES, HARD_MAX_SCAFFOLD_FILES, HARD_MAX_TIMEOUT_MS, MAX_TIMEOUT_MS,
+        MIN_TIMEOUT_MS, Overlay, RustcWrapper, ScaffoldCaps, ScratchDir, TestRunConfig,
+        TestRunSpec, WrapperAction, cargo_target_dir, per_process_target_dir, rustc_wrapper_action,
+        safe_rustc_wrapper, spawn_and_wait, target_dir_outside_repo, warm_cargo_target_dir,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
+    use std::fs;
+
+    fn config_of(pairs: &[(&str, &str)]) -> TestRunConfig {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        TestRunConfig::from_lookup(|key| map.get(key).cloned())
+    }
+
+    fn sh_spec(config: TestRunConfig, script: &str) -> TestRunSpec {
+        TestRunSpec::configured(
+            config,
+            "sh",
+            vec!["-c".to_string(), script.to_string()],
+            Some(30_000),
+            None,
+        )
+    }
+
+    #[test]
+    fn config_defaults_are_conservative_and_env_overrides_are_clamped() {
+        let defaults = config_of(&[]);
+        assert_eq!(defaults, TestRunConfig::default());
+        assert_eq!(defaults.scaffold.max_files, 50_000);
+        assert_eq!(defaults.scaffold.max_bytes, 512 * 1024 * 1024);
+        assert_eq!(defaults.max_timeout_ms, 300_000);
+        assert_eq!(defaults.rustc_wrapper, RustcWrapper::Inherit);
+
+        let raised = config_of(&[
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_FILES", "200_000"),
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES", " 2147483648 "),
+            ("SACE_RUN_TESTS_MAX_TIMEOUT_MS", "900000"),
+            ("SACE_RUSTC_WRAPPER", "sccache"),
+        ]);
+        assert_eq!(
+            raised.scaffold,
+            ScaffoldCaps {
+                max_files: 200_000,
+                max_bytes: 2_147_483_648,
+            }
+        );
+        assert_eq!(raised.max_timeout_ms, 900_000);
+        assert_eq!(
+            raised.rustc_wrapper,
+            RustcWrapper::Set("sccache".to_string())
+        );
+
+        let huge = config_of(&[
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_FILES", "18446744073709551615"),
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES", "18446744073709551615"),
+            ("SACE_RUN_TESTS_MAX_TIMEOUT_MS", "99999999999"),
+        ]);
+        assert_eq!(huge.scaffold.max_files, HARD_MAX_SCAFFOLD_FILES);
+        assert_eq!(huge.scaffold.max_bytes, HARD_MAX_SCAFFOLD_BYTES);
+        assert_eq!(huge.max_timeout_ms, HARD_MAX_TIMEOUT_MS);
+
+        let junk = config_of(&[
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_FILES", "lots"),
+            ("SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES", "0"),
+            ("SACE_RUN_TESTS_MAX_TIMEOUT_MS", "-5"),
+            ("SACE_RUSTC_WRAPPER", "./evil"),
+        ]);
+        assert_eq!(junk, TestRunConfig::default());
+        assert_eq!(
+            config_of(&[("SACE_RUN_TESTS_MAX_TIMEOUT_MS", "10")]).max_timeout_ms,
+            MIN_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn the_timeout_ceiling_is_opt_in_and_always_clamped() {
+        let spec = |config: TestRunConfig, timeout: Option<u64>| {
+            TestRunSpec::configured(config, "true", Vec::new(), timeout, None).timeout_ms
+        };
+        assert_eq!(spec(TestRunConfig::default(), None), DEFAULT_TIMEOUT_MS);
+        assert_eq!(
+            spec(TestRunConfig::default(), Some(3_600_000)),
+            MAX_TIMEOUT_MS
+        );
+        let raised = TestRunConfig {
+            max_timeout_ms: 1_200_000,
+            ..TestRunConfig::default()
+        };
+        assert_eq!(spec(raised.clone(), Some(900_000)), 900_000);
+        assert_eq!(spec(raised, Some(u64::MAX)), 1_200_000);
+        // A hand-built config past the hard bound (or below the floor) is still clamped.
+        let wild = TestRunConfig {
+            max_timeout_ms: u64::MAX,
+            ..TestRunConfig::default()
+        };
+        assert_eq!(spec(wild, Some(u64::MAX)), HARD_MAX_TIMEOUT_MS);
+        let tiny = TestRunConfig {
+            max_timeout_ms: 0,
+            ..TestRunConfig::default()
+        };
+        assert_eq!(spec(tiny, Some(5_000)), MIN_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn a_warm_target_dir_is_reused_across_runs_and_never_lands_in_repo_root() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        let outside = ScratchDir::create().unwrap();
+        let warm = outside.path().join("warm-target");
+
+        // Accepted verbatim (not PID-scoped), so every process and restart reuses it.
+        assert_eq!(
+            warm_cargo_target_dir(Some(warm.as_os_str()), Some(root)),
+            Some(warm.clone())
+        );
+        assert_ne!(
+            per_process_target_dir(Some(root), 1),
+            per_process_target_dir(Some(root), 2)
+        );
+        // Refused: unset / empty, relative, `..`, inside repo_root, or an alias resolving into it.
+        assert_eq!(warm_cargo_target_dir(None, Some(root)), None);
+        assert_eq!(
+            warm_cargo_target_dir(Some(OsStr::new("")), Some(root)),
+            None
+        );
+        assert_eq!(
+            warm_cargo_target_dir(Some(OsStr::new("rel/target")), Some(root)),
+            None
+        );
+        assert!(!target_dir_outside_repo(
+            &outside.path().join("..").join("x"),
+            Some(root)
+        ));
+        assert!(!target_dir_outside_repo(&root.join("target"), Some(root)));
+        let alias = outside.path().join("alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        assert!(!target_dir_outside_repo(&alias.join("target"), Some(root)));
+        assert!(target_dir_outside_repo(&warm, None));
+
+        // A spec CARGO_TARGET_DIR inside repo_root is ignored for the isolated default.
+        let inside =
+            TestRunSpec::configured(TestRunConfig::default(), "cargo", Vec::new(), None, None)
+                .with_default_cargo_target_dir(&root.join("target"));
+        let chosen = cargo_target_dir(&inside, Some(root));
+        assert_ne!(chosen, root.join("target"));
+        assert!(target_dir_outside_repo(&chosen, Some(root)));
+
+        // Two runs from two different ephemeral workspaces build into the same warm dir: the
+        // second one sees the first one's artifacts.
+        let spec = sh_spec(
+            TestRunConfig::default(),
+            "mkdir -p \"$CARGO_TARGET_DIR\" && echo run >> \"$CARGO_TARGET_DIR/artifacts\" \
+             && wc -l < \"$CARGO_TARGET_DIR/artifacts\"",
+        )
+        .with_default_cargo_target_dir(&warm);
+        assert_eq!(cargo_target_dir(&spec, Some(root)), warm);
+        for expected in ["1", "2"] {
+            let ws = ScratchDir::create().unwrap();
+            let out = spawn_and_wait(&spec, ws.path(), Some(root)).unwrap();
+            assert!(out.success, "{}", out.stderr);
+            assert_eq!(out.stdout.trim(), expected);
+        }
+        assert!(warm.join("artifacts").is_file());
+        assert!(
+            fs::read_dir(root).unwrap().next().is_none(),
+            "repo_root must stay untouched"
+        );
+    }
+
+    #[test]
+    fn rustc_wrapper_passes_through_only_when_configured_and_safe() {
+        let set = |w: &str| WrapperAction::Set(w.to_string());
+        let sccache = RustcWrapper::Set("sccache".to_string());
+        // The spec's own value always wins.
+        assert_eq!(
+            rustc_wrapper_action(&sccache, Some("/opt/mine"), None, None),
+            WrapperAction::Keep
+        );
+        assert_eq!(
+            rustc_wrapper_action(
+                &RustcWrapper::Disable,
+                Some("/opt/mine"),
+                Some("sccache"),
+                None
+            ),
+            WrapperAction::Keep
+        );
+        // The configured policy overrides whatever the server inherited.
+        assert_eq!(
+            rustc_wrapper_action(&sccache, None, Some("other"), None),
+            set("sccache")
+        );
+        assert_eq!(
+            rustc_wrapper_action(&RustcWrapper::Disable, None, Some("sccache"), None),
+            WrapperAction::Remove
+        );
+        // Inherit: RUSTC_WRAPPER passes through; a scrubbed CARGO_BUILD_RUSTC_WRAPPER is
+        // re-exported only when safe.
+        assert_eq!(
+            rustc_wrapper_action(&RustcWrapper::Inherit, None, Some("sccache"), Some("/x/y")),
+            WrapperAction::Keep
+        );
+        assert_eq!(
+            rustc_wrapper_action(
+                &RustcWrapper::Inherit,
+                None,
+                None,
+                Some(" /usr/bin/sccache ")
+            ),
+            set("/usr/bin/sccache")
+        );
+        assert_eq!(
+            rustc_wrapper_action(&RustcWrapper::Inherit, None, None, Some("./evil")),
+            WrapperAction::Keep
+        );
+        assert_eq!(
+            rustc_wrapper_action(&RustcWrapper::Inherit, None, Some(""), None),
+            WrapperAction::Keep
+        );
+        for ok in ["sccache", "/usr/local/bin/sccache"] {
+            assert!(safe_rustc_wrapper(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "./sccache",
+            "bin/sccache",
+            "/opt/../tmp/x",
+            "sccache --flag",
+            "-x",
+            "a\tb",
+            "/a/b\n",
+        ] {
+            assert!(!safe_rustc_wrapper(bad), "{bad:?}");
+        }
+        assert_eq!(RustcWrapper::parse(Some("OFF")), RustcWrapper::Disable);
+        assert_eq!(RustcWrapper::parse(Some("  ")), RustcWrapper::Inherit);
+        assert_eq!(RustcWrapper::parse(Some("../x")), RustcWrapper::Inherit);
+
+        // End to end: the child sees the configured wrapper, none when disabled, and the
+        // spec's own value over both.
+        let ws = ScratchDir::create().unwrap();
+        let probe = "printf %s \"${RUSTC_WRAPPER-unset}\"";
+        let cfg = |w: RustcWrapper| TestRunConfig {
+            rustc_wrapper: w,
+            ..TestRunConfig::default()
+        };
+        let out = spawn_and_wait(&sh_spec(cfg(sccache.clone()), probe), ws.path(), None).unwrap();
+        assert_eq!(out.stdout, "sccache");
+        let out =
+            spawn_and_wait(&sh_spec(cfg(RustcWrapper::Disable), probe), ws.path(), None).unwrap();
+        assert_eq!(out.stdout, "unset");
+        let mut explicit = sh_spec(cfg(sccache), probe);
+        explicit
+            .env
+            .push(("RUSTC_WRAPPER".to_string(), "/opt/mine".to_string()));
+        let out = spawn_and_wait(&explicit, ws.path(), None).unwrap();
+        assert_eq!(out.stdout, "/opt/mine");
+    }
+
+    #[test]
+    fn scaffold_caps_refuse_oversized_overlays_and_keep_repo_root_intact() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        let files = [("a.txt", "aaaa"), ("b.txt", "bbbb"), ("c.txt", "cccc")];
+        for (name, body) in files {
+            fs::write(root.join(name), body).unwrap();
+        }
+        let touched: BTreeSet<String> = [String::new()].into();
+        let none: BTreeSet<&str> = BTreeSet::new();
+        let walk = |caps: ScaffoldCaps| -> Result<usize, String> {
+            let ws = ScratchDir::create()?;
+            let mut overlay = Overlay {
+                caps,
+                ..Overlay::default()
+            };
+            overlay.walk(root, "", ws.path(), &touched, &none, &none)?;
+            Ok(overlay.copied_files)
+        };
+        assert_eq!(walk(ScaffoldCaps::default()), Ok(3));
+        assert_eq!(
+            walk(ScaffoldCaps {
+                max_files: 3,
+                max_bytes: 12,
+            }),
+            Ok(3)
+        );
+        let too_many = walk(ScaffoldCaps {
+            max_files: 2,
+            max_bytes: DEFAULT_MAX_SCAFFOLD_BYTES,
+        })
+        .unwrap_err();
+        assert!(
+            too_many.contains("SACE_RUN_TESTS_MAX_SCAFFOLD_FILES"),
+            "{too_many}"
+        );
+        let too_big = walk(ScaffoldCaps {
+            max_files: DEFAULT_MAX_SCAFFOLD_FILES,
+            max_bytes: 11,
+        })
+        .unwrap_err();
+        assert!(
+            too_big.contains("SACE_RUN_TESTS_MAX_SCAFFOLD_BYTES"),
+            "{too_big}"
+        );
+        for (name, body) in files {
+            assert_eq!(fs::read_to_string(root.join(name)).unwrap(), body);
+        }
     }
 }

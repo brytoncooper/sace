@@ -34,6 +34,7 @@ npm install
 | `network_tx_server.qnt` | Networked tx server: lease-backed txs + reaper pin reclamation, exactly-once idempotent retries, lock-free Phase 1 + Phase 2 CAS (`tx.deps U impacted U deps(impacted)`), failed-commit tx survival, staged-read overlay isolation | 43/43 (12 planted bugs) |
 | `delta_and_readpool.qnt` | O(k) VM delta bundles (snapshot/tx equivalence, atomic symlink/path/hard-link safe apply, tx-owner ACL) + SQLite WAL ReadPool (single-snapshot pinned reads, strict lock-order deadlock freedom) | 41/41 (9 planted bugs) |
 | `dynamic_repo_onboard.qnt` | Dynamic `POST /v1/repos` onboarding: atomic `registry.json` (tmp + fsync + rename) + live-reload coherence, concurrent `Importing -> Ready \| Failed` never rebuilding/evicting open handles under active txs/leases, fail-closed rollback (nothing half-imported routed or persisted), 409 duplicate `repo_id` (incl. in-flight), `Admin`-only RBAC | 26/26 (8 planted bugs) |
+| `text_and_warm_runner.qnt` | Passthrough text containers (`text=builtin` fallback routing: a configured language adapter always wins, unconfigured files fail closed without it, atomic mixed code + text commits incl. Phase 2 manifest races, byte-lossless CRLF / BOM round-trip) + warm per-slot `CARGO_TARGET_DIR` isolation (exclusive slots and target dirs, no cross-contamination, `repo_root` never written) | 32/32 (8 planted bugs) |
 | `parked/green.qnt` | Parked reference model for optional CI `green` ref auto-revert policy | Parked |
 
 ## Modeling Discipline

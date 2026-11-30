@@ -9,7 +9,7 @@ SACE answers this by separating the repository into **three concentric rings** w
 | Ring | What lives here | Approximate share | Churn rate | Upstream trigger |
 |---|---|---:|---|---|
 | **Ring 0: Frozen Substrate & Proofs** | `sace-model`, `sace-engine` (commit protocol, N-way causal merge, GC, staleness, impact, PR slicing, universal `Provides`/`Consumes` linker, downward ratchet), `sace-store-sqlite`, `sace-git`, `sace-mcp`, `sace-server`, `sace-sim`, `models/` (Quint), `proofs/` (Lean 4) | ~55% | **Zero** for language or framework releases | Only SACE's own concurrency, storage, or MCP protocol semantics |
-| **Ring 1: Thin Language Adapters** | Sidecars (`adapters/ts`, `adapters/rs`, `adapters/php`, `adapters/py`) and built-ins (`sace-adapter-md`, `sace-adapter-html`, `sace-adapter-css`, `sace-adapter-sql`, `sace-adapter-config`) | ~42% | **Slow** (~1-2x/year per language) | New language syntax or compiler/parser major versions |
+| **Ring 1: Thin Language Adapters** | Sidecars (`adapters/ts`, `adapters/rs`, `adapters/php`, `adapters/py`) and built-ins (`sace-adapter-md`, `sace-adapter-html`, `sace-adapter-css`, `sace-adapter-sql`, `sace-adapter-config`, `sace-adapter-text`) | ~42% | **Slow** (~1-2x/year per language) | New language syntax or compiler/parser major versions |
 | **Ring 2: Framework & Runner Surface** | Declarative boundary rule packs (`.sace/bridges.toml`), route/template extractors, test-runner argument narrowing | ~3% | **Fastest** (isolated as data where possible) | New framework router/template APIs or test-runner CLI changes |
 
 ## Why This Avoids an M x N Explosion
@@ -37,6 +37,7 @@ Every adapter must keep its entry below current when adding or updating upstream
 | CSS / SCSS / Sass / Less | `crates/sace-adapter-css` | Pure-Rust std parser | New CSS at-rules / nesting syntax | `cargo test -p sace-adapter-css` |
 | SQL | `crates/sace-adapter-sql` | Pure-Rust std parser | New DDL clauses across Postgres/MySQL/SQLite | `cargo test -p sace-adapter-sql` |
 | Config (JSON/TOML/YAML/Env/CI) | `crates/sace-adapter-config` | Pure-Rust std parser | GitHub Actions / Compose / `.env.example` schema additions | `cargo test -p sace-adapter-config` |
+| Generic Text / Passthrough (`.txt`, `.tmpl`, `.gotmpl`, `.nix`, `.nsi`, `.ini`, `.cfg`, `.csv`, ... or `SACE_TEXT_EXTENSIONS` globs; `--adapter text=builtin[:<pattern>,...]`) | `crates/sace-adapter-text` | None: lossless whole-file bytes (UTF-8 / NUL / 8 MiB guards, std-only glob matcher) | Rarely (new default extensions; registered as the router's fallback, so a configured specific adapter always keeps its files) | `cargo test -p sace-adapter-text` + `text_containers_e2e` |
 
 ---
 

@@ -892,6 +892,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sace-adapter-text"
+version = "0.1.0"
+dependencies = [
+ "sace-engine",
+ "sace-model",
+]
+
+[[package]]
 name = "sace-engine"
 version = "0.1.0"
 dependencies = [
@@ -920,6 +928,7 @@ dependencies = [
  "sace-adapter-md",
  "sace-adapter-sql",
  "sace-adapter-stdio",
+ "sace-adapter-text",
  "sace-engine",
  "sace-git",
  "sace-model",
@@ -957,6 +966,7 @@ dependencies = [
  "sace-adapter-md",
  "sace-adapter-sql",
  "sace-adapter-stdio",
+ "sace-adapter-text",
  "sace-engine",
  "sace-git",
  "sace-mcp",
@@ -980,6 +990,7 @@ dependencies = [
  "proptest",
  "rusqlite",
  "sace-adapter-stdio",
+ "sace-adapter-text",
  "sace-engine",
  "sace-git",
  "sace-mcp",

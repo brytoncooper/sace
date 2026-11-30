@@ -10,6 +10,7 @@ members = [
   "crates/sace-adapter-html",
   "crates/sace-adapter-config",
   "crates/sace-adapter-sql",
+  "crates/sace-adapter-text",
   "crates/sace-git",
   "crates/sace-mcp",
   "crates/sace-server",
@@ -41,6 +42,7 @@ sace-adapter-css = { path = "crates/sace-adapter-css" }
 sace-adapter-html = { path = "crates/sace-adapter-html" }
 sace-adapter-config = { path = "crates/sace-adapter-config" }
 sace-adapter-sql = { path = "crates/sace-adapter-sql" }
+sace-adapter-text = { path = "crates/sace-adapter-text" }
 sace-git = { path = "crates/sace-git" }
 sace-mcp = { path = "crates/sace-mcp" }
 sace-server = { path = "crates/sace-server" }

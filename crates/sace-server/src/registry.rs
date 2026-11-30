@@ -1014,6 +1014,10 @@ fn open_store(entry: &RepoEntry, cache_cap: usize) -> Result<SqliteStore, Regist
 /// empty config yields an empty router that reports every language as unsupported).
 /// `("markdown", ["builtin"])` wraps the router in [`sace_adapter_md::MarkdownOverlay`] so `.md`
 /// and `.mdc` docs see code symbols for cross-references without spawning a subprocess.
+/// `("text", ["builtin"])` / `("text", ["builtin:.lean", ".qnt"])` registers the lossless
+/// [`sace_adapter_text::TextAdapter`] as the router's FALLBACK: it only gets files it selects that
+/// no configured specific adapter (or the Markdown overlay) owns; without it, files and symbols
+/// of unconfigured languages keep failing closed.
 fn spawn_adapters(
     adapters: &[(String, Vec<String>)],
     repo_root: Option<&Path>,
@@ -1031,6 +1035,20 @@ fn spawn_adapters(
                 "adapter `{language}` has an empty command"
             )));
         };
+        if language == sace_adapter_text::LANGUAGE
+            && let Some(text) = sace_adapter_text::TextAdapter::from_builtin_command(program, args)
+        {
+            let text =
+                text.map_err(|e| RegistryError::Adapter(format!("adapter `{language}`: {e}")))?;
+            router.register_fallback(language.clone(), Box::new(text));
+            continue;
+        }
+        if program.starts_with("builtin:") {
+            return Err(RegistryError::Adapter(format!(
+                "adapter `{language}`: only `{}=builtin` takes a pattern list",
+                sace_adapter_text::LANGUAGE
+            )));
+        }
         if program == "builtin" && args.is_empty() {
             match language.as_str() {
                 "markdown" => {
@@ -1067,7 +1085,7 @@ fn spawn_adapters(
                 }
                 _ => {
                     return Err(RegistryError::Adapter(format!(
-                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql)"
+                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql, text)"
                     )));
                 }
             }
@@ -1085,6 +1103,8 @@ fn spawn_adapters(
         router.register_with_mode(language.clone(), Box::new(child), mode);
     }
     if enable_markdown {
+        // The overlay owns `.md` / `.mdc`: the text fallback must never import them too.
+        router.reserve_language("markdown");
         let mut md = sace_adapter_md::MarkdownAdapter::from_env().map_err(|e| {
             RegistryError::Adapter(format!("invalid markdown adapter configuration: {e}"))
         })?;
@@ -1754,6 +1774,93 @@ mod tests {
         drop(reg.open_or_get("c").unwrap());
         assert_eq!(reg.open_repo_ids(), ["b", "c"], "`a` stayed the LRU victim");
         drop(reg);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `lang=program[,arg...]` split exactly as the `--adapter` CLI flag splits it.
+    fn adapters(raw: &[&str]) -> Vec<(String, Vec<String>)> {
+        raw.iter()
+            .map(|r| {
+                let (lang, cmd) = r.split_once('=').unwrap();
+                (
+                    lang.to_string(),
+                    cmd.split(',').map(str::to_string).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_builtin_is_a_fallback_and_its_absence_fails_closed() {
+        let router = spawn_adapters(
+            &adapters(&[
+                "text=builtin:.toml,.sql,.lean",
+                "config=builtin",
+                "sql=builtin",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            router.language_for_path("Cargo.toml").as_deref(),
+            Some("config")
+        );
+        assert_eq!(router.language_for_path("db/1.sql").as_deref(), Some("sql"));
+        assert_eq!(
+            router.language_for_path("proofs/A.lean").as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            router.language_for_path("flake.nix"),
+            None,
+            "not in the list"
+        );
+
+        let without = spawn_adapters(&adapters(&["config=builtin"]), None).unwrap();
+        for path in ["proofs/A.lean", "notes.txt", "flake.nix"] {
+            assert_eq!(without.language_for_path(path), None, "{path}");
+        }
+        assert!(without.parse_symbol_in_language("text", "x\n").is_err());
+
+        for bad in [
+            &["text=builtin:"][..],
+            &["text=builtin,.lean"][..],
+            &["css=builtin:.scss"][..],
+        ] {
+            assert!(spawn_adapters(&adapters(bad), None).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn text_fallback_and_markdown_overlay_import_disjoint_files() {
+        let dir = test_dir("text-fallback-import");
+        fs::create_dir_all(dir.join("proofs")).unwrap();
+        fs::write(dir.join("README.md"), "# Title\n\nBody.\n").unwrap();
+        fs::write(dir.join("proofs/A.lean"), "theorem a : True := trivial\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(dir.join("notes.txt"), "plain\n").unwrap();
+        // The text route also selects `.md`: the overlay keeps README.md, no duplicate path.
+        let router = spawn_adapters(
+            &adapters(&["markdown=builtin", "text=builtin:+.md,.lean,.toml"]),
+            Some(&dir),
+        )
+        .unwrap();
+        let snap = router.import_repo(&dir.to_string_lossy()).unwrap();
+        let owners: BTreeMap<&str, &str> = snap
+            .containers
+            .values()
+            .map(|c| (c.path_meta.as_str(), c.language.as_str()))
+            .collect();
+        assert_eq!(
+            owners,
+            BTreeMap::from([
+                ("Cargo.toml", "text"),
+                ("README.md", "markdown"),
+                ("notes.txt", "text"),
+                ("proofs/A.lean", "text"),
+            ])
+        );
+        drop(router);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

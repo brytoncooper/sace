@@ -8,6 +8,11 @@
 //! (`analyze_symbol`) and checks the contracts across the full polyglot snapshot
 //! (`validate_scoped`). A symbol or container of an unregistered language fails closed.
 //!
+//! An optional FALLBACK route ([`RouterAdapter::register_fallback`], e.g. the built-in `text`
+//! passthrough behind `--adapter text=builtin`) only receives the paths it claims that no
+//! specific route owns: a registered `rust` / `config` / `markdown` / ... adapter always keeps
+//! its own files. Without a fallback, unrouted paths stay unrouted.
+//!
 //! Pure: no I/O, deterministic `BTreeMap` routing.
 
 use crate::adapter::{
@@ -69,6 +74,8 @@ struct Routed {
 pub struct RouterAdapter {
     routes: BTreeMap<String, Routed>,
     extensions: BTreeMap<String, String>,
+    fallback: Option<String>,
+    reserved: BTreeSet<String>,
     label: String,
 }
 
@@ -82,6 +89,8 @@ impl fmt::Debug for RouterAdapter {
         f.debug_struct("RouterAdapter")
             .field("languages", &langs)
             .field("extensions", &self.extensions)
+            .field("fallback", &self.fallback)
+            .field("reserved", &self.reserved)
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +109,8 @@ impl RouterAdapter {
                 .iter()
                 .map(|(e, l)| ((*e).to_string(), (*l).to_string()))
                 .collect(),
+            fallback: None,
+            reserved: BTreeSet::new(),
             label: "polyglot".into(),
         }
     }
@@ -132,6 +143,47 @@ impl RouterAdapter {
     pub fn with_extension(mut self, ext: impl Into<String>, language: impl Into<String>) -> Self {
         self.extensions.insert(ext.into(), language.into());
         self
+    }
+
+    /// Register `adapter` as the FALLBACK route of `language` (e.g. the built-in `text`
+    /// passthrough): it serves every symbol / container of `language` like any route, but a path
+    /// is only routed to it when it claims the path itself (`language_for_path`), no specific
+    /// route does, and the extension table does not give the path's extension (any case) to a
+    /// registered or [reserved](Self::reserve_language) language. So `.rs` stays `rust`, `.toml`
+    /// stays `config`, `.md` stays `markdown` whenever those adapters are configured, and with
+    /// no fallback registered every unrouted path keeps failing closed. Replaces any previous
+    /// fallback (whose language stays registered as a plain route).
+    pub fn register_fallback(
+        &mut self,
+        language: impl Into<String>,
+        adapter: Box<dyn LanguageAdapter>,
+    ) {
+        let language = language.into();
+        self.register(language.clone(), adapter);
+        self.fallback = Some(language);
+    }
+
+    /// Builder form of [`Self::register_fallback`].
+    pub fn with_fallback(
+        mut self,
+        language: impl Into<String>,
+        adapter: Box<dyn LanguageAdapter>,
+    ) -> Self {
+        self.register_fallback(language, adapter);
+        self
+    }
+
+    /// Mark `language` as served OUTSIDE this router by a wrapping adapter (e.g. the
+    /// `MarkdownOverlay` of `markdown=builtin`): no child (in particular the fallback) is routed
+    /// a path whose extension the table maps to it, so the overlay and a child never import the
+    /// same file.
+    pub fn reserve_language(&mut self, language: impl Into<String>) {
+        self.reserved.insert(language.into());
+    }
+
+    /// The fallback route's language, if one is registered.
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
     }
 
     /// Registered language names, sorted.
@@ -171,15 +223,68 @@ impl RouterAdapter {
         {
             return Some("config");
         }
-        let (_, ext) = file.rsplit_once('.')?;
-        let lang = self.extensions.get(ext)?;
-        if self.routes.contains_key(lang) {
-            return Some(lang.as_str());
+        if let Some(lang) = file
+            .rsplit_once('.')
+            .and_then(|(_, ext)| self.extensions.get(ext))
+        {
+            if self.routes.contains_key(lang) {
+                return Some(lang.as_str());
+            }
+            if lang == "javascript" && self.routes.contains_key("typescript") {
+                return Some("typescript");
+            }
         }
-        if lang == "javascript" && self.routes.contains_key("typescript") {
-            return Some("typescript");
+        self.claimed_by_child(path)
+    }
+
+    /// Paths the extension table does not route (custom globs, exact file names such as the text
+    /// adapter's `flow.txt`, case variants): the registered child claiming the path itself, the
+    /// [fallback](Self::register_fallback) last. An extension the table gives to a registered or
+    /// [reserved](Self::reserve_language) language stays with that language whatever its case.
+    fn claimed_by_child(&self, path: &str) -> Option<&str> {
+        fn claims<'a>((lang, r): (&'a String, &Routed), path: &str) -> Option<&'a str> {
+            r.adapter
+                .language_for_path(path)
+                .is_some()
+                .then_some(lang.as_str())
         }
-        None
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let owner = file
+            .rsplit_once('.')
+            .and_then(|(_, ext)| self.extensions.get(&ext.to_ascii_lowercase()))
+            .filter(|lang| self.routes.contains_key(*lang) || self.reserved.contains(*lang));
+        if let Some(owner) = owner {
+            return self
+                .routes
+                .get_key_value(owner)
+                .and_then(|route| claims(route, path));
+        }
+        let fallback = self.fallback.as_deref();
+        self.routes
+            .iter()
+            .filter(|(lang, _)| Some(lang.as_str()) != fallback)
+            .find_map(|route| claims(route, path))
+            .or_else(|| {
+                fallback
+                    .and_then(|f| self.routes.get_key_value(f))
+                    .and_then(|route| claims(route, path))
+            })
+    }
+
+    /// Only the fallback-owned part of the fallback route's own `import_repo`: a container is
+    /// kept when no specific route already imported its path (`claimed`) and
+    /// [`Self::language_of_path`] assigns it to the fallback.
+    fn fallback_part(&self, mut part: Snapshot, claimed: &BTreeSet<String>) -> Snapshot {
+        let Some(fallback) = self.fallback.as_deref() else {
+            return part;
+        };
+        part.containers.retain(|_, c| {
+            !claimed.contains(&c.path_meta) && self.language_of_path(&c.path_meta) == Some(fallback)
+        });
+        let kept = &part.containers;
+        part.symbols
+            .retain(|_, sv| kept.contains_key(&sv.container_id));
+        part
     }
 
     /// The sub-snapshot a single-language child sees: only `language`'s containers and symbols,
@@ -525,14 +630,31 @@ impl LanguageAdapter for RouterAdapter {
             .parse_symbol_in_language(language, body)
     }
 
+    /// Every specific route imports first; the fallback route (if any) last, keeping only the
+    /// files no specific route imported or owns (see [`Self::register_fallback`]).
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        let fallback = self.fallback.as_deref();
         let mut parts = Vec::new();
         for (lang, r) in &self.routes {
+            if Some(lang.as_str()) == fallback {
+                continue;
+            }
             let part = r
                 .adapter
                 .import_repo(repo_root)
                 .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
             parts.push((lang.clone(), part));
+        }
+        if let Some((lang, r)) = fallback.and_then(|f| self.routes.get_key_value(f)) {
+            let claimed: BTreeSet<String> = parts
+                .iter()
+                .flat_map(|(_, p)| p.containers.values().map(|c| c.path_meta.clone()))
+                .collect();
+            let part = r
+                .adapter
+                .import_repo(repo_root)
+                .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
+            parts.push((lang.clone(), self.fallback_part(part, &claimed)));
         }
         Self::merge_language_snapshots(parts)
     }
@@ -843,6 +965,349 @@ mod tests {
         assert_eq!(
             php_only.language_for_path("resources/views/home.blade.php"),
             None
+        );
+    }
+
+    /// Child that claims every path with one of `exts` (any case) and whose `import_repo`
+    /// returns one container + one symbol per path in `paths`, whatever their extension (a
+    /// deliberately greedy fallback).
+    #[derive(Debug)]
+    struct Greedy {
+        lang: &'static str,
+        exts: &'static [&'static str],
+        paths: &'static [&'static str],
+    }
+
+    impl Greedy {
+        fn snapshot(&self, paths: &[&str]) -> Snapshot {
+            let mut snap = Snapshot::default();
+            for path in paths {
+                let cid = format!("ctr_{}_{path}", self.lang);
+                let mut ctr =
+                    sace_model::Container::new(cid.clone(), self.lang, "file", *path, true);
+                let sid = format!("sym_{}_{path}", self.lang);
+                ctr.members.push(sid.clone());
+                ctr.rehash();
+                snap.containers.insert(cid.clone(), ctr);
+                snap.symbols
+                    .insert(sid.clone(), symbol(&sid, self.lang, &cid));
+            }
+            snap
+        }
+    }
+
+    impl LanguageAdapter for Greedy {
+        fn language(&self) -> &str {
+            self.lang
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::DynamicPartial
+        }
+        fn compute_derived_writes(
+            &self,
+            _: &Snapshot,
+            _: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+            CompatClass::Unknown
+        }
+        fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validate_scoped(
+            &self,
+            _: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            _: &Snapshot,
+            cid: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Ok(ProjectedContainer {
+                files: BTreeMap::from([(cid.clone(), self.lang.to_string())]),
+                maps: BTreeMap::new(),
+            })
+        }
+        fn import_repo(&self, _: &str) -> Result<Snapshot, String> {
+            Ok(self.snapshot(self.paths))
+        }
+        fn import_files(&self, _: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+            let paths: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+            Ok(self.snapshot(&paths))
+        }
+        fn language_for_path(&self, path: &str) -> Option<String> {
+            let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+            self.exts
+                .contains(&ext.as_str())
+                .then(|| self.lang.to_string())
+        }
+    }
+
+    fn greedy(lang: &'static str, exts: &'static [&'static str]) -> Box<dyn LanguageAdapter> {
+        Box::new(Greedy {
+            lang,
+            exts,
+            paths: &[],
+        })
+    }
+
+    fn symbol(sid: &str, lang: &str, cid: &str) -> SymbolVersion {
+        let mut sv = SymbolVersion {
+            symbol_id: sid.into(),
+            alive: true,
+            language: lang.into(),
+            kind: "document".into(),
+            display_name: sid.into(),
+            namespace: "default".into(),
+            container_id: cid.into(),
+            parent_id: None,
+            visibility: "public".into(),
+            body: "x\n".into(),
+            doc: String::new(),
+            contract: Contract::new(lang, ""),
+            refs: BTreeSet::new(),
+            order_rank: 1024,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    }
+
+    const TEXT_EXTS: &[&str] = &[
+        "rs", "toml", "md", "sql", "txt", "nix", "lean", "json", "tf",
+    ];
+
+    #[test]
+    fn fallback_never_outranks_a_registered_specific_route() {
+        let router = RouterAdapter::new()
+            .with("rust", Box::new(Named("rust")))
+            .with("config", Box::new(Named("config")))
+            .with("markdown", Box::new(Named("markdown")))
+            .with("sql", Box::new(Named("sql")))
+            // Sorts AFTER `text`, claims `.tf` itself (no table entry): still beats the fallback.
+            .with("zz_hcl", greedy("zz_hcl", &["tf"]))
+            .with_fallback("text", greedy("text", TEXT_EXTS));
+        for (path, expected) in [
+            ("src/lib.rs", Some("rust")),
+            ("Cargo.toml", Some("config")),
+            ("package.json", Some("config")),
+            ("Dockerfile", Some("config")),
+            ("README.md", Some("markdown")),
+            // A case variant of a registered language's extension never falls through to text.
+            ("README.MD", None),
+            ("db/001.sql", Some("sql")),
+            ("infra/main.tf", Some("zz_hcl")),
+            ("notes.txt", Some("text")),
+            ("flake.nix", Some("text")),
+            ("proofs/Commit.LEAN", Some("text")),
+            ("legacy/PAYROLL.cbl", None),
+            ("LICENSE", None),
+        ] {
+            assert_eq!(
+                router.language_for_path(path).as_deref(),
+                expected,
+                "{path}"
+            );
+        }
+        assert_eq!(router.fallback(), Some("text"));
+        // Registration order does not matter: a specific route registered AFTER the fallback
+        // still wins its extensions.
+        let late = RouterAdapter::new()
+            .with_fallback("text", greedy("text", TEXT_EXTS))
+            .with("rust", Box::new(Named("rust")));
+        assert_eq!(
+            late.language_for_path("src/main.rs").as_deref(),
+            Some("rust")
+        );
+        assert_eq!(late.language_for_path("notes.txt").as_deref(), Some("text"));
+    }
+
+    #[test]
+    fn fallback_takes_known_extensions_only_without_their_adapter_or_reservation() {
+        let mut router = RouterAdapter::new()
+            .with("rust", Box::new(Named("rust")))
+            .with_fallback("text", greedy("text", TEXT_EXTS));
+        // No config / markdown adapter: the extensions the fallback claims are its own.
+        assert_eq!(
+            router.language_for_path("Cargo.toml").as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            router.language_for_path("docs/a.md").as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            router.language_for_path("src/lib.rs").as_deref(),
+            Some("rust")
+        );
+        // `markdown=builtin` lives in an overlay outside the router: reserving it keeps `.md`
+        // away from the fallback in every case.
+        router.reserve_language("markdown");
+        assert_eq!(router.language_for_path("docs/a.md"), None);
+        assert_eq!(router.language_for_path("docs/A.MD"), None);
+        assert_eq!(
+            router.language_for_path("Cargo.toml").as_deref(),
+            Some("text")
+        );
+    }
+
+    #[test]
+    fn without_a_fallback_unregistered_languages_still_fail_closed() {
+        let router = RouterAdapter::new().with("rust", Box::new(Named("rust")));
+        assert_eq!(router.fallback(), None);
+        for path in [
+            "notes.txt",
+            "Cargo.toml",
+            "flake.nix",
+            "proofs/A.lean",
+            "a.tmpl",
+        ] {
+            assert_eq!(router.language_for_path(path), None, "{path}");
+        }
+        let mut snap = ctr_snapshot(&[("notes.txt", "text")]);
+        let sv = symbol("sym_t", "text", "ctr_0");
+        snap.symbols.insert(sv.symbol_id.clone(), sv.clone());
+        let diags = router
+            .validate_scoped(&snap, &BTreeSet::from(["sym_t".to_string()]))
+            .unwrap_err();
+        assert!(
+            diags[0]
+                .message
+                .contains("`text` has no registered adapter"),
+            "{diags:?}"
+        );
+        let err = router
+            .project_container(&snap, &"ctr_0".to_string())
+            .unwrap_err();
+        assert!(
+            err.contains("no language adapter registered for `text`"),
+            "{err}"
+        );
+        assert!(router.analyze_symbol(&snap, &sv).is_err());
+        assert!(router.parse_symbol_in_language("text", "x\n").is_err());
+
+        // The same calls route once a `text` fallback is configured, while a language that
+        // neither a route nor the fallback serves keeps failing closed.
+        let with_text = RouterAdapter::new()
+            .with("rust", Box::new(Named("rust")))
+            .with_fallback("text", greedy("text", &["txt"]));
+        assert!(
+            with_text
+                .validate_scoped(&snap, &BTreeSet::from(["sym_t".to_string()]))
+                .is_ok()
+        );
+        let mut cobol = ctr_snapshot(&[("legacy/PAYROLL.cbl", "cobol")]);
+        cobol
+            .symbols
+            .insert("sym_c".into(), symbol("sym_c", "cobol", "ctr_0"));
+        assert!(
+            with_text
+                .validate_scoped(&cobol, &BTreeSet::from(["sym_c".to_string()]))
+                .is_err()
+        );
+        assert!(
+            with_text
+                .project_container(&cobol, &"ctr_0".to_string())
+                .is_err()
+        );
+        assert_eq!(with_text.language_for_path("legacy/PAYROLL.cbl"), None);
+    }
+
+    #[test]
+    fn import_gives_specific_routes_priority_over_a_greedy_fallback() {
+        let mut router = RouterAdapter::new()
+            .with(
+                "rust",
+                Box::new(Greedy {
+                    lang: "rust",
+                    exts: &[],
+                    paths: &["src/lib.rs"],
+                }),
+            )
+            .with(
+                "config",
+                Box::new(Greedy {
+                    lang: "config",
+                    exts: &[],
+                    paths: &["Cargo.toml", ".env.example"],
+                }),
+            )
+            .with_fallback(
+                "text",
+                Box::new(Greedy {
+                    lang: "text",
+                    exts: &["rs", "toml", "example", "md", "txt", "lean"],
+                    paths: &[
+                        "src/lib.rs",
+                        "Cargo.toml",
+                        ".env.example",
+                        "README.md",
+                        "notes.txt",
+                        "proofs/A.lean",
+                        "bin/tool.exe",
+                    ],
+                }),
+            );
+        router.reserve_language("markdown");
+        let snap = router.import_repo("/repo").unwrap();
+        let owners: BTreeMap<&str, &str> = snap
+            .containers
+            .values()
+            .map(|c| (c.path_meta.as_str(), c.language.as_str()))
+            .collect();
+        assert_eq!(
+            owners,
+            BTreeMap::from([
+                (".env.example", "config"),
+                ("Cargo.toml", "config"),
+                ("notes.txt", "text"),
+                ("proofs/A.lean", "text"),
+                ("src/lib.rs", "rust"),
+            ])
+        );
+        // Every symbol the fallback dropped a container for is gone with it.
+        assert_eq!(snap.symbols.len(), 5);
+        assert!(
+            snap.symbols
+                .values()
+                .all(|sv| snap.containers.contains_key(&sv.container_id))
+        );
+
+        // Incremental import: the same split, path by path.
+        let paths: Vec<String> = [
+            "src/lib.rs",
+            "Cargo.toml",
+            "README.md",
+            "notes.txt",
+            "x.exe",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let part = router.import_files("/repo", &paths).unwrap();
+        let owners: BTreeMap<&str, &str> = part
+            .containers
+            .values()
+            .map(|c| (c.path_meta.as_str(), c.language.as_str()))
+            .collect();
+        assert_eq!(
+            owners,
+            BTreeMap::from([
+                ("Cargo.toml", "config"),
+                ("notes.txt", "text"),
+                ("src/lib.rs", "rust"),
+            ])
         );
     }
 }

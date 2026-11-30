@@ -25,6 +25,7 @@ sace-adapter-css.workspace = true
 sace-adapter-html.workspace = true
 sace-adapter-config.workspace = true
 sace-adapter-sql.workspace = true
+sace-adapter-text.workspace = true
 sace-adapter-stdio.workspace = true
 sace-git.workspace = true
 sace-mcp.workspace = true
