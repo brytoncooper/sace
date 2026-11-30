@@ -416,6 +416,7 @@ impl ScratchDir {
                     // `/var` -> `/private/var`) so reported paths match the child's `pwd`.
                     let guard = Self(dir);
                     let canon = fs::canonicalize(&guard.0)
+                        .map(plain_path)
                         .map_err(|e| format!("canonicalize scratch dir: {e}"))?;
                     let mut guard = guard;
                     guard.0 = canon;
@@ -1053,14 +1054,98 @@ fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(target, dst).map_err(|e| format!("symlink {}: {e}", dst.display()))
 }
 
-#[cfg(not(unix))]
-fn link_any(_target: &Path, _dst: &Path) -> Result<(), String> {
-    Ok(())
+/// Windows: a directory or file symlink when this process may create one (Developer Mode or an
+/// elevated token), else an NTFS junction for a directory (no privilege needed) and a copy for
+/// a file. A dangling target is skipped: there is nothing to reach through it. Removing the
+/// scratch dir deletes junctions and symlinks themselves, never what they point at.
+#[cfg(windows)]
+fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let resolved = match dst.parent() {
+        Some(parent) if target.is_relative() => parent.join(target),
+        _ => target.to_path_buf(),
+    };
+    match fs::metadata(&resolved) {
+        Ok(meta) if meta.is_dir() => {
+            if symlink_dir(target, dst).is_ok() {
+                return Ok(());
+            }
+            junction(&plain_path(resolved), dst)
+        }
+        Ok(_) => {
+            if symlink_file(target, dst).is_ok() {
+                return Ok(());
+            }
+            fs::copy(&resolved, dst)
+                .map(drop)
+                .map_err(|e| format!("copy {}: {e}", resolved.display()))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Create the NTFS junction `dst` -> `target` (an absolute directory) with `mklink /J`, which
+/// needs no privilege. The paths are quoted for `cmd.exe`; `%` and `"` cannot be quoted, so a
+/// path holding either is refused instead of being mangled.
+#[cfg(windows)]
+fn junction(target: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt as _;
+    let (t, d) = (target.display().to_string(), dst.display().to_string());
+    if t.contains(['%', '"']) || d.contains(['%', '"']) {
+        return Err(format!(
+            "junction {d}: `%` or `\"` in the path cannot be passed to mklink"
+        ));
+    }
+    let out = Command::new("cmd")
+        .raw_arg(format!("/D /C mklink /J \"{d}\" \"{t}\""))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("junction {d}: cannot run cmd /C mklink: {e}"))?;
+    if out.status.success() && fs::symlink_metadata(dst).is_ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "junction {d} -> {t} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
+    Err(format!(
+        "cannot link {} -> {}: this platform has no symlink support in run_tests",
+        dst.display(),
+        target.display()
+    ))
 }
 
 fn link_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    let abs = fs::canonicalize(src).map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
+    let abs = fs::canonicalize(src)
+        .map(plain_path)
+        .map_err(|e| format!("canonicalize {}: {e}", src.display()))?;
     link_any(&abs, dst)
+}
+
+/// `p` without the verbatim `\\?\` prefix `fs::canonicalize` adds on Windows, when the rest is
+/// an ordinary drive path. `cmd.exe`, which runs every `.cmd` / `.bat` shim, refuses a
+/// verbatim working directory and silently falls back to `C:\Windows`. Other paths, and every
+/// path off Windows, are returned unchanged.
+fn plain_path(p: PathBuf) -> PathBuf {
+    if cfg!(windows)
+        && let Some(rest) = p.to_str().and_then(strip_verbatim_drive)
+    {
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+/// `C:\x` for `\\?\C:\x`; `None` for anything else (no prefix, `\\?\UNC\...`, devices).
+fn strip_verbatim_drive(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
 }
 
 struct Outcome {
@@ -1397,8 +1482,58 @@ fn child_command(
             cmd.arg("-n").arg(n.to_string()).arg(program);
             cmd
         }
+        #[cfg(windows)]
+        _ => Command::new(
+            pathext_program(
+                program,
+                cwd,
+                path_var,
+                std::env::var("PATHEXT").ok().as_deref(),
+            )
+            .map_or_else(|| PathBuf::from(program), plain_path),
+        ),
+        #[cfg(not(windows))]
         _ => Command::new(program),
     }
+}
+
+/// The file Windows runs for `program`, found through `PATHEXT` (default
+/// `.COM;.EXE;.BAT;.CMD`). Rust's `Command` only tries `<program>.exe`, so `npm`, `npx`, `pnpm`
+/// and `nx` (`*.cmd` shims) would not be found; given the shim's full path, `Command` runs it
+/// through `cmd.exe` with correct argument escaping. A name that already ends in a `PATHEXT`
+/// extension is taken as is. Bare names are searched in `path_var`; names with a separator are
+/// resolved against `cwd`. `None` when nothing matches (the spawn then reports it missing).
+#[cfg(windows)]
+fn pathext_program(
+    program: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let exts: Vec<String> = pathext
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| e.starts_with('.') && e.len() > 1)
+        .collect();
+    let lower = program.to_ascii_lowercase();
+    let names: Vec<String> = if exts.iter().any(|e| lower.ends_with(e.as_str())) {
+        vec![program.to_string()]
+    } else {
+        exts.iter().map(|e| format!("{program}{e}")).collect()
+    };
+    let dirs: Vec<PathBuf> = if program.contains(['/', '\\']) {
+        vec![cwd.to_path_buf()]
+    } else {
+        path_var.map_or_else(Vec::new, |p| std::env::split_paths(p).collect())
+    };
+    dirs.iter()
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| p.is_file())
 }
 
 /// Outcome of planning `run_tests(impacted_only: true)`: copied into the
@@ -3186,7 +3321,10 @@ mod cargo_target_dir_tests {
 
 #[cfg(test)]
 mod build_budget_tests {
-    use super::{build_niceness, cargo_build_jobs, child_command, program_resolves};
+    use super::{build_niceness, cargo_build_jobs};
+    #[cfg(unix)]
+    use super::{child_command, program_resolves};
+    #[cfg(unix)]
     use std::path::Path;
 
     #[test]
@@ -3213,6 +3351,8 @@ mod build_budget_tests {
         assert_eq!(build_niceness(Some("-3")), None);
     }
 
+    // `nice` and `sh` are Unix tools; Windows resolution is covered by `windows_overlay_tests`.
+    #[cfg(unix)]
     #[test]
     fn only_a_resolvable_command_is_wrapped_in_nice() {
         let cwd = std::env::temp_dir();
@@ -3240,6 +3380,178 @@ mod build_budget_tests {
             assert_eq!(on.get_program(), nice.as_os_str());
             assert_eq!(on.get_args().collect::<Vec<_>>(), ["-n", "10", "sh"]);
         }
+    }
+}
+
+// Windows sandbox: links of untouched directories, `.cmd` shims and plain working dirs.
+#[cfg(all(test, windows))]
+mod windows_overlay_tests {
+    use super::{
+        Overlay, ScratchDir, TestRunSpec, junction, link_any, pathext_program, plain_path,
+        spawn_and_wait, strip_verbatim_drive,
+    };
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(p, text)
+    }
+
+    #[test]
+    fn verbatim_drive_paths_become_plain_and_others_are_kept() {
+        assert_eq!(strip_verbatim_drive(r"\\?\C:\Users\x"), Some(r"C:\Users\x"));
+        assert_eq!(strip_verbatim_drive(r"\\?\UNC\srv\share"), None);
+        assert_eq!(strip_verbatim_drive(r"C:\Users\x"), None);
+        assert_eq!(
+            plain_path(PathBuf::from(r"\\?\D:\repo")),
+            PathBuf::from(r"D:\repo")
+        );
+        let ws = ScratchDir::create().unwrap();
+        assert!(
+            !ws.path().to_string_lossy().starts_with(r"\\?\"),
+            "the sandbox dir is a plain path: {}",
+            ws.path().display()
+        );
+    }
+
+    #[test]
+    fn untouched_dirs_are_reachable_and_removing_the_sandbox_keeps_repo_root() {
+        let repo = ScratchDir::create().unwrap();
+        put(
+            repo.path(),
+            "node_modules/m/index.js",
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        put(repo.path(), "backend/app.py", "x = 1\n").unwrap();
+        put(repo.path(), "README.md", "hi\n").unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let mut overlay = Overlay::default();
+        overlay
+            .walk(
+                repo.path(),
+                "",
+                ws.path(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_eq!(overlay.linked_dirs, 2, "backend/ and node_modules/");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("node_modules/m/index.js")).unwrap(),
+            "module.exports = 1;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("backend/app.py")).unwrap(),
+            "x = 1\n"
+        );
+        drop(ws);
+        assert!(repo.path().join("node_modules/m/index.js").is_file());
+        assert!(repo.path().join("backend/app.py").is_file());
+    }
+
+    #[test]
+    fn a_junction_needs_no_privilege_and_its_removal_keeps_the_target() {
+        let repo = ScratchDir::create().unwrap();
+        put(repo.path(), "pkg/inner.txt", "kept\n").unwrap();
+        let ws = ScratchDir::create().unwrap();
+        junction(&repo.path().join("pkg"), &ws.path().join("pkg")).unwrap();
+        assert!(
+            fs::symlink_metadata(ws.path().join("pkg"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("pkg/inner.txt")).unwrap(),
+            "kept\n"
+        );
+        drop(ws);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("pkg/inner.txt")).unwrap(),
+            "kept\n"
+        );
+    }
+
+    #[test]
+    fn linked_files_and_dangling_targets_never_fail_the_overlay() {
+        let repo = ScratchDir::create().unwrap();
+        put(repo.path(), "data.txt", "bytes\n").unwrap();
+        let ws = ScratchDir::create().unwrap();
+        link_any(&repo.path().join("data.txt"), &ws.path().join("data.txt")).unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.path().join("data.txt")).unwrap(),
+            "bytes\n"
+        );
+        link_any(&repo.path().join("missing"), &ws.path().join("missing")).unwrap();
+        assert!(fs::symlink_metadata(ws.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn cmd_shims_resolve_through_pathext() {
+        let bin = ScratchDir::create().unwrap();
+        put(bin.path(), "tool.cmd", "@echo off\r\n").unwrap();
+        put(bin.path(), "tool", "#!/bin/sh\n").unwrap();
+        put(bin.path(), "both.exe", "").unwrap();
+        put(bin.path(), "both.cmd", "").unwrap();
+        let path = std::env::join_paths([bin.path()]).unwrap();
+        let find = |p: &str| pathext_program(p, bin.path(), Some(&path), None);
+        assert_eq!(
+            find("tool"),
+            Some(bin.path().join("tool.cmd")),
+            "never the extensionless sh script"
+        );
+        assert_eq!(find("TOOL.CMD"), Some(bin.path().join("TOOL.CMD")));
+        assert_eq!(
+            find("both"),
+            Some(bin.path().join("both.exe")),
+            "PATHEXT order"
+        );
+        assert_eq!(
+            pathext_program("both", bin.path(), Some(&path), Some(".CMD;.EXE")),
+            Some(bin.path().join("both.cmd"))
+        );
+        assert_eq!(find(r".\tool"), Some(bin.path().join(r".\tool.cmd")));
+        assert_eq!(find("absent"), None);
+        assert_eq!(find(""), None);
+    }
+
+    #[test]
+    fn a_cmd_shim_runs_by_bare_name_in_the_plain_sandbox_dir() {
+        let bin = ScratchDir::create().unwrap();
+        put(
+            bin.path(),
+            "shim.cmd",
+            "@echo off\r\necho arg=%~1\r\necho cwd=%CD%\r\n",
+        )
+        .unwrap();
+        let ws = ScratchDir::create().unwrap();
+        let mut path = vec![bin.path().to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut spec = TestRunSpec::new("shim", vec!["a b".to_string()], Some(30_000), None);
+        spec.env = vec![(
+            "PATH".to_string(),
+            std::env::join_paths(path)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        )];
+        let out = spawn_and_wait(&spec, ws.path(), None).unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert!(out.stdout.contains("arg=a b"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains(&format!("cwd={}", ws.path().display())),
+            "cmd.exe ran in the sandbox, not C:\\Windows: {}",
+            out.stdout
+        );
     }
 }
 
