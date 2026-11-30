@@ -1361,6 +1361,11 @@ fn spawn_and_wait(
             cmd.env_remove("RUSTC_WRAPPER");
         }
     }
+    // Go's GOPATH / module cache / build cache: inherited locations are kept, but never one
+    // inside repo_root (redirected to a per-repo dir outside it).
+    for (key, dir) in go_env_overrides(spec, repo_root, &|k| std::env::var_os(k)) {
+        cmd.env(key, dir);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1494,6 +1499,87 @@ pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf
         .map(|(_, v)| PathBuf::from(v))
         .filter(|dir| target_dir_outside_repo(dir, repo_root))
         .unwrap_or_else(|| isolated_cargo_target_dir(repo_root))
+}
+
+/// Go's writable directories (`GOPATH` incl. `pkg/mod`, the module cache, the build cache).
+const GO_CACHE_VARS: [&str; 3] = ["GOPATH", "GOMODCACHE", "GOCACHE"];
+
+/// Persistent per-repo directory a `run_tests` child uses for Go variable `key` (one of
+/// [`GO_CACHE_VARS`]) when the inherited location lies inside `repo_root`: under the system temp
+/// dir, shared across processes (Go's caches are safe for concurrent use), so repeated runs stay
+/// incremental and no `go` command ever writes into the real repository.
+#[must_use]
+pub fn isolated_go_dir(repo_root: Option<&Path>, key: &str) -> PathBuf {
+    let repo = repo_root.map_or_else(
+        || "no-repo-root".to_string(),
+        |r| r.to_string_lossy().to_string(),
+    );
+    let hash = sace_model::sha256_hex(repo.as_bytes());
+    std::env::temp_dir()
+        .join("sace-test-go")
+        .join(&hash[..16])
+        .join(key.to_ascii_lowercase())
+}
+
+/// Whether `path` lies inside `root`: lexically, or after resolving symlinks of its nearest
+/// existing ancestor. A relative path counts as inside (it would resolve against the sandbox,
+/// whose untouched directories are symlinks into `root`).
+fn path_inside(path: &Path, root: &Path) -> bool {
+    if path.is_relative() || path.starts_with(root) {
+        return true;
+    }
+    let Ok(real_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    path.ancestors()
+        .find_map(|a| fs::canonicalize(a).ok())
+        .is_some_and(|real| real.starts_with(&real_root))
+}
+
+/// `GOPATH` / `GOMODCACHE` / `GOCACHE` overrides for a `run_tests` child of `spec` (applied to
+/// EVERY command, since `sh -c`, `make` and scripts spawn `go` too). A variable the spec sets
+/// itself is never touched; an inherited (`inherited`) location OUTSIDE `repo_root` is preserved
+/// as is (no override), so the user's module and build caches stay shared and warm. Only a
+/// location Go would write INSIDE `repo_root` (an explicit value, or the default derived from
+/// `HOME` / `XDG_CACHE_HOME` / `GOPATH` when unset) is redirected to [`isolated_go_dir`].
+fn go_env_overrides(
+    spec: &TestRunSpec,
+    repo_root: Option<&Path>,
+    inherited: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, PathBuf)> {
+    let Some(root) = repo_root else {
+        return Vec::new();
+    };
+    let value = |key: &str| {
+        spec_env_value(spec, key)
+            .map(std::ffi::OsString::from)
+            .or_else(|| inherited(key).filter(|v| !v.is_empty()))
+    };
+    let mut overrides = Vec::new();
+    for key in GO_CACHE_VARS {
+        if spec_env_value(spec, key).is_some() {
+            continue;
+        }
+        let dirs: Vec<PathBuf> = match value(key) {
+            Some(v) if key == "GOCACHE" && v == "off" => Vec::new(),
+            Some(v) => std::env::split_paths(&v).collect(),
+            None => {
+                let default_base = match key {
+                    "GOCACHE" => value("XDG_CACHE_HOME").or_else(|| value("HOME")),
+                    "GOMODCACHE" => value("GOPATH").or_else(|| value("HOME")),
+                    _ => value("HOME"),
+                };
+                default_base
+                    .and_then(|v| std::env::split_paths(&v).next())
+                    .into_iter()
+                    .collect()
+            }
+        };
+        if dirs.iter().any(|d| path_inside(d, root)) {
+            overrides.push((key, isolated_go_dir(Some(root), key)));
+        }
+    }
+    overrides
 }
 
 /// The last non-empty value `spec.env` sets for `key`.
@@ -1652,8 +1738,9 @@ impl ImpactRun {
 /// The test runner `spec` invokes, as a key of
 /// [`sace_engine::ImpactTestPlan::suggested_filters`]: `cargo` (`cargo [+tc] test`), `pytest`
 /// (`pytest`, `py.test`, `python -m pytest`), `node` (`node ... --test`) or `phpunit`
-/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`). `None` for anything else
-/// (`sh -c`, `make`, `cargo nextest`, ...), which then always runs in full.
+/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`) or `go` (`go test ...`). `None`
+/// for anything else (`sh -c`, `make`, `cargo nextest`, `go vet`, ...), which then always runs in
+/// full.
 pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
     let base = |p: &str| -> String {
         let file = p.rsplit(['/', '\\']).next().unwrap_or(p);
@@ -1668,6 +1755,7 @@ pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
         }
         "pytest" | "py.test" => Some("pytest"),
         "phpunit" => Some("phpunit"),
+        "go" => (args.first() == Some(&"test")).then_some("go"),
         "node" => args.contains(&"--test").then_some("node"),
         "php" => args
             .first()
@@ -1702,8 +1790,8 @@ pub fn apply_impact_plan(
     }
     let Some(runner) = test_runner_kind(&spec) else {
         let note = full(format!(
-            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit; \
-             with repo_root also vitest, nx, xcodebuild test, gradle test)",
+            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit, \
+             go test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
             spec.command
         ));
         return (spec, note);
@@ -1727,8 +1815,31 @@ pub fn apply_impact_plan(
             )),
         );
     };
+    // `go test`: arguments after `-args` go to the test binary, so the `-run` filter goes before
+    // it; a caller's own `-run` is kept (a second one would silently replace it).
+    let go_flags_end = (runner == "go").then(|| {
+        spec.args
+            .iter()
+            .position(|a| a == "-args" || a == "--args")
+            .unwrap_or(spec.args.len())
+    });
+    if let Some(end) = go_flags_end
+        && spec.args.iter().take(end).any(|a| {
+            matches!(a.as_str(), "-run" | "--run")
+                || a.starts_with("-run=")
+                || a.starts_with("--run=")
+        })
+    {
+        return (
+            spec,
+            full("`go test` already selects tests with its own `-run`".to_string()),
+        );
+    }
     let skip = usize::from(runner == "cargo" && spec.args.iter().any(|a| a == "--"));
+    let at = go_flags_end.unwrap_or(spec.args.len());
+    let binary_args = spec.args.split_off(at);
     spec.args.extend(filters.iter().skip(skip).cloned());
+    spec.args.extend(binary_args);
     let note = format!(
         "impacted_only: running {} impacted `{runner}` test filter(s) ({} symbols visited)",
         names.len(),
@@ -4348,5 +4459,249 @@ mod warm_target_and_caps_tests {
         for (name, body) in files {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), body);
         }
+    }
+}
+
+#[cfg(test)]
+mod go_runner_tests {
+    #[cfg(unix)]
+    use super::go_env_overrides;
+    use super::{TestRunSpec, apply_impact_plan, isolated_go_dir, test_runner_kind};
+    use sace_engine::impact::runner_filter_args;
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(unix)]
+    use std::ffi::OsString;
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// A non-fallback plan selecting `(runner, name)` tests, with the engine's own filters.
+    fn plan(tests: &[(&str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 3,
+            ..ImpactTestPlan::default()
+        };
+        let mut by_runner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (runner, name) in tests {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("sym_{name}"),
+                name: (*name).to_string(),
+                kind: "function".to_string(),
+                language: "go".to_string(),
+                container_id: "ctr_math_test".to_string(),
+                path: "pkg/math/add_test.go".to_string(),
+                runner: (*runner).to_string(),
+                filters: vec![(*name).to_string()],
+                depth: 1,
+            });
+            by_runner
+                .entry((*runner).to_string())
+                .or_default()
+                .insert((*name).to_string());
+        }
+        plan.suggested_filters = by_runner
+            .iter()
+            .map(|(r, n)| (r.clone(), runner_filter_args(r, n)))
+            .collect();
+        plan
+    }
+
+    #[test]
+    fn go_test_is_a_recognized_runner_but_other_go_subcommands_are_not() {
+        assert_eq!(
+            test_runner_kind(&spec("go", &["test", "./..."])),
+            Some("go")
+        );
+        assert_eq!(
+            test_runner_kind(&spec("/usr/local/go/bin/go", &["test", "-v", "./pkg/..."])),
+            Some("go")
+        );
+        assert_eq!(test_runner_kind(&spec("go", &["build", "./..."])), None);
+        assert_eq!(test_runner_kind(&spec("go", &["vet", "./..."])), None);
+        assert_eq!(test_runner_kind(&spec("go", &[])), None);
+    }
+
+    #[test]
+    fn impacted_go_tests_append_one_anchored_run_filter() {
+        let p = plan(&[("go", "TestB"), ("go", "TestA"), ("cargo", "rust_only")]);
+        let (narrowed, run) = apply_impact_plan(spec("go", &["test", "./..."]), &p);
+        assert_eq!(narrowed.args, ["test", "./...", "-run", "^(TestA|TestB)$"]);
+        assert_eq!(
+            run.tests,
+            Some(vec!["TestA".to_string(), "TestB".to_string()])
+        );
+        assert!(
+            run.note.unwrap_or_default().contains("impacted `go` test"),
+            "narrowed note"
+        );
+    }
+
+    #[test]
+    fn the_run_filter_goes_before_test_binary_args() {
+        let p = plan(&[("go", "FuzzParse")]);
+        let (narrowed, _) = apply_impact_plan(
+            spec("go", &["test", "./...", "-args", "-run", "binary-flag"]),
+            &p,
+        );
+        assert_eq!(
+            narrowed.args,
+            [
+                "test",
+                "./...",
+                "-run",
+                "^(FuzzParse)$",
+                "-args",
+                "-run",
+                "binary-flag"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_callers_own_run_selection_or_no_go_tests_keeps_the_full_command() {
+        let p = plan(&[("go", "TestA")]);
+        for args in [
+            &["test", "-run", "TestX", "./..."][..],
+            &["test", "-run=TestX", "./..."][..],
+            &["test", "--run=TestX", "./..."][..],
+        ] {
+            let (kept, run) = apply_impact_plan(spec("go", args), &p);
+            assert_eq!(kept.args, args);
+            assert!(run.tests.is_none());
+            assert!(
+                run.note.unwrap_or_default().contains("its own `-run`"),
+                "{args:?}"
+            );
+        }
+        let rust_only = plan(&[("cargo", "rust_only")]);
+        let (kept, run) = apply_impact_plan(spec("go", &["test", "./..."]), &rust_only);
+        assert_eq!(kept.args, ["test", "./..."]);
+        assert!(
+            run.note
+                .unwrap_or_default()
+                .contains("no impacted `go` tests")
+        );
+        let fell_back = ImpactTestPlan {
+            fallback_to_full: true,
+            fallback_reason: Some("touched `go.mod`".to_string()),
+            ..p
+        };
+        let (kept, run) = apply_impact_plan(spec("go", &["test", "./..."]), &fell_back);
+        assert_eq!(kept.args, ["test", "./..."]);
+        assert!(run.note.unwrap_or_default().contains("go.mod"));
+    }
+
+    // The cache tests below use `/`-rooted paths and `:`-separated `GOPATH` lists (Unix only).
+    #[cfg(unix)]
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: BTreeMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), OsString::from(v)))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[cfg(unix)]
+    fn keys(overrides: &[(&'static str, PathBuf)]) -> Vec<&'static str> {
+        overrides.iter().map(|(k, _)| *k).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_caches_outside_repo_root_are_preserved_untouched() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let inherited = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            ("GOPATH", "/nonexistent-sace/home/go"),
+            ("GOMODCACHE", "/nonexistent-sace/home/go/pkg/mod"),
+            ("GOCACHE", "/nonexistent-sace/cache/go-build"),
+        ]);
+        let s = spec("go", &["test", "./..."]);
+        assert!(go_env_overrides(&s, Some(root), &inherited).is_empty());
+        // Unset: Go's HOME-based defaults are outside repo_root too.
+        let home_only = env(&[("HOME", "/nonexistent-sace/home")]);
+        assert!(go_env_overrides(&s, Some(root), &home_only).is_empty());
+        // No repo_root: nothing to protect.
+        let inside = env(&[("GOCACHE", "/nonexistent-sace/repo/.gocache")]);
+        assert!(go_env_overrides(&s, None, &inside).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_caches_inside_repo_root_are_redirected_outside_it() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let s = spec("go", &["test", "./..."]);
+        let inherited = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            (
+                "GOPATH",
+                "/nonexistent-sace/other:/nonexistent-sace/repo/.gopath",
+            ),
+            ("GOMODCACHE", "/nonexistent-sace/home/go/pkg/mod"),
+            ("GOCACHE", "/nonexistent-sace/repo/.cache/go-build"),
+        ]);
+        let out = go_env_overrides(&s, Some(root), &inherited);
+        assert_eq!(keys(&out), ["GOPATH", "GOCACHE"]);
+        for (key, dir) in &out {
+            assert_eq!(dir, &isolated_go_dir(Some(root), key));
+            assert!(!dir.starts_with(root), "{}", dir.display());
+        }
+        // HOME inside repo_root: every unset default would land there.
+        let home_inside = env(&[("HOME", "/nonexistent-sace/repo/home")]);
+        assert_eq!(
+            keys(&go_env_overrides(&s, Some(root), &home_inside)),
+            ["GOPATH", "GOMODCACHE", "GOCACHE"]
+        );
+        // Unset GOMODCACHE follows a GOPATH inside repo_root; relative values count as inside.
+        let gopath_inside = env(&[
+            ("HOME", "/nonexistent-sace/home"),
+            ("GOPATH", "/nonexistent-sace/repo/go"),
+            ("GOCACHE", "relative/cache"),
+        ]);
+        assert_eq!(
+            keys(&go_env_overrides(&s, Some(root), &gopath_inside)),
+            ["GOPATH", "GOMODCACHE", "GOCACHE"]
+        );
+        // `GOCACHE=off` names no directory.
+        let off = env(&[("HOME", "/nonexistent-sace/home"), ("GOCACHE", "off")]);
+        assert!(go_env_overrides(&s, Some(root), &off).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_cache_dirs_the_spec_sets_itself_are_never_overridden() {
+        let root = Path::new("/nonexistent-sace/repo");
+        let mut s = spec("go", &["test", "./..."]);
+        s.env = vec![(
+            "GOCACHE".to_string(),
+            "/nonexistent-sace/repo/.gocache".to_string(),
+        )];
+        let inherited = env(&[("HOME", "/nonexistent-sace/home")]);
+        assert!(go_env_overrides(&s, Some(root), &inherited).is_empty());
+    }
+
+    #[test]
+    fn isolated_go_dirs_are_per_repo_and_per_variable() {
+        let a = Path::new("/nonexistent-sace/a");
+        let b = Path::new("/nonexistent-sace/b");
+        assert_ne!(
+            isolated_go_dir(Some(a), "GOCACHE"),
+            isolated_go_dir(Some(b), "GOCACHE")
+        );
+        assert_ne!(
+            isolated_go_dir(Some(a), "GOCACHE"),
+            isolated_go_dir(Some(a), "GOMODCACHE")
+        );
+        assert!(isolated_go_dir(Some(a), "GOPATH").starts_with(std::env::temp_dir()));
     }
 }
