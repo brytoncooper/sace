@@ -1,0 +1,19 @@
+{
+  "name": "@sace/adapter-quint",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test dist/__tests__/*.test.js",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@informalsystems/quint": "^0.35.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}

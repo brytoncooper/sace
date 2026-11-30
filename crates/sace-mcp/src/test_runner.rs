@@ -524,6 +524,7 @@ pub fn prepare_tests(
     if spec.command.trim().is_empty() {
         return Err("run_tests requires a non-empty `command`".into());
     }
+    let spec = with_local_quint(spec, repo_root);
     let (plan, tx_id) = match target {
         RunTarget::Staged { tx_id, plan } => (plan, Some(tx_id)),
         RunTarget::Committed { commit, mode } => {
@@ -1572,9 +1573,14 @@ impl ImpactRun {
 /// The test runner `spec` invokes, as a key of
 /// [`sace_engine::ImpactTestPlan::suggested_filters`]: `cargo` (`cargo [+tc] test`), `pytest`
 /// (`pytest`, `py.test`, `python -m pytest`), `node` (`node ... --test`) or `phpunit`
-/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`). `None` for anything else
-/// (`sh -c`, `make`, `cargo nextest`, ...), which then always runs in full.
+/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`), or `quint` (`quint test
+/// <module>.qnt`, see [`quint_test_call`]). `None` for anything else (`sh -c`, `make`,
+/// `cargo nextest`, ...), which then always runs in full.
 pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
+    // `quint test <module>.qnt` (direct, or `npx` / `bunx` / `pnpx`): see [`quint_test_call`].
+    if quint_test_call(spec).is_some() {
+        return Some("quint");
+    }
     let base = |p: &str| -> String {
         let file = p.rsplit(['/', '\\']).next().unwrap_or(p);
         file.strip_suffix(".exe").unwrap_or(file).to_string()
@@ -1622,12 +1628,16 @@ pub fn apply_impact_plan(
     }
     let Some(runner) = test_runner_kind(&spec) else {
         let note = full(format!(
-            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit; \
-             with repo_root also vitest, nx, xcodebuild test, gradle test)",
+            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit, \
+             quint test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
             spec.command
         ));
         return (spec, note);
     };
+    if runner == "quint" {
+        // One input module per `quint test`: narrowed per module, not by the merged filter.
+        return quint_selection(spec, plan);
+    }
     let names: Vec<String> = plan
         .tests
         .iter()
@@ -1722,6 +1732,158 @@ fn full_run(why: &str) -> ImpactRun {
         tests: None,
         note: Some(format!("impacted_only: ran the FULL command: {why}")),
     }
+}
+
+/// A `quint test` invocation ([`quint_test_call`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuintTestCall {
+    /// Index in `spec.args` of the `test` subcommand (`0` when `quint` is the program itself).
+    test_at: usize,
+    /// The input module: the first `*.qnt` argument after `test` (as written, e.g. `./m.qnt`).
+    file: Option<String>,
+}
+
+/// Whether program / launcher argument `tool` is the Quint CLI: `quint`, a path ending in
+/// `/quint` (`models/node_modules/.bin/quint`), or the npm package `@informalsystems/quint`
+/// (optionally `@<version>`).
+fn is_quint_tool(tool: &str) -> bool {
+    let pkg = tool.strip_prefix("@informalsystems/").unwrap_or(tool);
+    pkg == "quint"
+        || pkg.starts_with("quint@")
+        || (!tool.starts_with('@') && exe_name(tool) == "quint")
+}
+
+/// The `quint test` invocation of `spec`: direct (`quint test ...`, `<dir>/node_modules/.bin/quint
+/// test ...`) or through `npx` / `bunx` / `pnpx` with only `-y` / `--yes` / `--no` /
+/// `--no-install` / `-q` / `--quiet` before the tool. `None` for other subcommands (`verify`,
+/// `run`, `typecheck`) and launcher options this parser does not understand.
+fn quint_test_call(spec: &TestRunSpec) -> Option<QuintTestCall> {
+    let args = &spec.args;
+    let test_at = if is_quint_tool(&spec.command) {
+        0
+    } else if matches!(exe_name(&spec.command), "npx" | "bunx" | "pnpx") {
+        let tool = args.iter().position(|a| !a.starts_with('-'))?;
+        let quiet = args.iter().take(tool).all(|a| {
+            matches!(
+                a.as_str(),
+                "-y" | "--yes" | "--no" | "--no-install" | "-q" | "--quiet"
+            )
+        });
+        (quiet && is_quint_tool(args.get(tool)?)).then_some(tool + 1)?
+    } else {
+        return None;
+    };
+    if args.get(test_at).map(String::as_str) != Some("test") {
+        return None;
+    }
+    let file = args
+        .iter()
+        .skip(test_at + 1)
+        .find(|a| !a.starts_with('-') && has_ext(a, &["qnt"]))
+        .cloned();
+    Some(QuintTestCall { test_at, file })
+}
+
+/// Narrow a `quint test <module>.qnt` command to the impacted `run` definitions of THAT module by
+/// appending an anchored `--match ^(a|b)$`. `quint test` takes ONE input module, so impacted runs
+/// of other modules never narrow it; with none in this module, a caller's own `--match` (a second
+/// one would silently replace it) or no `.qnt` input, the FULL command runs (a sound superset) and
+/// the note says why.
+fn quint_selection(
+    mut spec: TestRunSpec,
+    plan: &sace_engine::ImpactTestPlan,
+) -> (TestRunSpec, ImpactRun) {
+    let Some(call) = quint_test_call(&spec) else {
+        return (spec, full_run("not a `quint test` command"));
+    };
+    if spec
+        .args
+        .iter()
+        .skip(call.test_at + 1)
+        .any(|a| a == "--match" || a.starts_with("--match="))
+    {
+        return (
+            spec,
+            full_run("`quint test` already selects runs with `--match`"),
+        );
+    }
+    let Some(file) = call.file else {
+        return (spec, full_run("`quint test` names no `.qnt` input module"));
+    };
+    let module = file.trim_start_matches("./");
+    let names: BTreeSet<String> = plan
+        .tests
+        .iter()
+        .filter(|t| t.runner == "quint" && t.path == module)
+        .flat_map(|t| t.filters.iter().cloned())
+        .collect();
+    if names.is_empty() {
+        let why = format!(
+            "no impacted `quint` runs in `{module}` ({} impacted test(s) in total, {} symbols visited)",
+            plan.tests.len(),
+            plan.visited_symbols
+        );
+        return (spec, full_run(&why));
+    }
+    spec.args
+        .extend(sace_engine::impact::runner_filter_args("quint", &names));
+    let note = format!(
+        "impacted_only: running {} impacted `quint` run(s) of `{module}` ({} symbols visited)",
+        names.len(),
+        plan.visited_symbols
+    );
+    (
+        spec,
+        ImpactRun {
+            tests: Some(names.into_iter().collect()),
+            note: Some(note),
+        },
+    )
+}
+
+/// `<dir>/node_modules/.bin/quint` (relative to `root`) of the nearest ancestor `dir` of
+/// `module` holding an installed Quint CLI under `root` (`models/commit.qnt` ->
+/// `models/node_modules/.bin/quint`, then `node_modules/.bin/quint`). `None` for absolute or
+/// `..` module paths.
+fn local_quint_bin(root: &Path, module: &str) -> Option<String> {
+    let module = module.trim_start_matches("./");
+    if module.starts_with('/') || module.split('/').any(|s| s == "..") {
+        return None;
+    }
+    Path::new(module).ancestors().skip(1).find_map(|dir| {
+        let bin = dir.join("node_modules").join(".bin").join("quint");
+        if root.join(&bin).is_file() {
+            bin.to_str().map(ToString::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+/// `run_tests` of a `quint test <module>.qnt` command whose program is a bare `quint` missing
+/// from `PATH`, or an `npx` / `bunx` / `pnpx` launch of it: Quint is normally a `devDependency`
+/// of the models package (`models/node_modules/.bin/quint`), and `npx quint` at the sandbox root
+/// resolves no local install (it would fetch an unrelated registry package). Such a command runs
+/// the module's nearest installed `<dir>/node_modules/.bin/quint` ([`local_quint_bin`]) instead,
+/// with the launcher arguments dropped. The sparse overlay mirrors that `node_modules` as ONE
+/// symlink into `repo_root` (nothing copied, never written), so the relative program resolves
+/// inside the sandbox. Every other command (and any run without `repo_root`) is unchanged.
+fn with_local_quint(mut spec: TestRunSpec, repo_root: Option<&Path>) -> TestRunSpec {
+    let (Some(root), Some(call)) = (repo_root, quint_test_call(&spec)) else {
+        return spec;
+    };
+    let launched = call.test_at > 0;
+    let missing = spec.command == "quint"
+        && !program_resolves("quint", root, child_path_var(&spec).as_deref());
+    if !launched && !missing {
+        return spec;
+    }
+    let Some(bin) = call.file.as_deref().and_then(|f| local_quint_bin(root, f)) else {
+        return spec;
+    };
+    spec.command = bin;
+    spec.args = spec.args.split_off(call.test_at);
+    spec
 }
 
 /// A narrowed `impacted_only` command: its new `args`, the selected test names (files, projects
@@ -3690,5 +3852,314 @@ mod build_budget_spawn_tests {
         };
         let max_nice = if cfg!(target_os = "macos") { 20 } else { 19 };
         assert_eq!(level, (base + bump).min(max_nice));
+    }
+}
+
+#[cfg(test)]
+mod quint_runner_tests {
+    use super::{
+        Overlay, ScratchDir, TestRunSpec, apply_impact_plan_in, quint_test_call, spawn_and_wait,
+        test_runner_kind, with_local_quint,
+    };
+    use sace_engine::impact::{quint_file_filters, runner_filter_args};
+    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+
+    fn spec(command: &str, args: &[&str]) -> TestRunSpec {
+        TestRunSpec::new(
+            command,
+            args.iter().map(ToString::to_string).collect(),
+            None,
+            None,
+        )
+    }
+
+    /// A non-fallback plan selecting `(path, runner, name)` tests, with the engine's own filters.
+    fn plan(tests: &[(&str, &str, &str)]) -> ImpactTestPlan {
+        let mut plan = ImpactTestPlan {
+            visited_symbols: 5,
+            ..ImpactTestPlan::default()
+        };
+        let mut by_runner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, runner, name) in tests {
+            plan.tests.push(ImpactedTest {
+                symbol_id: format!("sym_{name}"),
+                name: (*name).to_string(),
+                kind: "run".to_string(),
+                language: "quint".to_string(),
+                container_id: format!("ctr:{path}"),
+                path: (*path).to_string(),
+                runner: (*runner).to_string(),
+                filters: vec![(*name).to_string()],
+                depth: 1,
+            });
+            by_runner
+                .entry((*runner).to_string())
+                .or_default()
+                .insert((*name).to_string());
+        }
+        plan.suggested_filters = by_runner
+            .iter()
+            .map(|(r, n)| (r.clone(), runner_filter_args(r, n)))
+            .collect();
+        plan.suggested_filters
+            .extend(quint_file_filters(&plan.tests));
+        plan
+    }
+
+    fn quint_plan() -> ImpactTestPlan {
+        plan(&[
+            ("models/commit.qnt", "quint", "bTest"),
+            ("models/commit.qnt", "quint", "aTest"),
+            ("models/gc.qnt", "quint", "gcTest"),
+            ("src/lib.rs", "cargo", "rust_only"),
+        ])
+    }
+
+    fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
+        let p = root.join(rel);
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(p, text)
+    }
+
+    #[test]
+    fn quint_test_invocations_are_recognized_and_other_commands_are_not() {
+        for (cmd, args) in [
+            ("quint", &["test", "models/commit.qnt"][..]),
+            (
+                "models/node_modules/.bin/quint",
+                &["test", "models/commit.qnt"][..],
+            ),
+            ("npx", &["quint", "test", "models/commit.qnt"][..]),
+            (
+                "npx",
+                &[
+                    "-y",
+                    "@informalsystems/quint@0.35.0",
+                    "test",
+                    "models/commit.qnt",
+                ][..],
+            ),
+            (
+                "bunx",
+                &[
+                    "--no-install",
+                    "@informalsystems/quint",
+                    "test",
+                    "--main",
+                    "commit",
+                    "models/commit.qnt",
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                test_runner_kind(&spec(cmd, args)),
+                Some("quint"),
+                "{cmd} {args:?}"
+            );
+        }
+        for (cmd, args) in [
+            ("quint", &["verify", "models/commit.qnt"][..]),
+            ("quint", &["run", "models/commit.qnt"][..]),
+            ("quint", &[][..]),
+            ("npx", &["@other/quint", "test", "x.qnt"][..]),
+            ("npx", &["--package", "quint", "quint", "test", "x.qnt"][..]),
+            ("npx", &["vitest", "run"][..]),
+        ] {
+            assert_eq!(test_runner_kind(&spec(cmd, args)), None, "{cmd} {args:?}");
+        }
+        let call = quint_test_call(&spec(
+            "npx",
+            &[
+                "-y",
+                "quint",
+                "test",
+                "--main",
+                "commit",
+                "./models/commit.qnt",
+            ],
+        ));
+        assert_eq!(
+            call.map(|c| (c.test_at, c.file)),
+            Some((2, Some("./models/commit.qnt".to_string())))
+        );
+    }
+
+    #[test]
+    fn impacted_only_appends_an_anchored_match_for_the_commands_own_module() {
+        let p = quint_plan();
+        let (narrowed, run) =
+            apply_impact_plan_in(spec("quint", &["test", "models/commit.qnt"]), &p, None);
+        assert_eq!(
+            narrowed.args,
+            ["test", "models/commit.qnt", "--match", "^(aTest|bTest)$"]
+        );
+        assert_eq!(
+            run.tests,
+            Some(vec!["aTest".to_string(), "bTest".to_string()])
+        );
+        let note = run.note.unwrap_or_default();
+        assert!(
+            note.contains("2 impacted `quint` run(s) of `models/commit.qnt`"),
+            "{note}"
+        );
+        // `npx`, a `./` prefix and options before the module; never another module's runs.
+        let (narrowed, run) = apply_impact_plan_in(
+            spec(
+                "npx",
+                &["-y", "quint", "test", "--main", "gc", "./models/gc.qnt"],
+            ),
+            &p,
+            None,
+        );
+        assert_eq!(
+            narrowed.args,
+            [
+                "-y",
+                "quint",
+                "test",
+                "--main",
+                "gc",
+                "./models/gc.qnt",
+                "--match",
+                "^(gcTest)$"
+            ]
+        );
+        assert_eq!(run.tests, Some(vec!["gcTest".to_string()]));
+        // Exactly the engine's per-module `quint test <file> --match ..` suggestion.
+        assert_eq!(
+            p.suggested_filters["quint:models/gc.qnt"][2..],
+            narrowed.args[6..]
+        );
+    }
+
+    #[test]
+    fn unprovable_quint_selections_keep_the_full_command() {
+        let p = quint_plan();
+        let cases: [(&[&str], &str); 4] = [
+            (
+                &["test", "models/sync.qnt"],
+                "no impacted `quint` runs in `models/sync.qnt`",
+            ),
+            (
+                &["test", "models/commit.qnt", "--match", "aTest"],
+                "already selects runs with `--match`",
+            ),
+            (
+                &["test", "--match=aTest", "models/commit.qnt"],
+                "already selects runs with `--match`",
+            ),
+            (&["test"], "names no `.qnt` input module"),
+        ];
+        for (args, why) in cases {
+            let (kept, run) = apply_impact_plan_in(spec("quint", args), &p, None);
+            assert_eq!(kept.args, args);
+            assert!(run.tests.is_none(), "{args:?}");
+            let note = run.note.unwrap_or_default();
+            assert!(
+                note.contains("ran the FULL command") && note.contains(why),
+                "{note}"
+            );
+        }
+        let mut fell_back = quint_plan();
+        fell_back.fallback_to_full = true;
+        fell_back.fallback_reason = Some("touched `models/package.json`".to_string());
+        let (kept, run) = apply_impact_plan_in(
+            spec("quint", &["test", "models/commit.qnt"]),
+            &fell_back,
+            None,
+        );
+        assert_eq!(kept.args, ["test", "models/commit.qnt"]);
+        assert!(run.tests.is_none());
+        assert!(run.note.unwrap_or_default().contains("fell back"));
+    }
+
+    /// A fake installed Quint CLI that echoes its arguments.
+    #[cfg(unix)]
+    fn fake_quint(root: &Path, rel: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        put(root, rel, "#!/bin/sh\necho \"quint $*\"\n")?;
+        fs::set_permissions(root.join(rel), fs::Permissions::from_mode(0o755))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_models_node_modules_quint_runs_through_the_sparse_overlay_symlink() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "models/package.json", "{}\n").unwrap();
+        put(root, "models/commit.qnt", "module commit {}\n").unwrap();
+        fake_quint(root, "models/node_modules/.bin/quint").unwrap();
+        let empty_path = ScratchDir::create().unwrap();
+        let no_path = |mut s: TestRunSpec| {
+            s.env
+                .push(("PATH".to_string(), empty_path.path().display().to_string()));
+            s
+        };
+
+        // A bare `quint` missing from PATH, and `npx quint`, run the models package's install.
+        let bare = with_local_quint(
+            no_path(spec("quint", &["test", "models/commit.qnt"])),
+            Some(root),
+        );
+        assert_eq!(bare.command, "models/node_modules/.bin/quint");
+        assert_eq!(bare.args, ["test", "models/commit.qnt"]);
+        let npx = with_local_quint(
+            spec(
+                "npx",
+                &[
+                    "-y",
+                    "@informalsystems/quint",
+                    "test",
+                    "./models/commit.qnt",
+                    "--match",
+                    "^(aTest)$",
+                ],
+            ),
+            Some(root),
+        );
+        assert_eq!(npx.command, "models/node_modules/.bin/quint");
+        assert_eq!(
+            npx.args,
+            ["test", "./models/commit.qnt", "--match", "^(aTest)$"]
+        );
+        // Explicit programs, other subcommands, modules outside any install, escaping paths and
+        // runs without a repo_root are left alone.
+        for kept in [
+            spec(
+                "models/node_modules/.bin/quint",
+                &["test", "models/commit.qnt"],
+            ),
+            no_path(spec("quint", &["verify", "models/commit.qnt"])),
+            no_path(spec("quint", &["test", "specs/other.qnt"])),
+            no_path(spec("quint", &["test", "../outside/x.qnt"])),
+            no_path(spec("quint", &["test", "/abs/x.qnt"])),
+        ] {
+            let out = with_local_quint(kept.clone(), Some(root));
+            assert_eq!((out.command, out.args), (kept.command, kept.args));
+        }
+        let unrooted =
+            with_local_quint(no_path(spec("quint", &["test", "models/commit.qnt"])), None);
+        assert_eq!(unrooted.command, "quint");
+
+        // In the sandbox `models/node_modules` is ONE symlink into repo_root (never copied), and
+        // the rewritten relative program resolves and runs through it.
+        let ws = ScratchDir::create().unwrap();
+        let mut overlay = Overlay::default();
+        let owned: BTreeSet<&str> = ["models/commit.qnt"].into();
+        let touched: BTreeSet<String> = [String::new(), "models".to_string()].into();
+        overlay
+            .walk(root, "", ws.path(), &touched, &owned, &owned)
+            .unwrap();
+        let link = fs::symlink_metadata(ws.path().join("models/node_modules")).unwrap();
+        assert!(link.file_type().is_symlink());
+        assert_eq!(overlay.linked_dirs, 1);
+        let out = spawn_and_wait(&bare, ws.path(), Some(root)).unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), "quint test models/commit.qnt");
     }
 }

@@ -85,7 +85,7 @@ pub struct ImpactedTest {
     pub language: String,
     pub container_id: ContainerId,
     pub path: String,
-    /// `cargo`, `pytest`, `node` or `phpunit`.
+    /// `cargo`, `pytest`, `node`, `phpunit` or `quint`.
     pub runner: String,
     /// Test names selecting this symbol's tests in `runner` (Rust test-module symbols carry one
     /// name per `#[test]` function in their body).
@@ -103,9 +103,12 @@ pub struct ImpactTestPlan {
     /// `true`: selection is not provably sound, run the FULL suite (see `fallback_reason`).
     pub fallback_to_full: bool,
     pub fallback_reason: Option<String>,
-    /// Runner (`cargo` / `pytest` / `node` / `phpunit`) -> arguments to APPEND to that runner's
-    /// command to run exactly the impacted tests (`cargo`: `-- name...` substring filters;
-    /// `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`).
+    /// Runner (`cargo` / `pytest` / `node` / `phpunit` / `quint`) -> arguments to APPEND to that
+    /// runner's command to run exactly the impacted tests (`cargo`: `-- name...` substring
+    /// filters; `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`;
+    /// `quint`: `--match ^(runA|runB)$`). Quint also gets one `quint:<path>` entry per impacted
+    /// module holding the whole `quint test` invocation (`test <path> --match ^(..)$`, see
+    /// [`quint_file_filters`]).
     pub suggested_filters: BTreeMap<String, Vec<String>>,
 }
 
@@ -162,7 +165,8 @@ pub fn find_impacted_tests_in_tx(
 /// The test runner owning a test symbol and the names selecting it, or `None` when `sv` (in
 /// the container at `path`) is not a test. A test whose names cannot be derived yields
 /// `Some((runner, []))`. PHP tests keep the adapter's `Class::method` name as their
-/// `phpunit --filter` name.
+/// `phpunit --filter` name. Quint tests are `run` definitions in a `.qnt` module (runner
+/// `quint`, see [`quint_file_filters`]).
 pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
     if !sv.alive {
         return None;
@@ -184,6 +188,9 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
             file.ends_with("Test.php") || path.starts_with("tests/") || path.contains("/tests/");
         return (test_file && is_phpunit_test(sv))
             .then(|| ("phpunit", vec![sv.display_name.clone()]));
+    }
+    if lang == "quint" || ext == "qnt" {
+        return quint_test_names(sv).map(|names| ("quint", names));
     }
     let js = matches!(
         ext,
@@ -234,8 +241,33 @@ pub fn runner_filter_args(runner: &str, names: &BTreeSet<String>) -> Vec<String>
         ],
         "node" => vec!["--test-name-pattern".to_string(), alternation()],
         "phpunit" => vec!["--filter".to_string(), alternation()],
+        // `quint test --match` is an unanchored JS regex: anchor it.
+        "quint" => vec!["--match".to_string(), format!("^({})$", alternation())],
         _ => Vec::new(),
     }
+}
+
+/// Per-file `quint test` invocations of the impacted Quint `run` tests in `tests`: key
+/// `quint:<path>` -> `["test", <path>, "--match", "^(run_a|run_b)$"]`. `quint test` takes ONE
+/// input file, so (unlike the plain `quint` entry of [`ImpactTestPlan::suggested_filters`],
+/// which only carries `--match`) each impacted `.qnt` module gets its own command.
+pub fn quint_file_filters(tests: &[ImpactedTest]) -> BTreeMap<String, Vec<String>> {
+    let mut by_file: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for t in tests.iter().filter(|t| t.runner == "quint") {
+        by_file
+            .entry(t.path.as_str())
+            .or_default()
+            .extend(t.filters.iter().cloned());
+    }
+    by_file
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(path, names)| {
+            let mut args = vec!["test".to_string(), path.to_string()];
+            args.extend(runner_filter_args("quint", &names));
+            (format!("quint:{path}"), args)
+        })
+        .collect()
 }
 
 fn regex_escape(text: &str) -> String {
@@ -347,6 +379,30 @@ fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
         }
     }
     Some(names)
+}
+
+/// `quint test --match` names of a Quint `run` definition (`kind == "run"`): `[run_name]`, or
+/// `[]` (no derivable filter: the plan then falls back to a full run) when the name is not a
+/// plain Quint identifier. `None` for every other Quint declaration (`val`, `def`, `action`, ...).
+fn quint_test_names(sv: &SymbolVersion) -> Option<Vec<String>> {
+    if sv.kind != "run" {
+        return None;
+    }
+    let name = sv
+        .display_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(&sv.display_name);
+    let ident = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    Some(if ident {
+        vec![name.to_string()]
+    } else {
+        Vec::new()
+    })
 }
 
 /// The self type and trait names of a Rust `impl` symbol (`impl_Trait_for_Type` / `impl_Type`).
@@ -677,6 +733,9 @@ fn plan(
         .iter()
         .map(|(runner, names)| (runner.clone(), runner_filter_args(runner, names)))
         .collect();
+    result
+        .suggested_filters
+        .extend(quint_file_filters(&result.tests));
     Ok(match reason {
         Some(r) => fallback(result, r),
         None => result,
@@ -1842,5 +1901,176 @@ mod fallback_path_tests {
         }
         assert!(!is_fallback_path("libs/ui/src/button.test.ts"));
         assert!(!is_fallback_path("app/src/test/java/com/acme/FooTest.java"));
+    }
+}
+
+#[cfg(test)]
+mod quint_test_classification_tests {
+    use super::*;
+    use crate::store::MemoryStore;
+    use sace_model::{Contract, DependencyEdge, Snapshot};
+
+    fn quint_sym(id: &str, ctr: &str, kind: &str, name: &str, calls: &[&str]) -> SymbolVersion {
+        SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "quint".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: ctr.into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: format!("{kind} {name} = true"),
+            doc: String::new(),
+            contract: Contract::new("quint", name),
+            refs: calls
+                .iter()
+                .map(|t| DependencyEdge {
+                    to: (*t).to_string(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{id}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn impacted(id: &str, runner: &str, path: &str, filter: &str) -> ImpactedTest {
+        ImpactedTest {
+            symbol_id: id.into(),
+            name: filter.into(),
+            kind: "run".into(),
+            language: "quint".into(),
+            container_id: format!("ctr_{id}"),
+            path: path.into(),
+            runner: runner.into(),
+            filters: vec![filter.into()],
+            depth: 1,
+        }
+    }
+
+    #[test]
+    fn quint_run_definitions_are_tests_and_other_declarations_are_not() {
+        let run = quint_sym("r", "c", "run", "commitTest", &[]);
+        assert_eq!(
+            classify_test(&run, "models/commit.qnt"),
+            Some(("quint", vec!["commitTest".to_string()]))
+        );
+        // The `.qnt` extension alone selects the Quint rules.
+        let mut by_ext = run.clone();
+        by_ext.language = "config".into();
+        assert_eq!(
+            classify_test(&by_ext, "models/commit.qnt").map(|(r, _)| r),
+            Some("quint")
+        );
+        for kind in [
+            "val", "def", "pure def", "action", "temporal", "var", "module",
+        ] {
+            let decl = quint_sym("d", "c", kind, "commitTest", &[]);
+            assert_eq!(classify_test(&decl, "models/commit.qnt"), None, "{kind}");
+        }
+        let mut dead = run.clone();
+        dead.alive = false;
+        assert_eq!(classify_test(&dead, "models/commit.qnt"), None);
+        // A module-qualified display name keeps the run's own name.
+        let qualified = quint_sym("q", "c", "run", "commit::replayTest", &[]);
+        assert_eq!(
+            classify_test(&qualified, "models/commit.qnt"),
+            Some(("quint", vec!["replayTest".to_string()]))
+        );
+        // A name that is not a plain identifier yields no filter (the plan then fails open).
+        let odd = quint_sym("o", "c", "run", "bad name", &[]);
+        assert_eq!(
+            classify_test(&odd, "models/commit.qnt"),
+            Some(("quint", Vec::new()))
+        );
+    }
+
+    #[test]
+    fn quint_match_filters_are_anchored_and_split_per_module() {
+        assert_eq!(
+            runner_filter_args("quint", &names(&["bTest", "aTest"])),
+            ["--match", "^(aTest|bTest)$"]
+        );
+        let tests = [
+            impacted("a", "quint", "models/commit.qnt", "aTest"),
+            impacted("b", "quint", "models/commit.qnt", "bTest"),
+            impacted("g", "quint", "models/gc.qnt", "gcTest"),
+            impacted("r", "cargo", "src/lib.rs", "rust_test"),
+        ];
+        let per_file = quint_file_filters(&tests);
+        assert_eq!(per_file.len(), 2, "{per_file:?}");
+        assert_eq!(
+            per_file["quint:models/commit.qnt"],
+            ["test", "models/commit.qnt", "--match", "^(aTest|bTest)$"]
+        );
+        assert_eq!(
+            per_file["quint:models/gc.qnt"],
+            ["test", "models/gc.qnt", "--match", "^(gcTest)$"]
+        );
+        // A run whose filter cannot be derived never yields an invocation selecting nothing.
+        let mut empty = impacted("e", "quint", "models/x.qnt", "eTest");
+        empty.filters.clear();
+        assert!(quint_file_filters(&[empty]).is_empty());
+    }
+
+    #[test]
+    fn impact_plan_selects_reachable_quint_runs_with_quint_test_invocations() {
+        let syms = vec![
+            quint_sym("step", "c", "action", "step", &[]),
+            quint_sym("step_t", "c", "run", "stepTest", &["step"]),
+            quint_sym("other_t", "c", "run", "otherTest", &["init"]),
+            quint_sym("init", "c", "action", "init", &[]),
+            quint_sym("gc_t", "c_gc", "run", "gcTest", &["step"]),
+        ];
+        let mut snap = Snapshot::default();
+        for (cid, path) in [("c", "models/commit.qnt"), ("c_gc", "models/gc.qnt")] {
+            let mut c = Container::new(cid, "quint", "module", path, false);
+            c.members = syms
+                .iter()
+                .filter(|s| s.container_id == cid)
+                .map(|s| s.symbol_id.clone())
+                .collect();
+            c.rehash();
+            snap.containers.insert(cid.to_string(), c);
+        }
+        for s in syms {
+            snap.symbols.insert(s.symbol_id.clone(), s);
+        }
+        snap.compute_id();
+        let snap_id = snap.snapshot_id.clone();
+        let store = MemoryStore::init_with_root(snap, "main").0;
+        let plan =
+            find_impacted_tests(&store, &snap_id, &names(&["step"]), &BTreeSet::new()).unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        let selected: Vec<(&str, &str)> = plan
+            .tests
+            .iter()
+            .map(|t| (t.symbol_id.as_str(), t.runner.as_str()))
+            .collect();
+        assert_eq!(selected, [("step_t", "quint"), ("gc_t", "quint")]);
+        assert_eq!(
+            plan.suggested_filters["quint"],
+            ["--match", "^(gcTest|stepTest)$"]
+        );
+        assert_eq!(
+            plan.suggested_filters["quint:models/commit.qnt"],
+            ["test", "models/commit.qnt", "--match", "^(stepTest)$"]
+        );
+        assert_eq!(
+            plan.suggested_filters["quint:models/gc.qnt"],
+            ["test", "models/gc.qnt", "--match", "^(gcTest)$"]
+        );
     }
 }
