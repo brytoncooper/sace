@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -61,7 +61,7 @@ impl TokenStore {
         self.tokens.read().map_or(0, |g| g.len())
     }
 
-    /// Mint a new scoped bearer token from OS randomness (`/dev/urandom`).
+    /// Mint a new scoped bearer token from OS randomness ([`os_random`]).
     ///
     /// Only the token's SHA-256 digest is retained; the returned [`MintedToken::token`] is the
     /// sole copy of the raw secret.
@@ -442,10 +442,14 @@ fn sha256_hex(raw_token: &str) -> String {
     to_hex(&Sha256::digest(raw_token.as_bytes()))
 }
 
-/// `N` bytes from the OS CSPRNG (`/dev/urandom`; macOS and Linux).
+/// `N` bytes from the OS CSPRNG, through the `ring` provider `rustls` already links, so it
+/// works on Linux, macOS and Windows alike (Windows has no `/dev/urandom`).
 fn os_random<const N: usize>() -> Result<[u8; N], AuthError> {
     let mut buf = [0u8; N];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .map_err(|_| std::io::Error::other("the OS random number generator is unavailable"))?;
     Ok(buf)
 }
 
