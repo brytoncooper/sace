@@ -85,7 +85,7 @@ pub struct ImpactedTest {
     pub language: String,
     pub container_id: ContainerId,
     pub path: String,
-    /// `cargo`, `pytest`, `node` or `phpunit`.
+    /// `cargo`, `pytest`, `node`, `phpunit` or `swift`.
     pub runner: String,
     /// Test names selecting this symbol's tests in `runner` (Rust test-module symbols carry one
     /// name per `#[test]` function in their body).
@@ -103,9 +103,10 @@ pub struct ImpactTestPlan {
     /// `true`: selection is not provably sound, run the FULL suite (see `fallback_reason`).
     pub fallback_to_full: bool,
     pub fallback_reason: Option<String>,
-    /// Runner (`cargo` / `pytest` / `node` / `phpunit`) -> arguments to APPEND to that runner's
-    /// command to run exactly the impacted tests (`cargo`: `-- name...` substring filters;
-    /// `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`).
+    /// Runner (`cargo` / `pytest` / `node` / `phpunit` / `swift`) -> arguments to APPEND to that
+    /// runner's command to run exactly the impacted tests (`cargo`: `-- name...` substring
+    /// filters; `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`;
+    /// `swift`: `--filter Suite[./]method|...`).
     pub suggested_filters: BTreeMap<String, Vec<String>>,
 }
 
@@ -163,6 +164,10 @@ pub fn find_impacted_tests_in_tx(
 /// the container at `path`) is not a test. A test whose names cannot be derived yields
 /// `Some((runner, []))`. PHP tests keep the adapter's `Class::method` name as their
 /// `phpunit --filter` name.
+///
+/// Swift tests (runner `swift`, `swift test --filter`, see [`runner_filter_args`]) are Swift
+/// Testing `@Test` functions, `XCTestCase` `func test*()` methods in test files and test-bearing
+/// types (`XCTestCase` subclasses, `@Suite`s), named `Suite.method` (see [`swift_test_names`]).
 pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
     if !sv.alive {
         return None;
@@ -184,6 +189,9 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
             file.ends_with("Test.php") || path.starts_with("tests/") || path.contains("/tests/");
         return (test_file && is_phpunit_test(sv))
             .then(|| ("phpunit", vec![sv.display_name.clone()]));
+    }
+    if lang == "swift" || ext == "swift" {
+        return swift_test_names(sv, path).map(|n| ("swift", n));
     }
     let js = matches!(
         ext,
@@ -234,6 +242,16 @@ pub fn runner_filter_args(runner: &str, names: &BTreeSet<String>) -> Vec<String>
         ],
         "node" => vec!["--test-name-pattern".to_string(), alternation()],
         "phpunit" => vec!["--filter".to_string(), alternation()],
+        // `swift test --filter` matches `<Target>.<Suite>/<method>` (XCTest) and
+        // `<Module>.<Suite>/<method>()` (Swift Testing): `Suite.method` becomes `Suite[./]method`.
+        "swift" => vec![
+            "--filter".to_string(),
+            names
+                .iter()
+                .map(|n| swift_filter_regex(n))
+                .collect::<Vec<_>>()
+                .join("|"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -855,6 +873,102 @@ fn php_method_modifiers<'a>(body: &'a str, name: &str) -> Option<Vec<&'a str>> {
     None
 }
 
+/// Swift test names in `sv` (in the container at `path`), as `swift test --filter` names
+/// (`Suite.method` when the adapter qualifies the method, `::` / `/` separators normalized to
+/// `.`, any `(..)` signature suffix dropped): a Swift Testing `@Test` function / method (any
+/// file), an `XCTestCase` `func test*()` instance method without parameters (test files only),
+/// or a test-bearing type (an `XCTestCase` subclass, an `@Suite`, a type declaring `@Test`
+/// functions, or a test-file type / extension declaring `XCTest` methods), which selects all of
+/// its tests by its own name. `None` for anything else.
+fn swift_test_names(sv: &SymbolVersion, path: &str) -> Option<Vec<String>> {
+    let raw = sv.display_name.split('(').next().unwrap_or_default().trim();
+    let name = raw.replace("::", ".").replace('/', ".");
+    if name.is_empty() {
+        return None;
+    }
+    let header = sv.body.split('{').next().unwrap_or_default();
+    let test_file = is_test_path(path);
+    let is_test = match sv.kind.as_str() {
+        "function" | "method" => {
+            let short = name.rsplit('.').next().unwrap_or_default();
+            has_swift_attr(header, "Test")
+                || has_swift_attr(&sv.doc, "Test")
+                || (test_file && short.starts_with("test") && swift_xctest_method(&sv.body, short))
+        }
+        "class" | "struct" | "actor" | "enum" | "extension" => {
+            let xctest_case = header
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "XCTestCase");
+            xctest_case
+                || has_swift_attr(header, "Suite")
+                || has_swift_attr(&sv.doc, "Suite")
+                || has_swift_attr(&sv.body, "Test")
+                || (test_file && swift_declares_xctest(&sv.body))
+        }
+        _ => false,
+    };
+    is_test.then(|| vec![name])
+}
+
+/// Whether `text` carries the Swift attribute `@<attr>` (bare or with arguments, e.g.
+/// `@Test("adds", .tags(.fast))`), never a longer identifier such as `@TestFixture`.
+fn has_swift_attr(text: &str, attr: &str) -> bool {
+    let needle = format!("@{attr}");
+    text.match_indices(needle.as_str()).any(|(at, m)| {
+        text.get(at + m.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether the `func name(` declaration in the Swift `body` is one `XCTest` runs: no
+/// parameters and no `static` / `class` / `private` / `fileprivate` modifier. `true` when `body`
+/// declares no such function (trust the name: a filter naming no test is harmless).
+fn swift_xctest_method(body: &str, name: &str) -> bool {
+    let mut rest = body;
+    while let Some((head, tail)) = rest.split_once("func ") {
+        rest = tail;
+        let Some(params) = tail
+            .trim_start()
+            .strip_prefix(name)
+            .and_then(|after| after.trim_start().strip_prefix('('))
+        else {
+            continue;
+        };
+        let start = head.rfind(['\n', ';', '{', '}', ')']).map_or(0, |i| i + 1);
+        let excluded = head
+            .get(start..)
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|m| matches!(m, "static" | "class" | "private" | "fileprivate"));
+        return !excluded && params.trim_start().starts_with(')');
+    }
+    true
+}
+
+/// Whether the Swift type `body` declares an `XCTest` method (`func test*()`, see
+/// [`swift_xctest_method`]).
+fn swift_declares_xctest(body: &str) -> bool {
+    body.split("func ").skip(1).any(|tail| {
+        let name: String = tail
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        name.starts_with("test") && swift_xctest_method(body, &name)
+    })
+}
+
+/// The `swift test --filter` regex selecting the Swift test `name` (`Suite.method`): each
+/// `.`-separated segment escaped and joined by `[./]`, so it matches both the `XCTest`
+/// specifier `<Target>.Suite/method` and the Swift Testing id `<Module>.Suite/method()`.
+fn swift_filter_regex(name: &str) -> String {
+    name.split('.')
+        .map(regex_escape)
+        .collect::<Vec<_>>()
+        .join("[./]")
+}
+
 /// Whether `path` names a test file or lives under a test directory (`tests/`, `test/`,
 /// `__tests__/`, `*Test.php`, `*_test.*`, `*_spec.*`, `*.test.*`, `*.spec.*`, `test_*.py`,
 /// `tests.rs`). A seed there selecting no test fails safe (see [`find_impacted_tests`]).
@@ -874,6 +988,19 @@ fn is_test_path(path: &str) -> bool {
         || stem.ends_with("_spec")
         || stem == "tests"
         || (ext == "py" && stem.starts_with("test_"))
+        || (ext == "swift" && is_swift_test_path(path, stem))
+}
+
+/// Whether the Swift file `path` (file stem `stem`) is test code: `*Tests.swift` /
+/// `*Test.swift`, or under a `SwiftPM` / Xcode test target directory (`Tests/`, `*Tests/`).
+fn is_swift_test_path(path: &str, stem: &str) -> bool {
+    stem.ends_with("Tests")
+        || stem.ends_with("Test")
+        || path
+            .split('/')
+            .rev()
+            .skip(1)
+            .any(|dir| dir.ends_with("Tests"))
 }
 
 #[cfg(test)]
@@ -1842,5 +1969,262 @@ mod fallback_path_tests {
         }
         assert!(!is_fallback_path("libs/ui/src/button.test.ts"));
         assert!(!is_fallback_path("app/src/test/java/com/acme/FooTest.java"));
+    }
+}
+
+#[cfg(test)]
+mod swift_test_classification_tests {
+    use super::{classify_test, find_impacted_tests, is_fallback_path, is_test_path};
+    use super::{runner_filter_args, swift_filter_regex};
+    use crate::store::MemoryStore;
+    use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+    use std::collections::BTreeSet;
+
+    const TESTS: &str = "Tests/CoreTests/ParserTests.swift";
+
+    fn swift(id: &str, kind: &str, name: &str, body: &str, calls: &[&str]) -> SymbolVersion {
+        let ctr = if id.starts_with("t_") {
+            "c_test"
+        } else {
+            "c_src"
+        };
+        SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "swift".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: ctr.into(),
+            parent_id: None,
+            visibility: "internal".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("swift", name),
+            refs: calls
+                .iter()
+                .map(|t| DependencyEdge {
+                    to: (*t).to_string(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{id}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    /// The `swift` filter names of `(kind, name, body)` in the file at `path`.
+    fn names(kind: &str, name: &str, body: &str, path: &str) -> Option<Vec<String>> {
+        classify_test(&swift("x", kind, name, body, &[]), path).map(|(runner, n)| {
+            assert_eq!(runner, "swift");
+            n
+        })
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compared against `names`, which returns an `Option`"
+    )]
+    fn one(name: &str) -> Option<Vec<String>> {
+        Some(vec![name.to_string()])
+    }
+
+    #[test]
+    fn swift_testing_test_functions_are_tests_anywhere() {
+        let body = "@Test func parsesEmpty() async throws {\n    #expect(parse(\"\") == nil)\n}";
+        assert_eq!(
+            names("function", "parsesEmpty()", body, TESTS),
+            one("parsesEmpty")
+        );
+        assert_eq!(
+            names("function", "parsesEmpty", body, "Sources/Core/Inline.swift"),
+            one("parsesEmpty")
+        );
+        let member = "@Test(\"rejects garbage\", arguments: [\"x\", \"y\"])\n\
+                      func rejectsGarbage(input: String) {\n    #expect(parse(input) == nil)\n}";
+        assert_eq!(
+            names("method", "ParserSuite::rejectsGarbage", member, TESTS),
+            one("ParserSuite.rejectsGarbage")
+        );
+        // `@TestFixture` is not `@Test`.
+        let fixture = "@TestFixture func makeFixture() {}";
+        assert_eq!(names("function", "makeFixture", fixture, TESTS), None);
+    }
+
+    #[test]
+    fn xctest_methods_need_a_test_file_a_test_name_and_no_parameters() {
+        let body = "func testParse() throws {\n    XCTAssertEqual(parse(\"1\"), 1)\n}";
+        let name = "ParserTests.testParse";
+        assert_eq!(names("method", name, body, TESTS), one(name));
+        assert_eq!(
+            names("method", name, body, "Tests/ParserTests/Parser.swift"),
+            one(name)
+        );
+        // Production code never holds XCTest methods.
+        assert_eq!(
+            names("method", name, body, "Sources/Core/Parser.swift"),
+            None
+        );
+        for (short, body) in [
+            ("testWith", "func testWith(value: Int) {}"),
+            ("testParse", "static func testParse() {}"),
+            ("testParse", "class func testParse() {}"),
+            ("testParse", "private func testParse() {}"),
+            ("testParse", "fileprivate func testParse() {}"),
+            ("makeParser", "func makeParser() {}"),
+        ] {
+            let name = format!("ParserTests.{short}");
+            assert_eq!(names("method", &name, body, TESTS), None, "{body}");
+        }
+        // No parsable declaration: trust the `test*` name (a filter matching nothing is harmless).
+        assert_eq!(
+            names("method", "testLegacy()", "", TESTS),
+            one("testLegacy")
+        );
+    }
+
+    #[test]
+    fn test_bearing_types_select_their_whole_suite() {
+        let case = "final class ParserTests: XCTestCase {\n    func helper() {}\n}";
+        assert_eq!(
+            names("class", "ParserTests", case, "Sources/Odd.swift"),
+            one("ParserTests")
+        );
+        let suite = "@Suite(\"Math\") struct MathSuite {\n    func helper() {}\n}";
+        assert_eq!(names("struct", "MathSuite", suite, TESTS), one("MathSuite"));
+        let holder = "struct Checks {\n    @Test func adds() {}\n}";
+        assert_eq!(names("struct", "Checks", holder, TESTS), one("Checks"));
+        let ext = "extension ParserTests {\n    func testExtra() {}\n}";
+        assert_eq!(
+            names("extension", "ParserTests", ext, TESTS),
+            one("ParserTests")
+        );
+        // `XCTestCaseHelpers` is not `XCTestCase`; a plain model type is no test.
+        let lookalike = "class Helper: XCTestCaseHelpers {}";
+        assert_eq!(
+            names("class", "Helper", lookalike, "Sources/Helper.swift"),
+            None
+        );
+        assert_eq!(
+            names("struct", "Point", "struct Point { var x: Int }", TESTS),
+            None
+        );
+    }
+
+    #[test]
+    fn swift_filters_match_xctest_and_swift_testing_specifiers() {
+        assert_eq!(
+            swift_filter_regex("ParserTests.testParse"),
+            "ParserTests[./]testParse"
+        );
+        assert_eq!(
+            swift_filter_regex("Outer.Inner.check"),
+            "Outer[./]Inner[./]check"
+        );
+        assert_eq!(swift_filter_regex("parsesEmpty"), "parsesEmpty");
+        let names: BTreeSet<String> = ["ParserTests.testParse", "parsesEmpty", "MathSuite"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            runner_filter_args("swift", &names),
+            ["--filter", "MathSuite|ParserTests[./]testParse|parsesEmpty"]
+        );
+    }
+
+    #[test]
+    fn swift_test_paths_and_manifests() {
+        for (path, test) in [
+            (TESTS, true),
+            ("Tests/CoreTests/Fixtures.swift", true),
+            ("App/AppTests/LoginTests.swift", true),
+            ("App/UITests/Flow.swift", true),
+            ("Sources/Core/ParserTest.swift", true),
+            ("Sources/Core/Parser.swift", false),
+            ("Sources/Core/Contest.swift", false),
+            ("Sources/Testing/Parser.swift", false),
+        ] {
+            assert_eq!(is_test_path(path), test, "{path}");
+        }
+        assert!(is_fallback_path("Package.swift"));
+        assert!(!is_fallback_path(TESTS));
+    }
+
+    #[test]
+    fn impact_plan_selects_only_reachable_swift_tests_with_a_swift_filter() {
+        let syms = vec![
+            swift(
+                "parse",
+                "function",
+                "parse",
+                "func parse(_ s: String) -> Int? { Int(s) }",
+                &[],
+            ),
+            swift(
+                "format",
+                "function",
+                "format",
+                "func format(_ i: Int) -> String { \"\" }",
+                &[],
+            ),
+            swift(
+                "t_parse",
+                "method",
+                "ParserTests.testParse",
+                "func testParse() {\n    XCTAssertEqual(parse(\"1\"), 1)\n}",
+                &["parse"],
+            ),
+            swift(
+                "t_empty",
+                "function",
+                "parsesEmpty",
+                "@Test func parsesEmpty() {\n    #expect(parse(\"\") == nil)\n}",
+                &["parse"],
+            ),
+            swift(
+                "t_format",
+                "method",
+                "ParserTests.testFormat",
+                "func testFormat() {\n    XCTAssertEqual(format(1), \"1\")\n}",
+                &["format"],
+            ),
+        ];
+        let mut snap = Snapshot::default();
+        for (cid, path) in [("c_src", "Sources/Core/Parser.swift"), ("c_test", TESTS)] {
+            let mut c = Container::new(cid, "swift", "module", path, false);
+            c.members = syms
+                .iter()
+                .filter(|s| s.container_id == cid)
+                .map(|s| s.symbol_id.clone())
+                .collect();
+            c.rehash();
+            snap.containers.insert(cid.to_string(), c);
+        }
+        for s in syms {
+            snap.symbols.insert(s.symbol_id.clone(), s);
+        }
+        snap.compute_id();
+        let snap_id = snap.snapshot_id.clone();
+        let store = MemoryStore::init_with_root(snap, "main").0;
+        let seeds: BTreeSet<String> = std::iter::once("parse".to_string()).collect();
+        let plan = find_impacted_tests(&store, &snap_id, &seeds, &BTreeSet::new()).unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        let ids: Vec<&str> = plan.tests.iter().map(|t| t.symbol_id.as_str()).collect();
+        assert_eq!(ids, ["t_parse", "t_empty"]);
+        assert!(
+            plan.tests
+                .iter()
+                .all(|t| t.runner == "swift" && t.depth == 1)
+        );
+        assert_eq!(
+            plan.suggested_filters["swift"],
+            ["--filter", "ParserTests[./]testParse|parsesEmpty"]
+        );
     }
 }
