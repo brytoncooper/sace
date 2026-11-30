@@ -194,9 +194,12 @@ impl RepoRegistry {
             .collect()
     }
 
-    /// Register `entry` and persist `registry.json`. The DB file is opened lazily.
+    /// Register `entry` and persist `registry.json`. The DB file is opened lazily. The live
+    /// registry serves the repo as soon as this returns (no restart); out-of-process edits of
+    /// `registry.json` are merged first so this write never drops them.
     pub fn register_repo(&self, entry: RepoEntry) -> Result<(), RegistryError> {
         self.check_entry(&entry)?;
+        self.merge_disk_edits();
         let mut state = self.state();
         let repo_id = entry.repo_id.clone();
         if state.entries.contains_key(&repo_id) || state.importing.contains(&repo_id) {
@@ -429,6 +432,7 @@ impl RepoRegistry {
             .cas_ref("main", None, commit_id.clone())
             .map_err(store_err)?;
         drop(store);
+        self.merge_disk_edits();
         let mut state = self.state();
         state.entries.insert(entry.repo_id.clone(), entry.clone());
         if let Err(e) = self.persist(&mut state) {
@@ -438,7 +442,17 @@ impl RepoRegistry {
         Ok(ImportOutcome { entry, commit_id })
     }
 
-    /// Atomically rewrite `registry.json` (write temp file, fsync, rename, fsync dir).
+    /// Apply out-of-process `registry.json` edits (e.g. `sace-server repo register` against this
+    /// data dir) to the live registry before this process persists its own change, so a
+    /// registration here never overwrites one made there. A rejected (corrupt) file keeps the
+    /// live registry, exactly as on the repo-miss path of [`Self::open_or_get`].
+    fn merge_disk_edits(&self) {
+        if let Err(e) = self.reload_if_changed() {
+            eprintln!("sace-server: registry.json reload rejected, keeping the live registry: {e}");
+        }
+    }
+
+    /// Atomically rewrite `registry.json` (`0600` temp file, fsync, rename, fsync dir).
     fn persist(&self, state: &mut RegistryState) -> Result<(), RegistryError> {
         if !self.persist_metadata {
             return Ok(());
@@ -595,6 +609,71 @@ pub fn validate_repo_id(repo_id: &str) -> Result<(), RegistryError> {
     }
 }
 
+/// Program of an in-process adapter route (`<lang>=builtin`, e.g. `markdown=builtin`).
+pub const BUILTIN_ADAPTER: &str = "builtin";
+
+/// Parse one adapter route in the exact `--adapter` syntax shared by `sace-server repo register`
+/// and `POST /v1/repos` (`adapters`), so the two can never drift:
+///
+/// * `<lang>=builtin`: in-process adapter (`markdown`, `css`, `html`, `config`, `sql`, ...);
+/// * `<lang>=<program>[,<arg>...]`: stdio sidecar argv split on `,`;
+/// * `<lang>=["<program>","<arg>",...]`: stdio sidecar JSON argv (arguments containing `,`).
+///
+/// Returns the persisted `(language, [program, args...])` form. Whether a `builtin` language is
+/// implemented is checked when the adapters are spawned (import / first open), exactly as for the
+/// CLI.
+pub fn parse_adapter_spec(spec: &str) -> Result<(String, Vec<String>), RegistryError> {
+    let invalid = |reason: String| RegistryError::InvalidAdapterSpec {
+        spec: spec.to_string(),
+        reason,
+    };
+    let (language, command) = spec
+        .split_once('=')
+        .ok_or_else(|| invalid("missing `=`".to_string()))?;
+    let language = language.trim();
+    if language.is_empty() {
+        return Err(invalid("empty language name".to_string()));
+    }
+    let command = command.trim();
+    let argv: Vec<String> = if command.starts_with('[') {
+        serde_json::from_str(command)
+            .map_err(|e| invalid(format!("invalid JSON argv array: {e}")))?
+    } else {
+        command.split(',').map(str::to_string).collect()
+    };
+    if argv.first().is_none_or(|program| program.trim().is_empty()) {
+        return Err(invalid("empty command".to_string()));
+    }
+    Ok((language.to_string(), argv))
+}
+
+/// [`parse_adapter_spec`] over every spec, in order; a language routed twice is refused (the
+/// router would silently keep only one of them).
+pub fn parse_adapter_specs<S: AsRef<str>>(
+    specs: &[S],
+) -> Result<Vec<(String, Vec<String>)>, RegistryError> {
+    let mut seen = BTreeSet::new();
+    specs
+        .iter()
+        .map(|spec| {
+            let (language, argv) = parse_adapter_spec(spec.as_ref())?;
+            if !seen.insert(language.clone()) {
+                return Err(RegistryError::InvalidAdapterSpec {
+                    spec: spec.as_ref().to_string(),
+                    reason: format!("language `{language}` is routed more than once"),
+                });
+            }
+            Ok((language, argv))
+        })
+        .collect()
+}
+
+/// `true` for an in-process route (`<lang>=builtin`); `false` for a stdio sidecar command, which
+/// runs a program on the server host.
+pub fn is_builtin_adapter(command: &[String]) -> bool {
+    matches!(command, [program] if program == BUILTIN_ADAPTER)
+}
+
 /// Every failure the registry can report.
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -616,6 +695,10 @@ pub enum RegistryError {
     NoAdapters(String),
     #[error("repo `{0}` database already has a `main` ref; register it instead of importing")]
     AlreadyImported(String),
+    #[error(
+        "invalid adapter spec `{spec}`: {reason} (expected <lang>=builtin, <lang>=<program>[,<arg>...] or <lang>=[\"<program>\",\"<arg>\",...])"
+    )]
+    InvalidAdapterSpec { spec: String, reason: String },
     #[error("language adapter error: {0}")]
     Adapter(String),
     #[error("store error for repo `{repo_id}`: {message}")]
@@ -1052,19 +1135,30 @@ fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, Registry
     Ok(entries)
 }
 
-/// Crash-safe replace: readers see either the old or the new file, never a torn one.
+/// Crash-safe replace: readers see either the old or the new file, never a torn one. The temp
+/// file is unique per process and write (`{name}.{pid}.{seq}.tmp`), so the server and an
+/// out-of-process `sace-server repo register` never interleave bytes in one temp file, and it is
+/// created `0600` on Unix (the registry lists repo roots and adapter command lines).
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
-    let tmp = path.with_extension("json.tmp");
-    let io = |p: &Path| {
-        let p = p.to_path_buf();
-        move |source| RegistryError::Io { path: p, source }
-    };
-    {
-        let mut file = fs::File::create(&tmp).map_err(io(&tmp))?;
-        file.write_all(bytes).map_err(io(&tmp))?;
-        file.sync_all().map_err(io(&tmp))?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    if let Err(source) = write_synced_private(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RegistryError::Io { path: tmp, source });
     }
-    fs::rename(&tmp, path).map_err(io(path))?;
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RegistryError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
     // Best effort: persist the rename itself (directory fsync is unsupported on some platforms).
     if let Some(dir) = path.parent()
         && let Ok(dir) = fs::File::open(dir)
@@ -1072,6 +1166,25 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Create `tmp` exclusively (`0600` on Unix), write `bytes` and `fsync` it. The name carries this
+/// process's pid and an in-process sequence, so an existing file can only be a crashed earlier
+/// process's leftover (pid reuse): it is replaced once.
+fn write_synced_private(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = match options.open(tmp) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::remove_file(tmp)?;
+            options.open(tmp)?
+        }
+        other => other?,
+    };
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -1103,6 +1216,158 @@ mod tests {
 
     fn event(commit_id: &str) -> RepoEvent {
         RepoEvent::commit(commit_id, "agent", Vec::new())
+    }
+
+    /// Names of the `*.tmp` files left in `dir`, sorted.
+    fn temp_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| Path::new(name).extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn adapter_specs_parse_builtins_csv_and_json_argv() {
+        for language in ["markdown", "css", "html", "config", "sql"] {
+            let parsed = parse_adapter_spec(&format!("{language}={BUILTIN_ADAPTER}")).unwrap();
+            assert_eq!(
+                parsed,
+                (language.to_string(), argv(&[BUILTIN_ADAPTER])),
+                "{language}"
+            );
+            assert!(is_builtin_adapter(&parsed.1), "{language}");
+        }
+        let rust = parse_adapter_spec("rust=sace-rust-adapter").unwrap();
+        assert_eq!(rust, ("rust".to_string(), argv(&["sace-rust-adapter"])));
+        assert!(!is_builtin_adapter(&rust.1));
+        // `builtin` with arguments is a stdio program literally named `builtin`.
+        assert!(!is_builtin_adapter(
+            &parse_adapter_spec("css=builtin,x").unwrap().1
+        ));
+        assert_eq!(
+            parse_adapter_spec(" typescript = node,adapters/ts/dist/index.js,--stdio ").unwrap(),
+            (
+                "typescript".to_string(),
+                argv(&["node", "adapters/ts/dist/index.js", "--stdio"])
+            )
+        );
+        // JSON argv keeps arguments containing `,` and `=` intact.
+        assert_eq!(
+            parse_adapter_spec(r#"python=["python3","-m","sace_py","--flags=a,b"]"#).unwrap(),
+            (
+                "python".to_string(),
+                argv(&["python3", "-m", "sace_py", "--flags=a,b"])
+            )
+        );
+        for bad in [
+            "",
+            "markdown",
+            "=builtin",
+            "  =node",
+            "rust=",
+            "rust= ",
+            "rust=,arg",
+            "go=[]",
+            r#"go=[""]"#,
+            "go=[not json",
+            r#"go=["sace-go",1]"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_adapter_spec(bad),
+                    Err(RegistryError::InvalidAdapterSpec { .. })
+                ),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_spec_lists_keep_order_and_refuse_duplicate_languages() {
+        let parsed =
+            parse_adapter_specs(&["markdown=builtin", "rust=sace-rust", "sql=builtin"]).unwrap();
+        let languages: Vec<&str> = parsed.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(languages, ["markdown", "rust", "sql"]);
+        assert_eq!(parse_adapter_specs::<&str>(&[]).unwrap(), Vec::new());
+        let err = parse_adapter_specs(&["css=builtin", "css=sace-css"]).unwrap_err();
+        assert!(
+            matches!(&err, RegistryError::InvalidAdapterSpec { spec, .. } if spec == "css=sace-css"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("routed more than once"), "{err}");
+    }
+
+    #[test]
+    fn persisted_registry_is_private_atomic_and_round_trips_adapters() {
+        let dir = test_dir("adapter-persist");
+        let adapters = parse_adapter_specs(&[
+            "markdown=builtin",
+            r#"go=["sace-go","--stdio"]"#,
+            "rust=sace-rust,--x",
+        ])
+        .unwrap();
+        let reg = registry(&dir, 4);
+        reg.register_repo(reg.new_entry("svc", None, adapters.clone()).unwrap())
+            .unwrap();
+        // Live immediately: no restart, no reload needed.
+        assert_eq!(reg.get_entry("svc").unwrap().adapters, adapters);
+        assert_eq!(temp_files(&dir), Vec::<String>::new(), "no temp file left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(REGISTRY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "registry.json must be owner-only");
+        }
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(REGISTRY_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            raw["repos"][0]["adapters"],
+            serde_json::json!([
+                ["markdown", ["builtin"]],
+                ["go", ["sace-go", "--stdio"]],
+                ["rust", ["sace-rust", "--x"]]
+            ])
+        );
+        assert_eq!(
+            registry(&dir, 4).get_entry("svc").unwrap().adapters,
+            adapters
+        );
+
+        // A crashed writer's leftover temp file (same pid + sequence) never blocks a write.
+        let stale = dir.join("stale.json.tmp");
+        fs::write(&stale, b"torn").unwrap();
+        write_synced_private(&stale, b"fresh").unwrap();
+        assert_eq!(fs::read(&stale).unwrap(), b"fresh");
+        fs::remove_file(&stale).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn registering_merges_out_of_process_registrations_instead_of_clobbering_them() {
+        let dir = test_dir("merge-before-persist");
+        let server = registry(&dir, 4);
+        register(&server, "served");
+        // `sace-server repo register` from another process while the server runs.
+        let cli = registry(&dir, 4);
+        register(&cli, "from-cli");
+        // The server's next write (e.g. `POST /v1/repos`) keeps the CLI's repo on disk and live.
+        register(&server, "from-rest");
+        let ids = |reg: &RepoRegistry| -> Vec<String> {
+            reg.list().into_iter().map(|e| e.repo_id).collect()
+        };
+        assert_eq!(ids(&server), ["from-cli", "from-rest", "served"]);
+        assert_eq!(ids(&registry(&dir, 4)), ["from-cli", "from-rest", "served"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1287,7 +1552,7 @@ mod tests {
             reg.list()
         };
         assert!(dir.join(REGISTRY_FILE).exists());
-        assert!(!dir.join("registry.json.tmp").exists());
+        assert_eq!(temp_files(&dir), Vec::<String>::new(), "no temp file left");
 
         let reopened = registry(&dir, 4);
         assert_eq!(reopened.list(), expected);

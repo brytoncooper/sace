@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, merge, commit, warnings)
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, onboard, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning & offline GC
@@ -17,6 +17,7 @@
 #        ./check.sh fidelity    Model 16: minimal-slice validation, lossless projection, test edges/deleted-file/cache, baseline-delta TS2307, empty-tx guard
 #        ./check.sh ntx         Model 17: networked tx server (lease-backed txs + reaper, idempotent retry, lock-free Phase 1 + Phase 2 CAS, failed-commit survival, staged-read overlay)
 #        ./check.sh dpool       Model 18: VM delta bundles (snapshot/tx equivalence, safe atomic apply, tx-owner ACL) + SQLite WAL ReadPool (pinned reads, lock order)
+#        ./check.sh onboard     Model 20: dynamic POST /v1/repos onboarding (atomic registry.json + live reload, undisturbed open txs, fail-closed import, 409 dup, Admin RBAC)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -541,6 +542,43 @@ check_delta_and_readpool() {
   echo
 }
 
+check_dynamic_repo_onboard() {
+  local f=dynamic_repo_onboard.qnt
+  echo "#### Model 20: dynamic repo onboarding (atomic registry.json, live reload, fail-closed import, 409, Admin RBAC) ($f)"
+  local X=invRegistryAtomic L=invLiveDiskCoherent U=invOpenReposUndisturbed
+  local F=invFailClosed D=invDuplicateRejected A=invAdminOnly
+  tlc $f "real: all 6 invariants (exhaustive)"                       onb_real "invAll" ok
+  # nonatomic persist / ready-before-persist also orphan open txs (a crash on a torn / stale
+  # registry.json drops repos whose txs are durable), so U is not in their "intact" sets.
+  tlc $f "bug: in-place registry write -> torn registry.json"       onb_bug_nonatomic_persist "$X" violation
+  tlc $f "bug: in-place registry write -> L F D A intact"           onb_bug_nonatomic_persist "$L $F $D $A" ok
+  tlc $f "bug: Ready before persist    -> live/disk incoherent"     onb_bug_ready_before_persist "$L" violation
+  tlc $f "bug: Ready before persist    -> X F D A intact"           onb_bug_ready_before_persist "$X $F $D $A" ok
+  tlc $f "bug: reload rebuilds handles -> open tx orphaned"         onb_bug_reload_rebuilds "$U" violation
+  tlc $f "bug: reload rebuilds handles -> other 5 intact"           onb_bug_reload_rebuilds "$X $L $F $D $A" ok
+  tlc $f "bug: finalize rebuilds map   -> open tx orphaned"         onb_bug_finalize_rebuilds_all "$U" violation
+  tlc $f "bug: finalize rebuilds map   -> other 5 intact"           onb_bug_finalize_rebuilds_all "$X $L $F $D $A" ok
+  tlc $f "bug: route Importing repos   -> half-imported exposed"    onb_bug_expose_importing "$F" violation
+  tlc $f "bug: route Importing repos   -> other 5 intact"           onb_bug_expose_importing "$X $L $U $D $A" ok
+  tlc $f "bug: no rollback on failure  -> half-imported persisted"  onb_bug_fail_open "$F" violation
+  tlc $f "bug: no rollback on failure  -> other 5 intact"           onb_bug_fail_open "$X $L $U $D $A" ok
+  tlc $f "bug: 409 ignores in-flight   -> duplicate onboarding"     onb_bug_dup_ignores_inflight "$D" violation
+  tlc $f "bug: 409 ignores in-flight   -> other 5 intact"           onb_bug_dup_ignores_inflight "$X $L $U $F $A" ok
+  tlc $f "bug: skip Admin RBAC         -> non-admin onboards"       onb_bug_skip_rbac "$A" violation
+  tlc $f "bug: skip Admin RBAC         -> other 5 intact"           onb_bug_skip_rbac "$X $L $U $F $D" ok
+  obs $f "reachable: r1 + r2 import concurrently, r0 tx live"       onb_real "obsConcurrentImportsWhileTxLive"
+  obs $f "reachable: onboarded Ready, r0 tx/handle untouched"       onb_real "obsOnboardedWhileTxLive"
+  obs $f "reachable: tx on a dynamically onboarded repo"            onb_real "obsTxOnOnboardedRepo"
+  obs $f "reachable: failed import rolled back, retry Ready"        onb_real "obsFailedRolledBackThenReady"
+  obs $f "reachable: 409 on in-flight duplicate"                    onb_real "obsDuplicateInFlight409"
+  obs $f "reachable: 409 on already-open repo_id"                   onb_real "obsDuplicateExisting409"
+  obs $f "reachable: 403 for non-Admin token"                       onb_real "obsNonAdmin403"
+  obs $f "reachable: live reload keeps open tx attached"            onb_real "obsReloadKeepsOpenTx"
+  # Exhaustive (TLC): `crash` fires once, so random walks rarely spend it after an onboarding.
+  tlc $f "reachable: crash-restart re-opens onboarded repo"         onb_real "not(obsCrashRecoversOnboarded)" violation
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -560,8 +598,9 @@ case "$which" in
   fidelity)  check_fidelity_slice ;;
   ntx)       check_network_tx ;;
   dpool)     check_delta_and_readpool ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, merge, commit, warnings or all)"; exit 2 ;;
+  onboard)   check_dynamic_repo_onboard ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_dynamic_repo_onboard; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, onboard, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

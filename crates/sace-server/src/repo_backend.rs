@@ -1349,6 +1349,285 @@ impl McpBackend for RepoHandle {
     }
 }
 
+/// Tracked initial imports kept for `GET /v1/repos/{repo}/import-status`; beyond this the
+/// oldest FINISHED entry is evicted (running imports are never evicted).
+pub const MAX_TRACKED_IMPORTS: usize = 1024;
+
+/// Lifecycle of one `POST /v1/repos` initial import (`import: true`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportState {
+    /// The adapter import runs on the blocking pool; the repo is NOT registered yet.
+    Running,
+    /// The root `main` commit is written and the repo is registered.
+    Succeeded,
+    /// The import failed and was rolled back: the repo is not registered and a DB file the
+    /// import created was removed.
+    Failed,
+}
+
+/// Counts and root commit of a successful initial import.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ImportSummary {
+    pub symbols: usize,
+    pub containers: usize,
+    /// Root commit now at the repo's `main` ref.
+    pub commit_id: String,
+}
+
+/// One tracked import as reported by `GET /v1/repos/{repo}/import-status`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ImportStatus {
+    pub repo_id: String,
+    pub state: ImportState,
+    pub started_at_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// `symbols`, `containers` and `commit_id` once [`ImportState::Succeeded`].
+    #[serde(flatten)]
+    pub summary: Option<ImportSummary>,
+    /// Why the import failed ([`ImportState::Failed`] only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Refusal of [`ImportTracker::begin`]: an import of that repo is already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportRunning;
+
+/// Per-server status table of initial imports (`running` -> `succeeded` / `failed`), keyed by
+/// `repo_id`. At most one import per repo runs at a time ([`Self::begin`] hands out an exclusive
+/// [`ImportTicket`]); finished entries stay queryable until evicted ([`MAX_TRACKED_IMPORTS`]).
+pub struct ImportTracker {
+    clock: Arc<dyn Clock>,
+    statuses: Mutex<BTreeMap<String, ImportStatus>>,
+}
+
+impl std::fmt::Debug for ImportTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportTracker")
+            .field("tracked", &self.statuses().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImportTracker {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            statuses: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn statuses(&self) -> MutexGuard<'_, BTreeMap<String, ImportStatus>> {
+        self.statuses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Mark `repo_id`'s import `running` and return its exclusive ticket; refused while another
+    /// import of `repo_id` is running. A previous finished status of `repo_id` is replaced.
+    pub fn begin(self: &Arc<Self>, repo_id: &str) -> Result<ImportTicket, ImportRunning> {
+        let mut statuses = self.statuses();
+        if statuses
+            .get(repo_id)
+            .is_some_and(|s| s.state == ImportState::Running)
+        {
+            return Err(ImportRunning);
+        }
+        if !statuses.contains_key(repo_id) && statuses.len() >= MAX_TRACKED_IMPORTS {
+            let oldest = statuses
+                .values()
+                .filter(|s| s.state != ImportState::Running)
+                .min_by_key(|s| (s.finished_at_ms, s.repo_id.clone()))
+                .map(|s| s.repo_id.clone());
+            if let Some(oldest) = oldest {
+                statuses.remove(&oldest);
+            }
+        }
+        statuses.insert(
+            repo_id.to_string(),
+            ImportStatus {
+                repo_id: repo_id.to_string(),
+                state: ImportState::Running,
+                started_at_ms: self.clock.now_ms(),
+                finished_at_ms: None,
+                summary: None,
+                error: None,
+            },
+        );
+        Ok(ImportTicket {
+            tracker: Arc::clone(self),
+            repo_id: repo_id.to_string(),
+            finished: false,
+        })
+    }
+
+    /// The tracked status of `repo_id`'s latest import, if any.
+    pub fn status(&self, repo_id: &str) -> Option<ImportStatus> {
+        self.statuses().get(repo_id).cloned()
+    }
+
+    /// `true` while an import of `repo_id` is running.
+    pub fn is_running(&self, repo_id: &str) -> bool {
+        self.statuses()
+            .get(repo_id)
+            .is_some_and(|s| s.state == ImportState::Running)
+    }
+
+    fn finish(&self, repo_id: &str, outcome: Result<ImportSummary, String>) {
+        let now = self.clock.now_ms();
+        if let Some(status) = self.statuses().get_mut(repo_id) {
+            status.finished_at_ms = Some(now);
+            match outcome {
+                Ok(summary) => {
+                    status.state = ImportState::Succeeded;
+                    status.summary = Some(summary);
+                    status.error = None;
+                }
+                Err(error) => {
+                    status.state = ImportState::Failed;
+                    status.summary = None;
+                    status.error = Some(error);
+                }
+            }
+        }
+    }
+}
+
+/// Exclusive claim on one repo's running import. [`Self::finish`] records the outcome; a ticket
+/// dropped unfinished (panicking or cancelled import task) records `failed`, so a status can
+/// never stick at `running`.
+#[derive(Debug)]
+pub struct ImportTicket {
+    tracker: Arc<ImportTracker>,
+    repo_id: String,
+    finished: bool,
+}
+
+impl ImportTicket {
+    pub fn repo_id(&self) -> &str {
+        &self.repo_id
+    }
+
+    /// Record the import outcome (`Err` carries the client-facing failure message).
+    pub fn finish(mut self, outcome: Result<ImportSummary, String>) {
+        self.finished = true;
+        self.tracker.finish(&self.repo_id, outcome);
+    }
+}
+
+impl Drop for ImportTicket {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tracker.finish(
+                &self.repo_id,
+                Err("import task ended without reporting an outcome".to_string()),
+            );
+        }
+    }
+}
+
+/// Import `repo_root` as `repo_id`'s root `main` commit with the registry's default adapters and
+/// register the repo ONLY on success, failing closed (see [`import_fail_closed_with`]).
+/// Synchronous (runs the language adapters): call it from the blocking pool.
+pub fn import_repo_fail_closed(
+    registry: &crate::registry::RepoRegistry,
+    repo_id: &str,
+    repo_root: &std::path::Path,
+    agent_id: &str,
+) -> Result<ImportSummary, RegistryError> {
+    import_fail_closed_with(registry, repo_id, || {
+        registry.import_repo(repo_id, repo_root, agent_id)
+    })
+}
+
+/// Run `import` (which must register `repo_id` only after writing its root commit) and count the
+/// imported graph. On ANY failure the import is rolled back: an entry registered by this import
+/// is unregistered and a DB file that did not exist before is removed (with its `-wal` / `-shm`
+/// / `-journal` siblings), so a half-written DB is never registered as healthy nor blocks a
+/// retry. A repo that was already registered or whose DB pre-existed is never touched.
+pub fn import_fail_closed_with(
+    registry: &crate::registry::RepoRegistry,
+    repo_id: &str,
+    import: impl FnOnce() -> Result<crate::registry::ImportOutcome, RegistryError>,
+) -> Result<ImportSummary, RegistryError> {
+    if registry.get_entry(repo_id).is_some() {
+        return Err(RegistryError::AlreadyRegistered(repo_id.to_string()));
+    }
+    let db_path = registry.db_path_for(repo_id)?;
+    let fresh_db = !sqlite_files(&db_path).iter().any(|p| p.exists());
+    let result = import().and_then(|outcome| {
+        import_summary(&outcome, registry.config().store_cache_cap).map_err(|e| {
+            RegistryError::Store {
+                repo_id: repo_id.to_string(),
+                message: format!("imported graph is unreadable: {e}"),
+            }
+        })
+    });
+    if let Err(e) = &result
+        && !matches!(e, RegistryError::AlreadyRegistered(_))
+    {
+        rollback_import(registry, repo_id, &db_path, fresh_db);
+    }
+    result
+}
+
+/// `db_path` and the `SQLite` side files it may own.
+fn sqlite_files(db_path: &std::path::Path) -> [std::path::PathBuf; 4] {
+    let with_suffix = |suffix: &str| {
+        let mut name = db_path.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    [
+        db_path.to_path_buf(),
+        with_suffix("-wal"),
+        with_suffix("-shm"),
+        with_suffix("-journal"),
+    ]
+}
+
+fn rollback_import(
+    registry: &crate::registry::RepoRegistry,
+    repo_id: &str,
+    db_path: &std::path::Path,
+    fresh_db: bool,
+) {
+    if registry.get_entry(repo_id).is_some()
+        && let Err(e) = registry.unregister_repo(repo_id)
+    {
+        eprintln!("sace-server: rollback of failed import `{repo_id}` could not unregister: {e}");
+    }
+    if !fresh_db || registry.get_entry(repo_id).is_some() {
+        return;
+    }
+    for path in sqlite_files(db_path) {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "sace-server: rollback of failed import `{repo_id}` could not remove `{}`: {e}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Symbol / container counts of `outcome`'s root commit, read on a dedicated connection that is
+/// closed before returning (so a rollback can remove the DB file).
+fn import_summary(
+    outcome: &crate::registry::ImportOutcome,
+    cache_cap: usize,
+) -> Result<ImportSummary, sace_engine::StoreError> {
+    let store = SqliteStore::open(&outcome.entry.db_path, cache_cap.max(1))?;
+    let commit = sace_engine::ObjectStore::get_commit(&store, &outcome.commit_id)?;
+    let snapshot = sace_engine::ObjectStore::get_snapshot(&store, &commit.snapshot_id)?;
+    Ok(ImportSummary {
+        symbols: snapshot.symbols.len(),
+        containers: snapshot.containers.len(),
+        commit_id: outcome.commit_id.clone(),
+    })
+}
+
 /// Open `repo_id`'s handle, mapping registry failures onto delta HTTP errors.
 fn open_handle(state: &AppState, repo_id: &str) -> Result<Arc<RepoHandle>, DeltaError> {
     state.registry.open_or_get(repo_id).map_err(|e| match e {
@@ -2780,5 +3059,241 @@ mod test_slot_tests {
         );
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::{
+        ImportState, ImportSummary, ImportTracker, MAX_TRACKED_IMPORTS, import_fail_closed_with,
+        import_repo_fail_closed, sqlite_files,
+    };
+    use crate::registry::{ImportOutcome, RegistryConfig, RegistryError, RepoRegistry};
+    use sace_engine::{Clock, SimClock};
+    use sace_model::Snapshot;
+    use sace_store_sqlite::SqliteStore;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    const T0: u64 = 1_700_000_000_000;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("sace-import-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Registry under `<dir>/data` importing with the builtin config adapter, plus a source tree
+    /// `<dir>/src` holding two config files.
+    fn registry(name: &str) -> (Arc<SimClock>, RepoRegistry, PathBuf) {
+        let dir = test_dir(name);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("app.toml"), "[server]\nport = 8080\n").unwrap();
+        std::fs::write(src.join("settings.json"), "{\"debug\": true}\n").unwrap();
+        let clock = Arc::new(SimClock::new(T0));
+        let shared: Arc<dyn Clock> = clock.clone();
+        let mut config = RegistryConfig::new(dir.join("data"));
+        config.default_adapters = vec![("config".to_string(), vec!["builtin".to_string()])];
+        let reg = RepoRegistry::open(config, shared).unwrap();
+        (clock, reg, src)
+    }
+
+    fn no_db_files(db: &Path) -> bool {
+        sqlite_files(db).iter().all(|p| !p.exists())
+    }
+
+    fn summary(commit_id: &str) -> ImportSummary {
+        ImportSummary {
+            symbols: 2,
+            containers: 1,
+            commit_id: commit_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn tracker_runs_one_import_per_repo_and_records_outcomes() {
+        let clock = Arc::new(SimClock::new(T0));
+        let tracker = Arc::new(ImportTracker::new(clock.clone()));
+        assert_eq!(tracker.status("r"), None);
+
+        let ticket = tracker.begin("r").unwrap();
+        assert_eq!(ticket.repo_id(), "r");
+        assert!(tracker.is_running("r"));
+        assert!(
+            tracker.begin("r").is_err(),
+            "second import of a running repo"
+        );
+        let other = tracker.begin("other").unwrap();
+        let running = tracker.status("r").unwrap();
+        assert_eq!(running.state, ImportState::Running);
+        assert_eq!((running.started_at_ms, running.finished_at_ms), (T0, None));
+
+        clock.advance(25);
+        ticket.finish(Ok(summary("c1")));
+        let done = tracker.status("r").unwrap();
+        assert_eq!(done.state, ImportState::Succeeded);
+        assert_eq!(done.finished_at_ms, Some(T0 + 25));
+        assert_eq!(done.summary, Some(summary("c1")));
+        assert!(!tracker.is_running("r"));
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["state"], "succeeded");
+        assert_eq!(json["symbols"], 2);
+        assert_eq!(json["commit_id"], "c1");
+        assert!(json.get("error").is_none());
+
+        other.finish(Err("adapter exploded".to_string()));
+        let failed = tracker.status("other").unwrap();
+        assert_eq!(failed.state, ImportState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("adapter exploded"));
+        assert_eq!(failed.summary, None);
+
+        // A finished repo can be imported again (e.g. retry after a failure).
+        let retry = tracker.begin("other").unwrap();
+        assert!(tracker.is_running("other"));
+        retry.finish(Ok(summary("c2")));
+        assert_eq!(
+            tracker.status("other").unwrap().state,
+            ImportState::Succeeded
+        );
+    }
+
+    #[test]
+    fn dropped_ticket_fails_closed_instead_of_sticking_at_running() {
+        let tracker = Arc::new(ImportTracker::new(Arc::new(SimClock::new(T0))));
+        let ticket = tracker.begin("r").unwrap();
+        let joined = std::thread::spawn(move || {
+            let _held = ticket;
+            panic!("import task panicked");
+        })
+        .join();
+        assert!(joined.is_err());
+        let status = tracker.status("r").unwrap();
+        assert_eq!(status.state, ImportState::Failed);
+        assert!(status.error.unwrap().contains("without reporting"));
+        assert!(!tracker.is_running("r"));
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_finished_entry_never_a_running_one() {
+        let clock = Arc::new(SimClock::new(T0));
+        let tracker = Arc::new(ImportTracker::new(clock.clone()));
+        let running = tracker.begin("running").unwrap();
+        for i in 1..MAX_TRACKED_IMPORTS {
+            clock.advance(1);
+            tracker
+                .begin(&format!("r{i}"))
+                .unwrap()
+                .finish(Ok(summary("c")));
+        }
+        assert!(tracker.status("r1").is_some());
+        tracker.begin("newcomer").unwrap().finish(Ok(summary("c")));
+        assert!(tracker.status("r1").is_none(), "oldest finished evicted");
+        assert!(tracker.status("r2").is_some());
+        assert!(tracker.is_running("running"));
+        assert!(tracker.status("newcomer").is_some());
+        running.finish(Ok(summary("c")));
+    }
+
+    #[test]
+    fn successful_import_registers_and_reports_counts() {
+        let (_clock, reg, src) = registry("ok");
+        let summary = import_repo_fail_closed(&reg, "cfg", &src, "importer").unwrap();
+        assert_eq!(summary.containers, 2, "{summary:?}");
+        assert!(summary.symbols >= 2, "{summary:?}");
+        let entry = reg.get_entry("cfg").unwrap();
+        assert_eq!(entry.repo_root.as_deref(), Some(src.as_path()));
+        let handle = reg.open_or_get("cfg").unwrap();
+        let main = sace_engine::ObjectStore::get_ref(handle.store().as_ref(), "main").unwrap();
+        assert_eq!(main, summary.commit_id);
+
+        // A second import of a registered repo is refused and leaves it intact.
+        let again = import_repo_fail_closed(&reg, "cfg", &src, "importer");
+        assert!(matches!(again, Err(RegistryError::AlreadyRegistered(_))));
+        assert!(reg.get_entry("cfg").is_some());
+        assert!(entry.db_path.exists());
+    }
+
+    #[test]
+    fn adapter_failure_registers_nothing_and_leaves_no_db() {
+        let (_clock, reg, src) = registry("adapter-fail");
+        let missing = src.join("does-not-exist");
+        let err = import_repo_fail_closed(&reg, "cfg", &missing, "importer").unwrap_err();
+        assert!(matches!(err, RegistryError::Adapter(_)), "{err}");
+        assert!(reg.get_entry("cfg").is_none());
+        assert!(no_db_files(&reg.db_path_for("cfg").unwrap()));
+        // The failure does not poison the id: a correct retry succeeds.
+        import_repo_fail_closed(&reg, "cfg", &src, "importer").unwrap();
+    }
+
+    #[test]
+    fn failure_after_writing_the_db_rolls_back_registration_and_files() {
+        let (_clock, reg, src) = registry("late-fail");
+        let db = reg.db_path_for("cfg").unwrap();
+        let err = import_fail_closed_with(&reg, "cfg", || {
+            // The root commit lands and the repo is registered, then the import still fails.
+            reg.import_snapshot(
+                reg.new_entry("cfg", Some(src.clone()), Vec::new()).unwrap(),
+                "importer",
+                Snapshot::default(),
+            )?;
+            assert!(db.exists());
+            Err(RegistryError::Adapter("late failure".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::Adapter(_)));
+        assert!(
+            reg.get_entry("cfg").is_none(),
+            "never registered as healthy"
+        );
+        assert!(no_db_files(&db), "half-imported DB removed");
+        let retry = import_repo_fail_closed(&reg, "cfg", &src, "importer").unwrap();
+        assert!(retry.symbols >= 2);
+    }
+
+    #[test]
+    fn unreadable_import_result_is_rolled_back() {
+        let (_clock, reg, _src) = registry("bad-count");
+        let db = reg.db_path_for("cfg").unwrap();
+        let err = import_fail_closed_with(&reg, "cfg", || {
+            let outcome = reg.import_snapshot(
+                reg.new_entry("cfg", None, Vec::new()).unwrap(),
+                "importer",
+                Snapshot::default(),
+            )?;
+            Ok(ImportOutcome {
+                commit_id: "c_missing".to_string(),
+                ..outcome
+            })
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("unreadable"), "{err}");
+        assert!(reg.get_entry("cfg").is_none());
+        assert!(no_db_files(&db));
+    }
+
+    #[test]
+    fn preexisting_db_is_never_deleted_by_a_failed_import() {
+        let (_clock, reg, src) = registry("preexisting");
+        let db = reg.db_path_for("cfg").unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(SqliteStore::open(&db, 4).unwrap());
+        assert!(db.exists());
+        let err = import_fail_closed_with(&reg, "cfg", || {
+            Err(RegistryError::Adapter("boom".to_string()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, RegistryError::Adapter(_)));
+        assert!(db.exists(), "operator-owned DB kept");
+        assert!(reg.get_entry("cfg").is_none());
+        // An already-registered repo is refused before the import even runs.
+        reg.register_repo(reg.new_entry("live", Some(src), Vec::new()).unwrap())
+            .unwrap();
+        let refused = import_fail_closed_with(&reg, "live", || unreachable!("must not run"));
+        assert!(matches!(refused, Err(RegistryError::AlreadyRegistered(_))));
+        assert!(reg.get_entry("live").is_some());
     }
 }

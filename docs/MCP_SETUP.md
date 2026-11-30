@@ -25,6 +25,8 @@ cp adapters/rs/target/release/sace-adapter-rs ~/.sace/bin/
   --import --agent setup
 ```
 
+Already running `sace-server`? Onboard further repositories over HTTPS instead, with no CLI access and no restart: see [§4 Onboard Repositories Dynamically over HTTPS](#4-onboard-repositories-dynamically-over-https).
+
 Mint a scoped Bearer token (saved once; never commit tokens to Git):
 
 ```bash
@@ -95,3 +97,63 @@ http_headers = { Authorization = "Bearer <YOUR_TOKEN>" }
 SACE_TOKEN="<YOUR_TOKEN>" ~/.sace/bin/sace-server proxy \
   --url http://127.0.0.1:8443/v1/repos/myrepo/mcp
 ```
+
+## 4. Onboard Repositories Dynamically over HTTPS
+
+A running `sace-server` onboards new repositories over `POST /v1/repos`, with no CLI access to its data dir and **no restart or reload**. This is the HTTPS equivalent of `sace-server repo register --adapter ... --import` from [§1](#1-build--register-a-repository): the repo is served by the very next request, over REST and Streamable HTTP MCP alike.
+
+```bash
+curl -sS https://sace.example:8443/v1/repos \
+  --cacert ca.pem \
+  -H "Authorization: Bearer $SACE_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "repo_id": "myrepo",
+    "repo_root": "/abs/path/to/myrepo",
+    "adapters": [
+      "python=/usr/bin/python3,-B,/abs/path/to/sace/adapters/py/sace_adapter_py.py",
+      "markdown=builtin",
+      "config=builtin",
+      "sql=builtin"
+    ],
+    "import": true
+  }'
+```
+
+Request body (unknown fields are rejected, so adapters can only arrive as validated `adapters` routes):
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `repo_id` | yes | 1–128 chars of `[A-Za-z0-9._-]`, not starting with `.`; unique ignoring ASCII case. |
+| `repo_root` | with `import` | Absolute path of an existing checkout **on the server host**; canonicalized (symlinks and `..` resolved) before it is stored. |
+| `adapters` | no | Adapter routes in the exact CLI `--adapter` syntax (one shared parser): `<lang>=builtin` for an in-process adapter (`markdown`, `css`, `html`, `config`, `sql`), `<lang>=<program>[,<arg>...]`, or `<lang>=["<program>","<arg>",...]` when an argument contains a comma. Persisted in `registry.json`; omitted = the server's default adapters. |
+| `import` | no (default `false`) | Import `repo_root` as the root `main` commit (authored by the calling token's agent) before answering. The repo is registered only once the import succeeded. |
+| `async_import` | no (default `false`) | Implies `import`: answer `202 Accepted` at once and import in the background. |
+
+A synchronous import answers `201 Created`:
+
+```json
+{
+  "ok": true,
+  "repo_id": "myrepo",
+  "imported": true,
+  "symbols": 6873,
+  "containers": 412,
+  "commit_id": "9f3c…",
+  "status_url": "/v1/repos/myrepo/import-status"
+}
+```
+
+The import runs on the blocking pool, so the other repositories keep serving while a large checkout is parsed. With `async_import`, poll `GET /v1/repos/{repo}/import-status` (`Read` token) until `import.state` is `succeeded` (with `symbols`, `containers`, `commit_id`) or `failed` (with `error`). A failed import is rolled back: nothing is registered, and the same `POST` can be retried once the cause is fixed.
+
+Errors (envelope `{ "ok": false, "error": { "code", "message" } }`):
+
+| Status | When |
+| --- | --- |
+| `400 bad_request` | Malformed JSON or `repo_id`, an unknown field, a malformed adapter route (missing `=`, empty language or command, invalid JSON argv, a language routed twice), `import: true` without `repo_root`, or a `repo_root` that is relative, missing or not a directory. |
+| `401 unauthorized` | Missing or unknown Bearer token. |
+| `403 forbidden` | The token is not `admin` (decided before the body is parsed), its repo scope grants neither `*` nor `repo_id`, or an `adapters` route is a stdio command (anything but `<lang>=builtin`: it runs a program on the server host) and the token is not granted on every repo (`*`). |
+| `409 conflict` | `repo_id` is already registered (ignoring ASCII case), its database already has a `main` ref, or an import of it is already running. |
+| `422 import_failed` | The adapters could not import `repo_root` (e.g. an unknown `<lang>=builtin` or a sidecar that fails to start); nothing was registered. |
+
+Then point MCP clients at `/v1/repos/myrepo/mcp` exactly as in [§3](#3-connect-mcp-clients-streamable-http). The real-HTTPS end-to-end test `post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_restart` in [`server_e2e.rs`](../crates/sace-server/tests/server_e2e.rs) exercises the whole flow: onboarding with Python + Markdown + config + SQL adapters, `registry.json` persistence, the `403` / `400` / `422` / `409` cases, and an immediate MCP `head` / `search_symbols` / `begin_tx` / `write_symbol` / `commit` round trip on the new repo.
