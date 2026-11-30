@@ -1,5 +1,6 @@
-# Free-tier CI: standard `ubuntu-latest` runners only (unlimited minutes on public repos), with
-# aggressive caching and superseded runs cancelled. Locally, `cargo xtask ci` runs the same steps.
+# Free-tier CI: standard `ubuntu-latest` runners only (4 vCPU / 16 GB RAM, unlimited minutes on
+# public repos), with aggressive caching, compile-once test sharding, and superseded runs cancelled.
+# Locally, `cargo xtask ci` runs the same checks.
 name: CI
 
 on:
@@ -47,18 +48,71 @@ jobs:
           echo "proofs=$(has '^(proofs/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
           echo "models=$(has '^(models/|\.github/workflows/)')" >> "$GITHUB_OUTPUT"
 
-  rust:
+  # Fast static checks + doctests (runs in parallel with rust-build).
+  rust-lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # rustup reads rust-toolchain.toml (pinned 1.96.0 + clippy + rustfmt).
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust
+          shared-key: rust-lint
           cache-on-failure: true
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: Unit-test harness + per-crate clippy.toml guards
+        run: cargo xtask check-harness && cargo xtask check-clippy-config
+      - name: clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: doctests
+        run: cargo test --workspace --doc --locked
+
+  # Compile all workspace test binaries ONCE with mold + cargo-nextest archive, then fan out.
+  rust-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-build-mold
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
+      - name: Build nextest archive
+        run: cargo nextest archive --workspace --locked --archive-file /tmp/tests.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-nextest-archive
+          path: /tmp/tests.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  # Fan out workspace unit + integration + E2E tests across 6 parallel 4-vCPU runners.
+  rust-test:
+    needs: rust-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-nextest-archive
+          path: /tmp
+      - uses: taiki-e/install-action@nextest
       # The E2E suites spawn adapters/ts/dist/index.js and node_modules' tsgo.
       - uses: actions/setup-node@v4
         with:
@@ -70,14 +124,29 @@ jobs:
         run: npm ci --no-audit --no-fund && npm run build
       - name: Install pytest for Python E2E tests
         run: python3 -m pip install --quiet pytest
-      - name: rustfmt
-        run: cargo fmt --all -- --check
-      - name: Unit-test harness + per-crate clippy.toml guards
-        run: cargo xtask check-harness && cargo xtask check-clippy-config
-      - name: clippy (zero warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: test
-        run: cargo test --workspace --locked
+      - name: Run test shard ${{ matrix.shard }}/6
+        run: |
+          cargo nextest run \
+            --archive-file /tmp/tests.tar.zst \
+            --workspace-remap . \
+            --extract-to . \
+            --extract-overwrite \
+            --partition hash:${{ matrix.shard }}/6 \
+            --no-fail-fast
+
+  # Required-check aggregator preserving the `rust` status context for branch protection.
+  rust:
+    needs: [rust-lint, rust-build, rust-test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all Rust CI jobs succeeded
+        run: |
+          if [[ "${{ needs.rust-lint.result }}" != "success" || "${{ needs.rust-build.result }}" != "success" || "${{ needs.rust-test.result }}" != "success" ]]; then
+            echo "::error::rust-lint=${{ needs.rust-lint.result }} rust-build=${{ needs.rust-build.result }} rust-test=${{ needs.rust-test.result }}"
+            exit 1
+          fi
 
   ts-adapter:
     runs-on: ubuntu-latest
@@ -197,11 +266,51 @@ jobs:
       - name: Zero-sorry / zero-axiom scan
         run: cargo xtask check-sorry
 
-  quint:
+  # Warm ~/.quint (TLC jar + rust-evaluator binary) ONCE before fanning out 8 Quint shards,
+  # avoiding concurrent GitHub Release downloads/rate limits across parallel runners.
+  quint-prep:
     needs: changes
     if: needs.changes.outputs.models == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: models/package-lock.json
+      - name: Cache Quint backends (TLC + rust-evaluator)
+        id: quint-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-v2-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
+      - name: npm ci
+        if: steps.quint-cache.outputs.cache-hit != 'true'
+        working-directory: models
+        run: npm ci --no-audit --no-fund
+      - name: Warm TLC & rust-evaluator backends
+        if: steps.quint-cache.outputs.cache-hit != 'true'
+        working-directory: models
+        run: |
+          npx quint verify gc.qnt --main real --invariants noDanglingRef --backend tlc
+          npx quint run gc.qnt --main real --invariant noDanglingRef --max-samples 10 --max-steps 5
+
+  # Fan out all Quint formal models dynamically across 8 parallel runners.
+  quint-shard:
+    needs: [changes, quint-prep]
+    if: needs.changes.outputs.models == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       # `quint verify --backend tlc` runs TLC on the JVM.
@@ -214,13 +323,53 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: models/package-lock.json
-      - name: Cache Quint backends (TLC / Apalache jars)
-        uses: actions/cache@v4
+      - name: Restore Quint backends (TLC + rust-evaluator)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.quint
-          key: quint-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
+          key: quint-v2-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
       - name: npm ci
         working-directory: models
         run: npm ci --no-audit --no-fund
-      - name: Quint model checking (all models + planted bugs)
-        run: ./models/check.sh all
+      - name: Quint model checking (shard ${{ matrix.shard }}/8)
+        run: |
+          set -euo pipefail
+          models=$(python3 - <<'PY'
+          import re
+          txt = open("models/check.sh").read()
+          fn_to_arg = {fn: arg for arg, fn in re.findall(r'^\s+([a-z0-9_]+)\)\s+(check_[a-z0-9_]+)\s*;;', txt, re.M)}
+          m = re.search(r'^\s+all\)\s+(.+?)\s*;;', txt, re.M)
+          assert m, "failed to parse all) from models/check.sh"
+          fns = re.findall(r'check_[a-z0-9_]+', m.group(1))
+          selected = [fn_to_arg[f] for i, f in enumerate(fns) if i % 8 == ${{ matrix.shard }}]
+          print(" ".join(selected))
+          PY
+          )
+          echo "Shard ${{ matrix.shard }}/8 models: ${models:-<none>}"
+          rc=0
+          for m in $models; do
+            ./models/check.sh "$m" || rc=1
+          done
+          if [ "$rc" -ne 0 ]; then
+            echo "=== Quint failure logs ==="
+            for f in models/logs/*.log; do
+              if ! grep -qE '^\[(ok|violation)\]' "$f" 2>/dev/null; then
+                echo "--- $f ---"
+                tail -n 30 "$f"
+              fi
+            done
+          fi
+          exit "$rc"
+
+  quint:
+    needs: [changes, quint-shard]
+    if: always() && needs.changes.outputs.models == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all Quint shards succeeded
+        run: |
+          if [[ "${{ needs.quint-shard.result }}" != "success" ]]; then
+            echo "::error::quint-shard=${{ needs.quint-shard.result }}"
+            exit 1
+          fi
