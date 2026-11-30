@@ -30,3 +30,51 @@ Whether built-in or stdio JSON-RPC (one JSON line per request/reply over stdin/s
 3. **Fail-closed validation:** Syntax errors, type errors, and breaking signature changes are rejected before commit with exact `symbol_id` and line numbers.
 4. **Export & re-import:** `export_git` produces a clean compiling tree that re-imports with 0 diagnostics.
 5. **Lifecycle hygiene (sidecars):** Exiting stdin EOF or SIGTERM cleans up temp mirrors and child processes without leaking zombies.
+
+## Collaborator Playbook: Adding a New Language Adapter Without Split-Brain
+
+The failure mode to avoid is **split-brain**: some of a repository's files live in the SACE graph while the language you are about to support lives only on disk (agents edit those files with plain file tools, SACE never sees the edits, and the first `export_git` silently loses or reverts them). The path below keeps every file inside SACE from the first day, lets you build the adapter at your own pace, and then upgrades live repositories in place with no restart and no history loss.
+
+### Day 0: track the new language inside SACE as opaque documents
+
+Register the repository with an opaque passthrough adapter for the files your language will own: every file becomes ONE container holding ONE `document` symbol whose body is the whole file, so projection is byte-exact by construction and agents edit those files through SACE transactions like everything else.
+
+- The built-in `text=builtin` passthrough is tracked in [#3](https://github.com/brytoncooper/sace/issues/3). Until it lands on `main`, any stdio passthrough sidecar works; [`crates/sace-server/tests/fixtures/passthrough_adapter.py`](../crates/sace-server/tests/fixtures/passthrough_adapter.py) is a ~100-line reference (one `document` symbol per file, empty diagnostics, byte-exact `project_container`).
+- Edits to those files are whole-file edits (no symbol-level `callers` / `impact` yet), but nothing drifts between disk and the graph, and Git export stays lossless.
+
+### Build the adapter
+
+Pick built-in (pure-Rust crate under `crates/sace-adapter-<lang>/`, registered in `spawn_adapters` in `crates/sace-server/src/registry.rs` and `BUILTIN_ADAPTERS` in `crates/sace-server/src/promote.rs`) or stdio sidecar (`adapters/<lang>/`). Either way:
+
+1. **Protocol.** A stdio sidecar answers one JSON line per request on stdin (`{"id","method","params"}`) with one JSON line on stdout (`{"id","ok","result"|"error"}`); see `crates/sace-adapter-stdio/src/lib.rs`. The client sends `import_repo`, `import_files`, `project_container`, `validate_scoped`, `analyze_symbol`, `compute_derived_writes`, `classify_compat`, `impacted`, `parse_symbol`, `rename_symbol_body` and `plan_move_containers`. `classify_compat` must work from the first request: live promotion uses it as the sidecar's startup probe.
+2. **Byte-exact projection.** `project_container` of an untouched container must reproduce the file byte for byte (comments, blank lines, trailing newline, CRLF). This is exactly what the promotion gate checks; a fidelity gap here blocks Day 1.
+3. **Contracts and refs.** `analyze_symbol` returns the signature-level `Contract` (excluding the body) and every outgoing `DependencyEdge`; unknown targets are explicit `Unresolved` edges, never silently dropped. Emit neutral boundary keys (`http:`, `sql:table:`, `env:`, ...) for cross-language links (`crates/sace-engine/src/bridges.rs`).
+4. **Scoped validation.** `validate_scoped` checks only `to_check` against an isolated mirror of the overlay snapshot (never the live checkout) and returns symbol-attributed diagnostics with 1-based lines; it fails closed on configuration or compiler crashes.
+5. **Impact and tests.** If the language has a test runner, teach `crates/sace-mcp/src/test_runner.rs` (affected-test narrowing) and, when edge-based impact is not enough, `crates/sace-engine/src/impact.rs` / `impacted` about it.
+6. **Fixtures and E2E.** Meet the [Required Test Bar](#required-test-bar-for-every-new-adapter) above with a real multi-file fixture, plus a `crates/sace-sim/tests/it/<lang>_adapter_e2e.rs` suite.
+7. **Register the maintenance surface.** Add the adapter, its upstream parser/compiler and its regression suite to [`docs/MAINTENANCE_SURFACE.md`](./MAINTENANCE_SURFACE.md).
+
+Before opening the PR, rehearse Day 1 locally: import a copy of a real repository with the Day 0 passthrough, then run `repo add-adapter` against it (below). A `422 promotion_failed` names the exact path and reason (diagnostic or first differing byte), which is the fastest fidelity test you have.
+
+### Day 1: upgrade live repositories in place
+
+Once the adapter is released, an operator registers it on each live repository. Every container whose path the new adapter claims (and that is still stored under another language, e.g. the Day 0 `text` documents) is promoted in place:
+
+```bash
+# Built-in adapter: any Admin token on the repo
+curl -sS -X POST https://sace.example:8443/v1/repos/myrepo/adapters \
+  -H "Authorization: Bearer $SACE_TOKEN" -H 'content-type: application/json' \
+  -d '{"adapters":["sql=builtin"]}'
+
+# Stdio sidecar, from the CLI on the server host (over REST this needs a `*` Admin token)
+sace-server repo add-adapter --data-dir ~/.sace/data --id myrepo \
+  --adapter 'go=["/opt/sace/bin/sace-adapter-go","--stdio"]' --agent ops
+```
+
+What the server guarantees (`crates/sace-server/src/promote.rs`, verified by `models/adapter_promotion.qnt` and `proofs/SACE/AdapterPromotion.lean`):
+
+- **Byte-exact gate, fail-closed.** Candidate bytes are materialized from the SACE snapshot (never from the host checkout) into a private scratch dir, imported by the new adapter, validated with zero diagnostics, and re-projected; any spawn failure, import error, diagnostic or single differing byte is a `422 promotion_failed` with the path and reason, and neither `registry.json` nor `main` changes.
+- **One MVCC commit.** The promotion lands as a single commit on `main` (opaque symbols tombstoned, AST symbols created, same paths and bytes). Open transactions on other files keep committing; a transaction that edited a promoted file before the promotion gets a standard conflict instead of overwriting the new AST.
+- **Zero restart, zero history loss.** `registry.json` is updated atomically (owner-only temp file, fsync, rename, directory fsync) only after the commit landed, behind a write-ahead journal that a restart rolls forward or discards; the live repo handle's adapter routers are hot-swapped in place, so `search_symbols`, `callers` and symbol-level edits work in the same MCP session. All earlier commits stay in the log.
+
+See [`docs/MCP_SETUP.md`](./MCP_SETUP.md#4-add-a-language-adapter-to-a-live-repository) for the full request / response schema, RBAC and error codes.

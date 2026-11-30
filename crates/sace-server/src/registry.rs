@@ -2,11 +2,15 @@
 
 use crate::compiler_pool::{CompilerPool, CompilerPoolConfig};
 use crate::events::{BROADCAST_CAPACITY, EventBus, EventHub, RING_CAPACITY};
+use crate::hot_swap::AdapterSlot;
+use crate::promote::{
+    self, AdapterSpec, PromotedContainer, PromotionError, PromotionJournal, PromotionPlan,
+};
 use crate::reload::{FileFingerprint, WatchState};
 use crate::tx_store::DurableTxStore;
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{Clock, LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
-use sace_model::{Commit, Snapshot};
+use sace_model::{Commit, Contract, Snapshot};
 use sace_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,7 +73,7 @@ impl RepoRegistry {
         let entries = load_entries(&config.data_dir)?;
         let mut watch = WatchState::default();
         watch.applied(fingerprint);
-        Ok(Self {
+        let registry = Self {
             config,
             clock,
             events,
@@ -79,7 +83,19 @@ impl RepoRegistry {
                 watch,
                 ..RegistryState::default()
             }),
-        })
+        };
+        // Crash recovery: settle every promotion journal left by a crash between a promotion
+        // commit and its `registry.json` update before serving anything.
+        let ids: Vec<String> = registry.state().entries.keys().cloned().collect();
+        for repo_id in ids {
+            registry
+                .recover_promotion(&repo_id)
+                .map_err(|e| RegistryError::Metadata {
+                    path: promote::journal_path(&registry.config.data_dir, &repo_id),
+                    message: e.to_string(),
+                })?;
+        }
+        Ok(registry)
     }
 
     /// Ephemeral registry for tests and scaffolding: metadata is never written, repo DBs live in a
@@ -269,6 +285,17 @@ impl RepoRegistry {
 
     /// [`Self::open_or_get`] against the in-memory entries only.
     fn open_or_get_loaded(&self, repo_id: &str) -> Result<Arc<RepoHandle>, RegistryError> {
+        let mut attempts = 0;
+        loop {
+            match self.open_or_get_once(repo_id) {
+                Err(RegistryError::Stale(_)) if attempts < MAX_STALE_REOPENS => attempts += 1,
+                other => return other,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::open_or_get_loaded`].
+    fn open_or_get_once(&self, repo_id: &str) -> Result<Arc<RepoHandle>, RegistryError> {
         validate_repo_id(repo_id)?;
         let entry = {
             let mut state = self.state();
@@ -306,13 +333,22 @@ impl RepoRegistry {
     ) -> (Result<Arc<RepoHandle>, RegistryError>, Vec<Arc<RepoHandle>>) {
         let repo_id = fresh.repo_id().to_string();
         let mut state = self.state();
-        if !state.entries.contains_key(&repo_id) {
+        let Some(expected) = state
+            .entries
+            .get(&repo_id)
+            .map(|entry| effective_adapters(entry, &self.config).clone())
+        else {
             return (Err(RegistryError::NotFound(repo_id)), vec![fresh]);
-        }
+        };
         let tick = state.next_tick();
         if let Some(open) = state.open.get_mut(&repo_id) {
             open.last_used = tick;
             return (Ok(Arc::clone(&open.handle)), vec![fresh]);
+        }
+        // Opened from an entry whose adapter set changed meanwhile (live promotion / reload):
+        // never install a handle routing to a stale adapter set.
+        if fresh.adapter_specs() != expected {
+            return (Err(RegistryError::Stale(repo_id)), vec![fresh]);
         }
         let mut discarded = Vec::new();
         let max_open = self.config.max_open_repos.max(1);
@@ -521,6 +557,7 @@ impl RepoRegistry {
             return Ok(None);
         }
         let path = self.registry_path();
+        let mut swaps: Vec<(Arc<RepoHandle>, Vec<AdapterSpec>)> = Vec::new();
         let (report, closed) = {
             let mut state = self.state();
             let current = FileFingerprint::of(&path).map_err(|source| RegistryError::Io {
@@ -566,6 +603,14 @@ impl RepoRegistry {
                 .filter(|(id, e)| state.entries.get(*id).is_some_and(|old| old != *e))
                 .map(|(id, _)| id.clone())
                 .collect();
+            for repo_id in &report.changed {
+                if let (Some(open), Some(entry)) = (state.open.get(repo_id), next.get(repo_id)) {
+                    let specs = effective_adapters(entry, &self.config).clone();
+                    if open.handle.adapter_specs() != specs {
+                        swaps.push((Arc::clone(&open.handle), specs));
+                    }
+                }
+            }
             state.entries = next;
             report.repo_count = state.entries.len();
             if report.deferred.is_empty() {
@@ -581,7 +626,324 @@ impl RepoRegistry {
         for repo_id in &report.removed {
             self.events.remove(repo_id);
         }
+        // An adapter set changed out of process (`sace-server repo add-adapter`): hot-swap the
+        // open handle's routers (sidecars spawn outside the registry lock).
+        for (handle, specs) in swaps {
+            let root = handle.entry.repo_root.clone();
+            match spawn_live_routers(&specs, root.as_deref(), handle.worker_count(), false) {
+                Ok(routers) => handle.install_routers(routers, specs),
+                Err(e) => eprintln!(
+                    "sace-server: keeping the live adapters of `{}`; respawn failed: {e}",
+                    handle.repo_id()
+                ),
+            }
+        }
         Ok(Some(report))
+    }
+
+    /// Reserve `repo_id` for one promotion so concurrent promotions of it are refused.
+    fn reserve_promotion(&self, repo_id: &str) -> Result<PromotionReservation<'_>, PromotionError> {
+        let mut state = self.state();
+        if !state.promoting.insert(repo_id.to_string()) {
+            return Err(PromotionError::InProgress(repo_id.to_string()));
+        }
+        Ok(PromotionReservation {
+            registry: self,
+            repo_id: repo_id.to_string(),
+        })
+    }
+
+    /// Settle `repo_id`'s promotion journal, if any (see [`PromotionJournal`]): roll FORWARD
+    /// (persist its adapter set) when its commit is on `main`, else discard it. Returns whether a
+    /// journal was rolled forward.
+    pub fn recover_promotion(&self, repo_id: &str) -> Result<bool, PromotionError> {
+        if !self.persist_metadata {
+            return Ok(false);
+        }
+        let path = promote::journal_path(&self.config.data_dir, repo_id);
+        let Some(journal) = promote::read_journal(&path)? else {
+            return Ok(false);
+        };
+        let Some(entry) = self.get_entry(repo_id) else {
+            // Unregistered since: nothing to reconcile.
+            promote::remove_journal(&path)?;
+            return Ok(false);
+        };
+        let store = open_store(&entry, 4).map_err(|e| PromotionError::Store(e.to_string()))?;
+        let landed = promote::ref_contains(
+            &store,
+            promote::PROMOTION_REF,
+            &journal.commit_id,
+            journal.seq,
+        )?;
+        drop(store);
+        if landed {
+            self.set_adapters(repo_id, journal.adapters)?;
+        }
+        promote::remove_journal(&path)?;
+        Ok(landed)
+    }
+
+    /// Replace `repo_id`'s persisted adapter set (`registry.json`, atomically).
+    fn set_adapters(
+        &self,
+        repo_id: &str,
+        adapters: Vec<AdapterSpec>,
+    ) -> Result<(), PromotionError> {
+        let mut state = self.state();
+        let Some(entry) = state.entries.get_mut(repo_id) else {
+            return Err(PromotionError::RepoNotFound(repo_id.to_string()));
+        };
+        let previous = std::mem::replace(&mut entry.adapters, adapters);
+        if let Err(e) = self.persist(&mut state) {
+            if let Some(entry) = state.entries.get_mut(repo_id) {
+                entry.adapters = previous;
+            }
+            return Err(PromotionError::Registry(e.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomic live adapter promotion (`POST /v1/repos/{repo}/adapters`,
+    /// `sace-server repo add-adapter`); see [`crate::promote`].
+    ///
+    /// Order (each step fail-closed, nothing mutated before step 5):
+    /// 1. reserve the repo, open (and pin) its handle, reject already-registered languages;
+    /// 2. spawn the new adapter(s) alone (rooted at a private scratch dir) and the full
+    ///    post-promotion routers (guard + one per compiler worker), probing every sidecar;
+    /// 3. when `promote`: [`promote::plan_promotion`] against `main` (byte-exact gate);
+    /// 4. journal the commit id, then land ONE commit on `main` through the repo's writer
+    ///    connection ([`promote::commit_promotion`]);
+    /// 5. persist `registry.json`, hot-swap the handle's routers, remove the journal.
+    pub fn add_adapters(
+        &self,
+        repo_id: &str,
+        request: AddAdaptersRequest,
+    ) -> Result<AddAdaptersOutcome, PromotionError> {
+        validate_repo_id(repo_id)
+            .map_err(|_| PromotionError::InvalidRepoId(repo_id.to_string()))?;
+        if request.adapters.is_empty() {
+            return Err(PromotionError::NoAdapters);
+        }
+        let _reservation = self.reserve_promotion(repo_id)?;
+        self.recover_promotion(repo_id)?;
+        let handle = self.open_or_get(repo_id).map_err(|e| match e {
+            RegistryError::NotFound(id) => PromotionError::RepoNotFound(id),
+            other => PromotionError::Registry(other.to_string()),
+        })?;
+        let existing = handle.adapter_specs();
+        promote::check_new_languages(repo_id, &existing, &request.adapters)?;
+        let new_languages: BTreeSet<String> =
+            request.adapters.iter().map(|(l, _)| l.clone()).collect();
+        let mut combined = existing;
+        combined.extend(request.adapters.iter().cloned());
+
+        let scratch = ScratchDir::create(repo_id)?;
+        let spawn_failed = |e: RegistryError| PromotionError::Failed {
+            path: format!("adapter:{}", join_languages(&new_languages)),
+            reason: e.to_string(),
+        };
+        let added = spawn_adapters_checked(&request.adapters, Some(scratch.path()), true)
+            .map_err(spawn_failed)?;
+        let root = handle.entry.repo_root.clone();
+        let routers = spawn_live_routers(&combined, root.as_deref(), handle.worker_count(), true)
+            .map_err(spawn_failed)?;
+
+        let plan: Option<PromotionPlan> = if request.promote {
+            match handle.store().get_ref(promote::PROMOTION_REF) {
+                Ok(head_id) => {
+                    let store_err =
+                        |e: sace_engine::StoreError| PromotionError::Store(e.to_string());
+                    let commit = handle.store().get_commit(&head_id).map_err(store_err)?;
+                    let snapshot = handle
+                        .store()
+                        .get_snapshot(&commit.snapshot_id)
+                        .map_err(store_err)?;
+                    Some(promote::plan_promotion(
+                        (commit, snapshot),
+                        routers.guard.as_ref(),
+                        added.as_ref(),
+                        &new_languages,
+                        scratch.path(),
+                    )?)
+                }
+                // No `main` yet: nothing to promote.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        drop(added);
+
+        let journal_path = promote::journal_path(&self.config.data_dir, repo_id);
+        let mut commit_id = None;
+        let mut promoted: Vec<PromotedContainer> = Vec::new();
+        let mut symbols_created = 0;
+        if let Some(plan) = plan.filter(|p| !p.is_empty()) {
+            let message = format!(
+                "promote adapters {} on `{}`: {} container(s) re-parsed byte-exact",
+                join_languages(&new_languages),
+                promote::PROMOTION_REF,
+                plan.promoted.len()
+            );
+            let persist = self.persist_metadata;
+            let adapters_after = combined.clone();
+            let mut intended: Option<Commit> = None;
+            let now = self.clock.now_ms();
+            let landed = handle.mcp().with_writer_store(|store| {
+                let mut journal = |commit: &Commit| -> Result<(), PromotionError> {
+                    intended = Some(commit.clone());
+                    if !persist {
+                        return Ok(());
+                    }
+                    let record = PromotionJournal {
+                        version: promote::JOURNAL_FORMAT_VERSION,
+                        repo_id: repo_id.to_string(),
+                        adapters: adapters_after.clone(),
+                        commit_id: commit.commit_id.clone(),
+                        seq: commit.seq,
+                    };
+                    let bytes = serde_json::to_vec_pretty(&record)
+                        .map_err(|e| PromotionError::Registry(e.to_string()))?;
+                    write_atomic(&journal_path, &bytes)
+                        .map_err(|e| PromotionError::Registry(e.to_string()))
+                };
+                let result = promote::commit_promotion(
+                    store,
+                    &plan,
+                    &request.agent_id,
+                    &message,
+                    Some(now),
+                    &mut journal,
+                );
+                match (result, intended.take()) {
+                    (Ok(commit), _) => Ok(commit),
+                    // The store reported a failure: trust `main` itself, not the error. A
+                    // commit that did reach `main` is kept (and rolled forward below).
+                    (Err(e), Some(commit))
+                        if promote::ref_contains(
+                            &*store,
+                            promote::PROMOTION_REF,
+                            &commit.commit_id,
+                            commit.seq,
+                        )
+                        .unwrap_or(false) =>
+                    {
+                        eprintln!(
+                            "sace-server: promotion commit `{}` landed despite: {e}",
+                            commit.commit_id
+                        );
+                        Ok(commit)
+                    }
+                    (Err(e), _) => Err(e),
+                }
+            });
+            let landed = match landed {
+                Ok(commit) => commit,
+                Err(e) => {
+                    // Nothing landed (`main` does not contain it): drop the intent.
+                    promote::remove_journal(&journal_path)?;
+                    return Err(e);
+                }
+            };
+            commit_id = Some(landed.commit_id.clone());
+            symbols_created = plan.symbols_created();
+            promoted = plan.promoted;
+            handle.events().publish(crate::events::RepoEvent::commit(
+                &landed.commit_id,
+                &request.agent_id,
+                landed.written_symbols.iter().cloned().collect(),
+            ));
+        }
+        // The journal (if any) still records the landed commit: a failure here is rolled
+        // forward on the next start.
+        self.set_adapters(repo_id, combined.clone())?;
+        handle.install_routers(routers, combined.clone());
+        promote::remove_journal(&journal_path)?;
+        Ok(AddAdaptersOutcome {
+            repo_id: repo_id.to_string(),
+            adapters_added: request.adapters,
+            adapters: combined,
+            promoted_containers: promoted,
+            symbols_created,
+            commit_id,
+        })
+    }
+}
+
+/// Request of [`RepoRegistry::add_adapters`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddAdaptersRequest {
+    /// Parsed specs ([`promote::parse_adapter_specs`]).
+    pub adapters: Vec<AdapterSpec>,
+    /// Promote matching containers on `main` in place (default `true`).
+    pub promote: bool,
+    /// Author of the promotion commit.
+    pub agent_id: String,
+}
+
+/// Result of a successful [`RepoRegistry::add_adapters`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddAdaptersOutcome {
+    pub repo_id: String,
+    pub adapters_added: Vec<AdapterSpec>,
+    /// The repo's full adapter set now (persisted and live).
+    pub adapters: Vec<AdapterSpec>,
+    pub promoted_containers: Vec<PromotedContainer>,
+    pub symbols_created: usize,
+    /// The promotion commit on `main` (`None` when nothing was promoted).
+    pub commit_id: Option<String>,
+}
+
+fn join_languages(languages: &BTreeSet<String>) -> String {
+    languages.iter().cloned().collect::<Vec<_>>().join(",")
+}
+
+/// Bounded retries of an open that raced an adapter-set change ([`RegistryError::Stale`]).
+const MAX_STALE_REOPENS: usize = 3;
+
+/// Releases a promotion reservation on every exit path.
+struct PromotionReservation<'a> {
+    registry: &'a RepoRegistry,
+    repo_id: String,
+}
+
+impl Drop for PromotionReservation<'_> {
+    fn drop(&mut self) {
+        self.registry.state().promoting.remove(&self.repo_id);
+    }
+}
+
+/// Private (`0700`) scratch directory of one promotion, removed on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create(repo_id: &str) -> Result<Self, PromotionError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sace-promote-{repo_id}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| PromotionError::Registry(format!("scratch `{}`: {e}", dir.display())))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -731,6 +1093,9 @@ pub enum RegistryError {
     },
     #[error("invalid registry metadata `{}`: {message}", path.display())]
     Metadata { path: PathBuf, message: String },
+    /// A handle was opened from an adapter set that changed meanwhile (retried internally).
+    #[error("repo `{0}` changed its adapter set while opening; retry")]
+    Stale(String),
 }
 
 /// Registry tuning knobs.
@@ -802,8 +1167,14 @@ pub struct ImportOutcome {
 pub struct RepoHandle {
     entry: RepoEntry,
     store: Arc<SqliteStore>,
-    /// Polyglot adapter for commit guards / one-off analysis (pool workers have their own).
+    /// Polyglot adapter for commit guards / one-off analysis (pool workers have their own): the
+    /// [`AdapterSlot`] `guard_slot`, so a live promotion swaps it in place.
     adapter: Arc<dyn LanguageAdapter>,
+    guard_slot: Arc<AdapterSlot>,
+    /// One slot per compiler-pool worker (each owns its own sidecar set).
+    worker_slots: Vec<Arc<AdapterSlot>>,
+    /// The adapter set the slots route to right now (== the persisted entry's, once settled).
+    live_adapters: Mutex<Vec<AdapterSpec>>,
     tx_store: Arc<DurableTxStore>,
     compiler_pool: Arc<CompilerPool>,
     events: Arc<EventBus>,
@@ -834,22 +1205,25 @@ impl RepoHandle {
         config: &RegistryConfig,
         clock: &Arc<dyn Clock>,
     ) -> Result<Self, RegistryError> {
-        let adapters = if entry.adapters.is_empty() {
-            &config.default_adapters
-        } else {
-            &entry.adapters
-        };
+        let adapters = effective_adapters(&entry, config).clone();
         let root = entry.repo_root.as_deref();
-        let spawn = || -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
-            let router: Arc<dyn LanguageAdapter> = Arc::from(spawn_adapters(adapters, root)?);
-            Ok(router)
-        };
-        let adapter = spawn()?;
-        let workers = (0..config.compiler.max_workers.max(1))
-            .map(|_| spawn())
-            .collect::<Result<Vec<_>, _>>()?;
+        let routers =
+            spawn_live_routers(&adapters, root, config.compiler.max_workers.max(1), false)?;
+        let guard_slot = Arc::new(AdapterSlot::new(routers.guard));
+        let worker_slots: Vec<Arc<AdapterSlot>> = routers
+            .workers
+            .into_iter()
+            .map(|w| Arc::new(AdapterSlot::new(w)))
+            .collect();
+        let adapter: Arc<dyn LanguageAdapter> = guard_slot.clone();
         let compiler_pool = CompilerPool::new(config.compiler.clone(), |i| {
-            Arc::clone(workers.get(i).unwrap_or(&adapter))
+            worker_slots.get(i).map_or_else(
+                || Arc::clone(&adapter),
+                |slot| {
+                    let worker: Arc<dyn LanguageAdapter> = slot.clone();
+                    worker
+                },
+            )
         });
         let mcp = crate::repo_backend::McpRuntime::open(
             &entry,
@@ -871,6 +1245,9 @@ impl RepoHandle {
             entry,
             store,
             adapter,
+            guard_slot,
+            worker_slots,
+            live_adapters: Mutex::new(adapters),
             tx_store: Arc::new(tx_store),
             compiler_pool: Arc::new(compiler_pool),
             events,
@@ -888,8 +1265,45 @@ impl RepoHandle {
         &self.entry.repo_id
     }
 
-    pub fn entry(&self) -> &RepoEntry {
-        &self.entry
+    /// This repo's entry with its LIVE adapter set.
+    pub fn entry(&self) -> RepoEntry {
+        RepoEntry {
+            adapters: self.adapter_specs(),
+            ..self.entry.clone()
+        }
+    }
+
+    /// The adapter set this handle routes to right now.
+    pub fn adapter_specs(&self) -> Vec<AdapterSpec> {
+        self.live_adapters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Compiler-pool workers (each owns one adapter router).
+    pub fn worker_count(&self) -> usize {
+        self.worker_slots.len()
+    }
+
+    /// Hot-swap every router of this handle (guard + workers) to `routers`, now serving
+    /// `specs`. Open transactions, leases, the writer connection and the event bus are kept;
+    /// calls already running finish on the routers they started with.
+    pub fn install_routers(&self, routers: LiveRouters, specs: Vec<AdapterSpec>) {
+        let mut live = self
+            .live_adapters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fallback = Arc::clone(&routers.guard);
+        for (i, slot) in self.worker_slots.iter().enumerate() {
+            let next = routers
+                .workers
+                .get(i)
+                .map_or_else(|| Arc::clone(&fallback), Arc::clone);
+            drop(slot.swap(next));
+        }
+        drop(self.guard_slot.swap(routers.guard));
+        *live = specs;
     }
 
     pub fn store(&self) -> &Arc<SqliteStore> {
@@ -959,6 +1373,8 @@ struct RegistryState {
     open: BTreeMap<String, OpenRepo>,
     /// Repo ids reserved by an in-flight import.
     importing: BTreeSet<String>,
+    /// Repo ids reserved by an in-flight adapter promotion.
+    promoting: BTreeSet<String>,
     /// Monotonic LRU counter (deterministic; no wall clock).
     tick: u64,
     /// `registry.json` version last applied / attempted (live reload).
@@ -1042,6 +1458,63 @@ fn open_store(entry: &RepoEntry, cache_cap: usize) -> Result<SqliteStore, Regist
 fn spawn_adapters(
     adapters: &[(String, Vec<String>)],
     repo_root: Option<&Path>,
+) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
+    spawn_adapters_checked(adapters, repo_root, false)
+}
+
+/// The adapter set a handle of `entry` serves (`config.default_adapters` when it has none).
+fn effective_adapters<'a>(
+    entry: &'a RepoEntry,
+    config: &'a RegistryConfig,
+) -> &'a Vec<AdapterSpec> {
+    if entry.adapters.is_empty() {
+        &config.default_adapters
+    } else {
+        &entry.adapters
+    }
+}
+
+/// The routers of one repo handle: the commit guard plus one per compiler-pool worker.
+pub struct LiveRouters {
+    pub guard: Arc<dyn LanguageAdapter>,
+    pub workers: Vec<Arc<dyn LanguageAdapter>>,
+}
+
+impl std::fmt::Debug for LiveRouters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveRouters")
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spawn a guard router plus `workers` worker routers for `adapters` (`probe`: health-check
+/// every stdio sidecar, see [`spawn_adapters_checked`]).
+fn spawn_live_routers(
+    adapters: &[AdapterSpec],
+    repo_root: Option<&Path>,
+    workers: usize,
+    probe: bool,
+) -> Result<LiveRouters, RegistryError> {
+    let spawn = || -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
+        Ok(Arc::from(spawn_adapters_checked(
+            adapters, repo_root, probe,
+        )?))
+    };
+    let guard = spawn()?;
+    let workers = (0..workers.max(1))
+        .map(|_| spawn())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LiveRouters { guard, workers })
+}
+
+/// [`spawn_adapters`]; with `probe`, every stdio sidecar must also answer one side-effect-free
+/// `classify_compat` round trip (a sidecar that exits, hangs up or speaks no protocol fails
+/// here, before anything is mutated).
+pub(crate) fn spawn_adapters_checked(
+    adapters: &[(String, Vec<String>)],
+    repo_root: Option<&Path>,
+    probe: bool,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     let root = repo_root.map(|p| p.to_string_lossy().into_owned());
     let envs: Vec<(&str, &str)> = root
@@ -1128,6 +1601,24 @@ fn spawn_adapters(
             .map_err(|e| {
                 RegistryError::Adapter(format!("failed to spawn `{language}` adapter: {e}"))
             })?;
+        if probe {
+            let face = Contract::new(language.clone(), String::new());
+            let reply = child
+                .call_raw(
+                    "classify_compat",
+                    serde_json::json!({ "old": face, "new": face }),
+                )
+                .map_err(|e| {
+                    RegistryError::Adapter(format!(
+                        "`{language}` adapter failed its startup probe: {e}"
+                    ))
+                })?;
+            if reply.get("compat").is_none() {
+                return Err(RegistryError::Adapter(format!(
+                    "`{language}` adapter answered its startup probe without `compat`: {reply}"
+                )));
+            }
+        }
         router.register_with_mode(language.clone(), Box::new(child), mode);
     }
     if enable_markdown {
@@ -1187,7 +1678,7 @@ fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, Registry
 /// file is unique per process and write (`{name}.{pid}.{seq}.tmp`), so the server and an
 /// out-of-process `sace-server repo register` never interleave bytes in one temp file, and it is
 /// created `0600` on Unix (the registry lists repo roots and adapter command lines).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path
@@ -1207,11 +1698,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
             source,
         });
     }
-    // Best effort: persist the rename itself (directory fsync is unsupported on some platforms).
-    if let Some(dir) = path.parent()
-        && let Ok(dir) = fs::File::open(dir)
-    {
-        let _ = dir.sync_all();
+    if let Some(dir) = path.parent() {
+        fsync_dir(dir);
     }
     Ok(())
 }
@@ -1233,6 +1721,14 @@ fn write_synced_private(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     };
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Best effort: persist a rename / unlink in `dir` (directory fsync is unsupported on some
+/// platforms, e.g. Windows).
+pub(crate) fn fsync_dir(dir: &Path) {
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
 }
 
 #[cfg(test)]
@@ -1783,6 +2279,260 @@ mod tests {
         // The ephemeral registry never reloads.
         assert_eq!(RepoRegistry::new().reload_if_changed().unwrap(), None);
         drop((server, cli));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `(language, [python, passthrough_adapter.py, --language, language, (--mangle)])`.
+    fn passthrough(language: &str, mangle: bool) -> AdapterSpec {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough_adapter.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut argv = vec![
+            python.to_string(),
+            script.display().to_string(),
+            "--language".to_string(),
+            language.to_string(),
+        ];
+        if mangle {
+            argv.push("--mangle".to_string());
+        }
+        (language.to_string(), argv)
+    }
+
+    /// A registry whose repo `live` tracks `db/schema.sql` + `notes.txt` as opaque `text`.
+    fn day0_repo(dir: &Path) -> RepoRegistry {
+        let mut config = RegistryConfig::new(dir);
+        config.compiler.max_workers = 1;
+        let reg = RepoRegistry::open(config, Arc::new(SimClock::new(1_700_000_000_000))).unwrap();
+        let files = vec![
+            (
+                "db/schema.sql".to_string(),
+                promote::tests::SCHEMA.to_string(),
+            ),
+            ("notes.txt".to_string(), "keep me\n".to_string()),
+        ];
+        reg.import_snapshot(
+            reg.new_entry("live", None, vec![passthrough("text", false)])
+                .unwrap(),
+            "seed",
+            promote::tests::opaque_snapshot("text", &files),
+        )
+        .unwrap();
+        reg
+    }
+
+    fn add(
+        reg: &RepoRegistry,
+        repo: &str,
+        specs: &[&str],
+    ) -> Result<AddAdaptersOutcome, PromotionError> {
+        reg.add_adapters(
+            repo,
+            AddAdaptersRequest {
+                adapters: promote::parse_adapter_specs(specs)?,
+                promote: true,
+                agent_id: "promoter".into(),
+            },
+        )
+    }
+
+    fn spec_string((language, argv): &AdapterSpec) -> String {
+        format!("{language}={}", serde_json::to_string(argv).unwrap())
+    }
+
+    #[test]
+    fn add_adapters_fails_closed_then_promotes_live_and_persists() {
+        let dir = test_dir("add-adapters");
+        let reg = day0_repo(&dir);
+        let handle = reg.open_or_get("live").unwrap();
+        let base = handle.store().get_ref("main").unwrap();
+        let registry_before = fs::read(reg.registry_path()).unwrap();
+        let journal = promote::journal_path(&dir, "live");
+
+        assert!(matches!(
+            add(&reg, "nope", &["sql=builtin"]),
+            Err(PromotionError::RepoNotFound(_))
+        ));
+        let err = add(&reg, "live", &[&spec_string(&passthrough("text", false))]).unwrap_err();
+        assert_eq!(err.http_status(), 409, "{err}");
+        let err = add(&reg, "live", &["go=/nonexistent/sace-adapter-go"]).unwrap_err();
+        let PromotionError::Failed { path, .. } = &err else {
+            panic!("{err}")
+        };
+        assert_eq!(path, "adapter:go");
+        let err = add(&reg, "live", &[&spec_string(&passthrough("sql", true))]).unwrap_err();
+        let PromotionError::Failed { path, reason } = &err else {
+            panic!("{err}")
+        };
+        assert_eq!(path, "db/schema.sql");
+        assert!(reason.contains("byte-exact"), "{reason}");
+        {
+            let _busy = reg.reserve_promotion("live").unwrap();
+            assert!(matches!(
+                add(&reg, "live", &["sql=builtin"]),
+                Err(PromotionError::InProgress(_))
+            ));
+        }
+        // Every refusal left main, registry.json, the live router and the journal untouched.
+        assert_eq!(handle.store().get_ref("main").unwrap(), base);
+        assert_eq!(fs::read(reg.registry_path()).unwrap(), registry_before);
+        assert_eq!(handle.adapter_specs(), vec![passthrough("text", false)]);
+        assert_eq!(handle.adapter().language_for_path("db/schema.sql"), None);
+        assert!(!journal.exists());
+
+        let outcome = add(&reg, "live", &["sql=builtin"]).unwrap();
+        assert_eq!(outcome.promoted_containers.len(), 1);
+        assert_eq!(outcome.promoted_containers[0].path, "db/schema.sql");
+        assert!(outcome.symbols_created >= 2);
+        let commit_id = outcome.commit_id.clone().unwrap();
+        assert_eq!(handle.store().get_ref("main").unwrap(), commit_id);
+        // Hot-swapped in place: the SAME handle now routes `.sql` to the new adapter.
+        assert!(Arc::ptr_eq(&handle, &reg.open_or_get("live").unwrap()));
+        assert_eq!(
+            handle
+                .adapter()
+                .language_for_path("db/schema.sql")
+                .as_deref(),
+            Some("sql")
+        );
+        assert_eq!(handle.entry().adapters, outcome.adapters);
+        let (_, snap) = {
+            let c = handle.store().get_commit(&commit_id).unwrap();
+            let s = handle.store().get_snapshot(&c.snapshot_id).unwrap();
+            (c, s)
+        };
+        let ctr = snap
+            .containers
+            .values()
+            .find(|c| c.path_meta == "db/schema.sql")
+            .unwrap();
+        assert_eq!(ctr.language, "sql");
+        let bytes = handle
+            .adapter()
+            .project_container(&snap, &ctr.container_id)
+            .unwrap();
+        assert_eq!(bytes.files["db/schema.sql"], promote::tests::SCHEMA);
+        assert!(!journal.exists());
+        assert!(
+            handle.events().head_seq() >= 1,
+            "promotion commit published"
+        );
+        // A second promotion of the same language is a 409; reopening keeps the adapter set.
+        assert_eq!(
+            add(&reg, "live", &["sql=builtin"])
+                .unwrap_err()
+                .http_status(),
+            409
+        );
+        drop(handle);
+        drop(reg);
+        let reopened = day0_reopen(&dir);
+        assert_eq!(
+            reopened.get_entry("live").unwrap().adapters,
+            outcome.adapters
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn day0_reopen(dir: &Path) -> RepoRegistry {
+        let mut config = RegistryConfig::new(dir);
+        config.compiler.max_workers = 1;
+        RepoRegistry::open(config, Arc::new(SimClock::new(0))).unwrap()
+    }
+
+    #[test]
+    fn crash_between_commit_and_registry_rolls_forward_or_discards() {
+        let dir = test_dir("promotion-crash");
+        let reg = day0_repo(&dir);
+        let entry = reg.get_entry("live").unwrap();
+        let journal_path = promote::journal_path(&dir, "live");
+        let mut combined = entry.adapters.clone();
+        combined.push(("sql".to_string(), vec!["builtin".to_string()]));
+        // Land the promotion commit + journal, then "crash" before registry.json is updated.
+        {
+            let mut store = open_store(&entry, 4).unwrap();
+            let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
+            let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
+            let routers = spawn_live_routers(&combined, None, 1, true).unwrap();
+            let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
+            let scratch = ScratchDir::create("live").unwrap();
+            let plan = promote::plan_promotion(
+                (commit, snap),
+                routers.guard.as_ref(),
+                added.as_ref(),
+                &BTreeSet::from(["sql".to_string()]),
+                scratch.path(),
+            )
+            .unwrap();
+            promote::commit_promotion(&mut store, &plan, "p", "m", None, &mut |c| {
+                let j = PromotionJournal {
+                    version: promote::JOURNAL_FORMAT_VERSION,
+                    repo_id: "live".into(),
+                    adapters: combined.clone(),
+                    commit_id: c.commit_id.clone(),
+                    seq: c.seq,
+                };
+                write_atomic(&journal_path, &serde_json::to_vec(&j).unwrap())
+                    .map_err(|e| PromotionError::Registry(e.to_string()))
+            })
+            .unwrap();
+        }
+        assert_eq!(reg.get_entry("live").unwrap().adapters, entry.adapters);
+        drop(reg);
+        // Restart: the landed commit is rolled forward into registry.json.
+        let reg = day0_reopen(&dir);
+        assert_eq!(reg.get_entry("live").unwrap().adapters, combined);
+        assert!(!journal_path.exists());
+        drop(reg);
+
+        // A journal whose commit never landed is discarded: the adapter set stays.
+        let ghost = PromotionJournal {
+            version: promote::JOURNAL_FORMAT_VERSION,
+            repo_id: "live".into(),
+            adapters: vec![passthrough("text", false)],
+            commit_id: "never-landed".into(),
+            seq: 99,
+        };
+        write_atomic(&journal_path, &serde_json::to_vec(&ghost).unwrap()).unwrap();
+        let reg = day0_reopen(&dir);
+        assert_eq!(reg.get_entry("live").unwrap().adapters, combined);
+        assert!(!journal_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(reg.registry_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "registry.json is owner-only");
+        }
+        drop(reg);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn out_of_process_add_adapter_hot_swaps_the_open_handle_on_reload() {
+        let dir = test_dir("promotion-reload");
+        let server = day0_repo(&dir);
+        let live = server.open_or_get("live").unwrap();
+        assert_eq!(live.adapter().language_for_path("db/schema.sql"), None);
+        // `sace-server repo add-adapter` in another process (a second registry on the dir).
+        let cli = day0_reopen(&dir);
+        let outcome = add(&cli, "live", &["sql=builtin"]).unwrap();
+        drop(cli);
+        let report = server.reload_if_changed().unwrap().unwrap();
+        assert_eq!(report.changed, ["live"]);
+        assert_eq!(live.adapter_specs(), outcome.adapters);
+        assert_eq!(
+            live.adapter().language_for_path("db/schema.sql").as_deref(),
+            Some("sql")
+        );
+        assert_eq!(
+            live.store().get_ref("main").unwrap(),
+            outcome.commit_id.unwrap()
+        );
+        drop((live, server));
         fs::remove_dir_all(&dir).unwrap();
     }
 

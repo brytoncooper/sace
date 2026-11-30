@@ -1,7 +1,10 @@
 //! `sace-server` CLI binary (`serve`, `token`, `repo`, `proxy`, `apply-delta`).
 
 use sace_server::auth::{Role, TokenStore};
-use sace_server::registry::{RegistryConfig, RepoRegistry, parse_adapter_specs};
+use sace_server::promote;
+use sace_server::registry::{
+    AddAdaptersRequest, RegistryConfig, RepoRegistry, parse_adapter_specs,
+};
 use sace_server::tls::{TlsConfig, load_server_config, serve_http, serve_https};
 use sace_server::{AppState, ServerConfig, build_router, metrics};
 use serde_json::json;
@@ -42,10 +45,15 @@ Commands:
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                  token list   --data-dir <dir>
                  token revoke --data-dir <dir> <token_id>
-  repo         Register or list repositories
+  repo         Register, list, or add adapters to repositories
                  repo register --data-dir <dir> --id <repo> [--root <path>]
-                               [--adapter lang=prog[,arg...]]... [--import [--agent <id>]]
+                               [--adapter <spec>]... [--import [--agent <id>]]
+                 repo add-adapter --data-dir <dir> --id <repo> --adapter <spec> [--adapter <spec>]...
+                               [--no-promote] [--agent <id>]
+                               register adapter(s) on a live repo and promote matching containers
+                               on `main` in place (byte-exact gate, fail-closed, one commit)
                  repo list     --data-dir <dir>
+               <spec> = lang=builtin | lang=program[,arg...] | lang=[\"program\",\"arg\",...]
   proxy        Stdio-to-HTTPS MCP bridge for local clients
                  proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
   apply-delta  Fetch and overlay a tx/snapshot delta inside a VM
@@ -431,12 +439,16 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
     };
     let args = Args::parse(
         rest,
-        &["import"],
+        &["import", "promote", "no-promote"],
         &["data-dir", "id", "root", "adapter", "agent"],
     )?;
     args.no_positional("repo")?;
     match sub.as_str() {
+        "add-adapter" => cmd_repo_add_adapter(&args),
         "register" => {
+            if args.flag("promote") || args.flag("no-promote") {
+                return err("--promote / --no-promote only apply to `repo add-adapter`");
+            }
             let registry = open_registry(&args.data_dir())?;
             let id = args.required("id")?;
             let root = args
@@ -485,10 +497,51 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
             print_json(&json!(rows))
         }
         other => err(format!(
-            "unknown repo subcommand `{other}` (expected register, list)"
+            "unknown repo subcommand `{other}` (expected register, add-adapter, list)"
         )),
     }
 }
+
+/// `repo add-adapter`: the same spec parser and promotion engine as
+/// `POST /v1/repos/{repo}/adapters` ([`RepoRegistry::add_adapters`]), run against the data dir
+/// directly. A running `serve` hot-swaps the repo's adapters when it sees `registry.json`
+/// change (within seconds, or at once via `POST /v1/admin/reload`).
+fn cmd_repo_add_adapter(args: &Args) -> Result<(), CliError> {
+    if args.flag("import") || args.opt("root").is_some() {
+        return err("--import / --root only apply to `repo register`");
+    }
+    if args.flag("promote") && args.flag("no-promote") {
+        return err("--promote conflicts with --no-promote");
+    }
+    let id = args.required("id")?;
+    let adapters = promote::parse_adapter_specs(&args.all("adapter"))?;
+    let mut config = RegistryConfig::new(args.data_dir());
+    // One-shot CLI: one worker router is enough to validate and hand over.
+    config.compiler.max_workers = 1;
+    let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?;
+    let outcome = registry.add_adapters(
+        id,
+        AddAdaptersRequest {
+            adapters,
+            promote: !args.flag("no-promote"),
+            agent_id: args.opt("agent").unwrap_or("sace-server").to_string(),
+        },
+    )?;
+    eprintln!("{RESTART_NOTE_ADAPTERS}");
+    print_json(&json!({
+        "repo_id": outcome.repo_id,
+        "adapters_added": promote::specs_json(&outcome.adapters_added),
+        "adapters": promote::specs_json(&outcome.adapters),
+        "promoted_containers": outcome.promoted_containers,
+        "symbols_created": outcome.symbols_created,
+        "commit_id": outcome.commit_id,
+        "registry": registry.registry_path(),
+    }))
+}
+
+/// `repo add-adapter` persisted a new adapter set; a running `serve` hot-swaps it.
+const RESTART_NOTE_ADAPTERS: &str = "sace-server: note: a running `serve` hot-swaps the repo's \
+     adapters within a few seconds (or at once via `POST /v1/admin/reload`); no restart needed";
 
 async fn cmd_proxy(raw: &[String]) -> Result<(), CliError> {
     let args = Args::parse(raw, &[], &["url", "token", "ca", "max-retries"])?;
@@ -726,7 +779,211 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, open_serve_registry, serve_config};
+    use super::{Args, cmd_repo, open_serve_registry, serve_config};
+    use sace_engine::ObjectStore;
+    use sace_model::{Container, Contract, Snapshot, SymbolVersion};
+    use sace_server::registry::RepoRegistry;
+    use std::collections::BTreeSet;
+
+    const SCHEMA: &str = "CREATE TABLE users (\n  id INT PRIMARY KEY\n);\n\nCREATE TABLE orders (\n  id INT PRIMARY KEY,\n  user_id INT REFERENCES users(id)\n);\n";
+
+    /// `db/schema.sql` tracked as ONE opaque `text` document (the Day 0 shape).
+    fn day0_snapshot() -> Snapshot {
+        let (cid, sid) = ("ctr_text_db_schema_sql", "sym_text_db_schema_sql__document");
+        let mut ctr = Container::new(cid, "text", "file", "db/schema.sql", true);
+        ctr.members.push(sid.to_string());
+        ctr.rehash();
+        let mut sv = SymbolVersion {
+            symbol_id: sid.into(),
+            alive: true,
+            language: "text".into(),
+            kind: "document".into(),
+            display_name: "db/schema.sql".into(),
+            namespace: "db/schema.sql".into(),
+            container_id: cid.into(),
+            parent_id: None,
+            visibility: "public".into(),
+            body: SCHEMA.into(),
+            doc: String::new(),
+            contract: Contract::new("text", ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        let mut snap = Snapshot::default();
+        snap.containers.insert(cid.into(), ctr);
+        snap.symbols.insert(sid.into(), sv);
+        snap.compute_id();
+        snap
+    }
+
+    fn passthrough_spec() -> (String, Vec<String>) {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/passthrough_adapter.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        (
+            "text".into(),
+            vec![python.into(), script.display().to_string()],
+        )
+    }
+
+    fn repo_cli(raw: &[&str]) -> Result<(), super::CliError> {
+        let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+        cmd_repo(&raw)
+    }
+
+    #[test]
+    fn repo_add_adapter_cli_validates_then_promotes_and_persists() {
+        let dir = std::env::temp_dir().join(format!("sace-cli-add-adapter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.display().to_string();
+        {
+            let reg = RepoRegistry::open_at(&dir).unwrap();
+            reg.import_snapshot(
+                reg.new_entry("live", None, vec![passthrough_spec()])
+                    .unwrap(),
+                "seed",
+                day0_snapshot(),
+            )
+            .unwrap();
+        }
+        let base = || {
+            let reg = RepoRegistry::open_at(&dir).unwrap();
+            let entry = reg.get_entry("live").unwrap();
+            let store = sace_store_sqlite::SqliteStore::open(&entry.db_path, 4).unwrap();
+            (entry.adapters, store.get_ref("main").unwrap())
+        };
+        let before = base();
+        for bad in [
+            vec!["add-adapter", "--data-dir", &data, "--id", "live"],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "live",
+                "--adapter",
+                "sql",
+            ],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "live",
+                "--adapter",
+                "lua=builtin",
+            ],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "nope",
+                "--adapter",
+                "sql=builtin",
+            ],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "live",
+                "--adapter",
+                "text=builtin-x",
+            ],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "live",
+                "--adapter",
+                "sql=builtin",
+                "--promote",
+                "--no-promote",
+            ],
+            vec![
+                "add-adapter",
+                "--data-dir",
+                &data,
+                "--id",
+                "live",
+                "--adapter",
+                "sql=builtin",
+                "--import",
+            ],
+            vec!["register", "--data-dir", &data, "--id", "x", "--no-promote"],
+            vec![
+                "register",
+                "--data-dir",
+                &data,
+                "--id",
+                "x",
+                "--adapter",
+                "sql=builtin",
+                "--adapter",
+                "sql=builtin",
+            ],
+        ] {
+            assert!(repo_cli(&bad).is_err(), "{bad:?} must be refused");
+        }
+        assert_eq!(base(), before, "refusals mutate nothing");
+
+        repo_cli(&[
+            "add-adapter",
+            "--data-dir",
+            &data,
+            "--id",
+            "live",
+            "--adapter",
+            "sql=builtin",
+            "--agent",
+            "cli-ops",
+        ])
+        .unwrap();
+        let (adapters, head) = base();
+        assert_ne!(head, before.1, "one promotion commit landed");
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(
+            adapters[1],
+            ("sql".to_string(), vec!["builtin".to_string()])
+        );
+        let reg = RepoRegistry::open_at(&dir).unwrap();
+        let entry = reg.get_entry("live").unwrap();
+        let store = sace_store_sqlite::SqliteStore::open(&entry.db_path, 4).unwrap();
+        let commit = store.get_commit(&head).unwrap();
+        assert_eq!(commit.agent_id, "cli-ops");
+        let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
+        assert!(
+            snap.containers
+                .values()
+                .any(|c| c.path_meta == "db/schema.sql" && c.language == "sql")
+        );
+        // `--no-promote` registers without touching `main`.
+        repo_cli(&[
+            "add-adapter",
+            "--data-dir",
+            &data,
+            "--id",
+            "live",
+            "--adapter",
+            "css=builtin",
+            "--no-promote",
+        ])
+        .unwrap();
+        assert_eq!(base().1, head);
+        assert_eq!(base().0.len(), 3);
+        drop((store, reg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use sace_server::{
         ServerConfig, compiler_workers_for_cores, default_compiler_workers, default_test_slots,
         test_slots_for_cores,

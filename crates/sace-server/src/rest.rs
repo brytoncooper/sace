@@ -5,7 +5,10 @@
 
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
-use crate::registry::{RegistryError, RepoEntry, RepoHandle};
+use crate::promote::{self, PromotionError};
+use crate::registry::{
+    AddAdaptersOutcome, AddAdaptersRequest, RegistryError, RepoEntry, RepoHandle,
+};
 use crate::repo_backend::{ImportRunning, ImportState, ImportSummary, ImportTracker};
 use crate::tx_store::DurableTxMeta;
 use crate::tx_store::TxStoreError;
@@ -41,6 +44,9 @@ pub struct RestError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// Extra structured fields merged into the `error` object (e.g. `path` / `reason` of a
+    /// `422 promotion_failed`).
+    pub detail: Option<serde_json::Map<String, Value>>,
 }
 
 impl RestError {
@@ -49,7 +55,14 @@ impl RestError {
             status,
             code,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    /// Attach structured fields to the `error` object.
+    pub fn with_detail(mut self, detail: serde_json::Map<String, Value>) -> Self {
+        self.detail = Some(detail);
+        self
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -124,10 +137,13 @@ impl RestError {
 
 impl IntoResponse for RestError {
     fn into_response(self) -> Response {
-        let body = json!({
-            "ok": false,
-            "error": { "code": self.code, "message": self.message },
-        });
+        let mut error = serde_json::Map::new();
+        if let Some(detail) = self.detail {
+            error.extend(detail);
+        }
+        error.insert("code".into(), Value::from(self.code));
+        error.insert("message".into(), Value::String(self.message));
+        let body = json!({ "ok": false, "error": error });
         let mut response = (self.status, Json(body)).into_response();
         if self.status == StatusCode::UNAUTHORIZED {
             response
@@ -195,6 +211,20 @@ pub struct CreateBranchRequest {
     /// Ref name, SACE commit id or Git SHA to fork from (default `main`).
     pub from_ref: Option<String>,
 }
+
+/// `POST /v1/repos/{repo}/adapters` body: `adapters` (array of specs) OR `adapter` (one spec),
+/// plus `promote` (default `true`) and an optional commit author `agent_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddAdaptersBody {
+    pub adapters: Option<Vec<String>>,
+    pub adapter: Option<String>,
+    pub promote: Option<bool>,
+    pub agent_id: Option<String>,
+}
+
+/// Longest accepted `agent_id` override of `POST /v1/repos/{repo}/adapters`.
+pub const MAX_AGENT_ID_LEN: usize = 128;
 
 /// Everything the REST layer needs from the server, so handlers stay testable with a fake.
 ///
@@ -307,6 +337,21 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
             StatusCode::NOT_IMPLEMENTED,
             "not_implemented",
             "git pull is not supported by this backend",
+        ))
+    }
+
+    /// Live adapter promotion (`POST /v1/repos/{repo}/adapters`); RBAC and spec syntax were
+    /// already checked. Default: unsupported.
+    fn add_adapters(
+        &self,
+        _repo_id: &str,
+        _claims: &AgentClaims,
+        _request: AddAdaptersRequest,
+    ) -> Result<AddAdaptersOutcome, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "adapter promotion is not supported by this backend",
         ))
     }
 
@@ -1222,6 +1267,98 @@ async fn admin_reload<B: RestBackend>(State(backend): State<B>, headers: HeaderM
     Ok(ok_json(StatusCode::OK, report))
 }
 
+/// REST rendering of a [`PromotionError`] (`422 promotion_failed` carries `path` + `reason`).
+pub fn promotion_error(err: &PromotionError) -> RestError {
+    let status =
+        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let rest = RestError::new(status, err.code(), err.to_string());
+    match err {
+        PromotionError::Failed { path, reason } => {
+            let mut detail = serde_json::Map::new();
+            detail.insert("path".into(), Value::String(path.clone()));
+            detail.insert("reason".into(), Value::String(reason.clone()));
+            rest.with_detail(detail)
+        }
+        _ => rest,
+    }
+}
+
+/// `POST /v1/repos/{repo}/adapters`: atomic live adapter promotion.
+///
+/// RBAC runs BEFORE the body is read: `401` without a valid token, `403` unless the token is
+/// Admin on `{repo}`. A spec that runs an external program (any non-`builtin` adapter)
+/// additionally needs an Admin token granted on every repo (`*`), since it executes on the
+/// server host. Then `400` (malformed / empty / duplicate specs, bad body), `404` (unknown
+/// repo), `409` (language already registered, promotion in progress, `main` conflict),
+/// `422 promotion_failed` (spawn / import / diagnostic / byte-exact gate; nothing mutated).
+async fn add_adapters<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> RestResult {
+    let Path(repo_id) = path.map_err(|e| path_error(&e))?;
+    let claims = authorize(&backend, &headers, Role::Admin, Some(&repo_id))?;
+    validate_repo_id(&repo_id)?;
+    let body: AddAdaptersBody = parse_body(&body, false)?;
+    let raw = match (body.adapters, body.adapter) {
+        (Some(list), None) => list,
+        (None, Some(one)) => vec![one],
+        (Some(_), Some(_)) => {
+            return Err(RestError::bad_request(
+                "give either `adapters` (array) or `adapter` (string), not both",
+            ));
+        }
+        (None, None) => {
+            return Err(RestError::bad_request(
+                "`adapters` (array of specs) or `adapter` (one spec) is required",
+            ));
+        }
+    };
+    let specs = promote::parse_adapter_specs(&raw).map_err(|e| promotion_error(&e))?;
+    if let Some((language, _)) = specs.iter().find(|s| promote::is_command_adapter(s))
+        && !claims.repos.iter().any(|r| r == crate::auth::ALL_REPOS)
+    {
+        return Err(RestError::forbidden(format!(
+            "adapter `{language}` runs an external program on the server: it requires an admin \
+             token granted on every repo (`*`)"
+        )));
+    }
+    let agent_id = match body.agent_id {
+        None => claims.agent_id.clone(),
+        Some(agent) => {
+            let agent = agent.trim().to_string();
+            if agent.is_empty()
+                || agent.len() > MAX_AGENT_ID_LEN
+                || agent.chars().any(char::is_control)
+            {
+                return Err(RestError::bad_request(format!(
+                    "agent_id must be 1..={MAX_AGENT_ID_LEN} printable characters"
+                )));
+            }
+            agent
+        }
+    };
+    let request = AddAdaptersRequest {
+        adapters: specs,
+        promote: body.promote.unwrap_or(true),
+        agent_id,
+    };
+    let outcome = blocking(backend, move |b| b.add_adapters(&repo_id, &claims, request)).await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "repo_id": outcome.repo_id,
+            "adapters_added": promote::specs_json(&outcome.adapters_added),
+            "adapters": promote::specs_json(&outcome.adapters),
+            "promoted_containers": outcome.promoted_containers,
+            "symbols_created": outcome.symbols_created,
+            "commit_id": outcome.commit_id,
+        }),
+    ))
+}
+
 /// REST routes over any [`RestBackend`] (tests mount it on a fake backend).
 pub fn router<B: RestBackend>() -> Router<B> {
     Router::new()
@@ -1249,6 +1386,7 @@ pub fn router<B: RestBackend>() -> Router<B> {
             "/v1/repos/{repo}/branches/{*name}",
             axum::routing::delete(delete_branch::<B>),
         )
+        .route("/v1/repos/{repo}/adapters", post(add_adapters::<B>))
         .route("/v1/repos/{repo}/tx", post(begin_tx::<B>))
         .route(
             "/v1/repos/{repo}/tx/{tx_id}",
@@ -1527,6 +1665,17 @@ impl RestBackend for AppState {
         params: &GitPullParams,
     ) -> Result<Value, RestError> {
         git::pull_on_runtime(self, repo_id, claims, params)
+    }
+
+    fn add_adapters(
+        &self,
+        repo_id: &str,
+        _claims: &AgentClaims,
+        request: AddAdaptersRequest,
+    ) -> Result<AddAdaptersOutcome, RestError> {
+        self.registry
+            .add_adapters(repo_id, request)
+            .map_err(|e| promotion_error(&e))
     }
 
     fn reload(&self) -> Result<Value, RestError> {
@@ -1817,6 +1966,48 @@ mod tests {
             self.get_tx(repo_id, tx_id)?;
             self.with(|s| Ok(s.txs.remove(tx_id).unwrap()))
         }
+
+        fn add_adapters(
+            &self,
+            repo_id: &str,
+            _claims: &AgentClaims,
+            request: AddAdaptersRequest,
+        ) -> Result<AddAdaptersOutcome, RestError> {
+            self.with(|s| {
+                if !s.repos.iter().any(|r| r.repo_id == repo_id) {
+                    return Err(promotion_error(&PromotionError::RepoNotFound(
+                        repo_id.to_string(),
+                    )));
+                }
+                s.calls.push((
+                    repo_id.to_string(),
+                    "add_adapters".to_string(),
+                    json!({
+                        "adapters": promote::specs_json(&request.adapters),
+                        "promote": request.promote,
+                        "agent_id": request.agent_id,
+                    }),
+                ));
+                match request.adapters[0].0.as_str() {
+                    "text" => Err(promotion_error(&PromotionError::AlreadyRegistered {
+                        repo_id: repo_id.to_string(),
+                        language: "text".into(),
+                    })),
+                    "mangled" => Err(promotion_error(&PromotionError::Failed {
+                        path: "db/schema.sql".into(),
+                        reason: "byte-exact gate: `db/schema.sql` differs at byte 3".into(),
+                    })),
+                    _ => Ok(AddAdaptersOutcome {
+                        repo_id: repo_id.to_string(),
+                        adapters_added: request.adapters.clone(),
+                        adapters: request.adapters,
+                        promoted_containers: Vec::new(),
+                        symbols_created: 0,
+                        commit_id: Some("c1".into()),
+                    }),
+                }
+            })
+        }
     }
 
     fn claims(agent_id: &str, role: Role, repos: &[&str]) -> AgentClaims {
@@ -1892,6 +2083,135 @@ mod tests {
         assert_eq!(body["ok"], json!(false), "{body}");
         assert_eq!(body["error"]["code"], json!(code), "{body}");
         assert!(body["error"]["message"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn add_adapters_rbac_validation_and_errors() {
+        let (fake, app) = fixture();
+        fake.with(|s| {
+            s.tokens.insert(
+                "repo-admin-tok".into(),
+                claims("alpha-admin", Role::Admin, &["alpha"]),
+            );
+        });
+        let uri = "/v1/repos/alpha/adapters";
+        let sql = Some(r#"{"adapters":["sql=builtin"]}"#);
+        // 401 / 403 BEFORE the body is read (a garbage body never turns into a 400).
+        let (status, body) = send(&app, "POST", uri, None, Some("not json")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_error(&body, "unauthorized");
+        let (status, _) = send(&app, "POST", uri, Some("bogus"), Some("not json")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for token in ["reader-tok", "committer-tok"] {
+            let (status, body) = send(&app, "POST", uri, Some(token), Some("not json")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
+            assert_error(&body, "forbidden");
+        }
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/v1/repos/beta/adapters",
+            Some("repo-admin-tok"),
+            sql,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "admin of another repo");
+        // A stdio command adapter needs a `*` admin; a builtin is fine for a repo admin.
+        let go = Some(r#"{"adapter":"go=/opt/sace/bin/sace-adapter-go"}"#);
+        let (status, body) = send(&app, "POST", uri, Some("repo-admin-tok"), go).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("`*`"),
+            "{body}"
+        );
+        let mixed = Some(r#"{"adapters":["sql=builtin","go=[\"/opt/go\",\"--x\"]"]}"#);
+        let (status, _) = send(&app, "POST", uri, Some("repo-admin-tok"), mixed).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            fake.with(|s| s.calls.is_empty()),
+            "nothing reached the backend"
+        );
+
+        // 400: body / spec validation.
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"adapters":[]}"#,
+            r#"{"adapters":["sql"]}"#,
+            r#"{"adapters":["sql=builtin","sql=builtin"]}"#,
+            r#"{"adapters":["lua=builtin"]}"#,
+            r#"{"adapters":["sql=builtin"],"adapter":"css=builtin"}"#,
+            r#"{"adapters":["sql=builtin"],"bogus":1}"#,
+            r#"{"adapters":["sql=builtin"],"agent_id":"  "}"#,
+        ] {
+            let (status, body) = send(&app, "POST", uri, Some("repo-admin-tok"), Some(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+            assert_error(&body, "bad_request");
+        }
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/v1/repos/.hidden/adapters",
+            Some("admin-tok"),
+            sql,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // 404 / 409 / 422 from the backend, with `path` + `reason` on the 422.
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/v1/repos/gamma/adapters",
+            Some("admin-tok"),
+            sql,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_error(&body, "not_found");
+        let text = Some(r#"{"adapter":"text=builtin-text-is-a-command"}"#);
+        let (status, body) = send(&app, "POST", uri, Some("admin-tok"), text).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_error(&body, "conflict");
+        let mangled = Some(r#"{"adapter":"mangled=/bin/mangler"}"#);
+        let (status, body) = send(&app, "POST", uri, Some("admin-tok"), mangled).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_error(&body, "promotion_failed");
+        assert_eq!(body["error"]["path"], json!("db/schema.sql"));
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("byte-exact")
+        );
+
+        // 200: defaults (promote = true, author = token agent) and explicit overrides.
+        let (status, body) = send(&app, "POST", uri, Some("repo-admin-tok"), sql).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["repo_id"], json!("alpha"));
+        assert_eq!(body["commit_id"], json!("c1"));
+        assert_eq!(
+            body["adapters_added"],
+            json!([{ "language": "sql", "command": ["builtin"] }])
+        );
+        let (_, tool, params) = fake.last_call();
+        assert_eq!(tool, "add_adapters");
+        assert_eq!(params["promote"], json!(true));
+        assert_eq!(params["agent_id"], json!("alpha-admin"));
+        let explicit = Some(
+            r#"{"adapter":"go=[\"/opt/go adapter\",\"--a,b\"]","promote":false,"agent_id":"ops-bot"}"#,
+        );
+        let (status, _) = send(&app, "POST", uri, Some("admin-tok"), explicit).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, params) = fake.last_call();
+        assert_eq!(params["promote"], json!(false));
+        assert_eq!(params["agent_id"], json!("ops-bot"));
+        assert_eq!(
+            params["adapters"],
+            json!([{ "language": "go", "command": ["/opt/go adapter", "--a,b"] }])
+        );
     }
 
     #[tokio::test]

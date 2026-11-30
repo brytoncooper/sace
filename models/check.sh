@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, merge, commit, warnings)
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning & offline GC
@@ -21,6 +21,7 @@
 #        ./check.sh onboard     Model 20: dynamic POST /v1/repos onboarding (atomic registry.json + live reload, undisturbed open txs, fail-closed import, 409 dup, Admin RBAC)
 #        ./check.sh merge_res   Model 21: N-way merge with manual conflict resolutions (no silent drop, no extraneous override, validated, orthogonal edits kept)
 #        ./check.sh git_provenance Model 22: export -> GitHub squash/rebase merge -> re-import provenance (no false self-conflict, fail-closed on human edit, no local clobber)
+#        ./check.sh promote        Model 23: atomic live adapter promotion (byte-exact gate, fail-closed, journaled crash recovery, MVCC tx safety, admin RBAC)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -660,6 +661,42 @@ check_git_provenance() {
   echo
 }
 
+check_adapter_promotion() {
+  local f=adapter_promotion.qnt
+  local B="invByteExactPreserved" F="invFailClosedPromotion" R="invRegistryGraphCoherent"
+  local C="invConcurrentTxSafe" A="invAdminGated"
+  echo "#### Model 23: atomic live adapter promotion (byte-exact gate, fail-closed, journaled crash recovery, MVCC tx safety, admin RBAC) ($f)"
+  tlc $f "real: all 5 invariants (exhaustive)"                    pr_real "invAll" ok
+  tlc $f "real: byte-exact + fail-closed + coherence"             pr_real "$B $F $R" ok
+  tlc $f "real: concurrent tx safety + admin gate"                pr_real "$C $A" ok
+  tlc $f "bug 1: skip byte-exact gate  -> bytes change"           pr_bug_skip_byte_check "$B" violation
+  tlc $f "bug 1: skip byte-exact gate  -> other 4 intact"         pr_bug_skip_byte_check "$F $R $C $A" ok
+  tlc $f "bug 2: registry.json first   -> failure persists"       pr_bug_registry_first "$F" violation
+  tlc $f "bug 2: registry.json first   -> other 4 intact"         pr_bug_registry_first "$B $R $C $A" ok
+  tlc $f "bug 3: partial on failure    -> main mutated"           pr_bug_partial_on_failure "$F" violation
+  tlc $f "bug 3: partial on failure    -> other 4 intact"         pr_bug_partial_on_failure "$B $R $C $A" ok
+  tlc $f "bug 4: no write-ahead journal -> split brain on crash"  pr_bug_no_journal "$R" violation
+  tlc $f "bug 4: no write-ahead journal -> other 4 intact"        pr_bug_no_journal "$B $F $C $A" ok
+  tlc $f "bug 5: no hot swap           -> live != registry"       pr_bug_no_hot_swap "$R" violation
+  tlc $f "bug 5: no hot swap           -> other 4 intact"         pr_bug_no_hot_swap "$B $F $C $A" ok
+  tlc $f "bug 6: no sym_ver bump       -> stale tx overwrites"    pr_bug_no_symver_bump "$C" violation
+  tlc $f "bug 6: no sym_ver bump       -> other 4 intact"         pr_bug_no_symver_bump "$B $F $R $A" ok
+  tlc $f "bug 7: bump every container  -> unrelated tx broken"    pr_bug_bump_all_containers "$C" violation
+  tlc $f "bug 7: bump every container  -> other 4 intact"         pr_bug_bump_all_containers "$B $F $R $A" ok
+  tlc $f "bug 8: repo admin adds stdio -> RBAC bypass"            pr_bug_repo_admin_stdio "$A" violation
+  tlc $f "bug 8: repo admin adds stdio -> other 4 intact"         pr_bug_repo_admin_stdio "$B $F $R $C" ok
+  obs $f "reachable: promoted + hot-swapped live"                 pr_real "obsPromotedAndSwapped"
+  obs $f "reachable: byte-exact gate rejects (422)"               pr_real "obsByteGateRejected"
+  obs $f "reachable: spawn failure rejects (422)"                 pr_real "obsSpawnRejected"
+  obs $f "reachable: RBAC rejects (401/403)"                      pr_real "obsRbacRejected"
+  obs $f "reachable: candidate changed -> conflict, no write"     pr_real "obsConflictAborted"
+  obs $f "reachable: stale tx on promoted ctr -> conflict"        pr_real "obsStaleTxConflict"
+  obs $f "reachable: unrelated tx lands after promotion"          pr_real "obsUnrelatedTxLanded"
+  obs $f "reachable: crash after commit -> rolled forward"        pr_real "obsRolledForward"
+  obs $f "reachable: crash before commit -> journal discarded"    pr_real "obsDiscarded"
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -683,7 +720,8 @@ case "$which" in
   onboard)   check_dynamic_repo_onboard ;;
   merge_res) check_merge_resolutions ;;
   git_provenance) check_git_provenance ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_merge; check_commit; check_warnings ;;
+  promote)   check_adapter_promotion ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_merge; check_commit; check_warnings ;;
   *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, merge, commit, warnings or all)"; exit 2 ;;
 esac
 

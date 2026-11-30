@@ -11,7 +11,7 @@ cd proofs
 lake build
 ```
 
-Builds all 40 jobs across 19 `.lean` files in ~5 seconds.
+Builds all 42 jobs across 20 `.lean` files in ~5 seconds.
 
 ## Modules
 
@@ -35,3 +35,4 @@ Builds all 40 jobs across 19 `.lean` files in ~5 seconds.
 | `SACE/FidelityAndFastSlice.lean` | `minimal_slice_validate_eq`, `minimal_slice_necessary`, `project_import_id`, `crate_name_resolution_exact`, `cfg_test_flag_exact`, `deleted_routing_fail_closed_sound`, `cache_trace_coherent`, `baseline_delta_sound`, `no_empty_commits_trace` + counter-witnesses |
 | `SACE/NetworkTxServer.lean` | Lease-backed tx expiry & reaper pin reclamation, atomic idempotent retry cache, parallel Phase 1 + Phase 2 CAS (`deps(impacted)` soundness + `counter_witness_cas_without_impacted_deps`), failed-commit tx survival, staged-read overlay equivalence |
 | `SACE/DeltaAndReadPool.lean` | `snapshot_delta_sound`, `tx_delta_sound`, `apply_rejected_unchanged`, `exec_preserves_base_image`, `apply_retry_after_partial`, `tx_delta_noninterference`, `pooled_read_single_snapshot`, `readpool_protocol_acyclic`, `readpool_slot_steps_readonly` + counter-witnesses |
+| `SACE/AdapterPromotion.lean` | `promotion_byteExactPreserved`, `promotion_failClosed`, `promotion_registryGraphCoherent`, `promotion_coherentAfterCrash`, `promotion_concurrentTxSafe`, `promotion_adminGated`, `promotion_repoAdminNoStdio` |
