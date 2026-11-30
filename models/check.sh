@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, merge, commit, warnings)
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning & offline GC
@@ -22,6 +22,7 @@
 #        ./check.sh merge_res   Model 21: N-way merge with manual conflict resolutions (no silent drop, no extraneous override, validated, orthogonal edits kept)
 #        ./check.sh git_provenance Model 22: export -> GitHub squash/rebase merge -> re-import provenance (no false self-conflict, fail-closed on human edit, no local clobber)
 #        ./check.sh promote        Model 23: atomic live adapter promotion (byte-exact gate, fail-closed, journaled crash recovery, MVCC tx safety, admin RBAC)
+#        ./check.sh offlock_tx_staging Model 24: off-lock tx staging & preview (per-tx Mutating/Committing guard, no lost writes, no resurrection, cross-tx progress, pure preview)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -697,6 +698,32 @@ check_adapter_promotion() {
   echo
 }
 
+check_offlock_tx_staging() {
+  local f=offlock_tx_staging.qnt
+  local L="invNoLostStagedWrites" X="invNoMutatingAndCommitting" Z="invAbortedNeverResurrects"
+  local I="invCrossTxIndependence" P="invPreviewPurity"
+  echo "#### Model 24: off-lock tx staging & preview (brief-lock halves, per-tx Mutating/Committing guard, abort/reap mid-stage, cross-tx progress, pure preview) ($f)"
+  tlc $f "real (3 txs): all 5 invariants (exhaustive)"            offlock_tx_staging_real "invAll" ok
+  sim $f "sim (4 txs x 3 writes, stress test)"                    offlock_tx_staging_sim  "invAll" 10000 30 ok
+  tlc $f "bug 1: no Mutating guard     -> staged write lost"      offlock_tx_bug_no_mutating_guard "$L" violation
+  tlc $f "bug 1: no Mutating guard     -> Mutating+Committing"    offlock_tx_bug_no_mutating_guard "$X" violation
+  tlc $f "bug 1: no Mutating guard     -> other 3 intact"         offlock_tx_bug_no_mutating_guard "$Z $I $P" ok
+  tlc $f "bug 2: no re-check on finish -> aborted tx resurrected" offlock_tx_bug_resurrect_after_abort "$Z" violation
+  tlc $f "bug 2: no re-check on finish -> other 4 intact"         offlock_tx_bug_resurrect_after_abort "$L $X $I $P" ok
+  tlc $f "bug 3: lock held off-lock    -> other txs blocked"      offlock_tx_bug_hold_lock_offlock "$I" violation
+  tlc $f "bug 3: lock held off-lock    -> other 4 intact"         offlock_tx_bug_hold_lock_offlock "$L $X $Z $P" ok
+  tlc $f "bug 4: preview write-back    -> preview not pure"       offlock_tx_bug_preview_writeback "$P" violation
+  tlc $f "bug 4: preview write-back    -> staged write lost"      offlock_tx_bug_preview_writeback "$L" violation
+  tlc $f "bug 4: preview write-back    -> other 3 intact"         offlock_tx_bug_preview_writeback "$X $Z $I" ok
+  obs $f "reachable: commit lands while another tx is Mutating"   offlock_tx_staging_real "obsCommitWhileOtherMutating"
+  obs $f "reachable: preview starts while another tx is Mutating" offlock_tx_staging_real "obsPreviewWhileOtherMutating"
+  obs $f "reachable: abort/reap during own off-lock stage"        offlock_tx_staging_real "obsAbortDuringOffLockStage"
+  obs $f "reachable: late finish_stage rejected (no write/ack)"   offlock_tx_staging_real "obsLateStageRejected"
+  obs $f "reachable: same-tx collision refused with TxBusy"       offlock_tx_staging_real "obsTxBusy"
+  obs $f "reachable: failed commit -> tx survives with writes"    offlock_tx_staging_real "obsCommitFailedSurvives"
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -721,8 +748,9 @@ case "$which" in
   merge_res) check_merge_resolutions ;;
   git_provenance) check_git_provenance ;;
   promote)   check_adapter_promotion ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, merge, commit, warnings or all)"; exit 2 ;;
+  offlock_tx_staging) check_offlock_tx_staging ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
