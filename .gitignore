@@ -7,6 +7,8 @@ proofs/.lake/
 target/
 adapters/ts/node_modules/
 adapters/ts/dist/
+adapters/quint/node_modules/
+adapters/quint/dist/
 .DS_Store
 *.log
 *.db

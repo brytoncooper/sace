@@ -26,6 +26,7 @@ mod http_bridge_e2e;
 mod incremental_sync_e2e;
 mod polyglot_and_fts_e2e;
 mod py_adapter_e2e;
+mod quint_adapter_e2e;
 mod rs_adapter_e2e;
 mod scale_and_discovery_e2e;
 mod storage_and_tsgo_bench;
