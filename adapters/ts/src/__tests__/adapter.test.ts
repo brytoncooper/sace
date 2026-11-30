@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { analyzeSymbol, importFiles, importRepo, parseSymbol, projectContainer, refreshRepoConfigIfChanged, validateScoped, validateScopedTsgo } from "../ts_engine.js";
-import { ExportGraph, getWorkspaceConfig, readTsconfigChain, refreshWorkspaceConfigIfChanged } from "../workspace.js";
+import { ExportGraph, getWorkspaceConfig, readTsconfigChain, refreshWorkspaceConfigIfChanged, resolveRepoRoot } from "../workspace.js";
 import { renameSymbolBody } from "../rename.js";
 import type { DependencyEdge, Snapshot, SymbolVersion } from "../protocol.js";
 import type { ModuleExports } from "../workspace.js";
@@ -1063,3 +1063,26 @@ test("tsconfig `paths` and package.json `exports` edited on disk apply on the ne
   assert.strictEqual(getWorkspaceConfig(root), rebuilt);
 });
 
+
+test("verbatim Windows repo roots resolve to plain paths", () => {
+  assert.equal(resolveRepoRoot(String.raw`\\?\C:\work\repo`, "win32"), String.raw`C:\work\repo`);
+  assert.equal(resolveRepoRoot(String.raw`\\?\UNC\srv\share\repo`, "win32"), String.raw`\\srv\share\repo`);
+  assert.equal(resolveRepoRoot(String.raw`D:\repo`, "win32"), String.raw`D:\repo`);
+  assert.equal(resolveRepoRoot("/work/repo", "linux"), "/work/repo");
+});
+
+test(
+  "a verbatim repo_root imports and validates with tsgo on Windows",
+  { skip: process.platform === "win32" ? false : "verbatim paths exist only on Windows" },
+  () => {
+    const root = fs.realpathSync(scratch("verbatim-root"));
+    writeTree(root, {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "module": "nodenext", "target": "es2022" }, "include": ["src"] }\n`,
+      "src/math.ts": "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+      "src/main.ts": `import { add } from "./math.js";\n\nexport function two(): number {\n  return add(1, 1);\n}\n`,
+    });
+    // What `fs::canonicalize` (and so `sace-server repo register --root`) hands the adapter.
+    const snap = importRepo("\\\\?\\" + root);
+    assert.deepEqual(validateScopedTsgo(snap, [sym(snap, "two").symbol_id]), []);
+  },
+);
