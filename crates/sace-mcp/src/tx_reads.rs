@@ -117,6 +117,7 @@ impl McpServer {
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
         let mut out = match tool {
             "read_symbol" => self.tx_read_symbol(store, adapter, tx, params, reads),
+            "read_symbols" => self.tx_read_symbols(store, adapter, tx, params, reads),
             "read_container" => self.tx_read_container(store, adapter, tx, params, reads),
             "callers" => self.tx_callers(store, adapter, tx, params, reads),
             other => Err(format!("`{other}` does not accept tx_id")),
@@ -129,7 +130,7 @@ impl McpServer {
     }
 
     /// `tx.base + staged` over the closure of `seeds` plus every container the tx touches.
-    fn tx_overlay(
+    pub(crate) fn tx_overlay(
         &self,
         store: &dyn ObjectStore,
         tx: &TxHandle,
@@ -174,44 +175,14 @@ impl McpServer {
                 sv.container_id, tx.tx_id
             )
         })?;
+        let opts = crate::read_symbols::ReadSymbolOpts::from_params(params);
         note_read(tx, reads, sid);
         let dep_ids = sv.resolved_deps();
-        let missing: BTreeSet<SymbolId> = dep_ids
-            .iter()
-            .filter(|d| !snap.symbols.contains_key(*d))
-            .cloned()
-            .collect();
-        let base_deps = store
-            .get_symbols_in_snapshot(&tx.base_snapshot_id, &missing)
-            .map_err(|e| e.to_string())?;
-        let deps: Vec<Value> = dep_ids
-            .iter()
-            .filter_map(|d| {
-                note_read(tx, reads, d);
-                snap.symbols.get(d).or_else(|| base_deps.get(d)).map(|dep| {
-                    json!({
-                        "symbol_id": dep.symbol_id,
-                        "display_name": dep.display_name,
-                        "namespace": dep.namespace,
-                        "contract": dep.contract.surface,
-                    })
-                })
-            })
-            .collect();
+        for d in &dep_ids {
+            note_read(tx, reads, d);
+        }
         let index = MemberIndex::new(&snap);
         let members = index.live(&sv.container_id);
-        let outline: Vec<Value> = members
-            .iter()
-            .filter(|other| other.symbol_id != sv.symbol_id)
-            .map(|other| {
-                json!({
-                    "symbol_id": other.symbol_id,
-                    "display_name": other.display_name,
-                    "contract": other.contract.surface,
-                    "staged": tx.writes.contains_key(&other.symbol_id),
-                })
-            })
-            .collect();
         let projected = index
             .project(adapter, &ctr.container_id)
             .ok()
@@ -223,17 +194,63 @@ impl McpServer {
             tx_edits_container(tx, &ctr.container_id),
         );
         let pos = position_of(ctr, members, sid, Some(&lines));
-        Ok(json!({
-            "symbol": sv,
-            "staged": tx.writes.contains_key(sid),
-            "container_staged": tx.container_writes.contains_key(&sv.container_id),
-            "path": ctr.path_meta,
-            "container_imports": ctr.external_imports,
-            "member_index": pos.map(|p| p.0),
-            "source_line": pos.map(|p| p.1),
-            "dependency_contracts": deps,
-            "container_outline": outline,
-        }))
+        let mut out = serde_json::Map::new();
+        out.insert(
+            "symbol".into(),
+            crate::read_symbols::slim_symbol_value(sv, opts.include_metadata),
+        );
+        out.insert("staged".into(), json!(tx.writes.contains_key(sid)));
+        out.insert(
+            "container_staged".into(),
+            json!(tx.container_writes.contains_key(&sv.container_id)),
+        );
+        out.insert("path".into(), json!(ctr.path_meta));
+        out.insert("member_index".into(), json!(pos.map(|p| p.0)));
+        out.insert("source_line".into(), json!(pos.map(|p| p.1)));
+        if opts.include_imports {
+            out.insert("container_imports".into(), json!(ctr.external_imports));
+        }
+        if opts.include_deps {
+            let missing: BTreeSet<SymbolId> = dep_ids
+                .iter()
+                .filter(|d| !snap.symbols.contains_key(*d))
+                .cloned()
+                .collect();
+            let base_deps = store
+                .get_symbols_in_snapshot(&tx.base_snapshot_id, &missing)
+                .map_err(|e| e.to_string())?;
+            let deps: Vec<Value> = dep_ids
+                .iter()
+                .filter_map(|d| {
+                    snap.symbols.get(d).or_else(|| base_deps.get(d)).map(|dep| {
+                        json!({
+                            "symbol_id": dep.symbol_id,
+                            "display_name": dep.display_name,
+                            "namespace": dep.namespace,
+                            "contract": dep.contract.surface,
+                        })
+                    })
+                })
+                .collect();
+            out.insert("dependency_contracts".into(), json!(deps));
+        }
+        if opts.include_outline {
+            let outline: Vec<Value> = index
+                .live(&sv.container_id)
+                .iter()
+                .filter(|other| other.symbol_id != sv.symbol_id)
+                .map(|other| {
+                    json!({
+                        "symbol_id": other.symbol_id,
+                        "display_name": other.display_name,
+                        "contract": other.contract.surface,
+                        "staged": tx.writes.contains_key(&other.symbol_id),
+                    })
+                })
+                .collect();
+            out.insert("container_outline".into(), json!(outline));
+        }
+        Ok(Value::Object(out))
     }
 
     /// `read_container(tx_id)`: the STAGED container (staged `external_imports`, created and

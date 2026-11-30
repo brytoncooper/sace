@@ -27,8 +27,9 @@ pub const STAGING_TOOLS: [&str; 10] = [
 
 /// Op kinds `stage_batch` accepts. Each op takes exactly the arguments of the tool of that name,
 /// minus `tx_id` (every op stages into the batch's own tx).
-pub const STAGE_BATCH_OPS: [&str; 5] = [
+pub const STAGE_BATCH_OPS: [&str; 6] = [
     "write_symbol",
+    "replace_in_symbol",
     "create_symbol",
     "delete_symbol",
     "create_container",
@@ -89,7 +90,7 @@ impl McpServer {
     pub(crate) fn stage_batch_tool_schema() -> Value {
         json!({
             "name": "stage_batch",
-            "description": "Stage several ops into ONE open tx in a single all-or-nothing call. Each op is {\"op\": write_symbol | create_symbol | delete_symbol | create_container | update_container_imports, ...that tool's own arguments without tx_id}, applied in order. If op #k fails, ops #0..#k-1 are rolled back so the tx is exactly as before the call (tx_alive: true), and the error carries op_index. Returns per-op results plus the combined advisory_diagnostics",
+            "description": "Stage several ops into ONE open tx in a single all-or-nothing call. Each op is {\"op\": write_symbol | replace_in_symbol | create_symbol | delete_symbol | create_container | update_container_imports, ...that tool's own arguments without tx_id}, applied in order. If op #k fails, ops #0..#k-1 are rolled back so the tx is exactly as before the call (tx_alive: true), and the error carries op_index. Returns slim per-op receipts plus the combined advisory_diagnostics",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id", "ops"],
@@ -212,7 +213,18 @@ impl McpServer {
             if let Some(Value::Array(diags)) = op_result.get("advisory_diagnostics") {
                 diagnostics.extend(diags.iter().cloned());
             }
-            results.push(json!({ "op_index": op_index, "op": call.tool, "result": op_result }));
+            let mut slim = serde_json::Map::new();
+            slim.insert("staged".into(), json!(true));
+            for key in ["symbol_id", "container_id", "display_name", "path"] {
+                if let Some(v) = op_result.get(key) {
+                    slim.insert(key.into(), v.clone());
+                } else if let Some(v) = op_result.get("symbol").and_then(|s| s.get(key)) {
+                    slim.insert(key.into(), v.clone());
+                }
+            }
+            results.push(
+                json!({ "op_index": op_index, "op": call.tool, "result": Value::Object(slim) }),
+            );
         }
         Ok(json!({
             "staged": true,

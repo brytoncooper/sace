@@ -6,6 +6,7 @@
 pub mod branches;
 pub mod graph_audit;
 mod move_containers;
+mod read_symbols;
 pub mod runtime_trace;
 pub mod stage_batch;
 pub mod test_runner;
@@ -32,9 +33,14 @@ pub struct ToolRequest {
     pub params: Value,
 }
 
+fn warning_delivery_is_empty(w: &WarningDelivery) -> bool {
+    w.shown.is_empty() && w.overflow_count == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResponse {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "warning_delivery_is_empty")]
     pub warnings: WarningDelivery,
     pub result: Value,
 }
@@ -998,7 +1004,7 @@ impl McpServer {
                         params: args,
                     },
                 );
-                let text = serde_json::to_string_pretty(&resp).unwrap_or_default();
+                let text = serde_json::to_string(&resp).unwrap_or_default();
                 json!({
                     "isError": !resp.ok,
                     "content": [{ "type": "text", "text": text }]
@@ -1025,10 +1031,10 @@ impl McpServer {
     pub fn tool_schemas() -> Value {
         let mut tools = json!([
             { "name": "head", "description": "Get commit_id and snapshot_id of a ref name or a pinned SACE commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
-            { "name": "list_containers", "description": "List containers (modules/packages) in the snapshot", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
+            { "name": "list_containers", "description": "List containers (modules/packages) in the snapshot; compact=true returns \"path (container_id, N)\" strings, paths_only=true returns paths only", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "compact": { "type": "boolean", "description": "Return concise \"path (container_id, N)\" lines (default false)" }, "paths_only": { "type": "boolean", "description": "Return only container path strings (default false)" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
             { "name": "search_symbols", "description": "Search live symbols. mode=exact (default): case-insensitive display-name substring. mode=semantic: offline BM25 natural-language search over identifier-split names (ScaleTicketDialog -> scale ticket dialog), container paths, contracts and docs (e.g. \"scale ticket\"). mode=hybrid: exact + semantic fused by Reciprocal Rank Fusion. Hits carry path, member_index, approximate source_line, doc and (semantic/hybrid) score", "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Max hits (default 200 exact, 20 semantic/hybrid)" }, "path_prefix": { "type": "string", "description": "Only symbols whose container path starts with this" }, "kind": { "type": "string", "description": "Only symbols of this kind (function, class, struct, interface, ...)" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
-            { "name": "grep_graph", "description": "Search symbol bodies for a substring pattern; hits carry container_id, path, source_line and per-line file_line (approximate)", "inputSchema": { "type": "object", "required": ["pattern"], "properties": { "pattern": { "type": "string" }, "limit": { "type": "integer" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
-            { "name": "read_symbol", "description": "Read a symbol context pack (body + 1-hop dependency contracts + container outline) with its container path and container_imports (external_imports)", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (tx.base + staged writes / creates / deletes / import edits) instead of a ref; mutually exclusive with ref. Adds staged (symbol written in the tx) and container_staged" }, "symbol_id": { "type": "string" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
+            { "name": "grep_graph", "description": "Search symbol bodies for a substring pattern; hits carry container_id, path, source_line and per-line file_line (approximate). Use path_prefix to scope to a directory or package", "inputSchema": { "type": "object", "required": ["pattern"], "properties": { "pattern": { "type": "string" }, "path_prefix": { "type": "string", "description": "Only symbols whose container path starts with this prefix" }, "limit": { "type": "integer" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
+            { "name": "read_symbol", "description": "Read a slim symbol projection (body, contract, path, source_line). Pass include_outline=true, include_deps=true, include_imports=true, or include_metadata=true only when needed; use read_symbols to batch multiple symbols in one call", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (tx.base + staged writes / creates / deletes / import edits) instead of a ref; mutually exclusive with ref. Adds staged (symbol written in the tx) and container_staged" }, "symbol_id": { "type": "string" }, "include_outline": { "type": "boolean", "description": "Include sibling container_outline (default false)" }, "include_deps": { "type": "boolean", "description": "Include 1-hop dependency_contracts (default false)" }, "include_imports": { "type": "boolean", "description": "Include container_imports (default false)" }, "include_metadata": { "type": "boolean", "description": "Include full internal SymbolVersion hashes and refs (default false)" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
             { "name": "read_container", "description": "Read container outline (default) or projected full source (bodies=true); both include path and external_imports", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read the STAGED container of YOUR open tx (staged external_imports, created / modified members, members deleted in the tx omitted; not found when the container is deleted in the tx); mutually exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
             { "name": "callers", "description": "Find live dependents referencing a symbol over RESOLVED (indexed + bridged) edges: each with path, source_line, exact edge_kinds (Calls, TypeRef, ...), hop, via, call_path and call_site. coverage.status is honest: static_complete (static language, no unresolved edge names the target), partial_dynamic (dynamic / indirect dispatch the index cannot observe: Python, JS/TS, PHP, Ruby, DynamicPartial adapters), incomplete (an unresolved edge names the target) or unknown; coverage.scope / note explain what is not observed", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (tx.base + staged); mutually exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive caller hops (default 1 = direct callers, max 5); breadth-first and cycle-safe, each caller reports its hop and call_path to the target" }, "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
             { "name": "begin_tx", "description": "Start a handle-only MVCC transaction pinned to HEAD of a ref (not a commit id). Commits are authored by agent_id, else the server --agent-id / SACE_AGENT_ID, else the MCP clientInfo.name, else the session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "agent_id": { "type": "string", "description": "Commit author for this tx" } } } },
@@ -1072,8 +1078,9 @@ impl McpServer {
             all.extend(more);
         }
         dep_index::extend_tool_schemas(&mut tools);
-        // All-or-nothing multi-op staging (`stage_batch.rs`, issue #40).
+        // All-or-nothing multi-op staging (`stage_batch.rs`, issue #40) & batch read (#71).
         if let Value::Array(all) = &mut tools {
+            all.push(read_symbols::read_symbols_tool_schema());
             all.push(Self::stage_batch_tool_schema());
             all.push(Self::pull_from_git_tool_schema());
         }
@@ -1125,21 +1132,44 @@ impl McpServer {
                     .get("prefix")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let paths_only = req
+                    .params
+                    .get("paths_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let compact = req
+                    .params
+                    .get("compact")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let ctrs = store
                     .list_containers_in_snapshot(&snap_id, prefix)
                     .map_err(|e| e.to_string())?;
-                let items: Vec<Value> = ctrs
-                    .into_iter()
-                    .map(|c| {
-                        json!({
-                            "container_id": c.container_id,
-                            "path": c.path_meta,
-                            "language": c.language,
-                            "member_count": c.members.len(),
+                if paths_only {
+                    let paths: Vec<String> = ctrs.into_iter().map(|c| c.path_meta).collect();
+                    Ok(json!({ "containers": paths }))
+                } else if compact {
+                    let lines: Vec<String> = ctrs
+                        .into_iter()
+                        .map(|c| {
+                            format!("{} ({}, {})", c.path_meta, c.container_id, c.members.len())
                         })
-                    })
-                    .collect();
-                Ok(json!({ "containers": items }))
+                        .collect();
+                    Ok(json!({ "containers": lines }))
+                } else {
+                    let items: Vec<Value> = ctrs
+                        .into_iter()
+                        .map(|c| {
+                            json!({
+                                "container_id": c.container_id,
+                                "path": c.path_meta,
+                                "language": c.language,
+                                "member_count": c.members.len(),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "containers": items }))
+                }
             }),
 
             "search_symbols" => {
@@ -1241,15 +1271,22 @@ impl McpServer {
                     .get("pattern")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let path_prefix =
+                    str_param(&req.params, "path_prefix").map(|p| p.trim_start_matches("./"));
                 let limit = usize_param(
                     req.params
                         .get("limit")
                         .and_then(Value::as_u64)
                         .unwrap_or(100),
                 );
+                let fetch_limit = if path_prefix.is_some() {
+                    limit.saturating_mul(20).max(500)
+                } else {
+                    limit
+                };
                 Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
                     let matched = store
-                        .grep_in_snapshot(&snap_id, pat, limit)
+                        .grep_in_snapshot(&snap_id, pat, fetch_limit)
                         .map_err(|e| e.to_string())?;
                     let refs: Vec<&SymbolVersion> = matched.iter().collect();
                     let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
@@ -1257,6 +1294,11 @@ impl McpServer {
                         .iter()
                         .filter_map(|sv| {
                             let loc = locs.get(&sv.symbol_id);
+                            if let Some(prefix) = path_prefix
+                                && !loc.is_some_and(|l| l.0.starts_with(prefix))
+                            {
+                                return None;
+                            }
                             let start = loc.and_then(|l| l.1).map(|p| p.1);
                             let matching_lines: Vec<Value> = sv
                                 .body
@@ -1284,82 +1326,34 @@ impl McpServer {
                                 }))
                             }
                         })
+                        .take(limit)
                         .collect();
                     Ok(json!({ "hits": hits }))
                 })
             }
 
             // `tx_id` reads see the caller's OWN open tx (`tx.base + staged`), never `main`.
-            "read_symbol" | "read_container" | "callers"
+            "read_symbol" | "read_symbols" | "read_container" | "callers"
                 if req.params.get("tx_id").is_some_and(|t| !t.is_null()) =>
             {
                 self.read_in_tx(store, adapter, &req.tool, &req.params, &mut returned_reads)
             }
 
-            "read_symbol" => {
-                let sid = req
-                    .params
-                    .get("symbol_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
-                    let sv = store
-                        .get_symbol_in_snapshot(&snap_id, sid)
-                        .map_err(|e| e.to_string())?
-                        .filter(|s| s.alive)
-                        .ok_or_else(|| format!("symbol not found: {sid}"))?;
-                    returned_reads.insert(sv.symbol_id.clone());
-                    let dep_ids = sv.resolved_deps();
-                    let dep_map = store
-                        .get_symbols_in_snapshot(&snap_id, &dep_ids)
-                        .map_err(|e| e.to_string())?;
-                    let deps: Vec<Value> = dep_ids
-                        .iter()
-                        .filter_map(|d| {
-                            returned_reads.insert(d.clone());
-                            dep_map.get(d).map(|dep| {
-                                json!({
-                                    "symbol_id": dep.symbol_id,
-                                    "display_name": dep.display_name,
-                                    "namespace": dep.namespace,
-                                    "contract": dep.contract.surface,
-                                })
-                            })
-                        })
-                        .collect();
-                    let siblings: Vec<Value> = store
-                        .container_members_in_snapshot(&snap_id, &sv.container_id)
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .filter(|other| other.symbol_id != sv.symbol_id)
-                        .map(|other| {
-                            json!({
-                                "symbol_id": other.symbol_id,
-                                "display_name": other.display_name,
-                                "contract": other.contract.surface,
-                            })
-                        })
-                        .collect();
-                    let ctr = Self::containers_of(store, &snap_id, [sv.container_id.clone()])?
-                        .remove(&sv.container_id);
-                    let mut one = BTreeSet::new();
-                    one.insert(sv.symbol_id.as_str());
-                    let pos = match &ctr {
-                        Some(c) => Self::member_positions(store, adapter, &snap_id, c, &one)?
-                            .remove(&sv.symbol_id),
-                        None => None,
-                    };
-                    Ok(json!({
-                        "symbol": sv,
-                        "path": ctr.as_ref().map(|c| c.path_meta.clone()),
-                        "container_imports": ctr.as_ref().map(|c| c.external_imports.clone()),
-                        "member_index": pos.map(|p| p.0),
-                        "source_line": pos.map(|p| p.1),
-                        "dependency_contracts": deps,
-                        "container_outline": siblings,
-                    }))
-                })
-            }
+            "read_symbol" => Self::handle_read_symbol(
+                &*store,
+                adapter,
+                ref_name,
+                &req.params,
+                &mut returned_reads,
+            ),
+
+            "read_symbols" => Self::handle_read_symbols(
+                &*store,
+                adapter,
+                ref_name,
+                &req.params,
+                &mut returned_reads,
+            ),
 
             "read_container" => {
                 let bodies = req

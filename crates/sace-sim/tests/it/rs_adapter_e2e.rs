@@ -1072,7 +1072,10 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
             .any(|m| m["kind"] == "impl")
     );
 
-    let read = mcp.ok("read_symbol", json!({ "symbol_id": ids["CommitEngine"] }));
+    let read = mcp.ok(
+        "read_symbol",
+        json!({ "symbol_id": ids["CommitEngine"], "include_outline": true }),
+    );
     assert!(
         read["symbol"]["body"]
             .as_str()

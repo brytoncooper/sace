@@ -226,12 +226,15 @@ impl Swarm {
 }
 
 fn warned_symbols(resp: &Value) -> BTreeSet<String> {
-    resp["warnings"]["shown"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| w["symbol_id"].as_str().unwrap().to_string())
-        .collect()
+    resp.get("warnings")
+        .and_then(|w| w.get("shown"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|w| w["symbol_id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn diag_anchors(diags: &Value) -> Vec<(String, u64, String)> {
@@ -459,12 +462,12 @@ fn swarm_five_concurrent_agents_same_file_edits_rebase_and_stale_rejection() {
     let r4 = sw.ok(
         "agent-4",
         "read_symbol",
-        &json!({ "symbol_id": describe_tax }),
+        &json!({ "symbol_id": describe_tax, "include_deps": true }),
     );
     let r5 = sw.ok(
         "agent-5",
         "read_symbol",
-        &json!({ "symbol_id": tax_snapshot }),
+        &json!({ "symbol_id": tax_snapshot, "include_deps": true }),
     );
     for r in [&r4, &r5] {
         assert!(

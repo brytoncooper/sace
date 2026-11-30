@@ -175,6 +175,7 @@ pub fn required_role(tool: &str) -> Role {
         | "search_symbols"
         | "grep_graph"
         | "read_symbol"
+        | "read_symbols"
         | "read_dependency"
         | "read_container"
         | "callers"

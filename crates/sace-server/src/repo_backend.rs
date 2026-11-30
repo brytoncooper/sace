@@ -70,12 +70,13 @@ pub const MCP_MAX_IDLE_READERS: usize = 16;
 /// connections, never the runtime's server lock or writer connection. Each one only reads its
 /// `ref` (default `main`) / commit ids; a write attempted through the read path is refused
 /// (`PooledReads`), so listing a writer here fails closed, never racing the writer connection.
-const POOLED_READ_TOOLS: [&str; 15] = [
+const POOLED_READ_TOOLS: [&str; 16] = [
     "head",
     "list_containers",
     "search_symbols",
     "grep_graph",
     "read_symbol",
+    "read_symbols",
     "read_container",
     "callers",
     "read_dependency",
@@ -92,12 +93,13 @@ const POOLED_READ_TOOLS: [&str; 15] = [
 /// tx is cloned under a microsecond server lock, then the read runs on a pooled reader holding
 /// that copy, over the repo's pooled read connections, so a tx-scoped read never waits for
 /// `begin_tx`, `abort`, a commit or another agent's slow staging call (issue #64).
-const TX_READ_TOOLS: [&str; 16] = [
+const TX_READ_TOOLS: [&str; 17] = [
     "head",
     "list_containers",
     "search_symbols",
     "grep_graph",
     "read_symbol",
+    "read_symbols",
     "read_container",
     "callers",
     "read_dependency",
@@ -863,13 +865,29 @@ impl<'a> ToolCall<'a> {
     }
 }
 
+/// `true` when `warnings` is the empty `WarningDelivery` (`shown: []`, `overflow_count: 0`).
+fn is_empty_warnings(warnings: &Value) -> bool {
+    let shown_empty = warnings
+        .get("shown")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    let overflow_zero = warnings
+        .get("overflow_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0;
+    shown_empty && overflow_zero
+}
+
 /// A `tools/call` reply envelope (`ToolResponse` JSON as the single text content item).
 fn tool_reply(id: Value, ok: bool, warnings: Value, result: Value) -> Value {
     let mut response = Map::new();
     response.insert("ok".into(), Value::Bool(ok));
-    response.insert("warnings".into(), warnings);
+    if !is_empty_warnings(&warnings) {
+        response.insert("warnings".into(), warnings);
+    }
     response.insert("result".into(), result);
-    let text = serde_json::to_string_pretty(&Value::Object(response)).unwrap_or_default();
+    let text = serde_json::to_string(&Value::Object(response)).unwrap_or_default();
     let mut envelope = Map::new();
     envelope.insert("jsonrpc".into(), Value::from("2.0"));
     envelope.insert("id".into(), id);
@@ -1026,7 +1044,7 @@ fn is_pooled_read(call: &ToolCall<'_>) -> bool {
 /// The `tools/call` envelope [`McpServer::handle_jsonrpc`] builds around `response`, byte for
 /// byte (the `ToolResponse` text keeps its `ok`, `warnings`, `result` field order).
 fn detached_reply(id: &Value, response: &ToolResponse) -> Value {
-    let text = serde_json::to_string_pretty(response).unwrap_or_default();
+    let text = serde_json::to_string(response).unwrap_or_default();
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -2919,12 +2937,15 @@ mod read_pool_tests {
     }
 
     fn shown(resp: &Value) -> Vec<String> {
-        resp["warnings"]["shown"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| w["symbol_id"].as_str().unwrap().to_string())
-            .collect()
+        resp.get("warnings")
+            .and_then(|w| w.get("shown"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|w| w["symbol_id"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[test]
@@ -2997,6 +3018,10 @@ mod read_pool_tests {
             ("grep_graph", json!({ "pattern": "alpha" })),
             ("read_symbol", json!({ "symbol_id": "beta" })),
             ("read_symbol", json!({ "symbol_id": "missing" })),
+            (
+                "read_symbols",
+                json!({ "symbol_ids": ["alpha", "beta", "missing"], "include_outline": true, "include_deps": true, "include_imports": true }),
+            ),
             ("read_container", json!({ "path": "src/a.test" })),
             (
                 "read_container",
