@@ -15,11 +15,11 @@ use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Process-wide rustls provider for both the listener and client-side proxy / apply-delta.
+    // Process-wide rustls provider for both the listener and client-side proxy / apply-delta / git.
     sace_server::tls::install_crypto_provider();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     match run(&raw).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("sace-server: error: {e}");
             ExitCode::FAILURE
@@ -50,7 +50,16 @@ Commands:
                  proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
   apply-delta  Fetch and overlay a tx/snapshot delta inside a VM
                  apply-delta --url <https://.../delta> (--token <tok> | $SACE_TOKEN) --out <dir>
-                             [--ca <pem>] [--max-retries <n>]";
+                             [--ca <pem>] [--max-retries <n>]
+  git          Git sync status / pull against a running `serve` (Bearer auth)
+                 git status --url <http(s)://host:port> --repo <id> (--token <tok> | $SACE_TOKEN)
+                            [--target-ref main] [--tracking-ref origin-main] [--ca <pem>]
+                            [--max-retries <n> (3)]
+                 git pull   --url <http(s)://host:port> --repo <id> (--token <tok> | $SACE_TOKEN)
+                            [--remote origin] [--branch main] [--tracking-ref origin-main]
+                            [--target-ref main] [--from <sha>] [--no-fetch] [--ca <pem>]
+                            [--max-retries <n> (0)]
+                   exits 2 (conflicting symbol_ids on stderr) when the pull did not merge";
 
 /// Token store file inside `--data-dir`, shared by `serve` and `token ...`.
 const TOKENS_FILE: &str = "tokens.json";
@@ -509,10 +518,158 @@ async fn cmd_apply_delta(raw: &[String]) -> Result<(), CliError> {
     print_json(&serde_json::to_value(report)?)
 }
 
-async fn run(raw: &[String]) -> Result<(), CliError> {
+/// Exit code of `git pull` when the server did not merge (`409` or `"merged": false`), distinct
+/// from the generic failure code 1 so hooks and scripts can tell "resolve conflicts" apart.
+const GIT_PULL_CONFLICT_EXIT: u8 = 2;
+
+/// `git status|pull`: Git sync against a running `serve` (issue #58).
+async fn cmd_git(raw: &[String]) -> Result<ExitCode, CliError> {
+    let Some((sub, rest)) = raw.split_first() else {
+        return err("missing git subcommand (expected status, pull)");
+    };
+    match sub.as_str() {
+        "status" => {
+            let (cfg, request) = git_status_args(&Args::parse(rest, &[], GIT_STATUS_OPTS)?)?;
+            let report = sace_server::git_client::git_status(&cfg, &request).await?;
+            print_json(&report)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "pull" => {
+            let (cfg, request) = git_pull_args(&Args::parse(rest, &["no-fetch"], GIT_PULL_OPTS)?)?;
+            let outcome = sace_server::git_client::git_pull(&cfg, &request).await?;
+            print_json(&outcome.body)?;
+            if outcome.merged {
+                return Ok(ExitCode::SUCCESS);
+            }
+            eprintln!(
+                "sace-server: git pull did NOT merge (HTTP {}): {} conflicting symbol(s) need manual resolution",
+                outcome.status,
+                outcome.conflicts.len()
+            );
+            for symbol_id in &outcome.conflicts {
+                eprintln!("  conflict: {symbol_id}");
+            }
+            Ok(ExitCode::from(GIT_PULL_CONFLICT_EXIT))
+        }
+        other => err(format!(
+            "unknown git subcommand `{other}` (expected status, pull)"
+        )),
+    }
+}
+
+/// Value options of `git status`.
+const GIT_STATUS_OPTS: &[&str] = &[
+    "url",
+    "repo",
+    "token",
+    "target-ref",
+    "tracking-ref",
+    "ca",
+    "max-retries",
+];
+
+/// Value options of `git pull` (`--no-fetch` is its only flag).
+const GIT_PULL_OPTS: &[&str] = &[
+    "url",
+    "repo",
+    "token",
+    "remote",
+    "branch",
+    "tracking-ref",
+    "target-ref",
+    "from",
+    "ca",
+    "max-retries",
+];
+
+/// Shared `--url` / `--repo` / token / `--ca` / `--max-retries` of `git status|pull`.
+fn git_common_args(
+    args: &Args,
+    cmd: &str,
+    default_retries: u32,
+) -> Result<(sace_server::proxy::ProxyConfig, String), CliError> {
+    args.no_positional(cmd)?;
+    let url = args.required("url")?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return err(format!("--url `{url}` must start with http:// or https://"));
+    }
+    let repo = args.required("repo")?;
+    if repo.trim().is_empty() {
+        return err("--repo must not be empty");
+    }
+    let cfg = sace_server::proxy::ProxyConfig {
+        endpoint_url: url.to_string(),
+        bearer_token: bearer_token_arg(args)?,
+        ca_pem: args.opt("ca").map(PathBuf::from),
+        max_retries: args.parsed("max-retries", default_retries)?,
+    };
+    Ok((cfg, repo.to_string()))
+}
+
+/// A non-empty ref-like option, else `default`.
+fn ref_arg(args: &Args, name: &str, default: &str) -> Result<String, CliError> {
+    match args.opt(name) {
+        Some(value) if value.trim().is_empty() => err(format!("--{name} must not be empty")),
+        Some(value) => Ok(value.to_string()),
+        None => Ok(default.to_string()),
+    }
+}
+
+fn git_status_args(
+    args: &Args,
+) -> Result<
+    (
+        sace_server::proxy::ProxyConfig,
+        sace_server::git_client::GitStatusRequest,
+    ),
+    CliError,
+> {
+    use sace_server::git_client::{DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF, GitStatusRequest};
+    let (cfg, repo) = git_common_args(args, "git status", 3)?;
+    let request = GitStatusRequest {
+        repo,
+        target_ref: ref_arg(args, "target-ref", DEFAULT_TARGET_REF)?,
+        tracking_ref: ref_arg(args, "tracking-ref", DEFAULT_TRACKING_REF)?,
+    };
+    Ok((cfg, request))
+}
+
+/// A pull is not idempotent once sent, so it defaults to zero retries (`--max-retries` opts in).
+fn git_pull_args(
+    args: &Args,
+) -> Result<
+    (
+        sace_server::proxy::ProxyConfig,
+        sace_server::git_client::GitPullRequest,
+    ),
+    CliError,
+> {
+    use sace_server::git_client::{
+        DEFAULT_BRANCH, DEFAULT_REMOTE, DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF, GitPullRequest,
+    };
+    let (cfg, repo) = git_common_args(args, "git pull", 0)?;
+    let from = match args.opt("from") {
+        Some(sha) if sha.trim().is_empty() => return err("--from must not be empty"),
+        other => other.map(ToString::to_string),
+    };
+    let request = GitPullRequest {
+        repo,
+        remote: ref_arg(args, "remote", DEFAULT_REMOTE)?,
+        branch: ref_arg(args, "branch", DEFAULT_BRANCH)?,
+        tracking_ref: ref_arg(args, "tracking-ref", DEFAULT_TRACKING_REF)?,
+        target_ref: ref_arg(args, "target-ref", DEFAULT_TARGET_REF)?,
+        from,
+        fetch: !args.flag("no-fetch"),
+    };
+    Ok((cfg, request))
+}
+
+/// Dispatch one CLI invocation; `Ok` carries the exit code (non-zero only for a `git pull` that
+/// did not merge, see [`GIT_PULL_CONFLICT_EXIT`]).
+async fn run(raw: &[String]) -> Result<ExitCode, CliError> {
     let Some((cmd, rest)) = raw.split_first() else {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
@@ -524,10 +681,12 @@ async fn run(raw: &[String]) -> Result<(), CliError> {
         "repo" => cmd_repo(rest),
         "proxy" => cmd_proxy(rest).await,
         "apply-delta" => cmd_apply_delta(rest).await,
+        "git" => return cmd_git(rest).await,
         other => err(format!(
             "unknown command `{other}` (run `sace-server --help`)"
         )),
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
 /// `--token`, else `$SACE_TOKEN` (keeps the secret out of `ps` and shell history).
@@ -660,5 +819,159 @@ mod tests {
         assert_eq!(registry.config().test_slots_per_repo, 3);
         drop(registry);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod git_cli_tests {
+    use super::{Args, GIT_PULL_OPTS, GIT_STATUS_OPTS, git_pull_args, git_status_args};
+
+    fn parse(raw: &[&str], flags: &[&str], opts: &[&str]) -> Args {
+        let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+        Args::parse(&raw, flags, opts).unwrap()
+    }
+
+    #[test]
+    fn git_status_args_apply_defaults_and_accept_inline_values() {
+        let args = parse(
+            &[
+                "--url=https://h:8443",
+                "--repo",
+                "sace",
+                "--token=t0k",
+                "--ca",
+                "/ca.pem",
+            ],
+            &[],
+            GIT_STATUS_OPTS,
+        );
+        let (cfg, request) = git_status_args(&args).unwrap();
+        assert_eq!(cfg.endpoint_url, "https://h:8443");
+        assert_eq!(cfg.bearer_token, "t0k");
+        assert_eq!(cfg.ca_pem.as_deref(), Some(std::path::Path::new("/ca.pem")));
+        assert_eq!(cfg.max_retries, 3);
+        assert_eq!(request.repo, "sace");
+        assert_eq!(request.target_ref, "main");
+        assert_eq!(request.tracking_ref, "origin-main");
+
+        let args = parse(
+            &[
+                "--url",
+                "http://h",
+                "--repo=r",
+                "--token",
+                "t",
+                "--target-ref=dev",
+                "--tracking-ref",
+                "up-dev",
+            ],
+            &[],
+            GIT_STATUS_OPTS,
+        );
+        let (_, request) = git_status_args(&args).unwrap();
+        assert_eq!(
+            (request.target_ref.as_str(), request.tracking_ref.as_str()),
+            ("dev", "up-dev")
+        );
+    }
+
+    #[test]
+    fn git_pull_args_carry_every_option_and_no_fetch() {
+        let base = ["--url", "http://h:1", "--repo", "r", "--token", "t"];
+        let (cfg, request) = git_pull_args(&parse(&base, &["no-fetch"], GIT_PULL_OPTS)).unwrap();
+        assert_eq!(cfg.max_retries, 0, "a pull is never retried unless asked");
+        assert_eq!(request.remote, "origin");
+        assert_eq!(request.branch, "main");
+        assert_eq!(request.tracking_ref, "origin-main");
+        assert_eq!(request.target_ref, "main");
+        assert_eq!(request.from, None);
+        assert!(request.fetch);
+
+        let mut raw = base.to_vec();
+        raw.extend([
+            "--no-fetch",
+            "--from=abc123",
+            "--remote",
+            "upstream",
+            "--branch=trunk",
+            "--tracking-ref",
+            "upstream-trunk",
+            "--target-ref=dev",
+            "--max-retries",
+            "2",
+        ]);
+        let (cfg, request) = git_pull_args(&parse(&raw, &["no-fetch"], GIT_PULL_OPTS)).unwrap();
+        assert_eq!(cfg.max_retries, 2);
+        assert_eq!(request.from.as_deref(), Some("abc123"));
+        assert_eq!(request.remote, "upstream");
+        assert_eq!(request.branch, "trunk");
+        assert_eq!(request.tracking_ref, "upstream-trunk");
+        assert_eq!(request.target_ref, "dev");
+        assert!(!request.fetch);
+    }
+
+    #[test]
+    fn git_args_fail_closed() {
+        let status_err = |raw: &[&str]| {
+            git_status_args(&parse(raw, &[], GIT_STATUS_OPTS))
+                .unwrap_err()
+                .to_string()
+        };
+        let pull_err = |raw: &[&str]| {
+            git_pull_args(&parse(raw, &["no-fetch"], GIT_PULL_OPTS))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(status_err(&["--repo", "r", "--token", "t"]).contains("--url"));
+        assert!(status_err(&["--url", "http://h", "--token", "t"]).contains("--repo"));
+        assert!(status_err(&["--url", "ftp://h", "--repo", "r", "--token", "t"]).contains("http"));
+        assert!(status_err(&["--url", "http://h", "--repo=", "--token", "t"]).contains("--repo"));
+        assert!(
+            status_err(&[
+                "--url",
+                "http://h",
+                "--repo",
+                "r",
+                "--token",
+                "t",
+                "--target-ref="
+            ])
+            .contains("--target-ref")
+        );
+        assert!(
+            status_err(&["--url", "http://h", "--repo", "r", "--token", "t", "extra"])
+                .contains("extra")
+        );
+        assert!(
+            status_err(&[
+                "--url",
+                "http://h",
+                "--repo",
+                "r",
+                "--token",
+                "t",
+                "--max-retries",
+                "x"
+            ])
+            .contains("--max-retries")
+        );
+        assert!(
+            pull_err(&[
+                "--url", "http://h", "--repo", "r", "--token", "t", "--from="
+            ])
+            .contains("--from")
+        );
+        assert!(
+            pull_err(&[
+                "--url", "http://h", "--repo", "r", "--token", "t", "--branch", " "
+            ])
+            .contains("--branch")
+        );
+
+        let raw = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(Args::parse(&raw(&["--bogus", "x"]), &["no-fetch"], GIT_PULL_OPTS).is_err());
+        assert!(Args::parse(&raw(&["--no-fetch=1"]), &["no-fetch"], GIT_PULL_OPTS).is_err());
+        assert!(Args::parse(&raw(&["--no-fetch"]), &[], GIT_STATUS_OPTS).is_err());
+        assert!(Args::parse(&raw(&["--url"]), &[], GIT_STATUS_OPTS).is_err());
     }
 }

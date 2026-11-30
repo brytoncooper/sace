@@ -165,6 +165,7 @@ SACE separates the codebase into three rings with different rates of change (see
 | [docs/VERIFICATION.md](./docs/VERIFICATION.md) | Quint models, Lean 4 proofs, bugs caught, and test layers |
 | [docs/TESTING_AND_SPEED.md](./docs/TESTING_AND_SPEED.md) | Fast inner-loop builds, `nextest`, `cargo-mutants`, and `cargo-fuzz` |
 | [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) | Persistent `sace-server` and Streamable HTTP MCP setup for Claude Code, Cursor, Codex, and Antigravity |
+| [docs/GITHUB_WORKFLOW.md](./docs/GITHUB_WORKFLOW.md) | Public GitHub collaboration: pulling teammates' PRs into a running swarm, resolving conflicts, and exporting PRs |
 | [docs/WRITING_AN_ADAPTER.md](./docs/WRITING_AN_ADAPTER.md) | Contributor guide for building built-in Rust or stdio JSON-RPC language adapters |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Maintainers, `cargo xtask ci`, strict lint rules, local verification commands, and PR guidelines |
 | [SACE-v2-spec.md](./SACE-v2-spec.md) | Full v3.0 technical protocol specification |

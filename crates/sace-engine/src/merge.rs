@@ -229,6 +229,35 @@ impl MergeEngine {
         to_check
     }
 
+    /// The manual resolution of a `SymbolConflict` on one symbol (issue #57): `body` on a
+    /// deterministic metadata template, the alive maximal entry with the lowest `version_hash`
+    /// (any maximal entry when all are tombstones), so the result is independent of commit order.
+    ///
+    /// `refs` / `contract` / `doc` are re-extracted later against the merged snapshot. The
+    /// provenance (`last_commit`, `body_commit`, `meta_commit`) is cleared: the body is new in
+    /// the merge itself, and [`Self::merge_into_ref_with_resolutions`] stamps all three with the
+    /// merge commit id. `None` only for an empty `maximal` (never a conflict).
+    fn resolved_version(maximal: &[SymbolVersion], body: &str) -> Option<SymbolVersion> {
+        let template = maximal
+            .iter()
+            .filter(|m| m.alive)
+            .min_by(|a, b| a.version_hash.cmp(&b.version_hash))
+            .or_else(|| {
+                maximal
+                    .iter()
+                    .min_by(|a, b| a.version_hash.cmp(&b.version_hash))
+            })?;
+        let mut sv = template.clone();
+        sv.alive = true;
+        body.clone_into(&mut sv.body);
+        sv.sym_ver = maximal.iter().map(|m| m.sym_ver).max().unwrap_or(0);
+        sv.last_commit.clear();
+        sv.body_commit.clear();
+        sv.meta_commit.clear();
+        sv.rehash();
+        Some(sv)
+    }
+
     /// Compute the pure, order-independent N-way merge of ANY non-empty slice of commit IDs.
     ///
     /// Deduplicates and canonicalizes `commit_ids` as a `BTreeSet` first, guaranteeing
@@ -237,6 +266,32 @@ impl MergeEngine {
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         commit_ids: &[CommitId],
+    ) -> Result<MergeOutcome, StoreError> {
+        Self::merge_commits_with_resolutions(store, adapter, commit_ids, &BTreeMap::new())
+    }
+
+    /// [`Self::merge_commits`] with manual conflict resolutions (issue #57): `resolutions` maps a
+    /// symbol id to the body that replaces its `SymbolConflict`.
+    ///
+    /// Fail closed:
+    /// - a symbol that would conflict and has a resolution takes `resolved_body` on a
+    ///   deterministic metadata template (lowest `version_hash` among the alive competing
+    ///   entries), with `refs` / `contract` / `doc` re-extracted by the adapter against the merged
+    ///   snapshot (an analysis error is a `SemanticConflict`); conflicts without a resolution are
+    ///   still reported;
+    /// - a resolution for a symbol that does NOT conflict in this merge (or does not exist) is
+    ///   never applied: it is reported as a `SemanticConflict` naming the symbol;
+    /// - every resolved symbol, plus its `impacted` dependents, is in the adapter's scoped check
+    ///   set, and the whole-snapshot core checks cover it, so a resolution that breaks the merged
+    ///   program is a `SemanticConflict`.
+    ///
+    /// Order-independent in `commit_ids` like [`Self::merge_commits`]. A resolved symbol of the
+    /// returned snapshot has empty provenance; [`Self::merge_into_ref_with_resolutions`] stamps it.
+    pub fn merge_commits_with_resolutions(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        commit_ids: &[CommitId],
+        resolutions: &BTreeMap<SymbolId, String>,
     ) -> Result<MergeOutcome, StoreError> {
         let unique_cids: BTreeSet<CommitId> = commit_ids.iter().cloned().collect();
         assert!(
@@ -287,6 +342,7 @@ impl MergeEngine {
 
         let mut conflicts = Vec::new();
         let mut merged_syms: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
+        let mut used_resolutions: BTreeSet<SymbolId> = BTreeSet::new();
 
         // Step 1: Per-symbol causal dominance + orthogonal body/metadata merge
         for sid in &all_syms {
@@ -359,6 +415,12 @@ impl MergeEngine {
                 combined.sym_ver = bw.sym_ver.max(mw.sym_ver);
                 combined.rehash();
                 merged_syms.insert(sid.clone(), combined);
+            } else if let Some(resolved) = resolutions
+                .get(sid)
+                .and_then(|body| Self::resolved_version(&maximal, body))
+            {
+                merged_syms.insert(sid.clone(), resolved);
+                used_resolutions.insert(sid.clone());
             } else {
                 let competing_commits: BTreeSet<CommitId> =
                     maximal.iter().map(|m| m.last_commit.clone()).collect();
@@ -369,6 +431,24 @@ impl MergeEngine {
             }
         }
 
+        // Fail closed on a resolution that matched no symbol conflict of this merge.
+        let extraneous: Vec<Diagnostic> = resolutions
+            .keys()
+            .filter(|sid| !used_resolutions.contains(*sid))
+            .map(|sid| Diagnostic {
+                symbol_id: sid.clone(),
+                line: 1,
+                message: format!(
+                    "manual resolution for `{sid}` matches no symbol conflict of this merge (not conflicting, or unknown); it was not applied"
+                ),
+                suggestion: Some(
+                    "resolve only symbols reported as SymbolConflict by this merge".into(),
+                ),
+            })
+            .collect();
+        if !extraneous.is_empty() {
+            conflicts.push(MergeConflict::SemanticConflict(extraneous));
+        }
         if !conflicts.is_empty() {
             return Ok(MergeOutcome::Conflicts(conflicts));
         }
@@ -537,7 +617,48 @@ impl MergeEngine {
             ]));
         }
 
-        let merged_snap = Snapshot::from_maps(merged_syms, merged_ctrs);
+        let mut merged_snap = Snapshot::from_maps(merged_syms, merged_ctrs);
+
+        // Re-extract refs + contract (+ doc) of every manually resolved body against the merged
+        // snapshot (fail closed), exactly as a staged body edit is re-extracted on commit.
+        if !used_resolutions.is_empty() {
+            let mut analysis_diags: Vec<Diagnostic> = Vec::new();
+            let mut analysed: Vec<SymbolVersion> = Vec::new();
+            for sid in &used_resolutions {
+                let Some(sv) = merged_snap.symbols.get(sid) else {
+                    continue;
+                };
+                match adapter.analyze_symbol_with_doc(&merged_snap, sv) {
+                    Ok(analysis) => {
+                        let mut next = sv.clone();
+                        next.refs = analysis.refs;
+                        next.contract = analysis.contract;
+                        if let Some(doc) = analysis.doc {
+                            next.doc = doc;
+                        }
+                        next.rehash();
+                        analysed.push(next);
+                    }
+                    Err(message) => analysis_diags.push(Diagnostic {
+                        symbol_id: sid.clone(),
+                        line: 1,
+                        message: format!(
+                            "adapter could not re-extract refs/contract of the resolved `{sid}`: {message}"
+                        ),
+                        suggestion: None,
+                    }),
+                }
+            }
+            if !analysis_diags.is_empty() {
+                return Ok(MergeOutcome::Conflicts(vec![
+                    MergeConflict::SemanticConflict(analysis_diags),
+                ]));
+            }
+            for next in analysed {
+                merged_snap.symbols.insert(next.symbol_id.clone(), next);
+            }
+            merged_snap.compute_id();
+        }
 
         // Step 3: cross-branch semantic validation. The core checks (live refs + scope
         // uniqueness) still cover the WHOLE merged snapshot, in linear time, but tolerate a
@@ -549,7 +670,12 @@ impl MergeEngine {
                 MergeConflict::SemanticConflict(diags),
             ]));
         }
-        let to_check = Self::scoped_check_set(adapter, &merged_snap, &snaps);
+        let mut to_check = Self::scoped_check_set(adapter, &merged_snap, &snaps);
+        // A resolved body is new in the merge: always check it and every dependent of its face.
+        for sid in &used_resolutions {
+            to_check.insert(sid.clone());
+            to_check.extend(adapter.impacted(&merged_snap, sid));
+        }
         if let Err(adapter_diags) = adapter.validate_scoped(&merged_snap, &to_check) {
             return Ok(MergeOutcome::Conflicts(vec![
                 MergeConflict::SemanticConflict(adapter_diags),
@@ -568,13 +694,36 @@ impl MergeEngine {
         target_ref: &str,
         agent_id: impl Into<AgentId>,
     ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
+        Self::merge_into_ref_with_resolutions(
+            store,
+            adapter,
+            branch_commits,
+            target_ref,
+            agent_id,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// [`Self::merge_into_ref`] with manual conflict resolutions (issue #57, see
+    /// [`Self::merge_commits_with_resolutions`] for the fail-closed rules). Any conflict, unused
+    /// resolution or validation failure returns `Ok(Err(..))` and never moves `target_ref`. A
+    /// resolved symbol's `last_commit`, `body_commit` and `meta_commit` are all stamped with the
+    /// merge commit id, so the resolution causally dominates every competing branch version.
+    pub fn merge_into_ref_with_resolutions(
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        branch_commits: &[CommitId],
+        target_ref: &str,
+        agent_id: impl Into<AgentId>,
+        resolutions: &BTreeMap<SymbolId, String>,
+    ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
         let target_head = store.get_ref(target_ref)?;
         let target_commit = store.get_commit(&target_head)?;
         let mut all_parents: BTreeSet<CommitId> = branch_commits.iter().cloned().collect();
         all_parents.insert(target_head.clone());
         let parents_vec: Vec<CommitId> = all_parents.into_iter().collect();
 
-        match Self::merge_commits(store, adapter, &parents_vec)? {
+        match Self::merge_commits_with_resolutions(store, adapter, &parents_vec, resolutions)? {
             MergeOutcome::Conflicts(c) => Ok(Err(c)),
             MergeOutcome::Merged(mut snap) => {
                 let mut max_seq = target_commit.seq;
@@ -592,8 +741,15 @@ impl MergeEngine {
                     next_seq,
                     written.clone(),
                 );
-                for sv in snap.symbols.values_mut() {
-                    if sv.last_commit != sv.body_commit || sv.last_commit != sv.meta_commit {
+                for (sid, sv) in &mut snap.symbols {
+                    if resolutions.contains_key(sid) {
+                        // A successful merge used every resolution: the body is the merge's own.
+                        sv.last_commit.clone_from(&provisional_id.commit_id);
+                        sv.body_commit.clone_from(&provisional_id.commit_id);
+                        sv.meta_commit.clone_from(&provisional_id.commit_id);
+                        sv.sym_ver = next_seq;
+                        sv.rehash();
+                    } else if sv.last_commit != sv.body_commit || sv.last_commit != sv.meta_commit {
                         sv.last_commit.clone_from(&provisional_id.commit_id);
                         sv.sym_ver = next_seq;
                         sv.rehash();
@@ -750,5 +906,369 @@ mod tests {
             &"b".to_string(),
             &sym("a", "dup", "m1").scope_key()
         ));
+    }
+
+    // ─── Issue #57: manual conflict resolutions ──────────────────────────────────────────
+
+    use crate::adapter::{CompatClass, SoundnessMode};
+    use crate::store::MemoryStore;
+    use sace_model::{DependencyEdge, EdgeKind, ProjectedContainer};
+    use std::sync::Mutex;
+
+    /// Body-derived mock adapter: `call:<id>` tokens are `Calls` edges, the contract surface is
+    /// the body's first line, a body containing `TYPE_ERROR` fails `validate_scoped`, and
+    /// `impacted` is the live direct callers. Records every scoped check set it validates.
+    #[derive(Debug, Default)]
+    struct BodyAdapter {
+        checked: Mutex<Vec<BTreeSet<SymbolId>>>,
+    }
+
+    impl LanguageAdapter for BodyAdapter {
+        fn language(&self) -> &'static str {
+            "mock"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::DynamicPartial
+        }
+        fn compute_derived_writes(
+            &self,
+            _: &Snapshot,
+            _: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+            CompatClass::Unknown
+        }
+        fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+            snapshot
+                .live_symbols()
+                .filter(|(_, sv)| sv.resolved_deps().contains(target))
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        }
+        fn validate_scoped(
+            &self,
+            snapshot: &Snapshot,
+            to_check: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            self.checked.lock().unwrap().push(to_check.clone());
+            let diags: Vec<Diagnostic> = to_check
+                .iter()
+                .filter_map(|sid| snapshot.symbols.get(sid))
+                .filter(|sv| sv.alive && sv.body.contains("TYPE_ERROR"))
+                .map(|sv| Diagnostic {
+                    symbol_id: sv.symbol_id.clone(),
+                    line: 1,
+                    message: "type error".into(),
+                    suggestion: None,
+                })
+                .collect();
+            if diags.is_empty() { Ok(()) } else { Err(diags) }
+        }
+        fn project_container(
+            &self,
+            _: &Snapshot,
+            _: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Err("unused".into())
+        }
+        fn analyze_symbol(
+            &self,
+            _: &Snapshot,
+            symbol: &SymbolVersion,
+        ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+            let refs = symbol
+                .body
+                .split_whitespace()
+                .filter_map(|tok| tok.strip_prefix("call:"))
+                .map(|to| DependencyEdge {
+                    to: to.into(),
+                    kind: EdgeKind::Calls,
+                })
+                .collect();
+            let surface = symbol.body.lines().next().unwrap_or_default();
+            Ok((refs, Contract::new("mock", surface)))
+        }
+    }
+
+    /// Root `main` with container `m1` holding `f`, `g` and `h`; `h` calls `f`.
+    fn resolution_repo() -> (MemoryStore, CommitId) {
+        let mut h = sym("h", "h", "m1");
+        h.body = "fn h() { call:f }".into();
+        h.refs.insert(DependencyEdge {
+            to: "f".into(),
+            kind: EdgeKind::Calls,
+        });
+        h.rehash();
+        let syms = [sym("f", "f", "m1"), sym("g", "g", "m1"), h];
+        let mut ctr = Container::new("m1", "mock", "module", "m1.mock", false);
+        ctr.members = syms.iter().map(|s| s.symbol_id.clone()).collect();
+        ctr.rehash();
+        let root = Snapshot::from_maps(
+            syms.iter()
+                .map(|s| (s.symbol_id.clone(), s.clone()))
+                .collect(),
+            BTreeMap::from([("m1".to_string(), ctr)]),
+        );
+        MemoryStore::init_with_root(root, "main")
+    }
+
+    /// A branch commit on `parent` replacing the bodies of `edits` (`(symbol_id, body)`), every
+    /// edit stamped with the provenance `tag` (distinct per branch, so edits are concurrent).
+    fn branch(
+        store: &mut MemoryStore,
+        parent: &CommitId,
+        tag: &str,
+        edits: &[(&str, &str)],
+    ) -> CommitId {
+        let base = store.get_commit(parent).unwrap();
+        let mut snap = store.get_snapshot(&base.snapshot_id).unwrap();
+        for (sid, body) in edits {
+            let sv = snap.symbols.get_mut(*sid).unwrap();
+            sv.body = (*body).into();
+            sv.last_commit = tag.into();
+            sv.body_commit = tag.into();
+            sv.meta_commit = tag.into();
+            sv.rehash();
+        }
+        snap.compute_id();
+        let snap_id = store.put_snapshot(snap).unwrap();
+        let written = edits.iter().map(|(s, _)| (*s).to_string()).collect();
+        let commit = Commit::new(vec![parent.clone()], snap_id, tag, base.seq + 1, written);
+        store.put_commit(commit).unwrap()
+    }
+
+    fn resolve(pairs: &[(&str, &str)]) -> BTreeMap<SymbolId, String> {
+        pairs
+            .iter()
+            .map(|(s, b)| ((*s).to_string(), (*b).to_string()))
+            .collect()
+    }
+
+    fn symbol_conflicts(conflicts: &[MergeConflict]) -> Vec<SymbolId> {
+        conflicts
+            .iter()
+            .filter_map(|c| match c {
+                MergeConflict::SymbolConflict { symbol_id, .. } => Some(symbol_id.clone()),
+                MergeConflict::SemanticConflict(_) => None,
+            })
+            .collect()
+    }
+
+    fn semantic_diags(conflicts: &[MergeConflict]) -> Vec<Diagnostic> {
+        conflicts
+            .iter()
+            .filter_map(|c| match c {
+                MergeConflict::SemanticConflict(d) => Some(d.clone()),
+                MergeConflict::SymbolConflict { .. } => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn resolving_a_symbol_conflict_produces_a_valid_n_parent_merge() {
+        let (mut store, root) = resolution_repo();
+        let a = branch(&mut store, &root, "ba", &[("f", "fn f() { a }")]);
+        let b = branch(&mut store, &root, "bb", &[("f", "fn f() { b }")]);
+        let c = branch(&mut store, &root, "bc", &[("g", "fn g() { c }")]);
+        let adapter = BodyAdapter::default();
+
+        // Without a resolution `f` is a genuine conflict.
+        let MergeOutcome::Conflicts(cs) =
+            MergeEngine::merge_commits(&store, &adapter, &[a.clone(), b.clone(), c.clone()])
+                .unwrap()
+        else {
+            panic!("expected a conflict");
+        };
+        assert_eq!(symbol_conflicts(&cs), vec!["f".to_string()]);
+
+        let resolved_body = "fn f(x: u32) { call:g }";
+        let res = resolve(&[("f", resolved_body)]);
+        let merge = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[a.clone(), b.clone(), c.clone()],
+            "main",
+            "merger",
+            &res,
+        )
+        .unwrap()
+        .unwrap();
+        let parents: BTreeSet<CommitId> = merge.parents.iter().cloned().collect();
+        assert_eq!(parents, BTreeSet::from([root, a, b, c]));
+        assert_eq!(store.get_ref("main").unwrap(), merge.commit_id);
+
+        let (_, head) = store.head_snapshot("main").unwrap();
+        let f = &head.symbols["f"];
+        assert_eq!(f.body, resolved_body);
+        assert!(f.alive);
+        // refs + contract re-extracted from the resolved body.
+        assert!(f.resolved_deps().contains("g"));
+        assert_eq!(f.contract.surface, resolved_body);
+        // Provenance stamped with the merge commit: the resolution dominates both branches.
+        assert_eq!(f.last_commit, merge.commit_id);
+        assert_eq!(f.body_commit, merge.commit_id);
+        assert_eq!(f.meta_commit, merge.commit_id);
+        assert_eq!(head.symbols["g"].body, "fn g() { c }");
+
+        // The resolved symbol AND its caller `h` (face changed) were adapter-validated.
+        let checked = adapter.checked.lock().unwrap();
+        let last = checked.last().unwrap();
+        assert!(last.contains("f") && last.contains("h"), "{last:?}");
+    }
+
+    #[test]
+    fn resolutions_keep_the_merge_order_independent() {
+        let (mut store, root) = resolution_repo();
+        let a = branch(&mut store, &root, "ba", &[("f", "fn f() { a }")]);
+        let b = branch(&mut store, &root, "bb", &[("f", "fn f() { b }")]);
+        let c = branch(&mut store, &root, "bc", &[("g", "fn g() { c }")]);
+        let adapter = BodyAdapter::default();
+        let res = resolve(&[("f", "fn f() { resolved }")]);
+
+        let fwd = MergeEngine::merge_commits_with_resolutions(
+            &store,
+            &adapter,
+            &[a.clone(), b.clone(), c.clone()],
+            &res,
+        )
+        .unwrap();
+        let rev = MergeEngine::merge_commits_with_resolutions(
+            &store,
+            &adapter,
+            &[c.clone(), b.clone(), a.clone(), b],
+            &res,
+        )
+        .unwrap();
+        assert!(matches!(fwd, MergeOutcome::Merged(_)), "{fwd:?}");
+        assert_eq!(fwd, rev);
+    }
+
+    #[test]
+    fn partial_resolutions_still_report_the_remaining_conflict() {
+        let (mut store, root) = resolution_repo();
+        let a = branch(
+            &mut store,
+            &root,
+            "ba",
+            &[("f", "fn f() { a }"), ("g", "fn g() { a }")],
+        );
+        let b = branch(
+            &mut store,
+            &root,
+            "bb",
+            &[("f", "fn f() { b }"), ("g", "fn g() { b }")],
+        );
+        let adapter = BodyAdapter::default();
+        let head_before = store.get_ref("main").unwrap();
+
+        let res = resolve(&[("f", "fn f() { resolved }")]);
+        let out = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[a, b],
+            "main",
+            "merger",
+            &res,
+        )
+        .unwrap();
+        let conflicts = out.unwrap_err();
+        assert_eq!(symbol_conflicts(&conflicts), vec!["g".to_string()]);
+        assert!(semantic_diags(&conflicts).is_empty(), "{conflicts:?}");
+        assert_eq!(store.get_ref("main").unwrap(), head_before);
+    }
+
+    #[test]
+    fn extraneous_resolutions_fail_closed() {
+        let (mut store, root) = resolution_repo();
+        let a = branch(&mut store, &root, "ba", &[("f", "fn f() { a }")]);
+        let b = branch(&mut store, &root, "bb", &[("g", "fn g() { b }")]);
+        let adapter = BodyAdapter::default();
+        let head_before = store.get_ref("main").unwrap();
+
+        // `f` merges cleanly (only one branch edited it) and `nope` does not exist.
+        for res in [
+            resolve(&[("f", "fn f() { sneaky }")]),
+            resolve(&[("nope", "fn nope() {}")]),
+        ] {
+            let MergeOutcome::Conflicts(cs) = MergeEngine::merge_commits_with_resolutions(
+                &store,
+                &adapter,
+                &[a.clone(), b.clone()],
+                &res,
+            )
+            .unwrap() else {
+                panic!("an unused resolution must fail closed");
+            };
+            let diags = semantic_diags(&cs);
+            let named: Vec<&SymbolId> = res.keys().collect();
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(&&diags[0].symbol_id, &named[0]);
+            assert!(diags[0].message.contains("matches no symbol conflict"));
+
+            let out = MergeEngine::merge_into_ref_with_resolutions(
+                &mut store,
+                &adapter,
+                &[a.clone(), b.clone()],
+                "main",
+                "merger",
+                &res,
+            )
+            .unwrap();
+            assert!(out.is_err());
+            assert_eq!(store.get_ref("main").unwrap(), head_before);
+        }
+
+        // A real conflict resolved next to an extraneous entry still fails closed.
+        let c = branch(&mut store, &root, "bc", &[("f", "fn f() { c }")]);
+        let res = resolve(&[("f", "fn f() { ok }"), ("g", "fn g() { sneaky }")]);
+        let MergeOutcome::Conflicts(cs) =
+            MergeEngine::merge_commits_with_resolutions(&store, &adapter, &[a, b, c], &res)
+                .unwrap()
+        else {
+            panic!("an unused resolution must fail closed");
+        };
+        assert!(symbol_conflicts(&cs).is_empty(), "{cs:?}");
+        let diags = semantic_diags(&cs);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].symbol_id, "g");
+    }
+
+    #[test]
+    fn invalid_resolutions_fail_closed_without_moving_the_target() {
+        let (mut store, root) = resolution_repo();
+        let a = branch(&mut store, &root, "ba", &[("f", "fn f() { a }")]);
+        let b = branch(&mut store, &root, "bb", &[("f", "fn f() { b }")]);
+        let adapter = BodyAdapter::default();
+        let head_before = store.get_ref("main").unwrap();
+
+        // Adapter type error in the resolved body, then a dangling ref the core checks catch.
+        for (body, needle) in [
+            ("fn f() { TYPE_ERROR }", "type error"),
+            ("fn f() { call:missing }", "dangling ref"),
+        ] {
+            let res = resolve(&[("f", body)]);
+            let conflicts = MergeEngine::merge_into_ref_with_resolutions(
+                &mut store,
+                &adapter,
+                &[a.clone(), b.clone()],
+                "main",
+                "merger",
+                &res,
+            )
+            .unwrap()
+            .unwrap_err();
+            let diags = semantic_diags(&conflicts);
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.symbol_id == "f" && d.message.contains(needle)),
+                "{conflicts:?}"
+            );
+            assert!(symbol_conflicts(&conflicts).is_empty());
+            assert_eq!(store.get_ref("main").unwrap(), head_before);
+        }
     }
 }

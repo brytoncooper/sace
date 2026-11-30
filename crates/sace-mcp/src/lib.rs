@@ -63,6 +63,38 @@ pub struct McpServer {
     /// Soft tx-size advisory threshold (`--tx-warn-threshold`, `0` = off): staging calls on a tx
     /// holding at least this many staged items attach a non-blocking `result.warnings` advisory.
     tx_warn_threshold: usize,
+    /// Export receipts (#56) of the last `export_git` / `slice_pr` export whose store refused to
+    /// record them (the server's read-only pooled export path): the host drains them with
+    /// [`Self::take_pending_export_receipts`] and records them on its writer.
+    pending_export_receipts: Vec<ExportReceipt>,
+}
+
+/// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
+pub type ExportReceipt = (
+    SymbolId,
+    sace_model::VersionHash,
+    sace_engine::ExportProvenance,
+);
+
+/// Record `receipts` on `store`; when the store refuses (read-only view), keep them in `pending`
+/// (replacing older ones, so it never grows past one export) for the host to record. Returns
+/// the `export_receipts` summary of the tool result.
+fn record_export_receipts(
+    store: &mut dyn ObjectStore,
+    pending: &mut Vec<ExportReceipt>,
+    receipts: Vec<ExportReceipt>,
+) -> Value {
+    let n = receipts.len();
+    if n == 0 {
+        return json!({ "recorded": 0 });
+    }
+    match store.record_export_provenance(&receipts) {
+        Ok(()) => json!({ "recorded": n }),
+        Err(e) => {
+            *pending = receipts;
+            json!({ "recorded": 0, "deferred": n, "store": e.to_string() })
+        }
+    }
 }
 
 /// `(container path, Some((member_index, approximate source_line)))` of one hit.
@@ -135,7 +167,14 @@ impl McpServer {
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
             deps: dep_index::DepState::default(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            pending_export_receipts: Vec::new(),
         }
+    }
+
+    /// Drain the export receipts (#56) the last export could not record on its (read-only)
+    /// store; the host records them on its writer with `ObjectStore::record_export_provenance`.
+    pub fn take_pending_export_receipts(&mut self) -> Vec<ExportReceipt> {
+        std::mem::take(&mut self.pending_export_receipts)
     }
 
     /// Inject the clock stamping `Commit::timestamp_ms` (e.g. a deterministic `SimClock`).
@@ -741,6 +780,28 @@ impl McpServer {
         Err(ref_err)
     }
 
+    /// Resolve every `merge_branches` / `preview_merge` `commits` entry (a SACE commit id, a ref
+    /// name, or a recorded Git SHA / >= 7-char prefix) to its SACE commit id, in order. The first
+    /// unresolvable entry is an error naming it.
+    fn resolve_commit_ids(
+        store: &dyn ObjectStore,
+        entries: &[String],
+    ) -> Result<Vec<String>, String> {
+        entries
+            .iter()
+            .map(|entry| {
+                Self::resolve_commit(store, entry)
+                    .map(|c| c.commit_id)
+                    .map_err(|e| {
+                        format!(
+                            "cannot resolve commit `{entry}` (expected a SACE commit id, a ref \
+                             name, or a recorded Git SHA / >= 7-char prefix): {e}"
+                        )
+                    })
+            })
+            .collect()
+    }
+
     /// One `log_commits` / `commit_info` entry.
     fn commit_summary(c: &sace_model::Commit) -> Value {
         json!({
@@ -955,6 +1016,11 @@ impl McpServer {
     }
 
     /// MCP tool schema list for `tools/list`.
+    /// `pull_from_git` (#55): one-step fetch + tracking-ref sync + symbol merge.
+    fn pull_from_git_tool_schema() -> Value {
+        json!({ "name": "pull_from_git", "description": "One-step multi-dev pull: git fetch <remote> (working tree untouched), incrementally sync <remote>/<remote_branch> onto tracking_ref from its recorded Git cursor, then symbol-merge tracking_ref into target_ref (CAS-retried). Teammates' edits to other symbols of the same files merge cleanly; a same-symbol edit returns merged:false + conflicts with tracking_ref updated and target_ref untouched", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "remote": { "type": "string", "description": "Git remote (default origin)" }, "remote_branch": { "type": "string", "description": "Remote branch (default main)" }, "tracking_ref": { "type": "string", "description": "SACE ref mirroring remote/remote_branch (default origin-main)" }, "target_ref": { "type": "string", "description": "SACE ref to merge into (default main)" }, "from": { "type": "string", "description": "Git baseline (default: the cursor recorded for tracking_ref)" }, "fetch": { "type": "boolean", "description": "Run git fetch first (default true)" }, "max_cas_retries": { "type": "integer", "description": "Merge retries after losing a CAS race on target_ref (default 8)" } } } })
+    }
+
     pub fn tool_schemas() -> Value {
         let mut tools = json!([
             { "name": "head", "description": "Get commit_id and snapshot_id of a ref name or a pinned SACE commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" } } } },
@@ -973,11 +1039,11 @@ impl McpServer {
             { "name": "rebase_tx", "description": "Advance an open transaction base to HEAD without losing staged writes", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
             { "name": "commit", "description": "Atomically validate and commit a staged transaction (refused, HEAD unchanged, when nothing is staged). Records agent_id, message and timestamp_ms. A rejected commit keeps the tx open with every staged write (error carries tx_alive and tx_id): fix the failing symbol or rebase_tx, then retry commit; only success or abort closes it", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string", "description": "Commit message (stored in the commit and its id)" } } } },
             { "name": "abort", "description": "Discard a transaction and release its GC pin", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
-            { "name": "merge_branches", "description": "N-way causal DAG merge (N >= 2 commits) onto target_ref", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" } }, "target_ref": { "type": "string" } } } },
-            { "name": "preview_merge", "description": "Dry-run an N-way causal merge without mutating any ref", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" } } } } },
+            { "name": "merge_branches", "description": "N-way causal DAG merge of commits onto target_ref (default main). target_ref's current HEAD is always included as a parent automatically, so one branch commit suffices. Every commits entry is resolved first; an unresolvable entry is an error and target_ref is left unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": "Commits to merge: each a SACE commit id, a ref name (e.g. origin-main, proto/foo), or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" }, "target_ref": { "type": "string", "description": "Ref to merge into and advance (default main); its HEAD is included automatically" }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of conflicting symbol_id -> resolved symbol body to resolve SymbolConflict entries atomically (validated before commit; fails closed on unused keys or invalid bodies)" } } } },
+            { "name": "preview_merge", "description": "Dry-run an N-way causal merge of exactly the given commits without mutating any ref (returns the resolved SACE commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": "Commits to merge: each a SACE commit id, a ref name (e.g. origin-main, proto/foo), or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git" }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional map of conflicting symbol_id -> resolved symbol body to resolve SymbolConflict entries atomically (validated before commit; fails closed on unused keys or invalid bodies)" } } } },
             { "name": "export_git", "description": "Project a ref (or commit id) to a directory on disk. With surgical=true, writes ONLY files whose containers changed vs base_ref, splicing modified declarations into the human-authored base files (no banner, minimal git diff); on SQLite it loads only the changed containers (O(k)) when ref descends from base_ref", "inputSchema": { "type": "object", "required": ["out_dir"], "properties": { "out_dir": { "type": "string" }, "ref": { "type": "string" }, "surgical": { "type": "boolean" }, "base_ref": { "type": "string", "description": "SACE ref or commit id whose snapshot matches the files in base_dir" }, "base_dir": { "type": "string", "description": "Directory holding the base files (defaults to out_dir)" } } } },
             { "name": "slice_pr", "description": "Split base_commit..target_commit into ordered, dependency-closed, validated stacked PR slices; optionally store them as SACE refs and materialize them as stacked Git branches or directories", "inputSchema": { "type": "object", "required": ["base_commit", "target_commit"], "properties": { "base_commit": { "type": "string", "description": "SACE commit id or ref" }, "target_commit": { "type": "string", "description": "SACE commit id or ref" }, "groups": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Ordered groups of symbol ids, symbol names, container ids or paths (default: automatic container clustering)" }, "store_refs": { "type": "string", "description": "Ref prefix to store slice commits under (<prefix>/<n>)" }, "materialize": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["git", "dir"] }, "repo": { "type": "string" }, "base_rev": { "type": "string" }, "branch_prefix": { "type": "string" }, "message": { "type": "string" }, "base_dir": { "type": "string" }, "out_root": { "type": "string" } } } } } },
-            { "name": "sync_from_git", "description": "Incrementally import ONLY the files changed in git (from..to, or from..working tree) into a new SACE commit on target_ref", "inputSchema": { "type": "object", "required": ["repo", "from"], "properties": { "repo": { "type": "string" }, "from": { "type": "string" }, "to": { "type": "string", "description": "Git revision (omit for the working tree)" }, "target_ref": { "type": "string" }, "parent_ref": { "type": "string", "description": "SACE ref to fork target_ref from if it does not exist" } } } },
+            { "name": "sync_from_git", "description": "Incrementally import ONLY the files changed in git (from..to, or from..working tree) into a new SACE commit on target_ref. Refused (clobber guard) when target_ref has local SACE commits beyond the Git baseline `from`: sync onto a tracking ref (origin-main) and merge, or use pull_from_git", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "from": { "type": "string", "description": "Git baseline revision (default: the Git cursor recorded for target_ref by a previous sync / pull / --import)" }, "to": { "type": "string", "description": "Git revision (omit for the working tree)" }, "target_ref": { "type": "string" }, "parent_ref": { "type": "string", "description": "SACE ref to fork target_ref from if it does not exist" }, "allow_clobber": { "type": "boolean", "description": "Sync even onto a target_ref with local SACE commits, overwriting their same-file edits (default false)" } } } },
             { "name": "gc_sweep", "description": "Run offline mark-and-sweep GC reclaiming unreachable snapshots & blobs", "inputSchema": { "type": "object", "properties": {} } },
             { "name": "create_container", "description": "Stage a new container (source file / module) at a safe relative path. Phase 2 rejects a concurrent create of the same path or id (ContainerConflict)", "inputSchema": { "type": "object", "required": ["tx_id", "path"], "properties": { "tx_id": { "type": "integer" }, "path": { "type": "string", "description": "Relative path (no absolute paths, `..` or NUL)" }, "language": { "type": "string", "description": "Defaults to the server adapter's language" }, "kind": { "type": "string", "description": "Default: module" }, "ordering_sensitive": { "type": "boolean" }, "external_imports": { "type": "array", "items": { "type": "string" }, "description": "Verbatim header lines (imports, directives) the adapter projects first" }, "container_id": { "type": "string", "description": "Default: ctr_<path slug>" } } } },
             { "name": "delete_container", "description": "Stage deletion of a container (file). Fails with ContainerNotEmpty while live symbols remain unless cascade_symbols=true (which tombstones them and reports advisory diagnostics for their callers)", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "cascade_symbols": { "type": "boolean" } } } },
@@ -1008,6 +1074,7 @@ impl McpServer {
         // All-or-nothing multi-op staging (`stage_batch.rs`, issue #40).
         if let Value::Array(all) = &mut tools {
             all.push(Self::stage_batch_tool_schema());
+            all.push(Self::pull_from_git_tool_schema());
         }
         // Graph completeness audit + `run_tests(record_runtime_edges)` (`graph_audit.rs`, #39).
         Self::extend_graph_audit_schemas(&mut tools);
@@ -1661,19 +1728,26 @@ impl McpServer {
                 if commits.is_empty() {
                     Err("commits must be a non-empty array".into())
                 } else {
-                    match MergeEngine::merge_into_ref(
-                        store,
-                        adapter,
-                        &commits,
-                        target_ref,
-                        self.author_for(&req.session_id),
-                    ) {
-                        Ok(Ok(commit)) => to_json(commit),
-                        Ok(Err(conflicts)) => {
-                            Ok(json!({ "merged": false, "conflicts": conflicts }))
+                    // Resolve every entry BEFORE touching `target_ref`: one unresolvable entry
+                    // fails the whole call with `target_ref` unchanged.
+                    // Malformed `resolutions` and unresolvable commits both fail before any merge.
+                    resolutions_param(&req.params).and_then(|resolutions| {
+                        let ids = Self::resolve_commit_ids(store, &commits)?;
+                        match MergeEngine::merge_into_ref_with_resolutions(
+                            store,
+                            adapter,
+                            &ids,
+                            target_ref,
+                            self.author_for(&req.session_id),
+                            &resolutions,
+                        ) {
+                            Ok(Ok(commit)) => to_json(commit),
+                            Ok(Err(conflicts)) => {
+                                Ok(json!({ "merged": false, "conflicts": conflicts }))
+                            }
+                            Err(e) => Err(e.to_string()),
                         }
-                        Err(e) => Err(e.to_string()),
-                    }
+                    })
                 }
             }
 
@@ -1692,18 +1766,28 @@ impl McpServer {
                 if commits.is_empty() {
                     Err("commits must be a non-empty array".into())
                 } else {
-                    match MergeEngine::merge_commits(store, adapter, &commits) {
-                        Ok(MergeOutcome::Merged(s)) => Ok(json!({
-                            "ok": true,
-                            "snapshot_id": s.snapshot_id,
-                            "symbol_count": s.symbols.len(),
-                        })),
-                        Ok(MergeOutcome::Conflicts(c)) => Ok(json!({
-                            "ok": false,
-                            "conflicts": c,
-                        })),
-                        Err(e) => Err(e.to_string()),
-                    }
+                    resolutions_param(&req.params).and_then(|resolutions| {
+                        let ids = Self::resolve_commit_ids(store, &commits)?;
+                        match MergeEngine::merge_commits_with_resolutions(
+                            store,
+                            adapter,
+                            &ids,
+                            &resolutions,
+                        ) {
+                            Ok(MergeOutcome::Merged(s)) => Ok(json!({
+                                "ok": true,
+                                "snapshot_id": s.snapshot_id,
+                                "symbol_count": s.symbols.len(),
+                                "commits": ids,
+                            })),
+                            Ok(MergeOutcome::Conflicts(c)) => Ok(json!({
+                                "ok": false,
+                                "conflicts": c,
+                                "commits": ids,
+                            })),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
                 }
             }
 
@@ -1764,8 +1848,14 @@ impl McpServer {
                                 changed.as_ref(),
                             )
                             .map_err(|e| e.to_string())?;
+                            let receipts = record_export_receipts(
+                                store,
+                                &mut self.pending_export_receipts,
+                                sace_git::export_receipts(&target, &report.files_written),
+                            );
                             let mut out = to_json(report)?;
                             if let Value::Object(o) = &mut out {
+                                o.insert("export_receipts".into(), receipts);
                                 o.insert("strategy".into(), json!(strategy));
                                 o.insert(
                                     "candidate_containers".into(),
@@ -1781,9 +1871,15 @@ impl McpServer {
                         let written_files =
                             sace_git::export_full(adapter, &snap, Path::new(out_dir), false)
                                 .map_err(|e| e.to_string())?;
+                        let receipts = record_export_receipts(
+                            store,
+                            &mut self.pending_export_receipts,
+                            sace_git::export_receipts(&snap, &written_files),
+                        );
                         Ok(json!({
                             "snapshot_id": snap.snapshot_id,
                             "files_written": written_files,
+                            "export_receipts": receipts,
                         }))
                     })
                 }
@@ -1825,6 +1921,7 @@ impl McpServer {
                         let base = store
                             .get_snapshot(&bc.snapshot_id)
                             .map_err(|e| e.to_string())?;
+                        let mut export_summary = Value::Null;
                         let materialized = match materialize {
                             None => Value::Null,
                             Some(m) => {
@@ -1860,7 +1957,22 @@ impl McpServer {
                                         return Err(format!("unknown materialize.mode `{other}`"));
                                     }
                                 };
-                                to_json(res.map_err(|e| e.to_string())?)?
+                                let res = res.map_err(|e| e.to_string())?;
+                                let receipts: Vec<ExportReceipt> = res
+                                    .iter()
+                                    .filter_map(|m| {
+                                        plan.slices.iter().find(|s| s.index == m.index).map(|s| {
+                                            sace_git::export_receipts(&s.snapshot, &m.files_written)
+                                        })
+                                    })
+                                    .flatten()
+                                    .collect();
+                                export_summary = record_export_receipts(
+                                    store,
+                                    &mut self.pending_export_receipts,
+                                    receipts,
+                                );
+                                to_json(res)?
                             }
                         };
                         let slices: Vec<Value> = plan
@@ -1887,6 +1999,7 @@ impl McpServer {
                             "all_valid": plan.all_valid(),
                             "slices": slices,
                             "materialized": materialized,
+                            "export_receipts": export_summary,
                         }))
                     })
             }
@@ -1897,11 +2010,6 @@ impl McpServer {
                     .get("repo")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let from = req
-                    .params
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
                 let to = req.params.get("to").and_then(Value::as_str);
                 let target_ref = req
                     .params
@@ -1909,21 +2017,41 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .unwrap_or("main");
                 let parent_ref = req.params.get("parent_ref").and_then(Value::as_str);
-                if repo.is_empty() || from.is_empty() {
-                    Err("repo and from are required".into())
-                } else {
-                    sace_git::sync_from_git(
+                let options = sace_git::SyncOptions {
+                    allow_clobber: req
+                        .params
+                        .get("allow_clobber")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                // Explicit `from` > the Git cursor recorded for `target_ref` (#55).
+                let from = match req.params.get("from").and_then(Value::as_str) {
+                    Some(f) if !f.is_empty() => Ok(Some(f.to_string())),
+                    _ => store
+                        .get_git_ref_cursor(target_ref)
+                        .map(|c| c.map(|(sha, _)| sha))
+                        .map_err(|e| e.to_string()),
+                };
+                match from {
+                    Err(e) => Err(e),
+                    Ok(_) if repo.is_empty() => Err("repo is required".into()),
+                    Ok(None) => Err(format!(
+                        "from is required: no Git cursor is recorded for `{target_ref}`"
+                    )),
+                    Ok(Some(from)) => sace_git::sync_from_git_with_options(
                         store,
                         adapter,
                         Path::new(repo),
-                        from,
+                        &from,
                         to,
                         target_ref,
                         parent_ref,
+                        options,
                     )
                     .map_err(|e| e.to_string())
                     .and_then(|report| {
-                        // `target_ref` now reflects Git `to`: make that SHA a valid `ref`.
+                        // `target_ref` now reflects Git `to`: make that SHA a valid `ref` and
+                        // the cursor the next sync of `target_ref` resumes from.
                         if report.git_to != "WORKTREE" {
                             let cid = match &report.commit {
                                 Some(c) => c.commit_id.clone(),
@@ -1932,9 +2060,54 @@ impl McpServer {
                             store
                                 .record_git_sha(&report.git_to, &cid)
                                 .map_err(|e| e.to_string())?;
+                            store
+                                .record_git_ref_cursor(target_ref, &report.git_to, &cid)
+                                .map_err(|e| e.to_string())?;
                         }
                         to_json(report)
-                    })
+                    }),
+                }
+            }
+
+            "pull_from_git" => {
+                let p = &req.params;
+                let s = |k: &str, d: &'static str| -> String {
+                    p.get(k)
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(d)
+                        .to_string()
+                };
+                let repo = s("repo", "");
+                let remote = s("remote", "origin");
+                let remote_branch = s("remote_branch", "main");
+                let tracking_ref = s("tracking_ref", "origin-main");
+                let target_ref = s("target_ref", "main");
+                let from = p
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty());
+                let agent = self.author_for(&req.session_id);
+                let opts = sace_git::PullOptions {
+                    remote: &remote,
+                    remote_branch: &remote_branch,
+                    tracking_ref: &tracking_ref,
+                    target_ref: &target_ref,
+                    from,
+                    fetch: p.get("fetch").and_then(Value::as_bool).unwrap_or(true),
+                    agent: &agent,
+                    max_cas_retries: p
+                        .get("max_cas_retries")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(8),
+                };
+                if repo.is_empty() {
+                    Err("repo is required".into())
+                } else {
+                    sace_git::pull_from_git(store, adapter, Path::new(&repo), &opts)
+                        .map_err(|e| e.to_string())
+                        .and_then(to_json)
                 }
             }
 
@@ -2354,3 +2527,28 @@ mod callers_trace;
 mod dep_index;
 mod impact_tools;
 mod tx_reads;
+
+/// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
+/// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
+/// object, a key is empty, or any value is not a string).
+fn resolutions_param(params: &Value) -> Result<BTreeMap<SymbolId, String>, String> {
+    match params.get("resolutions") {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(sid, body)| {
+                if sid.is_empty() {
+                    return Err("`resolutions` keys must be non-empty symbol ids".to_string());
+                }
+                body.as_str()
+                    .map(|b| (sid.clone(), b.to_string()))
+                    .ok_or_else(|| {
+                        format!("`resolutions.{sid}` must be a string (the resolved symbol body)")
+                    })
+            })
+            .collect(),
+        Some(_) => Err(
+            "`resolutions` must be an object mapping symbol_id -> resolved body string".to_string(),
+        ),
+    }
+}

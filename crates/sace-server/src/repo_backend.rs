@@ -1282,6 +1282,18 @@ impl RepoHandle {
     /// Only the warnings step locks this session's cursor slot, so the reply (warnings
     /// included) is exactly the stateful path's.
     fn mcp_pooled_read(&self, session_key: &str, msg: &Value, call: &ToolCall<'_>) -> Value {
+        self.mcp_pooled_read_then(session_key, msg, call, |_, _| {})
+    }
+
+    /// [`Self::mcp_pooled_read`] running `after` on the reader server and the response before
+    /// the reader is returned and warnings are attached.
+    fn mcp_pooled_read_then(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        after: impl FnOnce(&mut McpServer, &mut sace_mcp::ToolResponse),
+    ) -> Value {
         // `McpServer::handle_jsonrpc`'s own argument default.
         let args = msg
             .pointer("/params/arguments")
@@ -1296,6 +1308,7 @@ impl RepoHandle {
             call.tool,
             &args,
         );
+        after(&mut reader, &mut response);
         mcp.return_reader(reader);
         let slot = mcp.cursor_slot(session_key);
         let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1308,9 +1321,30 @@ impl RepoHandle {
     /// snapshot (or a surgical diff) and file writes under `out_dir`, the slowest adapter-bound
     /// call of all. It runs on the pooled read path, so no other MCP call of the repo waits for
     /// it, and only other exports of the repo queue behind it (`export_slot`).
+    ///
+    /// The pooled store refuses writes, so the export's receipts (#56) are drained from the
+    /// reader and recorded on the writer afterwards (one short insert batch under the store
+    /// mutex): a later `sync_from_git` of the merged PR then keeps their export provenance.
     fn mcp_export_git(&self, session_key: &str, msg: &Value, call: &ToolCall<'_>) -> Value {
         let _slot = self.mcp().export_slot();
-        self.mcp_pooled_read(session_key, msg, call)
+        self.mcp_pooled_read_then(session_key, msg, call, |reader, response| {
+            let pending = reader.take_pending_export_receipts();
+            if pending.is_empty() {
+                return;
+            }
+            let n = pending.len();
+            let recorded = sace_engine::ObjectStore::record_export_provenance(
+                &mut *self.mcp().store_lock(),
+                &pending,
+            );
+            let summary = match recorded {
+                Ok(()) => json!({ "recorded": n }),
+                Err(e) => json!({ "recorded": 0, "error": e.to_string() }),
+            };
+            if let Some(o) = response.result.as_object_mut() {
+                o.insert("export_receipts".into(), summary);
+            }
+        })
     }
 }
 
@@ -1680,8 +1714,8 @@ impl DeltaBackend for AppState {
 /// `resolve_git_sha` to `None`); `read_pool_tests` trips when the trait grows.
 mod pooled_reads {
     use sace_engine::{
-        ContainerTally, DeltaCommit, ObjectStore, ScoredSymbol, SearchFilter, StoreError,
-        UnresolvedEdge,
+        ContainerTally, DeltaCommit, ExportProvenance, ObjectStore, ScoredSymbol, SearchFilter,
+        StoreError, UnresolvedEdge,
     };
     use sace_model::{
         Commit, CommitId, Container, ContainerId, RefName, RuntimeEdge, ScopeKey, Snapshot,
@@ -1949,8 +1983,39 @@ mod pooled_reads {
             Err(refused("record_git_sha"))
         }
 
+        fn record_export_provenance(
+            &mut self,
+            _receipts: &[(SymbolId, VersionHash, ExportProvenance)],
+        ) -> Result<(), StoreError> {
+            Err(refused("record_export_provenance"))
+        }
+
+        fn lookup_export_provenance(
+            &self,
+            symbol_id: &str,
+            version_hash: &str,
+        ) -> Result<Option<ExportProvenance>, StoreError> {
+            self.0.lookup_export_provenance(symbol_id, version_hash)
+        }
+
         fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
             self.0.resolve_git_sha(sha_or_prefix)
+        }
+
+        fn record_git_ref_cursor(
+            &mut self,
+            _ref_name: &str,
+            _git_sha: &str,
+            _commit_id: &str,
+        ) -> Result<(), StoreError> {
+            Err(refused("record_git_ref_cursor"))
+        }
+
+        fn get_git_ref_cursor(
+            &self,
+            ref_name: &str,
+        ) -> Result<Option<(String, CommitId)>, StoreError> {
+            self.0.get_git_ref_cursor(ref_name)
         }
 
         fn supports_delta_commit(&self) -> bool {
@@ -1997,6 +2062,15 @@ impl McpRuntime {
         let _inner = self.lock();
         let mut store = self.store_lock();
         outcome.record(&mut *store, adapter)
+    }
+
+    /// Run `call` on this repo's ONE writer connection, under the same `inner` -> `store` lock
+    /// order as MCP tool calls, so a server-side writer (REST `git/pull`) never races the
+    /// committer with a second writer connection.
+    pub fn with_writer_store<R>(&self, call: impl FnOnce(&mut SqliteStore) -> R) -> R {
+        let _inner = self.lock();
+        let mut store = self.store_lock();
+        call(&mut store)
     }
 }
 
@@ -2713,6 +2787,10 @@ mod read_pool_tests {
         assert!(view.pin_snapshot("p", snap.snapshot_id.clone()).is_err());
         assert!(view.narrow_pin("p", snap.snapshot_id.clone()).is_err());
         assert!(view.record_git_sha("abc1234", "c").is_err());
+        assert!(
+            view.record_git_ref_cursor("origin-main", "abc1234", "c")
+                .is_err()
+        );
         assert!(view.record_runtime_edges(&[]).is_err());
         assert_eq!(view.gc_sweep(), 0);
         view.unpin("p");

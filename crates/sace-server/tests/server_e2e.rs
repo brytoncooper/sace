@@ -2462,3 +2462,654 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
         .await;
     assert_eq!(repo_a.status, StatusCode::OK, "{}", repo_a.text());
 }
+
+/// Bearer token the Git REST stub accepts.
+const GIT_STUB_TOKEN: &str = "tok-git-cli";
+
+fn git_stub_authorized(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        == Some(format!("Bearer {GIT_STUB_TOKEN}").as_str())
+}
+
+/// Stand-in for the issue #58 `GET /v1/repos/{repo}/git/status` endpoint: enforces Bearer auth
+/// and echoes what the CLI sent.
+async fn git_stub_status(
+    axum::extract::Path(repo): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> (StatusCode, axum::Json<Value>) {
+    if !git_stub_authorized(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        );
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({"repo": repo, "query": query, "ahead": 0, "behind": 3})),
+    )
+}
+
+/// Stand-in for the issue #58 `POST /v1/repos/{repo}/git/pull` endpoint: enforces Bearer auth,
+/// echoes the JSON body, and answers `409` with conflicting symbol ids for branch `conflict`.
+async fn git_stub_pull(
+    axum::extract::Path(repo): axum::extract::Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    if !git_stub_authorized(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": "unauthorized"})),
+        );
+    }
+    if body["branch"] == "conflict" {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({
+                "merged": false,
+                "conflicts": [{"symbol_id": "sym_zeta", "reason": "both edited"}, {"symbol_id": "sym_alpha"}]
+            })),
+        );
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({"merged": true, "repo": repo, "request": body})),
+    )
+}
+
+/// Run the real `sace-server` binary (with `$SACE_TOKEN` cleared unless `env_token` is set).
+async fn run_cli(args: Vec<String>, env_token: Option<&str>) -> std::process::Output {
+    let env_token = env_token.map(ToString::to_string);
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sace-server"));
+        cmd.args(&args).env_remove("SACE_TOKEN");
+        if let Some(token) = env_token {
+            cmd.env("SACE_TOKEN", token);
+        }
+        cmd.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
+    let pki = mint_pki();
+    let dir = scratch_dir("git-cli");
+    let router = axum::Router::new()
+        .route(
+            "/v1/repos/{repo}/git/status",
+            axum::routing::get(git_stub_status),
+        )
+        .route(
+            "/v1/repos/{repo}/git/pull",
+            axum::routing::post(git_stub_pull),
+        );
+    let addr = serve_https(router, server_tls_config(&pki, &dir)).await;
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, &pki.ca_pem).unwrap();
+    let url = format!("https://127.0.0.1:{}", addr.port());
+    let ca = ca.display().to_string();
+    let argv = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = extra.iter().map(ToString::to_string).collect();
+        v.extend(["--url".to_string(), url.clone(), format!("--ca={ca}")]);
+        v
+    };
+    let stdout_json = |out: &std::process::Output| -> Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+    let stderr = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // git status: defaults, --flag value and --flag=value, token via --token.
+    let out = run_cli(
+        argv(&["git", "status", "--repo", "sace", "--token", GIT_STUB_TOKEN]),
+        None,
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let status = stdout_json(&out);
+    assert_eq!(status["repo"], "sace");
+    assert_eq!(
+        status["query"],
+        json!({"target_ref": "main", "tracking_ref": "origin-main"})
+    );
+    assert_eq!(status["behind"], 3);
+
+    // ... and via $SACE_TOKEN with overridden (percent-encoded) refs.
+    let out = run_cli(
+        argv(&[
+            "git",
+            "status",
+            "--repo=sace",
+            "--target-ref=dev",
+            "--tracking-ref",
+            "up/dev",
+        ]),
+        Some(GIT_STUB_TOKEN),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout_json(&out)["query"],
+        json!({"target_ref": "dev", "tracking_ref": "up/dev"})
+    );
+
+    // git pull: default body, merged -> exit 0.
+    let out = run_cli(
+        argv(&["git", "pull", "--repo", "sace", "--token", GIT_STUB_TOKEN]),
+        None,
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let pulled = stdout_json(&out);
+    assert_eq!(pulled["merged"], true);
+    assert_eq!(
+        pulled["request"],
+        json!({"remote": "origin", "branch": "main", "tracking_ref": "origin-main",
+               "target_ref": "main", "fetch": true})
+    );
+
+    // git pull with every option.
+    let out = run_cli(
+        argv(&[
+            "git",
+            "pull",
+            "--repo",
+            "sace",
+            "--no-fetch",
+            "--from=abc123",
+            "--remote",
+            "up",
+            "--branch=feature",
+            "--tracking-ref",
+            "up-feature",
+            "--target-ref",
+            "dev",
+        ]),
+        Some(GIT_STUB_TOKEN),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout_json(&out)["request"],
+        json!({"remote": "up", "branch": "feature", "tracking_ref": "up-feature",
+               "target_ref": "dev", "fetch": false, "from": "abc123"})
+    );
+
+    // 409: the JSON still reaches stdout, the conflicting symbols reach stderr, exit 2.
+    let out = run_cli(
+        argv(&["git", "pull", "--repo", "sace", "--branch", "conflict"]),
+        Some(GIT_STUB_TOKEN),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(stdout_json(&out)["merged"], false);
+    let err = stderr(&out);
+    assert!(err.contains("did NOT merge (HTTP 409)"), "{err}");
+    let alpha = err.find("conflict: sym_alpha").unwrap();
+    let zeta = err.find("conflict: sym_zeta").unwrap();
+    assert!(alpha < zeta, "conflicts are listed sorted: {err}");
+
+    // Fail closed: wrong token (401), missing token, missing --repo, https without --ca.
+    let out = run_cli(
+        argv(&["git", "pull", "--repo", "sace", "--token", "wrong"]),
+        None,
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("401"), "{}", stderr(&out));
+    let out = run_cli(argv(&["git", "status", "--repo", "sace"]), None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("missing required --token"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run_cli(argv(&["git", "status", "--token", GIT_STUB_TOKEN]), None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("missing required --repo"),
+        "{}",
+        stderr(&out)
+    );
+    let out = run_cli(
+        vec![
+            "git".into(),
+            "status".into(),
+            "--repo".into(),
+            "sace".into(),
+            "--url".into(),
+            url.clone(),
+        ],
+        Some(GIT_STUB_TOKEN),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("ca_pem"), "{}", stderr(&out));
+    let out = run_cli(vec!["git".into(), "fetch".into()], None).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("unknown git subcommand"),
+        "{}",
+        stderr(&out)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Run `git` in `dir` with a fixed identity and no prompts; returns trimmed stdout.
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=SACE Test",
+            "-c",
+            "user.email=test@sace.invalid",
+        ])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A teammate's merged GitHub PR: in their own clone, rewrite `sym_NN` of `app.py` to return
+/// `value`, commit and push to the bare `origin`. Returns the pushed SHA.
+fn teammate_push(clone: &Path, i: usize, value: usize) -> String {
+    run_git(clone, &["pull", "--quiet", "--ff-only", "origin", "main"]);
+    let app = clone.join("app.py");
+    let source = std::fs::read_to_string(&app).unwrap();
+    let old = format!("def sym_{i:02}():\n    return {i}\n");
+    assert!(source.contains(&old), "teammate edits pristine sym_{i:02}");
+    std::fs::write(&app, source.replace(&old, &sym_body(i, value))).unwrap();
+    run_git(
+        clone,
+        &["commit", "--quiet", "-am", &format!("teammate: sym_{i:02}")],
+    );
+    run_git(clone, &["push", "--quiet", "origin", "main"]);
+    run_git(clone, &["rev-parse", "HEAD"])
+}
+
+/// A bare `origin` seeded from a fixture checkout (the server's `repo_root` of `repo_id`, with
+/// `origin` as its remote), a teammate clone of it, and `repo_id` registered via `--import`
+/// (so `origin-main` and its Git cursor exist). Returns the teammate clone and the seed SHA.
+fn seed_git_remote(server: &TestServer, repo_id: &str) -> (PathBuf, String) {
+    let root = server.dir.join("src").join(repo_id);
+    write_fixture_repo(&root);
+    run_git(&root, &["init", "--quiet"]);
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "seed"]);
+    let seed_sha = run_git(&root, &["rev-parse", "HEAD"]);
+    let origin = server.dir.join(format!("{repo_id}-origin.git"));
+    run_git(
+        &server.dir,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            root.to_str().unwrap(),
+            origin.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    run_git(&root, &["fetch", "--quiet", "origin"]);
+    let teammate = server.dir.join(format!("{repo_id}-teammate"));
+    run_git(
+        &server.dir,
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            teammate.to_str().unwrap(),
+        ],
+    );
+    server
+        .state
+        .registry
+        .import_repo_with_adapters(repo_id, &root, "seed", python_adapters())
+        .unwrap();
+    (teammate, seed_sha)
+}
+
+/// Issue #58 over real HTTPS: `GET /v1/repos/{repo}/git/status` and `POST .../git/pull` against
+/// a real temp Git remote. RBAC (`Read` may read status but gets `403` on pull; `Commit` and
+/// `Admin` succeed), a teammate's pushed commit symbol-merged into a `main` that has a
+/// concurrent local SACE commit (both survive, SSE sees the merge HEAD), and a same-symbol
+/// conflict answered `409` with the `PullReport` while `main` stays untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts() {
+    let server = boot_server("git-pull", &[]).await;
+
+    let (teammate, seed_sha) = seed_git_remote(&server, "gitrepo");
+
+    let reader = server.token("viewer", auth::Role::Read, &["gitrepo"]);
+    let committer = server.token("vm-puller", auth::Role::Commit, &["gitrepo"]);
+    let admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let outsider = server.token("other", auth::Role::Commit, &["repo-x"]);
+    let status_url = "/v1/repos/gitrepo/git/status";
+    let pull_url = "/v1/repos/gitrepo/git/pull";
+    let status = |token: String| {
+        let client = server.client.clone();
+        async move { client.get(status_url, Some(&token)).await }
+    };
+    let pull = |token: String, body: Value| {
+        let client = server.client.clone();
+        async move {
+            client
+                .request(Method::POST, pull_url, Some(&token), &[], Some(&body))
+                .await
+        }
+    };
+
+    // Right after `--import`: origin-main == main, cursor = the seed SHA.
+    for token in [&reader, &committer, &admin] {
+        let resp = status(token.clone()).await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        let body = resp.json();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["repo"], json!("gitrepo"));
+        assert_eq!(body["target_ref"], json!("main"));
+        assert_eq!(body["tracking_ref"], json!("origin-main"));
+        assert_eq!(body["tracking_commit_id"], body["target_commit_id"]);
+        assert_eq!(body["last_synced_git_sha"], json!(seed_sha));
+        assert_eq!(body["tracking_is_ancestor_of_target"], json!(true));
+        assert_eq!(body["target_ahead_commits"], json!(0));
+    }
+    let missing = server
+        .client
+        .get(
+            &format!("{status_url}?tracking_ref=git/up/dev"),
+            Some(&reader),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::OK, "{}", missing.text());
+    assert_eq!(missing.json()["tracking_commit_id"], Value::Null);
+    assert_eq!(missing.json()["last_synced_git_sha"], Value::Null);
+    assert_eq!(
+        server.client.get(status_url, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(status(outsider.clone()).await.status, StatusCode::FORBIDDEN);
+
+    // RBAC on pull: Read and other-repo tokens are refused before anything runs.
+    assert_eq!(
+        pull(reader.clone(), json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        pull(outsider.clone(), json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // A local SACE agent commits sym_03 while a teammate pushes sym_02 to GitHub.
+    let mcp = server.mcp("gitrepo", &committer).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    commit_symbol_edit(&mcp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
+    let teammate_sha = teammate_push(&teammate, 2, 222);
+    let ahead = status(reader.clone()).await.json();
+    assert_eq!(ahead["target_ahead_commits"], json!(1), "{ahead}");
+
+    let events = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/gitrepo/events?since_seq=0",
+            Some(&reader),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(events.status(), StatusCode::OK);
+
+    // Commit role pulls with all defaults (fetch origin/main -> origin-main -> merge into main).
+    let resp = pull(committer.clone(), json!({})).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let body = resp.json();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["repo"], json!("gitrepo"));
+    let report = &body["report"];
+    assert_eq!(report["fetched"], json!(true), "{report}");
+    assert_eq!(report["merged"], json!(true), "{report}");
+    assert_eq!(report["conflicts"], json!([]), "{report}");
+    assert_eq!(report["sync"]["git_to"], json!(teammate_sha), "{report}");
+    let merge_commit = report["merge_commit"]["commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(head_commit(&mcp).await, merge_commit);
+    let read = |id: String| {
+        let mcp = &mcp;
+        async move {
+            let r = mcp.ok("read_symbol", json!({ "symbol_id": id })).await;
+            r["symbol"]["body"].as_str().unwrap().to_string()
+        }
+    };
+    assert!(
+        read(ids["sym_02"].clone()).await.contains("return 222"),
+        "teammate edit landed"
+    );
+    assert!(
+        read(ids["sym_03"].clone()).await.contains("return 333"),
+        "local edit kept"
+    );
+    let log = log_commits(&mcp).await;
+    assert_eq!(log[0]["agent_id"], json!("vm-puller"), "{log:?}");
+
+    // SSE subscribers saw the local commit, then the pull's new HEAD.
+    let seen = read_sse_events(events, 2, Duration::from_secs(10)).await;
+    let last = seen
+        .last()
+        .unwrap_or_else(|| panic!("no SSE events: {seen:?}"));
+    assert_eq!(last["commit_id"], json!(merge_commit), "{seen:?}");
+    assert_eq!(last["agent_id"], json!("vm-puller"), "{seen:?}");
+    assert_eq!(last["kind"], json!("commit"), "{seen:?}");
+
+    let synced = status(reader.clone()).await.json();
+    assert_eq!(
+        synced["last_synced_git_sha"],
+        json!(teammate_sha),
+        "{synced}"
+    );
+    assert_eq!(
+        synced["tracking_is_ancestor_of_target"],
+        json!(true),
+        "{synced}"
+    );
+    assert_eq!(
+        synced["tracking_commit_id"], report["tracking_commit_id"],
+        "{synced}"
+    );
+
+    // Same symbol edited on both sides: 409 with the full report, main untouched, mirror synced.
+    commit_symbol_edit(&mcp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
+    let conflict_sha = teammate_push(&teammate, 5, 555);
+    let before = head_commit(&mcp).await;
+    let resp = pull(
+        admin.clone(),
+        json!({ "remote": "origin", "branch": "main" }),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::CONFLICT, "{}", resp.text());
+    let body = resp.json();
+    assert_eq!(body["ok"], json!(false));
+    assert_eq!(body["error"]["code"], json!("merge_conflict"));
+    assert_eq!(body["report"]["merged"], json!(false));
+    assert!(
+        !body["report"]["conflicts"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
+    assert_eq!(body["report"]["sync"]["git_to"], json!(conflict_sha));
+    assert_eq!(
+        head_commit(&mcp).await,
+        before,
+        "a conflicted pull never moves main"
+    );
+    assert!(read(ids["sym_05"].clone()).await.contains("return 777"));
+    let diverged = status(reader.clone()).await.json();
+    assert_eq!(
+        diverged["last_synced_git_sha"],
+        json!(conflict_sha),
+        "{diverged}"
+    );
+    assert_eq!(
+        diverged["tracking_is_ancestor_of_target"],
+        json!(false),
+        "{diverged}"
+    );
+
+    // Bad input is 400 before any Git work.
+    for bad in [
+        json!({ "remote": "--upload-pack=x" }),
+        json!({ "tracking_ref": "main" }),
+    ] {
+        assert_eq!(
+            pull(committer.clone(), bad).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+/// Issue #58 end to end with NO stubs: the real `sace-server git status|pull` CLI binary against
+/// the real `build_router` over rcgen HTTPS and a real bare Git `origin`. A clean symbol merge
+/// exits 0 with the wrapped `{ ok, repo, report }` JSON; a same-symbol conflict is the real
+/// `409 merge_conflict` reply, exit code 2, and the conflicting `symbol_id` on stderr while
+/// `main` stays untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_conflict() {
+    let server = boot_server("git-cli-real", &[]).await;
+    let (teammate, seed_sha) = seed_git_remote(&server, "clirepo");
+    let committer = server.token("cli-puller", auth::Role::Commit, &["clirepo"]);
+    let reader = server.token("cli-viewer", auth::Role::Read, &["clirepo"]);
+    let url = format!("https://127.0.0.1:{}", server.client.addr.port());
+    let ca = format!("--ca={}", server.ca_pem_path.display());
+    let argv = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = extra.iter().map(ToString::to_string).collect();
+        v.extend([
+            "--url".to_string(),
+            url.clone(),
+            ca.clone(),
+            "--repo".to_string(),
+        ]);
+        v.push("clirepo".to_string());
+        v
+    };
+    let stdout_json = |out: &std::process::Output| -> Value {
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout is not JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+    let stderr = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // `git status` right after `--import`: in sync with the seed commit.
+    let out = run_cli(argv(&["git", "status", "--token", &committer]), None).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let status = stdout_json(&out);
+    assert_eq!(status["ok"], json!(true), "{status}");
+    assert_eq!(status["repo"], json!("clirepo"), "{status}");
+    assert_eq!(status["last_synced_git_sha"], json!(seed_sha), "{status}");
+    assert_eq!(
+        status["tracking_is_ancestor_of_target"],
+        json!(true),
+        "{status}"
+    );
+    assert_eq!(status["target_ahead_commits"], json!(0), "{status}");
+
+    // A local SACE commit on sym_03 while a teammate pushes sym_02: clean merge, exit 0.
+    let mcp = server.mcp("clirepo", &committer).await;
+    let ids = symbol_ids(&mcp, "app.py").await;
+    commit_symbol_edit(&mcp, &ids["sym_03"], &sym_body(3, 333), "local sym_03").await;
+    let teammate_sha = teammate_push(&teammate, 2, 222);
+    let out = run_cli(argv(&["git", "pull", "--token", &committer]), None).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let pulled = stdout_json(&out);
+    assert_eq!(pulled["ok"], json!(true), "{pulled}");
+    let report = &pulled["report"];
+    assert_eq!(report["merged"], json!(true), "{pulled}");
+    assert_eq!(report["outcome"], json!("merged"), "{pulled}");
+    assert_eq!(report["conflicts"], json!([]), "{pulled}");
+    assert_eq!(report["sync"]["git_to"], json!(teammate_sha), "{pulled}");
+    assert_eq!(
+        head_commit(&mcp).await,
+        report["merge_commit"]["commit_id"].as_str().unwrap()
+    );
+    let read = |id: String| {
+        let mcp = &mcp;
+        async move {
+            let r = mcp.ok("read_symbol", json!({ "symbol_id": id })).await;
+            r["symbol"]["body"].as_str().unwrap().to_string()
+        }
+    };
+    assert!(read(ids["sym_02"].clone()).await.contains("return 222"));
+    assert!(read(ids["sym_03"].clone()).await.contains("return 333"));
+    let out = run_cli(argv(&["git", "status"]), Some(&reader)).await;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout_json(&out)["last_synced_git_sha"],
+        json!(teammate_sha)
+    );
+
+    // Same symbol on both sides: real 409 -> exit 2 naming the conflicting symbol_id.
+    commit_symbol_edit(&mcp, &ids["sym_05"], &sym_body(5, 777), "local sym_05").await;
+    let conflict_sha = teammate_push(&teammate, 5, 555);
+    let before = head_commit(&mcp).await;
+    let out = run_cli(
+        argv(&["git", "pull", "--remote", "origin", "--branch", "main"]),
+        Some(&committer),
+    )
+    .await;
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let body = stdout_json(&out);
+    assert_eq!(body["ok"], json!(false), "{body}");
+    assert_eq!(body["error"]["code"], json!("merge_conflict"), "{body}");
+    assert_eq!(body["report"]["merged"], json!(false), "{body}");
+    assert_eq!(body["report"]["outcome"], json!("conflicted"), "{body}");
+    assert_eq!(
+        body["report"]["sync"]["git_to"],
+        json!(conflict_sha),
+        "{body}"
+    );
+    assert!(err.contains("did NOT merge (HTTP 409)"), "{err}");
+    assert!(err.contains("1 conflicting symbol(s)"), "{err}");
+    assert!(
+        err.contains(&format!("conflict: {}", ids["sym_05"])),
+        "the conflicting symbol_id is printed: {err}"
+    );
+    assert_eq!(head_commit(&mcp).await, before, "main untouched");
+    assert!(read(ids["sym_05"].clone()).await.contains("return 777"));
+
+    // A Read token is refused by the real RBAC: generic failure, exit 1.
+    let out = run_cli(argv(&["git", "pull", "--token", &reader]), None).await;
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("403"), "{}", stderr(&out));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}

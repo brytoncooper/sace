@@ -46,6 +46,29 @@ pub struct DeltaCommit<'a> {
     pub deleted_containers: &'a BTreeSet<ContainerId>,
 }
 
+/// Export receipt (#56): the provenance a symbol version carried in the SACE snapshot that was
+/// exported to Git (`export_git`, `slice_pr` materialize). When that exact
+/// `(symbol_id, version_hash)` comes back through `sync_from_git` (e.g. a GitHub squash / rebase
+/// merge of the exported PR), the sync restores this provenance instead of stamping a fresh
+/// `git-sync` commit, so the round-tripped version stays causally BEFORE any newer local edit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExportProvenance {
+    pub body_commit: CommitId,
+    pub meta_commit: CommitId,
+    pub last_commit: CommitId,
+}
+
+impl ExportProvenance {
+    /// The provenance `sv` carries.
+    pub fn of(sv: &SymbolVersion) -> Self {
+        Self {
+            body_commit: sv.body_commit.clone(),
+            meta_commit: sv.meta_commit.clone(),
+            last_commit: sv.last_commit.clone(),
+        }
+    }
+}
+
 /// Abstract deterministic object & ref store (backed by `MemoryStore` for DST, `SQLite` WAL in prod).
 pub trait ObjectStore: Send + Sync {
     fn put_snapshot(&mut self, snapshot: Snapshot) -> Result<SnapshotId, StoreError>;
@@ -446,6 +469,48 @@ pub trait ObjectStore: Send + Sync {
         Ok(None)
     }
 
+    /// Record that tracking ref `ref_name` was last synced from Git commit `git_sha` (full hex
+    /// SHA) and that SACE commit `commit_id` holds that sync (#55). `pull_from_git` and
+    /// `sync_from_git` resume from this cursor when no explicit `from` is given. Re-recording a
+    /// ref moves its cursor. Default: not persisted (no-op).
+    fn record_git_ref_cursor(
+        &mut self,
+        _ref_name: &str,
+        _git_sha: &str,
+        _commit_id: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// The `(git_sha, commit_id)` cursor last recorded for `ref_name` by
+    /// [`Self::record_git_ref_cursor`]. Default: nothing recorded.
+    fn get_git_ref_cursor(
+        &self,
+        _ref_name: &str,
+    ) -> Result<Option<(String, CommitId)>, StoreError> {
+        Ok(None)
+    }
+
+    /// Record export receipts (#56): `(symbol_id, version_hash, provenance)` of every symbol
+    /// version written to Git by an export. Re-recording a key re-points it. Side table only:
+    /// snapshots, hashes and refs are untouched. Default: not persisted (no-op), which is
+    /// fail-closed (`sync_from_git` then stamps fresh provenance as before).
+    fn record_export_provenance(
+        &mut self,
+        _receipts: &[(SymbolId, VersionHash, ExportProvenance)],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// The export receipt for exactly `(symbol_id, version_hash)`, if one was recorded.
+    fn lookup_export_provenance(
+        &self,
+        _symbol_id: &str,
+        _version_hash: &str,
+    ) -> Result<Option<ExportProvenance>, StoreError> {
+        Ok(None)
+    }
+
     /// Whether this store supports true O(k) atomic delta commits (`commit_delta`).
     fn supports_delta_commit(&self) -> bool {
         false
@@ -504,6 +569,12 @@ pub struct MemoryStore {
     pins: BTreeMap<String, BTreeSet<SnapshotId>>,
     /// Observed-runtime call edges keyed by `(from, to, observed_by)`.
     runtime_edges: BTreeMap<(SymbolId, SymbolId, String), RuntimeEdge>,
+    /// Git SHA -> SACE commit (`record_git_sha`).
+    git_shas: BTreeMap<String, CommitId>,
+    /// Tracking ref -> `(git_sha, commit_id)` cursor (`record_git_ref_cursor`, #55).
+    git_ref_cursors: BTreeMap<RefName, (String, CommitId)>,
+    /// Export receipts keyed by `(symbol_id, version_hash)` (#56).
+    export_receipts: BTreeMap<(SymbolId, VersionHash), ExportProvenance>,
 }
 
 impl MemoryStore {
@@ -574,8 +645,86 @@ impl ObjectStore for MemoryStore {
             .collect())
     }
 
+    fn record_git_sha(&mut self, git_sha: &str, commit_id: &str) -> Result<(), StoreError> {
+        let sha = git_sha.trim().to_ascii_lowercase();
+        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::Backend(format!(
+                "not a git commit SHA: `{git_sha}`"
+            )));
+        }
+        self.git_shas.insert(sha, commit_id.to_string());
+        Ok(())
+    }
+
+    fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
+        let prefix = sha_or_prefix.trim().to_ascii_lowercase();
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let hits: Vec<(&String, &CommitId)> = self
+            .git_shas
+            .range(prefix.clone()..)
+            .take_while(|(sha, _)| sha.starts_with(&prefix))
+            .take(3)
+            .collect();
+        match hits.as_slice() {
+            [] => Ok(None),
+            [(_, cid)] => Ok(Some((*cid).clone())),
+            many => Err(StoreError::Backend(format!(
+                "ambiguous git SHA prefix `{prefix}`: matches {}",
+                many.iter()
+                    .map(|(sha, _)| sha.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    fn record_git_ref_cursor(
+        &mut self,
+        ref_name: &str,
+        git_sha: &str,
+        commit_id: &str,
+    ) -> Result<(), StoreError> {
+        let sha = git_sha.trim().to_ascii_lowercase();
+        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::Backend(format!(
+                "not a git commit SHA: `{git_sha}`"
+            )));
+        }
+        self.git_ref_cursors
+            .insert(ref_name.to_string(), (sha, commit_id.to_string()));
+        Ok(())
+    }
+
+    fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {
+        Ok(self.git_ref_cursors.get(ref_name).cloned())
+    }
+
     fn runtime_edge_count(&self) -> Result<usize, StoreError> {
         Ok(self.runtime_edges.len())
+    }
+
+    fn record_export_provenance(
+        &mut self,
+        receipts: &[(SymbolId, VersionHash, ExportProvenance)],
+    ) -> Result<(), StoreError> {
+        for (sid, vh, prov) in receipts {
+            self.export_receipts
+                .insert((sid.clone(), vh.clone()), prov.clone());
+        }
+        Ok(())
+    }
+
+    fn lookup_export_provenance(
+        &self,
+        symbol_id: &str,
+        version_hash: &str,
+    ) -> Result<Option<ExportProvenance>, StoreError> {
+        Ok(self
+            .export_receipts
+            .get(&(symbol_id.to_string(), version_hash.to_string()))
+            .cloned())
     }
 
     fn get_snapshot(&self, id: &str) -> Result<Snapshot, StoreError> {

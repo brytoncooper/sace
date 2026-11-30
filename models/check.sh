@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge, commit, warnings)
+# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning & offline GC
@@ -19,6 +19,8 @@
 #        ./check.sh dpool       Model 18: VM delta bundles (snapshot/tx equivalence, safe atomic apply, tx-owner ACL) + SQLite WAL ReadPool (pinned reads, lock order)
 #        ./check.sh twr         Model 19: passthrough text containers (routing priority, fail-closed, atomic mixed commits, lossless) + warm per-slot CARGO_TARGET_DIR isolation
 #        ./check.sh onboard     Model 20: dynamic POST /v1/repos onboarding (atomic registry.json + live reload, undisturbed open txs, fail-closed import, 409 dup, Admin RBAC)
+#        ./check.sh merge_res   Model 21: N-way merge with manual conflict resolutions (no silent drop, no extraneous override, validated, orthogonal edits kept)
+#        ./check.sh git_provenance Model 22: export -> GitHub squash/rebase merge -> re-import provenance (no false self-conflict, fail-closed on human edit, no local clobber)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -620,6 +622,44 @@ check_text_warm_runner() {
   echo
 }
 
+check_merge_resolutions() {
+  local f=merge_resolutions.qnt
+  local D="invNoSilentConflictDrop" X="invNoExtraneousOverride" V="invResolvedValid" O="invPreservesOrthogonal"
+  echo "#### Model 21: N-way merge with manual conflict resolutions (merge_branches resolutions + target_ref) ($f)"
+  tlc $f "real: all 4 invariants (exhaustive)"                      merge_res_real "invAll" ok
+  tlc $f "bug: allow extraneous keys  -> non-conflict overwritten"  merge_res_bug_allow_extraneous "$X" violation
+  tlc $f "bug: allow extraneous keys  -> orthogonal edit lost"      merge_res_bug_allow_extraneous "$O" violation
+  tlc $f "bug: allow extraneous keys  -> D V intact"                merge_res_bug_allow_extraneous "$D $V" ok
+  tlc $f "bug: skip resolved validation -> invalid merge lands"     merge_res_bug_skip_validation "$V" violation
+  tlc $f "bug: skip resolved validation -> D X O intact"            merge_res_bug_skip_validation "$D $X $O" ok
+  tlc $f "bug: drop unresolved conflict -> silent conflict drop"    merge_res_bug_drop_unresolved "$D" violation
+  tlc $f "bug: drop unresolved conflict -> X V O intact"            merge_res_bug_drop_unresolved "$X $V $O" ok
+  tlc $f "reachable: genuine conflict resolved & committed"         merge_res_real "not(obsResolvedCommitted)" violation
+  tlc $f "reachable: resolved merge keeps orthogonal edit"          merge_res_real "not(obsResolvedWithOrthogonal)" violation
+  tlc $f "reachable: 3-way resolved merge into a branch ref"        merge_res_real "not(obsThreeWayResolvedIntoBranch)" violation
+  tlc $f "reachable: extraneous resolution key rejected"            merge_res_real "not(obsExtraneousRejected)" violation
+  tlc $f "reachable: unresolved conflict rejected"                  merge_res_real "not(obsUnresolvedRejected)" violation
+  tlc $f "reachable: invalid resolution rejected by validator"      merge_res_real "not(obsInvalidResolutionRejected)" violation
+  echo
+}
+
+check_git_provenance() {
+  local f=git_provenance.qnt
+  local A="invNoFalseSelfConflict" H="invFailClosedOnHumanEdit" C="invNoLocalClobber"
+  echo "#### Model 22: export -> GitHub squash/rebase merge -> re-import provenance continuity ($f)"
+  tlc $f "real: all 3 invariants (exhaustive)"                   git_provenance_real "invAll" ok
+  tlc $f "bug: trust unverified receipt -> human edit dropped"  git_provenance_bug_trust_unverified_receipt "$H" violation
+  tlc $f "bug: trust unverified receipt -> other 2 intact"      git_provenance_bug_trust_unverified_receipt "$A $C" ok
+  tlc $f "bug: direct sync onto main    -> local edit clobbered" git_provenance_bug_direct_sync_clobber "$C" violation
+  # direct sync also bypasses the merge, so a reviewer+local edit lands with no SymbolConflict.
+  tlc $f "bug: direct sync onto main    -> no conflict reported" git_provenance_bug_direct_sync_clobber "$H" violation
+  tlc $f "bug: direct sync onto main    -> no false conflict"   git_provenance_bug_direct_sync_clobber "$A" ok
+  obs $f "reachable: unchanged re-import, local v2 wins cleanly" git_provenance_real "obsCleanConvergence"
+  obs $f "reachable: reviewer + local edit -> SymbolConflict"   git_provenance_real "obsFailClosedConflict"
+  obs $f "reachable: reviewer-only edit adopted on main"        git_provenance_real "obsReviewerEditAdopted"
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -641,8 +681,10 @@ case "$which" in
   dpool)     check_delta_and_readpool ;;
   twr)       check_text_warm_runner ;;
   onboard)   check_dynamic_repo_onboard ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge, commit, warnings or all)"; exit 2 ;;
+  merge_res) check_merge_resolutions ;;
+  git_provenance) check_git_provenance ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

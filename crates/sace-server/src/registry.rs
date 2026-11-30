@@ -431,6 +431,23 @@ impl RepoRegistry {
         store
             .cas_ref("main", None, commit_id.clone())
             .map_err(store_err)?;
+        // A clean Git checkout maps HEAD to the root commit and seeds the `origin-main` tracking
+        // ref + its Git cursor, so `pull_from_git` works right after `--import` (#55).
+        if let Some(sha) = entry
+            .repo_root
+            .as_deref()
+            .and_then(sace_git::clean_head_sha)
+        {
+            store.record_git_sha(&sha, &commit_id).map_err(store_err)?;
+            if store.get_ref(TRACKING_REF).is_err() {
+                store
+                    .cas_ref(TRACKING_REF, None, commit_id.clone())
+                    .map_err(store_err)?;
+            }
+            store
+                .record_git_ref_cursor(TRACKING_REF, &sha, &commit_id)
+                .map_err(store_err)?;
+        }
         drop(store);
         self.merge_disk_edits();
         let mut state = self.state();
@@ -585,6 +602,10 @@ pub struct RegistryReload {
 
 /// Name of the registry metadata file inside `data_dir`.
 pub const REGISTRY_FILE: &str = "registry.json";
+
+/// SACE ref `--import` seeds to mirror the Git remote's default branch (`pull_from_git`'s
+/// default `tracking_ref`, #55).
+pub const TRACKING_REF: &str = "origin-main";
 
 /// Current on-disk format version of [`REGISTRY_FILE`].
 pub const REGISTRY_FORMAT_VERSION: u32 = 1;

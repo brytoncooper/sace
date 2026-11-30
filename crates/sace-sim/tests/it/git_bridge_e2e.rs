@@ -1033,3 +1033,562 @@ fn surgical_export_splices_a_tsx_importer_of_a_renamed_symbol() {
     };
     assert_eq!(bodies(&oracle), bodies(&head));
 }
+
+/// One `sace-mcp` tool call against the mock adapter (issue #54 merge-resolution tests).
+fn mock_call(
+    server: &mut McpServer,
+    store: &mut SqliteStore,
+    tool: &str,
+    params: Value,
+) -> sace_mcp::ToolResponse {
+    server.handle(
+        store,
+        &sace_sim::MockAdapter::sound(),
+        &ToolRequest {
+            session_id: "merge-resolve".into(),
+            tool: tool.into(),
+            params,
+        },
+    )
+}
+
+/// Issue #54: `preview_merge` / `merge_branches` resolve every `commits` entry like `head` does
+/// (ref name, SACE commit id, recorded Git SHA or >= 7-char prefix); an unresolvable entry is an
+/// error that leaves `target_ref` unchanged.
+#[test]
+fn merge_tools_resolve_refs_commit_ids_and_git_shas() {
+    use sace_sim::{MockBody, make_symbol};
+    let body = |local: &str| {
+        MockBody {
+            locals: BTreeSet::from([local.to_string()]),
+            ..MockBody::default()
+        }
+        .encode()
+    };
+    let sym = |sid: &str, name: &str, rank: u64| {
+        let surface = format!("{name}()");
+        make_symbol(
+            sid,
+            name,
+            "value",
+            "ctr_m",
+            &surface,
+            &MockBody::default(),
+            rank,
+            None,
+        )
+    };
+    let mut ctr = sace_model::Container::new("ctr_m", "mock", "module", "src/m.mock", false);
+    ctr.members = vec!["sym_a".into(), "sym_b".into()];
+    ctr.rehash();
+    let root = Snapshot::from_maps(
+        BTreeMap::from([
+            ("sym_a".into(), sym("sym_a", "a", 0)),
+            ("sym_b".into(), sym("sym_b", "b", 1)),
+        ]),
+        BTreeMap::from([("ctr_m".into(), ctr)]),
+    );
+    let mut store = SqliteStore::open_in_memory(0).unwrap();
+    store.ensure_root(root, "main").unwrap();
+    let mut server = McpServer::new(2, 10);
+    let (s, st) = (&mut server, &mut store);
+    let ok = |s: &mut McpServer, st: &mut SqliteStore, tool: &str, params: Value| {
+        let r = mock_call(s, st, tool, params);
+        assert!(r.ok, "tool `{tool}` failed: {}", r.result);
+        r.result
+    };
+    let head = |s: &mut McpServer, st: &mut SqliteStore, r: &str| {
+        let h = ok(s, st, "head", json!({ "ref": r }));
+        h["commit_id"].as_str().unwrap().to_string()
+    };
+
+    // Two prototype branches, each editing a different symbol.
+    for (branch, sid) in [("origin-main", "sym_a"), ("proto/foo", "sym_b")] {
+        ok(s, st, "create_branch", json!({ "name": branch }));
+        let tx = ok(s, st, "begin_tx", json!({ "ref": branch }))["tx_id"]
+            .as_u64()
+            .unwrap();
+        let edit = json!({ "tx_id": tx, "symbol_id": sid, "body": body(branch) });
+        ok(s, st, "write_symbol", edit);
+        ok(s, st, "commit", json!({ "tx_id": tx, "message": branch }));
+    }
+    let foo_commit = head(s, st, "proto/foo");
+    let origin_commit = head(s, st, "origin-main");
+    // `proto/foo`'s HEAD is the SACE import of this (fake) Git commit.
+    let git_sha = "0123456789abcdef0123456789abcdef01234567";
+    st.record_git_sha(git_sha, &foo_commit).unwrap();
+    let main_before = head(s, st, "main");
+
+    // preview_merge: ref names, SACE commit id, full Git SHA and a 7-char prefix all resolve.
+    for commits in [
+        json!(["origin-main", "proto/foo"]),
+        json!([origin_commit, git_sha]),
+        json!(["origin-main", &git_sha[..7]]),
+    ] {
+        let p = ok(s, st, "preview_merge", json!({ "commits": commits }));
+        assert_eq!(p["ok"], json!(true), "{p}");
+        assert_eq!(p["commits"], json!([origin_commit, foo_commit]), "{p}");
+    }
+
+    // Unresolvable entries fail cleanly and never move `main`.
+    for bad in ["no-such-branch", "deadbeef0"] {
+        let commits = json!(["origin-main", bad]);
+        let p = mock_call(s, st, "preview_merge", json!({ "commits": commits }));
+        assert!(!p.ok, "{}", p.result);
+        assert!(p.result.to_string().contains(bad), "{}", p.result);
+        let params = json!({ "commits": commits, "target_ref": "main" });
+        let m = mock_call(s, st, "merge_branches", params);
+        assert!(!m.ok, "{}", m.result);
+        assert!(m.result.to_string().contains(bad), "{}", m.result);
+        assert_eq!(head(s, st, "main"), main_before);
+    }
+
+    // merge_branches: a ref name plus a Git SHA prefix lands both edits on `main`, whose
+    // previous HEAD is included automatically as a parent.
+    let params = json!({ "commits": ["origin-main", &git_sha[..10]], "target_ref": "main" });
+    let merged = ok(s, st, "merge_branches", params);
+    let main_after = head(s, st, "main");
+    assert_ne!(main_after, main_before);
+    assert_eq!(merged["commit_id"], json!(main_after), "{merged}");
+    let parents: BTreeSet<String> = merged["parents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    let expected = BTreeSet::from([main_before, origin_commit, foo_commit]);
+    assert_eq!(parents, expected, "{merged}");
+    for (sid, branch) in [("sym_a", "origin-main"), ("sym_b", "proto/foo")] {
+        let r = ok(s, st, "read_symbol", json!({ "symbol_id": sid }));
+        assert_eq!(r["symbol"]["body"], json!(body(branch)), "{r}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// 6. Multi-dev GitHub sync (#55): clobber guard + one-step pull_from_git
+// ───────────────────────────────────────────────────────────────────────────────────────
+
+/// A repo with a bare `origin` it has pushed `main` to, a SACE store whose `main` and
+/// `origin-main` both hold the import of HEAD, and the Git cursor `--import` records.
+fn init_tracked_repo(tag: &str) -> (PathBuf, PathBuf, SqliteStore, StdioAdapter, String) {
+    let repo = init_repo(tag);
+    let origin = fresh_dir(&format!("{tag}_origin"));
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let adapter = spawn_tsgo(&repo);
+    let mut store = open_store(tag);
+    let root = store
+        .ensure_root(adapter.import_repo(repo.to_str().unwrap()).unwrap(), "main")
+        .unwrap();
+    let g0 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    store.record_git_sha(&g0, &root).unwrap();
+    store.cas_ref("origin-main", None, root.clone()).unwrap();
+    store
+        .record_git_ref_cursor("origin-main", &g0, &root)
+        .unwrap();
+    (repo, origin, store, adapter, g0)
+}
+
+/// A teammate clones `origin`, rewrites `old` -> `new` in `src/billing/tax.ts` and pushes.
+fn teammate_push(origin: &Path, tag: &str, old: &str, new: &str) -> String {
+    let clone = fresh_dir(&format!("{tag}_teammate"));
+    git(
+        &clone,
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    git(&clone, &["config", "user.name", "Teammate"]);
+    git(&clone, &["config", "user.email", "teammate@localhost"]);
+    git(&clone, &["config", "commit.gpgsign", "false"]);
+    git(&clone, &["config", "core.hooksPath", "/dev/null"]);
+    let path = clone.join("src/billing/tax.ts");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(old), "teammate edit anchor missing: {old}");
+    fs::write(&path, text.replace(old, new)).unwrap();
+    git(&clone, &["commit", "-qam", "teammate edit"]);
+    git(&clone, &["push", "-q", "origin", "main"]);
+    git(&clone, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+/// A local SACE agent commits `old` -> `new` inside symbol `name` on `main`.
+fn agent_commit(store: &mut SqliteStore, adapter: &StdioAdapter, name: &str, old: &str, new: &str) {
+    let (_, head) = store.head_snapshot("main").unwrap();
+    let mut sv = find(&head, name).clone();
+    assert!(sv.body.contains(old), "agent edit anchor missing: {old}");
+    sv.body = sv.body.replace(old, new);
+    sv.rehash();
+    let mut engine = CommitEngine::new(2);
+    let tx = engine.begin_tx(store, "local-agent", "main").unwrap();
+    engine
+        .stage_write(store, adapter, tx, sv, BTreeSet::new())
+        .unwrap();
+    engine.commit(store, adapter, tx).unwrap();
+}
+
+const AGENT_OLD: &str = "Money.usd(Math.round(amount * rate))";
+const AGENT_NEW: &str = "Money.usd(Math.ceil(amount * rate))";
+const MATE_OLD: &str = "Math.round(price.cents * (1 - pct))";
+const MATE_NEW: &str = "Math.floor(price.cents * (1 - pct))";
+
+#[test]
+fn sync_from_git_clobber_guard_refuses_diverged_target_ref() {
+    let (repo, origin, mut store, adapter, g0) = init_tracked_repo("clobber");
+    // Local SACE agent edits calculateTax; a teammate edits applyDiscount in the SAME file.
+    agent_commit(&mut store, &adapter, "calculateTax", AGENT_OLD, AGENT_NEW);
+    teammate_push(&origin, "clobber", MATE_OLD, MATE_NEW);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let main_before = store.get_ref("main").unwrap();
+
+    // Re-importing tax.ts straight onto `main` would overwrite the agent's calculateTax edit.
+    let err = sace_git::sync_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &g0,
+        Some("origin/main"),
+        "main",
+        None,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("refusing") && msg.contains("origin-main") && msg.contains("pull_from_git"),
+        "{msg}"
+    );
+    assert_eq!(
+        store.get_ref("main").unwrap(),
+        main_before,
+        "main untouched"
+    );
+
+    // The MCP tool applies the same guard by default...
+    let mut server = McpServer::new(2, 10);
+    let resp = server.handle(
+        &mut store,
+        &adapter,
+        &ToolRequest {
+            session_id: "e2e".into(),
+            tool: "sync_from_git".into(),
+            params: json!({ "repo": repo, "from": g0, "to": "origin/main", "target_ref": "main" }),
+        },
+    );
+    assert!(!resp.ok, "guard must refuse: {}", resp.result);
+    assert_eq!(store.get_ref("main").unwrap(), main_before);
+
+    // ...and syncing onto the tracking ref (from its recorded cursor, `from` omitted) is fine.
+    let tracking_sync = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "sync_from_git",
+        json!({ "repo": repo, "to": "origin/main", "target_ref": "origin-main" }),
+    );
+    assert_eq!(tracking_sync["git_from"], json!(g0));
+    let (cursor_sha, cursor_cid) = store.get_git_ref_cursor("origin-main").unwrap().unwrap();
+    assert_eq!(cursor_sha, tracking_sync["git_to"].as_str().unwrap());
+    assert_eq!(cursor_cid, store.get_ref("origin-main").unwrap());
+
+    // `allow_clobber: true` is the explicit escape hatch.
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "sync_from_git",
+        json!({ "repo": repo, "from": g0, "to": "origin/main", "target_ref": "main", "allow_clobber": true }),
+    );
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert!(
+        find(&head, "calculateTax").body.contains(AGENT_OLD),
+        "allow_clobber overwrote the local edit, as documented"
+    );
+}
+
+#[test]
+fn pull_from_git_symbol_merges_teammate_edit_in_same_file() {
+    let (repo, origin, mut store, adapter, _g0) = init_tracked_repo("pullmerge");
+    agent_commit(&mut store, &adapter, "calculateTax", AGENT_OLD, AGENT_NEW);
+    let g1 = teammate_push(&origin, "pullmerge", MATE_OLD, MATE_NEW);
+    let main_before = store.get_ref("main").unwrap();
+
+    let mut server = McpServer::new(2, 10);
+    let rep = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "pull_from_git",
+        json!({ "repo": repo }),
+    );
+    eprintln!("[pull] {}", serde_json::to_string_pretty(&rep).unwrap());
+    assert_eq!(rep["fetched"], json!(true));
+    assert_eq!(rep["merged"], json!(true), "{rep}");
+    assert_eq!(rep["outcome"], json!("merged"));
+    assert_eq!(rep["conflicts"], json!([]));
+    assert_eq!(rep["sync"]["git_to"], json!(g1));
+    assert_eq!(
+        rep["sync"]["changes"]["modified"],
+        json!(["src/billing/tax.ts"])
+    );
+
+    // `main` holds BOTH edits of src/billing/tax.ts and descends from the local agent commit.
+    let (head_commit, head) = store.head_snapshot("main").unwrap();
+    assert!(head_commit.parents.contains(&main_before));
+    assert!(find(&head, "calculateTax").body.contains(AGENT_NEW));
+    assert!(find(&head, "applyDiscount").body.contains(MATE_NEW));
+    // The tracking ref mirrors Git exactly and its cursor advanced to the teammate commit.
+    let (_, tracking) = store.head_snapshot("origin-main").unwrap();
+    assert!(find(&tracking, "calculateTax").body.contains(AGENT_OLD));
+    assert!(find(&tracking, "applyDiscount").body.contains(MATE_NEW));
+    let (cursor_sha, cursor_cid) = store.get_git_ref_cursor("origin-main").unwrap().unwrap();
+    assert_eq!(cursor_sha, g1);
+    assert_eq!(cursor_cid, store.get_ref("origin-main").unwrap());
+    assert_eq!(store.resolve_git_sha(&g1).unwrap(), Some(cursor_cid));
+
+    // A second pull with nothing new is a no-op.
+    let again = sace_git::pull_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &sace_git::PullOptions::default(),
+    )
+    .unwrap();
+    assert!(again.merged && again.sync.commit.is_none());
+    assert_eq!(again.outcome, sace_git::PullOutcome::UpToDate);
+    assert_eq!(store.get_ref("main").unwrap(), head_commit.commit_id);
+}
+
+#[test]
+fn pull_from_git_same_symbol_conflict_keeps_main_intact() {
+    let (repo, origin, mut store, adapter, _g0) = init_tracked_repo("pullconflict");
+    agent_commit(&mut store, &adapter, "calculateTax", AGENT_OLD, AGENT_NEW);
+    let g1 = teammate_push(
+        &origin,
+        "pullconflict",
+        AGENT_OLD,
+        "Money.usd(Math.trunc(amount * rate))",
+    );
+    let main_before = store.get_ref("main").unwrap();
+    let tracking_before = store.get_ref("origin-main").unwrap();
+
+    let rep = sace_git::pull_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &sace_git::PullOptions {
+            agent: "puller",
+            ..sace_git::PullOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep.merged);
+    assert_eq!(rep.outcome, sace_git::PullOutcome::Conflicted);
+    assert!(rep.merge_commit.is_none());
+    let (_, base) = store.head_snapshot("main").unwrap();
+    let tax_id = find(&base, "calculateTax").symbol_id.clone();
+    assert!(rep.sync.symbols_written.contains(&tax_id));
+    assert!(
+        rep.conflicts.iter().any(|c| matches!(
+            c,
+            sace_engine::MergeConflict::SymbolConflict { symbol_id, .. } if *symbol_id == tax_id
+        )),
+        "{:?}",
+        rep.conflicts
+    );
+    // `main` is untouched; `origin-main` advanced to the teammate commit.
+    assert_eq!(store.get_ref("main").unwrap(), main_before);
+    let tracking = store.get_ref("origin-main").unwrap();
+    assert_ne!(tracking, tracking_before);
+    assert_eq!(
+        store.get_git_ref_cursor("origin-main").unwrap(),
+        Some((g1, tracking))
+    );
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert!(find(&head, "calculateTax").body.contains(AGENT_NEW));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
+// 7. Export provenance receipts across GitHub squash / rebase merges (#56)
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Stage + commit one `replace_in_symbol` edit on SACE `main`; returns the new commit id.
+fn commit_edit(
+    server: &mut McpServer,
+    store: &mut SqliteStore,
+    adapter: &StdioAdapter,
+    symbol_id: &str,
+    old: &str,
+    new: &str,
+) -> String {
+    let tx = call(server, store, adapter, "begin_tx", json!({}))["tx_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        server,
+        store,
+        adapter,
+        "replace_in_symbol",
+        json!({ "tx_id": tx, "symbol_id": symbol_id, "old": old, "new": new }),
+    );
+    call(server, store, adapter, "commit", json!({ "tx_id": tx }))["commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Shared #56 scenario: SACE exports `calculateTax@v1` as a PR branch, a local agent advances it
+/// to `v2` on SACE `main`, GitHub squash-merges the PR (after `review` edits the PR branch, when
+/// given), and `origin/main` is re-synced onto SACE `origin-main`. Returns the merge result of
+/// `[main, origin-main]` into `main` (plus `main`'s resulting `calculateTax` body as
+/// `main_body`), the sync report and `calculateTax`'s symbol id.
+fn squash_merge_round_trip(tag: &str, review: Option<(&str, &str)>) -> (Value, Value, String) {
+    let repo = init_repo(tag);
+    let adapter = spawn_tsgo(&repo);
+    let mut store = open_store(tag);
+    let base_snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let base_cid = store.ensure_root(base_snap.clone(), "main").unwrap();
+    // `origin-main` mirrors GitHub `main`, which still sits at the imported base.
+    store
+        .cas_ref("origin-main", None, base_cid.clone())
+        .unwrap();
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let tax_id = find(&base_snap, "calculateTax").symbol_id.clone();
+    let mut server = McpServer::new(2, 10);
+
+    // X@v1 on SACE main, exported surgically onto a PR branch (receipts recorded).
+    let c1 = commit_edit(
+        &mut server,
+        &mut store,
+        &adapter,
+        &tax_id,
+        "Math.round(amount * rate)",
+        "Math.ceil(amount * rate)",
+    );
+    git(&repo, &["checkout", "-q", "-b", "pr"]);
+    let rep = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "export_git",
+        json!({ "out_dir": repo.to_str().unwrap(), "surgical": true, "base_ref": base_cid }),
+    );
+    assert_eq!(rep["files_written"], json!(["src/billing/tax.ts"]));
+    assert!(
+        rep["export_receipts"]["recorded"].as_u64().unwrap() >= 1,
+        "export must record receipts: {rep}"
+    );
+    let v1 = store
+        .head_snapshot("main")
+        .unwrap()
+        .1
+        .symbols
+        .get(&tax_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(v1.last_commit, c1);
+    let receipt = store
+        .lookup_export_provenance(&tax_id, &v1.version_hash)
+        .unwrap()
+        .expect("receipt for calculateTax@v1");
+    assert_eq!(receipt.last_commit, c1);
+    git(&repo, &["commit", "-qam", "SACE export: calculateTax v1"]);
+    if let Some((old, new)) = review {
+        let path = repo.join("src/billing/tax.ts");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(old));
+        fs::write(&path, text.replace(old, new)).unwrap();
+        git(&repo, &["commit", "-qam", "reviewer suggestion"]);
+    }
+
+    // Meanwhile a local agent advances X to v2 on SACE main.
+    let c2 = commit_edit(
+        &mut server,
+        &mut store,
+        &adapter,
+        &tax_id,
+        "Math.ceil(amount * rate)",
+        "Math.ceil(amount * rate * 1.0)",
+    );
+
+    // GitHub squash-merges the PR into main (a brand-new commit, no shared Git history).
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["merge", "--squash", "-q", "pr"]);
+    git(&repo, &["commit", "-qm", "Squashed PR (#1)"]);
+
+    let sync = sace_git::sync_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &base_sha,
+        Some("main"),
+        "origin-main",
+        None,
+    )
+    .unwrap();
+    assert!(sync.symbols_written.contains(&tax_id), "{sync:?}");
+    let sync = serde_json::to_value(&sync).unwrap();
+
+    let origin = store.head_snapshot("origin-main").unwrap().0.commit_id;
+    let merged = server.handle(
+        &mut store,
+        &adapter,
+        &ToolRequest {
+            session_id: "e2e".into(),
+            tool: "merge_branches".into(),
+            params: json!({ "commits": [c2, origin], "target_ref": "main" }),
+        },
+    );
+    let mut out = merged.result;
+    if let Value::Object(o) = &mut out {
+        o.insert("tool_ok".into(), json!(merged.ok));
+        let main = store.head_snapshot("main").unwrap().1;
+        o.insert("main_body".into(), json!(main.symbols[&tax_id].body));
+    }
+    (out, sync, tax_id)
+}
+
+#[test]
+fn unchanged_squash_merge_of_exported_symbol_does_not_conflict_with_newer_local_edit() {
+    let (merged, sync, tax_id) = squash_merge_round_trip("receipt_clean", None);
+    assert_eq!(
+        sync["provenance_restored"],
+        json!([tax_id]),
+        "exact round-trip must keep export provenance: {sync}"
+    );
+    assert_eq!(merged["tool_ok"], json!(true), "{merged}");
+    assert!(
+        merged.get("conflicts").is_none(),
+        "no false SymbolConflict: {merged}"
+    );
+    let body = merged["main_body"].as_str().unwrap();
+    assert!(
+        body.contains("Math.ceil(amount * rate * 1.0)"),
+        "the newer local X@v2 must win the merge: {body}"
+    );
+}
+
+#[test]
+fn reviewer_edit_on_github_fails_closed_with_symbol_conflict() {
+    let (merged, sync, tax_id) = squash_merge_round_trip(
+        "receipt_review",
+        Some(("Math.ceil(amount * rate)", "Math.floor(amount * rate)")),
+    );
+    assert_eq!(
+        sync["provenance_restored"],
+        json!([]),
+        "a reviewer-modified version must never reuse export provenance: {sync}"
+    );
+    assert_eq!(merged["merged"], json!(false), "{merged}");
+    let conflicts = merged["conflicts"].to_string();
+    assert!(
+        conflicts.contains("SymbolConflict") && conflicts.contains(&tax_id),
+        "expected a SymbolConflict on calculateTax: {merged}"
+    );
+}

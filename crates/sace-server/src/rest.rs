@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+mod git;
+pub use git::{GitPullParams, GitPullRequest, GitStatus, GitStatusQuery};
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true, "service": "sace-server" }))
@@ -273,6 +275,40 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
 
     /// Abort the transaction and release its GC pin.
     fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError>;
+
+    /// Git sync status of `target_ref` against the mirror `tracking_ref`
+    /// (`GET /v1/repos/{repo}/git/status`). A missing `target_ref` must be `404`; a missing
+    /// `tracking_ref` or Git cursor is reported as `null` fields. Default: unsupported.
+    fn git_status(
+        &self,
+        _repo_id: &str,
+        _target_ref: &str,
+        _tracking_ref: &str,
+    ) -> Result<GitStatus, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "git status is not supported by this backend",
+        ))
+    }
+
+    /// Run `sace_git::pull_from_git` as `claims.agent_id` (`POST /v1/repos/{repo}/git/pull`) and
+    /// return the serialized `PullReport` (`fetched`, `sync`, `merged`, `merge_commit`,
+    /// `conflicts`). A symbol-level conflict is NOT an error: it is a report with
+    /// `merged == false` and non-empty `conflicts`, which the handler answers with `409`.
+    /// Default: unsupported.
+    fn git_pull(
+        &self,
+        _repo_id: &str,
+        _claims: &AgentClaims,
+        _params: &GitPullParams,
+    ) -> Result<Value, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "git pull is not supported by this backend",
+        ))
+    }
 
     /// Force-reload `tokens.json` + `registry.json` (admin, zero downtime). A rejected file
     /// keeps the live state and is reported as an error.
@@ -1227,6 +1263,8 @@ pub fn router<B: RestBackend>() -> Router<B> {
             "/v1/repos/{repo}/tx/{tx_id}/preview",
             get(tx_preview::<B>).post(tx_preview::<B>),
         )
+        .route("/v1/repos/{repo}/git/status", get(git::git_status::<B>))
+        .route("/v1/repos/{repo}/git/pull", post(git::git_pull::<B>))
         .route("/v1/admin/reload", post(admin_reload::<B>))
 }
 
@@ -1470,6 +1508,25 @@ impl RestBackend for AppState {
             .tx_store()
             .abort_tx(tx_id, &owner)
             .map_err(|e| tx_store_error(&e))
+    }
+
+    fn git_status(
+        &self,
+        repo_id: &str,
+        target_ref: &str,
+        tracking_ref: &str,
+    ) -> Result<GitStatus, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        git::status_from_store(handle.store().as_ref(), target_ref, tracking_ref)
+    }
+
+    fn git_pull(
+        &self,
+        repo_id: &str,
+        claims: &AgentClaims,
+        params: &GitPullParams,
+    ) -> Result<Value, RestError> {
+        git::pull_on_runtime(self, repo_id, claims, params)
     }
 
     fn reload(&self) -> Result<Value, RestError> {

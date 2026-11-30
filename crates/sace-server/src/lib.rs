@@ -4,6 +4,7 @@ pub mod auth;
 pub mod compiler_pool;
 pub mod delta;
 pub mod events;
+pub mod git_client;
 pub mod mcp_http;
 pub mod metrics;
 pub mod proxy;
