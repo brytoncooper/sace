@@ -8,6 +8,9 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  schedule:
+    # Full nightly verification sweep (all Quint models + Lean 4 proofs).
+    - cron: "0 7 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -43,8 +46,12 @@ jobs:
             base_sha="${{ github.event.pull_request.base.sha }}"
           elif [[ "${{ github.event_name }}" == "merge_group" ]]; then
             base_sha="${{ github.event.merge_group.base_sha }}"
+          elif [[ "${{ github.event_name }}" == "push" ]] \
+            && [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]] \
+            && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            base_sha="${{ github.event.before }}"
           else
-            # push to main / manual dispatch: always verify everything.
+            # nightly schedule / manual dispatch / initial push: verify everything.
             echo "proofs=true" >> "$GITHUB_OUTPUT"
             echo "models=true" >> "$GITHUB_OUTPUT"
             echo "quint_models=all" >> "$GITHUB_OUTPUT"
@@ -52,19 +59,19 @@ jobs:
           fi
           changed=$(git diff --name-only "$base_sha" "${{ github.sha }}")
           has() { grep -qE "$1" <<<"$changed" && echo true || echo false; }
-          proofs=$(has '^(proofs/|\.github/workflows/)')
-          models=$(has '^(models/|\.github/workflows/)')
+          proofs=$(has '^proofs/')
+          models=$(has '^models/')
           echo "proofs=$proofs" >> "$GITHUB_OUTPUT"
           echo "models=$models" >> "$GITHUB_OUTPUT"
           if [[ "$models" != "true" ]]; then
             echo "quint_models=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if grep -qE '^(\.github/workflows/|models/package(-lock)?\.json)' <<<"$changed"; then
+          if grep -qE '^models/package(-lock)?\.json$' <<<"$changed"; then
             echo "quint_models=all" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # PR touched models/*.qnt: run only the changed models (push to main runs all).
+          # Touched models/*.qnt: run only the changed models (nightly schedule / dispatch runs all).
           qnt_models=$(CHANGED="$changed" python3 - <<'PY'
           import os, re
           changed = [l.strip() for l in os.environ["CHANGED"].splitlines() if l.strip()]
