@@ -2909,10 +2909,24 @@ function validateViaTsgoApi(st: TsgoOverlayState): Diagnostic[] {
   return diagnostics;
 }
 
+/**
+ * The command that runs the `node_modules/.bin/tsgo` wrapper `bin` with `args`. On Windows that
+ * wrapper is a POSIX sh script (beside a `.cmd` shim Node refuses to spawn without a shell), so
+ * the package's JS entry runs under this Node instead.
+ */
+export function tsgoInvocation(bin: string, args: string[], platform: NodeJS.Platform = process.platform): [string, string[]] {
+  if (platform === "win32") {
+    const entry = path.resolve(path.dirname(bin), "../@typescript/native-preview/bin/tsgo");
+    if (fs.existsSync(entry)) return [process.execPath, [entry, ...args]];
+  }
+  return [bin, args];
+}
+
 function validateViaTsgoCli(st: TsgoOverlayState, tsgoBin: string): Diagnostic[] {
   let output = "";
   try {
-    execFileSync(tsgoBin, ["--noEmit", "--pretty", "false", "-p", st.cfgPath], {
+    const [file, args] = tsgoInvocation(tsgoBin, ["--noEmit", "--pretty", "false", "-p", st.cfgPath]);
+    execFileSync(file, args, {
       cwd: st.wsDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],

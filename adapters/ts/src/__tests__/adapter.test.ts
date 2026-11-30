@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { analyzeSymbol, importFiles, importRepo, parseSymbol, projectContainer, refreshRepoConfigIfChanged, validateScoped, validateScopedTsgo } from "../ts_engine.js";
+import { analyzeSymbol, importFiles, importRepo, parseSymbol, projectContainer, refreshRepoConfigIfChanged, tsgoInvocation, validateScoped, validateScopedTsgo } from "../ts_engine.js";
 import { ExportGraph, getWorkspaceConfig, readTsconfigChain, refreshWorkspaceConfigIfChanged, resolveRepoRoot } from "../workspace.js";
 import { renameSymbolBody } from "../rename.js";
 import type { DependencyEdge, Snapshot, SymbolVersion } from "../protocol.js";
@@ -1086,3 +1086,10 @@ test(
     assert.deepEqual(validateScopedTsgo(snap, [sym(snap, "two").symbol_id]), []);
   },
 );
+
+test("the tsgo CLI fallback command really runs on this platform", () => {
+  const bin = path.resolve(HERE, "../../node_modules/.bin/tsgo");
+  const [file, args] = tsgoInvocation(bin, ["--version"]);
+  assert.match(execFileSync(file, args, { encoding: "utf8" }), /Version/);
+  assert.deepEqual(tsgoInvocation("/x/node_modules/.bin/tsgo", ["-p", "t"], "linux"), ["/x/node_modules/.bin/tsgo", ["-p", "t"]]);
+});
