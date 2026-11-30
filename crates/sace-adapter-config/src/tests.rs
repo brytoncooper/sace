@@ -421,14 +421,48 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
     )]);
     assert_eq!(job_refs(&snap, ci, "lean4"), changes);
     assert_eq!(
-        job_refs(&snap, ci, "quint"),
+        job_refs(&snap, ci, "quint-prep"),
         changes,
         "`npm ci` is no script"
     );
-    assert_eq!(job_refs(&snap, ci, "rust"), ts_scripts);
+    assert_eq!(
+        job_refs(&snap, ci, "quint-shard"),
+        BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
+            (format!("quint-prep@{ci}"), EdgeKind::References),
+        ]),
+        "`npm ci` is no script"
+    );
+    assert_eq!(
+        job_refs(&snap, ci, "quint"),
+        BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
+            (format!("quint-shard@{ci}"), EdgeKind::References),
+        ])
+    );
+    assert_eq!(
+        job_refs(&snap, ci, "rust-test"),
+        BTreeSet::from([
+            (format!("rust-build@{ci}"), EdgeKind::References),
+            (
+                "scripts@adapters/ts/package.json".to_string(),
+                EdgeKind::Calls,
+            ),
+        ])
+    );
+    assert_eq!(
+        job_refs(&snap, ci, "rust"),
+        BTreeSet::from([
+            (format!("rust-lint@{ci}"), EdgeKind::References),
+            (format!("rust-build@{ci}"), EdgeKind::References),
+            (format!("rust-test@{ci}"), EdgeKind::References),
+        ])
+    );
     assert_eq!(job_refs(&snap, ci, "ts-adapter"), ts_scripts);
     for job in [
         "changes",
+        "rust-lint",
+        "rust-build",
         "rs-adapter",
         "py-adapter",
         "php-adapter",
@@ -451,7 +485,7 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
         .collect();
     assert_eq!(
         callers,
-        BTreeSet::from(["rust".into(), "ts-adapter".into()])
+        BTreeSet::from(["rust-test".into(), "ts-adapter".into()])
     );
 }
 
