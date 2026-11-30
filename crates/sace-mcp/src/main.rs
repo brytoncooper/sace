@@ -159,7 +159,7 @@ fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
 fn default_mode(language: &str) -> SoundnessMode {
     match language {
         "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-        | "sql" | "hcl" => SoundnessMode::DynamicPartial,
+        | "sql" | "hcl" | "vue" | "svelte" | "astro" => SoundnessMode::DynamicPartial,
         _ => SoundnessMode::StaticSound,
     }
 }
