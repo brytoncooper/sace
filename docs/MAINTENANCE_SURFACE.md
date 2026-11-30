@@ -9,7 +9,7 @@ SACE answers this by separating the repository into **three concentric rings** w
 | Ring | What lives here | Approximate share | Churn rate | Upstream trigger |
 |---|---|---:|---|---|
 | **Ring 0: Frozen Substrate & Proofs** | `sace-model`, `sace-engine` (commit protocol, N-way causal merge, GC, staleness, impact, PR slicing, universal `Provides`/`Consumes` linker, downward ratchet), `sace-store-sqlite`, `sace-git`, `sace-mcp`, `sace-server`, `sace-sim`, `models/` (Quint), `proofs/` (Lean 4) | ~55% | **Zero** for language or framework releases | Only SACE's own concurrency, storage, or MCP protocol semantics |
-| **Ring 1: Thin Language Adapters** | Sidecars (`adapters/ts`, `adapters/rs`, `adapters/php`, `adapters/py`) and built-ins (`sace-adapter-md`, `sace-adapter-html`, `sace-adapter-css`, `sace-adapter-sql`, `sace-adapter-config`) | ~42% | **Slow** (~1-2x/year per language) | New language syntax or compiler/parser major versions |
+| **Ring 1: Thin Language Adapters** | Sidecars (`adapters/ts`, `adapters/rs`, `adapters/php`, `adapters/py`, `adapters/go`) and built-ins (`sace-adapter-md`, `sace-adapter-html`, `sace-adapter-css`, `sace-adapter-sql`, `sace-adapter-config`) | ~42% | **Slow** (~1-2x/year per language) | New language syntax or compiler/parser major versions |
 | **Ring 2: Framework & Runner Surface** | Declarative boundary rule packs (`.sace/bridges.toml`), route/template extractors, test-runner argument narrowing | ~3% | **Fastest** (isolated as data where possible) | New framework router/template APIs or test-runner CLI changes |
 
 ## Why This Avoids an M x N Explosion
@@ -32,6 +32,7 @@ Every adapter must keep its entry below current when adding or updating upstream
 | Rust | `adapters/rs` | `syn`, `cargo`, `rustc`, optional `rust-analyzer` | New Rust editions/syntax, Cargo JSON message schema changes, proc-macro/workspace changes | `cargo test --manifest-path adapters/rs/Cargo.toml` + `rs_adapter_e2e` |
 | PHP | `adapters/php` | `nikic/php-parser`, `phpstan`, Composer autoload | New PHP syntax, PHPStan JSON diagnostic changes, PSR-4 / monorepo autoload conventions | `php adapters/php/tests/run.php` (`unit`, `mcp_e2e`, `move_e2e`) |
 | Python | `adapters/py` | Python stdlib `ast`, optional `pyright` | New Python AST nodes across minor releases, Pyright CLI/JSON output changes | `python3 -I -B adapters/py/test_sace_adapter_py.py` + `py_adapter_e2e` |
+| Go | `adapters/go` ([README](../adapters/go/README.md)) | Go stdlib `go/parser` / `go/ast` / `go/types` / `go/printer`, `go list -export` (validation mirror), `go test` | New Go syntax or `go/types` API across Go minor releases, `go list` JSON / export-data changes, `go.mod` / `go.work` / `toolchain` directive changes, `go test` flag changes | `go vet ./... && go test -race ./...` in `adapters/go` + `go_adapter_e2e` |
 | Markdown | `crates/sace-adapter-md` | Pure-Rust std parser | Rarely (CommonMark / GFM heading & link rules) | `cargo test -p sace-adapter-md` |
 | HTML / SVG / Templates | `crates/sace-adapter-html` | Pure-Rust std parser | Rarely (HTML5 + Angular/Blade template syntax) | `cargo test -p sace-adapter-html` |
 | CSS / SCSS / Sass / Less | `crates/sace-adapter-css` | Pure-Rust std parser | New CSS at-rules / nesting syntax | `cargo test -p sace-adapter-css` |

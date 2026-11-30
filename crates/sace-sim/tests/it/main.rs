@@ -20,6 +20,7 @@ mod bridges_e2e;
 mod dst_and_proptest;
 mod extract_soundness_e2e;
 mod git_bridge_e2e;
+mod go_adapter_e2e;
 mod graph_audit_e2e;
 mod http_bridge_e2e;
 mod incremental_sync_e2e;

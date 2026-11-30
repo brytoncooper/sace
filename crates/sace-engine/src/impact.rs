@@ -42,6 +42,10 @@ const TEST_PROBE_MARKERS: &[&str] = &[
     "function test",
     "#[Test]",
     "@test",
+    "func Test",
+    "func Benchmark",
+    "func Fuzz",
+    "func Example",
 ];
 
 /// File names whose edit can change what ANY test observes (manifests, build scripts, test
@@ -72,6 +76,10 @@ const FALLBACK_FILE_NAMES: &[&str] = &[
     "settings.gradle",
     "settings.gradle.kts",
     "gradle.properties",
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
     "Package.swift",
     "project.pbxproj",
 ];
@@ -85,7 +93,7 @@ pub struct ImpactedTest {
     pub language: String,
     pub container_id: ContainerId,
     pub path: String,
-    /// `cargo`, `pytest`, `node` or `phpunit`.
+    /// `cargo`, `pytest`, `node`, `phpunit` or `go`.
     pub runner: String,
     /// Test names selecting this symbol's tests in `runner` (Rust test-module symbols carry one
     /// name per `#[test]` function in their body).
@@ -103,9 +111,10 @@ pub struct ImpactTestPlan {
     /// `true`: selection is not provably sound, run the FULL suite (see `fallback_reason`).
     pub fallback_to_full: bool,
     pub fallback_reason: Option<String>,
-    /// Runner (`cargo` / `pytest` / `node` / `phpunit`) -> arguments to APPEND to that runner's
-    /// command to run exactly the impacted tests (`cargo`: `-- name...` substring filters;
-    /// `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`).
+    /// Runner (`cargo` / `pytest` / `node` / `phpunit` / `go`) -> arguments to APPEND to that
+    /// runner's command to run exactly the impacted tests (`cargo`: `-- name...` substring
+    /// filters; `pytest`: `-k "a or b"`; `node`: `--test-name-pattern`; `phpunit`: `--filter`;
+    /// `go`: `-run ^(TestA|TestB)$`).
     pub suggested_filters: BTreeMap<String, Vec<String>>,
 }
 
@@ -162,7 +171,8 @@ pub fn find_impacted_tests_in_tx(
 /// The test runner owning a test symbol and the names selecting it, or `None` when `sv` (in
 /// the container at `path`) is not a test. A test whose names cannot be derived yields
 /// `Some((runner, []))`. PHP tests keep the adapter's `Class::method` name as their
-/// `phpunit --filter` name.
+/// `phpunit --filter` name. Go tests are top-level `Test*` / `Benchmark*` / `Fuzz*` /
+/// `Example*` functions in `*_test.go` (runner `go`).
 pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
     if !sv.alive {
         return None;
@@ -184,6 +194,12 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
             file.ends_with("Test.php") || path.starts_with("tests/") || path.contains("/tests/");
         return (test_file && is_phpunit_test(sv))
             .then(|| ("phpunit", vec![sv.display_name.clone()]));
+    }
+    if lang == "go" || ext == "go" {
+        if !file.ends_with("_test.go") {
+            return None;
+        }
+        return go_test_name(sv).map(|name| ("go", vec![name]));
     }
     let js = matches!(
         ext,
@@ -234,6 +250,8 @@ pub fn runner_filter_args(runner: &str, names: &BTreeSet<String>) -> Vec<String>
         ],
         "node" => vec!["--test-name-pattern".to_string(), alternation()],
         "phpunit" => vec!["--filter".to_string(), alternation()],
+        // Anchored, so `TestA` never also selects `TestAB` (`go test` matches substrings).
+        "go" => vec!["-run".to_string(), format!("^({})$", alternation())],
         _ => Vec::new(),
     }
 }
@@ -347,6 +365,50 @@ fn js_test_name(body: &str) -> Option<BTreeSet<String>> {
         }
     }
     Some(names)
+}
+
+/// The `go test -run` name of Go symbol `sv` (in a `*_test.go` file) when it is a function `go
+/// test` runs: a top-level (receiver-less) `func` named `Test` / `Benchmark` / `Fuzz` /
+/// `Example` optionally followed by a name that does not start with a lowercase letter
+/// (`TestFoo`, `Test_foo`, `Test`; never `Testify`). Qualified display names (`pkg.TestFoo`)
+/// keep their last segment. Testify suite methods (`func (s *S) TestX`) are not selectable by
+/// `-run` alone, so they yield `None` (a seed there falls back via its test-file path).
+fn go_test_name(sv: &SymbolVersion) -> Option<String> {
+    if sv.kind == "method" {
+        return None;
+    }
+    let name = sv
+        .display_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(&sv.display_name);
+    let named = ["Test", "Benchmark", "Fuzz", "Example"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+        });
+    if !named {
+        return None;
+    }
+    let mut rest = sv.body.as_str();
+    while let Some(at) = rest.find("func") {
+        let tail = &rest[at + "func".len()..];
+        let boundary = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let declared = tail
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+            .and_then(|t| t.strip_prefix(name))
+            .is_some_and(|t| t.trim_start().starts_with('('));
+        if boundary && declared {
+            return Some(name.to_string());
+        }
+        rest = tail;
+    }
+    None
 }
 
 /// The self type and trait names of a Rust `impl` symbol (`impl_Trait_for_Type` / `impl_Type`).
@@ -1842,5 +1904,110 @@ mod fallback_path_tests {
         }
         assert!(!is_fallback_path("libs/ui/src/button.test.ts"));
         assert!(!is_fallback_path("app/src/test/java/com/acme/FooTest.java"));
+    }
+}
+
+#[cfg(test)]
+mod go_test_classification_tests {
+    use super::{classify_test, is_fallback_path, is_test_path, runner_filter_args};
+    use sace_model::{Contract, SymbolVersion};
+    use std::collections::BTreeSet;
+
+    fn go_fn(kind: &str, name: &str, body: &str) -> SymbolVersion {
+        SymbolVersion {
+            symbol_id: format!("sym_{name}"),
+            alive: true,
+            language: "go".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: "ctr_go".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("go", name),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: format!("v_{name}"),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        }
+    }
+
+    fn go_names(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
+        classify_test(sv, path)
+    }
+
+    #[test]
+    fn go_test_benchmark_fuzz_and_example_functions_in_test_files_are_tests() {
+        for (name, body) in [
+            ("TestAdd", "func TestAdd(t *testing.T) {\n\tt.Log(1)\n}"),
+            ("Test_sub", "func Test_sub(t *testing.T) {}"),
+            ("Test", "func Test(t *testing.T) {}"),
+            ("BenchmarkAdd", "func BenchmarkAdd(b *testing.B) {}"),
+            ("FuzzParse", "func FuzzParse(f *testing.F) {}"),
+            ("ExampleAdd", "// Output: 3\nfunc ExampleAdd() {}"),
+        ] {
+            let sv = go_fn("function", name, body);
+            assert_eq!(
+                go_names(&sv, "pkg/math/add_test.go"),
+                Some(("go", vec![name.to_string()])),
+                "{name}"
+            );
+        }
+        let qualified = go_fn("function", "math.TestMul", "func TestMul(t *testing.T) {}");
+        assert_eq!(
+            go_names(&qualified, "math_test.go"),
+            Some(("go", vec!["TestMul".to_string()]))
+        );
+    }
+
+    #[test]
+    fn go_non_tests_are_not_classified() {
+        // Lowercase continuation: `Testify` / `Benchmarking` are ordinary helpers.
+        let helper = go_fn("function", "Testify", "func Testify(t *testing.T) {}");
+        assert_eq!(go_names(&helper, "a_test.go"), None);
+        let helper = go_fn("function", "setupDB", "func setupDB(t *testing.T) {}");
+        assert_eq!(go_names(&helper, "a_test.go"), None);
+        // Not a `*_test.go` file.
+        let prod = go_fn("function", "TestAdd", "func TestAdd(t *testing.T) {}");
+        assert_eq!(go_names(&prod, "pkg/math/add.go"), None);
+        // Testify suite methods are not top-level `-run` names.
+        let method = go_fn("method", "TestCreate", "func (s *Suite) TestCreate() {}");
+        assert_eq!(go_names(&method, "suite_test.go"), None);
+        let receiver = go_fn("function", "TestCreate", "func (s *Suite) TestCreate() {}");
+        assert_eq!(go_names(&receiver, "suite_test.go"), None);
+        // A body that merely mentions the name does not declare it.
+        let mention = go_fn("var", "TestTable", "var TestTable = []int{1}");
+        assert_eq!(go_names(&mention, "a_test.go"), None);
+    }
+
+    #[test]
+    fn go_filters_are_one_anchored_run_alternation() {
+        let names: BTreeSet<String> = ["TestB", "TestA", "FuzzC"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            runner_filter_args("go", &names),
+            ["-run", "^(FuzzC|TestA|TestB)$"]
+        );
+        let one: BTreeSet<String> = std::iter::once("TestOnly".to_string()).collect();
+        assert_eq!(runner_filter_args("go", &one), ["-run", "^(TestOnly)$"]);
+    }
+
+    #[test]
+    fn go_manifests_force_a_full_run_and_test_files_are_test_paths() {
+        for p in ["go.mod", "svc/go.sum", "go.work", "go.work.sum"] {
+            assert!(is_fallback_path(p), "{p}");
+        }
+        assert!(!is_fallback_path("pkg/math/add_test.go"));
+        assert!(is_test_path("pkg/math/add_test.go"));
+        assert!(!is_test_path("pkg/math/add.go"));
     }
 }
