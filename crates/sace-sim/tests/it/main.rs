@@ -45,6 +45,56 @@ pub(crate) fn unique_suffix() -> String {
     )
 }
 
+/// The Python interpreter tests start when `SACE_PYTHON` is unset. On Windows `python3` is the
+/// Microsoft Store placeholder executable, which exits at once, so it is `python` there.
+pub(crate) fn default_python() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
+}
+
+/// A `Command` running the TypeScript adapter's `tsgo`. `node_modules/.bin/tsgo` is a POSIX sh
+/// wrapper on Windows, so there the package's JS entry runs under `node` instead.
+pub(crate) fn tsgo_command() -> std::process::Command {
+    let ts =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/node_modules");
+    let bin = ts.join(".bin/tsgo");
+    assert!(bin.exists(), "missing tsgo binary at {}", bin.display());
+    if cfg!(windows) {
+        let mut cmd = std::process::Command::new("node");
+        cmd.arg(ts.join("@typescript/native-preview/bin/tsgo"));
+        cmd
+    } else {
+        std::process::Command::new(bin)
+    }
+}
+
+/// Create the symlink `link` -> `target` (relative targets resolve against `link`'s directory).
+/// Windows: a symlink when this process may create one (Developer Mode or elevated), else a
+/// junction for a directory (`mklink /J`, no privilege needed) or a copy for a file.
+pub(crate) fn symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std::path::Path>) {
+    let (target, link) = (target.as_ref(), link.as_ref());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let resolved = link.parent().unwrap().join(target);
+        if resolved.is_dir() {
+            if symlink_dir(target, link).is_err() {
+                let status = std::process::Command::new("cmd")
+                    .args(["/D", "/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(&resolved)
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mklink /J {}", link.display());
+            }
+        } else if symlink_file(target, link).is_err() {
+            std::fs::copy(&resolved, link).unwrap();
+        }
+    }
+}
+
 /// Benchmark-only timer: the ONE place the integration tests read a clock (latency numbers are
 /// printed, never asserted on, so determinism of the suites is unaffected).
 pub(crate) fn bench_timer() -> std::time::Instant {

@@ -578,7 +578,8 @@ fn python_adapters() -> Vec<(String, Vec<String>)> {
     vec![(
         "python".to_string(),
         vec![
-            "python3".to_string(),
+            // `python3` on Windows is the Microsoft Store placeholder, not Python.
+            if cfg!(windows) { "python" } else { "python3" }.to_string(),
             "-B".to_string(),
             script.display().to_string(),
         ],

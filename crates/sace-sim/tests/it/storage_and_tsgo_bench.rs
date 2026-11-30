@@ -1205,6 +1205,8 @@ fn warm_tsgo_config_errors_fail_closed_like_cli() {
 
 /// Killing the warm `tsgo --api` server mid-session: the SAME call falls back to the cold CLI and
 /// still returns exact diagnostics; later calls keep working.
+// Kills the warm server with `pkill -f`, which Windows lacks.
+#[cfg(unix)]
 #[test]
 fn warm_tsgo_server_crash_falls_back_to_cli() {
     let token = format!("sace_ws2_tskill_{}", std::process::id());

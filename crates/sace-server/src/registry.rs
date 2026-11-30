@@ -1254,6 +1254,8 @@ mod tests {
             Err(RegistryError::AlreadyImported(_))
         ));
         assert!(reg.get_entry("alpha").is_none());
+        // Close every store before removing their files (Windows refuses to delete open files).
+        drop(reg);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1322,6 +1324,7 @@ mod tests {
             RepoRegistry::open(RegistryConfig::new(&dir), Arc::new(SimClock::new(0))),
             Err(RegistryError::Metadata { .. })
         ));
+        drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1397,7 +1400,7 @@ mod tests {
             reg.open_or_get("missing"),
             Err(RegistryError::NotFound(_))
         ));
-        drop((held, r2));
+        drop((held, r2, reg));
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
@@ -1466,6 +1469,7 @@ mod tests {
         assert!(server.open_or_get("fresh").is_ok());
         // The ephemeral registry never reloads.
         assert_eq!(RepoRegistry::new().reload_if_changed().unwrap(), None);
+        drop((server, cli));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1484,6 +1488,7 @@ mod tests {
         drop(snapshot);
         drop(reg.open_or_get("c").unwrap());
         assert_eq!(reg.open_repo_ids(), ["b", "c"], "`a` stayed the LRU victim");
+        drop(reg);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

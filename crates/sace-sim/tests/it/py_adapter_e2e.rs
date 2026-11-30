@@ -31,7 +31,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn python_bin() -> String {
-    std::env::var("SACE_PYTHON").unwrap_or_else(|_| "python3".to_string())
+    std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().to_string())
 }
 
 fn spawn_py_adapter() -> StdioAdapter {
