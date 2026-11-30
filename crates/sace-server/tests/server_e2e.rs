@@ -1142,12 +1142,19 @@ async fn expired_lease_is_gone_then_reaped_and_its_snapshot_pin_released() {
         Arc::clone(&server.state.metrics),
     );
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !repo.tx_store().list_active(None).unwrap().is_empty() {
+        while !repo.tx_store().list_active(None).unwrap().is_empty()
+            || server
+                .state
+                .metrics
+                .leases_reaped_total
+                .load(Ordering::Relaxed)
+                < 1
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("reaper removes the expired tx");
+    .expect("reaper removes the expired tx and records the metric");
     reaper.abort();
     assert_eq!(
         repo.store().stats().active_pins,
