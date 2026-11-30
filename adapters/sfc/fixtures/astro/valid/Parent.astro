@@ -1,0 +1,19 @@
+---
+import Child from './Child.astro'
+
+const total: number = 3
+---
+
+<section class="parent">
+  <Child title="Apples" count={total} tone="warn">
+    <span slot="icon" aria-hidden="true">*</span>
+    fresh
+  </Child>
+</section>
+
+<style>
+  .parent {
+    display: flex;
+    gap: 8px;
+  }
+</style>

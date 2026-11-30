@@ -181,8 +181,10 @@ pub(crate) fn callers_coverage(
         "ruby",
     ];
     /// Languages served by `DynamicPartial` adapters (references matched by name / selector,
-    /// never type-checked).
-    const PARTIAL_ADAPTER_LANGUAGES: [&str; 5] = ["markdown", "css", "html", "config", "sql"];
+    /// never type-checked; SFC templates are not fully typed).
+    const PARTIAL_ADAPTER_LANGUAGES: [&str; 8] = [
+        "markdown", "css", "html", "config", "sql", "vue", "svelte", "astro",
+    ];
     let dynamic_dispatch = |lang: &str| DYNAMIC_DISPATCH_LANGUAGES.contains(&lang);
     let partial = |lang: &str| {
         dynamic_dispatch(lang)

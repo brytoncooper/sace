@@ -1,0 +1,38 @@
+---
+export interface Props {
+  title: string
+  count: number
+  tone?: 'info' | 'warn'
+}
+
+const { title, count, tone = 'info' } = Astro.props
+
+function formatTitle(value: string): string {
+  return value.trim().toUpperCase()
+}
+
+function nextCount(value: number): number {
+  return value + 1
+}
+
+const shown = `${formatTitle(title)} (${nextCount(count)})`
+---
+
+<article class="child" data-tone={tone}>
+  <slot name="icon" />
+  <h2>{shown}</h2>
+  <slot />
+</article>
+
+<style>
+  .child {
+    padding: 4px 8px;
+    border-radius: 4px;
+  }
+</style>
+
+<script>
+  document.querySelectorAll('.child').forEach((el) => {
+    el.addEventListener('click', () => el.classList.toggle('active'))
+  })
+</script>

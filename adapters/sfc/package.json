@@ -1,0 +1,23 @@
+{
+  "name": "@sace/adapter-sfc",
+  "version": "0.1.0",
+  "description": "SACE LanguageAdapter sidecar for single-file components (.vue, .svelte, .astro) over stdio JSON-RPC",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test dist/__tests__/*.test.js",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "typescript": "^5.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  }
+}

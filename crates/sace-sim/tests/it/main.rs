@@ -27,6 +27,7 @@ mod polyglot_and_fts_e2e;
 mod py_adapter_e2e;
 mod rs_adapter_e2e;
 mod scale_and_discovery_e2e;
+mod sfc_adapter_e2e;
 mod storage_and_tsgo_bench;
 mod swarm_e2e;
 mod ts_adapter_e2e;
