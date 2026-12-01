@@ -235,6 +235,10 @@ fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
     let old_pid = fx.start_server();
     let mut proxy = fx.start_proxy();
     let proxy_pid = proxy.id();
+    // Keep the client end of its stdin open (the proxy runs until EOF) while a thread reaps it
+    // once stopped: an unreaped Unix child would linger as a zombie that still looks alive.
+    let _client_stdin = proxy.stdin.take();
+    reap(proxy);
 
     let (code, report) = fx.upgrade(&["--stop-stale-proxies"]);
     assert_eq!(code, 0, "{report:#}");
@@ -273,7 +277,10 @@ fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
         stopped_proxies.contains(&u64::from(proxy_pid)),
         "the proxy of the old binary was found and stopped: {report:#}"
     );
-    assert!(proxy.wait().is_ok());
+    assert!(
+        !upgrade::process_alive(proxy_pid),
+        "the stale proxy is gone"
+    );
     for check in report["smoke"].as_array().unwrap() {
         assert_ne!(check["status"], "fail", "{report:#}");
     }
