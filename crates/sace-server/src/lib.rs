@@ -29,6 +29,7 @@ mod status_ui;
 pub mod telemetry;
 pub mod tls;
 pub mod tx_store;
+pub mod upgrade;
 
 use axum::Router;
 use std::path::PathBuf;
