@@ -46,6 +46,8 @@ impl std::fmt::Debug for AdapterSlot {
 
 impl AdapterSlot {
     pub fn new(adapter: Arc<dyn LanguageAdapter>) -> Self {
+        // Negotiate optional inputs before this router can be called under the store lock.
+        let _ = adapter.validation_auxiliary_files();
         let label = intern(adapter.language());
         Self {
             current: RwLock::new(adapter),
@@ -61,6 +63,7 @@ impl AdapterSlot {
     /// Route every later call to `next`; returns the previous adapter (its sidecars exit once
     /// the last in-flight call holding it returns).
     pub fn swap(&self, next: Arc<dyn LanguageAdapter>) -> Arc<dyn LanguageAdapter> {
+        let _ = next.validation_auxiliary_files();
         let label = intern(next.language());
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         let previous = std::mem::replace(&mut *current, next);
@@ -92,6 +95,10 @@ impl LanguageAdapter for AdapterSlot {
 
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         self.current().impacted(snapshot, target)
+    }
+
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.current().validation_auxiliary_files()
     }
 
     fn validate_scoped(

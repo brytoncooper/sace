@@ -13,13 +13,12 @@
 //! returns normally (so destructors run) after EOF.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 /// How often the watchdog checks the parent.
-pub const WATCHDOG_PERIOD: Duration = Duration::from_millis(100);
+#[cfg(unix)]
+pub const WATCHDOG_PERIOD: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Every descendant of `root` in a `(pid, ppid)` table, parents before children.
 pub fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
@@ -99,6 +98,7 @@ pub fn start_watchdog() {
 }
 
 /// Watchdog ticks between two stdout probes ([`stdout_reader_gone`]): about once a second.
+#[cfg(unix)]
 pub const PROBE_EVERY_TICKS: u32 = 10;
 
 /// Set by the stdin reader at EOF.
@@ -121,7 +121,8 @@ pub fn set_busy(busy: bool) {
 /// Probe whether anybody still reads `out`, with no `unsafe` and no new dependency: write ONE
 /// space (JSON whitespace, so it only ever prefixes the reply line still being produced) and
 /// flush. Rust ignores `SIGPIPE`, so a pipe whose read end is closed reports `BrokenPipe`.
-pub fn probe(out: &mut impl Write) -> std::io::Result<()> {
+#[cfg(unix)]
+pub fn probe(out: &mut impl std::io::Write) -> std::io::Result<()> {
     out.write_all(b" ")?;
     out.flush()
 }
@@ -131,6 +132,7 @@ pub fn probe(out: &mut impl Write) -> std::io::Result<()> {
 /// With stdin open, or between requests, stdout is never touched, so normal replies and
 /// one-shot `echo '{…}' | sace-adapter-rs` output are unchanged (bar leading spaces on a
 /// slow reply).
+#[cfg(unix)]
 fn stdout_reader_gone() -> bool {
     if !STDIN_CLOSED.load(Ordering::SeqCst) || !BUSY.load(Ordering::SeqCst) {
         return false;
@@ -165,6 +167,7 @@ mod tests {
         assert_eq!(descendants(30, &table), Vec::<u32>::new());
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_reports_a_closed_reader_and_writes_only_json_whitespace() {
         use std::io::Read;
@@ -187,6 +190,7 @@ mod tests {
         assert_eq!(broken, Some(std::io::ErrorKind::BrokenPipe));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stdout_is_only_probed_after_stdin_eof_during_a_request() {
         // Neither flag set in this test process: the watchdog never writes to stdout.

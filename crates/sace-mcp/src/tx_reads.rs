@@ -118,7 +118,16 @@ impl McpServer {
         let mut out = match tool {
             "read_symbol" => self.tx_read_symbol(store, adapter, tx, params, reads),
             "read_symbols" => self.tx_read_symbols(store, adapter, tx, params, reads),
-            "read_container" => self.tx_read_container(store, adapter, tx, params, reads),
+            "read_neighborhood" => crate::read_neighborhood::read_neighborhood(
+                store,
+                &tx.base_snapshot_id,
+                Some(tx),
+                params,
+                reads,
+            ),
+            "read_container" => Self::read_container_targets(params, |target| {
+                self.tx_read_container(store, adapter, tx, target, reads)
+            }),
             "callers" => self.tx_callers(store, adapter, tx, params, reads),
             other => Err(format!("`{other}` does not accept tx_id")),
         }?;
@@ -479,6 +488,23 @@ impl McpServer {
         tool: &str,
         params: &Value,
     ) -> (crate::ToolResponse, BTreeSet<SymbolId>) {
+        let (response, reads, _) =
+            self.handle_detached_read_with_observations(store, adapter, tool, params);
+        (response, reads)
+    }
+
+    /// Detached read plus the returned snapshot observations for the hosted MCP session.
+    pub fn handle_detached_read_with_observations(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tool: &str,
+        params: &Value,
+    ) -> (
+        crate::ToolResponse,
+        BTreeSet<SymbolId>,
+        Option<crate::apply_edits::SessionCursor>,
+    ) {
         self.sessions.remove(DETACHED_READ_SESSION);
         let request = crate::ToolRequest {
             session_id: DETACHED_READ_SESSION.to_string(),
@@ -487,13 +513,13 @@ impl McpServer {
         };
         let mut response = self.handle(store, adapter, &request);
         // A fresh cursor records exactly the call's returned reads (nothing was stale yet).
-        let reads = self
-            .sessions
-            .remove(DETACHED_READ_SESSION)
-            .map(|cursor| cursor.recorded().keys().cloned().collect())
+        let observed = self.sessions.remove(DETACHED_READ_SESSION);
+        let reads = observed
+            .as_ref()
+            .map(|cursor| cursor.warnings.recorded().keys().cloned().collect())
             .unwrap_or_default();
         response.warnings = sace_engine::WarningDelivery::default();
-        (response, reads)
+        (response, reads, observed)
     }
 
     /// The stale-contract warnings `cursor` piggybacks on a call with `params` that returned
@@ -501,7 +527,7 @@ impl McpServer {
     /// default `main`), and it advances `cursor` the same way.
     pub fn piggyback_warnings(
         store: &dyn ObjectStore,
-        cursor: &mut sace_engine::WarningCursor,
+        cursor: &mut crate::apply_edits::SessionCursor,
         params: &Value,
         reads: &BTreeSet<SymbolId>,
     ) -> sace_engine::WarningDelivery {
@@ -512,12 +538,19 @@ impl McpServer {
     }
 
     /// Detach `session_id`'s stale-contract cursor (`None`: the session has none here).
-    pub fn take_warning_cursor(&mut self, session_id: &str) -> Option<sace_engine::WarningCursor> {
+    pub fn take_warning_cursor(
+        &mut self,
+        session_id: &str,
+    ) -> Option<crate::apply_edits::SessionCursor> {
         self.sessions.remove(session_id)
     }
 
     /// Attach `cursor` as `session_id`'s stale-contract cursor, replacing any it had.
-    pub fn put_warning_cursor(&mut self, session_id: &str, cursor: sace_engine::WarningCursor) {
+    pub fn put_warning_cursor(
+        &mut self,
+        session_id: &str,
+        cursor: crate::apply_edits::SessionCursor,
+    ) {
         self.sessions.insert(session_id.to_string(), cursor);
     }
 

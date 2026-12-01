@@ -819,7 +819,7 @@ fn run_scenario(
     let ra = m.ok(
         "agent-A",
         "replace_in_symbol",
-        json!({ "tx_id": ta, "symbol_id": new_caller, "old": sc.a_old, "new": sc.a_new }),
+        json!({ "tx_id": ta, "symbol_id": new_caller, "old": sc.a_old, "new": sc.a_new, "include_refs": true }),
     );
     assert_eq!(
         diag_list(&ra["advisory_diagnostics"]),
@@ -1230,12 +1230,12 @@ fn ts_edit_then_revert_in_one_tx_restores_imported_refs_and_contract() {
     let tx = m.begin_tx("agent");
 
     // Drop the call, then restore it: the second write must regain the `Calls` edge.
-    let r1 = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": otc, "old": "calculateTax(subtotal.cents, 0.08)", "new": "0" }));
+    let r1 = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": otc, "old": "calculateTax(subtotal.cents, 0.08)", "new": "0", "include_refs": true }));
     assert!(
         !edges(&r1["refs"]).contains(&(calc.clone(), "Calls".into())),
         "{r1}"
     );
-    let r2 = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": otc, "old": "return 0;", "new": "return calculateTax(subtotal.cents, 0.08);" }));
+    let r2 = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": otc, "old": "return 0;", "new": "return calculateTax(subtotal.cents, 0.08);", "include_refs": true }));
     assert_eq!(
         edges(&r2["refs"]),
         edges(&imported_otc["refs"]),
@@ -1253,7 +1253,7 @@ fn ts_edit_then_revert_in_one_tx_restores_imported_refs_and_contract() {
     let r4 = m.ok(
         "agent",
         "write_symbol",
-        json!({ "tx_id": tx, "symbol_id": calc, "body": imported_calc["body"] }),
+        json!({ "tx_id": tx, "symbol_id": calc, "body": imported_calc["body"], "include_refs": true }),
     );
     assert_eq!(
         r4["contract"], imported_calc["contract"]["surface"],
@@ -1307,7 +1307,7 @@ fn ts_binding_added_later_in_the_same_tx_is_reresolved_at_commit() {
     let tx = m.begin_tx("agent");
 
     // `helper` is not bound in orders.ts yet: advisory "Cannot find name", no edge.
-    let r = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": total, "old": "return subtotal;", "new": "return subtotal + helper();" }));
+    let r = m.ok("agent", "replace_in_symbol", json!({ "tx_id": tx, "symbol_id": total, "old": "return subtotal;", "new": "return subtotal + helper();", "include_refs": true }));
     assert!(
         diag_list(&r["advisory_diagnostics"])
             .iter()

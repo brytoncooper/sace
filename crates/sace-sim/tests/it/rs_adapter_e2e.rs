@@ -980,7 +980,7 @@ fn tree_digest(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 struct Mcp<'a> {
     server: McpServer,
     store: SqliteStore,
-    adapter: &'a StdioAdapter,
+    adapter: &'a dyn LanguageAdapter,
 }
 
 impl Mcp<'_> {
@@ -3066,4 +3066,173 @@ fn rust_sibling_crate_drift_survives_git_sync_standalone_snapshot() {
     drop(mcp);
     drop(adapter);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
+    let _guard = engine_test_guard();
+    let tmp = unique_tmp("workspace_impact");
+    let repo = tmp.join("repo");
+    write_two_crate_workspace(&repo);
+    write_file(
+        &repo,
+        "crates/app_b/src/lib.rs",
+        "pub fn workspace_total() -> u32 { 7 }\n",
+    );
+    write_file(
+        &repo,
+        "crates/app_b/tests/workspace.rs",
+        "#[test]\nfn checks_total() { app_b::workspace_total(); }\n",
+    );
+
+    let adapter = spawn_rs_adapter(&tmp.join("scratch"));
+    let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let scale = find_sym(&snapshot, "scale").symbol_id.clone();
+    let total = find_sym(&snapshot, "workspace_total").symbol_id.clone();
+    let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
+    let mut store = SqliteStore::open(tmp.join("impact.sace.db"), 8).unwrap();
+    store.ensure_root(snapshot, "main").unwrap();
+    let mut mcp = Mcp {
+        server: McpServer::new(3, 64),
+        store,
+        adapter: &adapter,
+    };
+
+    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    mcp.ok(
+        "write_symbol",
+        json!({
+            "tx_id": tx,
+            "symbol_id": total,
+            "body": "pub fn workspace_total() -> u32 { lib_a::scale(7) }",
+        }),
+    );
+    mcp.ok(
+        "commit",
+        json!({ "tx_id": tx, "message": "Add a cross-crate call" }),
+    );
+
+    let callers = mcp.ok("callers", json!({ "symbol_id": scale }));
+    let selected = mcp.ok(
+        "find_impacted_tests",
+        json!({ "ref": "main", "symbol_ids": [scale] }),
+    );
+    drop(mcp);
+    fs::remove_dir_all(&tmp).unwrap();
+
+    assert!(
+        callers["callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|caller| caller["symbol_id"] == total),
+        "{callers}"
+    );
+    assert!(
+        selected["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|selected_test| selected_test["symbol_id"] == test),
+        "{selected}"
+    );
+    assert_eq!(
+        selected["fallback_to_full"].as_bool(),
+        Some(true),
+        "{selected}"
+    );
+    let reason = selected["fallback_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("`pub` item ")
+            && reason.contains(" of library package ")
+            && reason.contains("may be used by other workspace crates"),
+        "{selected}"
+    );
+}
+
+#[test]
+fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
+    use sace_adapter_text::TextAdapter;
+    use sace_engine::router::RouterAdapter;
+
+    let _guard = engine_test_guard();
+    let tmp = unique_tmp("graph_manifests");
+    let repo = tmp.join("repo");
+    let app = repo.join("app");
+    let unused = repo.join("unused");
+    let workspace = "[workspace]\nmembers = [\"app\", \"unused\"]\nresolver = \"2\"\n";
+    let app_cargo = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let unused_cargo = app_cargo.replace("name = \"app\"", "name = \"unused\"");
+    for (dir, manifest) in [(&app, app_cargo), (&unused, &unused_cargo)] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 0 }\n").unwrap();
+    }
+    fs::write(repo.join("Cargo.toml"), workspace).unwrap();
+    let disk_before = tree_digest(&repo);
+
+    let rust = spawn_rs_adapter(&tmp.join("scratch"));
+    let rust_snapshot = rust.import_repo(repo.to_str().unwrap()).unwrap();
+    let app_id = ctr_by_path(&rust_snapshot, "app/src/lib.rs").members[0].clone();
+    let text = TextAdapter::with_patterns(["Cargo.toml", "**/Cargo.toml"]).unwrap();
+    let files = [
+        "Cargo.toml".into(),
+        "app/Cargo.toml".into(),
+        "unused/Cargo.toml".into(),
+    ];
+    let manifests = text.import_files(repo.to_str().unwrap(), &files).unwrap();
+    let root_manifest = ctr_by_path(&manifests, "Cargo.toml").members[0].clone();
+    let app_manifest = ctr_by_path(&manifests, "app/Cargo.toml").members[0].clone();
+    let snapshot = RouterAdapter::merge_language_snapshots(vec![
+        ("rust".into(), rust_snapshot),
+        ("text".into(), manifests),
+    ])
+    .unwrap();
+    let mut router = RouterAdapter::new();
+    router.register("rust", Box::new(rust));
+    router.register_fallback("text", Box::new(text));
+    let mut store = SqliteStore::open(tmp.join("repo.db"), 8).unwrap();
+    store.ensure_root(snapshot, "main").unwrap();
+    let mut mcp = Mcp {
+        server: McpServer::new(3, 64),
+        store,
+        adapter: &router,
+    };
+
+    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    mcp.ok(
+        "stage_batch",
+        json!({"tx_id": tx, "ops": [
+            {"op": "write_symbol", "symbol_id": root_manifest,
+                "body": workspace.replace("\"unused\"", "\"unused\", \"new_dep\"")},
+            {"op": "write_symbol", "symbol_id": app_manifest,
+                "body": format!("{app_cargo}\n[dependencies]\nnew_dep = {{ path = \"../new_dep\" }}\n")},
+            {"op": "create_container", "path": "new_dep/Cargo.toml", "language": "text"},
+            {"op": "create_symbol", "path": "new_dep/Cargo.toml",
+                "body": app_cargo.replace("name = \"app\"", "name = \"new_dep\"")},
+            {"op": "create_container", "path": "new_dep/src/lib.rs", "language": "rust"},
+            {"op": "create_symbol", "path": "new_dep/src/lib.rs",
+                "body": "pub fn value() -> u32 { 42 }"},
+            {"op": "write_symbol", "symbol_id": app_id,
+                "body": "pub fn answer() -> u32 { new_dep::value() }"}
+        ]}),
+    );
+    mcp.ok("commit", json!({"tx_id": tx}));
+    assert_eq!(tree_digest(&repo), disk_before);
+
+    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    mcp.ok(
+        "write_symbol",
+        json!({
+            "tx_id": tx,
+            "symbol_id": app_id,
+            "body": "pub fn answer() -> u32 { new_dep::value() + 1 }"
+        }),
+    );
+    mcp.ok("commit", json!({"tx_id": tx}));
+    assert_eq!(tree_digest(&repo), disk_before);
+    assert!(!repo.join("new_dep").exists());
+    drop(mcp);
+    drop(router);
+    fs::remove_dir_all(tmp).unwrap();
 }

@@ -141,7 +141,7 @@ fn partial_symbol(v: &Value) -> Result<SymbolVersion, String> {
     Ok(sv)
 }
 
-fn resolve_and_extract(state: &CheckState, params: &Value) -> Result<Value, String> {
+fn resolve_and_extract(state: &mut CheckState, params: &Value) -> Result<Value, String> {
     let mut snap: Snapshot = decode(params, "snapshot")?;
     let symbol: SymbolVersion = match params.get("symbol") {
         Some(v) if !v.is_null() => partial_symbol(v)?,
@@ -164,7 +164,7 @@ fn resolve_and_extract(state: &CheckState, params: &Value) -> Result<Value, Stri
     snap.symbols
         .insert(symbol.symbol_id.clone(), symbol.clone());
     let root = check::pick_root(state, &snap);
-    let idx = resolve::CrateIndex::build_in(&snap, root.as_deref());
+    let idx = resolve::CrateIndex::build_cached(&snap, root.as_deref(), state);
     let (refs, unresolved) = idx.refs_for(&symbol);
     let mut candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for name in &unresolved {
@@ -215,6 +215,14 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
             let proj = project::project_container(&snap, &str_param(params, "container_id"))?;
             Ok(serde_json::to_value(proj).unwrap())
         }
+        "validation_auxiliary_files" => Ok(json!([
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+        ])),
         "validate_scoped" => {
             let snap: Snapshot = decode(params, "snapshot")?;
             let to_check: BTreeSet<String> = decode(params, "to_check")?;

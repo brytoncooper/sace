@@ -318,6 +318,53 @@ fn all_wave1_builtin_adapters_import_via_sace_mcp() {
 }
 
 #[test]
+fn polyglot_default_text_fallback_can_be_disabled_or_overridden() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-default-text-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("README.md"), "# A document\n").unwrap();
+    fs::write(repo.join("spec.tla"), "---- MODULE Spec ----\r\n====").unwrap();
+    fs::write(repo.join("notes.txt"), "notes\n").unwrap();
+
+    for (database, options, spec_language, notes_language) in [
+        ("default.db", &[][..], Some("text"), Some("text")),
+        ("disabled.db", &["--no-default-text"][..], None, None),
+        (
+            "custom.db",
+            &["--adapter", "text=builtin:.txt"][..],
+            None,
+            Some("text"),
+        ),
+    ] {
+        let db = base.join(database);
+        let mut args = vec![
+            "--db",
+            db.to_str().unwrap(),
+            "--import",
+            repo.to_str().unwrap(),
+            "--adapter",
+            "markdown=builtin",
+        ];
+        args.extend_from_slice(options);
+        let mut client = McpClient::spawn(&args);
+        let result = client.tool("list_containers", &json!({}));
+        assert_eq!(result["ok"], json!(true), "{result}");
+        let containers = result["result"]["containers"].as_array().unwrap();
+        let language = |path: &str| {
+            containers
+                .iter()
+                .find(|container| container["path"] == path)
+                .and_then(|container| container["language"].as_str())
+        };
+        assert_eq!(language("README.md"), Some("markdown"));
+        assert_eq!(language("spec.tla"), spec_language);
+        assert_eq!(language("notes.txt"), notes_language);
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn hcl_builtin_imports_projects_and_renames_via_sace_mcp() {
     const MAIN_TF: &str = "# Inputs.\nvariable \"region\" {\n  type = string\n}\n\nprovider \"aws\" {\n  region = var.region # var.region\n}\n\noutput \"where\" {\n  value = \"in ${var.region}\"\n}\n";
     let base = std::env::temp_dir().join(format!("sace-mcp-hcl-{}", std::process::id()));

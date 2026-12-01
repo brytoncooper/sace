@@ -120,6 +120,12 @@ pub trait LanguageAdapter: Send + Sync {
     /// implicit interface/trait impls, derived contract consumers, cross-language consumers).
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId>;
 
+    /// Repo-relative file names or path suffixes read as auxiliary validation inputs.
+    /// An empty list preserves the normal language-only validation view.
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
     /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
     /// type, shadowing, structural, derived-contract, or container-ordering rules.
@@ -391,4 +397,14 @@ pub struct MovePlan {
     pub dynamic_string_warnings: Vec<DynamicStringWarning>,
     #[serde(default)]
     pub runtime_persistence_warnings: Vec<RuntimePersistenceWarning>,
+}
+
+/// Match an input file name or a relative path suffix on component boundaries.
+pub fn matches_validation_auxiliary_file(path: &str, files: &[String]) -> bool {
+    files.iter().any(|file| {
+        path == file
+            || path
+                .strip_suffix(file)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    })
 }

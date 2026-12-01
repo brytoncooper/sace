@@ -152,6 +152,9 @@ fn stage_batch_stages_every_op_kind_then_commits() {
         { "op": "replace_in_symbol", "symbol_id": "sym_a", "old": "{ 1 }", "new": "{ 2 }" },
         { "op": "update_container_imports", "container_id": "ctr_extra", "add": ["use y;"] },
         { "op": "delete_symbol", "symbol_id": "sym_b" },
+        { "op": "rename_symbol", "symbol_id": "sym_new", "new_name": "renamed", "update_references": false },
+        { "op": "move_symbol", "symbol_id": "sym_a", "container_id": "ctr_extra" },
+        { "op": "delete_container", "container_id": "ctr_demo" },
     ]);
     let r = call(
         &mut server,
@@ -160,7 +163,7 @@ fn stage_batch_stages_every_op_kind_then_commits() {
         json!({ "tx_id": tx, "ops": ops }),
     );
     assert!(r.ok, "{}", r.result);
-    assert_eq!(r.result["op_count"], json!(6));
+    assert_eq!(r.result["op_count"], json!(STAGE_BATCH_OPS.len()));
     for (i, op) in STAGE_BATCH_OPS.iter().enumerate() {
         let hit = r.result["results"]
             .as_array()
@@ -193,6 +196,21 @@ fn stage_batch_stages_every_op_kind_then_commits() {
     assert_eq!(main_body(&mut server, &mut store, "sym_b"), None, "deleted");
     let ctrs = call(&mut server, &mut store, "list_containers", json!({})).result;
     assert!(ctrs.to_string().contains("src/extra.mock"), "{ctrs}");
+    assert!(!ctrs.to_string().contains("src/demo.mock"), "{ctrs}");
+    let renamed = call(
+        &mut server,
+        &mut store,
+        "read_symbol",
+        json!({ "symbol_id": "sym_new" }),
+    );
+    assert_eq!(renamed.result["symbol"]["display_name"], "renamed");
+    let moved = call(
+        &mut server,
+        &mut store,
+        "read_symbol",
+        json!({ "symbol_id": "sym_a" }),
+    );
+    assert_eq!(moved.result["path"], "src/extra.mock");
 }
 
 #[test]
@@ -410,4 +428,201 @@ fn stage_batch_schema_lists_every_op_kind() {
         json!(STAGE_BATCH_OPS)
     );
     assert_eq!(schema["inputSchema"]["required"], json!(["tx_id", "ops"]));
+}
+
+#[test]
+fn standalone_staging_receipts_opt_in_to_refs() {
+    for include_refs in [false, true] {
+        let (mut server, mut store) = harness(0);
+        let tx = begin(&mut server, &mut store);
+        let calls = [
+            (
+                "write_symbol",
+                json!({ "symbol_id": "sym_a", "body": "fn a() { 1 }" }),
+            ),
+            (
+                "replace_in_symbol",
+                json!({ "symbol_id": "sym_a", "old": "{ 1 }", "new": "{ 2 }" }),
+            ),
+            (
+                "create_symbol",
+                json!({
+                    "symbol_id": "sym_c",
+                    "display_name": "c",
+                    "body": "fn c() {}",
+                    "container_id": "ctr_demo"
+                }),
+            ),
+        ];
+        for (tool, mut args) in calls {
+            args["tx_id"] = json!(tx);
+            if include_refs {
+                args["include_refs"] = json!(true);
+            }
+            let staged = call(&mut server, &mut store, tool, args);
+            assert!(staged.ok, "{tool}: {}", staged.result);
+            assert_eq!(staged.result.get("refs").is_some(), include_refs, "{tool}");
+            if include_refs {
+                assert!(
+                    staged.result["refs"].is_array(),
+                    "{tool}: {}",
+                    staged.result
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn apply_edits_preserves_same_file_siblings_and_returns_fresh_conflicts() {
+    let (mut server, mut store) = harness(0);
+    let base = call(&mut server, &mut store, "head", json!({})).result["commit_id"].clone();
+    let mut edit = |symbol: &str, body: &str| {
+        call(
+            &mut server,
+            &mut store,
+            "apply_edits",
+            json!({
+                "base_commit": base,
+                "ops": [{ "op": "write_symbol", "symbol_id": symbol, "body": body }],
+            }),
+        )
+    };
+    // Three interleaved writers start from the same revision. Only the stale overwrite fails.
+    let a = edit("sym_a", "fn a() { 1 }");
+    assert!(a.ok, "{}", a.result);
+    let b = edit("sym_b", "fn b() { 2 }");
+    assert!(b.ok, "{}", b.result);
+    let stale = edit("sym_a", "fn a() { 3 }");
+    assert!(!stale.ok, "{}", stale.result);
+    assert_eq!(stale.result["code"], "WriteConflict");
+    assert_eq!(stale.result["conflicting_symbols"], json!(["sym_a"]));
+    assert_eq!(stale.result["fresh_symbols"][0]["body"], "fn a() { 1 }");
+    assert_eq!(stale.result["tx_alive"], false);
+    assert_eq!(server.commit_engine().active_tx_count(), 0);
+    assert_eq!(
+        main_body(&mut server, &mut store, "sym_a").as_deref(),
+        Some("fn a() { 1 }")
+    );
+    assert_eq!(
+        main_body(&mut server, &mut store, "sym_b").as_deref(),
+        Some("fn b() { 2 }")
+    );
+}
+
+#[test]
+fn apply_edits_warned_version_is_still_stale_until_reread() {
+    let (mut server, mut store) = harness(0);
+    let read = call(
+        &mut server,
+        &mut store,
+        "read_symbol",
+        json!({ "symbol_id": "sym_a" }),
+    );
+    assert!(read.ok, "{}", read.result);
+    let advanced = server.handle(
+        &mut store,
+        &OpenAdapter,
+        &ToolRequest {
+            session_id: "other".into(),
+            tool: "apply_edits".into(),
+            params: json!({
+                "ops": [{ "op": "write_symbol", "symbol_id": "sym_a", "body": "fn a() { 1 }" }],
+            }),
+        },
+    );
+    assert!(advanced.ok, "{}", advanced.result);
+    let warn = call(&mut server, &mut store, "head", json!({}));
+    assert_eq!(warn.warnings.shown[0].symbol_id, "sym_a");
+    let args = json!({
+        "ops": [{ "op": "write_symbol", "symbol_id": "sym_a", "body": "fn a() { 2 }" }],
+    });
+    let stale = call(&mut server, &mut store, "apply_edits", args.clone());
+    assert!(!stale.ok, "{}", stale.result);
+    assert_eq!(stale.result["code"], "WriteConflict");
+    assert_eq!(stale.result["fresh_symbols"][0]["body"], "fn a() { 1 }");
+    let body = main_body(&mut server, &mut store, "sym_a");
+    assert_eq!(body.as_deref(), Some("fn a() { 1 }"));
+    let retry = call(&mut server, &mut store, "apply_edits", args);
+    assert!(retry.ok, "{}", retry.result);
+}
+
+#[test]
+fn apply_edits_detects_stale_contracts_without_rejecting_other_body_changes() {
+    let (mut server, mut store) = harness(0);
+    let read = call(
+        &mut server,
+        &mut store,
+        "read_symbol",
+        json!({ "symbol_id": "sym_b" }),
+    );
+    assert!(read.ok, "{}", read.result);
+    for (body, contract, code) in [
+        ("fn b() { 42 }", "fn b()", None),
+        ("fn b(x: i32) { x }", "fn b(x: i32)", Some("StaleRead")),
+    ] {
+        let changed = server.handle(
+            &mut store,
+            &OpenAdapter,
+            &ToolRequest {
+                session_id: "other".into(),
+                tool: "apply_edits".into(),
+                params: json!({
+                    "ops": [{ "op": "write_symbol", "symbol_id": "sym_b",
+                        "body": body, "contract_surface": contract }],
+                }),
+            },
+        );
+        assert!(changed.ok, "{}", changed.result);
+        let result = call(
+            &mut server,
+            &mut store,
+            "apply_edits",
+            json!({ "ops": [{ "op": "write_symbol", "symbol_id": "sym_a", "body": "fn a() { 1 }" }] }),
+        );
+        if let Some(code) = code {
+            assert!(!result.ok, "{}", result.result);
+            assert_eq!(result.result["code"], code);
+            assert_eq!(
+                result.result["fresh_symbols"][0]["contract"]["surface"],
+                contract
+            );
+        } else {
+            assert!(result.ok, "{}", result.result);
+        }
+    }
+}
+
+#[test]
+fn apply_edits_stage_errors_obey_keep_tx_on_error() {
+    for keep in [false, true] {
+        let (mut server, mut store) = harness(0);
+        let stage_error = call(
+            &mut server,
+            &mut store,
+            "apply_edits",
+            json!({
+                "keep_tx_on_error": keep,
+                "ops": [
+                    { "op": "write_symbol", "symbol_id": "sym_a", "body": "fn a() { 1 }" },
+                    { "op": "write_symbol", "symbol_id": "missing", "body": "fn missing() {}" },
+                ],
+            }),
+        );
+        assert!(!stage_error.ok, "{}", stage_error.result);
+        assert_eq!(stage_error.result["op_index"], 1);
+        assert_eq!(stage_error.result["tx_alive"], keep);
+        assert_eq!(stage_error.result.get("tx_id").is_some(), keep);
+        assert_eq!(server.commit_engine().active_tx_count(), usize::from(keep));
+        if keep {
+            let id = stage_error.result["tx_id"].as_u64().unwrap();
+            let staged = server.commit_engine().active_tx(id).unwrap();
+            assert_eq!(staged.staged_len(), 0);
+            assert!(call(&mut server, &mut store, "abort", json!({ "tx_id": id })).ok);
+        }
+        assert_eq!(
+            main_body(&mut server, &mut store, "sym_a").as_deref(),
+            Some("fn a() {}")
+        );
+    }
 }

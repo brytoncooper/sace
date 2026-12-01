@@ -257,12 +257,13 @@ impl McpServer {
     }
 
     /// `search_symbols` post-step: with `include_deps: true`, append the dependency hits (same
-    /// query, mode, limit and filters) after the repo hits and add a `deps` summary. Otherwise
+    /// queries, mode, limit and filters) after the repo hits and add a `deps` summary. Otherwise
     /// `result` is returned untouched.
     pub(crate) fn attach_dep_hits(
         &self,
         store: &dyn ObjectStore,
         params: &Value,
+        queries: &[&str],
         mut result: Value,
     ) -> Result<Value, String> {
         if !params
@@ -272,7 +273,7 @@ impl McpServer {
         {
             return Ok(result);
         }
-        let query = str_param(params, "query").unwrap_or_default();
+        let batch = params.get("queries").is_some();
         let mode_name = str_param(params, "mode").unwrap_or("exact");
         let mode = match mode_name {
             "semantic" => DepSearchMode::Semantic,
@@ -302,10 +303,28 @@ impl McpServer {
                 "match_count": 0,
             })),
             Some(idx) => {
-                let hits = idx
-                    .search(query, mode, &filter)
-                    .map_err(|e| e.to_string())?;
-                let summary = json!({
+                let mut seen = std::collections::BTreeSet::new();
+                let mut hits = Vec::new();
+                for query in queries {
+                    let found = idx
+                        .search(query, mode, &filter)
+                        .map_err(|e| e.to_string())?;
+                    if !batch {
+                        hits = found;
+                        break;
+                    }
+                    let remaining = filter.limit - hits.len();
+                    hits.extend(
+                        found
+                            .into_iter()
+                            .filter(|hit| seen.insert(hit.symbol.symbol_id.clone()))
+                            .take(remaining),
+                    );
+                    if hits.len() >= filter.limit {
+                        break;
+                    }
+                }
+                let mut summary = json!({
                     "available": true,
                     "read_only": true,
                     "lockfile_hash": idx.key().hash,
@@ -315,8 +334,19 @@ impl McpServer {
                     "symbol_count": idx.symbol_count().map_err(|e| e.to_string())?,
                     "match_count": hits.len(),
                 });
+                if batch && let Some(summary) = summary.as_object_mut() {
+                    summary.remove("cache_hit");
+                }
                 if let Some(Value::Array(matches)) = result.get_mut("matches") {
-                    matches.extend(hits.iter().map(dep_hit));
+                    matches.extend(hits.iter().map(|hit| {
+                        let mut value = dep_hit(hit);
+                        if batch && let Some(fields) = value.as_object_mut() {
+                            fields.retain(|key, value| {
+                                !(value.is_null() || key == "doc" && hit.symbol.doc.is_empty())
+                            });
+                        }
+                        value
+                    }));
                 }
                 Ok(summary)
             }

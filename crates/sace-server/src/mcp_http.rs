@@ -28,6 +28,7 @@ use crate::AppState;
 use crate::auth::{AgentClaims, Role};
 use crate::events::{BusMessage, RepoEvent};
 use crate::session_token::SessionSigner;
+use crate::telemetry::{self, MetricEvent, TelemetryLogger};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -221,23 +222,28 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
     /// Record one executed `tools/call` (`response` = its `ToolResponse`, if any) for metrics.
     fn record_tool(&self, _tool: &str, _response: Option<&Value>, _elapsed_ms: u64) {}
 
+    /// Optional local workflow log for completed MCP tool calls.
+    fn telemetry(&self) -> Option<&TelemetryLogger> {
+        None
+    }
+
     /// Interval between `notifications/progress` (or `: keepalive`) events while a streamed
     /// `tools/call` is still executing (default [`DEFAULT_PROGRESS_INTERVAL`]).
     fn progress_interval(&self) -> Duration {
         DEFAULT_PROGRESS_INTERVAL
     }
 
-    /// `tools/list` profile of requests without `?profile=` (default [`ToolProfile::Full`]).
+    /// `tools/list` profile of requests without `?profile=` (default [`ToolProfile::Core`]).
     fn tool_profile(&self) -> ToolProfile {
-        ToolProfile::Full
+        ToolProfile::default()
     }
 }
 
 /// Minimum role a tool needs. Read-only graph queries need `Read`; anything that stages, commits
-/// or moves refs, `run_tests` (one explicit command in an ephemeral sandbox projected from
-/// the agent's own tx or a ref) and the tx dry runs `diff_tx` / `preview_tx` (only ever on the
-/// caller's own open tx), needs `Commit`; tools touching the server's filesystem,
-/// arbitrary processes or GC (`export_git`, `sync_from_git`, `pull_from_git`, `slice_pr`,
+/// or moves refs, `export_pr` (using the registered repo root), and `run_tests` (in an ephemeral
+/// sandbox projected from the agent's own tx or a ref) need `Commit`. The tx dry runs `diff_tx`
+/// and `preview_tx` also need `Commit` and only accept the caller's own open tx. Tools accepting
+/// caller-supplied host paths, running arbitrary processes, or touching GC (`export_git`, `sync_from_git`, `pull_from_git`, `slice_pr`,
 /// `gc_sweep`, and every unknown tool) need `Admin`.
 ///
 /// `pull_from_git` vs `POST /v1/repos/{repo}/git/pull` (`sace-server git pull`): the MCP tool takes
@@ -253,12 +259,14 @@ pub fn required_role(tool: &str) -> Role {
         | "grep_graph"
         | "read_symbol"
         | "read_symbols"
+        | "read_neighborhood"
         | "read_dependency"
         | "read_container"
         | "callers"
         | "preview_merge"
         | "log_commits"
         | "commit_info"
+        | "diff_refs"
         | "find_impacted_tests"
         | "graph_health"
         | "list_unresolved"
@@ -271,6 +279,7 @@ pub fn required_role(tool: &str) -> Role {
         | "delete_symbol"
         | "rebase_tx"
         | "commit"
+        | "apply_edits"
         | "abort"
         | "merge_branches"
         | "create_branch"
@@ -284,7 +293,8 @@ pub fn required_role(tool: &str) -> Role {
         | "stage_batch"
         | "diff_tx"
         | "preview_tx"
-        | "run_tests" => Role::Commit,
+        | "run_tests"
+        | "export_pr" => Role::Commit,
         _ => Role::Admin,
     }
 }
@@ -863,6 +873,8 @@ struct CallCtx<E> {
     backend: Arc<dyn McpBackend>,
     table: Arc<SessionTable>,
     idempotency_key: Option<String>,
+    /// Raw JSON bytes for single calls. Batch members are measured individually.
+    single_request_bytes: Option<usize>,
     /// `tools/list` profile of this request (`?profile=`, else [`McpEnv::tool_profile`]).
     tool_profile: ToolProfile,
 }
@@ -959,6 +971,13 @@ async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
 fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, response: &Value) {
     let ok = response.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let result = response.get("result").cloned().unwrap_or(Value::Null);
+    if tool == "apply_edits"
+        && result["tx_alive"].as_bool() == Some(true)
+        && let Some(tx_id) = result["tx_id"].as_u64()
+    {
+        ctx.table
+            .record_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id, &ctx.session_id);
+    }
     if ok {
         match tool {
             "begin_tx" => {
@@ -974,7 +993,7 @@ fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, respon
             }
             _ => {}
         }
-        if matches!(tool, "commit" | "merge_branches")
+        if matches!(tool, "commit" | "apply_edits" | "merge_branches")
             && let Some(commit_id) = result.get("commit_id").and_then(Value::as_str)
         {
             let changed: Vec<String> = result
@@ -1040,6 +1059,7 @@ struct PreparedCall {
     /// The JSON-RPC message the backend executes.
     msg: Value,
     started_ms: u64,
+    metric: Option<MetricEvent>,
 }
 
 /// Drop the claim on `scope` (no reply was produced: a retry must execute).
@@ -1163,7 +1183,7 @@ fn prepare_tool_call<E: McpEnv>(
             ),
         ));
     }
-    if tool == "begin_tx" {
+    if matches!(tool, "begin_tx" | "apply_edits") {
         // Never let a client author commits as someone else.
         args.insert(
             "agent_id".to_string(),
@@ -1289,7 +1309,54 @@ fn prepare_tool_call<E: McpEnv>(
         scope,
         msg,
         started_ms: ctx.env.now_ms(),
+        metric: None,
     })
+}
+
+fn prepare_measured_call<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    msg: &Value,
+) -> Result<PreparedCall, Dispatch> {
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let params = &msg["params"];
+    let metric = ctx.env.telemetry().map(|_| {
+        MetricEvent::start(
+            ctx.env.now_ms(),
+            &ctx.repo_id,
+            &ctx.session_id,
+            &ctx.claims.agent_id,
+            params,
+            ctx.single_request_bytes
+                .unwrap_or_else(|| telemetry::json_bytes(msg)),
+        )
+    });
+    match prepare_tool_call(ctx, id, params) {
+        Ok(mut call) => {
+            call.metric = metric;
+            Ok(call)
+        }
+        Err(answer) => {
+            if let (Some(metric), Dispatch::Reply(reply) | Dispatch::Refused(_, reply)) =
+                (metric, &answer)
+            {
+                record_telemetry(ctx, Some(metric), reply, tool_response(reply).as_ref());
+            }
+            Err(answer)
+        }
+    }
+}
+
+fn record_telemetry<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    event: Option<MetricEvent>,
+    reply: &Value,
+    response: Option<&Value>,
+) {
+    if let Some(event) = event
+        && let Some(logger) = ctx.env.telemetry()
+    {
+        logger.record(event.finish(reply, response, ctx.env.now_ms()));
+    }
 }
 
 /// Settle an executed `tools/call` (`reply` = `None` when the backend task failed): metrics,
@@ -1306,16 +1373,19 @@ fn finish_tool_call<E: McpEnv>(
         scope,
         msg,
         started_ms,
+        metric,
     } = call;
     let Some(reply) = reply else {
         if let Some(scope) = &scope {
             abandon_idempotent(ctx, scope, &fingerprint);
         }
-        return Dispatch::Reply(rpc_error(
+        let reply = rpc_error(
             msg.get("id").cloned().unwrap_or(Value::Null),
             rpc_code::INTERNAL_ERROR,
             format!("tool `{tool}` failed to execute"),
-        ));
+        );
+        record_telemetry(ctx, metric, &reply, None);
+        return Dispatch::Reply(reply);
     };
     let elapsed_ms = ctx.env.now_ms().saturating_sub(started_ms);
     let response = tool_response(&reply);
@@ -1323,6 +1393,7 @@ fn finish_tool_call<E: McpEnv>(
     if let Some(response) = &response {
         after_tool_call(ctx, &tool, &args, response);
     }
+    record_telemetry(ctx, metric, &reply, response.as_ref());
     let refused = reply
         .get("error")
         .and_then(|e| e.get("code"))
@@ -1353,8 +1424,8 @@ fn finish_tool_call<E: McpEnv>(
 }
 
 /// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
-async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Dispatch {
-    let call = match prepare_tool_call(ctx, id, params) {
+async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
+    let call = match prepare_measured_call(ctx, msg) {
         Ok(call) => call,
         Err(answer) => return answer,
     };
@@ -1392,15 +1463,14 @@ async fn dispatch<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
     let Some(id) = id else {
         return Dispatch::NoReply;
     };
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
-        "initialize" => Dispatch::Reply(initialize(ctx, id, &params).await),
+        "initialize" => Dispatch::Reply(initialize(ctx, id, &msg["params"]).await),
         "ping" => Dispatch::Reply(rpc_result(id, json!({}))),
         "tools/list" => Dispatch::Reply(rpc_result(
             id,
             json!({ "tools": tools_for(ctx.claims.role, ctx.tool_profile) }),
         )),
-        "tools/call" => call_tool(ctx, id, &params).await,
+        "tools/call" => call_tool(ctx, msg).await,
         other => Dispatch::Reply(rpc_error(
             id,
             rpc_code::METHOD_NOT_FOUND,
@@ -1503,6 +1573,7 @@ async fn post_mcp<E: McpEnv>(
         backend,
         table,
         idempotency_key,
+        single_request_bytes: (!batched).then_some(body.len()),
         tool_profile,
     };
     if !batched
@@ -1630,9 +1701,7 @@ fn stream_tool_call<E: McpEnv>(
     mode: StreamMode,
     format: ReplyFormat,
 ) -> Response {
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-    let call = match prepare_tool_call(&ctx, id, &params) {
+    let call = match prepare_measured_call(&ctx, msg) {
         Ok(call) => call,
         Err(answer) => return dispatch_response(format, false, vec![answer], &ctx.session_id),
     };
@@ -1830,6 +1899,10 @@ impl McpEnv for AppState {
 
     fn tool_profile(&self) -> ToolProfile {
         self.config.tool_profile
+    }
+
+    fn telemetry(&self) -> Option<&TelemetryLogger> {
+        self.telemetry.as_deref()
     }
 
     fn record_tool(&self, tool: &str, response: Option<&Value>, elapsed_ms: u64) {
@@ -2238,19 +2311,19 @@ mod tests {
                 query,
             )
         };
-        let full = tool_names(&send(&app, list_at("")).await);
+        let full = tool_names(&send(&app, list_at("?profile=full")).await);
         assert!(full.contains("write_symbol") && full.contains("merge_branches"));
-        assert_eq!(
-            tool_names(&send(&app, list_at("?profile=full")).await),
-            full
-        );
+        let default = tool_names(&send(&app, list_at("")).await);
+        assert!(!default.contains("write_symbol") && !default.contains("merge_branches"));
         // t-alice is Commit: no core tool needs Admin, so she sees exactly the core allowlist.
         let core = tool_names(&send(&app, list_at("?x=1&profile=core")).await);
         let expected: BTreeSet<String> = sace_mcp::tool_profiles::CORE_PROFILE_TOOLS
             .iter()
             .map(ToString::to_string)
             .collect();
+        assert!(core.contains("export_pr"));
         assert_eq!(core, expected);
+        assert_eq!(default, core);
         let bad = send(&app, list_at("?profile=tiny")).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text);
         // `head` is hidden by core, yet still callable: only the role gates tools/call.
@@ -2300,7 +2373,12 @@ mod tests {
         assert!(begin["inputSchema"]["properties"]["lease_ms"].is_object());
         // A profile never changes what a role may call.
         assert_eq!(super::required_role("gc_sweep"), Role::Admin);
-        for (profile, budget) in [(ToolProfile::Full, 24_700), (ToolProfile::Core, 10_700)] {
+        // Wave 1 adds apply_edits, read_neighborhood, diff_refs and export_pr.
+        for (profile, budget) in [
+            (ToolProfile::Full, 27_600),
+            (ToolProfile::Core, 13_150),
+            (ToolProfile::Graph, 7_850),
+        ] {
             let bytes = json!({ "tools": super::tools_for(Role::Admin, profile) })
                 .to_string()
                 .len();
@@ -2345,13 +2423,24 @@ mod tests {
         assert_eq!(pong.json()["result"], json!({}));
 
         let read_tools = tool_names(&rpc(&app, "t-reader", &reader, "tools/list", json!({})).await);
-        assert!(read_tools.contains("head") && read_tools.contains("read_symbol"));
+        assert!(read_tools.contains("read_symbols") && read_tools.contains("read_symbol"));
         assert!(!read_tools.contains("begin_tx") && !read_tools.contains("export_git"));
         assert!(!read_tools.contains("run_tests"), "Read must not run tests");
         let commit_tools = tool_names(&rpc(&app, "t-alice", &alice, "tools/list", json!({})).await);
         assert!(commit_tools.contains("begin_tx") && commit_tools.contains("commit"));
         assert!(commit_tools.contains("run_tests") && !commit_tools.contains("gc_sweep"));
         assert_eq!(super::required_role("run_tests"), Role::Commit);
+        assert_eq!(super::required_role("export_pr"), Role::Commit);
+        assert!(!read_tools.contains("export_pr"));
+
+        let request = json!({ "dry_run": true });
+        let refused = call(&app, "t-reader", &reader, "export_pr", request.clone()).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        let missing_root = call(&app, "t-alice", &alice, "export_pr", request).await;
+        assert_eq!(
+            missing_root.tool()["result"]["error"],
+            "export_pr requires a configured repo root"
+        );
         for admin_only in ["export_git", "sync_from_git", "pull_from_git", "gc_sweep"] {
             assert_eq!(
                 super::required_role(admin_only),

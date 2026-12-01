@@ -8,6 +8,8 @@ pub use tool_profiles::ToolProfile;
 pub mod branches;
 pub mod graph_audit;
 mod move_containers;
+
+mod read_neighborhood;
 mod read_symbols;
 mod response_budget;
 pub mod runtime_trace;
@@ -15,6 +17,8 @@ pub mod stage_batch;
 pub mod test_runner;
 pub mod token_budget;
 pub mod tool_profiles;
+
+mod diff_refs;
 pub mod tx_diff;
 pub mod tx_preview;
 
@@ -68,7 +72,7 @@ const RESOLUTIONS_PARAM_DESC: &str = "symbol_id -> resolved body for SymbolConfl
 #[derive(Debug)]
 pub struct McpServer {
     commit_engine: CommitEngine,
-    sessions: BTreeMap<String, WarningCursor>,
+    sessions: BTreeMap<String, apply_edits::SessionCursor>,
     max_warnings: usize,
     max_sessions: usize,
     /// Source repository on disk: scaffolding (manifests, configs, `node_modules`, ...) for
@@ -199,7 +203,7 @@ impl McpServer {
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
-            tool_profile: ToolProfile::Full,
+            tool_profile: ToolProfile::default(),
         }
     }
 
@@ -605,7 +609,7 @@ impl McpServer {
         }))
     }
 
-    fn session_cursor(&mut self, session_id: &str) -> &mut WarningCursor {
+    fn session_cursor(&mut self, session_id: &str) -> &mut apply_edits::SessionCursor {
         if !self.sessions.contains_key(session_id)
             && self.sessions.len() >= self.max_sessions
             && let Some(oldest) = self.sessions.keys().next().cloned()
@@ -615,7 +619,7 @@ impl McpServer {
         let max_w = self.max_warnings;
         self.sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| WarningCursor::new(max_w))
+            .or_insert_with(|| apply_edits::SessionCursor::new(max_w))
     }
 
     /// Snapshot of `ref_or_commit`: a ref name (`main`) OR a pinned SACE commit id, so every
@@ -764,6 +768,236 @@ impl McpServer {
             o.insert("score".into(), json!(score));
         }
         hit
+    }
+
+    fn ranked_search(
+        store: &dyn ObjectStore,
+        snap_id: &str,
+        q: &str,
+        mode: &str,
+        filter: &SearchFilter,
+    ) -> Result<Vec<(SymbolVersion, Option<f64>)>, String> {
+        let ranked = match mode {
+            "exact" => store
+                .search_symbols_filtered_in_snapshot(snap_id, q, filter)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|sv| (sv, None))
+                .collect(),
+            "semantic" => store
+                .search_symbols_bm25_in_snapshot(snap_id, q, filter)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|h| (h.symbol, Some(h.score)))
+                .collect(),
+            "hybrid" => {
+                // The exact half hides `__stmt_N` pseudo-symbols too, unless asked.
+                let hide_stmt = !sace_engine::search::query_wants_stmt_symbols(q);
+                let exact: Vec<SymbolVersion> = store
+                    .search_symbols_filtered_in_snapshot(snap_id, q, filter)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .filter(|sv| !(hide_stmt && sace_engine::search::is_stmt_pseudo_symbol(sv)))
+                    .collect();
+                let semantic = store
+                    .search_symbols_bm25_in_snapshot(snap_id, q, filter)
+                    .map_err(|e| e.to_string())?;
+                let mut pool: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
+                let exact_ids: Vec<SymbolId> =
+                    exact.iter().map(|sv| sv.symbol_id.clone()).collect();
+                let sem_ids: Vec<SymbolId> = semantic
+                    .iter()
+                    .map(|h| h.symbol.symbol_id.clone())
+                    .collect();
+                pool.extend(exact.into_iter().map(|sv| (sv.symbol_id.clone(), sv)));
+                pool.extend(
+                    semantic
+                        .into_iter()
+                        .map(|h| (h.symbol.symbol_id.clone(), h.symbol)),
+                );
+                reciprocal_rank_fusion(&[exact_ids, sem_ids])
+                    .into_iter()
+                    .take(filter.limit)
+                    .filter_map(|(id, score)| pool.remove(&id).map(|sv| (sv, Some(score))))
+                    .collect()
+            }
+            other => {
+                return Err(format!(
+                    "unknown search mode `{other}` (expected exact | semantic | hybrid)"
+                ));
+            }
+        };
+        Ok(ranked)
+    }
+
+    fn search_symbols_at(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        ref_name: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let batch = batch_strings(params, "queries")?;
+        let is_batch = batch.is_some();
+        if is_batch && params.get("query").is_some() {
+            return Err("`query` and `queries` are mutually exclusive".into());
+        }
+        let queries = batch.unwrap_or_else(|| vec![str_param(params, "query").unwrap_or_default()]);
+        let mode = str_param(params, "mode").unwrap_or("exact");
+        let default_limit = if mode == "exact" { 200 } else { 20 };
+        let filter = SearchFilter {
+            path_prefix: str_param(params, "path_prefix").map(str::to_owned),
+            kind: str_param(params, "kind").map(str::to_owned),
+            limit: params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(default_limit, usize_param),
+        };
+
+        let snap_id = Self::head_snapshot_id(store, ref_name)?;
+        let mut seen = BTreeSet::new();
+        let mut ranked = Vec::new();
+        for query in &queries {
+            let candidates = Self::ranked_search(store, &snap_id, query, mode, &filter)?;
+            if !is_batch {
+                ranked = candidates;
+                break;
+            }
+            let new_hits = candidates
+                .into_iter()
+                .filter(|(sv, _)| seen.insert(sv.symbol_id.clone()))
+                .take(filter.limit - ranked.len());
+            ranked.extend(new_hits);
+            if ranked.len() >= filter.limit {
+                break;
+            }
+        }
+
+        let refs: Vec<&SymbolVersion> = ranked.iter().map(|(sv, _)| sv).collect();
+        let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
+        let hits: Vec<Value> = ranked
+            .iter()
+            .map(|(sv, score)| {
+                let mut hit = Self::search_hit(sv, locs.get(&sv.symbol_id), *score);
+                if is_batch && let Some(hit) = hit.as_object_mut() {
+                    hit.retain(|key, value| {
+                        !(value.is_null() || key == "doc" && sv.doc.is_empty())
+                    });
+                    if hit.contains_key("path") {
+                        hit.remove("container_id");
+                    }
+                }
+                hit
+            })
+            .collect();
+        self.attach_dep_hits(
+            store,
+            params,
+            &queries,
+            json!({ "mode": mode, "matches": hits }),
+        )
+    }
+
+    /// Share target selection and per-target errors between snapshot and staged reads.
+    pub(crate) fn read_container_targets(
+        params: &Value,
+        mut read: impl FnMut(&Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let paths = batch_strings(params, "paths")?;
+        let ids = batch_strings(params, "container_ids")?;
+        let (key, targets) = match (paths, ids) {
+            (None, None) => return read(params),
+            (Some(paths), None) => ("path", paths),
+            (None, Some(ids)) => ("container_id", ids),
+            (Some(_), Some(_)) => {
+                return Err("`paths` and `container_ids` are mutually exclusive".into());
+            }
+        };
+        if params.get("path").is_some() || params.get("container_id").is_some() {
+            return Err("use either a single container target or a batch of targets".into());
+        }
+        let mut containers = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut args = serde_json::Map::new();
+            args.insert(key.into(), json!(target));
+            if let Some(bodies) = params.get("bodies") {
+                args.insert("bodies".into(), bodies.clone());
+            }
+            let entry = read(&Value::Object(args))
+                .unwrap_or_else(|error| json!({ (key): target, "error": error }));
+            containers.push(entry);
+        }
+        Ok(json!({ "containers": containers }))
+    }
+
+    fn read_container_at_snapshot(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        snap_id: &str,
+        params: &Value,
+        returned_reads: &mut BTreeSet<SymbolId>,
+    ) -> Result<Value, String> {
+        let bodies = params
+            .get("bodies")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ctr_id = match (str_param(params, "container_id"), str_param(params, "path")) {
+            (Some(cid), _) => cid.to_string(),
+            (None, Some(path)) => store
+                .find_container_by_path_in_snapshot(snap_id, path.trim_start_matches("./"))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no container owns path `{path}`"))?,
+            (None, None) => return Err("container_id (or path) is required".into()),
+        };
+        let ctr = Self::containers_of(store, snap_id, [ctr_id.clone()])?
+            .remove(&ctr_id)
+            .ok_or_else(|| format!("container not found: {ctr_id}"))?;
+        if bodies {
+            let mut seeds = BTreeSet::new();
+            seeds.insert(ctr_id.clone());
+            let slice = store
+                .get_closure_snapshot(snap_id, &seeds)
+                .map_err(|e| e.to_string())?;
+            let proj = sace_engine::MemberIndex::new(&slice).project(adapter, &ctr_id)?;
+            for (sid, sv) in slice.live_symbols() {
+                if sv.container_id == ctr_id {
+                    returned_reads.insert(sid.clone());
+                }
+            }
+            let mut out = to_json(proj)?;
+            if let Value::Object(o) = &mut out {
+                o.insert("container_id".into(), json!(ctr_id));
+                o.insert("path".into(), json!(ctr.path_meta));
+                o.insert("language".into(), json!(ctr.language));
+                o.insert("external_imports".into(), json!(ctr.external_imports));
+            }
+            Ok(out)
+        } else {
+            let mut members = store
+                .container_members_in_snapshot(snap_id, &ctr_id)
+                .map_err(|e| e.to_string())?;
+            members.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
+            let outline: Vec<Value> = members
+                .into_iter()
+                .map(|sv| {
+                    returned_reads.insert(sv.symbol_id.clone());
+                    json!({
+                        "symbol_id": sv.symbol_id,
+                        "name": sv.display_name,
+                        "namespace": sv.namespace,
+                        "kind": sv.kind,
+                        "contract": sv.contract.surface,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "container_id": ctr_id,
+                "path": ctr.path_meta,
+                "language": ctr.language,
+                "external_imports": ctr.external_imports,
+                "outline": outline,
+            }))
+        }
     }
 
     /// The exact edge kinds by which `caller` depends on `target` (`ChildOf` for `parent_id`).
@@ -960,16 +1194,24 @@ impl McpServer {
         Ok(info)
     }
 
-    /// `write_symbol` / `replace_in_symbol` reply: advisory diagnostics plus the re-extracted
-    /// `refs` and `contract` that were actually staged.
-    fn staged_result(engine: &CommitEngine, tx_id: u64, sid: &str, diags: &[Diagnostic]) -> Value {
+    /// Receipt for a staged symbol. Raw dependency edges are opt-in.
+    fn staged_result(
+        engine: &CommitEngine,
+        tx_id: u64,
+        sid: &str,
+        diags: &[Diagnostic],
+        include_refs: bool,
+    ) -> Value {
         let staged = engine.active_tx(tx_id).and_then(|tx| tx.writes.get(sid));
-        json!({
+        let mut receipt = json!({
             "staged": true,
             "advisory_diagnostics": diags,
-            "refs": staged.map_or(Value::Null, |sv| json!(sv.refs)),
             "contract": staged.map_or(Value::Null, |sv| json!(sv.contract.surface)),
-        })
+        });
+        if include_refs {
+            receipt["refs"] = staged.map_or(Value::Null, |sv| json!(sv.refs));
+        }
+        receipt
     }
 
     /// Standard MCP JSON-RPC 2.0 protocol envelope handler (`initialize`, `tools/list`, `tools/call`).
@@ -1058,14 +1300,14 @@ impl McpServer {
         let mut tools = json!([
             { "name": "head", "description": "commit_id + snapshot_id of a ref or commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "list_containers", "description": "List containers (files / modules). compact=true: \"path (container_id, N)\" strings; paths_only=true: paths only", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "compact": { "type": "boolean" }, "paths_only": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "search_symbols", "description": "Search live symbols. mode: exact (default; case-insensitive name substring) | semantic (offline BM25 over split identifiers, paths, contracts, docs: \"scale ticket\") | hybrid (both, RRF-fused). Hits carry path, member_index, ~source_line, doc, score", "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Default 200 exact, 20 semantic / hybrid" }, "path_prefix": { "type": "string", "description": "Container path prefix" }, "kind": { "type": "string", "description": "function, class, struct, ..." }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "grep_graph", "description": "Substring search over symbol bodies; hits carry container_id, path, source_line, per-line file_line (approx.)", "inputSchema": { "type": "object", "required": ["pattern"], "properties": { "pattern": { "type": "string" }, "path_prefix": { "type": "string", "description": "Container path prefix" }, "limit": { "type": "integer" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "search_symbols", "description": "Search live symbols by exact name substring, semantic BM25, or hybrid. Batch queries deduplicate by symbol id in query order", "inputSchema": { "type": "object", "oneOf": [{ "required": ["query"] }, { "required": ["queries"] }], "properties": { "query": { "type": "string" }, "queries": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Total unique hits; default 200 exact, 20 semantic / hybrid" }, "path_prefix": { "type": "string" }, "kind": { "type": "string" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "grep_graph", "description": "Substring search over symbol bodies. Batch patterns return groups of hits and shared symbol metadata", "inputSchema": { "type": "object", "oneOf": [{ "required": ["pattern"] }, { "required": ["patterns"] }], "properties": { "pattern": { "type": "string" }, "patterns": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "path_prefix": { "type": "string" }, "limit": { "type": "integer", "description": "Total hits; default 100 for a single pattern" }, "max_matches_per_pattern": { "type": "integer", "description": "Batch hits per pattern; default 100" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_symbol", "description": "Read one symbol: body, contract, path, source_line. Opt in only as needed: include_outline (siblings), include_deps (1-hop dependency_contracts), include_imports (container_imports), include_metadata (hashes, refs). read_symbols batches", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (base + staged); exclusive with ref. Adds staged / container_staged" }, "symbol_id": { "type": "string" }, "include_outline": { "type": "boolean" }, "include_deps": { "type": "boolean" }, "include_imports": { "type": "boolean" }, "include_metadata": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "read_container", "description": "Container outline (default) or projected source (bodies=true), with path and external_imports", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx's STAGED container (not found if deleted in it); exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "read_container", "description": "Container outlines or projected source (bodies=true). Batch paths or container_ids return a containers array in target order", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx; exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string" }, "container_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "paths": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "callers", "description": "Live dependents of a symbol over resolved edges: path, source_line, edge_kinds, hop, via, call_path, call_site. coverage.status: static_complete | partial_dynamic (dynamic dispatch unobservable) | incomplete (an unresolved edge names the target) | unknown", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (base + staged); exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive hops (default 1, max 5)" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "begin_tx", "description": "Start an MVCC tx pinned to a ref's HEAD (not a commit id). Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "agent_id": { "type": "string", "description": "Commit author for this tx" } } } },
-            { "name": "write_symbol", "description": "Stage a new body for one symbol; refs + contract re-extracted (contract_surface overrides). Returns advisory diagnostics", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "body"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "body": { "type": "string" }, "contract_surface": { "type": "string" } } } },
-            { "name": "replace_in_symbol", "description": "Exact, unique string replacement in one symbol's body; refs + contract re-extracted", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "old", "new"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } },
+            { "name": "begin_tx", "description": "Start an MVCC tx pinned to a ref's HEAD (not a commit id). Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" } } } },
+            { "name": "write_symbol", "description": "Stage a new body for one symbol; refs + contract re-extracted (contract_surface overrides). Returns advisory diagnostics", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "body": { "type": "string" }, "contract_surface": { "type": "string" } } } },
+            { "name": "replace_in_symbol", "description": "Exact, unique string replacement in one symbol's body; refs + contract re-extracted", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "old", "new"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } },
             { "name": "rename_symbol", "description": "All-or-nothing rename staged in tx_id. update_references=true (default) also rewrites the identifier in its body, every live caller body and their import lines (not comments / strings); false = metadata only (body_hash unchanged)", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "new_name"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "new_name": { "type": "string" }, "update_references": { "type": "boolean" } } } },
             { "name": "move_symbol", "description": "Move a symbol to another container (body_hash unchanged)", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "container_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "container_id": { "type": "string" } } } },
             { "name": "delete_symbol", "description": "Stage a symbol tombstone", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" } } } },
@@ -1081,7 +1323,7 @@ impl McpServer {
             { "name": "create_container", "description": "Stage a new container (file / module) at a safe relative path; a concurrent create of the same path / id fails (ContainerConflict)", "inputSchema": { "type": "object", "required": ["tx_id", "path"], "properties": { "tx_id": { "type": "integer" }, "path": { "type": "string", "description": "Relative; no absolute path, `..` or NUL" }, "language": { "type": "string", "description": "Default: the adapter's language" }, "kind": { "type": "string", "description": "Default module" }, "ordering_sensitive": { "type": "boolean" }, "external_imports": { "type": "array", "items": { "type": "string" }, "description": "Verbatim header lines, projected first" }, "container_id": { "type": "string", "description": "Default ctr_<path slug>" } } } },
             { "name": "delete_container", "description": "Stage a container (file) deletion: ContainerNotEmpty while live symbols remain, unless cascade_symbols=true (tombstones them; advisory diagnostics for their callers)", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "cascade_symbols": { "type": "boolean" } } } },
             { "name": "update_container_imports", "description": "Edit a container's import / header lines. Prefer add / remove (remove applied first); external_imports replaces the whole list, and [] on a non-empty list needs confirm_clear=true. Revalidates every live member", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "add": { "type": "array", "items": { "type": "string" }, "description": "Kept if already present" }, "remove": { "type": "array", "items": { "type": "string" } }, "external_imports": { "type": "array", "items": { "type": "string" } }, "confirm_clear": { "type": "boolean" } } } },
-            { "name": "create_symbol", "description": "Stage a new declaration in a live container (kind / namespace / display_name / visibility default from the adapter; refs + contract extracted; ScopeCollision on a same-scope create). Appended unless before_symbol_id / after_symbol_id (exclusive) names a live sibling, else InvalidPlacement", "inputSchema": { "type": "object", "required": ["tx_id", "body"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "body": { "type": "string" }, "display_name": { "type": "string" }, "kind": { "type": "string" }, "namespace": { "type": "string" }, "visibility": { "type": "string" }, "symbol_id": { "type": "string" }, "contract_surface": { "type": "string" }, "before_symbol_id": { "type": "string" }, "after_symbol_id": { "type": "string" } } } },
+            { "name": "create_symbol", "description": "Stage a new declaration in a live container (kind / namespace / display_name / visibility default from the adapter; refs + contract extracted; ScopeCollision on a same-scope create). Appended unless before_symbol_id / after_symbol_id (exclusive) names a live sibling, else InvalidPlacement", "inputSchema": { "type": "object", "required": ["tx_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "body": { "type": "string" }, "display_name": { "type": "string" }, "kind": { "type": "string" }, "namespace": { "type": "string" }, "visibility": { "type": "string" }, "symbol_id": { "type": "string" }, "contract_surface": { "type": "string" }, "before_symbol_id": { "type": "string" }, "after_symbol_id": { "type": "string" } } } },
             { "name": "run_tests", "description": "Run a test command (command + args, no shell) in an isolated scratch workspace projected from YOUR open tx (tx_id) or a ref / commit; repo_root is never mutated, host SACE_* / credential envs scrubbed. projection: auto (default; full <=2048 containers, else delta) | full | delta. timeout_ms 1000..300000 (default 60000; SACE_RUN_TESTS_DEFAULT/MAX_TIMEOUT_MS) kills process group; max_output_bytes 1024..262144 (default 65536)", "inputSchema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string", "description": "Executable, e.g. cargo, node, python3" }, "args": { "type": "array", "items": { "type": "string" } }, "tx_id": { "type": "integer" }, "ref": { "type": "string", "description": "Ref / commit when no tx_id (default main)" }, "projection": { "type": "string", "enum": ["auto", "full", "delta"] }, "timeout_ms": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "impacted_only": { "type": "boolean", "description": "With tx_id: run only the tests find_impacted_tests selects (cargo test, pytest, node --test, phpunit, vitest, nx, xcodebuild, gradle filters); falls back to the full command, see impact_note. Default false" } } } }
         ]);
         // Commit-history tools: a second literal (one `json!` this size hits the macro
@@ -1096,6 +1338,7 @@ impl McpServer {
         if let (Value::Array(all), Value::Array(more)) = (&mut tools, Self::move_tool_schemas()) {
             all.extend(more);
             all.push(Self::impact_tool_schema());
+            all.push(Self::diff_refs_tool_schema());
             all.push(Self::diff_tx_tool_schema());
             all.push(Self::preview_tx_tool_schema());
         }
@@ -1107,8 +1350,31 @@ impl McpServer {
         // All-or-nothing multi-op staging (`stage_batch.rs`, issue #40) & batch read (#71).
         if let Value::Array(all) = &mut tools {
             all.push(read_symbols::read_symbols_tool_schema());
+            all.push(read_neighborhood::read_neighborhood_tool_schema());
             all.push(Self::stage_batch_tool_schema());
+            all.push(Self::apply_edits_schema());
             all.push(Self::pull_from_git_tool_schema());
+            all.push(json!({
+                "name": "export_pr",
+                "description": "Export commits as one PR or a stack against origin/main",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "commits": { "type": "array", "items": { "type": "string" } },
+                        "agent": { "type": "string" },
+                        "stack": { "type": "boolean" },
+                        "groups": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                        "branch_prefix": { "type": "string" },
+                        "title": { "type": "string" },
+                        "draft": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" },
+                        "push": { "type": "boolean" },
+                        "open_pr": { "type": "boolean" }
+                    }
+                }
+            }));
         }
         // Graph completeness audit + `run_tests(record_runtime_edges)` (`graph_audit.rs`, #39).
         Self::extend_graph_audit_schemas(&mut tools);
@@ -1126,6 +1392,10 @@ impl McpServer {
         if req.tool == "stage_batch" {
             return self.stage_batch(store, adapter, req);
         }
+        if req.tool == "apply_edits" {
+            return self.apply_edits(store, adapter, req);
+        }
+        let include_refs = req.params.get("include_refs").and_then(Value::as_bool) == Some(true);
         let mut returned_reads: BTreeSet<SymbolId> = BTreeSet::new();
         // Extra structured fields merged into an error `result` (e.g. commit diagnostics).
         let mut failure_detail: Option<Value> = None;
@@ -1134,6 +1404,33 @@ impl McpServer {
             .get("ref")
             .and_then(Value::as_str)
             .unwrap_or("main");
+
+        let warning_ref = ref_name;
+        // Keep the read and its observation on the same immutable snapshot, including
+        // when HTTP runs the read over pooled connections while another tx advances HEAD.
+        let observed = if matches!(
+            req.tool.as_str(),
+            "read_symbol" | "read_symbols" | "read_neighborhood" | "read_container" | "callers"
+        ) {
+            if let Some(tx_id) = req.params.get("tx_id").and_then(Value::as_u64) {
+                self.commit_engine.active_tx(tx_id).map(|tx| {
+                    (
+                        tx.target_ref.clone(),
+                        tx.base_commit.clone(),
+                        tx.base_snapshot_id.clone(),
+                    )
+                })
+            } else {
+                Self::resolve_commit(store, ref_name)
+                    .ok()
+                    .map(|c| (ref_name.to_string(), c.commit_id, c.snapshot_id))
+            }
+        } else {
+            None
+        };
+        let ref_name = observed
+            .as_ref()
+            .map_or(ref_name, |(_, commit, _)| commit.as_str());
 
         let outcome: Result<Value, String> = match req.tool.as_str() {
             "head" => Self::resolve_commit(store, ref_name).map(|c| {
@@ -1200,89 +1497,7 @@ impl McpServer {
                 }
             }),
 
-            "search_symbols" => {
-                let q = str_param(&req.params, "query").unwrap_or_default();
-                let mode = str_param(&req.params, "mode").unwrap_or("exact");
-                let default_limit = if mode == "exact" { 200 } else { 20 };
-                let filter = SearchFilter {
-                    path_prefix: str_param(&req.params, "path_prefix").map(ToString::to_string),
-                    kind: str_param(&req.params, "kind").map(ToString::to_string),
-                    limit: usize_param(
-                        req.params
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(default_limit),
-                    ),
-                };
-                Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
-                    // (symbol, score) in final rank order.
-                    let ranked: Vec<(SymbolVersion, Option<f64>)> = match mode {
-                        "exact" => store
-                            .search_symbols_filtered_in_snapshot(&snap_id, q, &filter)
-                            .map_err(|e| e.to_string())?
-                            .into_iter()
-                            .map(|sv| (sv, None))
-                            .collect(),
-                        "semantic" => store
-                            .search_symbols_bm25_in_snapshot(&snap_id, q, &filter)
-                            .map_err(|e| e.to_string())?
-                            .into_iter()
-                            .map(|h| (h.symbol, Some(h.score)))
-                            .collect(),
-                        "hybrid" => {
-                            // The exact half hides `__stmt_N` pseudo-symbols too, unless asked.
-                            let hide_stmt = !sace_engine::search::query_wants_stmt_symbols(q);
-                            let exact: Vec<SymbolVersion> = store
-                                .search_symbols_filtered_in_snapshot(&snap_id, q, &filter)
-                                .map_err(|e| e.to_string())?
-                                .into_iter()
-                                .filter(|sv| {
-                                    !(hide_stmt && sace_engine::search::is_stmt_pseudo_symbol(sv))
-                                })
-                                .collect();
-                            let semantic = store
-                                .search_symbols_bm25_in_snapshot(&snap_id, q, &filter)
-                                .map_err(|e| e.to_string())?;
-                            let mut pool: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
-                            let exact_ids: Vec<SymbolId> =
-                                exact.iter().map(|sv| sv.symbol_id.clone()).collect();
-                            let sem_ids: Vec<SymbolId> = semantic
-                                .iter()
-                                .map(|h| h.symbol.symbol_id.clone())
-                                .collect();
-                            pool.extend(exact.into_iter().map(|sv| (sv.symbol_id.clone(), sv)));
-                            pool.extend(
-                                semantic
-                                    .into_iter()
-                                    .map(|h| (h.symbol.symbol_id.clone(), h.symbol)),
-                            );
-                            reciprocal_rank_fusion(&[exact_ids, sem_ids])
-                                .into_iter()
-                                .take(filter.limit)
-                                .filter_map(|(id, score)| {
-                                    pool.remove(&id).map(|sv| (sv, Some(score)))
-                                })
-                                .collect()
-                        }
-                        other => {
-                            return Err(format!(
-                                "unknown search mode `{other}` (expected exact | semantic | hybrid)"
-                            ));
-                        }
-                    };
-                    let refs: Vec<&SymbolVersion> = ranked.iter().map(|(sv, _)| sv).collect();
-                    let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
-                    let hits: Vec<Value> = ranked
-                        .iter()
-                        .map(|(sv, score)| Self::search_hit(sv, locs.get(&sv.symbol_id), *score))
-                        .collect();
-                    self.attach_dep_hits(
-                        &*store,
-                        &req.params,
-                        json!({ "mode": mode, "matches": hits }),
-                    )
-                })
-            }
+            "search_symbols" => self.search_symbols_at(store, adapter, ref_name, &req.params),
 
             // External dependency symbols: read-only, never stageable (see `dep_index`).
             "read_dependency" => self.read_dependency(&*store, &req.params),
@@ -1293,75 +1508,10 @@ impl McpServer {
                 Err(dep_index::read_only_error(&req.params))
             }
 
-            "grep_graph" => {
-                let pat = req
-                    .params
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let path_prefix =
-                    str_param(&req.params, "path_prefix").map(|p| p.trim_start_matches("./"));
-                let limit = usize_param(
-                    req.params
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(100),
-                );
-                let fetch_limit = if path_prefix.is_some() {
-                    limit.saturating_mul(20).max(500)
-                } else {
-                    limit
-                };
-                Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
-                    let matched = store
-                        .grep_in_snapshot(&snap_id, pat, fetch_limit)
-                        .map_err(|e| e.to_string())?;
-                    let refs: Vec<&SymbolVersion> = matched.iter().collect();
-                    let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
-                    let hits: Vec<Value> = matched
-                        .iter()
-                        .filter_map(|sv| {
-                            let loc = locs.get(&sv.symbol_id);
-                            if let Some(prefix) = path_prefix
-                                && !loc.is_some_and(|l| l.0.starts_with(prefix))
-                            {
-                                return None;
-                            }
-                            let start = loc.and_then(|l| l.1).map(|p| p.1);
-                            let matching_lines: Vec<Value> = sv
-                                .body
-                                .lines()
-                                .enumerate()
-                                .filter(|(_, line)| line.contains(pat))
-                                .map(|(i, line)| {
-                                    json!({
-                                        "line": i + 1,
-                                        "file_line": start.map(|s| s + i),
-                                        "text": line,
-                                    })
-                                })
-                                .collect();
-                            if matching_lines.is_empty() {
-                                None
-                            } else {
-                                Some(json!({
-                                    "symbol_id": sv.symbol_id,
-                                    "name": sv.display_name,
-                                    "container_id": sv.container_id,
-                                    "path": loc.map(|l| l.0.clone()),
-                                    "source_line": start,
-                                    "lines": matching_lines,
-                                }))
-                            }
-                        })
-                        .take(limit)
-                        .collect();
-                    Ok(json!({ "hits": hits }))
-                })
-            }
+            "grep_graph" => grep_graph_at(store, adapter, ref_name, &req.params),
 
             // `tx_id` reads see the caller's OWN open tx (`tx.base + staged`), never `main`.
-            "read_symbol" | "read_symbols" | "read_container" | "callers"
+            "read_symbol" | "read_symbols" | "read_neighborhood" | "read_container" | "callers"
                 if req.params.get("tx_id").is_some_and(|t| !t.is_null()) =>
             {
                 self.read_in_tx(store, adapter, &req.tool, &req.params, &mut returned_reads)
@@ -1383,81 +1533,27 @@ impl McpServer {
                 &mut returned_reads,
             ),
 
-            "read_container" => {
-                let bodies = req
-                    .params
-                    .get("bodies")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
-                    let ctr_id = match (
-                        str_param(&req.params, "container_id"),
-                        str_param(&req.params, "path"),
-                    ) {
-                        (Some(cid), _) => cid.to_string(),
-                        (None, Some(path)) => store
-                            .find_container_by_path_in_snapshot(
-                                &snap_id,
-                                path.trim_start_matches("./"),
-                            )
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| format!("no container owns path `{path}`"))?,
-                        (None, None) => return Err("container_id (or path) is required".into()),
-                    };
-                    let ctr = Self::containers_of(store, &snap_id, [ctr_id.clone()])?
-                        .remove(&ctr_id)
-                        .ok_or_else(|| format!("container not found: {ctr_id}"))?;
-                    if bodies {
-                        let mut seeds = BTreeSet::new();
-                        seeds.insert(ctr_id.clone());
-                        let slice = store
-                            .get_closure_snapshot(&snap_id, &seeds)
-                            .map_err(|e| e.to_string())?;
-                        let proj =
-                            sace_engine::MemberIndex::new(&slice).project(adapter, &ctr_id)?;
-                        for (sid, sv) in slice.live_symbols() {
-                            if sv.container_id == ctr_id {
-                                returned_reads.insert(sid.clone());
-                            }
-                        }
-                        let mut out = to_json(proj)?;
-                        if let Value::Object(o) = &mut out {
-                            o.insert("container_id".into(), json!(ctr_id));
-                            o.insert("path".into(), json!(ctr.path_meta));
-                            o.insert("language".into(), json!(ctr.language));
-                            o.insert("external_imports".into(), json!(ctr.external_imports));
-                        }
-                        Ok(out)
-                    } else {
-                        let mut members = store
-                            .container_members_in_snapshot(&snap_id, &ctr_id)
-                            .map_err(|e| e.to_string())?;
-                        members.sort_by(|a, b| {
-                            (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id))
-                        });
-                        let outline: Vec<Value> = members
-                            .into_iter()
-                            .map(|sv| {
-                                returned_reads.insert(sv.symbol_id.clone());
-                                json!({
-                                    "symbol_id": sv.symbol_id,
-                                    "name": sv.display_name,
-                                    "namespace": sv.namespace,
-                                    "kind": sv.kind,
-                                    "contract": sv.contract.surface,
-                                })
-                            })
-                            .collect();
-                        Ok(json!({
-                            "container_id": ctr_id,
-                            "path": ctr.path_meta,
-                            "language": ctr.language,
-                            "external_imports": ctr.external_imports,
-                            "outline": outline,
-                        }))
-                    }
+            "read_neighborhood" => Self::head_snapshot_id(&*store, ref_name).and_then(|snapshot| {
+                read_neighborhood::read_neighborhood(
+                    &*store,
+                    &snapshot,
+                    None,
+                    &req.params,
+                    &mut returned_reads,
+                )
+            }),
+
+            "read_container" => Self::head_snapshot_id(store, ref_name).and_then(|snap_id| {
+                Self::read_container_targets(&req.params, |target| {
+                    Self::read_container_at_snapshot(
+                        store,
+                        adapter,
+                        &snap_id,
+                        target,
+                        &mut returned_reads,
+                    )
                 })
-            }
+            }),
 
             "callers" => {
                 Self::callers_at_ref(store, adapter, &req.params, ref_name, &mut returned_reads)
@@ -1467,10 +1563,14 @@ impl McpServer {
                 let author = str_param(&req.params, "agent_id")
                     .filter(|a| !a.trim().is_empty())
                     .map_or_else(|| self.author_for(&req.session_id), ToString::to_string);
-                self.commit_engine
-                    .begin_tx(store, author.clone(), ref_name)
-                    .map(|tx_id| json!({ "tx_id": tx_id, "agent_id": author }))
-                    .map_err(|e| e.to_string())
+                let tx = if let Some(base) = str_param(&req.params, "base_commit") {
+                    self.begin_from_commit(store, &author, ref_name, base)
+                } else {
+                    self.commit_engine
+                        .begin_tx(store, author.clone(), ref_name)
+                        .map_err(|e| e.to_string())
+                };
+                tx.map(|tx_id| json!({ "tx_id": tx_id, "agent_id": author }))
             }
 
             "write_symbol" => {
@@ -1518,7 +1618,13 @@ impl McpServer {
                                 contract_override,
                             )
                             .map(|diags| {
-                                Self::staged_result(&self.commit_engine, tx_id, sid, &diags)
+                                Self::staged_result(
+                                    &self.commit_engine,
+                                    tx_id,
+                                    sid,
+                                    &diags,
+                                    include_refs,
+                                )
                             })
                             .map_err(|e| e.to_string())
                     })
@@ -1567,7 +1673,15 @@ impl McpServer {
                         // `stage_write` re-extracts `refs` and `contract` from the edited body.
                         self.commit_engine
                             .stage_write(store, adapter, tx_id, sv, BTreeSet::new())
-                            .map(|diags| Self::staged_result(&self.commit_engine, tx_id, sid, &diags))
+                            .map(|diags| {
+                                Self::staged_result(
+                                    &self.commit_engine,
+                                    tx_id,
+                                    sid,
+                                    &diags,
+                                    include_refs,
+                                )
+                            })
                             .map_err(|e| e.to_string())
                     })
             }
@@ -1713,6 +1827,18 @@ impl McpServer {
                             "tx_alive".into(),
                             json!(self.commit_engine.active_tx(tx_id).is_some()),
                         );
+                        if let CommitError::WriteConflict(symbols) = &e
+                            && let Some(tx) = self.commit_engine.active_tx(tx_id)
+                            && let Ok(fresh) = apply_edits::ApplyConflict::write(
+                                store,
+                                &tx.target_ref,
+                                symbols.clone(),
+                            )
+                            && let Value::Object(mut fields) = fresh.into_result()
+                        {
+                            fields.remove("error");
+                            detail.extend(fields);
+                        }
                         // Surface the full structured `symbol_id:line` diagnostics, not just a count.
                         if let CommitError::ValidationFailed(diags) = &e {
                             detail.insert("diagnostics".into(), json!(diags));
@@ -1812,6 +1938,22 @@ impl McpServer {
                         }
                     })
                 }
+            }
+
+            "export_pr" if !req.params.is_object() => {
+                Err("export_pr arguments must be an object".into())
+            }
+            "export_pr" => {
+                serde_json::from_value::<sace_git::pr::ExportPrRequest>(req.params.clone())
+                    .map_err(|e| format!("invalid export_pr arguments: {e}"))
+                    .and_then(|request| {
+                        let root = self
+                            .repo_root()
+                            .ok_or("export_pr requires a configured repo root")?;
+                        let report = sace_git::pr::export_pr(store, adapter, root, &request)
+                            .map_err(|e| e.to_string())?;
+                        to_json(report)
+                    })
             }
 
             "export_git" => {
@@ -2436,7 +2578,13 @@ impl McpServer {
                                 &placement,
                             )
                             .map_err(|e| e.to_string())?;
-                        let mut out = Self::staged_result(&self.commit_engine, tx_id, &sid, &diags);
+                        let mut out = Self::staged_result(
+                            &self.commit_engine,
+                            tx_id,
+                            &sid,
+                            &diags,
+                            include_refs,
+                        );
                         let staged_rank = self
                             .commit_engine
                             .active_tx(tx_id)
@@ -2453,6 +2601,7 @@ impl McpServer {
             }
 
             "find_impacted_tests" => self.find_impacted_tests_tool(store, &req.params, ref_name),
+            "diff_refs" => Self::diff_refs(store, &req.params),
             "diff_tx" => self.diff_tx(store, adapter, &req.params),
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
@@ -2501,8 +2650,17 @@ impl McpServer {
             other => Err(format!("unknown tool: {other}")),
         };
 
+        let outcome = outcome.and_then(|value| {
+            if let Some((observed_ref, _, snapshot)) = &observed {
+                self.session_cursor(&req.session_id)
+                    .observe(store, observed_ref, snapshot, &returned_reads)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(value)
+        });
+
         // Piggybacked stale-contract check runs on EVERY call (O(|read_set|) RAM via SQLite index!)
-        let warnings = Self::head_snapshot_id(store, ref_name)
+        let warnings = Self::head_snapshot_id(store, warning_ref)
             .map(|snap_id| {
                 self.session_cursor(&req.session_id).on_tool_call_store(
                     store,
@@ -2605,19 +2763,16 @@ pub use dep_index::SharedDepCache;
 
 mod tx_reads;
 
-/// Concise workflow guidance returned in MCP `initialize.instructions` so every connected AI
-/// client uses SACE's symbol-level MVCC directly instead of falling back to Git worktrees or
-/// under-parallelizing out of fear of file conflicts.
+/// Graph-first workflow guidance shown by stdio and HTTP MCP initialization.
 pub const SACE_MCP_AGENT_INSTRUCTIONS: &str = "\
-Use SACE MCP tools (read_symbol/read_symbols, read_container, grep_graph, search_symbols, \
-begin_tx, stage_batch, preview_tx, rebase_tx, run_tests, commit) for all code reading, editing, \
-testing, and committing. Do NOT create Git worktrees (git worktree / isolation:\"worktree\") or \
-duplicate local checkouts for parallel work: branch inside SACE (`create_branch` from `origin-main` \
-or `main`) instead, and only export to Git when opening a PR. SACE enforces symbol-level MVCC, so \
-many agents (10-20+) can safely work in parallel on the same SACE branch — even editing different \
-functions in the same file — and rebase cleanly with `rebase_tx`. Fan out boldly by module, symbol \
-group, and test suite instead of serializing a whole feature in one agent, and commit small \
-compiling slices (~3-10 symbols).";
+Start with SACE MCP tools search_symbols or grep_graph. Use read_symbols to batch target bodies and \
+read_neighborhood for dependency and caller contracts. When apply_edits is available, pass the \
+edits and an optional test command with impacted_only=true to test the staged change before the \
+commit. For a multi-step change use begin_tx, stage_batch, run_tests with tx_id and \
+impacted_only=true, then commit. Work on the requested SACE branch, rebase_tx if needed, and \
+commit small compiling slices. Use SACE branches and symbol-level MVCC for parallel changes. \
+Keep all code reads, edits, and tests in SACE. Export to Git when opening a PR. Do NOT create Git worktrees or duplicate \
+checkouts.";
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
 /// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
@@ -2643,3 +2798,161 @@ fn resolutions_param(params: &Value) -> Result<BTreeMap<SymbolId, String>, Strin
         ),
     }
 }
+
+/// Parse an optional nonempty batch and preserve the first occurrence of each item.
+fn batch_strings<'a>(params: &'a Value, key: &str) -> Result<Option<Vec<&'a str>>, String> {
+    let Some(value) = params.get(key) else {
+        return Ok(None);
+    };
+    let items = value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| format!("`{key}` must be a nonempty array of strings"))?;
+    let mut seen = BTreeSet::new();
+    let mut strings = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let text = item
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| format!("`{key}[{i}]` must be a nonempty string"))?;
+        if seen.insert(text) {
+            strings.push(text);
+        }
+    }
+    Ok(Some(strings))
+}
+
+fn grep_candidates(
+    store: &dyn ObjectStore,
+    snap_id: &str,
+    pattern: &str,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SymbolVersion>, String> {
+    let fetch_limit = if path_prefix.is_some() {
+        limit.saturating_mul(20).max(500)
+    } else {
+        limit
+    };
+    store
+        .grep_in_snapshot(snap_id, pattern, fetch_limit)
+        .map_err(|e| e.to_string())
+}
+
+fn grep_hits(
+    matched: &[SymbolVersion],
+    locs: &BTreeMap<SymbolId, HitLocation>,
+    pattern: &str,
+    path_prefix: Option<&str>,
+    limit: usize,
+) -> Vec<Value> {
+    matched
+        .iter()
+        .filter_map(|sv| {
+            let loc = locs.get(&sv.symbol_id);
+            if let Some(prefix) = path_prefix
+                && !loc.is_some_and(|l| l.0.starts_with(prefix))
+            {
+                return None;
+            }
+            let start = loc.and_then(|l| l.1).map(|p| p.1);
+            let lines: Vec<Value> = sv
+                .body
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains(pattern))
+                .map(|(i, line)| {
+                    json!({
+                        "line": i + 1,
+                        "file_line": start.map(|s| s + i),
+                        "text": line,
+                    })
+                })
+                .collect();
+            (!lines.is_empty()).then(|| {
+                json!({
+                    "symbol_id": sv.symbol_id,
+                    "name": sv.display_name,
+                    "container_id": sv.container_id,
+                    "path": loc.map(|l| &l.0),
+                    "source_line": start,
+                    "lines": lines,
+                })
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+fn grep_graph_at(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    ref_name: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let batch = batch_strings(params, "patterns")?;
+    if batch.is_some() && params.get("pattern").is_some() {
+        return Err("`pattern` and `patterns` are mutually exclusive".into());
+    }
+    let path_prefix = str_param(params, "path_prefix").map(|p| p.trim_start_matches("./"));
+    let limit = params.get("limit").and_then(Value::as_u64).map(usize_param);
+    let snap_id = McpServer::head_snapshot_id(store, ref_name)?;
+    let Some(patterns) = batch else {
+        let pattern = str_param(params, "pattern").unwrap_or_default();
+        let limit = limit.unwrap_or(100);
+        let matched = grep_candidates(store, &snap_id, pattern, path_prefix, limit)?;
+        let refs: Vec<&SymbolVersion> = matched.iter().collect();
+        let locs = McpServer::hit_locations(store, adapter, &snap_id, &refs)?;
+        return Ok(json!({ "hits": grep_hits(&matched, &locs, pattern, path_prefix, limit) }));
+    };
+
+    let mut remaining = limit.unwrap_or(usize::MAX);
+    let per_pattern = params
+        .get("max_matches_per_pattern")
+        .and_then(Value::as_u64)
+        .map_or(100, usize_param);
+    let mut groups = Vec::with_capacity(patterns.len());
+    let mut symbols = serde_json::Map::new();
+    for pattern in patterns {
+        let count = remaining.min(per_pattern);
+        let mut hits = Vec::new();
+        if count > 0 {
+            let matched = grep_candidates(store, &snap_id, pattern, path_prefix, count)?;
+            let refs: Vec<&SymbolVersion> = matched.iter().collect();
+            let locs = McpServer::hit_locations(store, adapter, &snap_id, &refs)?;
+            for mut hit in grep_hits(&matched, &locs, pattern, path_prefix, count) {
+                let Some(obj) = hit.as_object_mut() else {
+                    continue;
+                };
+                let Some(id) = obj
+                    .get("symbol_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let mut meta = serde_json::Map::new();
+                for key in ["name", "path", "source_line"] {
+                    if let Some(value) = obj.remove(key).filter(|value| !value.is_null()) {
+                        meta.insert(key.into(), value);
+                    }
+                }
+                symbols.entry(id).or_insert(Value::Object(meta));
+                obj.remove("container_id");
+                if let Some(Value::Array(lines)) = obj.get_mut("lines") {
+                    for line in lines {
+                        if let Some(line) = line.as_object_mut() {
+                            line.retain(|_, value| !value.is_null());
+                        }
+                    }
+                }
+                hits.push(hit);
+            }
+        }
+        remaining -= hits.len();
+        groups.push(json!({ "pattern": pattern, "hits": hits }));
+    }
+    Ok(json!({ "groups": groups, "symbols": symbols }))
+}
+
+pub mod apply_edits;

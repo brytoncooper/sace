@@ -41,6 +41,12 @@ const DEFAULT_EXTENSIONS: &[(&str, &str)] = &[
     ("mjs", "javascript"),
     ("cjs", "javascript"),
     ("go", "go"),
+    ("qnt", "quint"),
+    ("swift", "swift"),
+    ("lean", "lean"),
+    ("vue", "vue"),
+    ("svelte", "svelte"),
+    ("astro", "astro"),
     ("java", "java"),
     ("kt", "kotlin"),
     ("cs", "csharp"),
@@ -208,7 +214,13 @@ impl RouterAdapter {
     fn language_of_path(&self, path: &str) -> Option<&str> {
         let file = path.rsplit('/').next().unwrap_or(path);
         if file.ends_with(".blade.php") {
-            return self.routes.contains_key("html").then_some("html");
+            if self.routes.contains_key("html") {
+                return Some("html");
+            }
+            return self.fallback.as_deref().filter(|lang| {
+                self.adapter_for(lang)
+                    .is_some_and(|adapter| adapter.language_for_path(path).is_some())
+            });
         }
         if self.routes.contains_key("config")
             && (matches!(
@@ -502,6 +514,15 @@ impl LanguageAdapter for RouterAdapter {
         out
     }
 
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.routes
+            .values()
+            .flat_map(|route| route.adapter.validation_auxiliary_files())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,
@@ -542,12 +563,33 @@ impl LanguageAdapter for RouterAdapter {
                 .or_default()
                 .insert(sid.clone());
         }
-        for (lang, ids) in groups {
-            let Some(child) = self.adapter_for(lang) else {
+        for (lang, route) in &self.routes {
+            let auxiliary = route.adapter.validation_auxiliary_files();
+            let mut ids = groups.remove(lang.as_str()).unwrap_or_default();
+            if !auxiliary.is_empty() {
+                ids.extend(
+                    to_check
+                        .iter()
+                        .filter(|id| {
+                            overlay_snapshot
+                                .symbols
+                                .get(*id)
+                                .and_then(|sv| overlay_snapshot.containers.get(&sv.container_id))
+                                .is_some_and(|c| {
+                                    crate::adapter::matches_validation_auxiliary_file(
+                                        &c.path_meta,
+                                        &auxiliary,
+                                    )
+                                })
+                        })
+                        .cloned(),
+                );
+            }
+            if ids.is_empty() {
                 continue;
-            };
-            let slice = Self::language_view(overlay_snapshot, lang);
-            if let Err(more) = child.validate_scoped(&slice, &ids) {
+            }
+            let slice = validation_view(overlay_snapshot, lang, &auxiliary);
+            if let Err(more) = route.adapter.validate_scoped(&slice, &ids) {
                 diags.extend(more);
             }
         }
@@ -797,6 +839,45 @@ fn move_language(snapshot: &Snapshot, moves: &[ContainerMoveRequest]) -> Result<
             languages.into_iter().collect::<Vec<_>>().join(", ")
         )),
     }
+}
+
+/// A validator sees its own language plus the files it declares as build inputs.
+fn validation_view<'a>(
+    snapshot: &'a Snapshot,
+    language: &str,
+    auxiliary: &[String],
+) -> std::borrow::Cow<'a, Snapshot> {
+    if auxiliary.is_empty() {
+        return RouterAdapter::language_view(snapshot, language);
+    }
+    let inputs: BTreeSet<&str> = snapshot
+        .containers
+        .iter()
+        .filter(|(_, c)| {
+            c.language != language
+                && crate::adapter::matches_validation_auxiliary_file(&c.path_meta, auxiliary)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if inputs.is_empty() {
+        return RouterAdapter::language_view(snapshot, language);
+    }
+    let mut view = RouterAdapter::language_slice(snapshot, language);
+    view.containers.extend(
+        snapshot
+            .containers
+            .iter()
+            .filter(|(id, _)| inputs.contains(id.as_str()))
+            .map(|(id, container)| (id.clone(), container.clone())),
+    );
+    view.symbols.extend(
+        snapshot
+            .symbols
+            .iter()
+            .filter(|(_, sv)| inputs.contains(sv.container_id.as_str()))
+            .map(|(id, sv)| (id.clone(), strip_contract_edges(sv))),
+    );
+    std::borrow::Cow::Owned(view)
 }
 
 #[cfg(test)]
@@ -1160,6 +1241,32 @@ mod tests {
             router.language_for_path("Cargo.toml").as_deref(),
             Some("text")
         );
+    }
+
+    #[test]
+    fn fallback_yields_to_sidecar_routes_and_owns_unadapted_blade_templates() {
+        let mut router = RouterAdapter::new()
+            .with_fallback(
+                "text",
+                greedy("text", &["qnt", "swift", "vue", "svelte", "astro", "php"]),
+            )
+            .with("php", Box::new(Named("php")));
+        for (extension, language) in [
+            ("qnt", "quint"),
+            ("swift", "swift"),
+            ("vue", "vue"),
+            ("svelte", "svelte"),
+            ("astro", "astro"),
+        ] {
+            let path = format!("nested/file.{extension}");
+            assert_eq!(router.language_for_path(&path).as_deref(), Some("text"));
+            router.register(language, Box::new(Named(language)));
+            assert_eq!(router.language_for_path(&path).as_deref(), Some(language));
+        }
+        let template = "views/index.blade.php";
+        assert_eq!(router.language_for_path(template).as_deref(), Some("text"));
+        router.register("html", Box::new(Named("html")));
+        assert_eq!(router.language_for_path(template).as_deref(), Some("html"));
     }
 
     #[test]

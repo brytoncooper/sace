@@ -27,13 +27,16 @@ pub const STAGING_TOOLS: [&str; 10] = [
 
 /// Op kinds `stage_batch` accepts. Each op takes exactly the arguments of the tool of that name,
 /// minus `tx_id` (every op stages into the batch's own tx).
-pub const STAGE_BATCH_OPS: [&str; 6] = [
+pub const STAGE_BATCH_OPS: [&str; 9] = [
     "write_symbol",
     "replace_in_symbol",
     "create_symbol",
     "delete_symbol",
     "create_container",
     "update_container_imports",
+    "rename_symbol",
+    "move_symbol",
+    "delete_container",
 ];
 
 impl McpServer {
@@ -90,7 +93,7 @@ impl McpServer {
     pub(crate) fn stage_batch_tool_schema() -> Value {
         json!({
             "name": "stage_batch",
-            "description": "Stage several ops into ONE open tx, in order, all-or-nothing. Each op is {\"op\": write_symbol | replace_in_symbol | create_symbol | delete_symbol | create_container | update_container_imports, ...that tool's arguments minus tx_id}. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
+            "description": "Stage several ops into ONE open tx, in order, all-or-nothing. Each op has an `op` from the schema and that tool's arguments minus tx_id. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id", "ops"],
@@ -269,7 +272,7 @@ impl McpServer {
 }
 
 /// Fold the stale-contract warnings one per-op call delivered into the batch's reply.
-fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) {
+pub(crate) fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) {
     for item in more.shown {
         if !into.shown.contains(&item) {
             into.shown.push(item);

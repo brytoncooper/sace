@@ -1,9 +1,9 @@
 //! MCP tool profiles (issue #72): shrink the `tools/list` payload every MCP client pays for
 //! (as cached context tokens) once per session.
 //!
-//! [`ToolProfile::Full`] (the default) advertises every tool; [`ToolProfile::Core`] only the
-//! daily coding loop ([`CORE_PROFILE_TOOLS`]); [`ToolProfile::Graph`] only read-only graph
-//! navigation ([`GRAPH_PROFILE_TOOLS`]). A profile filters `tools/list` ONLY: hidden tools stay
+//! [`ToolProfile::Full`] advertises every tool; [`ToolProfile::Core`] (the default) only the
+//! daily coding loop ([`CORE_PROFILE_TOOLS`]); [`ToolProfile::Graph`] only tools for graph-native
+//! coding ([`GRAPH_PROFILE_TOOLS`]). A profile filters `tools/list` ONLY: hidden tools stay
 //! callable by name, and every role / tx-ownership check is unchanged.
 
 use serde_json::Value;
@@ -15,8 +15,8 @@ use std::str::FromStr;
 pub const TOOL_PROFILE_ENV: &str = "SACE_TOOL_PROFILE";
 
 /// Daily coding-loop tools advertised by [`ToolProfile::Core`]: navigate and read, stage edits in
-/// one transaction, validate, test and commit. Admin and rare operations (branches, merges, Git
-/// import / export, GC, PR slicing, container moves) are left out of the per-session schema tax.
+/// one transaction, validate, test, commit and export PRs. Admin and rare operations (branches,
+/// merges, direct Git import / export, GC, container moves) are left out.
 pub const CORE_PROFILE_TOOLS: &[&str] = &[
     "list_containers",
     "search_symbols",
@@ -27,45 +27,43 @@ pub const CORE_PROFILE_TOOLS: &[&str] = &[
     "callers",
     "begin_tx",
     "stage_batch",
+    "apply_edits",
     "replace_in_symbol",
     "rename_symbol",
     "preview_tx",
     "diff_tx",
+    "diff_refs",
     "commit",
     "rebase_tx",
     "abort",
     "run_tests",
+    "export_pr",
 ];
 
-/// Read-only graph navigation tools advertised by [`ToolProfile::Graph`] (no transactions, no
-/// writes): for review, exploration and impact-analysis agents.
+/// Symbol-graph tools advertised by [`ToolProfile::Graph`], including editing and testing.
 pub const GRAPH_PROFILE_TOOLS: &[&str] = &[
-    "head",
-    "list_containers",
-    "read_container",
-    "read_symbol",
-    "read_symbols",
-    "read_dependency",
     "search_symbols",
     "grep_graph",
     "callers",
-    "find_impacted_tests",
-    "list_unresolved",
-    "graph_health",
-    "list_branches",
-    "log_commits",
-    "commit_info",
+    "read_symbol",
+    "read_symbols",
+    "read_neighborhood",
+    "diff_refs",
+    "run_tests",
+    "begin_tx",
+    "commit",
+    "abort",
 ];
 
 /// Which tools `tools/list` advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ToolProfile {
-    /// Every tool (backwards-compatible default).
-    #[default]
+    /// Every tool.
     Full,
-    /// [`CORE_PROFILE_TOOLS`] only.
+    /// [`CORE_PROFILE_TOOLS`] only (the default).
+    #[default]
     Core,
-    /// [`GRAPH_PROFILE_TOOLS`] only (read-only navigation).
+    /// [`GRAPH_PROFILE_TOOLS`] only (graph-native coding).
     Graph,
 }
 
@@ -101,7 +99,7 @@ impl ToolProfile {
 
     /// The effective profile: `explicit` (a `--tool-profile` flag or `?profile=` query
     /// parameter) wins, else a non-blank `env` value ([`TOOL_PROFILE_ENV`]), else
-    /// [`ToolProfile::Full`].
+    /// [`ToolProfile::Core`].
     ///
     /// # Errors
     ///
@@ -114,7 +112,7 @@ impl ToolProfile {
         match (explicit, env) {
             (Some(value), _) => value.parse(),
             (None, Some(value)) if !value.trim().is_empty() => value.parse(),
-            _ => Ok(Self::Full),
+            _ => Ok(Self::default()),
         }
     }
 }
@@ -181,7 +179,7 @@ impl crate::McpServer {
         }
     }
 
-    /// Advertise only `profile`'s tools in `tools/list` (default [`ToolProfile::Full`]). Never
+    /// Advertise only `profile`'s tools in `tools/list` (default [`ToolProfile::Core`]). Never
     /// changes which tools `tools/call` accepts.
     #[must_use]
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
@@ -246,19 +244,19 @@ mod tests {
             "tiny".parse::<ToolProfile>(),
             Err(ParseToolProfileError("tiny".into()))
         );
-        assert_eq!(ToolProfile::default(), ToolProfile::Full);
+        assert_eq!(ToolProfile::default(), ToolProfile::Core);
     }
 
     #[test]
-    fn resolve_prefers_explicit_then_env_then_full_and_rejects_typos() {
-        assert_eq!(ToolProfile::resolve(None, None), Ok(ToolProfile::Full));
+    fn resolve_prefers_explicit_then_env_then_core_and_rejects_typos() {
+        assert_eq!(ToolProfile::resolve(None, None), Ok(ToolProfile::Core));
         assert_eq!(
             ToolProfile::resolve(None, Some("  ")),
-            Ok(ToolProfile::Full)
+            Ok(ToolProfile::Core)
         );
         assert_eq!(
-            ToolProfile::resolve(None, Some("core")),
-            Ok(ToolProfile::Core)
+            ToolProfile::resolve(None, Some("full")),
+            Ok(ToolProfile::Full)
         );
         assert_eq!(
             ToolProfile::resolve(Some("full"), Some("core")),
@@ -283,7 +281,8 @@ mod tests {
                 "unknown tool in allowlist: {tool}"
             );
         }
-        assert_eq!(CORE_PROFILE_TOOLS.len(), 17);
+        assert_eq!(CORE_PROFILE_TOOLS.len(), 20);
+        assert!(CORE_PROFILE_TOOLS.contains(&"export_pr"));
         assert_eq!(McpServer::tool_schemas_for(ToolProfile::Full), all);
         for profile in [ToolProfile::Core, ToolProfile::Graph] {
             let listed = names(&McpServer::tool_schemas_for(profile));
@@ -309,13 +308,14 @@ mod tests {
 
     #[test]
     fn server_tools_list_follows_its_profile() {
-        let full = McpServer::new(2, 10);
+        let full = McpServer::new(2, 10).with_tool_profile(ToolProfile::Full);
         assert_eq!(full.tool_profile(), ToolProfile::Full);
         assert_eq!(
             full.tools_list(),
             json!({ "tools": McpServer::tool_schemas() })
         );
-        let core = McpServer::new(2, 10).with_tool_profile(ToolProfile::Core);
+        let core = McpServer::new(2, 10);
+        assert_eq!(core.tool_profile(), ToolProfile::Core);
         let listed = names(&core.tools_list()["tools"]);
         assert_eq!(listed.len(), CORE_PROFILE_TOOLS.len());
         assert!(
@@ -332,11 +332,12 @@ mod tests {
 
     /// Hard per-profile byte budgets of the `{"tools": [...]}` result (#72). Raising one is a
     /// deliberate, reviewed decision: every byte is paid by every MCP session.
+    /// Wave 1 adds `apply_edits`, `read_neighborhood`, `diff_refs` and `export_pr`.
     fn byte_budget(profile: ToolProfile) -> usize {
         match profile {
-            ToolProfile::Full => 24_500,
-            ToolProfile::Core => 10_500,
-            ToolProfile::Graph => 8_800,
+            ToolProfile::Full => 27_400,
+            ToolProfile::Core => 13_000,
+            ToolProfile::Graph => 7_700,
         }
     }
 
@@ -372,12 +373,13 @@ mod tests {
         let core = json!({ "tools": McpServer::tool_schemas_for(ToolProfile::Core) });
         let core_bytes = core.to_string().len();
         println!(
-            "tools/list[core]: {core_bytes} bytes vs {BASELINE_CORE_BYTES} for the same 17 tools \
+            "tools/list[core]: {core_bytes} bytes vs {BASELINE_CORE_BYTES} for the core profile \
              before #72 (-{} bytes, ~-{} tokens)",
             BASELINE_CORE_BYTES.saturating_sub(core_bytes),
             BASELINE_CORE_BYTES.saturating_sub(core_bytes) / 4
         );
         assert!(core_bytes < BASELINE_CORE_BYTES);
+        assert!(byte_budget(ToolProfile::Core) < BASELINE_CORE_BYTES);
         assert!(byte_budget(ToolProfile::Full) < BASELINE_FULL_BYTES);
     }
 }

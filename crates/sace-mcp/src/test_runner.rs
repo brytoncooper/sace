@@ -98,6 +98,8 @@ const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", ".mypy_cache", ".ruff_cache"
 /// are mirrored, other packages are symlinked whole.
 const PACKAGE_MANIFESTS: &[&str] = &[
     "Package.swift",
+    "lakefile.lean",
+    "lakefile.toml",
     "package.json",
     "tsconfig.json",
     "deno.json",
@@ -903,6 +905,57 @@ fn write_new_file(ws: &Path, rel: &str, text: &str) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", dest.display()))
 }
 
+/// Limit directory traversal and metadata for optional prebuilt output copies.
+const PREBUILT_ARTIFACT_MAX_ENTRIES: usize = 4_096;
+
+/// Copy a complete small artifact tree. Count entries and bytes before copying so a large
+/// tree is omitted whole. Only real directories and independent regular files are installed.
+fn copy_prebuilt_tree(
+    src: &Path,
+    dst: &Path,
+    entries_left: &mut usize,
+    max_bytes: u64,
+) -> Result<Option<(usize, u64)>, String> {
+    *entries_left -= 1;
+    let mut dirs = vec![PathBuf::new()];
+    let mut index = 0;
+    let mut files = Vec::new();
+    let mut bytes = 0_u64;
+    while let Some(rel) = dirs.get(index).cloned() {
+        index += 1;
+        let dir = src.join(&rel);
+        let children = fs::read_dir(&dir).map_err(|e| format!("readdir {}: {e}", dir.display()))?;
+        for entry in children {
+            if *entries_left == 0 {
+                return Ok(None);
+            }
+            *entries_left -= 1;
+            let entry = entry.map_err(|e| format!("readdir {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                dirs.push(rel.join(entry.file_name()));
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                if bytes > max_bytes {
+                    return Ok(None);
+                }
+                files.push(rel.join(entry.file_name()));
+            }
+        }
+    }
+    for dir in dirs {
+        let path = dst.join(dir);
+        fs::create_dir(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    }
+    for rel in &files {
+        let path = src.join(rel);
+        fs::copy(&path, dst.join(rel)).map_err(|e| format!("copy {}: {e}", path.display()))?;
+    }
+    Ok(Some((files.len(), bytes)))
+}
+
 /// Sparse overlay builder statistics.
 #[derive(Debug, Default)]
 struct Overlay {
@@ -917,6 +970,10 @@ struct Overlay {
     isolated_build_dirs: usize,
     /// Scaffold caps this run enforces ([`Overlay::admit`]).
     caps: ScaffoldCaps,
+    /// Unchanged packages with disk build outputs (delta projection only).
+    prebuilt_packages: BTreeSet<String>,
+    /// Output trees eligible for a bounded, independent copy after the ordinary overlay.
+    prebuilt_dirs: Vec<(PathBuf, PathBuf)>,
 }
 
 fn is_store_file(name: &str) -> bool {
@@ -925,7 +982,7 @@ fn is_store_file(name: &str) -> bool {
 
 impl Overlay {
     /// Mirror `root/rel` into `ws/rel`: touched subdirs recurse, untouched subdirs become ONE
-    /// symlink, untouched [`BUILD_OUTPUT_DIRS`] are omitted (recreated fresh in the sandbox),
+    /// symlink, and build outputs are queued for safe copying or omitted,
     /// untouched files are copied as independent inodes ([`Overlay::place_file`]), and `owned`
     /// paths (projected or deleted by the snapshot) are left for the caller.
     fn walk(
@@ -965,9 +1022,10 @@ impl Overlay {
                 if touched.contains(&child) || (is_composer_pkg && name == "bin") {
                     self.walk(root, &child, ws, touched, owned, sources)?;
                 } else if BUILD_OUTPUT_DIRS.contains(&name.as_str()) {
-                    // Never link a mutable build-output dir into repo_root: `tsc` / `cargo` /
-                    // bundlers recreate it fresh inside the sandbox.
                     self.isolated_build_dirs += 1;
+                    if self.prebuilt_packages.contains(rel) {
+                        self.prebuilt_dirs.push((src, dst));
+                    }
                 } else if name == "vendor" && src.join("composer").is_dir() {
                     // Composer's `vendor/composer/autoload_*.php` computes `$baseDir = dirname(__DIR__, 2)`
                     // using realpath, so symlinking `vendor/` directly to `repo_root/vendor` makes PHP
@@ -986,7 +1044,9 @@ impl Overlay {
                     // A linked build-output dir (`dist -> ../shared/dist`) would let the command
                     // write outside the sandbox: omit it too.
                     self.isolated_build_dirs += 1;
-                } else if let Ok(target) = fs::read_link(&src) {
+                } else if !touched.contains(&child)
+                    && let Ok(target) = fs::read_link(&src)
+                {
                     link_any(&target, &dst)?;
                 }
             } else if meta.is_file() {
@@ -994,6 +1054,35 @@ impl Overlay {
                     continue;
                 }
                 self.place_file(&src, &dst, meta.len(), sources.contains(child.as_str()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy complete small output trees after ordinary scaffold files have used their budget.
+    fn copy_prebuilt_dirs(&mut self) -> Result<(), String> {
+        let scaffold_files = self.copied_files + self.cloned_files + self.hardlinked_files;
+        let mut entries_left = self
+            .caps
+            .max_files
+            .saturating_sub(scaffold_files)
+            .min(PREBUILT_ARTIFACT_MAX_ENTRIES);
+        let mut bytes_left = self
+            .caps
+            .max_bytes
+            .saturating_sub(self.copied_bytes + self.cloned_bytes)
+            .min(COPY_MAX_BYTES);
+        for (src, dst) in std::mem::take(&mut self.prebuilt_dirs) {
+            if entries_left == 0 {
+                break;
+            }
+            if let Some((files, bytes)) =
+                copy_prebuilt_tree(&src, &dst, &mut entries_left, bytes_left)?
+            {
+                bytes_left -= bytes;
+                self.copied_files += files;
+                self.copied_bytes += bytes;
+                self.isolated_build_dirs -= 1;
             }
         }
         Ok(())
@@ -1485,12 +1574,9 @@ const SECRET_ENV_KEYS: &[&str] = &[
 
 /// Mutable build-output / tool-cache directory names (`cargo`, `tsc`, bundlers, Next / Nuxt,
 /// Turborepo, Parcel, coverage reporters, `CPython`, `pytest`, the Nx cache, Gradle's project
-/// cache, `SwiftPM` / Xcode build products, test-result reporters). Inside a touched (mirrored)
-/// directory, at the repo root as well as in every package holding a projected / deleted file,
-/// such a directory that holds no snapshot source file is NEVER symlinked (or copied) from
-/// `repo_root`: it is omitted, so the test command creates a fresh one INSIDE the ephemeral
-/// sandbox and its build artifacts never land in the real repository. Read-only dependency dirs
-/// (`node_modules`, `.venv`) stay single symlinks, so dependency resolution stays instant.
+/// cache, `SwiftPM` / Xcode build products, test-result reporters). In a mirrored directory,
+/// an untracked build-output tree is isolated from `repo_root`. Delta mode can seed a small
+/// independent copy in an unchanged package. Other trees are omitted so tools build afresh.
 pub const BUILD_OUTPUT_DIRS: &[&str] = &[
     "target",
     "dist",
@@ -1506,6 +1592,7 @@ pub const BUILD_OUTPUT_DIRS: &[&str] = &[
     ".nx",
     ".gradle",
     ".build",
+    ".lake",
     "DerivedData",
     "test-results",
 ];
@@ -5681,6 +5768,44 @@ mod swift_runner_tests {
     }
 }
 
+/// Mirror package paths with existing build outputs so the sandbox never exposes those
+/// outputs through a package symlink. Only packages with no projected or deleted files
+/// anywhere beneath them are eligible to reuse the output.
+fn prebuilt_package_roots(
+    root: &Path,
+    sources: &BTreeSet<String>,
+    owned: &BTreeSet<&str>,
+    touched: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut prebuilt = BTreeSet::new();
+    for source in sources {
+        for dir in Path::new(source).ancestors().skip(1) {
+            if !seen.insert(dir) {
+                break;
+            }
+            let package = root.join(dir);
+            if !PACKAGE_MANIFESTS.iter().any(|m| package.join(m).is_file())
+                || !BUILD_OUTPUT_DIRS.iter().any(|name| {
+                    fs::symlink_metadata(package.join(name))
+                        .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink())
+                })
+            {
+                continue;
+            }
+            touched.extend(
+                dir.ancestors()
+                    .take_while(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.to_string_lossy().replace('\\', "/")),
+            );
+            if !owned.iter().any(|path| Path::new(path).starts_with(dir)) {
+                prebuilt.insert(dir.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    prebuilt
+}
+
 /// Materialize a run into `ws` (an empty dir): the sparse overlay of `repo_root` (never written
 /// to) over the dirs touched by `files` / `deleted` and their packages' mirrored sources, plus
 /// `keep_real` (dirs that must stay real directories, see [`materialize_slot`]), then every
@@ -5748,7 +5873,12 @@ fn materialize(
             .map(String::as_str)
             .chain(deleted.iter().copied())
             .collect();
+        if plan.delta {
+            overlay.prebuilt_packages =
+                prebuilt_package_roots(root, &plan.source_paths, &owned, &mut touched);
+        }
         overlay.walk(root, "", ws, &touched, &owned, &mirrored)?;
+        overlay.copy_prebuilt_dirs()?;
     }
     for (rel, text) in files {
         write_new_file(ws, rel, text)?;

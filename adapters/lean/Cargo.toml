@@ -1,0 +1,23 @@
+[package]
+name = "sace-adapter-lean"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Lean 4 stdio adapter for SACE"
+[dependencies]
+sace-model = { path = "../../crates/sace-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+[lints.rust]
+unsafe_code = "forbid"
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_imports = "deny"
+[workspace]

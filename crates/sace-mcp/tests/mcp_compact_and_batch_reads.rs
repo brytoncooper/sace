@@ -681,8 +681,278 @@ fn budgeted_tools_advertise_max_bytes() {
         let props = &tool["inputSchema"]["properties"];
         let budgeted = matches!(
             name,
-            "list_containers" | "search_symbols" | "grep_graph" | "read_container"
+            "list_containers" | "search_symbols" | "grep_graph" | "read_container" | "diff_refs"
         );
         assert_eq!(props.get("max_bytes").is_some(), budgeted, "{name}");
+    }
+}
+
+#[test]
+fn neighborhood_deduplicates_resolved_contracts_and_tracks_the_read_set() {
+    let (mut server, mut store) = seeded();
+    let (batch, reads) = server.handle_detached_read(
+        &mut store,
+        &SimpleAdapter,
+        "read_neighborhood",
+        &json!({ "symbol_ids": ["sym_1", "sym_2", "sym_1", "missing"] }),
+    );
+    assert!(batch.ok, "{}", batch.result);
+    let targets = batch.result["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(targets.iter().any(|target| target.get("error").is_some()));
+    let neighbors = batch.result["neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 1);
+    assert_eq!(neighbors[0]["symbol_id"], "sym_dep");
+    assert_eq!(neighbors[0]["contract"], "fn dep()");
+    assert_eq!(neighbors[0]["dependency_hop"], 1);
+    assert!(neighbors[0].get("body").is_none());
+    assert_eq!(
+        reads,
+        BTreeSet::from(["sym_1".into(), "sym_2".into(), "sym_dep".into()])
+    );
+
+    let (reverse, reads) = server.handle_detached_read(
+        &mut store,
+        &SimpleAdapter,
+        "read_neighborhood",
+        &json!({
+            "symbol_ids": ["sym_dep"], "caller_depth": 2, "dep_depth": 0, "include_bodies": "all"
+        }),
+    );
+    assert!(reverse.ok, "{}", reverse.result);
+    let callers = reverse.result["neighbors"].as_array().unwrap();
+    assert_eq!(callers.len(), 2);
+    assert!(callers.iter().all(|caller| caller["caller_hop"] == 1));
+    assert!(callers.iter().all(|caller| caller["body"].is_string()));
+    assert_eq!(
+        reads,
+        BTreeSet::from(["sym_1".into(), "sym_2".into(), "sym_dep".into()])
+    );
+}
+
+#[test]
+fn neighborhood_reads_the_transaction_overlay_and_validates_depth() {
+    let (mut server, mut store) = seeded();
+    let tx = call(&mut server, &mut store, "s", "begin_tx", json!({})).result["tx_id"]
+        .as_u64()
+        .unwrap();
+    let edit = call(
+        &mut server,
+        &mut store,
+        "s",
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": "sym_dep", "body": "fn dep() { staged(); }" }),
+    );
+    assert!(edit.ok, "{}", edit.result);
+    let args = json!({ "tx_id": tx, "symbol_ids": ["sym_1"], "include_bodies": "all" });
+    let read = call(
+        &mut server,
+        &mut store,
+        "s",
+        "read_neighborhood",
+        args.clone(),
+    );
+    assert!(read.ok, "{}", read.result);
+    assert_eq!(read.result["tx_id"], tx);
+    assert_eq!(
+        read.result["neighbors"][0]["body"],
+        "fn dep() { staged(); }"
+    );
+    let committed = call(
+        &mut server,
+        &mut store,
+        "s",
+        "read_neighborhood",
+        json!({ "symbol_ids": ["sym_1"], "include_bodies": "all" }),
+    );
+    assert_eq!(
+        committed.result["neighbors"][0]["body"],
+        "fn dep() { needle(); }"
+    );
+
+    for invalid in [
+        json!({ "symbol_ids": ["sym_1"], "dep_depth": 6 }),
+        json!({ "symbol_ids": ["sym_1"], "caller_depth": -1 }),
+        json!({ "symbol_ids": ["sym_1"], "include_bodies": true }),
+        json!({ "symbol_ids": [], "caller_depth": 0 }),
+        json!({ "symbol_ids": ["sym_1"], "tx_id": tx, "ref": "main" }),
+    ] {
+        let response = call(&mut server, &mut store, "s", "read_neighborhood", invalid);
+        assert!(!response.ok, "{}", response.result);
+    }
+}
+
+#[test]
+fn neighborhood_walks_both_directions_through_a_cycle() {
+    let mut container = Container::new("cycle", "mock", "module", "cycle.mock", false);
+    container.members = ["a", "b", "c"].into_iter().map(str::to_owned).collect();
+    container.rehash();
+    let snapshot = Snapshot::from_maps(
+        BTreeMap::from([
+            (
+                "a".into(),
+                sym("a", "cycle", "a", "fn a() { b(); }", 0, &["b"]),
+            ),
+            (
+                "b".into(),
+                sym("b", "cycle", "b", "fn b() { c(); }", 1, &["c"]),
+            ),
+            (
+                "c".into(),
+                sym("c", "cycle", "c", "fn c() { a(); }", 2, &["a"]),
+            ),
+        ]),
+        BTreeMap::from([("cycle".into(), container)]),
+    );
+    let (mut store, _) = MemoryStore::init_with_root(snapshot, "main");
+    let mut server = McpServer::new(2, 10);
+    let read = call(
+        &mut server,
+        &mut store,
+        "s",
+        "read_neighborhood",
+        json!({ "symbol_ids": ["a"], "dep_depth": 5, "caller_depth": 5 }),
+    );
+    assert!(read.ok, "{}", read.result);
+    let neighbors = read.result["neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 2);
+    assert_eq!(neighbors[0]["symbol_id"], "b");
+    assert_eq!(neighbors[0]["dependency_hop"], 1);
+    assert_eq!(neighbors[0]["caller_hop"], 2);
+    assert_eq!(neighbors[1]["symbol_id"], "c");
+    assert_eq!(neighbors[1]["dependency_hop"], 2);
+    assert_eq!(neighbors[1]["caller_hop"], 1);
+    assert_eq!(read.result["truncated"], false);
+}
+
+mod discovery_batch_tests {
+    use super::{Value, call, seeded};
+    use serde_json::json;
+
+    #[test]
+    fn discovery_batches_preserve_order_and_compact_repeated_hits() {
+        let (mut server, mut store) = seeded();
+        let grep = call(
+            &mut server,
+            &mut store,
+            "s1",
+            "grep_graph",
+            json!({
+                "patterns": ["needle", "dep", "missing", "needle"],
+                "path_prefix": "./pkg/a/",
+                "max_matches_per_pattern": 1,
+                "limit": 2,
+            }),
+        );
+        assert!(grep.ok, "{}", grep.result);
+        let groups = grep.result["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        for (group, pattern) in groups.iter().zip(["needle", "dep"]) {
+            assert_eq!(group["pattern"], pattern);
+            assert_eq!(group["hits"].as_array().unwrap().len(), 1);
+            let hit = &group["hits"][0];
+            assert_eq!(hit["symbol_id"], "sym_1");
+            assert_eq!(hit["lines"][0]["file_line"], 1);
+            assert!(hit.get("container_id").is_none());
+            assert!(hit.get("path").is_none());
+        }
+        assert_eq!(groups[2]["hits"], json!([]));
+        assert_eq!(
+            grep.result["symbols"],
+            json!({ "sym_1": { "name": "one", "path": "pkg/a/mod.mock", "source_line": 1 } })
+        );
+
+        let search = call(
+            &mut server,
+            &mut store,
+            "s1",
+            "search_symbols",
+            json!({
+                "queries": ["three", "thre", "one", "two"],
+                "path_prefix": "pkg/a/",
+                "kind": "function",
+                "limit": 2,
+            }),
+        );
+        assert!(search.ok, "{}", search.result);
+        let hits = search.result["matches"].as_array().unwrap();
+        let ids: Vec<&Value> = hits.iter().map(|hit| &hit["symbol_id"]).collect();
+        assert_eq!(ids, vec![&json!("sym_3"), &json!("sym_1")]);
+        assert!(hits[0].get("doc").is_none());
+        assert!(hits[0].get("container_id").is_none());
+    }
+
+    #[test]
+    fn container_batches_include_target_errors_and_staged_outlines() {
+        let (mut server, mut store) = seeded();
+        let paths = call(
+            &mut server,
+            &mut store,
+            "s1",
+            "read_container",
+            json!({ "paths": ["pkg/b/helper.mock", "missing", "./pkg/a/mod.mock"] }),
+        );
+        assert!(paths.ok, "{}", paths.result);
+        let containers = paths.result["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 3);
+        assert_eq!(containers[0]["container_id"], "ctr_b");
+        assert_eq!(containers[1]["path"], "missing");
+        assert!(containers[1]["error"].is_string());
+        assert_eq!(containers[2]["outline"].as_array().unwrap().len(), 3);
+
+        let tx = call(&mut server, &mut store, "s1", "begin_tx", json!({})).result["tx_id"]
+            .as_u64()
+            .unwrap();
+        let staged = call(
+            &mut server,
+            &mut store,
+            "s1",
+            "replace_in_symbol",
+            json!({ "tx_id": tx, "symbol_id": "sym_1", "old": "needle()", "new": "updated()" }),
+        );
+        assert!(staged.ok, "{}", staged.result);
+        let ids = call(
+            &mut server,
+            &mut store,
+            "s1",
+            "read_container",
+            json!({ "tx_id": tx, "container_ids": ["ctr_a", "ctr_b"] }),
+        );
+        assert!(ids.ok, "{}", ids.result);
+        assert_eq!(ids.result["tx_id"], tx);
+        assert_eq!(
+            ids.result["containers"][0]["staged_symbols"],
+            json!(["sym_1"])
+        );
+        assert_eq!(ids.result["containers"][1]["staged"], false);
+    }
+
+    #[test]
+    fn discovery_batches_reject_invalid_targets() {
+        let (mut server, mut store) = seeded();
+        for (tool, args) in [
+            (
+                "grep_graph",
+                json!({ "pattern": "needle", "patterns": ["dep"] }),
+            ),
+            ("grep_graph", json!({ "patterns": [] })),
+            ("grep_graph", json!({ "patterns": [false] })),
+            (
+                "search_symbols",
+                json!({ "query": "one", "queries": ["two"] }),
+            ),
+            ("search_symbols", json!({ "queries": [""] })),
+            (
+                "read_container",
+                json!({ "paths": ["pkg"], "container_ids": ["ctr_a"] }),
+            ),
+            (
+                "read_container",
+                json!({ "container_id": "ctr_a", "paths": ["pkg"] }),
+            ),
+        ] {
+            let response = call(&mut server, &mut store, "s1", tool, args);
+            assert!(!response.ok, "{tool}: {}", response.result);
+        }
     }
 }

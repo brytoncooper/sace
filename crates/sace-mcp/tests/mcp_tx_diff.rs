@@ -491,3 +491,106 @@ fn diff_tx_rejects_unknown_tx_and_bad_context() {
         .expect("diff_tx is listed");
     assert_eq!(schema["inputSchema"]["required"], json!(["tx_id"]));
 }
+
+#[test]
+fn committed_ref_diff_filters_rank_shifts_and_flags_contract_changes() {
+    use sace_engine::ObjectStore as _;
+    use sace_model::Commit;
+
+    let (mut server, mut store) = Harness::boot();
+    let (parent, mut next) = store.head_snapshot("main").unwrap();
+    store
+        .cas_ref("origin-main", None, parent.commit_id.clone())
+        .unwrap();
+    let alpha = next.symbols.get_mut("sym_alpha").unwrap();
+    alpha.order_rank += 10;
+    alpha.rehash();
+    let beta = next.symbols.get_mut("sym_beta").unwrap();
+    beta.body = beta.body.replace("let x = 2", "let x = 20");
+    beta.rehash();
+    let gamma = next.symbols.get_mut("sym_gamma").unwrap();
+    gamma.contract = Contract::new("mock", "fn gamma() -> i64");
+    gamma.rehash();
+    let container = next.containers.get_mut("ctr_demo").unwrap();
+    container.external_imports.push("use extra;".into());
+    container.rehash();
+    next.compute_id();
+    let snapshot_id = store.put_snapshot(next).unwrap();
+    let target = Commit::new(
+        vec![parent.commit_id.clone()],
+        snapshot_id,
+        "diff-test",
+        1,
+        ["sym_alpha", "sym_beta", "sym_gamma"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    );
+    let target_id = store.put_commit(target).unwrap();
+    store
+        .cas_ref("main", Some(&parent.commit_id), target_id.clone())
+        .unwrap();
+
+    let result = Harness::call(&mut server, &mut store, "diff_refs", json!({}));
+    assert_eq!(result["from"], parent.commit_id);
+    assert_eq!(result["to"], target_id);
+    let symbols = result["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 2, "{result}");
+    assert_eq!(symbols[0]["symbol_id"], "sym_beta");
+    assert_eq!(symbols[0]["contract_changed"], false);
+    assert!(
+        symbols[0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-    let x = 2;\n+    let x = 20;\n")
+    );
+    assert_eq!(symbols[1]["symbol_id"], "sym_gamma");
+    assert_eq!(symbols[1]["contract_changed"], true);
+    assert_eq!(symbols[1]["diff"], "");
+    assert!(
+        result["imports"][0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+use extra;\n")
+    );
+
+    let by_commit = Harness::call(
+        &mut server,
+        &mut store,
+        "diff_refs",
+        json!({ "commit_id": target_id, "path_prefix": "./src/" }),
+    );
+    assert_eq!(by_commit, result);
+    let tiny = Harness::call(
+        &mut server,
+        &mut store,
+        "diff_refs",
+        json!({ "max_bytes": 0 }),
+    );
+    assert_eq!(tiny["truncated"], true);
+    assert_eq!(tiny["symbols"], json!([]));
+    assert_eq!(tiny["imports"], json!([]));
+    let root = Harness::call(
+        &mut server,
+        &mut store,
+        "diff_refs",
+        json!({ "commit_id": parent.commit_id }),
+    );
+    assert_eq!(root["from"], Value::Null);
+    assert_eq!(root["symbols"].as_array().unwrap().len(), 3);
+    assert_eq!(root["symbols"][0]["status"], "created");
+
+    let cap = 400;
+    assert!(result.to_string().len() > cap);
+    let budget = sace_mcp::token_budget::TokenBudget::with_hard_bytes(cap).unwrap();
+    let mut server = server.with_response_budget(Some(budget));
+    let capped = Harness::call(&mut server, &mut store, "diff_refs", json!({}));
+    assert!(capped.to_string().len() <= cap, "{capped}");
+    assert_eq!(capped["truncated"], true);
+    assert!(
+        capped["continuation_hint"]
+            .as_str()
+            .unwrap()
+            .contains("path_prefix")
+    );
+}

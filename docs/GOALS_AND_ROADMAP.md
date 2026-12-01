@@ -36,23 +36,49 @@
 | Post-commit `sace-mcp` RAM (RSS) | `5,959.50 MiB` | `45.38 MiB` | 131x less RAM |
 | Disk growth across 2 commits | `~280 MiB` | `~0 KiB` (O(k) delta) | >10,000x less write |
 
+
+
+### Historical Benchmarks
+
+These measurements come from the workloads listed below. Current runs depend on the repository, toolchain, and hardware.
+
+| Workload | Measured result |
+|---|---|
+| Worth Rust workspace (39,101 Rust files, 172 MB) | 41 s adapter import, 77 s end-to-end import, 4.2 ms cold boot, 44 ms warm write, 49 ms rebase, 9.2 ms surgical export |
+| Warm Rust validation (fixture / `sace-engine`) | 1 ms / 12 ms with warm `rust-analyzer`, 20 ms / 60 ms with direct `rustc` |
+| Five-agent TypeScript test with warm `tsgo` and SQLite | 668 commits/s, 1.9 ms p50, 7.3 ms p95, 36.9 MiB RSS across five servers |
+| Surgical export (10,000 files, 50,000 symbols, two edits) | 132.5 ms for full snapshot projection, 1.6 ms for the history-based MCP export |
+| Staged test overlay (7,100 files, 612 MiB of large blobs) | 52 ms to prepare, with less than 1 KiB copied |
+
 ## Roadmap
 
-### Completed Milestones
-- **PR-Ready Git Bridge:** Surgical `export_git` (with Rust inner-doc/attribute safety), dependency-closed `slice_pr`, and incremental `sync_from_git`.
-- **Storage & Compiler Throughput:** Zstd blob compression, warm `tsgo --api` daemon, 3-tier Rust validator (warm `rust-analyzer` + direct `rustc` + Cargo), SQLite WAL `ReadPool`, `O(k)` FTS5 body grep and BM25 semantic/hybrid search, and `O(k)` delta-native split two-phase commits (`2.0 ms` Phase 2 median on 5,000 symbols, `162 KB` flat WAL vs `4.18 MB` full-snapshot write).
-- **Polyglot Ecosystem (9 Adapters):** TypeScript 7 (`tsgo`), Rust (`adapters/rs`), Python 3 (`adapters/py`), PHP / Laravel 10–13 (`adapters/php` with universal route discovery, first-class method symbols, atomic PSR-4 bulk moves via `move_containers` / `plan_move_containers`, and bounded memory), 5 built-in pure-Rust adapters (Markdown / Cursor Rules `.md`/`.mdc` with downward link ratchet, CSS/Sass/Less, HTML/SVG/Blade, Config/YAML/TOML/JSON/Dockerfile/Makefile/Shell/GHA, and SQL), plus mtime manifest auto-refresh across PHP & TS adapters.
-- **Networked Multi-Repo HTTPS/mTLS Server (`sace-server`):** Pure-Rust `rustls`/`ring` HTTPS/mTLS, scoped Bearer tokens & RBAC, durable lease-backed MCP + REST transactions, prototype branch MCP/REST tools (`create_branch`, `list_branches`, `delete_branch`), read-only lockfile-keyed external dependency index (`include_deps`, `read_dependency`), impact-scoped `run_tests` + `find_impacted_tests` + opt-in Cranelift/LLD flags, parallel `CompilerPool` two-phase commits, unified SSE `EventHub`, `O(k)` VM delta bundles, zero-downtime live reload, Prometheus `/metrics` with process RSS/CPU + A/B worktree-vs-`sace-server` bench harness (`--lang python`; `rust`/`ts` follow-up pending), and stdio-to-HTTPS `proxy` (verified with live HTTPS dogfood swarms and 60/60 50-client HTTPS stress runs).
-- **Formal Verification & Tests:** 19 Quint models (375/375 checks, 122 planted bugs), 20 Lean 4 files (42 build jobs, zero `sorry`), and 564+ automated tests passing with zero Clippy warnings.
 
-### Next Planned Work (Near-Term)
-1. **Go language adapter ([#18](https://github.com/brytoncooper/sace/issues/18)):** Stdlib `go/parser` + `go/types` / `gopls` adapter for `.go` repositories.
-2. **Lean 4 language adapter ([#8](https://github.com/brytoncooper/sace/issues/8)):** Symbol-level theorem/proof editing for `.lean` files with contract-preserving proof-body edits, incremental elaboration, and zero-`sorry` soundness gates.
-3. **Quint language adapter ([#9](https://github.com/brytoncooper/sace/issues/9)):** Symbol-level spec editing for `.qnt` modules with Quint type/effect checking and `quint test` / simulator support.
-4. **TLA+ language adapter ([#10](https://github.com/brytoncooper/sace/issues/10)):** Symbol-level operator/theorem editing for `.tla` + `.cfg` specs with SANY checking and TLC/Apalache hooks.
-5. **Bench & WAL follow-ups ([#24](https://github.com/brytoncooper/sace/issues/24), [#28](https://github.com/brytoncooper/sace/issues/28)):** Add `--lang rust` and `--lang ts` modes to `scripts/worktree_vs_sace_bench.py`, and explore reducing SQLite per-commit delta WAL footprint below the current flat `~162 KB` ceiling.
 
-### Longer-Term R&D Ideas
-- **Virtual `sace://` IDE (`FileSystemProvider`) ([#5](https://github.com/brytoncooper/sace/issues/5)):** A thin VS Code / Cursor extension mounting a `sace-server` repo as virtual files and folders so human saves (`Cmd+S`) flow through the exact same `write_symbol -> validate -> commit` pipeline as AI agents, eliminating the disk-vs-DB sync gap.
-- **In-memory `rustc_driver` daemon (Fast Rust Stage 2) ([#6](https://github.com/brytoncooper/sace/issues/6)):** Link `rustc_driver` directly with a virtual `FileLoader` backed by SACE SQLite/RAM snapshots (pinned nightly toolchain), eliminating `$TMPDIR` scratch mirrors and dropping Rust borrowck validation to ~5 to 20 ms.
-- **Crate-free per-function Rust compilation (Fast Rust Stage 3) ([#7](https://github.com/brytoncooper/sace/issues/7)):** SQLite-indexed `(trait_id, self_type_head)` impl table, content-addressed macro-expansion cache, and per-function MIR-to-Cranelift object caching with fast incremental relinking (`lld` / `wild`) for sub-100 ms edit-to-test builds on large Rust monoliths.
+### v0.1-alpha
+
+- Make SACE and Worth usable as a daily self-hosted loop with one-command setup, `sace up`, multi-machine `share` and `join`, automatic GitHub sync, and `sace pr`.
+- Start with a lean default MCP tool list and core Rust, TypeScript, Python, Quint, config, Markdown, HTML, CSS, and text adapters. Add Lean 4 editing and lossless passthrough for other files.
+- Deliver Fast Rust stage 1 with snapshot-based validation and persistent incremental mirrors. The Rust adapter uses warm `rust-analyzer` for quick feedback and `rustc` or Cargo for compiler validation of edited symbols and their affected callers. Cover nested workspaces, Windows paths, and surgical export with CRLF checkouts.
+- Provide a simple live status page for repos, sync, and server load.
+
+
+
+### v0.5-beta
+
+- Publish prebuilt macOS, Linux, and Windows binaries and verified adapter bundles.
+- Deliver Fast Rust stage 2 with a long-lived `rustc_driver` and a proc-macro expansion cache.
+- Add protected paths and opt-in path ACLs. Harden the merge and GC proofs and run repeatable 50-agent soak tests.
+
+
+
+### v1.0.0
+
+- Deliver Fast Rust stage 3 with per-function compilation, cached trait and macro data, and Cranelift code generation.
+- Publish stable SQLite migration, LanguageAdapter, MCP, and REST contracts.
+- Sign releases, publish provenance, and complete the security audit.
+
+
+
+### Backlog
+
+The experimental Go, PHP, Swift, SFC, HCL, and SQL adapters remain available for opt-in use. Broader adapter support, a full review UI, the virtual `sace://` IDE, distributed sync, and horizontal workers for larger fleets are post-1.0 work.

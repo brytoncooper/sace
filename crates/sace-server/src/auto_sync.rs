@@ -1,0 +1,275 @@
+use crate::AppState;
+use crate::mcp_http::McpEnv;
+use crate::registry::{RepoEntry, RepoRegistry};
+use sace_engine::Clock;
+use sace_store_sqlite::SqliteStore;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tokio::{sync::watch, task::JoinHandle};
+
+pub(crate) fn status_path(entry: &RepoEntry) -> PathBuf {
+    entry
+        .db_path
+        .with_file_name(format!("{}.sync.json", entry.repo_id))
+}
+
+pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
+    let mut schedule = BTreeMap::<String, (u64, JoinHandle<()>)>::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tick.tick() => {}
+        }
+        let now = state.registry.clock().now_ms();
+        let entries = state.registry.list();
+        schedule.retain(|repo, (_, job)| {
+            !job.is_finished()
+                || entries
+                    .iter()
+                    .any(|entry| entry.repo_id == *repo && entry.auto_sync_secs.is_some())
+        });
+        for entry in entries {
+            let Some(seconds) = entry
+                .auto_sync_secs
+                .filter(|seconds| (1..=86400).contains(seconds))
+            else {
+                continue;
+            };
+            if schedule
+                .get(&entry.repo_id)
+                .is_some_and(|(due, job)| *due > now || !job.is_finished())
+            {
+                continue;
+            }
+            let repo = entry.repo_id.clone();
+            let state = state.clone();
+            let worker = tokio::task::spawn_blocking(move || sync_and_record(&state, &entry));
+            schedule.insert(
+                repo,
+                (now.saturating_add(seconds.saturating_mul(1_000)), worker),
+            );
+        }
+    }
+    for (_, job) in schedule.into_values() {
+        let _ = job.await;
+    }
+}
+
+fn sync_and_record(state: &AppState, entry: &RepoEntry) {
+    let now = state.registry.clock().now_ms();
+    let status = match sync_one(&state.registry, entry) {
+        Ok(report) => {
+            if let Some(commit) = &report.merge_commit {
+                state.publish_commit(
+                    &entry.repo_id,
+                    &commit.commit_id,
+                    "sace-auto-sync",
+                    commit.written_symbols.iter().cloned().collect(),
+                );
+            }
+            json!({
+                "last_attempt_ms": now, "outcome": report.outcome, "git_sha": report.sync.git_to,
+                "conflicts": report.conflicts,
+            })
+        }
+        Err(step) => json!({ "last_attempt_ms": now, "outcome": "error", "stage": step }),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&status)
+        && let Err(error) = crate::registry::write_atomic(&status_path(entry), &bytes)
+    {
+        eprintln!("sace-server: cannot record automatic Git sync status: {error}");
+    }
+}
+
+fn sync_one(
+    registry: &RepoRegistry,
+    entry: &RepoEntry,
+) -> Result<sace_git::PullReport, &'static str> {
+    let root = entry.repo_root.as_deref().ok_or("checkout unavailable")?;
+    fetch(root, registry.clock().as_ref())?;
+    // Open a separate connection and parser so network I/O, diffing and importing
+    // never occupy the repository's active commit writer or adapter workers.
+    let mut store = SqliteStore::open(&entry.db_path, registry.config().store_cache_cap)
+        .map_err(|_| "open sync store")?;
+    let router = crate::registry::spawn_adapters_checked(&entry.adapters, Some(root), false)
+        .map_err(|_| "load sync adapters")?;
+    sace_git::pull_from_git(
+        &mut store,
+        router.as_ref(),
+        root,
+        &sace_git::PullOptions {
+            fetch: false,
+            agent: "sace-auto-sync",
+            ..sace_git::PullOptions::default()
+        },
+    )
+    .map_err(|_| "pull and merge")
+}
+
+fn fetch(root: &Path, clock: &dyn Clock) -> Result<(), &'static str> {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "protocol.ext.allow=never",
+            "fetch",
+            "--quiet",
+            "--",
+            "origin",
+        ])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(stop) = std::env::var_os("SACE_MANAGED_STOP").map(PathBuf::from)
+        && let Some(home) = stop.parent()
+        && let Ok(url) = crate::cli::git::origin_url(root, "origin")
+    {
+        crate::cli::git::configure_auth(home, &url, &mut command)
+            .map_err(|_| "configure Git credentials")?;
+    }
+    let mut child = command.spawn().map_err(|_| "start git fetch")?;
+    let deadline = clock.now_ms().saturating_add(30_000);
+    loop {
+        match child.try_wait().map_err(|_| "wait for git fetch")? {
+            Some(status) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("git fetch failed")
+                };
+            }
+            None if clock.now_ms() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git fetch timed out");
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+pub(crate) fn status(entry: &RepoEntry) -> Option<Value> {
+    entry.auto_sync_secs.map(|seconds| {
+        let last = std::fs::read(status_path(entry))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        json!({ "interval_secs": seconds, "last": last })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run, status_path};
+    use crate::auth::TokenStore;
+    use crate::metrics::ServerMetrics;
+    use crate::registry::{RegistryConfig, RepoRegistry};
+    use crate::{AppState, ServerConfig};
+    use sace_engine::Clock;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(path: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let output = Command::new("git").current_dir(path).args(args).output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim_end().into())
+    }
+
+    #[tokio::test]
+    async fn worker_syncs_a_registered_repo_without_moving_its_checkout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = sace_mcp::SystemClock.now_ms();
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("sace-auto-sync-{}-{id}", std::process::id())),
+        );
+        let remote = scratch.0.join("remote");
+        fs::create_dir_all(&remote)?;
+        git(&remote, &["init", "-b", "main"])?;
+        fs::write(remote.join("README.md"), "# Initial\n")?;
+        git(&remote, &["add", "--all"])?;
+        let commit = |message| {
+            git(
+                &remote,
+                &[
+                    "-c",
+                    "user.name=SACE Test",
+                    "-c",
+                    "user.email=sace@example.invalid",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+            )
+        };
+        commit("initial")?;
+        git(&scratch.0, &["clone", "remote", "local"])?;
+        let checkout = scratch.0.join("local");
+        let baseline = git(&checkout, &["rev-parse", "HEAD"])?;
+        let config = RegistryConfig::new(scratch.0.join("data"));
+        let registry = RepoRegistry::open(config.clone(), Arc::new(sace_mcp::SystemClock))?;
+        let mut entry = registry.new_entry(
+            "test",
+            Some(checkout.clone()),
+            vec![("markdown".into(), vec!["builtin".into()])],
+        )?;
+        entry.auto_sync_secs = Some(1);
+        registry.import_configured_repo(entry.clone(), &checkout, "test")?;
+        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?);
+        assert_eq!(
+            registry
+                .get_entry("test")
+                .ok_or("saved repo missing")?
+                .auto_sync_secs,
+            Some(1)
+        );
+        fs::write(remote.join("README.md"), "# Updated\n")?;
+        git(&remote, &["add", "--all"])?;
+        commit("update")?;
+        let expected = git(&remote, &["rev-parse", "HEAD"])?;
+        let state = AppState::new(
+            ServerConfig::default(),
+            Arc::new(TokenStore::new()),
+            registry,
+            Arc::new(ServerMetrics::new()),
+        );
+        let (stop, watch) = watch::channel(false);
+        let task = tokio::spawn(run(state, watch));
+        let updated = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let found = fs::read(status_path(&entry))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                if found.as_ref().and_then(|value| value["git_sha"].as_str()) == Some(&expected) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        stop.send_replace(true);
+        task.await?;
+        updated?;
+        assert_eq!(git(&checkout, &["rev-parse", "HEAD"])?, baseline);
+        Ok(())
+    }
+}

@@ -78,18 +78,20 @@ pub const MCP_MAX_IDLE_READERS: usize = 16;
 /// connections, never the runtime's server lock or writer connection. Each one only reads its
 /// `ref` (default `main`) / commit ids; a write attempted through the read path is refused
 /// (`PooledReads`), so listing a writer here fails closed, never racing the writer connection.
-const POOLED_READ_TOOLS: [&str; 16] = [
+const POOLED_READ_TOOLS: [&str; 18] = [
     "head",
     "list_containers",
     "search_symbols",
     "grep_graph",
     "read_symbol",
     "read_symbols",
+    "read_neighborhood",
     "read_container",
     "callers",
     "read_dependency",
     "log_commits",
     "commit_info",
+    "diff_refs",
     "list_branches",
     "find_impacted_tests",
     "preview_merge",
@@ -101,13 +103,14 @@ const POOLED_READ_TOOLS: [&str; 16] = [
 /// tx is cloned under a microsecond server lock, then the read runs on a pooled reader holding
 /// that copy, over the repo's pooled read connections, so a tx-scoped read never waits for
 /// `begin_tx`, `abort`, a commit or another agent's slow staging call (issue #64).
-const TX_READ_TOOLS: [&str; 17] = [
+const TX_READ_TOOLS: [&str; 18] = [
     "head",
     "list_containers",
     "search_symbols",
     "grep_graph",
     "read_symbol",
     "read_symbols",
+    "read_neighborhood",
     "read_container",
     "callers",
     "read_dependency",
@@ -309,7 +312,7 @@ pub struct McpRuntime {
     /// a stateful call holds its session's slot for the whole call, a pooled read only for its
     /// warnings step. Lock order: `inner` -> `store` -> one slot; the map lock is never held
     /// while a slot is locked.
-    cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_engine::WarningCursor>>>>,
+    cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_mcp::apply_edits::SessionCursor>>>>,
     /// Idle reader servers for pooled reads and detached tx calls (at most
     /// [`MCP_MAX_IDLE_READERS`]; none holds a tx while idle).
     readers: Mutex<Vec<McpServer>>,
@@ -514,9 +517,32 @@ impl McpRuntime {
         session_key: &str,
         msg: &Value,
     ) -> Counted {
+        self.run_locked_guarded(inner, adapter, session_key, msg, None)
+    }
+
+    fn run_locked_guarded(
+        &self,
+        inner: &mut McpInner,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+        guard: Option<(&TxHandle, &sace_mcp::apply_edits::ApplyReadSet)>,
+    ) -> Counted {
         let server = &mut inner.server;
         let mut store = self.store_lock();
         let before = server.commit_engine().active_tx_count();
+        if let Some((tx, reads)) = guard {
+            let rejection = match reads.conflict(&*store, tx) {
+                Ok(Some(conflict)) => Some(conflict.into_result()),
+                Ok(None) => None,
+                Err(error) => Some(json!({ "error": error.to_string() })),
+            };
+            if let Some(rejection) = rejection {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let reply = tool_reply(id, false, no_warnings(), rejection);
+                return (Some(reply), before, before);
+            }
+        }
         let reply = self.with_session_cursor(server, session_key, |server| {
             server.handle_jsonrpc(&mut *store, adapter, session_key, msg)
         });
@@ -729,7 +755,7 @@ impl McpRuntime {
 impl McpRuntime {
     /// `session_key`'s warning-cursor slot, created (evicting the oldest key at
     /// `MCP_MAX_SESSIONS`, like `McpServer`'s own session table) on first use.
-    fn cursor_slot(&self, session_key: &str) -> Arc<Mutex<sace_engine::WarningCursor>> {
+    fn cursor_slot(&self, session_key: &str) -> Arc<Mutex<sace_mcp::apply_edits::SessionCursor>> {
         let mut slots = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = slots.get(session_key) {
             return Arc::clone(slot);
@@ -739,7 +765,7 @@ impl McpRuntime {
         {
             slots.remove(&oldest);
         }
-        let slot = Arc::new(Mutex::new(sace_engine::WarningCursor::new(
+        let slot = Arc::new(Mutex::new(sace_mcp::apply_edits::SessionCursor::new(
             MCP_MAX_WARNINGS,
         )));
         slots.insert(session_key.to_string(), Arc::clone(&slot));
@@ -759,7 +785,7 @@ impl McpRuntime {
         let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let attached = std::mem::replace(
             &mut *cursor,
-            sace_engine::WarningCursor::new(MCP_MAX_WARNINGS),
+            sace_mcp::apply_edits::SessionCursor::new(MCP_MAX_WARNINGS),
         );
         server.put_warning_cursor(session_key, attached);
         let out = call(server);
@@ -1295,6 +1321,17 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx_id: u64,
     ) -> Option<Value> {
+        self.mcp_commit_with_reads(session_key, msg, call, tx_id, None)
+    }
+
+    fn mcp_commit_with_reads(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
+    ) -> Option<Value> {
         let (guard, tx) = match self.mcp().begin_commit(tx_id) {
             Ok(started) => started,
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
@@ -1319,11 +1356,14 @@ impl RepoHandle {
             }
         };
         let mcp = self.mcp();
-        let runtime = tokio::runtime::Handle::try_current()
-            .ok()
-            .filter(|_| mcp.two_phase_max_symbols > 0 && !mcp.large_repo.load(Ordering::Relaxed));
-        let pooled = match (runtime, tx) {
-            (Some(runtime), Some(tx)) => self.two_phase_commit(&runtime, session_key, call, &tx),
+        let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| {
+            reads.is_some()
+                || (mcp.two_phase_max_symbols > 0 && !mcp.large_repo.load(Ordering::Relaxed))
+        });
+        let pooled = match (runtime, &tx) {
+            (Some(runtime), Some(tx)) => {
+                self.two_phase_commit(&runtime, session_key, call, tx, reads)
+            }
             _ => None,
         };
         let reply = if let Some(reply) = pooled {
@@ -1333,9 +1373,14 @@ impl RepoHandle {
             // no runtime to drive the pool: the engine's own single-lock O(k) delta commit
             // (still atomic, still `tx_alive` on failure).
             let counted = {
-                let mut inner = self.mcp().lock();
-                self.mcp()
-                    .run_locked(&mut inner, self.adapter().as_ref(), session_key, msg)
+                let mut inner = mcp.lock();
+                mcp.run_locked_guarded(
+                    &mut inner,
+                    self.adapter().as_ref(),
+                    session_key,
+                    msg,
+                    tx.as_ref().zip(reads),
+                )
             };
             self.apply_counts(counted)
         };
@@ -1376,6 +1421,7 @@ impl RepoHandle {
         session_key: &str,
         call: &ToolCall<'_>,
         tx: &TxHandle,
+        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
     ) -> Option<Value> {
         let tx_id = tx.tx_id;
         let meta = CommitMeta {
@@ -1387,10 +1433,11 @@ impl RepoHandle {
             timestamp_ms: Some(self.mcp().clock.now_ms()),
         };
         let id = call.id.clone();
-        let outcome = self
-            .mcp()
-            .committer()
-            .two_phase_commit_blocking(runtime, tx, &meta);
+        let committer = self.mcp().committer();
+        let outcome = match reads {
+            Some(reads) => committer.two_phase_commit_guarded(runtime, tx, &meta, reads),
+            None => committer.two_phase_commit_blocking(runtime, tx, &meta),
+        };
         Some(match outcome {
             Ok(CommitOutcome::TooLarge { .. }) => {
                 self.mcp().large_repo.store(true, Ordering::Relaxed);
@@ -1418,6 +1465,9 @@ impl RepoHandle {
                 }
                 tool_reply(id, true, warnings, result)
             }
+            Ok(CommitOutcome::ReadConflict(conflict)) => {
+                tool_reply(id, false, no_warnings(), conflict.into_result())
+            }
             Ok(CommitOutcome::Rejected(e)) => {
                 let mut extra = Map::new();
                 if let CommitError::ValidationFailed(diags) = &e {
@@ -1433,6 +1483,17 @@ impl RepoHandle {
                 reason,
             }) => {
                 let mut extra = Map::new();
+                if reads.is_some()
+                    && !conflicting_symbols.is_empty()
+                    && let Ok(conflict) = sace_mcp::apply_edits::ApplyConflict::write(
+                        self.store().as_ref(),
+                        &tx.target_ref,
+                        conflicting_symbols.clone(),
+                    )
+                    && let Value::Object(fields) = conflict.into_result()
+                {
+                    extra.extend(fields);
+                }
                 extra.insert("needs_rebase".into(), Value::Bool(true));
                 extra.insert("head_commit".into(), Value::from(head_commit));
                 extra.insert("conflicting_symbols".into(), json!(conflicting_symbols));
@@ -1632,17 +1693,26 @@ impl RepoHandle {
         tool: &str,
         args: &Value,
         tx: TxHandle,
-    ) -> (ToolResponse, BTreeSet<String>, Option<TxHandle>) {
+    ) -> (
+        ToolResponse,
+        BTreeSet<String>,
+        Option<TxHandle>,
+        Option<sace_mcp::apply_edits::SessionCursor>,
+    ) {
         let tx_id = tx.tx_id;
         let mcp = self.mcp();
         let mut reader = mcp.checkout_reader();
         reader.adopt_detached_tx(tx);
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
-        let (response, reads) =
-            reader.handle_detached_read(&mut pooled_reads::PooledReads(store), adapter, tool, args);
+        let (response, reads, observed) = reader.handle_detached_read_with_observations(
+            &mut pooled_reads::PooledReads(store),
+            adapter,
+            tool,
+            args,
+        );
         let copy = reader.release_detached_tx(tx_id);
         mcp.return_reader(reader);
-        (response, reads, copy)
+        (response, reads, copy, observed)
     }
 
     /// Attach `session_key`'s piggybacked stale-contract warnings to `response` (only this step
@@ -1654,10 +1724,14 @@ impl RepoHandle {
         args: &Value,
         mut response: ToolResponse,
         reads: &BTreeSet<String>,
+        observed: Option<sace_mcp::apply_edits::SessionCursor>,
     ) -> Value {
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
         let slot = self.mcp().cursor_slot(session_key);
         let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(observed) = observed {
+            cursor.merge_observations(observed);
+        }
         response.warnings = McpServer::piggyback_warnings(store, &mut cursor, args, reads);
         drop(cursor);
         detached_reply(&call.id, &response)
@@ -1680,9 +1754,9 @@ impl RepoHandle {
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
         };
         let args = call_arguments(msg);
-        let (response, reads, _) =
+        let (response, reads, _, observed) =
             self.run_on_tx_copy(self.adapter().as_ref(), call.tool, &args, tx);
-        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads))
+        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed))
     }
 
     /// A [`TX_STAGE_TOOLS`] call with a `tx_id`, in three phases (issue #64):
@@ -1715,7 +1789,7 @@ impl RepoHandle {
         // Fast AST staging lane (issue #100): parse / analysis runs on the repo's dedicated
         // fast adapter, NEVER on a compiler-pool worker, so staging answers in milliseconds
         // even while every compiler worker sits in a slow `validate_scoped`.
-        let (mut response, reads, staged) =
+        let (mut response, reads, staged, observed) =
             self.run_on_tx_copy(self.fast_adapter().as_ref(), call.tool, &args, tx);
         // Persist BEFORE landing, while the tx is still marked mutating (no other staging call
         // or commit can interleave): an acknowledged stage is always durable.
@@ -1740,6 +1814,7 @@ impl RepoHandle {
                 &args,
                 refused,
                 &reads,
+                observed,
             ));
         }
         if let Err(gone) = guard.land(staged) {
@@ -1749,11 +1824,179 @@ impl RepoHandle {
                 result: json!({ "error": gone }),
             };
         }
-        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads))
+        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed))
     }
 }
 
 impl RepoHandle {
+    /// Compose the same durable begin, off-lock stage/test/commit and abort used by ordinary
+    /// tools. Internal calls own their lane permits, so tests never hold a compiler permit.
+    fn mcp_apply_edits(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
+        let args = match sace_mcp::apply_edits::ApplyEditArgs::parse(call.args) {
+            Ok(args) => args,
+            Err(error) => {
+                return tool_reply(
+                    call.id.clone(),
+                    false,
+                    no_warnings(),
+                    json!({ "error": error, "tx_alive": false }),
+                );
+            }
+        };
+        let slot = self.mcp().cursor_slot(session_key);
+        let reads = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read_set(&args);
+        let message = |name: &str, args: &Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": call.id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args },
+            })
+        };
+        let run = |name: &str, args: Value| {
+            self.handle_jsonrpc(session_key, &message(name, &args))
+                .unwrap_or_else(|| {
+                    rpc_error(
+                        call.id.clone(),
+                        rpc_code::INTERNAL_ERROR,
+                        format!("apply_edits: {name} returned no reply"),
+                    )
+                })
+        };
+        let opened = run("begin_tx", args.begin_params());
+        let Some(tx_id) = tool_response(&opened)
+            .filter(|response| response["ok"].as_bool() == Some(true))
+            .and_then(|response| response["result"]["tx_id"].as_u64())
+        else {
+            return opened;
+        };
+        let finish_error = |reply: Value| {
+            if !args.keep_tx_on_error {
+                let abort_args = json!({ "tx_id": tx_id });
+                let abort = ToolCall {
+                    id: call.id.clone(),
+                    tool: "abort",
+                    args: &abort_args,
+                    tx_id: Some(tx_id),
+                };
+                let _closed =
+                    self.mcp_abort(session_key, &message("abort", &abort_args), &abort, tx_id);
+            }
+            let alive = self.mcp().tx_snapshot(tx_id).is_some();
+            let update = |fields: &mut Map<String, Value>| {
+                fields.insert("tx_alive".into(), json!(alive));
+                if alive {
+                    fields.insert("tx_id".into(), json!(tx_id));
+                } else {
+                    fields.remove("tx_id");
+                }
+            };
+            if let Some(mut response) = tool_response(&reply) {
+                if let Some(result) = response["result"].as_object_mut() {
+                    update(result);
+                }
+                return tool_reply(
+                    call.id.clone(),
+                    false,
+                    response["warnings"].clone(),
+                    response["result"].clone(),
+                );
+            }
+            let mut reply = reply;
+            if let Some(error) = reply["error"].as_object_mut() {
+                let data = error.entry("data").or_insert_with(|| json!({}));
+                if let Some(fields) = data.as_object_mut() {
+                    update(fields);
+                }
+            }
+            reply
+        };
+        let staged = run("stage_batch", args.stage_params(tx_id));
+        if !tool_ok(&staged) {
+            return finish_error(staged);
+        }
+        let stage = tool_response(&staged).unwrap_or(Value::Null);
+        // Detect observations from before begin_tx even when those changes would also
+        // fail compiler validation or an inline test. Phase 2 repeats the guard under lock.
+        if let Some(tx) = self.mcp().tx_snapshot(tx_id) {
+            let conflict = match reads.conflict(self.store().as_ref(), &tx) {
+                Ok(Some(conflict)) => Some(conflict.into_result()),
+                Ok(None) => None,
+                Err(error) => Some(json!({ "error": error.to_string() })),
+            };
+            if let Some(conflict) = conflict {
+                return finish_error(tool_reply(call.id.clone(), false, no_warnings(), conflict));
+            }
+        }
+        let mut extra = Map::new();
+        if let Some(test) = args.test_params(tx_id) {
+            let reply = run("run_tests", test);
+            let Some(response) = tool_response(&reply) else {
+                return finish_error(reply);
+            };
+            if response["ok"].as_bool() != Some(true)
+                || response["result"]["passed"].as_bool() != Some(true)
+            {
+                return finish_error(tool_reply(
+                    call.id.clone(),
+                    false,
+                    response["warnings"].clone(),
+                    json!({ "error": "inline test failed", "test": response["result"] }),
+                ));
+            }
+            extra.insert("test".into(), response["result"].clone());
+        }
+        let commit_args = args.commit_params(tx_id);
+        let class = crate::scheduler::run_tests_class(&commit_args, false);
+        let _permit = match self
+            .mcp()
+            .scheduler()
+            .admit_lane(crate::scheduler::JobLane::Compile, class)
+        {
+            Ok(permit) => permit,
+            Err(refused) => {
+                return finish_error(crate::scheduler::admission_rejected_reply(
+                    call.id.clone(),
+                    Some(tx_id),
+                    &refused,
+                ));
+            }
+        };
+        let commit = ToolCall {
+            id: call.id.clone(),
+            tool: "commit",
+            args: &commit_args,
+            tx_id: Some(tx_id),
+        };
+        let result = self
+            .mcp_commit_with_reads(
+                session_key,
+                &message("commit", &commit_args),
+                &commit,
+                tx_id,
+                Some(&reads),
+            )
+            .unwrap_or_else(|| {
+                rpc_error(
+                    call.id.clone(),
+                    rpc_code::INTERNAL_ERROR,
+                    "apply_edits: commit returned no reply",
+                )
+            });
+        if !tool_ok(&result) {
+            return finish_error(result);
+        }
+        extra.insert("op_count".into(), stage["result"]["op_count"].clone());
+        extra.insert(
+            "advisory_diagnostics".into(),
+            stage["result"]["advisory_diagnostics"].clone(),
+        );
+        with_result_fields(result, extra)
+    }
+
     /// A tx-free [`POOLED_READ_TOOLS`] call on an idle reader server over the repo's pooled
     /// read-only WAL connections ([`RepoHandle::store`], one read transaction per store call):
     /// it takes neither the runtime's server lock nor its writer connection, so reads of every
@@ -1777,7 +2020,7 @@ impl RepoHandle {
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
         let mcp = self.mcp();
         let mut reader = mcp.checkout_reader();
-        let (mut response, reads) = reader.handle_detached_read(
+        let (mut response, reads, observed) = reader.handle_detached_read_with_observations(
             &mut pooled_reads::PooledReads(store),
             self.adapter().as_ref(),
             call.tool,
@@ -1785,7 +2028,7 @@ impl RepoHandle {
         );
         after(&mut reader, &mut response);
         mcp.return_reader(reader);
-        self.reply_with_session_warnings(session_key, call, &args, response, &reads)
+        self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed)
     }
 
     /// `export_git` (Admin) without a `tx_id`: store READS plus an adapter projection of a whole
@@ -1824,6 +2067,9 @@ impl McpBackend for RepoHandle {
         let Some(call) = ToolCall::parse(msg) else {
             return self.raw_jsonrpc(session_key, msg);
         };
+        if call.tool == "apply_edits" {
+            return Some(self.mcp_apply_edits(session_key, &call));
+        }
         // Lane admission (issue #101, Model 27), held until this call returns: the reservation
         // is released on success, error, timeout, cancellation and an unwinding panic alike. A
         // heavy call on a tx renews its lease first, so an agent backing off on a `429` keeps
@@ -3441,6 +3687,27 @@ mod read_pool_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn batch_discovery_reader_calls() -> [(&'static str, Value); 4] {
+        [
+            (
+                "search_symbols",
+                json!({ "queries": ["alp", "alpha", "gamma"], "limit": 2 }),
+            ),
+            (
+                "search_symbols",
+                json!({ "queries": ["alpha", "gamma"], "mode": "hybrid", "include_deps": true }),
+            ),
+            (
+                "grep_graph",
+                json!({ "patterns": ["alpha", "gamma"], "max_matches_per_pattern": 1 }),
+            ),
+            (
+                "read_container",
+                json!({ "paths": ["src/a.test", "missing.test"], "bodies": true }),
+            ),
+        ]
+    }
+
     #[test]
     fn pooled_replies_match_the_stateful_path_byte_for_byte() {
         let (_reg, h, dir) = seeded("parity");
@@ -3471,6 +3738,10 @@ mod read_pool_tests {
                 "read_symbols",
                 json!({ "symbol_ids": ["alpha", "beta", "missing"], "include_outline": true, "include_deps": true, "include_imports": true }),
             ),
+            (
+                "read_neighborhood",
+                json!({ "symbol_ids": ["alpha", "beta", "missing"], "caller_depth": 2 }),
+            ),
             ("read_container", json!({ "path": "src/a.test" })),
             (
                 "read_container",
@@ -3480,6 +3751,7 @@ mod read_pool_tests {
             ("read_dependency", json!({ "symbol_id": "dep:none" })),
             ("log_commits", json!({ "limit": 3 })),
             ("commit_info", json!({})),
+            ("diff_refs", json!({ "commit_id": head_commit })),
             ("list_branches", json!({})),
             ("find_impacted_tests", json!({ "symbol_ids": ["alpha"] })),
             ("preview_merge", json!({ "commits": [head_commit] })),
@@ -3492,7 +3764,8 @@ mod read_pool_tests {
             ),
         ];
         let mut covered = BTreeSet::new();
-        for (i, (tool, args)) in cases.iter().enumerate() {
+        let batch_cases = batch_discovery_reader_calls();
+        for (i, (tool, args)) in cases.iter().chain(&batch_cases).enumerate() {
             let request = msg(tool, args);
             assert!(
                 is_pooled_read(&ToolCall::parse(&request).unwrap()),
@@ -3501,6 +3774,9 @@ mod read_pool_tests {
             covered.insert(*tool);
             // Fresh sessions on both sides: identical (empty) cursors.
             let pooled = h.handle_jsonrpc(&format!("pooled-{i}"), &request).unwrap();
+            if i >= cases.len() {
+                let _ = ok_response(tool, &pooled);
+            }
             let (stateful, _, _) =
                 h.mcp()
                     .handle_jsonrpc(h.adapter().as_ref(), &format!("stateful-{i}"), &request);
@@ -3982,7 +4258,7 @@ mod read_pool_tests {
                     if tool == "read_dependency" {
                         continue;
                     }
-                    let args = json!({ "tx_id": tx_b, "symbol_id": "alpha", "query": "alp",
+                    let args = json!({ "tx_id": tx_b, "symbol_id": "alpha", "symbol_ids": ["alpha"], "query": "alp",
                         "pattern": "alpha", "target": "main" });
                     let (_, t) = timed(&g.h, "agent-b", tool, &args);
                     // A lock wait would last until the gate opens; heavier reads (e.g.

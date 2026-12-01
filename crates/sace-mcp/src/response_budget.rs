@@ -1,6 +1,6 @@
 //! Response token budget (#72): successful replies of the potentially unbounded read tools
-//! (`list_containers`, `search_symbols`, `grep_graph`, `read_container`) are checked against a
-//! [`TokenBudget`] and, when over its hard ceiling, cut down structurally into valid JSON carrying
+//! (`list_containers`, `search_symbols`, `grep_graph`, `read_container`, `diff_refs`) are checked
+//! against a [`TokenBudget`]. Replies over its hard ceiling are cut down into valid JSON with
 //! `truncated: true`, `omitted_items`, `total_bytes` and a narrowing `continuation_hint`.
 //!
 //! The server-wide budget comes from `SACE_MCP_MAX_RESPONSE_BYTES` (default 25k tokens / 100 KB,
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 /// Tools whose successful replies are budgeted, each with the narrowing hint its marker carries
 /// (naming only parameters that tool accepts).
-const BUDGETED_TOOLS: [(&str, &str); 4] = [
+const BUDGETED_TOOLS: [(&str, &str); 5] = [
     (
         "list_containers",
         "reply truncated to fit the response budget: re-run list_containers with a narrower \
@@ -37,6 +37,10 @@ const BUDGETED_TOOLS: [(&str, &str); 4] = [
         "reply truncated to fit the response budget: re-run read_container without bodies=true \
          for the outline, read single symbols with read_symbol / read_symbols, or pass a larger \
          max_bytes",
+    ),
+    (
+        "diff_refs",
+        "Narrow path_prefix, select a commit_id, or raise max_bytes",
     ),
 ];
 

@@ -309,3 +309,60 @@ sace doctor --runtime: `myrepo` is healthy
 **`--json`** prints `{ "ok": bool, "repo": "<id>", "checks": [{ "name", "status": "ok"|"warn"|"fail"|"skip", "detail", "hint"? }] }` in the order above. For agent instructions: *"Run `sace-server doctor --runtime --json ...` first; if it exits non-zero, report the `fail` checks with their `hint` and stop."*
 
 Setup-time detection (`sace doctor` without `--runtime`: toolchains, adapter discovery, `sace.toml`) is tracked in #38 and #142.
+
+## Run parallel agents in one workspace
+
+Add the [SACE agent template](./SACE_AGENT_TEMPLATE.md) to your project's `AGENTS.md` or `CLAUDE.md` and connect each agent to the same repository MCP endpoint. Select shared or local workspace mode when launching the agents.
+
+Give each agent the same SACE branch name and a distinct set of symbols. Each agent opens its own transaction with `begin_tx(ref: "<branch>")`, stages and tests its slice, rebases when needed, and commits to that branch. Dependent agents can read the shared branch after a commit lands.
+
+## 8. Work in the symbol graph
+
+Set `--tool-profile graph` on `sace-mcp` or `sace-server serve`, or append `?profile=graph`
+to a Streamable HTTP MCP URL. The graph profile advertises symbol search, graph reads, and testing. HTTP still filters the
+list by the token's role.
+
+1. Find target symbols with `search_symbols` or `grep_graph`.
+2. Read several target bodies with `read_symbols`, or use `read_neighborhood` to load the bodies
+   with nearby dependency contracts and caller signatures. Dependencies default to one hop and
+   callers are opt-in. Each neighbor is listed once with its dependency or caller hop. Use `include_bodies: "all"` when you need neighbor implementations.
+3. Use `apply_edits` when available. Pass a `test` command with `impacted_only: true` to validate
+   the staged changes before the tool commits. For a multi-step edit, use `begin_tx`,
+   `stage_batch`, `run_tests` with the transaction ID and `impacted_only: true`, then `commit`.
+
+For an agent system prompt, use:
+
+> Search for the relevant symbols, read their bodies and graph neighbors, and make small edits
+> through SACE. Test the staged changes before committing. Work on the assigned SACE branch and
+> use symbol-level transactions for parallel changes. Export to Git when opening a pull request.
+> Do not create Git worktrees or duplicate local checkouts.
+
+## Use the `sace` CLI
+
+To install from a source checkout, run `cargo install --path crates/sace-server --bin sace --locked`. To build without installing, run `cargo build --release -p sace-server --bin sace` and put the binary on your PATH.
+
+MCP advertises the `core` tool profile by default. Set `--tool-profile full`, `SACE_TOOL_PROFILE=full`, or append `?profile=full` to the HTTP MCP URL to list every tool your role can call.
+
+```bash
+sace up .
+sace up https://git.example.com/team/project.git --token-env GIT_TOKEN
+sace connect codex
+sace status --json
+sace doctor --json
+```
+
+`sace up` starts the local daemon as needed and imports each new checkout through the live repository endpoint. It reuses an existing registration for the same checkout. The CLI detects installed language adapters and uses built-in adapters and text fallback for the remaining files. Install sidecars in `~/.sace/bin` or on your PATH.
+
+For HTTPS Git authentication, use a Git credential helper, `--token-env`, or `--prompt`. SACE stores supplied credentials in `~/.sace/credentials.json`; SSH URLs use your Git and SSH setup. For a clean checkout with an `origin` remote, `sace up` enables automatic sync of `origin/main`; use `--auto-sync-secs` to change its interval. `sace status` shows the latest result and conflicts.
+
+Project MCP entries in `.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, and `.agents/mcp_config.json` launch the same `sace` binary as a stdio bridge. Git excludes these files locally. The managed block in `AGENTS.md` and `CLAUDE.md` tells parallel agents to use the same SACE branch in the existing workspace. In T3 Code, open that workspace and use the project configuration for your selected provider.
+
+```bash
+sace share --repo project
+```
+
+Send the printed `sace join "sace://…"` command privately to the teammate who needs access. The command includes their repository token and the SHA-256 fingerprint of the server certificate. On the other computer, run it from the project directory. The CLI checks the certificate fingerprint before sending the token and stores the verified remote in `~/.sace/remotes.toml`.
+
+`sace init` is an alias for `sace up`. Use `sace connect <client>` to refresh one client’s configuration. `status` and `doctor` emit JSON, and `sace up --json` returns the repository id and checkout path. Unknown commands exit with code 2, and command failures exit with code 1.
+
+`sace down` drains and stops the local daemon. `sace server --help` lists the legacy server commands.

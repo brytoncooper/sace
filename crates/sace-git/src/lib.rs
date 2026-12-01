@@ -686,7 +686,7 @@ impl TempWorktree {
             );
             let _ = fs::remove_dir_all(&dir);
         }
-        let mut args = vec!["worktree", "add"];
+        let mut args = vec!["-c", "core.autocrlf=false", "worktree", "add"];
         args.extend_from_slice(extra);
         let dir_s = dir.to_string_lossy().into_owned();
         // `extra` ends with the start point; the path goes right before it.
@@ -788,7 +788,7 @@ pub fn materialize_slices_git(
             &["-b", &branch, &start],
         )?;
         let rep = export_surgical(adapter, &prev_snap, &s.snapshot, &wt.dir, &wt.dir)?;
-        git(&wt.dir, &["add", "-A"])?;
+        git(&wt.dir, &["-c", "core.autocrlf=false", "add", "-A"])?;
         let mut names = s.symbol_names.clone();
         names.sort();
         let msg = format!(
@@ -800,7 +800,7 @@ pub fn materialize_slices_git(
             s.paths.join(", ")
         );
         let mut args = ident_refs.clone();
-        args.extend_from_slice(&["commit", "--no-verify", "--allow-empty", "-q", "-m", &msg]);
+        args.extend_from_slice(&["commit", "--allow-empty", "-q", "-m", &msg]);
         git(&wt.dir, &args)?;
         let sha = git(&wt.dir, &["rev-parse", "HEAD"])?.trim().to_string();
         drop(wt);
@@ -1579,3 +1579,5 @@ pub fn advance_worktree(repo: &Path, to: &str) -> WorktreeSync {
         Err(e) => skipped(e.to_string()),
     }
 }
+
+pub mod pr;

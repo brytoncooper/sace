@@ -2758,6 +2758,14 @@ pub fn load_check_slice_delta(
     // Plus every container where `HEAD` differs from the on-disk checkout the adapter mirrors
     // unprojected files from (`disk_drift_seeds`).
     seed_ctrs.extend(disk_drift_seeds(store, &tx.target_ref));
+    let auxiliary = adapter.validation_auxiliary_files();
+    if !auxiliary.is_empty() {
+        for path in store.container_paths_in_snapshot(check_snap_id)? {
+            if crate::adapter::matches_validation_auxiliary_file(&path, &auxiliary) {
+                seed_ctrs.extend(store.find_container_by_path_in_snapshot(check_snap_id, &path)?);
+            }
+        }
+    }
     let check_slice = store.get_closure_snapshot(check_snap_id, &seed_ctrs)?;
     let mut member_guarded: BTreeSet<ContainerId> = tx.order_touched.clone();
     member_guarded.extend(tx.container_writes.keys().cloned());

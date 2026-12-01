@@ -437,7 +437,9 @@ mod tests {
         assert!(resp.contains(r#"{"ok":true}"#), "{resp}");
         stop(tx, handle).await;
         assert!(
-            TcpStream::connect(addr).await.is_err(),
+            https_get(addr, &connector(&pki, false), "/healthz")
+                .await
+                .is_err(),
             "listener must be closed after shutdown"
         );
     }

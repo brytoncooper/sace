@@ -115,6 +115,7 @@ fn retry_safe(method: &str) -> bool {
             | "rename_symbol_body"
             | "import_repo"
             | "import_files"
+            | "validation_auxiliary_files"
     )
 }
 
@@ -177,17 +178,63 @@ enum CallError {
     Crashed(String),
 }
 
+/// Last state observed by a stdio supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum StdioHealthState {
+    Healthy,
+    Respawning,
+    Unavailable,
+}
+
+impl StdioHealthState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Respawning => "respawning",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// A nonblocking view of one stdio adapter's last observed supervisor state.
+#[derive(Clone, Debug)]
+pub struct StdioHealth(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl StdioHealth {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            StdioHealthState::Healthy as u8,
+        )))
+    }
+
+    fn set(&self, state: StdioHealthState) {
+        self.0.store(state as u8, Ordering::Release);
+    }
+
+    /// Read health without locking or sending an RPC to a busy worker.
+    pub fn status(&self) -> StdioHealthState {
+        match self.0.load(Ordering::Acquire) {
+            value if value == StdioHealthState::Healthy as u8 => StdioHealthState::Healthy,
+            value if value == StdioHealthState::Respawning as u8 => StdioHealthState::Respawning,
+            _ => StdioHealthState::Unavailable,
+        }
+    }
+}
+
 /// Supervised subprocess JSON-RPC client implementing [`LanguageAdapter`] for any external
 /// sidecar (see the crate docs for the respawn / generation-fence protocol).
 pub struct StdioAdapter {
     language: String,
     mode: SoundnessMode,
+    auxiliary_files: std::sync::OnceLock<Vec<String>>,
     config: SpawnConfig,
     state: Mutex<Supervised>,
     /// Lock-free mirror of `Supervised::generation` (readable while a call is in flight).
     generation: AtomicU64,
     /// Lock-free mirror of the live child's pid (`0` = no live child).
     child_pid: AtomicU32,
+    health: StdioHealth,
 }
 
 impl std::fmt::Debug for StdioAdapter {
@@ -234,6 +281,7 @@ impl StdioAdapter {
         Ok(Self {
             language: language.into(),
             mode,
+            auxiliary_files: std::sync::OnceLock::new(),
             config,
             state: Mutex::new(Supervised {
                 pipe: Some(pipe),
@@ -242,6 +290,7 @@ impl StdioAdapter {
             }),
             generation: AtomicU64::new(0),
             child_pid: AtomicU32::new(pid),
+            health: StdioHealth::new(),
         })
     }
 
@@ -257,6 +306,11 @@ impl StdioAdapter {
         (pid != 0).then_some(pid)
     }
 
+    /// Health observed by the supervisor, without running a probe.
+    pub fn health(&self) -> StdioHealth {
+        self.health.clone()
+    }
+
     /// Lock the supervisor. A panic while the lock was held may have left a half-read reply on
     /// the pipe, so a poisoned lock retires its child (the next call respawns) instead of
     /// wedging the slot forever.
@@ -265,6 +319,7 @@ impl StdioAdapter {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
+                self.health.set(StdioHealthState::Unavailable);
                 drop(guard.pipe.take());
                 self.child_pid.store(0, Ordering::Release);
                 self.state.clear_poison();
@@ -277,6 +332,7 @@ impl StdioAdapter {
     /// bounded backoff of the current crash streak. On failure the slot stays dead and the NEXT
     /// call tries again (no permanent wedge).
     fn respawn(&self, st: &mut Supervised) -> Result<(), String> {
+        self.health.set(StdioHealthState::Respawning);
         // `ProcessPipe::drop` closes stdin, waits briefly, then kills and reaps the child.
         drop(st.pipe.take());
         self.child_pid.store(0, Ordering::Release);
@@ -294,11 +350,13 @@ impl StdioAdapter {
                     st.pipe = Some(pipe);
                     st.generation = generation;
                     self.generation.store(generation, Ordering::Release);
+                    self.health.set(StdioHealthState::Healthy);
                     return Ok(());
                 }
                 Err(e) => last_error = e,
             }
         }
+        self.health.set(StdioHealthState::Unavailable);
         Err(last_error)
     }
 
@@ -640,6 +698,17 @@ impl LanguageAdapter for StdioAdapter {
             .unwrap_or_default()
     }
 
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.auxiliary_files
+            .get_or_init(|| {
+                self.call("validation_auxiliary_files", json!({}))
+                    .ok()
+                    .and_then(|value| serde_json::from_value(value).ok())
+                    .unwrap_or_default()
+            })
+            .clone()
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,
@@ -660,8 +729,14 @@ impl LanguageAdapter for StdioAdapter {
                 seeds.insert(sv.container_id.clone());
             }
         }
+        let auxiliary = self.auxiliary_files.get().map_or(&[][..], Vec::as_slice);
         for (cid, ctr) in &overlay_snapshot.containers {
-            if ctr.members.is_empty() {
+            if ctr.members.is_empty()
+                || sace_engine::adapter::matches_validation_auxiliary_file(
+                    &ctr.path_meta,
+                    auxiliary,
+                )
+            {
                 seeds.insert(cid.clone());
             }
         }

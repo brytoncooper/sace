@@ -40,8 +40,13 @@ pub fn project_with(
                 text.push_str(&sv.body);
                 Some(sv.symbol_id.clone())
             }
-            Element::Inner(t) | Element::Import(t) => {
+            Element::Inner(t) => {
                 text.push_str(t);
+                None
+            }
+            Element::Import(t) => {
+                let (_, source) = split_import_gap(t);
+                text.push_str(source);
                 None
             }
         };
@@ -144,15 +149,17 @@ enum Element<'a> {
     Symbol(&'a SymbolVersion),
 }
 
-/// Separator after `a` when `b` follows. Mirrors common (rustfmt) layout, measured on real
-/// crates: inner attributes and import runs are tight, except for a blank line between inner
-/// docs (`//!`) and inner attributes (`#![..]`); a blank line follows the inner-attribute block;
-/// consecutive single-line items of one kind (`mod a;` / `mod b;`, `const`s, type aliases,
-/// macro calls) are tight; everything else is separated by one blank line.
-fn separator(a: &Element<'_>, b: &Element<'_>) -> &'static str {
+/// Separator after `a` when `b` follows. Import runs preserve recorded blank lines and
+/// default to a single newline. A blank line separates inner docs (`//!`) from inner
+/// attributes (`#![..]`) and follows the inner-attribute block.
+/// Consecutive single-line items of one kind (`mod a;` / `mod b;`, `const`s, type aliases,
+/// macro calls) are tight. Everything else is separated by one blank line.
+fn separator<'a>(a: &Element<'_>, b: &Element<'a>) -> &'a str {
     let tight = match (a, b) {
         (Element::Inner(x), Element::Inner(y)) => !is_inner_doc(x) || is_inner_doc(y),
-        (Element::Import(_), Element::Import(_)) => true,
+        (Element::Import(_), Element::Import(entry)) => {
+            return split_import_gap(entry).0.unwrap_or("\n");
+        }
         (Element::Symbol(x), Element::Symbol(y)) => {
             x.kind == y.kind && !x.body.contains('\n') && !y.body.contains('\n')
         }
@@ -248,6 +255,18 @@ fn is_inner_doc(entry: &str) -> bool {
     core.starts_with("//!") || core.starts_with("/*!")
 }
 
+/// Split the original blank-line gap from an import so projection can reuse it only
+/// when the import still follows another import.
+fn split_import_gap(entry: &str) -> (Option<&str>, &str) {
+    let source = entry.trim_start();
+    let gap = &entry[..entry.len() - source.len()];
+    if gap.split('\n').nth(2).is_some() {
+        (Some(gap), source)
+    } else {
+        (None, entry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +323,43 @@ mod tests {
                         .all(|b| b == b'\n')
                 );
             }
+        }
+    }
+
+    #[test]
+    fn grouped_use_imports_round_trip_byte_for_byte() {
+        let sources = [
+            concat!(
+                "use std::fmt;\n",
+                "use std::{fs, path};\n",
+                "\n",
+                "use crate::local;\n",
+                "\n",
+                "fn f() {}\n",
+            ),
+            concat!(
+                "mod local;\n",
+                "\n",
+                "pub use local::First;\n",
+                "\n",
+                "pub use local::Second;\n",
+                "\n",
+                "fn f() {}\n",
+            ),
+            concat!(
+                "mod local;\n",
+                "\n",
+                "pub use local::First;\n",
+                "\n",
+                "pub use local::Second;\n",
+            ),
+            "use std::fmt;\n \t\n\nuse std::io;\n",
+        ];
+        for source in sources {
+            let snapshot = import(source);
+            let projected = text(&snapshot);
+            assert_eq!(projected, source);
+            assert_eq!(import(&projected).snapshot_id, snapshot.snapshot_id);
         }
     }
 

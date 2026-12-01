@@ -225,7 +225,7 @@ fn join_url(base: &str, path: &str) -> String {
 }
 
 /// RFC 3986 percent-encoding of everything but unreserved characters.
-fn encode_component(raw: &str) -> String {
+pub(crate) fn encode_component(raw: &str) -> String {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {

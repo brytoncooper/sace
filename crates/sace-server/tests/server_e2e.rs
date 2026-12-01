@@ -2372,6 +2372,7 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
         ("config".to_string(), vec!["builtin".to_string()]),
         ("sql".to_string(), vec!["builtin".to_string()]),
         (py_lang.clone(), py_argv.clone()),
+        ("text".to_string(), vec!["builtin:**".to_string()]),
     ];
     assert_eq!(persisted["adapters"], json!(expected_adapters), "{on_disk}");
     assert_eq!(persisted["repo_root"], json!(canonical_root), "{on_disk}");
@@ -2472,6 +2473,142 @@ async fn post_repos_onboards_a_polyglot_repo_with_import_and_serves_mcp_without_
         .get("/v1/repos/repo-a/head", Some(&reader))
         .await;
     assert_eq!(repo_a.status, StatusCode::OK, "{}", repo_a.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
+    let server = boot_server("default-text", &[]).await;
+    let admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let root = server.dir.join("source");
+    std::fs::create_dir_all(&root).unwrap();
+    let files = [
+        ("Spec.tla", "\u{feff}---- MODULE Spec ----\r\n===="),
+        ("Design.bsv", "package Design;\nendpackage\n"),
+        ("Cargo.lock", "version = 4\n"),
+        ("lib.rs", "pub fn value() -> u8 { 1 }\n"),
+        (
+            "schema.sql",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+        ),
+    ];
+    for (path, body) in files {
+        std::fs::write(root.join(path), body).unwrap();
+    }
+    std::fs::write(root.join("bin"), b"binary\0").unwrap();
+    let register = |id: &str| json!({"repo_id": id, "repo_root": root, "import": true});
+    let response = post_repo(&server, &admin, &register("mixed")).await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    assert_eq!(response.json()["containers"], json!(files.len()));
+
+    let mcp = server.mcp("mixed", &admin).await;
+    let base = head_commit(&mcp).await;
+    let initial = mcp.ok("list_containers", json!({})).await;
+    let containers = initial["containers"].as_array().unwrap();
+    for (path, _) in files {
+        assert!(
+            containers
+                .iter()
+                .any(|container| container["path"] == path && container["language"] == "text"),
+            "{path} must be owned by the fallback: {initial}"
+        );
+    }
+
+    let tx = mcp.ok("begin_tx", json!({})).await["tx_id"].clone();
+    let edits = [
+        ("Spec.tla", "MODULE Spec", "MODULE Updated"),
+        ("lib.rs", "1", "2"),
+    ];
+    for (path, old, new) in edits {
+        let outline = mcp.ok("read_container", json!({"path": path})).await;
+        let symbol_id = &outline["outline"][0]["symbol_id"];
+        assert!(symbol_id.is_string(), "{outline}");
+        mcp.ok(
+            "replace_in_symbol",
+            json!({"tx_id": tx, "symbol_id": symbol_id, "old": old, "new": new}),
+        )
+        .await;
+    }
+    assert_eq!(head_commit(&mcp).await, base);
+    let staged = mcp
+        .ok(
+            "run_tests",
+            json!({"tx_id": tx, "command": "cat", "args": ["Spec.tla", "lib.rs"]}),
+        )
+        .await;
+    assert_eq!(staged["passed"], true, "{staged}");
+    assert_eq!(
+        staged["stdout"],
+        "\u{feff}---- MODULE Updated ----\r\n====pub fn value() -> u8 { 2 }\n"
+    );
+    mcp.ok("commit", json!({"tx_id": tx})).await;
+    assert_ne!(head_commit(&mcp).await, base);
+
+    let exported = server.dir.join("exported");
+    mcp.ok("export_git", json!({"out_dir": exported})).await;
+    for (path, body) in files {
+        let expected = edits
+            .iter()
+            .find(|(edited, _, _)| *edited == path)
+            .map_or_else(|| body.to_owned(), |(_, old, new)| body.replace(old, new));
+        assert_eq!(
+            std::fs::read(exported.join(path)).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), body.as_bytes());
+    }
+
+    let promoted = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/mixed/adapters",
+            Some(&admin),
+            &[],
+            Some(&json!({"adapters": ["sql=builtin"]})),
+        )
+        .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.text());
+    let after = mcp.ok("list_containers", json!({})).await;
+    let containers = after["containers"].as_array().unwrap();
+    let schema: Vec<_> = containers
+        .iter()
+        .filter(|container| container["path"] == "schema.sql")
+        .collect();
+    assert_eq!(schema.len(), 1, "{after}");
+    assert_eq!(schema[0]["language"], "sql");
+    let run = mcp
+        .ok(
+            "run_tests",
+            json!({"command": "cat", "args": ["schema.sql"]}),
+        )
+        .await;
+    assert_eq!(run["passed"], true, "{run}");
+    assert_eq!(run["stdout"], files[4].1);
+
+    let mut disabled = register("opt-out");
+    disabled["adapters"] = json!(["sql=builtin"]);
+    disabled["default_text_fallback"] = json!(false);
+    let response = post_repo(&server, &admin, &disabled).await;
+    assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    assert_eq!(response.json()["containers"], 1);
+
+    let cli_data = server.dir.join("cli-data");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_sace-server"))
+        .args(["repo", "register", "--id", "mixed", "--data-dir"])
+        .arg(&cli_data)
+        .arg("--root")
+        .arg(&root)
+        .arg("--import")
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let registration: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(registration["adapters"], json!([["text", ["builtin:**"]]]));
+    assert!(registration["imported_commit_id"].is_string());
 }
 
 /// Bearer token the Git REST stub accepts.
@@ -4408,4 +4545,427 @@ export const real = "café";
         }
         runtime.shutdown_timeout(Duration::from_secs(5));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_discovery_is_available_to_read_tokens_over_https() {
+    let server = boot_server("batch-reads", &["repo-a"]).await;
+    let token = server.token("batch-reader", auth::Role::Read, &["repo-a"]);
+    let ro = server.mcp("repo-a", &token).await;
+    let search = ro
+        .ok(
+            "search_symbols",
+            json!({ "queries": ["sym_01", "sym_0", "helper"], "kind": "function" }),
+        )
+        .await;
+    let hits = search["matches"].as_array().unwrap();
+    assert_eq!(hits[0]["name"], "sym_01");
+    assert_eq!(hits.iter().filter(|hit| hit["name"] == "sym_01").count(), 1);
+    assert!(hits.iter().any(|hit| hit["name"] == "helper"));
+
+    let grep = ro
+        .ok(
+            "grep_graph",
+            json!({ "patterns": ["return", "def sym_01"], "max_matches_per_pattern": 1, "path_prefix": "app.py" }),
+        )
+        .await;
+    assert_eq!(grep["groups"].as_array().unwrap().len(), 2);
+    for group in grep["groups"].as_array().unwrap() {
+        assert_eq!(group["hits"].as_array().unwrap().len(), 1);
+        let id = group["hits"][0]["symbol_id"].as_str().unwrap();
+        assert_eq!(grep["symbols"][id]["path"], "app.py");
+    }
+
+    let batch = ro
+        .ok("read_container", json!({ "paths": ["util.py", "app.py"] }))
+        .await;
+    assert_eq!(batch["containers"][0]["outline"][0]["name"], "helper");
+    assert_eq!(batch["containers"][1]["path"], "app.py");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graph_profile_lists_neighborhood_and_read_role_can_call_it() {
+    let server = boot_server("mcp-graph", &["repo-a"]).await;
+    let reader = server.token("graph-reader", auth::Role::Read, &["repo-a"]);
+    let mut mcp = server.mcp("repo-a", &reader).await;
+    mcp.path.push_str("?profile=graph");
+    let list = mcp
+        .post(
+            &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }),
+            None,
+        )
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text());
+    let rpc = parse_mcp_body(&list);
+    let tools = rpc["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "read_neighborhood"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "read_container"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "apply_edits"));
+
+    let found = mcp.ok("search_symbols", json!({ "query": "sym_00" })).await;
+    let id = &found["matches"][0]["symbol_id"];
+    assert!(id.is_string(), "{found}");
+    let read = mcp
+        .ok(
+            "read_neighborhood",
+            json!({ "symbol_ids": [id], "caller_depth": 1, "dep_depth": 0 }),
+        )
+        .await;
+    assert_eq!(read["targets"][0]["symbol_id"], *id);
+    let caller = &read["neighbors"][0];
+    assert_eq!(caller["display_name"], "total", "{read}");
+    assert_eq!(caller["caller_hop"], 1, "{read}");
+    assert!(caller.get("body").is_none(), "{read}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_edits_concurrent_same_file_requests_use_the_two_phase_pool() {
+    let server = boot_server_with("apply-overlap", &["repo-a"], false, |cfg| {
+        cfg.compiler.max_workers = 2;
+    })
+    .await;
+    let repo = server.repo("repo-a");
+    let root = server.dir.join("src").join("repo-a");
+    let alice_token = server.token("apply-alice", auth::Role::Commit, &["repo-a"]);
+    let bob_token = server.token("apply-bob", auth::Role::Commit, &["repo-a"]);
+    let alice = Arc::new(server.mcp("repo-a", &alice_token).await);
+    let bob = Arc::new(server.mcp("repo-a", &bob_token).await);
+    let ids = symbol_ids(&alice, "app.py").await;
+    let pins_before = repo.store().stats().active_pins;
+
+    for overlap in [false, true] {
+        let base = head_commit(&alice).await;
+        let gate = Arc::new(AdapterGate::default());
+        let _open_on_exit = OpenGateOnDrop(Arc::clone(&gate));
+        let (sent, entered) = std::sync::mpsc::channel();
+        *gate.entered.lock().unwrap() = Some(sent);
+        let workers: Vec<Arc<dyn sace_engine::LanguageAdapter>> = (0..repo.worker_count())
+            .map(|_| {
+                let worker: Arc<dyn sace_engine::LanguageAdapter> =
+                    Arc::new(GatedPython::spawn(&root, Some(Arc::clone(&gate))));
+                worker
+            })
+            .collect();
+        repo.install_routers(
+            registry::LiveRouters {
+                guard: Arc::new(GatedPython::spawn(&root, None)),
+                fast: Arc::new(GatedPython::spawn(&root, None)),
+                workers,
+            },
+            repo.adapter_specs(),
+        );
+        let spawn = |client: &Arc<McpClient>, index: usize, value: usize| {
+            let client = Arc::clone(client);
+            let symbol = ids[&format!("sym_{index:02}")].clone();
+            let base = base.clone();
+            tokio::spawn(async move {
+                client.tool("apply_edits", json!({
+                    "base_commit": base,
+                    "ops": [{ "op": "write_symbol", "symbol_id": symbol, "body": sym_body(index, value) }],
+                })).await
+            })
+        };
+        let a = spawn(&alice, 0, if overlap { 303 } else { 101 });
+        let b = spawn(&bob, usize::from(!overlap), if overlap { 404 } else { 202 });
+        tokio::task::block_in_place(|| {
+            for _ in 0..2 {
+                entered
+                    .recv_timeout(Duration::from_mins(1))
+                    .expect("both requests reach Phase 1");
+            }
+        });
+        assert_eq!(repo.mcp().open_tx_count(), 2);
+        gate.release();
+
+        let replies = [a.await.unwrap(), b.await.unwrap()];
+        let passed: Vec<_> = replies.iter().filter(|reply| reply["ok"] == true).collect();
+        assert_eq!(passed.len(), if overlap { 1 } else { 2 }, "{replies:?}");
+        for pass in &passed {
+            assert!(pass["result"]["two_phase"]["phase1_runs"].as_u64().unwrap() >= 1);
+        }
+        if overlap {
+            let rejected = replies.iter().find(|reply| reply["ok"] == false).unwrap();
+            assert_eq!(rejected["result"]["code"], "WriteConflict");
+            assert_eq!(
+                rejected["result"]["fresh_symbols"][0]["symbol_id"],
+                ids["sym_00"]
+            );
+            assert_eq!(rejected["result"]["tx_alive"], false);
+        }
+        assert_eq!(repo.mcp().open_tx_count(), 0);
+        assert!(repo.tx_store().list_active(None).unwrap().is_empty());
+        assert_eq!(repo.store().stats().active_pins, pins_before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_dashboard_is_embedded_and_reports_registered_repos() {
+    let server = boot_server("status-dashboard", &["observed"]).await;
+    for path in ["/", "/ui"] {
+        let page = server.client.get(path, None).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert_eq!(
+            page.headers[http::header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert!(
+            page.headers
+                .contains_key(http::header::CONTENT_SECURITY_POLICY)
+        );
+        assert!(page.text().contains("SACE status"));
+        assert!(page.text().contains("/v1/status"));
+        assert!(page.text().contains("sessionStorage"));
+        assert!(!page.text().contains("<script src="));
+    }
+
+    let status = server.client.get("/v1/status", None).await;
+    assert_eq!(status.status, StatusCode::OK);
+    assert_eq!(status.headers[http::header::CACHE_CONTROL], "no-store");
+    let body = status.json();
+    assert_eq!(body["ok"], true);
+    assert!(body["uptime_seconds"].is_u64());
+    assert!(body["process"].get("rss_bytes").is_some());
+    assert!(body["process"].get("cpu_micros_total").is_some());
+    assert!(body["memory_budget"]["effective_mib"].is_u64());
+    assert_eq!(body["memory_budget"]["lanes"].as_array().unwrap().len(), 3);
+    assert_eq!(body["compiler"]["active_workers"], 0);
+    assert_eq!(body["compiler"]["queue_depth"], 0);
+    assert_eq!(body["transactions"]["active"], 0);
+    assert_eq!(body["transactions"]["leases"], 0);
+    let repo = &body["repos"][0];
+    assert_eq!(repo["repo_id"], "observed");
+    assert!(repo["symbol_count"].as_u64().unwrap() > 0);
+    assert!(repo["container_count"].as_u64().unwrap() > 0);
+    assert!(repo["db_bytes"].as_u64().unwrap() > 0);
+    assert!(repo["wal_bytes"].is_u64());
+    assert!(
+        repo["adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|adapter| adapter["language"] == "python")
+    );
+    assert!(repo["last_commit"]["commit_id"].is_string());
+    assert!(repo["git_sync"]["state"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_edits_http_rbac_and_inline_error_cleanup() {
+    let server = boot_server("apply-auth", &["repo-a"]).await;
+    let repo = server.repo("repo-a");
+    let read_token = server.token("apply-read", auth::Role::Read, &["repo-a"]);
+    let write_token = server.token("apply-write", auth::Role::Commit, &["repo-a"]);
+    let reader = server.mcp("repo-a", &read_token).await;
+    let writer = server.mcp("repo-a", &write_token).await;
+    let ids = symbol_ids(&reader, "app.py").await;
+    let before = head_commit(&reader).await;
+    let pins = repo.store().stats().active_pins;
+    let ops =
+        json!([{ "op": "write_symbol", "symbol_id": ids["sym_00"], "body": sym_body(0, 123) }]);
+    let (denied, _) = reader
+        .call_raw("apply_edits", &json!({ "ops": ops }), None)
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+
+    for keep in [false, true] {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let failed = writer.tool("apply_edits", json!({
+            "ops": ops,
+            "keep_tx_on_error": keep,
+            "test": { "command": python, "args": ["-B", "-c", "from app import sym_00; assert sym_00() == 0"], "projection": "delta" },
+        })).await;
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(failed["result"]["test"]["passed"], false);
+        assert_eq!(failed["result"]["test"]["exit_code"], 1);
+        assert_eq!(failed["result"]["tx_alive"], keep);
+        assert_eq!(failed["result"].get("tx_id").is_some(), keep);
+        assert_eq!(head_commit(&reader).await, before);
+        if keep {
+            let tx_id = &failed["result"]["tx_id"];
+            let view = writer
+                .ok(
+                    "read_symbol",
+                    json!({ "tx_id": tx_id, "symbol_id": ids["sym_00"] }),
+                )
+                .await;
+            assert_eq!(body_of(&view), sym_body(0, 123).trim_end());
+            writer.ok("abort", json!({ "tx_id": tx_id })).await;
+        }
+        assert_eq!(repo.mcp().open_tx_count(), 0);
+        assert!(repo.tx_store().list_active(None).unwrap().is_empty());
+        assert_eq!(repo.store().stats().active_pins, pins);
+    }
+
+    let committed = writer
+        .ok("apply_edits", json!({ "ops": ops, "agent_id": "spoofed" }))
+        .await;
+    assert_eq!(committed["agent_id"], "apply-write");
+    assert_eq!(committed["op_count"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
+    let server = boot_server("status-auth", &["allowed", "private"]).await;
+    let mut state = server.state.clone();
+    Arc::make_mut(&mut state.config).bind_addr = "0.0.0.0:8443".to_owned();
+    let pki = mint_pki();
+    let addr = serve_https(build_router(state), server_tls_config(&pki, &server.dir)).await;
+    let client = HttpsClient::new(addr, &pki.ca_der);
+    assert_eq!(client.get("/", None).await.status, StatusCode::OK);
+    for token in [None, Some("invalid")] {
+        let response = client.get("/v1/status", token).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            response
+                .headers
+                .contains_key(http::header::WWW_AUTHENTICATE)
+        );
+        assert_eq!(response.headers[http::header::CACHE_CONTROL], "no-store");
+    }
+
+    let reader = server.token("status-reader", auth::Role::Read, &["allowed"]);
+    let private_writer = server.token("private-writer", auth::Role::Commit, &["private"]);
+    let allowed_writer = server.token("allowed-writer", auth::Role::Commit, &["allowed"]);
+    for (repo, token) in [("allowed", &allowed_writer), ("private", &private_writer)] {
+        let response = client
+            .request(
+                Method::POST,
+                &format!("/v1/repos/{repo}/tx"),
+                Some(token),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+    }
+    let pool = server.repo("allowed");
+    let worker = pool.compiler_pool().acquire().await.unwrap();
+    let response = client.get("/v1/status", Some(&reader)).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let status = response.json();
+    assert_eq!(status["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(status["repos"][0]["repo_id"], "allowed");
+    assert_eq!(status["repos"][0]["active_leases"], 1);
+    assert!(
+        status["repos"][0]["adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|adapter| adapter["language"] == "python" && adapter["health"] == "healthy")
+    );
+    assert_eq!(status["transactions"]["active"], 1);
+    assert_eq!(status["transactions"]["leases"], 1);
+    assert_eq!(status["compiler"]["active_workers"], 1);
+    assert!(!response.text().contains("private"));
+    drop(worker);
+
+    let wildcard = server.token("status-all", auth::Role::Read, &[auth::ALL_REPOS]);
+    let status = client.get("/v1/status", Some(&wildcard)).await.json();
+    assert_eq!(status["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(status["transactions"]["leases"], 2);
+    assert_eq!(status["compiler"]["active_workers"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_edits_validation_failure_keeps_staging_only_on_request() {
+    let server = boot_server("apply-validation", &["repo-a"]).await;
+    let repo = server.repo("repo-a");
+    let token = server.token("apply-writer", auth::Role::Commit, &["repo-a"]);
+    let client = server.mcp("repo-a", &token).await;
+    let ids = symbol_ids(&client, "app.py").await;
+    let head = head_commit(&client).await;
+    let pins = repo.store().stats().active_pins;
+    for keep in [false, true] {
+        let rejected = client.tool("apply_edits", json!({
+            "keep_tx_on_error": keep,
+            "ops": [{
+                "op": "write_symbol",
+                "symbol_id": ids["sym_05"],
+                "body": "def sym_05():\n    return undefined_helper_that_does_not_exist()\n",
+            }],
+        })).await;
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert!(
+            !rejected["result"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{rejected}"
+        );
+        assert_eq!(rejected["result"]["tx_alive"], keep);
+        assert_eq!(head_commit(&client).await, head);
+        if keep {
+            let tx = &rejected["result"]["tx_id"];
+            client
+                .ok(
+                    "write_symbol",
+                    json!({
+                        "tx_id": tx, "symbol_id": ids["sym_05"], "body": sym_body(5, 555),
+                    }),
+                )
+                .await;
+            let fixed = client.ok("commit", json!({ "tx_id": tx })).await;
+            assert_eq!(fixed["parents"][0], head);
+        }
+        assert_eq!(repo.mcp().open_tx_count(), 0);
+        assert!(repo.tx_store().list_active(None).unwrap().is_empty());
+        assert_eq!(repo.store().stats().active_pins, pins);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_diff_over_https_matches_read_role_mcp() {
+    let server = boot_server("committed-diff", &["repo-a", "repo-b"]).await;
+    let writer_token = server.token("diff-writer", auth::Role::Commit, &["repo-a"]);
+    let reader_token = server.token("diff-reader", auth::Role::Read, &["repo-a"]);
+    let outside_token = server.token("diff-outside", auth::Role::Read, &["repo-b"]);
+    let writer = server.mcp("repo-a", &writer_token).await;
+    let reader = server.mcp("repo-a", &reader_token).await;
+    let base = head_commit(&writer).await;
+    let ids = symbol_ids(&writer, "app.py").await;
+    let tx = writer.ok("begin_tx", json!({})).await["tx_id"].clone();
+    writer
+        .ok(
+            "write_symbol",
+            json!({
+                "tx_id": tx,
+                "symbol_id": ids["sym_03"],
+                "body": "def sym_03(extra=0):\n    return 33 + extra\n",
+                "contract_surface": "def sym_03(extra=0): ..."
+            }),
+        )
+        .await;
+    let commit = writer.ok("commit", json!({ "tx_id": tx })).await;
+    let target = commit["commit_id"].as_str().unwrap();
+    let path = format!("/v1/repos/repo-a/diff?commit={target}");
+    let client = &server.client;
+    let response = client.get(&path, Some(&reader_token)).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let result = response.json()["result"].clone();
+    assert_eq!(result["from"], base);
+    assert_eq!(result["to"], target);
+    let symbols = result["symbols"].as_array().unwrap();
+    assert_eq!(symbols.len(), 1, "{result}");
+    assert_eq!(symbols[0]["symbol_id"], ids["sym_03"]);
+    assert_eq!(symbols[0]["path"], "app.py");
+    assert_eq!(symbols[0]["contract_changed"], true);
+    let diff = symbols[0]["diff"].as_str().unwrap();
+    assert!(diff.contains("-    return 3\n"), "{diff}");
+    assert!(diff.contains("+    return 33 + extra\n"), "{diff}");
+    assert_eq!(head_commit(&reader).await, target);
+
+    let mcp = reader.ok("diff_refs", json!({ "commit_id": target })).await;
+    assert_eq!(mcp, result);
+    let range = format!("/v1/repos/repo-a/diff?from={base}&to={target}&path_prefix=util.py");
+    let filtered = client.get(&range, Some(&reader_token)).await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.text());
+    assert_eq!(filtered.json()["result"]["symbols"], json!([]));
+    assert_eq!(
+        client.get(&path, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client.get(&path, Some(&outside_token)).await.status,
+        StatusCode::FORBIDDEN
+    );
 }
