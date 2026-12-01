@@ -3281,8 +3281,8 @@ impl CommitEngine {
     }
 }
 
-/// Reconcile rank-only changes on either side before a rebase (issue #63). Returns the ids it
-/// reconciled; they are never conflicts.
+/// Reconcile changes that are rank-only (or analysis-only) on either side before a rebase
+/// (issue #63). Returns the ids it reconciled; they are never conflicts.
 ///
 /// [`CommitEngine::stage_create_symbol_placed`] re-ranks the followers of a mid-container
 /// insertion by staging full clones of their records with only `order_rank` changed. A record is
@@ -3291,13 +3291,14 @@ impl CommitEngine {
 /// - **This tx only re-ranked it** (no explicit contract override, staged record the same as the
 ///   old base's but for rank): re-staging the stale clone would silently revert a concurrent
 ///   `HEAD` edit (or resurrect a concurrent delete / move). The write is replaced by `HEAD`'s
-///   record at rank `max(staged, head)`, or dropped when `HEAD` no longer has it live in the same
-///   container.
-/// - **`HEAD` only re-ranked it** (a concurrent mid-container insert landed first; `HEAD`'s
-///   record is the old base's but for rank) while this tx really edited it: the tx's edit is
-///   kept at `HEAD`'s rank (or `max(staged, head)` when the tx re-ranked it as well).
+///   record, or dropped when `HEAD` no longer has it live in the same container.
+/// - **`HEAD` only re-ranked or re-analysed it** (`HEAD`'s record is the old base's but for rank,
+///   refs and hashes, with the same contract: a concurrent mid-container insert, or a concurrent
+///   `update_container_imports` re-staging its refs) while this tx really edited it: the tx's
+///   edit is kept (its refs are re-resolved against the new base by the caller).
 ///
-/// Anything else that changed on both sides is left for the caller to report as a conflict.
+/// The rank in both cases is [`merged_rank`]. Anything else that changed on both sides is left
+/// for the caller to report as a conflict.
 fn carry_head_through_rank_only_writes(
     writes: &mut BTreeMap<SymbolId, SymbolVersion>,
     overrides: &BTreeMap<SymbolId, Contract>,
@@ -3310,13 +3311,13 @@ fn carry_head_through_rank_only_writes(
         let (Some(old), Some(staged)) = (old_syms.get(&sid), writes.get(&sid)) else {
             continue;
         };
-        let staged_rank = staged.order_rank;
         let head = head_syms.get(&sid);
         if !overrides.contains_key(&sid) && same_record_but_rank(staged, old) {
             match head {
                 Some(head) if head.alive && head.container_id == old.container_id => {
                     let mut next = head.clone();
-                    next.order_rank = staged_rank.max(head.order_rank);
+                    next.order_rank =
+                        merged_rank(old.order_rank, staged.order_rank, head.order_rank);
                     next.rehash();
                     writes.insert(sid.clone(), next);
                 }
@@ -3326,15 +3327,11 @@ fn carry_head_through_rank_only_writes(
             }
             reconciled.insert(sid);
         } else if let Some(head) = head
-            && head.order_rank != old.order_rank
+            && head.contract == old.contract
             && same_record_but_rank(head, old)
         {
             let mut next = staged.clone();
-            next.order_rank = if staged_rank == old.order_rank {
-                head.order_rank
-            } else {
-                staged_rank.max(head.order_rank)
-            };
+            next.order_rank = merged_rank(old.order_rank, staged.order_rank, head.order_rank);
             next.rehash();
             writes.insert(sid.clone(), next);
             reconciled.insert(sid);
@@ -3357,4 +3354,16 @@ fn same_record_but_rank(a: &SymbolVersion, b: &SymbolVersion) -> bool {
         && a.container_id == b.container_id
         && a.parent_id == b.parent_id
         && a.visibility == b.visibility
+}
+
+/// 3-way merge of one symbol's `order_rank` (issue #63): the side that moved it wins, and when
+/// both moved it the later position (`max`) wins, matching [`placement_ranks`]' grow-only bumps.
+fn merged_rank(old: u64, staged: u64, head: u64) -> u64 {
+    if head == old {
+        staged
+    } else if staged == old {
+        head
+    } else {
+        staged.max(head)
+    }
 }
