@@ -293,19 +293,18 @@ fn suites_for_path_follows_match_globs_and_local_overrides() {
 }
 
 #[test]
-fn resolve_suite_takes_local_values_then_the_host_and_names_what_is_missing() {
+fn resolve_suite_takes_local_values_only_and_names_what_is_missing() {
     let c = RepoConfig::parse(WORKPLACE).unwrap();
-    let none = |_: &str| None;
-    let err = c.resolve_suite("backend", None, &none).unwrap_err();
+    let err = c.resolve_suite("backend", None).unwrap_err();
     assert!(err.contains("DJANGO_LOCAL_TEST_PG_PORT"), "{err}");
-    assert_eq!(c.missing_local_values(None, &none).len(), 1);
+    assert_eq!(c.missing_local_values(None).len(), 1);
 
     let local = LocalConfig::parse(
         "[env]\nDJANGO_LOCAL_TEST_PG_PORT = \"5434\"\nDB_PASSWORD = \"local-only\"\n\
          [tests.backend]\ncommand = [\"venv_django/Scripts/python.exe\", \"-m\", \"pytest\"]\n",
     )
     .unwrap();
-    let r = c.resolve_suite("backend", Some(&local), &none).unwrap();
+    let r = c.resolve_suite("backend", Some(&local)).unwrap();
     assert_eq!(r.command[0], "venv_django/Scripts/python.exe");
     assert_eq!(r.cwd.as_deref(), Some("backend/django"));
     assert!(r.env.contains(&("DJANGO_ENV".into(), "local_test".into())));
@@ -313,16 +312,9 @@ fn resolve_suite_takes_local_values_then_the_host_and_names_what_is_missing() {
         r.env
             .contains(&("DJANGO_LOCAL_TEST_PG_PORT".into(), "5434".into()))
     );
-    assert!(c.missing_local_values(Some(&local), &none).is_empty());
+    assert!(c.missing_local_values(Some(&local)).is_empty());
 
-    let host = |v: &str| (v == "DJANGO_LOCAL_TEST_PG_PORT").then(|| "6000".to_string());
-    let r = c.resolve_suite("backend", None, &host).unwrap();
-    assert!(
-        r.env
-            .contains(&("DJANGO_LOCAL_TEST_PG_PORT".into(), "6000".into()))
-    );
-
-    let unknown = c.resolve_suite("e2e", None, &none).unwrap_err();
+    let unknown = c.resolve_suite("e2e", None).unwrap_err();
     assert!(unknown.contains("backend, frontend"), "{unknown}");
 }
 

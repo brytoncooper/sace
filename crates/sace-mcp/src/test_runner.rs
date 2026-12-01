@@ -707,7 +707,7 @@ impl McpServer {
                 .commit_engine()
                 .active_tx(tx_id)
                 .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-            snapshot::load_in_tx(store, self.commit_engine(), tx)
+            snapshot::load_in_tx(store, tx)
         } else {
             let commit = Self::resolve_commit(store, ref_name)?;
             snapshot::load(store, &commit.snapshot_id)
@@ -715,7 +715,8 @@ impl McpServer {
         .map_err(|e| format!("`run_tests(suite)`: {e}"))?
         .unwrap_or_default();
         let local = self.local_config()?;
-        config.resolve_suite(name, local.as_ref(), &|var| std::env::var(var).ok())
+        // Never the host environment: `config` may be an uncommitted draft (#142 review).
+        config.resolve_suite(name, local.as_ref())
     }
 
     /// Phase A of a lock-free `run_tests` `tools/call` for `session_id` (`sace-server`): plan

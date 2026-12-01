@@ -154,6 +154,71 @@ fn server_commit_refuses_removing_the_directory_sace_toml_names_and_keeps_the_tx
     );
 }
 
+/// `call` from a blocking thread inside a Tokio runtime, as `sace-server` runs MCP calls, so
+/// `commit` takes the two-phase `RepoCommitter` path.
+async fn call_pooled(
+    handle: &Arc<crate::registry::RepoHandle>,
+    tool: &'static str,
+    args: Value,
+) -> Value {
+    let handle = Arc::clone(handle);
+    tokio::task::spawn_blocking(move || call(&handle, tool, &args))
+        .await
+        .unwrap()
+}
+
+/// Two transactions on one base each add a valid `[[adapters]]` section; the second is refused
+/// on the MERGED file by the check the two-phase commit runs under its writer lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_phase_commit_refuses_concurrent_sections_invalid_together_under_the_writer_lock() {
+    let root = layout_repo("two-phase");
+    let (reg, _data) = registry("two-phase");
+    reg.import_repo_with_adapters("r", &root, "seed", builtins())
+        .unwrap();
+    let name = head_snapshot(&reg, "r")
+        .symbols
+        .values()
+        .find(|sv| sv.alive && sv.body.contains("[[adapters]]"))
+        .unwrap()
+        .display_name
+        .clone();
+    let handle = reg.open_or_get("r").unwrap();
+    let mut txs = Vec::new();
+    for n in [2, 3] {
+        let begun = call_pooled(&handle, "begin_tx", json!({ "agent_id": "vm-1" })).await;
+        let tx = begun["result"]["tx_id"].as_u64().unwrap();
+        let created = call_pooled(
+            &handle,
+            "create_symbol",
+            json!({ "tx_id": tx, "path": "sace.toml", "display_name": format!("{name}#{n}"),
+                    "body": "[[adapters]]\nlang = \"python\"\n" }),
+        )
+        .await;
+        assert_eq!(created["ok"], json!(true), "{created}");
+        txs.push(tx);
+    }
+    let first = call_pooled(&handle, "commit", json!({ "tx_id": txs[0] })).await;
+    assert_eq!(first["ok"], json!(true), "{first}");
+    assert!(
+        first["result"]["two_phase"].is_object(),
+        "the commit must take the two-phase path: {first}"
+    );
+    let head = head_snapshot(&reg, "r").snapshot_id;
+    let refused = call_pooled(&handle, "commit", json!({ "tx_id": txs[1] })).await;
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    assert!(
+        refused.to_string().contains("already configured"),
+        "{refused}"
+    );
+    assert_eq!(refused["result"]["tx_alive"], json!(true), "{refused}");
+    assert!(refused["result"]["config_issues"].is_array(), "{refused}");
+    assert_eq!(
+        head_snapshot(&reg, "r").snapshot_id,
+        head,
+        "HEAD must not move"
+    );
+}
+
 #[test]
 fn import_refuses_a_stale_invalid_or_unimported_sace_toml_and_registers_nothing() {
     let cases: [(&str, &str, AdapterSpecs, &str); 3] = [
@@ -295,16 +360,8 @@ fn config_report_fails_on_errors_and_warns_on_missing_machine_values() {
     let text = "[tests.api]\ncommand = [\"pytest\"]\ncwd = \"backend\"\nrequires_local = [\"PG_PORT\"]\n\
                 [sandbox]\nreuse = [\"backend/venv\"]\n";
     let paths: BTreeSet<String> = ["backend/manage.py".to_string()].into();
-    let none = |_: &str| None;
     let host = scratch("report-host", &[]);
-    let report = ConfigReport::build(
-        Some(text),
-        Some(&paths),
-        None,
-        &builtins(),
-        Some(&host),
-        &none,
-    );
+    let report = ConfigReport::build(Some(text), Some(&paths), None, &builtins(), Some(&host));
     assert!(report.ok(), "{report:?}");
     assert_eq!(report.warnings.len(), 2, "{report:?}");
     assert!(report.warnings[0].contains("PG_PORT"));
@@ -320,7 +377,6 @@ fn config_report_fails_on_errors_and_warns_on_missing_machine_values() {
         Some(local),
         &builtins(),
         Some(&host),
-        &none,
     );
     assert!(report.warnings.is_empty(), "{report:?}");
     assert_eq!(
@@ -329,14 +385,7 @@ fn config_report_fails_on_errors_and_warns_on_missing_machine_values() {
     );
 
     let stale: BTreeSet<String> = ["api/manage.py".to_string()].into();
-    let report = ConfigReport::build(
-        Some(text),
-        Some(&stale),
-        Some(local),
-        &builtins(),
-        None,
-        &none,
-    );
+    let report = ConfigReport::build(Some(text), Some(&stale), Some(local), &builtins(), None);
     assert!(!report.ok());
     assert!(report.errors[0].contains("tests.api.cwd"), "{report:?}");
     assert_eq!(

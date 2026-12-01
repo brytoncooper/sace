@@ -744,7 +744,6 @@ fn cmd_repo_config(raw: &[String]) -> Result<ExitCode, CliError> {
             Some((entry, text, paths, local))
         }
     };
-    let host_env = |var: &str| std::env::var(var).ok();
     let report = match sub.as_str() {
         "check" => {
             let [file] = args.positional.as_slice() else {
@@ -755,17 +754,14 @@ fn cmd_repo_config(raw: &[String]) -> Result<ExitCode, CliError> {
             let draft = std::fs::read_to_string(file)
                 .map_err(|e| CliError(format!("cannot read `{file}`: {e}")))?;
             match (&repo, args.flag("local")) {
-                (None, false) => {
-                    ConfigReport::build(Some(&draft), None, None, &[], None, &host_env)
-                }
-                (None, true) => ConfigReport::build(None, None, Some(&draft), &[], None, &host_env),
+                (None, false) => ConfigReport::build(Some(&draft), None, None, &[], None),
+                (None, true) => ConfigReport::build(None, None, Some(&draft), &[], None),
                 (Some((entry, _, paths, local)), false) => ConfigReport::build(
                     Some(&draft),
                     Some(paths),
                     local.as_deref(),
                     &entry.adapters,
                     entry.repo_root.as_deref(),
-                    &host_env,
                 ),
                 (Some((entry, text, paths, _)), true) => ConfigReport::build(
                     text.as_deref(),
@@ -773,7 +769,6 @@ fn cmd_repo_config(raw: &[String]) -> Result<ExitCode, CliError> {
                     Some(&draft),
                     &entry.adapters,
                     entry.repo_root.as_deref(),
-                    &host_env,
                 ),
             }
         }
@@ -788,7 +783,6 @@ fn cmd_repo_config(raw: &[String]) -> Result<ExitCode, CliError> {
                 local.as_deref(),
                 &entry.adapters,
                 entry.repo_root.as_deref(),
-                &host_env,
             )
         }
         other => {

@@ -469,6 +469,10 @@ pub enum CommitOutcome {
     Rejected(CommitError),
     /// A one-shot edit's client observations changed before the commit's writer boundary.
     ReadConflict(sace_mcp::apply_edits::ApplyConflict),
+    /// The merged post-commit `sace.toml` (#142) is invalid or names a path the result lacks,
+    /// checked under the writer lock against the head the commit would land on. Nothing was
+    /// written; the tx stays open.
+    ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
     /// The base snapshot of a FULL-snapshot store exceeds [`RepoCommitter::with_max_symbols`]:
     /// nothing was validated or written; commit through the engine instead. Never returned by a
     /// delta store (`SqliteStore`), whose two-phase commit is `O(k)`.
@@ -492,6 +496,7 @@ enum Checked {
 /// Phase 2 outcome of either store kind ([`Phase2Outcome`] / [`Phase2DeltaOutcome`]).
 enum Landing {
     ReadConflict(sace_mcp::apply_edits::ApplyConflict),
+    ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
     Landed {
         commit: Commit,
         fast_forward: bool,
@@ -875,6 +880,13 @@ impl RepoCommitter {
                     {
                         return Ok(Landing::ReadConflict(conflict));
                     }
+                    // `sace.toml` (#142) on the merged view at the head this lands on, under the
+                    // same lock as the CAS: no commit can change the file in between.
+                    if let Err(issues) =
+                        sace_mcp::repo_config::snapshot::check_commit(&*store, &reanalyzed)
+                    {
+                        return Ok(Landing::ConfigRefused(issues));
+                    }
                     self.phase2(store, &reanalyzed, &base, &checked, meta)
                 })?;
                 match &landed {
@@ -895,6 +907,9 @@ impl RepoCommitter {
                 }
             };
             match landed {
+                Ok(Landing::ConfigRefused(issues)) => {
+                    return Ok(CommitOutcome::ConfigRefused(issues));
+                }
                 Ok(Landing::ReadConflict(conflict)) => {
                     return Ok(CommitOutcome::ReadConflict(conflict));
                 }

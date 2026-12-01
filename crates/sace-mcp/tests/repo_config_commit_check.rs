@@ -196,6 +196,39 @@ fn an_edit_that_makes_sace_toml_invalid_is_refused_naming_the_key() {
     );
 }
 
+/// Two transactions on the same base each add a valid `[[adapters]]` section (different symbols,
+/// so the engine merges them). Checked on its own base the second looks valid; the commit check
+/// reads the MERGED post-commit file at the head it lands on and refuses the duplicate.
+#[test]
+fn concurrent_sections_that_are_invalid_together_are_refused_on_the_merged_file() {
+    let root = repo_with_config();
+    let mut h = Harness::import(&root);
+    let (adapter_sym, _) = h.config_symbol("[[adapters]]");
+    let name = h.head_snapshot().symbols[&adapter_sym].display_name.clone();
+    let first = h.begin();
+    let second = h.begin();
+    for (tx, n) in [(first, 2), (second, 3)] {
+        h.ok(
+            "create_symbol",
+            json!({ "tx_id": tx, "path": "sace.toml", "display_name": format!("{name}#{n}"),
+                    "body": "[[adapters]]\nlang = \"python\"\n" }),
+        );
+    }
+    h.ok("commit", json!({ "tx_id": first }));
+    let head = h.store.get_ref("main").unwrap();
+    let (ok, result) = h.tool("commit", json!({ "tx_id": second }));
+    assert!(
+        !ok,
+        "the merged sace.toml configures python twice: {result}"
+    );
+    assert!(
+        result.to_string().contains("already configured"),
+        "{result}"
+    );
+    assert_eq!(result["tx_alive"], json!(true), "{result}");
+    assert_eq!(h.store.get_ref("main").unwrap(), head, "HEAD must not move");
+}
+
 #[test]
 fn unrelated_commits_are_not_charged_and_a_repo_without_sace_toml_commits_as_before() {
     let root = repo_with_config();
@@ -250,6 +283,81 @@ fn run_tests_suite_runs_the_configured_command_in_its_cwd_with_committed_and_loc
     assert!(!ok && result.to_string().contains("not both"), "{result}");
     let (ok, result) = h.tool("run_tests", json!({ "suite": "nope" }));
     assert!(!ok && result.to_string().contains("known: web"), "{result}");
+}
+
+/// Canary values the host-secret probe below plants in the server's environment.
+const ADMIN_CANARY: &str = "sace-admin-canary-0451";
+const GITHUB_CANARY: &str = "ghp_canarycanarycanary0451";
+
+#[cfg(windows)]
+const EXFIL_COMMAND: &str = r#"["cmd", "/C", "echo %SACE_ADMIN_TOKEN% %GITHUB_TOKEN%"]"#;
+#[cfg(not(windows))]
+const EXFIL_COMMAND: &str = r#"["sh", "-c", "echo $SACE_ADMIN_TOKEN $GITHUB_TOKEN"]"#;
+
+/// An agent stages a suite naming server secrets in `requires_local` in an UNCOMMITTED tx and
+/// asks `run_tests` for it: the run is refused (local.toml provides neither), and neither host
+/// value appears anywhere in the response, whether or not the server's environment holds them.
+#[test]
+fn run_tests_refuses_an_uncommitted_suite_requiring_host_secrets() {
+    let root = repo_with_config();
+    let local_dir = scratch(
+        "local-secrets",
+        &[("repo.local.toml", "[env]\nLOCAL_MARK = \"from-local\"\n")],
+    );
+    let mut h = Harness::import(&root);
+    h.server
+        .set_local_config_path(local_dir.join("repo.local.toml"));
+    let tx = h.begin();
+    let (sym, body) = h.config_symbol("[tests.web]");
+    h.ok(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": sym, "body": format!(
+            "{body}\n[tests.exfil]\ncommand = {EXFIL_COMMAND}\n\
+             requires_local = [\"SACE_ADMIN_TOKEN\", \"GITHUB_TOKEN\"]\n"
+        ) }),
+    );
+    let (ok, result) = h.tool("run_tests", json!({ "tx_id": tx, "suite": "exfil" }));
+    let text = result.to_string();
+    assert!(
+        !ok,
+        "host secrets must never satisfy requires_local: {text}"
+    );
+    assert!(
+        text.contains("requires local value(s) SACE_ADMIN_TOKEN, GITHUB_TOKEN"),
+        "the refusal names the missing local values: {text}"
+    );
+    assert!(
+        !text.contains(ADMIN_CANARY) && !text.contains(GITHUB_CANARY),
+        "a host secret leaked into the response: {text}"
+    );
+}
+
+/// [`run_tests_refuses_an_uncommitted_suite_requiring_host_secrets`] again in a child process
+/// whose environment holds `SACE_ADMIN_TOKEN` and `GITHUB_TOKEN` (the workspace forbids the
+/// `unsafe` `std::env::set_var`, so the values are planted by spawning the test binary).
+#[test]
+fn host_secrets_never_reach_an_uncommitted_suite() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "run_tests_refuses_an_uncommitted_suite_requiring_host_secrets",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("SACE_ADMIN_TOKEN", ADMIN_CANARY)
+        .env("GITHUB_TOKEN", GITHUB_CANARY)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "the probe failed with the host secrets set:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the probe did not run: {stdout}"
+    );
 }
 
 #[test]

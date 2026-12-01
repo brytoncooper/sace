@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, readTsconfigChain, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
+import { ConfigWatch, ExportGraph, configuredAdapterLayout, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, readTsconfigChain, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
 import type { Container, Contract, DepOrderEntry, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion } from "./protocol.js";
 import type { ExportTarget, ImportBinding, ImportExtStyle, ModuleExports, ReexportDecl, WorkspaceConfig } from "./workspace.js";
 
@@ -2492,14 +2492,13 @@ function readRawTsconfigChain(configPath: string, visited = new Set<string>(), w
  * The workspace `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT` name (the repo's `sace.toml`, #142), or
  * `null` when neither is set (walk-up discovery). The project defaults to the root's
  * `tsconfig.base.json`, then `tsconfig.json`; the root defaults to the project's directory.
+ * `node_modules` is the workspace's own, else the one hoisted to `absRepo` (pnpm / yarn / npm / bun
+ * workspaces install at the repo root).
  */
-function configuredLayout(): { nearestTsconfig: string | null; workspaceRoot: string | null; nodeModulesDir: string | null } | null {
-  const rootEnv = process.env["SACE_ADAPTER_ROOT"];
-  const projectEnv = process.env["SACE_ADAPTER_PROJECT"];
-  if (!rootEnv && !projectEnv) return null;
-  const real = (p: string): string => (fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p));
-  const project = projectEnv ? real(projectEnv) : null;
-  const workspaceRoot = rootEnv ? real(rootEnv) : path.dirname(project!);
+function configuredLayout(absRepo: string): { nearestTsconfig: string | null; workspaceRoot: string | null; nodeModulesDir: string | null } | null {
+  const { root, project } = configuredAdapterLayout();
+  if (!root && !project) return null;
+  const workspaceRoot = root ?? path.dirname(project!);
   let nearestTsconfig = project && fs.existsSync(project) ? project : null;
   if (!nearestTsconfig) {
     for (const name of ["tsconfig.base.json", "tsconfig.json"]) {
@@ -2510,8 +2509,9 @@ function configuredLayout(): { nearestTsconfig: string | null; workspaceRoot: st
       }
     }
   }
-  const nodeModules = path.join(workspaceRoot, "node_modules");
-  return { nearestTsconfig, workspaceRoot, nodeModulesDir: fs.existsSync(nodeModules) ? nodeModules : null };
+  const nodeModulesDir =
+    [path.join(workspaceRoot, "node_modules"), path.join(absRepo, "node_modules")].find((d) => fs.existsSync(d)) ?? null;
+  return { nearestTsconfig, workspaceRoot, nodeModulesDir };
 }
 
 function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, watch?: ConfigWatch): DiscoveredRepoEnv | null {
@@ -2562,7 +2562,7 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
 
   // `sace.toml` `[[adapters]] root` / `project` (#142), handed over by the server as absolute paths:
   // the workspace and its tsconfig are known, so nothing is guessed by walking up from a file.
-  const layout = configuredLayout();
+  const layout = configuredLayout(absRepo);
   let found = layout ?? walkUp(absRepo, null);
   if (!layout && !found.nearestTsconfig && probePath) {
     const startDir = path.dirname(path.join(absRepo, probePath));

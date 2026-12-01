@@ -2191,10 +2191,12 @@ fn spawn_adapters_with_env(
         if let Some(root_path) = repo_root {
             md = md.with_repo_root(root_path.to_path_buf());
         }
-        Ok(Box::new(sace_adapter_md::MarkdownOverlay::new(
-            Box::new(router),
-            md,
-        )))
+        let mut overlay = sace_adapter_md::MarkdownOverlay::new(Box::new(router), md);
+        // The overlay wraps the router from the outside, so it takes the same `sace.toml` scope.
+        if let Some(filter) = layout.path_filter() {
+            overlay = overlay.with_path_filter(filter);
+        }
+        Ok(Box::new(overlay))
     } else {
         Ok(Box::new(router))
     }

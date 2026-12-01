@@ -957,6 +957,58 @@ test("SACE_ADAPTER_ROOT (sace.toml [[adapters]] root) picks the subdirectory wor
   }
 });
 
+test("SACE_ADAPTER_ROOT also scopes static import edges: aliases come from the configured workspace's tsconfig", () => {
+  const root = scratch("layout-edges");
+  fs.mkdirSync(path.join(root, ".git"));
+  writeTree(root, {
+    "tsconfig.json": `{ "compilerOptions": { "strict": true }, "include": ["scripts"] }\n`,
+    "frontend/tsconfig.base.json": `{ "compilerOptions": { "moduleResolution": "bundler", "paths": { "@ui/*": ["./libs/ui/src/*"] } } }\n`,
+    "frontend/libs/ui/src/button.ts": "export function button(): string {\n  return \"b\";\n}\n",
+    "frontend/libs/a/src/use.ts": `import { button } from "@ui/button";\n\nexport function useButton(): string {\n  return button();\n}\n`,
+  });
+  const edgeToButton = (snap: Snapshot): boolean =>
+    sym(snap, "useButton").refs.some((e: DependencyEdge) => e.to === sym(snap, "button").symbol_id);
+  assert.equal(edgeToButton(importRepo(root)), false, "walk-up from the repo root never sees the frontend alias");
+  process.env["SACE_ADAPTER_ROOT"] = path.join(root, "frontend");
+  try {
+    assert.equal(edgeToButton(importRepo(root)), true);
+  } finally {
+    delete process.env["SACE_ADAPTER_ROOT"];
+  }
+});
+
+test("SACE_ADAPTER_ROOT without its own node_modules uses the install hoisted to the repo root (tsgo)", () => {
+  // pnpm / yarn / npm / bun workspaces install once at the repo root, not in the workspace directory.
+  const root = scratch("layout-hoisted");
+  fs.mkdirSync(path.join(root, ".git"));
+  writeTree(root, {
+    "node_modules/fake-lib/package.json": `{ "name": "fake-lib", "main": "index.js" }\n`,
+    "node_modules/fake-lib/index.js": "exports.shout = (s) => s.toUpperCase();\n",
+    "node_modules/@types/fake-lib/package.json": `{ "name": "@types/fake-lib", "types": "index.d.ts" }\n`,
+    "node_modules/@types/fake-lib/index.d.ts": "export declare function shout(s: string): string;\n",
+    "frontend/tsconfig.base.json": `{
+  "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "noEmit": true }
+}
+`,
+    "frontend/libs/b/tsconfig.json": `{ "extends": "../../tsconfig.base.json", "include": ["src"] }\n`,
+    "frontend/libs/b/src/use.ts": `import { shout } from "fake-lib";\n\nexport function loud(): string {\n  return shout("hi");\n}\n`,
+  });
+  const snap = importRepo(root);
+  const loud = sym(snap, "loud");
+  process.env["SACE_ADAPTER_ROOT"] = path.join(root, "frontend");
+  try {
+    assert.deepEqual(validateScopedTsgo(snap, [loud.symbol_id]).map((d) => d.message), []);
+    const broken: Snapshot = {
+      ...snap,
+      symbols: { ...snap.symbols, [loud.symbol_id]: { ...loud, body: loud.body.replace('shout("hi")', "shout(42)") } },
+    };
+    const msgs = validateScopedTsgo(broken, [loud.symbol_id]).map((d) => d.message);
+    assert.ok(msgs.some((m) => m.includes("TS2345")), JSON.stringify(msgs));
+  } finally {
+    delete process.env["SACE_ADAPTER_ROOT"];
+  }
+});
+
 test("a package with its own node_modules still resolves hoisted @types from the workspace install (tsgo)", () => {
   // bun / pnpm layout: the workspace install holds the package and its hoisted `@types`; each workspace
   // package gets a small `node_modules` with only its direct deps (here the JS-only package itself).

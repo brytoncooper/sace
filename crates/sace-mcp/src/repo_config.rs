@@ -382,14 +382,15 @@ impl RepoConfig {
     }
 
     /// Resolve suite `name` for a run: the committed suite overlaid by `local`, its env plus
-    /// every local machine value, and each `requires_local` name taken from `local` or, failing
-    /// that, `host_env` (the server's own environment). A missing value is an error naming it
-    /// and where to set it.
+    /// every local machine value. Each `requires_local` name must come from `local`: the
+    /// server's own environment is never consulted, because `self` may be an uncommitted draft
+    /// any `Commit`-role agent staged, and reading host variables for it would hand the run the
+    /// server's credentials (`SACE_ADMIN_TOKEN`, `GITHUB_TOKEN`, ...). A missing value is an
+    /// error naming it and where to set it.
     pub fn resolve_suite(
         &self,
         name: &str,
         local: Option<&LocalConfig>,
-        host_env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ResolvedSuite, String> {
         let committed = self.tests.get(name);
         let overrides = local.and_then(|l| l.tests.get(name));
@@ -428,23 +429,16 @@ impl RepoConfig {
         if let Some(o) = overrides {
             env.extend(o.env.clone());
         }
-        let mut missing = Vec::new();
-        for var in &base.requires_local {
-            if env.contains_key(var) {
-                continue;
-            }
-            match host_env(var) {
-                Some(v) => {
-                    env.insert(var.clone(), v);
-                }
-                None => missing.push(var.as_str()),
-            }
-        }
+        let missing: Vec<&str> = base
+            .requires_local
+            .iter()
+            .filter(|var| !env.contains_key(*var))
+            .map(String::as_str)
+            .collect();
         if !missing.is_empty() {
             return Err(format!(
                 "test suite `{name}` requires local value(s) {} this machine does not provide: \
-                 set them under `[env]` in the repo's local.toml ({{data_dir}}/<repo>.local.toml) \
-                 or in the server's environment",
+                 set them under `[env]` in the repo's local.toml ({{data_dir}}/<repo>.local.toml)",
                 missing.join(", ")
             ));
         }
@@ -456,21 +450,16 @@ impl RepoConfig {
         })
     }
 
-    /// `requires_local` names of every suite that neither `local` nor `host_env` provides, as
-    /// `(suite, name)`.
-    pub fn missing_local_values(
-        &self,
-        local: Option<&LocalConfig>,
-        host_env: &dyn Fn(&str) -> Option<String>,
-    ) -> Vec<(String, String)> {
+    /// `requires_local` names of every suite that `local` does not provide, as `(suite, name)`
+    /// (the server's environment never provides them; see [`Self::resolve_suite`]).
+    pub fn missing_local_values(&self, local: Option<&LocalConfig>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (suite, s) in &self.tests {
             for var in &s.requires_local {
                 let provided = local.is_some_and(|l| {
                     l.env.contains_key(var)
                         || l.tests.get(suite).is_some_and(|t| t.env.contains_key(var))
-                }) || s.env.contains_key(var)
-                    || host_env(var).is_some();
+                }) || s.env.contains_key(var);
                 if !provided {
                     out.push((suite.clone(), var.clone()));
                 }
@@ -1029,9 +1018,10 @@ fn secret_env_name(name: &str) -> Option<&'static str> {
                 | "CREDENTIALS"
                 | "APIKEY"
         )
-    }) || segs.windows(2).any(|w| {
-        w[1] == "KEY" && matches!(w[0], "API" | "PRIVATE" | "ACCESS" | "SECRET" | "SIGNING")
-    });
+    }) || upper == "SACE_SESSION_KEY"
+        || segs.windows(2).any(|w| {
+            w[1] == "KEY" && matches!(w[0], "API" | "PRIVATE" | "ACCESS" | "SECRET" | "SIGNING")
+        });
     secret.then_some("the name looks like a secret")
 }
 

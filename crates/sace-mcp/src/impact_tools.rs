@@ -14,7 +14,7 @@ impl McpServer {
     pub(crate) fn impact_tool_schema() -> Value {
         json!({
             "name": "find_impacted_tests",
-            "description": "Impact-scoped test selection: cycle-safe reverse-edge BFS from seeds (YOUR open tx's staged writes + import-changed containers, and/or symbol_ids) to reachable tests (Rust #[test], TS/JS test() / it() in *.test.* / *.spec.*, Python test_*, PHP *Test.php). Returns tests, visited_symbols, suggested_filters per runner, and fallback_to_full + fallback_reason when selection is not provably sound (manifest / build / test-config edit, macro seed, unresolved edge, no tests, BFS cap): then run the FULL suite; suites: tests per sace.toml suite",
+            "description": "Impact-scoped test selection: cycle-safe reverse-edge BFS from seeds (YOUR open tx's staged writes + import-changed containers, and/or symbol_ids) to reachable tests (Rust #[test], TS/JS test() / it() in *.test.* / *.spec.*, Python test_*, PHP *Test.php). Returns tests, visited_symbols, suggested_filters per runner, and fallback_to_full + fallback_reason when selection is not provably sound (manifest / build / test-config edit, macro seed, unresolved edge, no tests, BFS cap): then run the FULL suite",
             "inputSchema": { "type": "object", "properties": {
                 "tx_id": { "type": "integer", "description": "Seeds = this open tx's staged writes; exclusive with ref" },
                 "ref": { "type": "string", "description": "Ref, commit id or Git SHA (default main); needs symbol_ids" },
@@ -45,10 +45,7 @@ impl McpServer {
                 .active_tx(tx_id)
                 .ok_or_else(|| format!("tx not found: {tx_id}"))?;
             let plan = find_impacted_tests_in_tx(store, tx, &symbols);
-            (
-                plan,
-                repo_config::snapshot::load_in_tx(store, &self.commit_engine, tx),
-            )
+            (plan, repo_config::snapshot::load_in_tx(store, tx))
         } else {
             if symbols.is_empty() {
                 return Err(
