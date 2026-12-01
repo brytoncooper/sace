@@ -1437,7 +1437,7 @@ impl RepoHandle {
     /// (with `tx_id`), Phase A under the runtime's locks, then Phase B (projection, sandbox
     /// overlay, the command with its timeout, teardown) holding NO server or store lock.
     fn mcp_run_tests(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
-        let (_slot, target_dir) = self.mcp().test_slot(call.args);
+        let (slot, target_dir) = self.mcp().test_slot(call.args);
         if let Some(tx_id) = call.tx_id
             && let Err(refusal) = self.lease_check(&call.id, tx_id)
         {
@@ -1450,8 +1450,19 @@ impl RepoHandle {
             Ok(pending) => pending,
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
+        // A Cargo run builds into its slot's private target dir AND runs in its slot's stable
+        // workspace (issue #93): the same absolute paths every run, delta-synced, so Cargo's
+        // incremental fingerprints survive across `run_tests` calls.
         let pending = match &target_dir {
-            Some(dir) => pending.with_cargo_target_dir(dir),
+            Some(dir) => {
+                pending
+                    .with_cargo_target_dir(dir)
+                    .with_workspace_slot(&slot_workspace_dir(
+                        self.mcp().repo_root.as_deref(),
+                        self.repo_id(),
+                        slot.index(),
+                    ))
+            }
             None => pending,
         };
         let response = pending.finish(self.adapter().as_ref());
@@ -4431,4 +4442,104 @@ mod import_tests {
         assert!(matches!(refused, Err(RegistryError::AlreadyRegistered(_))));
         assert!(reg.get_entry("live").is_some());
     }
+}
+
+/// Stable `run_tests` workspace of Cargo slot `index` of repo `repo_id` (root `repo_root`, issue
+/// #93): [`slot_workspace_dir_in`] the slot's target-dir base ([`slot_target_dir`]), outside
+/// `repo_root`. Every Cargo run holding the slot is delta-synced into this SAME path, so the
+/// workspace's absolute paths (and with them Cargo's fingerprints of every path dependency) stay
+/// stable and builds stay incremental.
+pub fn slot_workspace_dir(
+    repo_root: Option<&std::path::Path>,
+    repo_id: &str,
+    index: usize,
+) -> std::path::PathBuf {
+    slot_workspace_dir_in(
+        &sace_mcp::test_runner::isolated_cargo_target_dir(repo_root),
+        repo_id,
+        std::process::id(),
+        index,
+    )
+}
+
+#[cfg(test)]
+mod slot_workspace_dir_tests {
+    use super::{path_key, slot_target_dir, slot_workspace_dir, slot_workspace_dir_in};
+    use std::path::Path;
+
+    #[test]
+    fn each_cargo_slot_gets_its_own_stable_workspace_outside_repo_root() {
+        let root = Path::new("/tmp/sace-slot-ws-repo");
+        let zero = slot_workspace_dir(Some(root), "repo", 0);
+        assert_ne!(
+            zero,
+            slot_workspace_dir(Some(root), "repo", 1),
+            "two slots share one"
+        );
+        assert_eq!(
+            zero,
+            slot_workspace_dir(Some(root), "repo", 0),
+            "not stable"
+        );
+        assert!(!zero.starts_with(root), "slot workspace inside repo_root");
+        assert_eq!(zero.parent(), slot_target_dir(Some(root), 0).parent());
+        assert_ne!(zero, slot_target_dir(Some(root), 0));
+    }
+
+    #[test]
+    fn repos_and_processes_sharing_one_base_never_share_a_slot_workspace() {
+        let base = Path::new("/warm/target");
+        let a = slot_workspace_dir_in(base, "repo-a", 7, 0);
+        assert_eq!(a, base.join("workspace-repo-a-p7-slot-0"));
+        assert_ne!(
+            a,
+            slot_workspace_dir_in(base, "repo-b", 7, 0),
+            "two repos share one"
+        );
+        assert_ne!(
+            a,
+            slot_workspace_dir_in(base, "repo-a", 8, 0),
+            "two processes share one"
+        );
+        // Ids that are not path-safe stay ONE segment and never collide with a safe id.
+        let odd = slot_workspace_dir_in(base, "../x/y z", 7, 0);
+        assert_eq!(odd.parent(), Some(base));
+        assert_eq!(path_key("../x/y z"), "%2E%2E%2Fx%2Fy%20z");
+        assert_ne!(path_key("a%2Fb"), path_key("a/b"));
+    }
+}
+
+/// `<base>/workspace-<repo key>-p<pid>-slot-<index>`. A slot index is exclusive only within ONE
+/// repo of ONE server process, and `base` is shared by every repo when `SACE_CARGO_TARGET_DIR`
+/// is set (or when repos share a root, or have none), so the name carries both the repo id
+/// (percent-encoded, [`path_key`]: injective and path-safe) and the PID: no two repos or
+/// processes ever sync into each other's workspace (a restart costs one cold build per slot).
+pub fn slot_workspace_dir_in(
+    base: &std::path::Path,
+    repo_id: &str,
+    pid: u32,
+    index: usize,
+) -> std::path::PathBuf {
+    base.join(format!(
+        "workspace-{}-p{pid}-slot-{index}",
+        path_key(repo_id)
+    ))
+}
+
+/// `raw` as ONE path-safe file-name segment: ASCII alphanumerics, `-` and `_` as they are, every
+/// other byte as `%XX` (injective, so distinct ids never share a key).
+fn path_key(raw: &str) -> String {
+    let mut key = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            key.push(char::from(byte));
+        } else {
+            key.push('%');
+            for nibble in [byte >> 4, byte & 0x0f] {
+                let digit = char::from_digit(u32::from(nibble), 16).unwrap_or('0');
+                key.push(digit.to_ascii_uppercase());
+            }
+        }
+    }
+    key
 }
