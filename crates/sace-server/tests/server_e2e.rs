@@ -3751,6 +3751,8 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
     repo.install_routers(
         registry::LiveRouters {
             guard: Arc::new(GatedPython::spawn(&root, None)),
+            // Staging runs on the fast AST lane (issue #100): gate it so A's write blocks there.
+            fast: Arc::new(GatedPython::spawn(&root, Some(Arc::clone(&gate)))),
             workers,
         },
         repo.adapter_specs(),

@@ -2,6 +2,14 @@
 //!
 //! Spawns any external language adapter sidecar (TypeScript, Go, Python, Java, Rust, etc.)
 //! over stdin/stdout so `sace-engine` stays 100% language-agnostic.
+//!
+//! The sidecar is SUPERVISED (issue #100, `models/remote_worker_pool.qnt`,
+//! `proofs/SACE/RemoteWorkerPool.lean`): a broken pipe, unexpected EOF, read error or garbled
+//! reply retires the child (reaped), and a fresh one is spawned from the same command line at
+//! `generation + 1` with a bounded exponential backoff, so the slot never wedges on `Broken pipe`.
+//! Replies are only ever read from the CURRENT generation's pipe (generation fence). Pure,
+//! idempotent AST calls are retried once on the fresh generation; `validate_scoped` never is: it
+//! fails closed with an `Error` diagnostic naming the crash.
 
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
@@ -16,7 +24,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 #[derive(Debug, Serialize)]
@@ -44,6 +53,9 @@ struct ProcessPipe {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// Supervisor generation this child was spawned as (its replies are only read while it is
+    /// the slot's current generation).
+    generation: u64,
 }
 
 /// Grace period for a sidecar to exit on stdin EOF: `EXIT_POLLS` x `EXIT_POLL_INTERVAL` (150 ms).
@@ -68,11 +80,114 @@ impl Drop for ProcessPipe {
     }
 }
 
-/// Subprocess JSON-RPC client implementing [`LanguageAdapter`] for any external sidecar.
+/// Spawn attempts per respawn before the slot reports the failure (the NEXT call retries again,
+/// so a slot is never permanently wedged).
+const RESPAWN_ATTEMPTS: u32 = 4;
+
+/// First backoff step of a crash loop (doubled per consecutive crash, see [`respawn_backoff`]).
+const RESPAWN_BACKOFF_BASE: Duration = Duration::from_millis(10);
+
+/// Cap of the backoff doubling: at most `RESPAWN_BACKOFF_BASE << 6` (640 ms) between spawns.
+const MAX_BACKOFF_SHIFT: u32 = 6;
+
+/// Delay before a respawn: none for the first crash after a healthy call (immediate recovery),
+/// then `10 ms, 20 ms, 40 ms, ...` capped at `RESPAWN_BACKOFF_BASE << MAX_BACKOFF_SHIFT`.
+fn respawn_backoff(streak: u32) -> Duration {
+    if streak == 0 {
+        return Duration::ZERO;
+    }
+    RESPAWN_BACKOFF_BASE.saturating_mul(1_u32 << (streak - 1).min(MAX_BACKOFF_SHIFT))
+}
+
+/// Pure, idempotent sidecar methods: a call that lost its child is transparently retried ONCE on
+/// the respawned generation. `validate_scoped` (soundness critical) and unknown raw methods are
+/// never retried: they fail closed instead.
+fn retry_safe(method: &str) -> bool {
+    matches!(
+        method,
+        "parse_symbol"
+            | "analyze_symbol"
+            | "project_container"
+            | "impacted"
+            | "plan_move_containers"
+            | "compute_derived_writes"
+            | "classify_compat"
+            | "rename_symbol_body"
+            | "import_repo"
+            | "import_files"
+    )
+}
+
+/// The command line a slot respawns from (identical for every generation).
+#[derive(Debug, Clone)]
+struct SpawnConfig {
+    program: String,
+    args: Vec<String>,
+    envs: Vec<(String, String)>,
+}
+
+impl SpawnConfig {
+    /// Start one child as `generation`.
+    fn spawn(&self, generation: u64) -> Result<ProcessPipe, String> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for (k, v) in &self.envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn adapter `{}`: {e}", self.program))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "failed to open the pipes of adapter `{}`",
+                self.program
+            ));
+        };
+        Ok(ProcessPipe {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            generation,
+        })
+    }
+}
+
+/// Supervisor state of one sidecar slot (guarded by the adapter's mutex).
+struct Supervised {
+    /// The live child, `None` while the slot is dead (reaped, respawn pending or failed).
+    pipe: Option<ProcessPipe>,
+    /// Generation of the current (or last) child: `0` at spawn, `+1` per respawn, never lower.
+    generation: u64,
+    /// Consecutive crashes without a healthy round trip in between (drives the backoff).
+    crash_streak: u32,
+}
+
+/// Why one round trip failed.
+enum CallError {
+    /// The sidecar answered `ok: false` (or nothing was written): the pipe is still in sync.
+    Adapter(String),
+    /// Broken pipe, EOF, read error or a garbled reply: the child is dead or desynchronised and
+    /// must be retired (its pipe may still hold a stale reply).
+    Crashed(String),
+}
+
+/// Supervised subprocess JSON-RPC client implementing [`LanguageAdapter`] for any external
+/// sidecar (see the crate docs for the respawn / generation-fence protocol).
 pub struct StdioAdapter {
     language: String,
     mode: SoundnessMode,
-    pipe: Mutex<ProcessPipe>,
+    config: SpawnConfig,
+    state: Mutex<Supervised>,
+    /// Lock-free mirror of `Supervised::generation` (readable while a call is in flight).
+    generation: AtomicU64,
+    /// Lock-free mirror of the live child's pid (`0` = no live child).
+    child_pid: AtomicU32,
 }
 
 impl std::fmt::Debug for StdioAdapter {
@@ -80,6 +195,8 @@ impl std::fmt::Debug for StdioAdapter {
         f.debug_struct("StdioAdapter")
             .field("language", &self.language)
             .field("mode", &self.mode)
+            .field("generation", &self.generation())
+            .field("child_pid", &self.child_pid())
             .finish_non_exhaustive()
     }
 }
@@ -95,7 +212,8 @@ impl StdioAdapter {
         Self::spawn_with_env(language, mode, program, args, &[])
     }
 
-    /// Spawn a language adapter sidecar command with additional environment variables.
+    /// Spawn a language adapter sidecar command with additional environment variables. The
+    /// command line is kept: every respawn starts an identical child.
     pub fn spawn_with_env(
         language: impl Into<String>,
         mode: SoundnessMode,
@@ -103,31 +221,194 @@ impl StdioAdapter {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn adapter `{program}`: {e}"))?;
-
-        let stdin = child.stdin.take().ok_or("failed to open adapter stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("failed to open adapter stdout")?);
-
+        let config = SpawnConfig {
+            program: program.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            envs: envs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let pipe = config.spawn(0)?;
+        let pid = pipe.child.id();
         Ok(Self {
             language: language.into(),
             mode,
-            pipe: Mutex::new(ProcessPipe {
-                child,
-                stdin: Some(stdin),
-                stdout,
-                next_id: 1,
+            config,
+            state: Mutex::new(Supervised {
+                pipe: Some(pipe),
+                generation: 0,
+                crash_streak: 0,
             }),
+            generation: AtomicU64::new(0),
+            child_pid: AtomicU32::new(pid),
         })
+    }
+
+    /// Supervisor generation of the slot: `0` for the first child, `+1` per respawn. Never
+    /// decreases; readable (lock-free) while a call is in flight.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Pid of the live child, `None` while the slot is dead (between a crash and its respawn).
+    pub fn child_pid(&self) -> Option<u32> {
+        let pid = self.child_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
+    }
+
+    /// Lock the supervisor. A panic while the lock was held may have left a half-read reply on
+    /// the pipe, so a poisoned lock retires its child (the next call respawns) instead of
+    /// wedging the slot forever.
+    fn lock_state(&self) -> MutexGuard<'_, Supervised> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                drop(guard.pipe.take());
+                self.child_pid.store(0, Ordering::Release);
+                self.state.clear_poison();
+                guard
+            }
+        }
+    }
+
+    /// Reap the current child (if any) and spawn a fresh one at `generation + 1`, after the
+    /// bounded backoff of the current crash streak. On failure the slot stays dead and the NEXT
+    /// call tries again (no permanent wedge).
+    fn respawn(&self, st: &mut Supervised) -> Result<(), String> {
+        // `ProcessPipe::drop` closes stdin, waits briefly, then kills and reaps the child.
+        drop(st.pipe.take());
+        self.child_pid.store(0, Ordering::Release);
+        st.crash_streak = st.crash_streak.saturating_add(1);
+        let mut last_error = String::new();
+        for attempt in 0..RESPAWN_ATTEMPTS {
+            let delay = respawn_backoff(st.crash_streak.saturating_sub(1).saturating_add(attempt));
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let generation = st.generation.saturating_add(1);
+            match self.config.spawn(generation) {
+                Ok(pipe) => {
+                    self.child_pid.store(pipe.child.id(), Ordering::Release);
+                    st.pipe = Some(pipe);
+                    st.generation = generation;
+                    self.generation.store(generation, Ordering::Release);
+                    return Ok(());
+                }
+                Err(e) => last_error = e,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// One JSON-RPC round trip on the CURRENT generation's pipe. `params` is serialized straight
+    /// into the request line (never through an intermediate `serde_json::Value` tree, which
+    /// re-allocated every body of a multi-megabyte snapshot) and written with a single
+    /// `write_all`. Any failure after bytes may have reached the pipe is [`CallError::Crashed`]:
+    /// the pipe can no longer be trusted to answer the NEXT request with its own reply.
+    fn round_trip<P: Serialize>(
+        st: &mut Supervised,
+        method: &str,
+        params: &P,
+    ) -> Result<Value, CallError> {
+        let current = st.generation;
+        let pipe = st
+            .pipe
+            .as_mut()
+            .ok_or_else(|| CallError::Crashed("adapter has no live child".into()))?;
+        if pipe.generation != current {
+            // Generation fence: never read a reply off a retired generation's pipe.
+            return Err(CallError::Crashed(format!(
+                "stale adapter generation {} (current {current})",
+                pipe.generation
+            )));
+        }
+        let id = pipe.next_id;
+        pipe.next_id = pipe.next_id.wrapping_add(1);
+
+        let req = RpcRequest { id, method, params };
+        let mut line = serde_json::to_vec(&req).map_err(|e| CallError::Adapter(e.to_string()))?;
+        line.push(b'\n');
+        let stdin = pipe
+            .stdin
+            .as_mut()
+            .ok_or_else(|| CallError::Crashed("adapter stdin is closed".into()))?;
+        stdin
+            .write_all(&line)
+            .map_err(|e| CallError::Crashed(format!("adapter write error: {e}")))?;
+        stdin
+            .flush()
+            .map_err(|e| CallError::Crashed(format!("adapter flush error: {e}")))?;
+
+        let mut resp_line = String::new();
+        let bytes = pipe
+            .stdout
+            .read_line(&mut resp_line)
+            .map_err(|e| CallError::Crashed(format!("adapter read error: {e}")))?;
+        if bytes == 0 {
+            return Err(CallError::Crashed(format!(
+                "adapter EOF while calling `{method}`"
+            )));
+        }
+
+        let resp: RpcResponse = serde_json::from_str(&resp_line).map_err(|e| {
+            CallError::Crashed(format!(
+                "invalid adapter JSON response: {e}; raw={resp_line}"
+            ))
+        })?;
+        if !resp.ok {
+            return Err(CallError::Adapter(
+                resp.error.unwrap_or_else(|| "unknown adapter error".into()),
+            ));
+        }
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+
+    /// Supervised call: respawn a dead slot first, run the round trip, and on a crash reap the
+    /// child and respawn it at `generation + 1`. [`retry_safe`] methods are then retried ONCE on
+    /// the fresh generation; everything else (notably `validate_scoped`) reports the crash so
+    /// the caller fails closed, while the slot is already healthy for the next request.
+    fn call<P: Serialize>(&self, method: &str, params: P) -> Result<Value, String> {
+        let max_retries = u32::from(retry_safe(method));
+        let mut st = self.lock_state();
+        let mut attempts_left = max_retries;
+        loop {
+            if st.pipe.is_none() {
+                self.respawn(&mut st).map_err(|e| {
+                    format!(
+                        "adapter `{}` is down (generation {}) and could not be respawned: {e}",
+                        self.language, st.generation
+                    )
+                })?;
+            }
+            match Self::round_trip(&mut st, method, &params) {
+                Ok(val) => {
+                    st.crash_streak = 0;
+                    return Ok(val);
+                }
+                Err(CallError::Adapter(msg)) => {
+                    st.crash_streak = 0;
+                    return Err(msg);
+                }
+                Err(CallError::Crashed(cause)) => {
+                    let dead = st.generation;
+                    let recovered = self.respawn(&mut st);
+                    if recovered.is_ok() && attempts_left > 0 {
+                        attempts_left -= 1;
+                        continue;
+                    }
+                    let note = match recovered {
+                        Ok(()) => format!("respawned as generation {}", st.generation),
+                        Err(e) => format!("respawn failed: {e}"),
+                    };
+                    return Err(format!(
+                        "adapter `{}` worker crashed during `{method}` (generation {dead}): {cause}; {note}",
+                        self.language
+                    ));
+                }
+            }
+        }
     }
 
     /// Extract a minimal self-contained sub-snapshot covering `seed_containers` plus their
@@ -238,44 +519,9 @@ impl StdioAdapter {
         }
     }
 
-    /// One JSON-RPC round trip. `params` is serialized straight into the request line (never
-    /// through an intermediate `serde_json::Value` tree, which re-allocated every body of a
-    /// multi-megabyte snapshot) and written with a single `write_all`.
-    fn call<P: Serialize>(&self, method: &str, params: P) -> Result<Value, String> {
-        let mut guard = self.pipe.lock().map_err(|_| "adapter mutex poisoned")?;
-        let id = guard.next_id;
-        guard.next_id += 1;
-
-        let req = RpcRequest { id, method, params };
-        let mut line = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-        line.push(b'\n');
-        let stdin = guard.stdin.as_mut().ok_or("adapter stdin is closed")?;
-        stdin
-            .write_all(&line)
-            .map_err(|e| format!("adapter write error: {e}"))?;
-        stdin
-            .flush()
-            .map_err(|e| format!("adapter flush error: {e}"))?;
-
-        let mut resp_line = String::new();
-        let bytes = guard
-            .stdout
-            .read_line(&mut resp_line)
-            .map_err(|e| format!("adapter read error: {e}"))?;
-        if bytes == 0 {
-            return Err(format!("adapter EOF while calling `{method}`"));
-        }
-
-        let resp: RpcResponse = serde_json::from_str(&resp_line)
-            .map_err(|e| format!("invalid adapter JSON response: {e}; raw={resp_line}"))?;
-        if !resp.ok {
-            return Err(resp.error.unwrap_or_else(|| "unknown adapter error".into()));
-        }
-        Ok(resp.result.unwrap_or(Value::Null))
-    }
-
     /// Call any sidecar JSON-RPC method directly (methods outside the [`LanguageAdapter`] trait,
-    /// e.g. `rename_symbol_body`). Returns the raw `result` value.
+    /// e.g. `rename_symbol_body`). Returns the raw `result` value. Supervised like every call,
+    /// but never retried unless the method is a known pure one.
     pub fn call_raw(&self, method: &str, params: Value) -> Result<Value, String> {
         self.call(method, params)
     }
@@ -435,11 +681,14 @@ impl LanguageAdapter for StdioAdapter {
                     .unwrap_or_default();
                 if diags.is_empty() { Ok(()) } else { Err(diags) }
             }
+            // Fail closed: an adapter error, a crashed / OOM-killed worker or a broken pipe is
+            // NEVER read as "no diagnostics". The supervisor has already respawned the slot at
+            // `generation + 1`, so a retried commit runs on a fresh, clean worker.
             Err(msg) => Err(vec![Diagnostic {
                 symbol_id: "__adapter__".into(),
                 line: 1,
-                message: msg,
-                suggestion: None,
+                message: format!("validate_scoped failed closed: {msg}"),
+                suggestion: Some("retry: the adapter worker was restarted".into()),
             }]),
         }
     }

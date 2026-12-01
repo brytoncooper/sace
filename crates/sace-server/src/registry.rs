@@ -630,7 +630,13 @@ impl RepoRegistry {
         // open handle's routers (sidecars spawn outside the registry lock).
         for (handle, specs) in swaps {
             let root = handle.entry.repo_root.clone();
-            match spawn_live_routers(&specs, root.as_deref(), handle.worker_count(), false) {
+            match spawn_live_routers(
+                &specs,
+                root.as_deref(),
+                handle.adapter_cache_dir(),
+                handle.worker_count(),
+                false,
+            ) {
                 Ok(routers) => handle.install_routers(routers, specs),
                 Err(e) => eprintln!(
                     "sace-server: keeping the live adapters of `{}`; respawn failed: {e}",
@@ -746,8 +752,14 @@ impl RepoRegistry {
         let added = spawn_adapters_checked(&request.adapters, Some(scratch.path()), true)
             .map_err(spawn_failed)?;
         let root = handle.entry.repo_root.clone();
-        let routers = spawn_live_routers(&combined, root.as_deref(), handle.worker_count(), true)
-            .map_err(spawn_failed)?;
+        let routers = spawn_live_routers(
+            &combined,
+            root.as_deref(),
+            handle.adapter_cache_dir(),
+            handle.worker_count(),
+            true,
+        )
+        .map_err(spawn_failed)?;
 
         let plan: Option<PromotionPlan> = if request.promote {
             match handle.store().get_ref(promote::PROMOTION_REF) {
@@ -1163,7 +1175,6 @@ pub struct ImportOutcome {
     pub commit_id: String,
 }
 
-/// Isolated per-repo runtime: its own `SQLite` WAL store, tx store, compiler pool and event bus.
 pub struct RepoHandle {
     entry: RepoEntry,
     store: Arc<SqliteStore>,
@@ -1171,8 +1182,15 @@ pub struct RepoHandle {
     /// [`AdapterSlot`] `guard_slot`, so a live promotion swaps it in place.
     adapter: Arc<dyn LanguageAdapter>,
     guard_slot: Arc<AdapterSlot>,
+    /// Fast AST staging lane (issue #100): the [`AdapterSlot`] `fast_slot`, its own sidecar set
+    /// (never a compiler-pool worker), so staging never waits for a slow `validate_scoped`.
+    fast_adapter: Arc<dyn LanguageAdapter>,
+    fast_slot: Arc<AdapterSlot>,
     /// One slot per compiler-pool worker (each owns its own sidecar set).
     worker_slots: Vec<Arc<AdapterSlot>>,
+    /// `{data_dir}/adapter-cache/{repo_id}`: per-slot private scratch / target dirs
+    /// ([`adapter_slot_dirs`]), `None` without a data dir.
+    adapter_cache: Option<PathBuf>,
     /// The adapter set the slots route to right now (== the persisted entry's, once settled).
     live_adapters: Mutex<Vec<AdapterSpec>>,
     tx_store: Arc<DurableTxStore>,
@@ -1207,9 +1225,17 @@ impl RepoHandle {
     ) -> Result<Self, RegistryError> {
         let adapters = effective_adapters(&entry, config).clone();
         let root = entry.repo_root.as_deref();
-        let routers =
-            spawn_live_routers(&adapters, root, config.compiler.max_workers.max(1), false)?;
+        let adapter_cache = adapter_cache_root(&config.data_dir, &entry.repo_id);
+        let routers = spawn_live_routers(
+            &adapters,
+            root,
+            adapter_cache.as_deref(),
+            config.compiler.max_workers.max(1),
+            false,
+        )?;
         let guard_slot = Arc::new(AdapterSlot::new(routers.guard));
+        let fast_slot = Arc::new(AdapterSlot::new(routers.fast));
+        let fast_adapter: Arc<dyn LanguageAdapter> = fast_slot.clone();
         let worker_slots: Vec<Arc<AdapterSlot>> = routers
             .workers
             .into_iter()
@@ -1246,7 +1272,10 @@ impl RepoHandle {
             store,
             adapter,
             guard_slot,
+            fast_adapter,
+            fast_slot,
             worker_slots,
+            adapter_cache,
             live_adapters: Mutex::new(adapters),
             tx_store: Arc::new(tx_store),
             compiler_pool: Arc::new(compiler_pool),
@@ -1302,8 +1331,21 @@ impl RepoHandle {
                 .map_or_else(|| Arc::clone(&fallback), Arc::clone);
             drop(slot.swap(next));
         }
+        drop(self.fast_slot.swap(routers.fast));
         drop(self.guard_slot.swap(routers.guard));
         *live = specs;
+    }
+
+    /// The dedicated fast AST staging adapter (issue #100): `stage_batch` / `write_symbol` /
+    /// `create_symbol` parse and analyze here, never on a compiler-pool worker.
+    pub fn fast_adapter(&self) -> &Arc<dyn LanguageAdapter> {
+        &self.fast_adapter
+    }
+
+    /// `{data_dir}/adapter-cache/{repo_id}`: root of every router slot's private scratch /
+    /// target dirs ([`adapter_slot_dirs`]); `None` without a data dir.
+    pub fn adapter_cache_dir(&self) -> Option<&Path> {
+        self.adapter_cache.as_deref()
     }
 
     pub fn store(&self) -> &Arc<SqliteStore> {
@@ -1474,9 +1516,14 @@ fn effective_adapters<'a>(
     }
 }
 
-/// The routers of one repo handle: the commit guard plus one per compiler-pool worker.
+/// The routers of one repo handle: the commit guard, the dedicated fast AST staging lane and one
+/// per compiler-pool worker. Each is its own sidecar set (stdio sidecars never share a pipe).
 pub struct LiveRouters {
     pub guard: Arc<dyn LanguageAdapter>,
+    /// Fast AST staging lane (issue #100): `stage_batch` / `write_symbol` / `create_symbol`
+    /// parse and analyze here, NEVER on a compiler-pool worker, so staging answers in
+    /// milliseconds even while every worker sits in a slow `validate_scoped`.
+    pub fast: Arc<dyn LanguageAdapter>,
     pub workers: Vec<Arc<dyn LanguageAdapter>>,
 }
 
@@ -1488,24 +1535,96 @@ impl std::fmt::Debug for LiveRouters {
     }
 }
 
-/// Spawn a guard router plus `workers` worker routers for `adapters` (`probe`: health-check
-/// every stdio sidecar, see [`spawn_adapters_checked`]).
+/// Adapter-cache slot of the commit guard router.
+pub const GUARD_SLOT: &str = "guard";
+
+/// Adapter-cache slot of the fast AST staging router.
+pub const FAST_SLOT: &str = "fast";
+
+/// Adapter-cache slot of compiler-pool worker `index` (`w0`, `w1`, ...).
+pub fn worker_slot(index: usize) -> String {
+    format!("w{index}")
+}
+
+/// Private `(SACE_RS_SCRATCH_DIR, SACE_RS_TARGET_DIR)` of router `slot` under a repo's adapter
+/// cache root (`{data_dir}/adapter-cache/{repo_id}`): `{root}/{slot}/scratch` and
+/// `{root}/{slot}/target`. Every slot (guard, fast lane, each compiler worker) owns its own pair,
+/// so concurrent `validate_scoped` calls never serialize on (or contaminate) a shared mirror's
+/// `.sace.lock` / `.sace-target.lock`.
+pub fn adapter_slot_dirs(cache_root: &Path, slot: &str) -> (PathBuf, PathBuf) {
+    let base = cache_root.join(slot);
+    (base.join("scratch"), base.join("target"))
+}
+
+/// `{data_dir}/adapter-cache/{repo_id}` made absolute (a relative `--data-dir` must not become a
+/// relative `CARGO_TARGET_DIR` resolved against a sidecar's or cargo's own working directory), or
+/// `None` for a registry without a data dir.
+pub fn adapter_cache_root(data_dir: &Path, repo_id: &str) -> Option<PathBuf> {
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let root = data_dir.join("adapter-cache").join(repo_id);
+    Some(std::path::absolute(&root).unwrap_or(root))
+}
+
+/// Spawn the router of slot `slot`. With `cache_root` and at least one stdio sidecar, that
+/// slot's private scratch / target dirs ([`adapter_slot_dirs`]) are created and handed to its
+/// sidecars as `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`.
+fn spawn_slot_router(
+    adapters: &[AdapterSpec],
+    repo_root: Option<&Path>,
+    cache_root: Option<&Path>,
+    slot: &str,
+    probe: bool,
+) -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
+    let has_sidecar = adapters
+        .iter()
+        .any(|(_, command)| !is_builtin_adapter(command));
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(root) = cache_root.filter(|_| has_sidecar) {
+        let (scratch, target) = adapter_slot_dirs(root, slot);
+        for dir in [&scratch, &target] {
+            fs::create_dir_all(dir).map_err(|source| RegistryError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+        env.push((
+            "SACE_RS_SCRATCH_DIR".to_owned(),
+            scratch.to_string_lossy().into_owned(),
+        ));
+        env.push((
+            "SACE_RS_TARGET_DIR".to_owned(),
+            target.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(Arc::from(spawn_adapters_with_env(
+        adapters, repo_root, probe, &env,
+    )?))
+}
+
+/// Spawn a guard router, the fast AST staging router and `workers` worker routers for
+/// `adapters` (`probe`: health-check every stdio sidecar, see [`spawn_adapters_checked`]). With
+/// `cache_root` ([`adapter_cache_root`]) every slot gets its own scratch / target dirs
+/// ([`adapter_slot_dirs`]: `guard`, `fast`, `w0`, `w1`, ...).
 fn spawn_live_routers(
     adapters: &[AdapterSpec],
     repo_root: Option<&Path>,
+    cache_root: Option<&Path>,
     workers: usize,
     probe: bool,
 ) -> Result<LiveRouters, RegistryError> {
-    let spawn = || -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
-        Ok(Arc::from(spawn_adapters_checked(
-            adapters, repo_root, probe,
-        )?))
-    };
-    let guard = spawn()?;
+    let spawn = |slot: &str| spawn_slot_router(adapters, repo_root, cache_root, slot, probe);
+    let guard = spawn(GUARD_SLOT)?;
+    let fast = spawn(FAST_SLOT)?;
     let workers = (0..workers.max(1))
-        .map(|_| spawn())
+        .map(|i| spawn(&worker_slot(i)))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(LiveRouters { guard, workers })
+    Ok(LiveRouters {
+        guard,
+        fast,
+        workers,
+    })
 }
 
 /// [`spawn_adapters`]; with `probe`, every stdio sidecar must also answer one side-effect-free
@@ -1516,11 +1635,29 @@ pub(crate) fn spawn_adapters_checked(
     repo_root: Option<&Path>,
     probe: bool,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
-    let root = repo_root.map(|p| p.to_string_lossy().into_owned());
-    let envs: Vec<(&str, &str)> = root
-        .as_deref()
-        .map(|r| vec![("SACE_REPO_ROOT", r)])
-        .unwrap_or_default();
+    spawn_adapters_with_env(adapters, repo_root, probe, &[])
+}
+
+/// [`spawn_adapters_checked`] whose stdio sidecars additionally receive `extra_env` (e.g. a
+/// router slot's private `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`).
+fn spawn_adapters_with_env(
+    adapters: &[(String, Vec<String>)],
+    repo_root: Option<&Path>,
+    probe: bool,
+    extra_env: &[(String, String)],
+) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
+    let mut owned_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 1);
+    if let Some(root) = repo_root {
+        owned_env.push((
+            "SACE_REPO_ROOT".to_owned(),
+            root.to_string_lossy().into_owned(),
+        ));
+    }
+    owned_env.extend(extra_env.iter().cloned());
+    let envs: Vec<(&str, &str)> = owned_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let mut router = RouterAdapter::new();
     let mut enable_markdown = false;
     for (language, command) in adapters {
@@ -2454,7 +2591,7 @@ mod tests {
             let mut store = open_store(&entry, 4).unwrap();
             let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
             let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
-            let routers = spawn_live_routers(&combined, None, 1, true).unwrap();
+            let routers = spawn_live_routers(&combined, None, None, 1, true).unwrap();
             let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
             let scratch = ScratchDir::create("live").unwrap();
             let plan = promote::plan_promotion(

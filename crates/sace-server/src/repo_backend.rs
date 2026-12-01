@@ -1590,10 +1590,10 @@ impl RepoHandle {
     ///
     /// 1. microsecond server lock: refuse the tx if it commits or already stages ([`TxBusy`]),
     ///    mark it mutating and clone it;
-    /// 2. NO runtime lock, NO writer connection: lease a compiler-pool worker (commit Phase 1
-    ///    backpressure: `OVERLOADED` / HTTP `429`) and run the call on a pooled reader holding
-    ///    the copy, so the adapter's parse / analysis runs there. Outside a Tokio runtime the
-    ///    guard adapter runs it instead;
+    /// 2. NO runtime lock, NO writer connection: run the call on a pooled reader holding the
+    ///    copy, with the parse / analysis on the repo's dedicated fast AST staging adapter
+    ///    ([`RepoHandle::fast_adapter`], issue #100), never on a compiler-pool worker: staging
+    ///    is never queued behind (or refused `OVERLOADED` because of) slow validations;
     /// 3. microsecond server lock: install the staged copy over the STILL OPEN tx and clear the
     ///    mark together ([`StageGuard::land`]). A tx aborted or reaped meanwhile stages nothing
     ///    and the call reports `tx not found`.
@@ -1613,19 +1613,11 @@ impl RepoHandle {
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
         };
         let args = call_arguments(msg);
-        let ran = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => self
-                .compiler_pool()
-                .with_worker_blocking(&runtime, |worker| {
-                    self.run_on_tx_copy(worker, call.tool, &args, tx)
-                }),
-            Err(_) => Ok(self.run_on_tx_copy(self.adapter().as_ref(), call.tool, &args, tx)),
-        };
-        let (mut response, reads, staged) = match ran {
-            Ok(ran) => ran,
-            // The guard drops here and clears the mark: nothing was staged.
-            Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
-        };
+        // Fast AST staging lane (issue #100): parse / analysis runs on the repo's dedicated
+        // fast adapter, NEVER on a compiler-pool worker, so staging answers in milliseconds
+        // even while every compiler worker sits in a slow `validate_scoped`.
+        let (mut response, reads, staged) =
+            self.run_on_tx_copy(self.fast_adapter().as_ref(), call.tool, &args, tx);
         if let Err(gone) = guard.land(staged) {
             response = ToolResponse {
                 ok: false,
@@ -3421,6 +3413,7 @@ mod read_pool_tests {
                 h.install_routers(
                     LiveRouters {
                         guard: adapter("guard".into()),
+                        fast: adapter("fast".into()),
                         workers,
                     },
                     h.adapter_specs(),
@@ -3510,9 +3503,10 @@ mod read_pool_tests {
                     "write_symbol",
                     json!({ "tx_id": tx_a, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
                 );
-                // Agent A is now inside the (slow) adapter, on a compiler-pool worker.
+                // Agent A is now inside the (slow) adapter, on the fast AST staging lane (issue
+                // #100: never a compiler-pool worker).
                 let (instance, method) = g.next_entered();
-                assert!(instance.starts_with("worker-"), "{instance} ran {method}");
+                assert_eq!(instance, "fast", "{instance} ran {method}");
 
                 // Agent B: begin_tx, tx-scoped read, tx-free read, staging its OWN tx's
                 // bookkeeping and abort all answer at once.
@@ -3785,7 +3779,7 @@ mod read_pool_tests {
         }
 
         #[test]
-        fn a_saturated_pool_refuses_staging_and_preview_with_overloaded_and_keeps_the_tx() {
+        fn a_saturated_pool_refuses_preview_but_the_fast_lane_still_stages() {
             let g = Gated::open(
                 "overloaded",
                 CompilerPoolConfig {
@@ -3798,13 +3792,18 @@ mod read_pool_tests {
             let _ctx = g.rt.enter();
             let tx = g.begin("agent-a");
             let held = g.rt.block_on(g.h.compiler_pool().acquire()).unwrap();
-            for (tool, args) in [
-                ("preview_tx", json!({ "tx_id": tx })),
-                (
-                    "write_symbol",
-                    json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
-                ),
-            ] {
+            // Issue #100: staging never takes a compiler worker (fast AST lane), so it lands
+            // at once while the pool is saturated; only the compiler-bound preview is refused.
+            let (staged, t) = timed(
+                &g.h,
+                "agent-a",
+                "write_symbol",
+                &json!({ "tx_id": tx, "symbol_id": "beta", "body": "fn beta() { 2 }" }),
+            );
+            assert_fast("write_symbol", t);
+            ok_response("write_symbol", &staged);
+            {
+                let (tool, args) = ("preview_tx", json!({ "tx_id": tx }));
                 let reply = call_as(&g.h, "agent-a", tool, &args);
                 assert_eq!(
                     rpc_error_code(&reply),
