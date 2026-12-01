@@ -5,6 +5,7 @@ pub mod compiler_pool;
 pub mod delta;
 pub mod events;
 pub mod git_client;
+pub mod group_commit;
 pub mod hot_swap;
 pub mod in_process;
 pub mod mcp_http;
@@ -14,6 +15,7 @@ pub mod promote;
 pub mod proxy;
 pub mod registry;
 pub mod reload;
+pub mod remote_worker;
 pub mod rest;
 pub mod scheduler;
 pub mod session_token;
@@ -45,6 +47,12 @@ pub struct ServerConfig {
     /// `serve --memory-budget-mb`: static `MemoryBudget` of the `Compile` / `Test` lanes in MiB
     /// (`None` = auto-detect, [`pressure::detect_static_budget_mb`]).
     pub memory_budget_mb: Option<u64>,
+    /// See [`registry::RegistryConfig::group_commit_window_ms`] (`serve --group-commit-window-ms`).
+    pub group_commit_window_ms: u64,
+    /// See [`registry::RegistryConfig::group_commit_max_batch`] (`serve --group-commit-max-batch`).
+    pub group_commit_max_batch: usize,
+    /// See [`registry::RegistryConfig::remote_workers`] (`serve --remote-workers`).
+    pub remote_workers: Option<Arc<remote_worker::RemoteWorkerPool>>,
 }
 
 impl Default for ServerConfig {
@@ -61,6 +69,9 @@ impl Default for ServerConfig {
             test_slots_per_repo: default_test_slots(),
             tool_profile: sace_mcp::ToolProfile::Full,
             memory_budget_mb: None,
+            group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
+            group_commit_max_batch: group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
+            remote_workers: None,
         }
     }
 }

@@ -26,6 +26,7 @@ mod git_bridge_e2e;
 mod github_sync_swarm_e2e;
 mod go_adapter_e2e;
 mod graph_audit_e2e;
+mod group_commit_bisect_dst;
 mod http_bridge_e2e;
 mod incremental_sync_e2e;
 mod merge_resolutions_e2e;
