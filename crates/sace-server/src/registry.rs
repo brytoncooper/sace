@@ -1148,6 +1148,17 @@ pub struct RegistryConfig {
     /// other tool `FastAst`. Default [`crate::scheduler::LaneScheduler::unbounded`] (never
     /// binds); `serve` installs a `--memory-budget-mb` one driven by the pressure loop.
     pub scheduler: Arc<crate::scheduler::LaneScheduler>,
+    /// Group-commit batching window in ms (`serve --group-commit-window-ms`); default
+    /// [`crate::group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS`] (`0`: no timer, zero light-load
+    /// lag). See [`RegistryConfig::group_commit_config`].
+    pub group_commit_window_ms: u64,
+    /// Maximum txs per group-commit batch (`serve --group-commit-max-batch`); default
+    /// [`crate::group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH`].
+    pub group_commit_max_batch: usize,
+    /// Stateless remote compiler workers (`serve --remote-workers`): when set, every compiler-pool
+    /// slot runs its Phase 1 `validate_scoped` on them
+    /// ([`crate::remote_worker::RemoteCompilerAdapter`]), failing closed; `None` validates locally.
+    pub remote_workers: Option<Arc<crate::remote_worker::RemoteWorkerPool>>,
 }
 
 /// Default [`RegistryConfig::two_phase_max_symbols`]: unlimited (the two-phase commit is `O(k)`
@@ -1169,6 +1180,18 @@ impl RegistryConfig {
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: crate::default_test_slots(),
             scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
+            group_commit_window_ms: crate::group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
+            group_commit_max_batch: crate::group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
+            remote_workers: None,
+        }
+    }
+
+    /// The [`crate::group_commit::GroupCommitConfig`] every repo's group committer
+    /// ([`crate::compiler_pool::RepoCommitter::group_committer`]) is built with.
+    pub fn group_commit_config(&self) -> crate::group_commit::GroupCommitConfig {
+        crate::group_commit::GroupCommitConfig {
+            window_ms: self.group_commit_window_ms,
+            max_batch_size: self.group_commit_max_batch.max(1),
         }
     }
 }
@@ -1253,7 +1276,17 @@ impl RepoHandle {
                 || Arc::clone(&adapter),
                 |slot| {
                     let worker: Arc<dyn LanguageAdapter> = slot.clone();
-                    worker
+                    let Some(remote) = &config.remote_workers else {
+                        return worker;
+                    };
+                    // Phase 1 validation runs on the stateless remote workers (fail-closed);
+                    // analysis, projection and impact stay on this slot's local router.
+                    let remote_worker: Arc<dyn LanguageAdapter> =
+                        Arc::new(crate::remote_worker::RemoteCompilerAdapter::new(
+                            worker,
+                            Arc::clone(remote),
+                        ));
+                    remote_worker
                 },
             )
         });

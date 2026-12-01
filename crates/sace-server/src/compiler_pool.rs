@@ -516,7 +516,9 @@ enum Landing {
 ///   orthogonal work under heavy contention).
 pub struct RepoCommitter {
     store: SharedStore,
-    commit_lock: tokio::sync::Mutex<()>,
+    /// Shared with this repo's [`crate::group_commit::GroupCommitter`] (see
+    /// [`Self::group_committer`]): only one of them moves a ref at a time.
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
     pool: CompilerPool,
     guard_adapter: Arc<dyn LanguageAdapter>,
     max_auto_rebases: u32,
@@ -547,7 +549,7 @@ impl RepoCommitter {
     ) -> Self {
         Self {
             store,
-            commit_lock: tokio::sync::Mutex::new(()),
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             pool,
             guard_adapter,
             max_auto_rebases: Self::DEFAULT_MAX_AUTO_REBASES,
@@ -590,6 +592,22 @@ impl RepoCommitter {
 
     pub fn store(&self) -> &SharedStore {
         &self.store
+    }
+
+    /// A pre-commit bisecting group committer for this repo (`models/group_commit_bisect.qnt`):
+    /// same store, validates on the same compiler pool, and shares this committer's commit lock
+    /// so group batches and two-phase commits never move a ref concurrently.
+    pub fn group_committer(
+        &self,
+        config: crate::group_commit::GroupCommitConfig,
+    ) -> crate::group_commit::GroupCommitter {
+        crate::group_commit::GroupCommitter::with_parts(
+            Arc::clone(&self.store),
+            Arc::clone(&self.guard_adapter),
+            Some(self.pool.clone()),
+            Arc::clone(&self.commit_lock),
+            config,
+        )
     }
 
     /// Run one short synchronous store call under the store mutex.

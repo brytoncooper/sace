@@ -47,6 +47,16 @@ Commands:
                  [--tool-profile full|core|graph (full; else $SACE_TOOL_PROFILE)]: default MCP
                    tools/list profile; clients override it per request with ?profile=. Hidden
                    tools stay callable and role checks are unchanged
+                 [--group-commit-window-ms <ms> (0)] [--group-commit-max-batch <n> (16)]:
+                   GroupCommitter config (RepoCommitter::group_committer); SqliteStore repos are
+                   Ineligible and keep committing through the O(k) two-phase path
+                 [--remote-workers <http://host:port,...> (--worker-token <tok> | $SACE_WORKER_TOKEN)
+                   [--worker-generation <n> (1)] [--remote-worker-timeout-ms <ms> (300000)]]:
+                   run every Phase 1 validation on stateless remote workers (fail-closed)
+               serve --worker-mode --adapter <spec>... (--worker-token <tok> | $SACE_WORKER_TOKEN)
+                 [--root <path>] [--bind <addr:port> (127.0.0.1:8444)] [--worker-generation <n> (1)]
+                 [--cert <pem> --key <pem>]: stateless remote compiler worker
+                   (POST /v1/worker/validate, GET /v1/worker/health)
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                    read: graph queries; commit (alias agent): + stage, commit, branches,
@@ -268,8 +278,12 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             }
         },
     };
-    if lease_ms == 0 || workers == 0 || test_slots == 0 {
-        return err("--lease-ms, --workers and --test-slots must be greater than zero");
+    let group_commit_max_batch: usize =
+        args.parsed("group-commit-max-batch", defaults.group_commit_max_batch)?;
+    if lease_ms == 0 || workers == 0 || test_slots == 0 || group_commit_max_batch == 0 {
+        return err(
+            "--lease-ms, --workers, --test-slots and --group-commit-max-batch must be greater than zero",
+        );
     }
     // Fail closed on a typo instead of silently advertising every tool.
     let env_profile = std::env::var(sace_mcp::tool_profiles::TOOL_PROFILE_ENV).ok();
@@ -282,6 +296,28 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
                 ))
             },
         )?;
+    let remote_urls: Vec<String> = args
+        .all("remote-workers")
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .collect();
+    let remote_workers = if remote_urls.is_empty() {
+        None
+    } else {
+        let timeout_ms: u64 = args.parsed(
+            "remote-worker-timeout-ms",
+            sace_server::remote_worker::DEFAULT_REMOTE_WORKER_TIMEOUT_MS,
+        )?;
+        Some(Arc::new(sace_server::remote_worker::RemoteWorkerPool::new(
+            &remote_urls,
+            worker_token_arg(args)?,
+            args.parsed("worker-generation", 1u64)?,
+            Duration::from_millis(timeout_ms),
+        )?))
+    };
     Ok(ServerConfig {
         bind_addr: args.opt("bind").unwrap_or(&defaults.bind_addr).to_string(),
         data_dir: args.data_dir(),
@@ -293,14 +329,33 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         test_slots_per_repo: test_slots,
         tool_profile,
         memory_budget_mb,
+        group_commit_window_ms: args
+            .parsed("group-commit-window-ms", defaults.group_commit_window_ms)?,
+        group_commit_max_batch,
+        remote_workers,
         ..defaults
     })
+}
+
+/// The remote-worker bearer token: `--worker-token`, else `$SACE_WORKER_TOKEN` (non-empty).
+fn worker_token_arg(args: &Args) -> Result<String, CliError> {
+    let token = args
+        .opt("worker-token")
+        .map(str::to_string)
+        .or_else(|| std::env::var("SACE_WORKER_TOKEN").ok())
+        .unwrap_or_default();
+    if token.is_empty() {
+        return err(
+            "--remote-workers / --worker-mode need --worker-token <tok> (or $SACE_WORKER_TOKEN)",
+        );
+    }
+    Ok(token)
 }
 
 async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     let args = Args::parse(
         raw,
-        &["insecure-http"],
+        &["insecure-http", "worker-mode"],
         &[
             "bind",
             "data-dir",
@@ -314,10 +369,21 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
             "test-slots",
             "tool-profile",
             "memory-budget-mb",
+            "group-commit-window-ms",
+            "group-commit-max-batch",
+            "remote-workers",
+            "remote-worker-timeout-ms",
+            "worker-token",
+            "worker-generation",
+            "adapter",
+            "root",
         ],
     )?;
     args.no_positional("serve")?;
     let tls = tls_from_args(&args)?;
+    if args.flag("worker-mode") {
+        return cmd_worker(&args, tls.as_ref()).await;
+    }
     let config = serve_config(&args)?;
     std::fs::create_dir_all(&config.data_dir)?;
 
@@ -378,6 +444,38 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     let _pressure_done = pressure_loop.await;
     result?;
     eprintln!("sace-server: stopped cleanly");
+    Ok(())
+}
+
+/// `serve --worker-mode`: a STATELESS remote compiler worker (no repos, no store, no txs) that
+/// serves only `POST /v1/worker/validate` + `GET /v1/worker/health` with one warm, probed adapter
+/// router, bearer-authenticated by `--worker-token` / `$SACE_WORKER_TOKEN`.
+async fn cmd_worker(args: &Args, tls: Option<&TlsConfig>) -> Result<(), CliError> {
+    let specs = parse_adapter_specs(&args.all("adapter"))?;
+    if specs.is_empty() {
+        return err("--worker-mode needs at least one --adapter <spec>");
+    }
+    let token = worker_token_arg(args)?;
+    let generation: u64 = args.parsed("worker-generation", 1)?;
+    let server_tls = tls.map(load_server_config).transpose()?;
+    let root = args.opt("root").map(PathBuf::from);
+    let adapter = sace_server::remote_worker::spawn_worker_adapter(&specs, root.as_deref())?;
+    let app = sace_server::remote_worker::routes(sace_server::remote_worker::WorkerState::new(
+        adapter, &token, generation,
+    ));
+    let listener = TcpListener::bind(args.opt("bind").unwrap_or("127.0.0.1:8444")).await?;
+    let addr = listener.local_addr()?;
+    let scheme = if server_tls.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    eprintln!("sace-server: remote compiler worker on {scheme}://{addr} (generation {generation})");
+    match server_tls {
+        Some(server_tls) => serve_https(listener, server_tls, app, shutdown_signal()).await?,
+        None => serve_http(listener, app, shutdown_signal()).await?,
+    }
+    eprintln!("sace-server: worker stopped cleanly");
     Ok(())
 }
 
@@ -833,6 +931,11 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
         budget_mb,
         config.compiler_workers_per_repo,
     ));
+    registry_config.group_commit_window_ms = config.group_commit_window_ms;
+    registry_config.group_commit_max_batch = config.group_commit_max_batch;
+    registry_config
+        .remote_workers
+        .clone_from(&config.remote_workers);
     Ok(RepoRegistry::open(
         registry_config,
         Arc::new(sace_mcp::SystemClock),
