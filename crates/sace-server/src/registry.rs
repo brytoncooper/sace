@@ -1143,6 +1143,11 @@ pub struct RegistryConfig {
     /// overlap without ever sharing a target dir; non-Cargo runs never take one. Default
     /// [`crate::default_test_slots`].
     pub test_slots_per_repo: usize,
+    /// Process-wide 3-lane admission controller (issue #101) shared by every repo's MCP
+    /// runtime: `run_tests` is the `Test` lane, `commit` / `preview_tx` the `Compile` lane, every
+    /// other tool `FastAst`. Default [`crate::scheduler::LaneScheduler::unbounded`] (never
+    /// binds); `serve` installs a `--memory-budget-mb` one driven by the pressure loop.
+    pub scheduler: Arc<crate::scheduler::LaneScheduler>,
 }
 
 /// Default [`RegistryConfig::two_phase_max_symbols`]: unlimited (the two-phase commit is `O(k)`
@@ -1163,6 +1168,7 @@ impl RegistryConfig {
             two_phase_max_symbols: DEFAULT_TWO_PHASE_MAX_SYMBOLS,
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: crate::default_test_slots(),
+            scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
         }
     }
 }
@@ -1260,7 +1266,8 @@ impl RepoHandle {
             config.two_phase_max_symbols,
             config.tx_warn_threshold,
         )?
-        .with_test_slots(config.test_slots_per_repo);
+        .with_test_slots(config.test_slots_per_repo)
+        .with_scheduler(Arc::clone(&config.scheduler));
         let store = Arc::new(store);
         let tx_store = DurableTxStore::new(
             Arc::clone(&store),
