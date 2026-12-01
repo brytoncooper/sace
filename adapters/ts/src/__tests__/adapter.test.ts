@@ -893,6 +893,36 @@ export type Fs = typeof fs;
   }
 });
 
+test("tsconfig `paths` resolve from the config that sets them when the TypeScript workspace is a subdirectory of the repo (tsgo)", () => {
+  const root = scratch("paths-subdir");
+  fs.mkdirSync(path.join(root, ".git"));
+  writeTree(root, {
+    "frontend/tsconfig.base.json": `{
+  "compilerOptions": {
+    "strict": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "paths": { "test-shim": ["./tools/test-shim.d.ts"] }
+  }
+}
+`,
+    "frontend/tools/test-shim.d.ts": "export declare const shimmed: number;\n",
+    "frontend/libs/a/tsconfig.json": `{ "extends": "../../tsconfig.base.json", "include": ["src"] }\n`,
+    "frontend/libs/a/src/use.ts": `import { shimmed } from "test-shim";\n\nexport function doubled(): number {\n  return shimmed * 2;\n}\n`,
+  });
+  const snap = importRepo(root);
+  const doubled = sym(snap, "doubled");
+  assert.deepEqual(validateScopedTsgo(snap, [doubled.symbol_id]), []);
+  // A real type error through the alias still fails, so the alias is resolved rather than ignored.
+  const broken: Snapshot = {
+    ...snap,
+    symbols: { ...snap.symbols, [doubled.symbol_id]: { ...doubled, body: doubled.body.replace("shimmed * 2", "shimmed.toUpperCase()") } },
+  };
+  const msgs = validateScopedTsgo(broken, [doubled.symbol_id]).map((d) => d.message);
+  assert.ok(msgs.some((m) => m.includes("toUpperCase")), JSON.stringify(msgs));
+});
+
 test("pre-existing TS2307 of an unbuilt external module is baselined; new imports and type errors still fail (tsc and tsgo)", () => {
   const root = scratch("unbuilt");
   writeTree(root, {
