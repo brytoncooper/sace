@@ -1,0 +1,61 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      cargo-workspace:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: "cargo"
+    directory: "/adapters/rs"
+    schedule:
+      interval: "monthly"
+    groups:
+      adapter-rs:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: "cargo"
+    directory: "/adapters/lean"
+    schedule:
+      interval: "monthly"
+    groups:
+      adapter-lean:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: "npm"
+    directory: "/adapters/ts"
+    schedule:
+      interval: "monthly"
+    groups:
+      adapter-ts:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: "npm"
+    directory: "/adapters/quint"
+    schedule:
+      interval: "monthly"
+    groups:
+      adapter-quint:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 2

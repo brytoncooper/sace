@@ -4,7 +4,7 @@ The Rust workspace implements Layer 1 of SACE: deterministic storage, concurrenc
 
 ## Crates
 
-The dependency DAG and the invariants it enforces are in [`/ARCHITECTURE.md`](../ARCHITECTURE.md).
+The dependency DAG and the invariants it enforces are in [`docs/CRATE_ARCHITECTURE.md`](../docs/CRATE_ARCHITECTURE.md).
 
 | Crate | Purpose |
 |---|---|

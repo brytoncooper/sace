@@ -2,8 +2,8 @@
 
 This is the short map of the Rust workspace: which crate owns what, and which invariants the
 crate graph enforces. For the protocol design (three layers, delta snapshots, indexing, sync)
-read [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md). For the formal models read
-[`docs/VERIFICATION.md`](./docs/VERIFICATION.md).
+read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For the formal models read
+[`VERIFICATION.md`](./VERIFICATION.md).
 
 ## Crate DAG
 
