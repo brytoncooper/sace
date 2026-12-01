@@ -318,6 +318,164 @@ fn surgical_export_git_touches_only_the_modified_file() {
     assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
 }
 
+/// #94: re-exporting into the same Git work tree after SACE reverts an exported edit (or deletes a
+/// file an earlier export created) returns those files to their exact base bytes, never touches a
+/// human edit, and keeps the export ledger out of `git status`.
+#[test]
+fn surgical_reexport_restores_reverted_and_deleted_files() {
+    let repo = init_repo("reexport_revert");
+    let adapter = spawn_tsgo(&repo);
+    let mut store = open_store("reexport_revert");
+    let base_snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let base_cid = store.ensure_root(base_snap.clone(), "main").unwrap();
+    let mut server = McpServer::new(2, 10);
+    let tax_id = find(&base_snap, "calculateTax").symbol_id.clone();
+    let ledger = repo.join(".git").join("sace-exported-paths");
+    let export = |server: &mut McpServer, store: &mut SqliteStore| {
+        call(
+            server,
+            store,
+            &adapter,
+            "export_git",
+            json!({ "out_dir": repo.to_str().unwrap(), "surgical": true, "base_ref": base_cid }),
+        )
+    };
+    let status = || git(&repo, &["status", "--porcelain", "--untracked-files=all"]);
+
+    // Commit 1: edit `calculateTax` and create a brand-new file; export both into the work tree.
+    let tx = call(&mut server, &mut store, &adapter, "begin_tx", json!({}))["tx_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "replace_in_symbol",
+        json!({
+            "tx_id": tx, "symbol_id": tax_id, "old": "Math.round(amount * rate)", "new": "Math.ceil(amount * rate)",
+        }),
+    );
+    let extra = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "create_container",
+        json!({ "tx_id": tx, "path": "src/billing/extra.ts" }),
+    );
+    let extra_cid = extra["container_id"].as_str().unwrap().to_string();
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "create_symbol",
+        json!({
+            "tx_id": tx, "container_id": extra_cid, "body": "export function extraFee(): number {\n  return 1;\n}",
+        }),
+    );
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "commit",
+        json!({ "tx_id": tx }),
+    );
+    let first = export(&mut server, &mut store);
+    eprintln!("[reexport] first report = {first}");
+    let st = status();
+    assert!(st.contains(" M src/billing/tax.ts"), "{st}");
+    assert!(st.contains("?? src/billing/extra.ts"), "{st}");
+    assert!(ledger.is_file(), "the export ledger lives inside .git/");
+    assert!(
+        !st.contains("sace-exported-paths"),
+        "ledger leaked into git status: {st}"
+    );
+
+    // A human edits a file SACE never touched.
+    let human_money = format!("{MONEY_TS}// human note\n");
+    write(&repo, "src/money.ts", &human_money);
+
+    // Commit 2: revert the edit and delete the new file in SACE; re-export against the same base.
+    let tx = call(&mut server, &mut store, &adapter, "begin_tx", json!({}))["tx_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "replace_in_symbol",
+        json!({
+            "tx_id": tx, "symbol_id": tax_id, "old": "Math.ceil(amount * rate)", "new": "Math.round(amount * rate)",
+        }),
+    );
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "delete_container",
+        json!({ "tx_id": tx, "container_id": extra_cid, "cascade_symbols": true }),
+    );
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "commit",
+        json!({ "tx_id": tx }),
+    );
+    let second = export(&mut server, &mut store);
+    eprintln!("[reexport] second report = {second}");
+    assert_eq!(second["files_written"], json!([]));
+    assert_eq!(
+        second["files_restored"],
+        json!(["src/billing/extra.ts", "src/billing/tax.ts"])
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/billing/tax.ts")).unwrap(),
+        TAX_TS,
+        "reverted file must match base byte-for-byte"
+    );
+    assert!(!repo.join("src/billing/extra.ts").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("src/money.ts")).unwrap(),
+        human_money,
+        "a human edit to an untouched file must never be clobbered"
+    );
+    assert_eq!(status().trim(), "M src/money.ts");
+    assert!(!ledger.exists(), "nothing left to track: ledger removed");
+
+    // A human edit to a SACE-exported file wins over a later SACE revert.
+    write(&repo, "src/money.ts", MONEY_TS);
+    commit_edit(
+        &mut server,
+        &mut store,
+        &adapter,
+        &tax_id,
+        "Math.round(amount * rate)",
+        "Math.ceil(amount * rate)",
+    );
+    let third = export(&mut server, &mut store);
+    assert_eq!(third["files_written"], json!(["src/billing/tax.ts"]));
+    let human_tax = format!(
+        "{}// reviewed by a human\n",
+        TAX_TS.replace("Math.round(amount * rate)", "Math.ceil(amount * rate)")
+    );
+    write(&repo, "src/billing/tax.ts", &human_tax);
+    commit_edit(
+        &mut server,
+        &mut store,
+        &adapter,
+        &tax_id,
+        "Math.ceil(amount * rate)",
+        "Math.round(amount * rate)",
+    );
+    let fourth = export(&mut server, &mut store);
+    assert_eq!(fourth["files_written"], json!([]));
+    assert_eq!(fourth["files_restored"], json!([]));
+    assert_eq!(
+        fs::read_to_string(repo.join("src/billing/tax.ts")).unwrap(),
+        human_tax
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────────────────
 // 2. slice_pr — stacked, dependency-closed PR slices
 // ─────────────────────────────────────────────────────────────────────────────────────────

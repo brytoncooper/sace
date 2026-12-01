@@ -83,6 +83,11 @@ pub struct SurgicalExportReport {
     pub full_projection: Vec<String>,
     /// Changed containers whose output bytes were identical to the base file (not rewritten).
     pub skipped_identical: Vec<String>,
+    /// Files an earlier surgical export into this Git work tree (against the same base) wrote or
+    /// deleted that this export no longer changes: returned byte-for-byte to their pre-export
+    /// content, or removed when SACE had created them (#94).
+    #[serde(default)]
+    pub files_restored: Vec<String>,
 }
 
 fn full_projection_files(
@@ -106,6 +111,238 @@ fn write_file(out_dir: &Path, rel: &str, content: &str) -> Result<(), GitBridgeE
     fs::write(&dest, content).map_err(GitBridgeError::from)
 }
 
+/// Export ledger file name, kept inside the work tree's Git dir so it never shows up in
+/// `git status` (#94).
+const EXPORT_LEDGER_FILE: &str = "sace-exported-paths";
+
+/// First line of an export ledger. Then `base <snapshot id>`, then one line per path:
+/// `<hex path> <exported sha256 | -> <hex original bytes | ->`.
+const EXPORT_LEDGER_HEADER: &str = "sace-export-ledger v1";
+
+/// One path a surgical export wrote or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportLedgerEntry {
+    /// Bytes at the path before SACE first touched it (`None`: the path did not exist).
+    original: Option<String>,
+    /// SHA-256 of the bytes SACE last left at the path (`None`: SACE deleted it).
+    exported_sha: Option<String>,
+}
+
+/// What surgical exports into one Git work tree left on disk, relative to ONE base snapshot (#94).
+///
+/// A surgical export only visits containers whose text differs between `base` and `target`, so a
+/// file an earlier export modified (or created, or deleted) whose change was later reverted in
+/// SACE would otherwise stay stale on disk. The ledger lets the next export against the same base
+/// first put every path SACE still owns back to its pre-export bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportLedger {
+    base_snapshot_id: String,
+    paths: BTreeMap<String, ExportLedgerEntry>,
+}
+
+/// Lowercase hex of `text`'s UTF-8 bytes (keeps ledger fields free of spaces and newlines).
+fn hex_encode(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len() * 2);
+    for b in text.as_bytes() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Inverse of [`hex_encode`]; `None` on malformed hex or non-UTF-8 bytes.
+fn hex_decode(hex: &str) -> Option<String> {
+    let bytes = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).ok().filter(|p| p.len() == 2)?;
+            u8::from_str_radix(pair, 16).ok()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+impl ExportLedger {
+    /// The ledger recorded at `path` for `base_snapshot_id`. A missing, unreadable or corrupt
+    /// ledger, or one recorded against another base, starts empty (nothing is ever restored).
+    fn load(path: Option<&Path>, base_snapshot_id: &str) -> Self {
+        path.and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|text| Self::parse(&text))
+            .filter(|ledger| ledger.base_snapshot_id == base_snapshot_id)
+            .unwrap_or_else(|| Self {
+                base_snapshot_id: base_snapshot_id.to_owned(),
+                paths: BTreeMap::new(),
+            })
+    }
+
+    /// Parse the [`EXPORT_LEDGER_HEADER`] text format; `None` when malformed.
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        if lines.next()? != EXPORT_LEDGER_HEADER {
+            return None;
+        }
+        let base_snapshot_id = lines.next()?.strip_prefix("base ")?.to_owned();
+        let mut paths = BTreeMap::new();
+        for line in lines {
+            let mut fields = line.split(' ');
+            let (rel, sha, original) = (fields.next()?, fields.next()?, fields.next()?);
+            if fields.next().is_some() {
+                return None;
+            }
+            let original = match original {
+                "-" => None,
+                hex => Some(hex_decode(hex)?),
+            };
+            let exported_sha = (sha != "-").then(|| sha.to_owned());
+            paths.insert(
+                hex_decode(rel)?,
+                ExportLedgerEntry {
+                    original,
+                    exported_sha,
+                },
+            );
+        }
+        Some(Self {
+            base_snapshot_id,
+            paths,
+        })
+    }
+
+    /// Render the [`EXPORT_LEDGER_HEADER`] text format.
+    fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("{EXPORT_LEDGER_HEADER}\nbase {}\n", self.base_snapshot_id);
+        for (rel, entry) in &self.paths {
+            let _ = writeln!(
+                out,
+                "{} {} {}",
+                hex_encode(rel),
+                entry.exported_sha.as_deref().unwrap_or("-"),
+                entry
+                    .original
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), hex_encode),
+            );
+        }
+        out
+    }
+
+    /// Return every recorded path SACE still owns (its on-disk bytes are exactly what SACE left)
+    /// to its pre-export bytes, removing it when SACE created it. Paths edited since by a human
+    /// are left untouched. Either way the entry leaves the ledger. Returns the restored paths.
+    fn restore(&mut self, out_dir: &Path) -> Result<BTreeSet<String>, GitBridgeError> {
+        let mut restored = BTreeSet::new();
+        let recorded: Vec<String> = self.paths.keys().cloned().collect();
+        for rel in recorded {
+            let Some(entry) = self.paths.get(&rel).cloned() else {
+                continue;
+            };
+            let inside_out_dir = Path::new(&rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            let original_sha = entry
+                .original
+                .as_deref()
+                .map(|text| sace_model::sha256_hex(text.as_bytes()));
+            let dest = out_dir.join(&rel);
+            if inside_out_dir
+                && original_sha != entry.exported_sha
+                && disk_matches(&dest, entry.exported_sha.as_deref())
+            {
+                match &entry.original {
+                    Some(text) => write_file(out_dir, &rel, text)?,
+                    None => fs::remove_file(&dest)?,
+                }
+                restored.insert(rel.clone());
+            }
+            self.paths.remove(&rel);
+        }
+        Ok(restored)
+    }
+
+    /// Remember the pre-export bytes of `rel` the first time SACE is about to touch it.
+    fn before_touch(&mut self, out_dir: &Path, rel: &str) -> Result<(), GitBridgeError> {
+        if self.paths.contains_key(rel) {
+            return Ok(());
+        }
+        let original = match fs::read(out_dir.join(rel)) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                // Not UTF-8: not recordable, so never restored (the pre-#94 behaviour).
+                Err(_) => return Ok(()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        self.paths.insert(
+            rel.to_owned(),
+            ExportLedgerEntry {
+                original,
+                exported_sha: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// [`write_file`], recording `rel` in the ledger.
+    fn write(&mut self, out_dir: &Path, rel: &str, content: &str) -> Result<(), GitBridgeError> {
+        self.before_touch(out_dir, rel)?;
+        write_file(out_dir, rel, content)?;
+        if let Some(entry) = self.paths.get_mut(rel) {
+            entry.exported_sha = Some(sace_model::sha256_hex(content.as_bytes()));
+        }
+        Ok(())
+    }
+
+    /// Delete `rel` (when present), recording it in the ledger.
+    fn remove(&mut self, out_dir: &Path, rel: &str) -> Result<(), GitBridgeError> {
+        let dest = out_dir.join(rel);
+        if dest.exists() {
+            self.before_touch(out_dir, rel)?;
+            fs::remove_file(&dest)?;
+            if let Some(entry) = self.paths.get_mut(rel) {
+                entry.exported_sha = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist the ledger at `path` (an empty ledger removes the file).
+    fn save(&self, path: &Path) -> Result<(), GitBridgeError> {
+        if self.paths.is_empty() {
+            return match fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        fs::write(path, self.render()).map_err(GitBridgeError::from)
+    }
+}
+
+/// `path` holds exactly the bytes hashing to `expected_sha` (`None`: the path is absent).
+/// An unreadable path never matches.
+fn disk_matches(path: &Path, expected_sha: Option<&str>) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => expected_sha == Some(sace_model::sha256_hex(&bytes).as_str()),
+        Err(e) => expected_sha.is_none() && e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Where the export ledger of `out_dir` lives: inside its Git dir when `out_dir` is a Git work
+/// tree root (`.git` directory, or a linked worktree's `.git` file `gitdir: <path>`); `None`
+/// otherwise (plain directories keep no ledger).
+fn export_ledger_path(out_dir: &Path) -> Option<PathBuf> {
+    let dot_git = out_dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        out_dir.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim())
+    };
+    git_dir.is_dir().then(|| git_dir.join(EXPORT_LEDGER_FILE))
+}
+
 /// Surgical, PR-ready export of `target` relative to `base`.
 ///
 /// Reads human-authored base files from `base_dir` and writes ONLY changed files into `out_dir`
@@ -127,6 +364,14 @@ pub fn export_surgical(
 /// [`export_surgical`] restricted to `candidates` (a superset of the changed containers, e.g.
 /// from `ObjectStore::changed_containers_between`). With candidates, `base` / `target` may be
 /// `O(k)` closure snapshots: only candidate containers are ever inspected or written.
+///
+/// When `out_dir` is a Git work tree, every path the export writes or deletes is recorded (with
+/// its pre-export bytes) in a ledger inside the Git dir (`.git/sace-exported-paths`, never
+/// visible to `git status`). A later export against the SAME base first returns every recorded
+/// path whose on-disk bytes are still exactly what SACE left to its pre-export bytes, so a file
+/// whose SACE change was reverted (`target == base` again) or a SACE-created file later deleted in
+/// SACE is never left stale on disk (#94). A recorded path a human edited since is left untouched
+/// and dropped from the ledger; paths SACE never wrote are never touched.
 pub fn export_surgical_scoped(
     adapter: &dyn LanguageAdapter,
     base: &Snapshot,
@@ -134,6 +379,42 @@ pub fn export_surgical_scoped(
     base_dir: &Path,
     out_dir: &Path,
     candidates: Option<&BTreeSet<ContainerId>>,
+) -> Result<SurgicalExportReport, GitBridgeError> {
+    let ledger_path = export_ledger_path(out_dir);
+    let mut ledger = ExportLedger::load(ledger_path.as_deref(), &base.snapshot_id);
+    let result = ledger.restore(out_dir).and_then(|restored| {
+        let report = export_changed_containers(
+            adapter,
+            base,
+            target,
+            base_dir,
+            out_dir,
+            candidates,
+            &mut ledger,
+        )?;
+        Ok((restored, report))
+    });
+    // Persist the ledger even when the export failed midway so already-written files stay tracked.
+    let saved = ledger_path.map_or(Ok(()), |p| ledger.save(&p));
+    let (restored, mut report) = result?;
+    saved?;
+    report.files_restored = restored
+        .into_iter()
+        .filter(|p| !report.files_written.contains(p) && !report.files_deleted.contains(p))
+        .collect();
+    Ok(report)
+}
+
+/// The core of [`export_surgical_scoped`]: write / delete the files of every container whose text
+/// changed between `base` and `target`, recording each touched path in `ledger`.
+fn export_changed_containers(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    target: &Snapshot,
+    base_dir: &Path,
+    out_dir: &Path,
+    candidates: Option<&BTreeSet<ContainerId>>,
+    ledger: &mut ExportLedger,
 ) -> Result<SurgicalExportReport, GitBridgeError> {
     let mut report = SurgicalExportReport {
         base_snapshot_id: base.snapshot_id.clone(),
@@ -155,10 +436,7 @@ pub fn export_surgical_scoped(
             if let Some(bc) = base_ctr
                 && !target_paths.contains(bc.path_meta.as_str())
             {
-                let p = out_dir.join(&bc.path_meta);
-                if p.exists() {
-                    fs::remove_file(&p)?;
-                }
+                ledger.remove(out_dir, &bc.path_meta)?;
                 report.files_deleted.push(bc.path_meta.clone());
             }
             continue;
@@ -168,10 +446,7 @@ pub fn export_surgical_scoped(
             && bc.path_meta != path
             && !target_paths.contains(bc.path_meta.as_str())
         {
-            let p = out_dir.join(&bc.path_meta);
-            if p.exists() {
-                fs::remove_file(&p)?;
-            }
+            ledger.remove(out_dir, &bc.path_meta)?;
             report.files_deleted.push(bc.path_meta.clone());
         }
 
@@ -216,7 +491,7 @@ pub fn export_surgical_scoped(
                     report.skipped_identical.push(path);
                     continue;
                 }
-                write_file(out_dir, &path, &text)?;
+                ledger.write(out_dir, &path, &text)?;
                 report.spliced.push(path.clone());
                 report.files_written.push(path);
             }
@@ -227,7 +502,7 @@ pub fn export_surgical_scoped(
                         report.skipped_identical.push(rel);
                         continue;
                     }
-                    write_file(out_dir, &rel, &text)?;
+                    ledger.write(out_dir, &rel, &text)?;
                     report.full_projection.push(rel.clone());
                     report.files_written.push(rel);
                 }
