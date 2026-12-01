@@ -394,7 +394,11 @@ sace-test-local-policy = { path = "vendor/policy-patch" }
     let value = symbol(&snap, "src/lib.rs", "value");
     let clean = validate(&mut adapter, &snap, &[&value]);
     assert_eq!(clean["diagnostics"], json!([]), "{clean}");
-    assert_eq!(clean["packages"], json!(["policy"]), "{clean}");
+    assert_eq!(
+        clean["manifest_dirs"],
+        json!([repo.join("crates/policy").to_string_lossy()]),
+        "{clean}"
+    );
 
     snap["symbols"][&value]["body"] =
         json!("pub fn value() -> u32 { unsafe { std::ptr::read(&42) } }");

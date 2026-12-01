@@ -381,19 +381,38 @@ fn workspace_root_of(state: &mut CheckState, pkg_dir: &Path) -> Result<PathBuf, 
     Ok(ws)
 }
 
-/// The Cargo workspace that owns a checked file (including excluded and sibling workspaces).
-/// An import of a single member still checks through the owning workspace's original manifest,
-/// so Cargo can apply workspace lints, patches, resolver settings and inherited dependencies.
+/// The manifest dir that validates `file` (an absolute path under the import `root`):
+/// - the legacy manifest (nearest `Cargo.toml` at or above the import root) when the file lives
+///   below it in the SAME Cargo workspace — so a member-crate import keeps its fast package-only
+///   mirror (with `[workspace.lints]` and `[patch]` carried into the synthesized manifest);
+/// - otherwise the file's own Cargo workspace root (a nested standalone `[workspace]` or an
+///   `exclude`d sub-workspace), resolved by Cargo itself;
+/// - otherwise (a package whose workspace root does not contain it) the package dir.
+///
 /// A package Cargo cannot place falls back to its own dir to report Cargo's error.
-fn manifest_for_file(state: &mut CheckState, file: &Path) -> Result<PathBuf, String> {
+fn manifest_for_file(
+    state: &mut CheckState,
+    legacy: Option<&Path>,
+    file: &Path,
+) -> Result<PathBuf, String> {
     let pkg_dir = file
         .parent()
         .and_then(find_manifest_dir)
         .ok_or_else(|| format!("no Cargo.toml above {}", file.display()))?;
-    Ok(workspace_root_of(state, &pkg_dir)
-        .ok()
-        .filter(|workspace| file.starts_with(workspace))
-        .unwrap_or(pkg_dir))
+    let Ok(ws) = workspace_root_of(state, &pkg_dir) else {
+        return Ok(pkg_dir);
+    };
+    if let Some(l) = legacy
+        && file.starts_with(l)
+        && workspace_root_of(state, l).ok().as_ref() == Some(&ws)
+    {
+        return Ok(l.to_path_buf());
+    }
+    if file.starts_with(&ws) {
+        Ok(ws)
+    } else {
+        Ok(pkg_dir)
+    }
 }
 
 /// Does this body only compile under `cfg(test)` (or contain test functions)? Then cargo must
@@ -643,9 +662,83 @@ fn rel_to(p: &str, base: &Path) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
+/// Extract top-level TOML `[header]` sections whose header name satisfies `pred`.
+fn extract_toml_sections(text: &str, pred: impl Fn(&str) -> bool) -> Vec<(String, Vec<String>)> {
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if let Some(prev) = current.take() {
+                sections.push(prev);
+            }
+            if let Some(close) = trimmed.find(']') {
+                let header = trimmed[1..close].trim();
+                if pred(header) {
+                    current = Some((header.to_string(), Vec::new()));
+                }
+            }
+            continue;
+        }
+        if let Some((_, lines)) = &mut current {
+            lines.push(line.to_string());
+        }
+    }
+    if let Some(prev) = current {
+        sections.push(prev);
+    }
+    sections
+}
+
+/// Rewrite relative `path = "..."` / `path = '...'` assignments inside a `[patch.*]` line so
+/// they resolve from a synthesized standalone mirror anywhere in temp space.
+fn absolutize_patch_line(line: &str, ws_root: &Path) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("path") {
+        let before = &rest[..idx];
+        let prev_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        let after_key = &rest[idx + 4..];
+        let trimmed = after_key.trim_start();
+        if prev_ok && let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq_trim = after_eq.trim_start();
+            let quote = after_eq_trim.chars().next();
+            if let Some(q @ ('"' | '\'')) = quote
+                && let Some(val_rest) = after_eq_trim.get(1..)
+                && let Some(end_q) = val_rest.find(q)
+            {
+                let raw_path = &val_rest[..end_q];
+                let p = Path::new(raw_path);
+                let resolved = if p.is_absolute() {
+                    raw_path.to_string()
+                } else {
+                    let joined = ws_root.join(p);
+                    fs::canonicalize(&joined)
+                        .unwrap_or(joined)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                out.push_str(before);
+                out.push_str("path = ");
+                out.push_str(&toml_str(&resolved));
+                rest = &val_rest[end_q + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..idx + 4]);
+        rest = after_key;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A standalone manifest for a package that inherits from an outer workspace
-/// (`version.workspace = true`, `serde.workspace = true`, ...), built from `cargo metadata`.
-fn synthesize_manifest(pkg: &Value, manifest_dir: &Path) -> String {
+/// (`version.workspace = true`, `serde.workspace = true`, `[lints] workspace = true`,
+/// `[patch.*]`, ...), built from `cargo metadata` plus workspace lints and patches.
+fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> String {
     let s = |k: &str| pkg[k].as_str().unwrap_or("").to_string();
     let mut t = String::new();
     t.push_str("# Generated by sace-adapter-rs from `cargo metadata` (standalone copy of a workspace member).\n");
@@ -785,6 +878,39 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path) -> String {
     }
     for (sec, lines) in sections {
         t.push_str(&format!("\n[{sec}]\n{}\n", lines.join("\n")));
+    }
+    let member_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
+    let ws_toml = fs::read_to_string(ws_root.join("Cargo.toml")).unwrap_or_default();
+    let member_lints =
+        extract_toml_sections(&member_toml, |h| h == "lints" || h.starts_with("lints."));
+    let inherits_ws_lints = member_lints.iter().any(|(h, lines)| {
+        h == "lints"
+            && lines.iter().any(|line| {
+                let code = line.split('#').next().unwrap_or("").trim();
+                code.split_once('=')
+                    .is_some_and(|(k, v)| k.trim() == "workspace" && v.trim() == "true")
+            })
+    });
+    if inherits_ws_lints {
+        for (header, lines) in extract_toml_sections(&ws_toml, |h| {
+            h == "workspace.lints" || h.starts_with("workspace.lints.")
+        }) {
+            let renamed = header.strip_prefix("workspace.").unwrap_or(&header);
+            t.push_str(&format!("\n[{renamed}]\n{}\n", lines.join("\n")));
+        }
+    } else {
+        for (header, lines) in member_lints {
+            t.push_str(&format!("\n[{header}]\n{}\n", lines.join("\n")));
+        }
+    }
+    for (header, lines) in extract_toml_sections(&ws_toml, |h| {
+        h.starts_with("patch.") || h.starts_with("\"patch\".") || h.starts_with("'patch'.")
+    }) {
+        let rewritten: Vec<String> = lines
+            .iter()
+            .map(|line| absolutize_patch_line(line, ws_root))
+            .collect();
+        t.push_str(&format!("\n[{header}]\n{}\n", rewritten.join("\n")));
     }
     t.push_str("\n# Standalone: never join an enclosing workspace.\n[workspace]\n");
     t
@@ -1263,7 +1389,7 @@ fn sync_mirror(
                     == Some(want.clone())
             })
             .ok_or_else(|| format!("package for {} not found in cargo metadata", want.display()))?;
-        synthesize_manifest(pkg, manifest_dir)
+        synthesize_manifest(pkg, manifest_dir, &ws_root)
     };
     // Cargo's no-deps metadata omits patch sources, which can also live outside the workspace.
     let repo_layout = nested_workspace
@@ -2292,7 +2418,7 @@ fn validate_inner(
         {
             unscoped = true;
             let path = compiler_path(&c.path_meta);
-            if let Ok(manifest) = manifest_for_file(state, &root.join(&path)) {
+            if let Ok(manifest) = manifest_for_file(state, legacy.as_deref(), &root.join(&path)) {
                 groups.entry(manifest).or_default().0 = true;
             }
         }
@@ -2318,7 +2444,7 @@ fn validate_inner(
             _ => continue,
         };
         let file = root.join(&path_meta);
-        let manifest = match manifest_for_file(state, &file) {
+        let manifest = match manifest_for_file(state, legacy.as_deref(), &file) {
             Ok(m) => m,
             Err(e) => {
                 return vec![diag(
@@ -2342,8 +2468,7 @@ fn validate_inner(
                 "no Cargo.toml at or above the import root (fail-closed)".into(),
             )];
         };
-        let workspace = workspace_root_of(state, &m).unwrap_or(m);
-        groups.insert(workspace, (false, BTreeSet::new()));
+        groups.insert(m, (false, BTreeSet::new()));
     }
     let mut diags = Vec::new();
     for (manifest_dir, (wants_tests, touched)) in groups {
