@@ -832,6 +832,26 @@ struct ProxyChild {
     timeout: Duration,
 }
 
+/// `true` for the unified `sace` CLI, whose server commands live under `sace server`.
+pub fn is_unified_cli(exe: &Path) -> bool {
+    let name = exe
+        .to_string_lossy()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name) == "sace"
+}
+
+/// The stdio proxy subcommand of `exe`: `sace server proxy` or `sace-server proxy`.
+pub fn proxy_subcommand(exe: &Path) -> &'static [&'static str] {
+    if is_unified_cli(exe) {
+        &["server", "proxy"]
+    } else {
+        &["proxy"]
+    }
+}
+
 impl ProxyChild {
     fn spawn(cfg: &DoctorConfig) -> Result<Self, String> {
         let url = format!(
@@ -840,7 +860,8 @@ impl ProxyChild {
             cfg.repo
         );
         let mut cmd = Command::new(&cfg.proxy_exe);
-        cmd.args(["proxy", "--url", &url, "--max-retries", "0"])
+        cmd.args(proxy_subcommand(&cfg.proxy_exe))
+            .args(["--url", &url, "--max-retries", "0"])
             // The token travels in the environment, never on a command line.
             .env("SACE_TOKEN", &cfg.token)
             .stdin(Stdio::piped())

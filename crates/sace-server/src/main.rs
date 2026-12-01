@@ -109,10 +109,13 @@ Commands:
                    checks server, mcp (fresh proxy), token, git, repo_root, adapters, run_tests;
                    one line per check with a fix hint (or --json); exits 1 if any check FAILs
   upgrade      Upgrade a running server in one command, rolling back on failure
-                 upgrade --from <new sace-server binary> --data-dir <dir> --url <http(s)://host:port>
+                 upgrade --from <new binary> --data-dir <dir> --url <http(s)://host:port>
                          --repo <id> (--token <tok> | $SACE_TOKEN) [--ca <pem>]
                          [--binary <installed binary> (this executable)]
-                         [--restart-command <program> [--restart-arg <arg>]... (the recorded serve argv)]
+                         [--restart-command <program> [--restart-arg <arg>]... (the recorded serve
+                          argv and environment; `sace service` servers restart through it)]
+                         [--stop-command <program> [--stop-arg <arg>]...: stop through another
+                          supervisor (systemd, launchd, ...); needs --restart-command]
                          [--pid <running server pid> (from <dir>/serve.json)]
                          [--stop-timeout-ms <ms> (20000)] [--start-timeout-ms <ms> (60000)]
                          [--min-role read|commit|admin] [--test-command <program> [--test-arg <arg>]...
@@ -386,6 +389,8 @@ fn worker_token_arg(args: &Args) -> Result<String, CliError> {
 }
 
 async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
+    // Before anything slow: a launcher that exits meanwhile would reparent this process.
+    let supervisor = sace_server::service::supervisor();
     let args = Args::parse(
         raw,
         &["insecure-http", "worker-mode"],
@@ -470,7 +475,13 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     // `<data-dir>/serve.stop` without one: no signals, so it works the same on Windows.
     let pid = std::process::id();
     let stop_file = sace_server::upgrade::serve_stop_file(&config.data_dir);
-    record_serve_state(&config.data_dir, pid, &addr.to_string(), &stop_file);
+    record_serve_state(
+        &config.data_dir,
+        pid,
+        &addr.to_string(),
+        &stop_file,
+        supervisor,
+    );
     let (stop_reaper, reaper_stopped) = watch::channel(false);
     let pressure_loop = tokio::spawn(sace_server::pressure::run_pressure_loop(
         scheduler,
@@ -508,7 +519,13 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
 
 /// Write `<data-dir>/serve.json` for `upgrade`. A failure only disables upgrades of this
 /// process, so it is reported and serving continues.
-fn record_serve_state(data_dir: &Path, pid: u32, bind: &str, stop_file: &Path) {
+fn record_serve_state(
+    data_dir: &Path,
+    pid: u32,
+    bind: &str,
+    stop_file: &Path,
+    supervisor: Option<String>,
+) {
     let exe = std::env::current_exe().unwrap_or_default();
     let state = sace_server::upgrade::ServeState {
         pid,
@@ -519,8 +536,8 @@ fn record_serve_state(data_dir: &Path, pid: u32, bind: &str, stop_file: &Path) {
         bind: bind.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         stop_file: Some(stop_file.to_path_buf()),
-        supervisor: sace_server::service::supervisor(),
-        env: std::env::vars().collect(),
+        supervisor,
+        env: sace_server::upgrade::current_env(),
     };
     if let Err(e) = sace_server::upgrade::write_serve_state(data_dir, &state) {
         eprintln!(
@@ -1079,6 +1096,8 @@ const UPGRADE_OPTS: &[&str] = &[
     "binary",
     "restart-command",
     "restart-arg",
+    "stop-command",
+    "stop-arg",
     "pid",
     "stop-timeout-ms",
     "start-timeout-ms",
@@ -1122,6 +1141,20 @@ async fn cmd_upgrade(raw: &[String]) -> Result<ExitCode, CliError> {
         }
         None => sace_server::upgrade::Restart::Recorded,
     };
+    let stop_command = match args.opt("stop-command") {
+        Some(_) if args.opt("restart-command").is_none() => {
+            return err("--stop-command needs --restart-command");
+        }
+        Some(program) => {
+            let mut command = vec![program.to_string()];
+            command.extend(args.all("stop-arg"));
+            Some(command)
+        }
+        None if args.opt("stop-arg").is_some() => {
+            return err("--stop-arg needs --stop-command");
+        }
+        None => None,
+    };
     let pid = args
         .opt("pid")
         .map(|raw| {
@@ -1135,6 +1168,7 @@ async fn cmd_upgrade(raw: &[String]) -> Result<ExitCode, CliError> {
         data_dir,
         doctor,
         restart,
+        stop_command,
         pid,
         stop_timeout: Duration::from_millis(args.parsed("stop-timeout-ms", 20_000)?),
         start_timeout: Duration::from_millis(args.parsed("start-timeout-ms", 60_000)?),
