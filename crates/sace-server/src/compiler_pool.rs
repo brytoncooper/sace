@@ -103,6 +103,36 @@ impl CompilerPool {
         self.shared.permits.available_permits()
     }
 
+    /// Run `job` on one leased worker adapter ON THE CALLING THREAD, for a caller already on a
+    /// blocking thread (the MCP backend runs inside `spawn_blocking`): the lease is taken with
+    /// `runtime.block_on` under the same backpressure as a commit's Phase 1 (at most
+    /// `max_workers` jobs at once; beyond `max_queue_depth` waiters the call fails fast with
+    /// [`CompilerPoolError::Overloaded`]) and released when `job` returns. The caller must hold
+    /// no repo lock: a job may wait for a worker and then run a slow compiler call.
+    ///
+    /// Must NOT be called from an async task (`block_on` would panic).
+    pub fn with_worker_blocking<T>(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        job: impl FnOnce(&dyn LanguageAdapter) -> T,
+    ) -> Result<T, CompilerPoolError> {
+        let mut lease = runtime.block_on(self.acquire())?;
+        lease.run_inline(job)
+    }
+
+    /// `preview_tx` (dry-run commit report of an open tx copy `tx`) on one pooled worker over
+    /// `store` (the repo's pooled read-only connections): see [`Self::with_worker_blocking`].
+    pub fn run_preview_blocking(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+    ) -> Result<serde_json::Value, CompilerPoolError> {
+        self.with_worker_blocking(runtime, |adapter| {
+            sace_mcp::tx_preview::preview_tx_report(store, adapter, tx)
+        })
+    }
+
     /// Shut the pool down: pending and future `acquire` calls fail with `Closed`.
     pub fn close(&self) {
         self.shared.permits.close();

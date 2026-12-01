@@ -261,16 +261,17 @@ impl McpServer {
         if name.is_empty() {
             return Ok(None);
         }
-        let (idx, _) = self.dep_index(store)?;
-        let Some(idx) = idx else { return Ok(None) };
-        let filter = DepFilter {
-            limit: 50,
-            ..DepFilter::default()
-        };
-        let hits = idx
-            .search(name, DepSearchMode::Exact, &filter)
-            .map_err(|e| e.to_string())?;
-        Ok(Some(hits.iter().any(|h| h.symbol.display_name == name)))
+        self.with_dep_index(store, |idx, _| {
+            let Some(idx) = idx else { return Ok(None) };
+            let filter = DepFilter {
+                limit: 50,
+                ..DepFilter::default()
+            };
+            let hits = idx
+                .search(name, DepSearchMode::Exact, &filter)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(hits.iter().any(|h| h.symbol.display_name == name)))
+        })
     }
 
     /// Non-static callers of `target_id`: observed at runtime and/or declared by an
