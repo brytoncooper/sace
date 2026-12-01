@@ -58,8 +58,9 @@ pub struct McpServer {
     client_agents: BTreeMap<String, String>,
     /// Source of `Commit::timestamp_ms` ([`SystemClock`] unless a test injects one).
     clock: ClockHandle,
-    /// Read-only, lockfile-keyed external dependency index (`include_deps`, `read_dependency`).
-    deps: dep_index::DepState,
+    /// Read-only, lockfile-keyed external dependency index (`include_deps`, `read_dependency`):
+    /// private by default, or one cache shared by many servers ([`Self::with_shared_dep_cache`]).
+    deps: SharedDepCache,
     /// Soft tx-size advisory threshold (`--tx-warn-threshold`, `0` = off): staging calls on a tx
     /// holding at least this many staged items attach a non-blocking `result.warnings` advisory.
     tx_warn_threshold: usize,
@@ -165,7 +166,7 @@ impl McpServer {
             forced_agent: None,
             client_agents: BTreeMap::new(),
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
-            deps: dep_index::DepState::default(),
+            deps: SharedDepCache::new(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             pending_export_receipts: Vec::new(),
         }
@@ -2526,6 +2527,8 @@ impl std::fmt::Debug for ClockHandle {
 mod callers_trace;
 mod dep_index;
 mod impact_tools;
+
+pub use dep_index::SharedDepCache;
 mod tx_reads;
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
