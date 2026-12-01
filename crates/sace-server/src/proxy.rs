@@ -7,6 +7,12 @@
 //! every `tools/call` carries a deterministic `Idempotency-Key` that is reused verbatim on each
 //! retry, so a call retried after a lost reply or an HTTP 429/502/503 executes exactly once.
 //!
+//! A `tools/call` the server answers as a `text/event-stream` (it carried
+//! `params._meta.progressToken`, forwarded verbatim) is decoded incrementally: every
+//! `notifications/progress` is written to stdout the moment it arrives, so the local client's
+//! inactivity timer keeps resetting while the server works; the final reply follows. The proxy
+//! sets no total request timeout, so a long call that keeps streaming is never cut off.
+//!
 //! The client is hyper's low-level HTTP/1.1 connection API over `tokio-rustls` with the `ring`
 //! provider (zero `openssl-sys`). `https://` endpoints are verified against the PEM bundle in
 //! [`ProxyConfig::ca_pem`] (this build ships no public root store, so the bundle is required);
@@ -27,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
 /// Configuration for `sace-server proxy` and `sace-server apply-delta`.
@@ -200,13 +207,19 @@ impl Endpoint {
     }
 }
 
-/// One buffered HTTP response.
+/// One HTTP response: buffered, or (a 2xx `text/event-stream`) decoded as it streamed in.
 #[derive(Debug)]
 struct HttpResponse {
     status: StatusCode,
     headers: HeaderMap,
+    /// The buffered body (empty for a streamed event stream).
     body: Bytes,
+    /// Messages of a streamed event stream, minus the notifications handed to the sink.
+    streamed: Option<Vec<Value>>,
 }
+
+/// Where a streamed reply's JSON-RPC notifications go the moment they arrive.
+type NotificationSink = mpsc::UnboundedSender<Value>;
 
 /// MCP Streamable HTTP client used by `sace-server proxy` and `sace-server apply-delta`.
 ///
@@ -284,6 +297,25 @@ impl HttpMcpClient {
     /// JSON-RPC message the server answered with: none for `202 Accepted`, one for an
     /// `application/json` body, any number for a `text/event-stream` body.
     pub async fn send(&mut self, message: &Value) -> Result<Vec<Value>, ProxyError> {
+        self.send_inner(message, None).await
+    }
+
+    /// Like [`Self::send`], but every JSON-RPC notification of a streamed (`text/event-stream`)
+    /// reply, e.g. `notifications/progress`, goes to `notifications` as soon as it arrives instead
+    /// of being returned; the returned messages are the remaining replies.
+    pub async fn send_with_notifications(
+        &mut self,
+        message: &Value,
+        notifications: &mpsc::UnboundedSender<Value>,
+    ) -> Result<Vec<Value>, ProxyError> {
+        self.send_inner(message, Some(notifications)).await
+    }
+
+    async fn send_inner(
+        &mut self,
+        message: &Value,
+        sink: Option<&NotificationSink>,
+    ) -> Result<Vec<Value>, ProxyError> {
         let body = Bytes::from(serde_json::to_vec(message)?);
         let key = idempotency_key(self.session_id.as_deref(), message);
         let response = self
@@ -293,6 +325,7 @@ impl HttpMcpClient {
                 &body,
                 key.as_deref(),
                 "application/json, text/event-stream",
+                sink,
             )
             .await?;
         if let Some(session_id) = header_string(&response.headers, MCP_SESSION_ID) {
@@ -331,6 +364,7 @@ impl HttpMcpClient {
                 &Bytes::new(),
                 None,
                 "application/json",
+                None,
             )
             .await?;
         if !response.status.is_success() {
@@ -358,7 +392,7 @@ impl HttpMcpClient {
             None => (Method::GET, Bytes::new()),
         };
         let response = self
-            .execute(&method, &target, &bytes, None, "application/json")
+            .execute(&method, &target, &bytes, None, "application/json", None)
             .await?;
         if response.body.iter().all(u8::is_ascii_whitespace) {
             return if response.status.is_success() {
@@ -382,15 +416,20 @@ impl HttpMcpClient {
         body: &Bytes,
         idempotency_key: Option<&str>,
         accept: &str,
+        sink: Option<&NotificationSink>,
     ) -> Result<HttpResponse, ProxyError> {
         let mut attempt: u32 = 0;
         loop {
             let request =
                 self.build_request(method, target, body.clone(), idempotency_key, accept)?;
-            let outcome = round_trip(target, self.tls.as_ref(), request).await;
+            let outcome = round_trip(target, self.tls.as_ref(), request, sink).await;
             let delay = match &outcome {
                 Ok(response) if is_retryable_status(response.status, idempotency_key.is_some()) => {
                     Some(retry_after(&response.headers).unwrap_or_else(|| backoff(attempt)))
+                }
+                // A streamed reply is always `200`: a transient refusal travels in its body.
+                Ok(response) if idempotency_key.is_some() => {
+                    streamed_transient_delay(response, attempt)
                 }
                 Err(error) if error.is_transient() => Some(backoff(attempt)),
                 _ => None,
@@ -480,6 +519,23 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(BACKOFF_BASE_MS.saturating_mul(factor).min(BACKOFF_MAX_MS))
 }
 
+/// The retry delay for a streamed reply whose final message is a transient backend refusal
+/// (compiler pool overloaded / tx busy) that a buffered reply would have signalled as HTTP
+/// `429` / `409`: its `retry_after_secs` hint, else the backoff of `attempt`.
+fn streamed_transient_delay(response: &HttpResponse, attempt: u32) -> Option<Duration> {
+    use crate::mcp_http::rpc_code::{OVERLOADED, TX_BUSY};
+    let error = response.streamed.as_ref()?.last()?.get("error")?;
+    let code = error.get("code")?.as_i64()?;
+    if code != OVERLOADED && code != TX_BUSY {
+        return None;
+    }
+    let hint = error
+        .pointer("/data/retry_after_secs")
+        .and_then(Value::as_u64)
+        .map(|secs| Duration::from_secs(secs.min(RETRY_AFTER_MAX_SECS)));
+    Some(hint.unwrap_or_else(|| backoff(attempt)))
+}
+
 /// A `Retry-After: <seconds>` delay, capped at [`RETRY_AFTER_MAX_SECS`].
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let seconds: u64 = header_string(headers, RETRY_AFTER.as_str())?
@@ -537,12 +593,13 @@ async fn round_trip(
     target: &Endpoint,
     tls: Option<&Arc<rustls::ClientConfig>>,
     request: Request<Full<Bytes>>,
+    sink: Option<&NotificationSink>,
 ) -> Result<HttpResponse, ProxyError> {
     let tcp = TcpStream::connect((target.host.as_str(), target.port))
         .await
         .map_err(|e| ProxyError::Transport(format!("connect {}: {e}", target.authority)))?;
     let Some(config) = tls else {
-        return exchange(TokioIo::new(tcp), request).await;
+        return exchange(TokioIo::new(tcp), request, sink).await;
     };
     let server_name = ServerName::try_from(target.host.clone())
         .map_err(|e| ProxyError::Tls(format!("invalid server name `{}`: {e}", target.host)))?;
@@ -560,12 +617,13 @@ async fn round_trip(
                 ProxyError::Transport(format!("tls handshake with {}: {e}", target.authority))
             }
         })?;
-    exchange(TokioIo::new(stream), request).await
+    exchange(TokioIo::new(stream), request, sink).await
 }
 
 async fn exchange<T>(
     io: TokioIo<T>,
     request: Request<Full<Bytes>>,
+    sink: Option<&NotificationSink>,
 ) -> Result<HttpResponse, ProxyError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -580,15 +638,38 @@ where
             .await
             .map_err(|e| ProxyError::Transport(format!("send request: {e}")))?;
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, MAX_RESPONSE_BYTES)
-            .collect()
-            .await
-            .map_err(|e| ProxyError::Transport(format!("read response body: {e}")))?
-            .to_bytes();
+        let mut body = Limited::new(body, MAX_RESPONSE_BYTES);
+        let read_error = |e| ProxyError::Transport(format!("read response body: {e}"));
+        if parts.status.is_success() && is_event_stream(&parts.headers) {
+            // Decode as frames arrive: notifications must reach the client while the call runs.
+            let mut decoder = SseDecoder::default();
+            let mut streamed = Vec::new();
+            let mut route = |message: Value| match sink {
+                Some(sink) if is_notification(&message) => {
+                    // The receiver only goes away once the caller stopped listening.
+                    let _ = sink.send(message);
+                }
+                _ => streamed.push(message),
+            };
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.map_err(read_error)?.into_data() {
+                    decoder.push(&data)?.into_iter().for_each(&mut route);
+                }
+            }
+            decoder.finish()?.into_iter().for_each(&mut route);
+            return Ok(HttpResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body: Bytes::new(),
+                streamed: Some(streamed),
+            });
+        }
+        let body = body.collect().await.map_err(read_error)?.to_bytes();
         Ok::<HttpResponse, ProxyError>(HttpResponse {
             status: parts.status,
             headers: parts.headers,
             body,
+            streamed: None,
         })
     }
     .await;
@@ -597,31 +678,80 @@ where
     result
 }
 
+/// Whether `headers` declare a `text/event-stream` body.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    header_string(headers, CONTENT_TYPE.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream")
+}
+
+/// A JSON-RPC notification (a `method` and no `id`), e.g. `notifications/progress`.
+fn is_notification(message: &Value) -> bool {
+    message.get("method").is_some() && message.get("id").is_none()
+}
+
 /// Decode the JSON-RPC messages of a `POST` reply (`202`/empty, JSON, or an SSE stream).
 fn parse_messages(response: &HttpResponse) -> Result<Vec<Value>, ProxyError> {
-    if response.status == StatusCode::ACCEPTED || response.body.iter().all(u8::is_ascii_whitespace)
-    {
+    if response.status == StatusCode::ACCEPTED {
         return Ok(Vec::new());
     }
-    let content_type = header_string(&response.headers, CONTENT_TYPE.as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if content_type.starts_with("text/event-stream") {
+    if let Some(streamed) = &response.streamed {
+        return Ok(streamed.clone());
+    }
+    if response.body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    if is_event_stream(&response.headers) {
         return parse_event_stream(&response.body);
     }
     Ok(vec![serde_json::from_slice(&response.body)?])
 }
 
-/// Collect the JSON payload of every `data:` event in a buffered `text/event-stream` body.
-fn parse_event_stream(body: &[u8]) -> Result<Vec<Value>, ProxyError> {
-    let text = std::str::from_utf8(body)
-        .map_err(|e| ProxyError::Transport(format!("event stream is not utf-8: {e}")))?;
-    let mut messages = Vec::new();
-    let mut data = String::new();
-    for line in text.lines().chain(std::iter::once("")) {
+/// Incremental `text/event-stream` decoder: feed body chunks as they arrive (a chunk may end
+/// mid-line, mid-`\r\n` or mid-UTF-8 character); every complete event's `data:` payload is
+/// yielded as JSON. Comments (`: keepalive`), `event:` and `id:` fields are skipped.
+#[derive(Debug, Default)]
+struct SseDecoder {
+    /// Bytes after the last complete line.
+    pending: Vec<u8>,
+    /// `data:` lines of the event being assembled.
+    data: String,
+}
+
+impl SseDecoder {
+    /// Consume `chunk`; returns the events it completed.
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<Value>, ProxyError> {
+        self.pending.extend_from_slice(chunk);
+        let mut messages = Vec::new();
+        let mut start = 0;
+        while let Some(offset) = self.pending[start..].iter().position(|b| *b == b'\n') {
+            let end = start + offset;
+            Self::line(&mut self.data, &self.pending[start..end], &mut messages)?;
+            start = end + 1;
+        }
+        self.pending.drain(..start);
+        Ok(messages)
+    }
+
+    /// End of body: an unterminated last line and event still count.
+    fn finish(&mut self) -> Result<Vec<Value>, ProxyError> {
+        let mut messages = Vec::new();
+        let rest = std::mem::take(&mut self.pending);
+        if !rest.is_empty() {
+            Self::line(&mut self.data, &rest, &mut messages)?;
+        }
+        Self::line(&mut self.data, b"", &mut messages)?;
+        Ok(messages)
+    }
+
+    fn line(data: &mut String, line: &[u8], messages: &mut Vec<Value>) -> Result<(), ProxyError> {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = std::str::from_utf8(line)
+            .map_err(|e| ProxyError::Transport(format!("event stream is not utf-8: {e}")))?;
         if line.is_empty() {
             if !data.is_empty() {
-                messages.push(serde_json::from_str(&data)?);
+                messages.push(serde_json::from_str(data)?);
                 data.clear();
             }
         } else if let Some(rest) = line.strip_prefix("data:") {
@@ -630,7 +760,15 @@ fn parse_event_stream(body: &[u8]) -> Result<Vec<Value>, ProxyError> {
             }
             data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
         }
+        Ok(())
     }
+}
+
+/// Collect the JSON payload of every `data:` event in a buffered `text/event-stream` body.
+fn parse_event_stream(body: &[u8]) -> Result<Vec<Value>, ProxyError> {
+    let mut decoder = SseDecoder::default();
+    let mut messages = decoder.push(body)?;
+    messages.extend(decoder.finish()?);
     Ok(messages)
 }
 
@@ -704,7 +842,7 @@ where
                 -32700,
                 &format!("parse error: {error}"),
             )],
-            Ok(message) => match client.send(&message).await {
+            Ok(message) => match forward(client, &message, output).await? {
                 Ok(replies) => replies,
                 Err(error) => {
                     let text = format!("sace-server proxy: {error}");
@@ -717,12 +855,50 @@ where
             },
         };
         for reply in &replies {
-            let mut bytes = serde_json::to_vec(reply)?;
-            bytes.push(b'\n');
-            output.write_all(&bytes).await?;
+            write_line(output, reply).await?;
         }
-        output.flush().await?;
     }
+    output.flush().await?;
+    Ok(())
+}
+
+/// Send `message` upstream, writing every streamed notification (`notifications/progress`) to
+/// `output` the moment it arrives; returns the upstream outcome (its replies are not yet
+/// written). The outer `Err` is a local `output` failure.
+async fn forward<W>(
+    client: &mut HttpMcpClient,
+    message: &Value,
+    output: &mut W,
+) -> Result<Result<Vec<Value>, ProxyError>, ProxyError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (sink, mut notifications) = mpsc::unbounded_channel();
+    let outcome = {
+        let mut send = std::pin::pin!(client.send_with_notifications(message, &sink));
+        loop {
+            tokio::select! {
+                biased;
+                Some(note) = notifications.recv() => write_line(output, &note).await?,
+                outcome = &mut send => break outcome,
+            }
+        }
+    };
+    // Notifications that raced the final reply still precede it.
+    while let Ok(note) = notifications.try_recv() {
+        write_line(output, &note).await?;
+    }
+    Ok(outcome)
+}
+
+/// Write one JSON-RPC message as a line and flush it.
+async fn write_line<W>(output: &mut W, message: &Value) -> Result<(), ProxyError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut bytes = serde_json::to_vec(message)?;
+    bytes.push(b'\n');
+    output.write_all(&bytes).await?;
     output.flush().await?;
     Ok(())
 }
@@ -746,8 +922,8 @@ pub async fn fetch_and_apply_delta(
 mod tests {
     use super::{
         Endpoint, HttpMcpClient, IDEMPOTENCY_KEY, MCP_PROTOCOL_VERSION, MCP_SESSION_ID,
-        ProxyConfig, ProxyError, UPSTREAM_ERROR_CODE, fetch_and_apply_delta, idempotency_key,
-        lower_hex, parse_event_stream, proxy_lines,
+        ProxyConfig, ProxyError, SseDecoder, UPSTREAM_ERROR_CODE, fetch_and_apply_delta,
+        idempotency_key, lower_hex, parse_event_stream, proxy_lines,
     };
     use crate::delta::{ApplyDeltaReport, DeltaBundle, DeltaFile};
     use bytes::Bytes;
@@ -1235,6 +1411,85 @@ mod tests {
             parse_event_stream(body).unwrap(),
             vec![json!({ "id": 1 }), json!({ "id": 2 })]
         );
+    }
+
+    #[test]
+    fn sse_decoder_reassembles_events_split_at_every_byte() {
+        let body = "event: message\r\ndata: {\"msg\":\"caf\u{e9} \u{1f980}\"}\r\n\r\n: keepalive\n\n\
+                    event: message\ndata: {\"id\":\ndata: 2}\n\ndata: {\"id\":3}";
+        let mut decoder = SseDecoder::default();
+        let mut messages = Vec::new();
+        for byte in body.as_bytes() {
+            messages.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(
+            messages.len(),
+            2,
+            "the unterminated last event waits for EOF"
+        );
+        messages.extend(decoder.finish().unwrap());
+        assert_eq!(
+            messages,
+            vec![
+                json!({ "msg": "caf\u{e9} \u{1f980}" }),
+                json!({ "id": 2 }),
+                json!({ "id": 3 })
+            ]
+        );
+        assert_eq!(messages, parse_event_stream(body.as_bytes()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn streamed_progress_is_forwarded_and_streamed_overload_is_retried_with_the_same_key() {
+        let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress",
+                               "params": { "progressToken": "p", "progress": 1 } });
+        let overloaded = json!({ "jsonrpc": "2.0", "id": 7, "error": { "code": -32029,
+            "message": "overloaded", "data": { "retry_after_secs": 0 } } });
+        let ok = json!({ "jsonrpc": "2.0", "id": 7, "result": { "content": [] } });
+        let stream = |events: &[&Value]| Reply {
+            status: 200,
+            headers: vec![("content-type", "text/event-stream".to_string())],
+            body: events.iter().fold(String::new(), |mut body, e| {
+                body.push_str(": keepalive\n\nevent: message\ndata: ");
+                body.push_str(&e.to_string());
+                body.push_str("\n\n");
+                body
+            }),
+        };
+        let (port, script) = start(
+            None,
+            vec![stream(&[&progress, &overloaded]), stream(&[&progress, &ok])],
+        )
+        .await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 2)).unwrap();
+        let mut call = tools_call(7, "a.rs");
+        call["params"]["_meta"] = json!({ "progressToken": "p" });
+        let input = format!("{call}\n");
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            output_lines(&output),
+            vec![progress.clone(), progress, ok],
+            "progress from both attempts, then only the final success"
+        );
+        let seen = script.seen();
+        assert_eq!(seen.len(), 2, "the streamed overload was retried once");
+        let key = idempotency_key(None, &call).unwrap();
+        for request in &seen {
+            assert_eq!(request.header(IDEMPOTENCY_KEY), Some(key.as_str()));
+            assert_eq!(
+                request.header("accept"),
+                Some("application/json, text/event-stream")
+            );
+            assert_eq!(
+                request.json(),
+                call,
+                "`_meta.progressToken` forwarded verbatim"
+            );
+        }
     }
 
     #[tokio::test]
