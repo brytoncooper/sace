@@ -382,8 +382,13 @@ pub struct TestRunReport {
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
-    /// The (already removed) scratch workspace the command ran in.
+    /// The workspace the command ran in: an ephemeral scratch dir (already removed), or a Cargo
+    /// test slot's stable workspace (kept, and delta-synced again by the slot's next run).
     pub workspace: String,
+    /// Stable-workspace runs only ([`PreparedTestRun::with_workspace_slot`]): what syncing the
+    /// staged run into the slot's workspace kept, rewrote and removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_sync: Option<SlotSync>,
     /// `full` (every container projected) or `delta` (only changed containers).
     pub projection_mode: String,
     pub files_projected: usize,
@@ -434,10 +439,15 @@ impl ScratchDir {
     }
 
     pub(crate) fn create() -> Result<Self, String> {
-        let base = std::env::temp_dir();
+        Self::create_in(&std::env::temp_dir(), "sace-run-tests")
+    }
+
+    /// A fresh, uniquely named directory `<base>/<prefix>-<pid>-<seq>` (canonicalized), removed
+    /// with everything in it (never following links) when the guard drops.
+    pub(crate) fn create_in(base: &Path, prefix: &str) -> Result<Self, String> {
         for _ in 0..64 {
             let seq = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("sace-run-tests-{}-{seq}", std::process::id()));
+            let dir = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
             match fs::create_dir(&dir) {
                 Ok(()) => {
                     // Own the path before anything else can fail, then canonicalize (macOS
@@ -508,6 +518,9 @@ pub struct PreparedTestRun {
     tx_id: Option<u64>,
     repo_root: Option<PathBuf>,
     impact: ImpactRun,
+    /// Stable workspace to delta-sync into instead of a fresh ephemeral scratch dir
+    /// ([`PreparedTestRun::with_workspace_slot`]).
+    workspace_slot: Option<PathBuf>,
 }
 
 impl PreparedTestRun {
@@ -526,8 +539,19 @@ impl PreparedTestRun {
         self
     }
 
-    /// Phase B: project the plan through `adapter`, materialize the scratch workspace, run the
-    /// command (hard timeout, process-group kill) and remove the workspace on every exit path.
+    /// Run in the STABLE workspace `dir` (created if missing) instead of a fresh ephemeral
+    /// scratch dir: the run is staged as usual, then delta-synced into `dir`
+    /// ([`materialize_slot`]), so absolute paths and unchanged files' mtimes survive across runs
+    /// and Cargo's incremental fingerprints stay valid. `dir` must be held exclusively by this
+    /// run (`sace-server` keys it by its Cargo test slot) and lie outside `repo_root`.
+    #[must_use]
+    pub fn with_workspace_slot(mut self, dir: &Path) -> Self {
+        self.workspace_slot = Some(dir.to_path_buf());
+        self
+    }
+
+    /// Phase B: project the plan through `adapter`, materialize the workspace, run the command
+    /// (hard timeout, process-group kill) and remove an ephemeral workspace on every exit path.
     pub fn run(self, adapter: &dyn LanguageAdapter) -> Result<TestRunReport, String> {
         let report = execute(
             adapter,
@@ -535,6 +559,7 @@ impl PreparedTestRun {
             &self.plan,
             &self.spec,
             self.tx_id,
+            self.workspace_slot.as_deref(),
         )?;
         Ok(self.impact.finish(report))
     }
@@ -592,6 +617,7 @@ pub fn prepare_tests(
         tx_id,
         repo_root: repo_root.map(Path::to_path_buf),
         impact: ImpactRun::default(),
+        workspace_slot: None,
     })
 }
 
@@ -674,6 +700,15 @@ impl RunTestsCall {
         self
     }
 
+    /// Run in the stable workspace `dir` ([`PreparedTestRun::with_workspace_slot`]; a no-op on
+    /// a refused call): `sace-server` gives each Cargo test slot its own, so repeated Cargo runs
+    /// keep the same absolute paths and stay incremental.
+    #[must_use]
+    pub fn with_workspace_slot(mut self, dir: &Path) -> Self {
+        self.run = self.run.map(|run| run.with_workspace_slot(dir));
+        self
+    }
+
     /// Phase B: run the prepared command (no store, no lock) and build exactly the
     /// [`ToolResponse`] that [`McpServer::handle`] returns for `run_tests`.
     pub fn finish(self, adapter: &dyn LanguageAdapter) -> ToolResponse {
@@ -732,10 +767,9 @@ fn execute(
     plan: &Materialization,
     spec: &TestRunSpec,
     tx_id: Option<u64>,
+    workspace_slot: Option<&Path>,
 ) -> Result<TestRunReport, String> {
     let started = wall_clock_now();
-    let scratch = ScratchDir::create()?;
-    let ws = scratch.0.clone();
 
     // 1. Project the planned containers (banner stripped) through a one-pass member index.
     let idx = MemberIndex::new(&plan.snapshot);
@@ -763,66 +797,37 @@ fn execute(
         .filter(|p| !files.contains_key(*p))
         .collect();
 
-    // 2. Sparse overlay of `repo_root` (never written to), then the projected files.
-    let mut overlay = Overlay {
-        caps: spec.config.scaffold,
-        ..Overlay::default()
-    };
-    if let Some(root) = repo_root {
-        // Package roots of every projected / deleted file: their source dirs are mirrored so a
-        // realpath-resolving module loader never escapes into repo_root.
-        let roots: BTreeSet<String> = files
-            .keys()
-            .map(String::as_str)
-            .chain(deleted.iter().copied())
-            .map(|rel| package_root(root, rel))
-            .collect();
-        let mirrored: BTreeSet<&str> = plan
-            .source_paths
-            .iter()
-            .map(String::as_str)
-            .filter(|p| {
-                roots.iter().any(|r| {
-                    r.is_empty()
-                        || p.strip_prefix(r.as_str())
-                            .is_some_and(|t| t.starts_with('/'))
-                })
-            })
-            .collect();
-        let mut touched: BTreeSet<String> = BTreeSet::new();
-        touched.insert(String::new());
-        for rel in files
-            .keys()
-            .map(String::as_str)
-            .chain(deleted.iter().copied())
-            .chain(mirrored.iter().copied())
-        {
-            let mut acc = String::new();
-            for seg in rel
-                .split('/')
-                .collect::<Vec<_>>()
-                .iter()
-                .rev()
-                .skip(1)
-                .rev()
-            {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                touched.insert(acc.clone());
-            }
+    // 2. Sparse overlay of `repo_root` (never written to), then the projected files: into a
+    //    Cargo test slot's STABLE workspace (staged, then delta-synced so absolute paths and
+    //    unchanged files' mtimes survive and Cargo stays incremental, issue #93), else into a
+    //    fresh ephemeral scratch dir (also the fallback when the slot cannot be used).
+    let caps = spec.config.scaffold;
+    let slotted =
+        workspace_slot.map(|slot| materialize_slot(slot, repo_root, plan, &files, &deleted, caps));
+    let (overlay, ws, scratch, workspace_sync, slot_note) = match slotted {
+        Some(Ok(slot)) => (slot.overlay, slot.workspace, None, Some(slot.sync), None),
+        other => {
+            let slot_note = other.and_then(Result::err).map(|e| {
+                format!("workspace slot unavailable ({e}): ran in an ephemeral workspace")
+            });
+            let scratch = ScratchDir::create()?;
+            let ws = scratch.path().to_path_buf();
+            let overlay = materialize(
+                repo_root,
+                plan,
+                &files,
+                &deleted,
+                &ws,
+                &BTreeSet::new(),
+                caps,
+            )?;
+            (overlay, ws, Some(scratch), None, slot_note)
         }
-        let owned: BTreeSet<&str> = files
-            .keys()
-            .map(String::as_str)
-            .chain(deleted.iter().copied())
-            .collect();
-        overlay.walk(root, "", &ws, &touched, &owned, &mirrored)?;
-    }
-    for (rel, text) in &files {
-        write_new_file(&ws, rel, text)?;
-    }
+    };
+    let projection_note = match (plan.note.clone(), slot_note) {
+        (Some(planned), Some(slot)) => Some(format!("{planned}; {slot}")),
+        (planned, slot) => planned.or(slot),
+    };
     let materialize_ms = elapsed_ms(started);
 
     // 3. Run the command.
@@ -838,6 +843,7 @@ fn execute(
         stderr: outcome.stderr,
         truncated: outcome.truncated,
         workspace: ws.display().to_string(),
+        workspace_sync,
         projection_mode: if plan.delta { "delta" } else { "full" }.to_string(),
         files_projected: files.len(),
         scaffold_files: overlay.copied_files + overlay.cloned_files + overlay.hardlinked_files,
@@ -850,7 +856,7 @@ fn execute(
         isolated_build_dirs: overlay.isolated_build_dirs,
         deleted_files: deleted.len(),
         materialize_ms,
-        projection_note: plan.note.clone(),
+        projection_note,
         impacted_tests: None,
         impact_note: None,
     };
@@ -5497,5 +5503,537 @@ mod swift_runner_tests {
         assert!(ws.path().join("Pkg/Package.swift").is_file());
         assert!(fs::symlink_metadata(ws.path().join("Pkg/.build")).is_err());
         assert!(fs::symlink_metadata(ws.path().join("Pkg/Sources/.build")).is_err());
+    }
+}
+
+/// Materialize a run into `ws` (an empty dir): the sparse overlay of `repo_root` (never written
+/// to) over the dirs touched by `files` / `deleted` and their packages' mirrored sources, plus
+/// `keep_real` (dirs that must stay real directories, see [`materialize_slot`]), then every
+/// projected file as a brand-new file.
+fn materialize(
+    repo_root: Option<&Path>,
+    plan: &Materialization,
+    files: &BTreeMap<String, String>,
+    deleted: &BTreeSet<&str>,
+    ws: &Path,
+    keep_real: &BTreeSet<String>,
+    caps: ScaffoldCaps,
+) -> Result<Overlay, String> {
+    let mut overlay = Overlay {
+        caps,
+        ..Overlay::default()
+    };
+    if let Some(root) = repo_root {
+        // Package roots of every projected / deleted file: their source dirs are mirrored so a
+        // realpath-resolving module loader never escapes into repo_root.
+        let roots: BTreeSet<String> = files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .map(|rel| package_root(root, rel))
+            .collect();
+        let mirrored: BTreeSet<&str> = plan
+            .source_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                roots.iter().any(|r| {
+                    r.is_empty()
+                        || p.strip_prefix(r.as_str())
+                            .is_some_and(|t| t.starts_with('/'))
+                })
+            })
+            .collect();
+        let mut touched: BTreeSet<String> = keep_real.clone();
+        touched.insert(String::new());
+        for rel in files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .chain(mirrored.iter().copied())
+        {
+            let mut acc = String::new();
+            for seg in rel
+                .split('/')
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+                .skip(1)
+                .rev()
+            {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                touched.insert(acc.clone());
+            }
+        }
+        let owned: BTreeSet<&str> = files
+            .keys()
+            .map(String::as_str)
+            .chain(deleted.iter().copied())
+            .collect();
+        overlay.walk(root, "", ws, &touched, &owned, &mirrored)?;
+    }
+    for (rel, text) in files {
+        write_new_file(ws, rel, text)?;
+    }
+    Ok(overlay)
+}
+
+/// A Cargo test slot's stable workspace, delta-synced for one run ([`materialize_slot`]).
+struct SlotWorkspace {
+    overlay: Overlay,
+    /// The canonical workspace path the command runs in.
+    workspace: PathBuf,
+    sync: SlotSync,
+}
+
+/// Materialize a run into the STABLE workspace `slot` (issue #93): the run is staged exactly like
+/// an ephemeral one ([`materialize`]) in a sibling dir of `slot` (same filesystem), then
+/// delta-synced into it ([`SlotSync::sync_dir`]), so every absolute path a build sees (the
+/// workspace itself, its path dependencies) is identical across runs and Cargo keeps its
+/// incremental fingerprints:
+///
+/// - a file byte-identical to the slot's copy is left alone (same inode, same mtime);
+/// - a new or changed file becomes a NEW inode with a fresh mtime ([`place_fresh`]), so Cargo
+///   always rebuilds what changed, even when its `repo_root` source is older than the last build;
+/// - everything else in the slot (files of earlier runs, whatever the last command created) is
+///   removed, never following links;
+/// - a directory that is already real in the slot stays real (it is mirrored again instead of
+///   becoming one symlink into `repo_root`), so reverting a file there to its `repo_root` version
+///   is a rewrite with a fresh mtime, never an old-mtime file behind a symlink.
+///
+/// `repo_root` is never written: replaced entries are unlinked first, never written through. The
+/// caller must hold `slot` exclusively for the whole run.
+fn materialize_slot(
+    slot: &Path,
+    repo_root: Option<&Path>,
+    plan: &Materialization,
+    files: &BTreeMap<String, String>,
+    deleted: &BTreeSet<&str>,
+    caps: ScaffoldCaps,
+) -> Result<SlotWorkspace, String> {
+    if !target_dir_outside_repo(slot, repo_root) {
+        return Err(format!(
+            "workspace slot {} must be absolute and outside repo_root",
+            slot.display()
+        ));
+    }
+    fs::create_dir_all(slot).map_err(|e| format!("mkdir {}: {e}", slot.display()))?;
+    let workspace = fs::canonicalize(slot)
+        .map(plain_path)
+        .map_err(|e| format!("canonicalize {}: {e}", slot.display()))?;
+    let (Some(parent), Some(name)) = (workspace.parent(), workspace.file_name()) else {
+        return Err(format!(
+            "workspace slot {} has no parent dir",
+            workspace.display()
+        ));
+    };
+    let staging = ScratchDir::create_in(parent, &format!(".{}.staging", name.to_string_lossy()))?;
+    let mut keep_real = BTreeSet::new();
+    slot_real_dirs(&workspace, "", &mut keep_real);
+    let overlay = materialize(
+        repo_root,
+        plan,
+        files,
+        deleted,
+        staging.path(),
+        &keep_real,
+        caps,
+    )?;
+    let mut sync = SlotSync::default();
+    sync.sync_dir(staging.path(), &workspace)?;
+    drop(staging);
+    Ok(SlotWorkspace {
+        overlay,
+        workspace,
+        sync,
+    })
+}
+
+/// Collect (relative to `root`) every REAL directory under `root/rel`, never descending through a
+/// link; [`SKIP_DIRS`] and [`BUILD_OUTPUT_DIRS`] are left out (they are never mirrored from
+/// `repo_root`).
+fn slot_real_dirs(root: &Path, rel: &str, out: &mut BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(root.join(rel)) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if SKIP_DIRS.contains(&name.as_str()) || BUILD_OUTPUT_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if fs::symlink_metadata(ent.path()).is_ok_and(|meta| meta.is_dir()) {
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            slot_real_dirs(root, &child, out);
+            out.insert(child);
+        }
+    }
+}
+
+/// What delta-syncing a staged run into a stable test-slot workspace did
+/// ([`materialize_slot`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SlotSync {
+    /// Files byte-identical to the slot's copy, left untouched (same inode, same mtime).
+    pub unchanged_files: usize,
+    /// New or changed files placed as fresh inodes (mtime: now).
+    pub written_files: usize,
+    /// Symlinks (re)created because they were new or pointed elsewhere.
+    pub relinked: usize,
+    /// Stale entries removed: left by an earlier run, or created by its command.
+    pub removed_entries: usize,
+}
+
+impl SlotSync {
+    /// Make the real directory `to` hold exactly what the staged directory `from` holds, never
+    /// following a link on either side: stale entries of `to` are removed, byte-identical files
+    /// are kept as they are (inode and mtime), every other file is placed as a fresh inode
+    /// ([`place_fresh`]), links are recreated verbatim and real subdirectories recurse. Entries
+    /// moved out of `from` are gone from it afterwards.
+    fn sync_dir(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+        let mut wanted: BTreeMap<std::ffi::OsString, fs::Metadata> = BTreeMap::new();
+        for ent in fs::read_dir(from).map_err(|e| format!("readdir {}: {e}", from.display()))? {
+            let ent = ent.map_err(|e| format!("readdir {}: {e}", from.display()))?;
+            let path = ent.path();
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+            wanted.insert(ent.file_name(), meta);
+        }
+        for ent in fs::read_dir(to).map_err(|e| format!("readdir {}: {e}", to.display()))? {
+            let ent = ent.map_err(|e| format!("readdir {}: {e}", to.display()))?;
+            if !wanted.contains_key(&ent.file_name()) {
+                remove_entry(&ent.path())?;
+                self.removed_entries += 1;
+            }
+        }
+        for (name, meta) in &wanted {
+            let (src, dst) = (from.join(name), to.join(name));
+            let have = fs::symlink_metadata(&dst).ok();
+            if meta.is_dir() {
+                if !have.as_ref().is_some_and(fs::Metadata::is_dir) {
+                    if have.is_some() {
+                        remove_entry(&dst)?;
+                        self.removed_entries += 1;
+                    }
+                    fs::create_dir(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+                }
+                self.sync_dir(&src, &dst)?;
+            } else if meta.file_type().is_symlink() {
+                let target =
+                    fs::read_link(&src).map_err(|e| format!("readlink {}: {e}", src.display()))?;
+                let same = have.as_ref().is_some_and(|h| h.file_type().is_symlink())
+                    && fs::read_link(&dst).is_ok_and(|t| t == target);
+                if !same {
+                    if have.is_some() {
+                        remove_entry(&dst)?;
+                    }
+                    fs::rename(&src, &dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
+                    self.relinked += 1;
+                }
+            } else if meta.is_file() {
+                let unchanged = have
+                    .as_ref()
+                    .is_some_and(|h| h.is_file() && same_file_bytes(&src, meta, &dst, h));
+                if unchanged {
+                    self.unchanged_files += 1;
+                } else {
+                    if have.is_some() {
+                        remove_entry(&dst)?;
+                    }
+                    place_fresh(&src, &dst, meta)?;
+                    self.written_files += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Place the staged file `src` (`meta`) at the free path `dst` as a NEW inode whose mtime is now
+/// (a plain byte copy, never a clone, which could carry `repo_root`'s older mtime), so Cargo
+/// re-fingerprints it. A file above [`COPY_MAX_BYTES`] (possibly hard-linked to `repo_root`, see
+/// [`Overlay::place_file`]) is moved as it is instead and never written.
+fn place_fresh(src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    if meta.len() > COPY_MAX_BYTES {
+        return fs::rename(src, dst).map_err(|e| format!("rename {}: {e}", dst.display()));
+    }
+    let mut from = fs::File::open(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let mut to = fs::File::create_new(dst).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    std::io::copy(&mut from, &mut to).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    drop(to);
+    fs::set_permissions(dst, meta.permissions())
+        .map_err(|e| format!("chmod {}: {e}", dst.display()))
+}
+
+/// Remove `path` WITHOUT following links: a real directory with its whole tree, anything else
+/// (a file, a symlink, a junction) as the entry itself.
+fn remove_entry(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let removed = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    };
+    removed.map_err(|e| format!("remove {}: {e}", path.display()))
+}
+
+/// Whether the regular files `left` (`left_meta`) and `right` (`right_meta`) hold the same bytes
+/// with the same permissions (the same inode trivially does). Any read error counts as a
+/// difference, so the caller rewrites the file.
+fn same_file_bytes(
+    left: &Path,
+    left_meta: &fs::Metadata,
+    right: &Path,
+    right_meta: &fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (left_meta.dev(), left_meta.ino()) == (right_meta.dev(), right_meta.ino()) {
+            return true;
+        }
+    }
+    if left_meta.len() != right_meta.len() || left_meta.permissions() != right_meta.permissions() {
+        return false;
+    }
+    let (Ok(mut left_file), Ok(mut right_file)) = (fs::File::open(left), fs::File::open(right))
+    else {
+        return false;
+    };
+    let mut left_buf = vec![0_u8; 64 * 1024];
+    let mut right_buf = vec![0_u8; 64 * 1024];
+    loop {
+        let (Ok(left_len), Ok(right_len)) = (
+            read_full(&mut left_file, &mut left_buf),
+            read_full(&mut right_file, &mut right_buf),
+        ) else {
+            return false;
+        };
+        if left_len != right_len || left_buf.get(..left_len) != right_buf.get(..right_len) {
+            return false;
+        }
+        if left_len == 0 {
+            return true;
+        }
+    }
+}
+
+/// Fill `buf` from `file` as far as it goes; returns the bytes read (`< buf.len()` only at EOF).
+fn read_full(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while let Some(rest) = buf.get_mut(filled..) {
+        if rest.is_empty() {
+            break;
+        }
+        match file.read(rest)? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(all(test, unix))]
+mod workspace_slot_tests {
+    use super::{Materialization, ScaffoldCaps, ScratchDir, SlotSync, materialize_slot};
+    use sace_model::Snapshot;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    fn put(root: &Path, rel: &str, text: &str) -> io::Result<()> {
+        let path = root.join(rel);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, text)
+    }
+
+    fn mtime(path: &Path) -> io::Result<SystemTime> {
+        fs::symlink_metadata(path)?.modified()
+    }
+
+    fn ino(path: &Path) -> io::Result<u64> {
+        Ok(fs::symlink_metadata(path)?.ino())
+    }
+
+    /// A long-ago mtime, older than any build.
+    fn ancient() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)
+    }
+
+    fn set_mtime(path: &Path, at: SystemTime) -> io::Result<()> {
+        fs::File::options().write(true).open(path)?.set_modified(at)
+    }
+
+    fn plan(sources: &[&str]) -> Materialization {
+        let mut plan = Materialization::full(Snapshot::default(), &BTreeSet::new());
+        plan.source_paths = sources.iter().map(ToString::to_string).collect();
+        plan
+    }
+
+    fn one_file(rel: &str, text: &str) -> BTreeMap<String, String> {
+        [(rel.to_string(), text.to_string())].into()
+    }
+
+    #[test]
+    fn unchanged_files_keep_inode_and_mtime_while_changed_ones_get_a_fresh_one() {
+        let slot = ScratchDir::create().unwrap();
+        let first = ScratchDir::create().unwrap();
+        put(first.path(), "Cargo.toml", "[package]\n").unwrap();
+        put(first.path(), "src/a.rs", "pub fn a() {}\n").unwrap();
+        put(first.path(), "src/b.rs", "pub fn b() {}\n").unwrap();
+        let mut sync = SlotSync::default();
+        sync.sync_dir(first.path(), slot.path()).unwrap();
+        assert_eq!(sync.written_files, 3);
+        let (a, b) = (slot.path().join("src/a.rs"), slot.path().join("src/b.rs"));
+        // The last build ran long after these files were written.
+        set_mtime(&a, ancient()).unwrap();
+        set_mtime(&b, ancient()).unwrap();
+        let a_ino = ino(&a).unwrap();
+        // The last command left junk behind, and a link to a directory outside the slot.
+        put(slot.path(), "src/junk.txt", "junk").unwrap();
+        put(slot.path(), "tmp/out/x.bin", "x").unwrap();
+        let outside = ScratchDir::create().unwrap();
+        put(outside.path(), "keep.txt", "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), slot.path().join("ext")).unwrap();
+
+        let second = ScratchDir::create().unwrap();
+        put(second.path(), "Cargo.toml", "[package]\n").unwrap();
+        put(second.path(), "src/a.rs", "pub fn a() {}\n").unwrap();
+        put(second.path(), "src/b.rs", "pub fn b() { /* edited */ }\n").unwrap();
+        // A changed file whose staged copy is OLDER than the last build (a `repo_root` clone).
+        set_mtime(
+            &second.path().join("src/b.rs"),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000),
+        )
+        .unwrap();
+        let mut sync = SlotSync::default();
+        sync.sync_dir(second.path(), slot.path()).unwrap();
+        assert_eq!(
+            sync,
+            SlotSync {
+                unchanged_files: 2,
+                written_files: 1,
+                relinked: 0,
+                removed_entries: 3,
+            }
+        );
+        assert_eq!(
+            (ino(&a).unwrap(), mtime(&a).unwrap()),
+            (a_ino, ancient()),
+            "a.rs was rewritten"
+        );
+        // (Its inode NUMBER may be reused by the filesystem: the old file was unlinked first.)
+        assert!(
+            mtime(&b).unwrap() > ancient(),
+            "changed b.rs kept an old mtime"
+        );
+        assert_eq!(
+            fs::read_to_string(&b).unwrap(),
+            "pub fn b() { /* edited */ }\n"
+        );
+        for gone in ["src/junk.txt", "tmp", "ext"] {
+            assert!(
+                fs::symlink_metadata(slot.path().join(gone)).is_err(),
+                "{gone} survived the sync"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            "keep",
+            "removing a link followed it"
+        );
+    }
+
+    #[test]
+    fn slot_runs_keep_paths_stable_never_demote_real_dirs_and_never_touch_repo_root() {
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        put(root, "Cargo.toml", "[workspace]\n").unwrap();
+        put(root, "crates/a/Cargo.toml", "[package]\n").unwrap();
+        put(root, "crates/a/src/lib.rs", "pub fn a() {}\n").unwrap();
+        put(root, "crates/b/Cargo.toml", "[package]\n").unwrap();
+        put(root, "crates/b/src/lib.rs", "pub fn b() {}\n").unwrap();
+        let root_b = root.join("crates/b/src/lib.rs");
+        set_mtime(&root_b, ancient()).unwrap();
+        let sources = ["crates/a/src/lib.rs", "crates/b/src/lib.rs"];
+        let slots = ScratchDir::create().unwrap();
+        let slot = slots.path().join("workspace-slot-0");
+        let caps = ScaffoldCaps::default();
+        let none = BTreeSet::new();
+
+        // Run 1 projects an edit of crates/b (an open tx): crates/b is mirrored for real.
+        let edit = one_file("crates/b/src/lib.rs", "pub fn b() { 1 }\n");
+        let one = materialize_slot(&slot, Some(root), &plan(&sources), &edit, &none, caps).unwrap();
+        let ws = one.workspace.clone();
+        let a_dir = fs::symlink_metadata(ws.join("crates/a")).unwrap();
+        assert!(
+            a_dir.file_type().is_symlink(),
+            "untouched crates/a is not a link"
+        );
+        assert!(fs::symlink_metadata(ws.join("crates/b")).unwrap().is_dir());
+        let edited = ws.join("crates/b/src/lib.rs");
+        let built_at = ancient() + Duration::from_mins(1);
+        set_mtime(&edited, built_at).unwrap();
+
+        // Run 2 (another snapshot) touches only crates/a: crates/b stays a real dir, and its
+        // file reverted to repo_root's OLDER version still looks newer than the last build.
+        let same = one_file("crates/a/src/lib.rs", "pub fn a() {}\n");
+        let two = materialize_slot(&slot, Some(root), &plan(&sources), &same, &none, caps).unwrap();
+        assert_eq!(two.workspace, ws, "the workspace path changed between runs");
+        assert!(
+            fs::symlink_metadata(ws.join("crates/b")).unwrap().is_dir(),
+            "crates/b was demoted to a link into repo_root"
+        );
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "pub fn b() {}\n");
+        assert!(
+            mtime(&edited).unwrap() > built_at,
+            "reverted file kept an old mtime"
+        );
+        assert!(fs::symlink_metadata(ws.join("crates/a")).unwrap().is_dir());
+        assert_eq!(
+            fs::read_to_string(ws.join("crates/a/src/lib.rs")).unwrap(),
+            "pub fn a() {}\n"
+        );
+        assert!(two.sync.unchanged_files >= 1, "{:?}", two.sync);
+
+        // repo_root is never written, and no staging dir is left next to the slot.
+        assert_eq!(fs::read_to_string(&root_b).unwrap(), "pub fn b() {}\n");
+        assert_eq!(mtime(&root_b).unwrap(), ancient());
+        let left: Vec<_> = fs::read_dir(slots.path())
+            .unwrap()
+            .flatten()
+            .map(|ent| ent.file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("workspace-slot-0")]);
+    }
+
+    #[test]
+    fn a_slot_inside_repo_root_is_refused() {
+        let repo = ScratchDir::create().unwrap();
+        let inside = repo.path().join("ws");
+        let refused = materialize_slot(
+            &inside,
+            Some(repo.path()),
+            &plan(&[]),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            ScaffoldCaps::default(),
+        );
+        let Err(err) = refused else {
+            panic!("a slot inside repo_root was accepted");
+        };
+        assert!(err.contains("outside repo_root"), "{err}");
+        assert!(!inside.exists(), "the refused slot was created");
     }
 }
