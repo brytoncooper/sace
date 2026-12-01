@@ -287,7 +287,7 @@ impl McpServer {
     pub(crate) fn preview_tx_tool_schema() -> Value {
         json!({
             "name": "preview_tx",
-            "description": "Dry-run the full pre-commit validation of YOUR open tx WITHOUT committing or closing it: re-extraction + Phase 1 (core diagnostics, scope uniqueness, adapter validate_scoped incl. cross-language contract checks) at tx.base, and when the ref moved since begin_tx (base_stale) the Phase 2 guards against HEAD (write / container conflicts -> needs_rebase, scope collisions, stale_contracts = dependencies whose version changed under the tx) plus Phase 1 again at HEAD (head_diagnostics). Returns would_commit, base_stale, diagnostics, scope_collisions, stale_contracts, impacted_tests_count (+ fallback_to_full) and a staged-writes summary; failures are data, the tx stays open",
+            "description": "Dry-run YOUR open tx's full pre-commit validation without committing or closing it: Phase 1 (diagnostics, scope uniqueness, adapter + cross-language contract checks) at tx.base; if the ref moved (base_stale), Phase 2 vs HEAD (conflicts -> needs_rebase, scope collisions, stale_contracts) + Phase 1 at HEAD (head_diagnostics). Returns would_commit, base_stale, diagnostics, scope_collisions, stale_contracts, impacted_tests_count (+ fallback_to_full), staged summary",
             "inputSchema": { "type": "object", "required": ["tx_id"], "properties": {
                 "tx_id": { "type": "integer" }
             } }

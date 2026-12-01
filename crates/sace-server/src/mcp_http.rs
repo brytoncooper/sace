@@ -11,6 +11,9 @@
 //! * `GET` opens the session's server-initiated SSE notification stream (commits landing on the
 //!   repo, stale-contract warnings piggybacked on this session's tool calls).
 //! * `DELETE` terminates the session and aborts the transactions it still holds open.
+//! * `?profile=full|core|graph` on the URL picks the `tools/list` profile of that request (#72,
+//!   default `serve --tool-profile` / `SACE_TOOL_PROFILE`, else `full`); it never changes what
+//!   `tools/call` accepts.
 //!
 //! Identity is never taken from the client: `begin_tx` is always authored by the Bearer-token
 //! agent, and every `tx_id`-scoped tool is refused unless that agent opened the tx over this
@@ -22,11 +25,13 @@ use crate::events::{BusMessage, RepoEvent};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router, routing::post};
 use futures_util::stream::BoxStream;
+use sace_mcp::ToolProfile;
+use sace_mcp::tool_profiles::ParseToolProfileError;
 use sace_model::sha256_hex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -160,6 +165,11 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
     fn progress_interval(&self) -> Duration {
         DEFAULT_PROGRESS_INTERVAL
     }
+
+    /// `tools/list` profile of requests without `?profile=` (default [`ToolProfile::Full`]).
+    fn tool_profile(&self) -> ToolProfile {
+        ToolProfile::Full
+    }
 }
 
 /// Minimum role a tool needs. Read-only graph queries need `Read`; anything that stages, commits
@@ -218,9 +228,19 @@ pub fn required_role(tool: &str) -> Role {
     }
 }
 
-/// `sace-mcp` tool schemas visible to `role` (`tools/list` hides what the caller cannot call).
+/// `sace-mcp` tool schemas visible to `role` (`tools/list` hides what the caller cannot call),
+/// under the backwards-compatible [`ToolProfile::Full`].
+#[must_use]
 pub fn tools_for_role(role: Role) -> Vec<Value> {
-    match sace_mcp::McpServer::tool_schemas() {
+    tools_for(role, ToolProfile::Full)
+}
+
+/// `tools/list` for `role` under `profile` (#72): the profile's allowlist intersected with what
+/// `role` may call. A profile only shrinks the advertised list; `tools/call` is still gated by
+/// [`required_role`] alone, so hidden tools stay callable by name.
+#[must_use]
+pub fn tools_for(role: Role, profile: ToolProfile) -> Vec<Value> {
+    match sace_mcp::McpServer::tool_schemas_for(profile) {
         Value::Array(tools) => tools
             .into_iter()
             .filter(|tool| {
@@ -251,6 +271,19 @@ fn with_server_params(mut tool: Value) -> Value {
         );
     }
     tool
+}
+
+/// The `tools/list` profile of one `POST`: `?profile=full|core|graph` on the MCP URL (other query
+/// parameters are ignored), else `default` (`serve --tool-profile` / `SACE_TOOL_PROFILE`).
+fn query_tool_profile(
+    query: Option<&str>,
+    default: ToolProfile,
+) -> Result<ToolProfile, ParseToolProfileError> {
+    let explicit = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|pair| pair.strip_prefix("profile="));
+    explicit.map_or(Ok(default), str::parse)
 }
 
 /// Owner of a transaction opened through this transport.
@@ -737,6 +770,8 @@ struct CallCtx<E> {
     backend: Arc<dyn McpBackend>,
     table: Arc<SessionTable>,
     idempotency_key: Option<String>,
+    /// `tools/list` profile of this request (`?profile=`, else [`McpEnv::tool_profile`]).
+    tool_profile: ToolProfile,
 }
 
 /// Result of dispatching one inbound JSON-RPC message.
@@ -1157,7 +1192,7 @@ async fn dispatch<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
         "ping" => Dispatch::Reply(rpc_result(id, json!({}))),
         "tools/list" => Dispatch::Reply(rpc_result(
             id,
-            json!({ "tools": tools_for_role(ctx.claims.role) }),
+            json!({ "tools": tools_for(ctx.claims.role, ctx.tool_profile) }),
         )),
         "tools/call" => call_tool(ctx, id, &params).await,
         other => Dispatch::Reply(rpc_error(
@@ -1179,11 +1214,23 @@ async fn post_mcp<E: McpEnv>(
     Extension(table): Extension<Arc<SessionTable>>,
     Path(repo_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
     let (claims, backend) = match authorize(&env, &headers, &repo_id) {
         Ok(ok) => ok,
         Err(resp) => return *resp,
+    };
+    // A typo fails loudly (400) instead of silently advertising a different tool set.
+    let tool_profile = match query_tool_profile(uri.query(), env.tool_profile()) {
+        Ok(profile) => profile,
+        Err(e) => {
+            return http_error(
+                StatusCode::BAD_REQUEST,
+                rpc_code::INVALID_PARAMS,
+                format!("`?profile=`: {e}"),
+            );
+        }
     };
     let Some(format) = reply_format(&headers) else {
         return http_error(
@@ -1252,6 +1299,7 @@ async fn post_mcp<E: McpEnv>(
         backend,
         table,
         idempotency_key,
+        tool_profile,
     };
     if !batched
         && let Some(single) = messages.first()
@@ -1572,6 +1620,10 @@ impl McpEnv for AppState {
 
     fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    fn tool_profile(&self) -> ToolProfile {
+        self.config.tool_profile
     }
 
     fn record_tool(&self, tool: &str, response: Option<&Value>, elapsed_ms: u64) {
@@ -1948,6 +2000,123 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn profile_query_narrows_tools_list_but_never_tools_call() {
+        fn at(mut req: Request<Body>, query: &str) -> Request<Body> {
+            *req.uri_mut() = format!("/v1/repos/{REPO}/mcp{query}").parse().unwrap();
+            req
+        }
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let list = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} });
+        let list_at = |query: &str| {
+            at(
+                request(
+                    Method::POST,
+                    Some("t-alice"),
+                    Some(&alice),
+                    &[],
+                    Some(&list),
+                ),
+                query,
+            )
+        };
+        let full = tool_names(&send(&app, list_at("")).await);
+        assert!(full.contains("write_symbol") && full.contains("merge_branches"));
+        assert_eq!(
+            tool_names(&send(&app, list_at("?profile=full")).await),
+            full
+        );
+        // t-alice is Commit: no core tool needs Admin, so she sees exactly the core allowlist.
+        let core = tool_names(&send(&app, list_at("?x=1&profile=core")).await);
+        let expected: BTreeSet<String> = sace_mcp::tool_profiles::CORE_PROFILE_TOOLS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(core, expected);
+        let bad = send(&app, list_at("?profile=tiny")).await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.text);
+        // `head` is hidden by core, yet still callable: only the role gates tools/call.
+        let head = json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                           "params": { "name": "head", "arguments": {} } });
+        let req = request(
+            Method::POST,
+            Some("t-alice"),
+            Some(&alice),
+            &[],
+            Some(&head),
+        );
+        let reply = send(&app, at(req, "?profile=core")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        assert_eq!(reply.tool()["ok"], true, "{}", reply.text);
+    }
+
+    #[test]
+    fn tools_for_intersects_role_and_profile_under_byte_budgets() {
+        use sace_mcp::ToolProfile;
+        use sace_mcp::tool_profiles::CORE_PROFILE_TOOLS;
+        fn names(tools: &[Value]) -> Vec<String> {
+            tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        }
+        assert_eq!(
+            super::tools_for_role(Role::Admin),
+            super::tools_for(Role::Admin, ToolProfile::Full)
+        );
+        let admin_core = names(&super::tools_for(Role::Admin, ToolProfile::Core));
+        assert_eq!(admin_core.len(), CORE_PROFILE_TOOLS.len());
+        let read_core = names(&super::tools_for(Role::Read, ToolProfile::Core));
+        assert!(
+            read_core
+                .iter()
+                .all(|n| super::required_role(n) == Role::Read)
+        );
+        assert!(read_core.iter().any(|n| n == "read_symbols"));
+        assert!(!read_core.iter().any(|n| n == "begin_tx"));
+        // begin_tx keeps the server-added lease_ms parameter under every profile.
+        let begin = super::tools_for(Role::Commit, ToolProfile::Core)
+            .into_iter()
+            .find(|t| t["name"] == "begin_tx")
+            .unwrap();
+        assert!(begin["inputSchema"]["properties"]["lease_ms"].is_object());
+        // A profile never changes what a role may call.
+        assert_eq!(super::required_role("gc_sweep"), Role::Admin);
+        for (profile, budget) in [(ToolProfile::Full, 24_700), (ToolProfile::Core, 10_700)] {
+            let bytes = json!({ "tools": super::tools_for(Role::Admin, profile) })
+                .to_string()
+                .len();
+            println!(
+                "sace-server tools/list[{profile}] (admin): {bytes} bytes (~{} tokens)",
+                bytes / 4
+            );
+            assert!(bytes < budget, "{profile}: {bytes} >= {budget}");
+        }
+    }
+
+    #[test]
+    fn profile_query_parameter_overrides_the_server_default() {
+        use sace_mcp::ToolProfile;
+        let q = super::query_tool_profile;
+        assert_eq!(q(None, ToolProfile::Core), Ok(ToolProfile::Core));
+        assert_eq!(q(Some("x=1"), ToolProfile::Full), Ok(ToolProfile::Full));
+        assert_eq!(
+            q(Some("myprofile=core"), ToolProfile::Full),
+            Ok(ToolProfile::Full)
+        );
+        assert_eq!(
+            q(Some("x=1&profile=graph"), ToolProfile::Full),
+            Ok(ToolProfile::Graph)
+        );
+        assert_eq!(
+            q(Some("profile=FULL"), ToolProfile::Core),
+            Ok(ToolProfile::Full)
+        );
+        assert!(q(Some("profile="), ToolProfile::Full).is_err());
+        assert!(q(Some("profile=lean"), ToolProfile::Full).is_err());
     }
 
     #[tokio::test]

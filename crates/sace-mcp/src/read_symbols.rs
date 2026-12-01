@@ -66,28 +66,27 @@ pub(crate) fn slim_symbol_value(sv: &SymbolVersion, include_metadata: bool) -> V
 pub(crate) fn read_symbols_tool_schema() -> Value {
     json!({
         "name": "read_symbols",
-        "description": "Batch-read multiple symbols in one call with deduplicated containers (path, optional imports/outline) and optional deduplicated 1-hop dependency_contracts",
+        "description": "Batch read_symbol in id order: containers deduplicated (path; imports / outline on request), include_deps contracts deduplicated across the batch; include_* flags as in read_symbol",
         "inputSchema": {
             "type": "object",
             "required": ["symbol_ids"],
             "properties": {
                 "symbol_ids": {
                     "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Symbol IDs to read in order"
+                    "items": { "type": "string" }
                 },
                 "tx_id": {
                     "type": "integer",
-                    "description": "Read YOUR open tx (tx.base + staged overlay) instead of a ref; mutually exclusive with ref"
+                    "description": "Read YOUR open tx (base + staged); exclusive with ref"
                 },
                 "ref": {
                     "type": "string",
-                    "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix recorded by --import or sync_from_git"
+                    "description": crate::REF_PARAM_DESC
                 },
-                "include_outline": { "type": "boolean", "description": "Include deduplicated sibling outlines per container (default false)" },
-                "include_deps": { "type": "boolean", "description": "Include deduplicated 1-hop dependency_contracts across the batch (default false)" },
-                "include_imports": { "type": "boolean", "description": "Include container external_imports once per container (default false)" },
-                "include_metadata": { "type": "boolean", "description": "Include full internal SymbolVersion hashes and refs (default false)" }
+                "include_outline": { "type": "boolean" },
+                "include_deps": { "type": "boolean" },
+                "include_imports": { "type": "boolean" },
+                "include_metadata": { "type": "boolean" }
             }
         }
     })

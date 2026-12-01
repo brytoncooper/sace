@@ -51,13 +51,13 @@ impl McpServer {
             {
                 props.insert(
                     "record_runtime_edges".into(),
-                    json!({ "type": "boolean", "description": "Committed ref only (no tx_id): trace caller -> callee transitions while the command runs (Python: stdlib sys.setprofile hook via an injected sitecustomize), map them to live symbols and record them as ObservedRuntime edges (surfaced by callers and find_impacted_tests, never changing symbol hashes). Default false" }),
+                    json!({ "type": "boolean", "description": "Committed ref only (no tx_id): trace caller -> callee calls while the command runs (Python sys.setprofile via injected sitecustomize) and record them as ObservedRuntime edges for callers / find_impacted_tests (symbol hashes unchanged). Default false" }),
                 );
             }
         }
         all.push(json!({
             "name": "graph_health",
-            "description": "Graph completeness audit of a ref: overall, per-language and per-directory completeness = resolved / (resolved + unresolved) dependency edges, resolved / unresolved / adapter-marker / observed-runtime edge counts, and the containers with the most unresolved edges (hotspots). Served from the materialized HEAD indexes",
+            "description": "Graph completeness audit of a ref: resolved / (resolved + unresolved) edges overall, per language and per directory; edge counts by kind; top unresolved-edge containers (hotspots). Served from HEAD indexes",
             "inputSchema": { "type": "object", "properties": {
                 "ref": { "type": "string", "description": "Ref name or commit id (default main)" },
                 "top": { "type": "integer", "description": "Hotspots to return (default 10)" }
@@ -65,14 +65,14 @@ impl McpServer {
         }));
         all.push(json!({
             "name": "list_unresolved",
-            "description": "Unresolved dependency edges ranked by how many symbols share the unresolved name, each classified as external_dependency | dynamic_dispatch | untyped_or_missing_annotation | likely_broken (with a reason), whether an @sace-dynamic / @sace-calls directive declares it, and candidate repo symbols whose name matches",
+            "description": "Unresolved edges ranked by how many symbols share the name, each classified external_dependency | dynamic_dispatch | untyped_or_missing_annotation | likely_broken (with reason), whether an @sace-dynamic / @sace-calls directive declares it, and same-name candidate symbols",
             "inputSchema": { "type": "object", "properties": {
                 "ref": { "type": "string" },
                 "path_prefix": { "type": "string" },
                 "language": { "type": "string" },
                 "category": { "type": "string", "enum": ["external_dependency", "dynamic_dispatch", "untyped_or_missing_annotation", "likely_broken"] },
                 "limit": { "type": "integer", "description": "Default 50, max 1000" },
-                "include_deps": { "type": "boolean", "description": "Cross-check names against the lockfile dependency index (may build it). Default false" }
+                "include_deps": { "type": "boolean", "description": "Cross-check against the lockfile dependency index (may build it). Default false" }
             } }
         }));
     }

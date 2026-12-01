@@ -177,6 +177,7 @@ fn run() -> Result<(), String> {
     let mut agent_id: Option<String> = None;
     let mut session_id: Option<String> = None;
     let mut tx_warn_threshold = sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD;
+    let mut tool_profile_arg: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -226,6 +227,10 @@ fn run() -> Result<(), String> {
                 })?;
                 i += 2;
             }
+            "--tool-profile" if i + 1 < args.len() => {
+                tool_profile_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--language" if i + 1 < args.len() => {
                 language.clone_from(&args[i + 1]);
                 i += 2;
@@ -243,6 +248,9 @@ fn run() -> Result<(), String> {
                      --tx-warn-threshold <n> Soft advisory in staging results once a tx holds >= n\n                         \
                      staged items (default: 20, 0 = off); never blocks a commit\n  \
                      --language <name>      Adapter language label (default: typescript)\n  \
+                     --tool-profile <p>     tools/list profile: full (default, every tool) | core\n                         \
+                     (17 daily coding tools) | graph (read-only navigation); else\n                         \
+                     $SACE_TOOL_PROFILE. Hidden tools stay callable by name\n  \
                      --agent-id <id>        Commit author of this server's transactions (else\n                         \
                      $SACE_AGENT_ID, else --session-id, else the MCP initialize\n                         \
                      clientInfo.name, else `stdio-session`)\n  \
@@ -268,6 +276,17 @@ fn run() -> Result<(), String> {
             _ => i += 1,
         }
     }
+
+    // Fail on a typo before spawning anything rather than silently advertising every tool.
+    let env_profile = env::var(sace_mcp::tool_profiles::TOOL_PROFILE_ENV).ok();
+    let tool_profile =
+        sace_mcp::ToolProfile::resolve(tool_profile_arg.as_deref(), env_profile.as_deref())
+            .map_err(|e| {
+                format!(
+                    "--tool-profile / ${}: {e}",
+                    sace_mcp::tool_profiles::TOOL_PROFILE_ENV
+                )
+            })?;
 
     if adapter_args.is_empty() && adapter_cmd == "node" {
         adapter_args.push("adapters/ts/dist/index.js".to_string());
@@ -369,7 +388,10 @@ fn run() -> Result<(), String> {
         eprintln!("[sace-mcp] ready: db={db_path} cache_cap={cache_cap}");
     }
 
-    let mut server = McpServer::new(2, 10).with_tx_warn_threshold(tx_warn_threshold);
+    let mut server = McpServer::new(2, 10)
+        .with_tx_warn_threshold(tx_warn_threshold)
+        .with_tool_profile(tool_profile);
+    eprintln!("[sace-mcp] tool profile: {tool_profile}");
     if let Some(root) = effective_root {
         server = server.with_repo_root(root);
     }

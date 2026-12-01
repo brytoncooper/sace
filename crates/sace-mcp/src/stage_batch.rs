@@ -90,7 +90,7 @@ impl McpServer {
     pub(crate) fn stage_batch_tool_schema() -> Value {
         json!({
             "name": "stage_batch",
-            "description": "Stage several ops into ONE open tx in a single all-or-nothing call. Each op is {\"op\": write_symbol | replace_in_symbol | create_symbol | delete_symbol | create_container | update_container_imports, ...that tool's own arguments without tx_id}, applied in order. If op #k fails, ops #0..#k-1 are rolled back so the tx is exactly as before the call (tx_alive: true), and the error carries op_index. Returns slim per-op receipts plus the combined advisory_diagnostics",
+            "description": "Stage several ops into ONE open tx, in order, all-or-nothing. Each op is {\"op\": write_symbol | replace_in_symbol | create_symbol | delete_symbol | create_container | update_container_imports, ...that tool's arguments minus tx_id}. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id", "ops"],
@@ -98,7 +98,7 @@ impl McpServer {
                     "tx_id": { "type": "integer" },
                     "ops": {
                         "type": "array",
-                        "description": "Ops applied in order; each carries `op` plus that tool's arguments (no tx_id)",
+                        "description": "Each: `op` + that tool's arguments (no tx_id)",
                         "items": {
                             "type": "object",
                             "required": ["op"],
