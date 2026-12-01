@@ -9,3 +9,4 @@ Key reminders:
 - Core protocol/storage/concurrency changes require Quint (with planted bugs), Lean 4 (zero `sorry`), and DST coverage.
 - Run `cargo xtask ci` (and relevant adapter tests under `adapters/`) before opening or updating a PR.
 - Keep `sace-model` and `sace-engine` language-agnostic and `unsafe`-free.
+- **Use Apollo brand colors & tokens:** For any UI, dashboard, docs site, or CLI styling, use [`assets/logo/`](./assets/logo/) and [`assets/design-tokens/`](./assets/design-tokens/DESIGN_SYSTEM.md) (`tokens.json` / `tokens.css` / `tokens.ts` / `tokens.toml`) rather than ad-hoc colors.

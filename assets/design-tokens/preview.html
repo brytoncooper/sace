@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SACE Apollo Design System — Token Specimen</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: #101317; color: #F4EBD9;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: -0.01em; }
+  .sub { margin: 0 0 20px; font-size: 13px; color: #949BA3; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 20px; max-width: 960px; margin: 0 auto; }
+  .panel { border-radius: 14px; padding: 20px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .logo-wrap { width: 140px; }
+  .logo-wrap svg { width: 100%; height: auto; display: block; }
+  .pill { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; padding: 4px 10px; border-radius: 999px; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .stripes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 16px; }
+  .stripes span { height: 5px; border-radius: 3px; display: block; }
+  .sw-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 16px; }
+  .sw { display: flex; flex-direction: column; gap: 3px; }
+  .chip { height: 28px; border-radius: 6px; }
+  .sw-name { font-size: 10px; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sw-hex { font-size: 10px; opacity: 0.7; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .card { border-radius: 10px; padding: 14px; }
+  .card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  .code { border-radius: 8px; padding: 8px 10px; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; }
+  .line { padding: 2px 6px; border-radius: 4px; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .btn { font-family: inherit; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 8px; cursor: pointer; }
+  .link { font-size: 12px; font-weight: 600; text-decoration: none; }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <div>
+      <h1>SACE Apollo Design System</h1>
+      <p class="sub">Canonical dark &amp; light tokens generated from assets/design-tokens/tokens.json (WCAG AA verified).</p>
+    </div>
+    
+        <section class="panel" style="background:#171B20;color:#F4EBD9;border:1px solid #333B46;">
+          <div class="panel-head">
+            <div class="logo-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="2.05 0 1060 260" width="1060" height="260" role="img" aria-label="SACE">
+  <title>SACE Apollo wordmark (for dark backgrounds)</title>
+  <g fill="#F4EBD9" transform="translate(-10 -12.5)">
+    <path d="M195 51 H319 C332 51 342 60 338.5 72 L335 83 Q334 86 331 86 H305 Q301 86 302 82 L302.5 80 Q303.5 76 299.5 76 H202 C197 76 194 78.5 192.5 83 L188.5 97 C186.5 103 189 106 195 106 H298 C315 106 327 118 322 135 L314 162 C308 182.25 293 192 274 192 H155 C139 192 128 183 133 168 L137 156 Q138 154 141 154 H166 Q170 154 169 158 L168.5 160 Q167.75 163 172 163 H274 C279 163 282.5 160 284 155 L288.5 140 C290 135 288 132 282.5 132 H175 C159 132 149 120 154 104 L162 77 C167 60 180 51 195 51 Z"/>
+    <path fill-rule="evenodd" transform="translate(-1 0)" d="M447.3 53.9 Q450 51 454 51 H485 Q488 51 489 54 L536.5 188 Q538 192 534 192 H503 Q500.5 192 499.5 189 L490 159 H388 L359 191 Q358 192 355.5 192 H325 Q321 192 324 188 Z M461 78 L411 134 H482 Z"/>
+    <path transform="translate(2 0)" d="M615 51 H735 C750 51 760.5 61 756.5 75 L754 83 Q753 86 750 86 H725 Q721 86 722 82 L722.4 81 Q724 76 719 76 H623 C617 76 613.8 79 612 85 L591 155 C589.2 161 591 163 597 163 H691 C695 163 698 160 699 157 Q700 154 703 154 H729 Q734 154 732.5 158 L729.5 168 C725.3 182 712 192 696 192 H581 C564 192 551 181 556 164 L581 81 C586.7 62 600 51 615 51 Z"/>
+    <path transform="translate(2 0)" d="M816 51 H955 Q960 51 958.5 56 L953.5 72 Q952.25 76 948 76 H823 C818 76 815 79 813.5 84 L807.5 104 Q807 106 810 106 H907 Q912 106 910.5 111 L905.5 128 Q904.3 132 900 132 H804 Q801 132 800 135 L793 158 Q791.5 163 797 163 H922 Q927 163 925.5 168 L919.5 188 Q918.3 192 914 192 H780 C764 192 752.4 181 757.5 164 L784 76 C788.5 61 800 51 816 51 Z"/>
+  </g>
+  <g fill="#F4EBD9">
+    <path transform="translate(16 5)" d="M124 10 H119 C90 10 68 22 62 43 L52 86 C47.8 104 36 111 17 111 H15 Q13 111 12.5 114 L10 127 Q9.4 130 12.5 130 H18 C32 130 39 140 35.5 154 L24 199 C17 227 37 240 58 240 H69 Q72 240 73 237 L75 228 Q76 225 72 225 H68 C54 225 47 215 51 201 L63.5 154 C68 137 61 128 46 124 L41 123 C37 122 37.5 119 41.5 118 L49 116 C65 112 75.4 103 79 88 L89 46 C92.3 32 102 25 118 25 H121 Q124 25 124.5 22 L127 13 Q128 10 124 10 Z"/>
+    <path transform="translate(-12 5)" d="M984 10 H996 C1019 10 1034.8 25 1030 51 L1023.5 86 C1020.7 101 1027 111 1041 111 H1047 Q1051 111 1050 115 L1047 127 Q1046.2 130 1043 130 H1040 C1025 130 1014 140 1011.5 153 L1002 199 C996.4 226 978 240 951 240 H941 Q937 240 938 236 L940 228 Q940.75 225 944 225 H949 C963 225 971.5 216 975 201 L985.5 153 C988.95 137 998 129 1014 124 L1020 122 C1024 120.67 1024 119 1020 118 L1015 117 C1001 113 993.4 103 996.5 88 L1004.5 49 C1007.6 34 1000 25 985 25 H982 Q978 25 979 22 L981 13 Q982 10 984 10 Z"/>
+  </g>
+  <g transform="translate(-30 -12.5)">
+    <path fill="#D86036" d="M147 214 H389 Q393 214 392 218 L387 232 Q386 235 382 235 H140 Q137 235 138 231 L143 218 Q144 214 147 214 Z"/>
+    <path fill="#DCA54A" d="M416 214 H658 Q662 214 661 218 L656 232 Q655 235 651 235 H409 Q406 235 407 231 L412 218 Q413 214 416 214 Z"/>
+    <path fill="#477F91" d="M685 214 H927 Q931 214 930 218 L925 232 Q924 235 920 235 H678 Q675 235 676 231 L681 218 Q682 214 685 214 Z"/>
+  </g>
+</svg>
+</div>
+            <span class="pill" style="background:#262C35;color:#CFC6B4;border:1px solid #333B46;">
+              Apollo DARK
+            </span>
+          </div>
+          <div class="stripes">
+            <span style="background:#D86036"></span>
+            <span style="background:#DCA54A"></span>
+            <span style="background:#477F91"></span>
+          </div>
+          <div class="sw-grid"><div class="sw"><div class="chip" style="background:#171B20;border:1px solid #333B46"></div><div class="sw-name">bg-canvas</div><div class="sw-hex">#171B20</div></div><div class="sw"><div class="chip" style="background:#1E232A;border:1px solid #333B46"></div><div class="sw-name">bg-surface</div><div class="sw-hex">#1E232A</div></div><div class="sw"><div class="chip" style="background:#262C35;border:1px solid #333B46"></div><div class="sw-name">bg-elevated</div><div class="sw-hex">#262C35</div></div><div class="sw"><div class="chip" style="background:#333B46;border:1px solid #333B46"></div><div class="sw-name">border-subtle</div><div class="sw-hex">#333B46</div></div><div class="sw"><div class="chip" style="background:#F4EBD9;border:1px solid #333B46"></div><div class="sw-name">fg-primary</div><div class="sw-hex">#F4EBD9</div></div><div class="sw"><div class="chip" style="background:#949BA3;border:1px solid #333B46"></div><div class="sw-name">fg-muted</div><div class="sw-hex">#949BA3</div></div><div class="sw"><div class="chip" style="background:#D86036;border:1px solid #333B46"></div><div class="sw-name">accent-primary</div><div class="sw-hex">#D86036</div></div><div class="sw"><div class="chip" style="background:#477F91;border:1px solid #333B46"></div><div class="sw-name">accent-secondary</div><div class="sw-hex">#477F91</div></div><div class="sw"><div class="chip" style="background:#6EB392;border:1px solid #333B46"></div><div class="sw-name">status-success</div><div class="sw-hex">#6EB392</div></div><div class="sw"><div class="chip" style="background:#DCA54A;border:1px solid #333B46"></div><div class="sw-name">status-warning</div><div class="sw-hex">#DCA54A</div></div><div class="sw"><div class="chip" style="background:#E47373;border:1px solid #333B46"></div><div class="sw-name">status-danger</div><div class="sw-hex">#E47373</div></div><div class="sw"><div class="chip" style="background:#6BA7BA;border:1px solid #333B46"></div><div class="sw-name">status-info</div><div class="sw-hex">#6BA7BA</div></div></div>
+          <div class="card" style="background:#1E232A;border:1px solid #333B46;">
+            <div class="card-top">
+              <strong style="color:#F4EBD9">Symbol Transaction #42</strong>
+              <div class="badges">
+                <span class="badge" style="background:#1A2B24;color:#6EB392">Verified</span>
+                <span class="badge" style="background:#2C261B;color:#DCA54A">Staged</span>
+                <span class="badge" style="background:#1B2930;color:#6BA7BA">MVCC</span>
+                <span class="badge" style="background:#2E1E21;color:#E47373">Conflict</span>
+              </div>
+            </div>
+            <p style="color:#CFC6B4;margin:6px 0 12px;font-size:13px;">
+              Parallel agents edit distinct symbols in the same file without lock contention.
+            </p>
+            <div class="code" style="background:#101317;border:1px solid #333B46;">
+              <div class="line" style="background:#2E1E21;color:#E47373">- fn merge_tx(base: Rev) -&gt; Result&lt;Rev&gt;</div>
+              <div class="line" style="background:#1A2B24;color:#6EB392">+ fn rebase_tx(tx: TxId, head: Rev) -&gt; Result&lt;Rev&gt;</div>
+              <div class="line" style="color:#949BA3">  // Zero conflicts across 12 concurrent symbol edits</div>
+            </div>
+            <div class="actions">
+              <button class="btn" style="background:#D86036;color:#171B20;border:none;">Commit Slice</button>
+              <button class="btn" style="background:#262C35;color:#F4EBD9;border:1px solid #495361;">Inspect Diff</button>
+              <a class="link" style="color:#6BA7BA" href="#">View Lean Proof -&gt;</a>
+            </div>
+          </div>
+        </section>
+    
+        <section class="panel" style="background:#F8F7F4;color:#171B20;border:1px solid #D6CEC0;">
+          <div class="panel-head">
+            <div class="logo-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="2.05 0 1060 260" width="1060" height="260" role="img" aria-label="SACE">
+  <title>SACE Apollo wordmark (for light backgrounds)</title>
+  <g fill="#171B20" transform="translate(-10 -12.5)">
+    <path d="M195 51 H319 C332 51 342 60 338.5 72 L335 83 Q334 86 331 86 H305 Q301 86 302 82 L302.5 80 Q303.5 76 299.5 76 H202 C197 76 194 78.5 192.5 83 L188.5 97 C186.5 103 189 106 195 106 H298 C315 106 327 118 322 135 L314 162 C308 182.25 293 192 274 192 H155 C139 192 128 183 133 168 L137 156 Q138 154 141 154 H166 Q170 154 169 158 L168.5 160 Q167.75 163 172 163 H274 C279 163 282.5 160 284 155 L288.5 140 C290 135 288 132 282.5 132 H175 C159 132 149 120 154 104 L162 77 C167 60 180 51 195 51 Z"/>
+    <path fill-rule="evenodd" transform="translate(-1 0)" d="M447.3 53.9 Q450 51 454 51 H485 Q488 51 489 54 L536.5 188 Q538 192 534 192 H503 Q500.5 192 499.5 189 L490 159 H388 L359 191 Q358 192 355.5 192 H325 Q321 192 324 188 Z M461 78 L411 134 H482 Z"/>
+    <path transform="translate(2 0)" d="M615 51 H735 C750 51 760.5 61 756.5 75 L754 83 Q753 86 750 86 H725 Q721 86 722 82 L722.4 81 Q724 76 719 76 H623 C617 76 613.8 79 612 85 L591 155 C589.2 161 591 163 597 163 H691 C695 163 698 160 699 157 Q700 154 703 154 H729 Q734 154 732.5 158 L729.5 168 C725.3 182 712 192 696 192 H581 C564 192 551 181 556 164 L581 81 C586.7 62 600 51 615 51 Z"/>
+    <path transform="translate(2 0)" d="M816 51 H955 Q960 51 958.5 56 L953.5 72 Q952.25 76 948 76 H823 C818 76 815 79 813.5 84 L807.5 104 Q807 106 810 106 H907 Q912 106 910.5 111 L905.5 128 Q904.3 132 900 132 H804 Q801 132 800 135 L793 158 Q791.5 163 797 163 H922 Q927 163 925.5 168 L919.5 188 Q918.3 192 914 192 H780 C764 192 752.4 181 757.5 164 L784 76 C788.5 61 800 51 816 51 Z"/>
+  </g>
+  <g fill="#171B20">
+    <path transform="translate(16 5)" d="M124 10 H119 C90 10 68 22 62 43 L52 86 C47.8 104 36 111 17 111 H15 Q13 111 12.5 114 L10 127 Q9.4 130 12.5 130 H18 C32 130 39 140 35.5 154 L24 199 C17 227 37 240 58 240 H69 Q72 240 73 237 L75 228 Q76 225 72 225 H68 C54 225 47 215 51 201 L63.5 154 C68 137 61 128 46 124 L41 123 C37 122 37.5 119 41.5 118 L49 116 C65 112 75.4 103 79 88 L89 46 C92.3 32 102 25 118 25 H121 Q124 25 124.5 22 L127 13 Q128 10 124 10 Z"/>
+    <path transform="translate(-12 5)" d="M984 10 H996 C1019 10 1034.8 25 1030 51 L1023.5 86 C1020.7 101 1027 111 1041 111 H1047 Q1051 111 1050 115 L1047 127 Q1046.2 130 1043 130 H1040 C1025 130 1014 140 1011.5 153 L1002 199 C996.4 226 978 240 951 240 H941 Q937 240 938 236 L940 228 Q940.75 225 944 225 H949 C963 225 971.5 216 975 201 L985.5 153 C988.95 137 998 129 1014 124 L1020 122 C1024 120.67 1024 119 1020 118 L1015 117 C1001 113 993.4 103 996.5 88 L1004.5 49 C1007.6 34 1000 25 985 25 H982 Q978 25 979 22 L981 13 Q982 10 984 10 Z"/>
+  </g>
+  <g transform="translate(-30 -12.5)">
+    <path fill="#D86036" d="M147 214 H389 Q393 214 392 218 L387 232 Q386 235 382 235 H140 Q137 235 138 231 L143 218 Q144 214 147 214 Z"/>
+    <path fill="#C99536" d="M416 214 H658 Q662 214 661 218 L656 232 Q655 235 651 235 H409 Q406 235 407 231 L412 218 Q413 214 416 214 Z"/>
+    <path fill="#477F91" d="M685 214 H927 Q931 214 930 218 L925 232 Q924 235 920 235 H678 Q675 235 676 231 L681 218 Q682 214 685 214 Z"/>
+  </g>
+</svg>
+</div>
+            <span class="pill" style="background:#F4EBD9;color:#3A424D;border:1px solid #D6CEC0;">
+              Apollo LIGHT
+            </span>
+          </div>
+          <div class="stripes">
+            <span style="background:#D86036"></span>
+            <span style="background:#C99536"></span>
+            <span style="background:#477F91"></span>
+          </div>
+          <div class="sw-grid"><div class="sw"><div class="chip" style="background:#F8F7F4;border:1px solid #D6CEC0"></div><div class="sw-name">bg-canvas</div><div class="sw-hex">#F8F7F4</div></div><div class="sw"><div class="chip" style="background:#FFFFFF;border:1px solid #D6CEC0"></div><div class="sw-name">bg-surface</div><div class="sw-hex">#FFFFFF</div></div><div class="sw"><div class="chip" style="background:#F4EBD9;border:1px solid #D6CEC0"></div><div class="sw-name">bg-elevated</div><div class="sw-hex">#F4EBD9</div></div><div class="sw"><div class="chip" style="background:#D6CEC0;border:1px solid #D6CEC0"></div><div class="sw-name">border-subtle</div><div class="sw-hex">#D6CEC0</div></div><div class="sw"><div class="chip" style="background:#171B20;border:1px solid #D6CEC0"></div><div class="sw-name">fg-primary</div><div class="sw-hex">#171B20</div></div><div class="sw"><div class="chip" style="background:#5B6470;border:1px solid #D6CEC0"></div><div class="sw-name">fg-muted</div><div class="sw-hex">#5B6470</div></div><div class="sw"><div class="chip" style="background:#AE431E;border:1px solid #D6CEC0"></div><div class="sw-name">accent-primary</div><div class="sw-hex">#AE431E</div></div><div class="sw"><div class="chip" style="background:#2F6374;border:1px solid #D6CEC0"></div><div class="sw-name">accent-secondary</div><div class="sw-hex">#2F6374</div></div><div class="sw"><div class="chip" style="background:#2D6A4F;border:1px solid #D6CEC0"></div><div class="sw-name">status-success</div><div class="sw-hex">#2D6A4F</div></div><div class="sw"><div class="chip" style="background:#7D560F;border:1px solid #D6CEC0"></div><div class="sw-name">status-warning</div><div class="sw-hex">#7D560F</div></div><div class="sw"><div class="chip" style="background:#A63030;border:1px solid #D6CEC0"></div><div class="sw-name">status-danger</div><div class="sw-hex">#A63030</div></div><div class="sw"><div class="chip" style="background:#2F6374;border:1px solid #D6CEC0"></div><div class="sw-name">status-info</div><div class="sw-hex">#2F6374</div></div></div>
+          <div class="card" style="background:#FFFFFF;border:1px solid #D6CEC0;">
+            <div class="card-top">
+              <strong style="color:#171B20">Symbol Transaction #42</strong>
+              <div class="badges">
+                <span class="badge" style="background:#E3F0EA;color:#2D6A4F">Verified</span>
+                <span class="badge" style="background:#F7EEDB;color:#7D560F">Staged</span>
+                <span class="badge" style="background:#E4EFF2;color:#2F6374">MVCC</span>
+                <span class="badge" style="background:#F8E4E4;color:#A63030">Conflict</span>
+              </div>
+            </div>
+            <p style="color:#3A424D;margin:6px 0 12px;font-size:13px;">
+              Parallel agents edit distinct symbols in the same file without lock contention.
+            </p>
+            <div class="code" style="background:#EBE3D4;border:1px solid #D6CEC0;">
+              <div class="line" style="background:#F8E4E4;color:#A63030">- fn merge_tx(base: Rev) -&gt; Result&lt;Rev&gt;</div>
+              <div class="line" style="background:#E3F0EA;color:#2D6A4F">+ fn rebase_tx(tx: TxId, head: Rev) -&gt; Result&lt;Rev&gt;</div>
+              <div class="line" style="color:#5B6470">  // Zero conflicts across 12 concurrent symbol edits</div>
+            </div>
+            <div class="actions">
+              <button class="btn" style="background:#AE431E;color:#FFFFFF;border:none;">Commit Slice</button>
+              <button class="btn" style="background:#F4EBD9;color:#171B20;border:1px solid #B5AC9C;">Inspect Diff</button>
+              <a class="link" style="color:#2F6374" href="#">View Lean Proof -&gt;</a>
+            </div>
+          </div>
+        </section>
+  </div>
+</body>
+</html>
