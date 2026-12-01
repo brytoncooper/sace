@@ -102,6 +102,31 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             PRIMARY KEY (agent_id, idem_key)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at_ms);
+
+        -- Crash-durable monotonic MCP `tx_id` sequence (ONE row; never reset, never decreases)
+        CREATE TABLE IF NOT EXISTS mcp_tx_seq (
+            id         INTEGER PRIMARY KEY CHECK (id = 1),
+            next_tx_id INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO mcp_tx_seq(id, next_tx_id) VALUES (1, 1);
+
+        -- One row per issued MCP `tx_id`: its (agent, session) owner, the durable lease row it is
+        -- linked to and the serialized staged tx (rows are tombstoned, never reused)
+        CREATE TABLE IF NOT EXISTS mcp_txs (
+            engine_tx_id     INTEGER PRIMARY KEY,
+            agent_id         TEXT NOT NULL,
+            session_id       TEXT NOT NULL,
+            ref_name         TEXT NOT NULL,
+            base_snapshot_id TEXT NOT NULL,
+            durable_tx_id    TEXT NOT NULL,
+            lease_ms         INTEGER NOT NULL,
+            state            TEXT NOT NULL,
+            staged_tx        BLOB NOT NULL,
+            staged_version   INTEGER NOT NULL,
+            created_at_ms    INTEGER NOT NULL,
+            updated_at_ms    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mcp_txs_state ON mcp_txs(state, updated_at_ms);
         ",
     )
     .map_err(|e| StoreError::Backend(format!("durable tx schema init failed: {e}")))
@@ -565,5 +590,473 @@ impl SqliteStore {
                 params![to_sql_int(older_than_ms)?],
             )
             .map_err(backend)
+    }
+}
+
+/// Lifecycle of one issued MCP `tx_id` (`mcp_txs.state`). Only `Open` rows are hydrated after a
+/// restart; every other state is a tombstone, so the id is never issued again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTxState {
+    Open,
+    /// A commit is in flight. A crash in this state leaves the outcome unknown (the commit may
+    /// or may not have landed), so recovery never re-opens the tx: at most one commit per tx.
+    Committing,
+    Committed,
+    Aborted,
+    /// The durable lease lapsed (or its row was reaped): every later call answers `410 Gone`.
+    Expired,
+}
+
+impl McpTxState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Committing => "committing",
+            Self::Committed => "committed",
+            Self::Aborted => "aborted",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "open" => Some(Self::Open),
+            "committing" => Some(Self::Committing),
+            "committed" => Some(Self::Committed),
+            "aborted" => Some(Self::Aborted),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// One `mcp_txs` row: an issued MCP `tx_id` bound to the `(agent_id, session_id)` that opened
+/// it, linked to its leased `active_txs` row (`durable_tx_id`), with the serialized staged tx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTxRow {
+    pub engine_tx_id: u64,
+    pub agent_id: String,
+    pub session_id: String,
+    pub ref_name: String,
+    pub base_snapshot_id: String,
+    pub durable_tx_id: String,
+    pub lease_ms: u64,
+    pub state: McpTxState,
+    /// Host-serialized staged transaction (opaque to the store).
+    pub staged_tx: Vec<u8>,
+    /// Bumped by every [`SqliteStore::save_mcp_tx_staged`].
+    pub staged_version: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+const MCP_TX_COLUMNS: &str = "engine_tx_id, agent_id, session_id, ref_name, base_snapshot_id, \
+     durable_tx_id, lease_ms, state, staged_tx, staged_version, created_at_ms, updated_at_ms";
+
+/// Raw `mcp_txs` row as `SQLite` returns it, converted by [`Self::decode`].
+struct RawMcpTx {
+    engine_tx_id: i64,
+    agent_id: String,
+    session_id: String,
+    ref_name: String,
+    base_snapshot_id: String,
+    durable_tx_id: String,
+    lease_ms: i64,
+    state: String,
+    staged_tx: Vec<u8>,
+    staged_version: i64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl RawMcpTx {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            engine_tx_id: r.get(0)?,
+            agent_id: r.get(1)?,
+            session_id: r.get(2)?,
+            ref_name: r.get(3)?,
+            base_snapshot_id: r.get(4)?,
+            durable_tx_id: r.get(5)?,
+            lease_ms: r.get(6)?,
+            state: r.get(7)?,
+            staged_tx: r.get(8)?,
+            staged_version: r.get(9)?,
+            created_at_ms: r.get(10)?,
+            updated_at_ms: r.get(11)?,
+        })
+    }
+
+    fn decode(self) -> Result<McpTxRow, StoreError> {
+        let state = McpTxState::parse(&self.state).ok_or_else(|| {
+            StoreError::Backend(format!(
+                "mcp tx {} has unknown state `{}`",
+                self.engine_tx_id, self.state
+            ))
+        })?;
+        Ok(McpTxRow {
+            engine_tx_id: from_sql_int(self.engine_tx_id)?,
+            agent_id: self.agent_id,
+            session_id: self.session_id,
+            ref_name: self.ref_name,
+            base_snapshot_id: self.base_snapshot_id,
+            durable_tx_id: self.durable_tx_id,
+            lease_ms: from_sql_int(self.lease_ms)?,
+            state,
+            staged_tx: self.staged_tx,
+            staged_version: from_sql_int(self.staged_version)?,
+            created_at_ms: from_sql_int(self.created_at_ms)?,
+            updated_at_ms: from_sql_int(self.updated_at_ms)?,
+        })
+    }
+}
+
+fn select_mcp_tx(conn: &Connection, engine_tx_id: u64) -> Result<Option<McpTxRow>, StoreError> {
+    conn.query_row(
+        &format!("SELECT {MCP_TX_COLUMNS} FROM mcp_txs WHERE engine_tx_id = ?1"),
+        params![to_sql_int(engine_tx_id)?],
+        RawMcpTx::from_row,
+    )
+    .optional()
+    .map_err(backend)?
+    .map(RawMcpTx::decode)
+    .transpose()
+}
+
+/// Crash-durable MCP transaction ids, `(agent, session)` bindings and staged state (Model 20,
+/// `models/durable_tx_restart.qnt`; `proofs/SACE/DurableTxRestart.lean`).
+///
+/// `mcp_tx_seq` holds the ONE monotonic counter: [`Self::allocate_mcp_tx_id`] bumps it in an
+/// IMMEDIATE transaction before an id is handed out, so no id is ever issued twice, across any
+/// number of crashes (`invNoTxIdReuse`). `mcp_txs` rows are tombstoned (`state`), never deleted
+/// while live, so a closed or expired id keeps answering as such after a restart.
+impl SqliteStore {
+    /// Allocate the next MCP `tx_id` (starting at 1) from the durable counter. The counter is
+    /// committed before this returns; an id whose `begin_tx` then fails is simply never used.
+    pub fn allocate_mcp_tx_id(&self) -> Result<u64, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let stored: i64 = tx
+            .query_row("SELECT next_tx_id FROM mcp_tx_seq WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(backend)?;
+        // Defensive floor: never below an id some row already carries.
+        let max_row: Option<i64> = tx
+            .query_row("SELECT MAX(engine_tx_id) FROM mcp_txs", [], |r| r.get(0))
+            .map_err(backend)?;
+        let floor = max_row.map_or(1, |m| m.saturating_add(1));
+        let id = from_sql_int(stored.max(floor).max(1))?;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Backend("MCP tx id sequence exhausted".into()))?;
+        tx.execute(
+            "UPDATE mcp_tx_seq SET next_tx_id = ?1 WHERE id = 1",
+            params![to_sql_int(next)?],
+        )
+        .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        Ok(id)
+    }
+
+    /// The id [`Self::allocate_mcp_tx_id`] would hand out next (read-only).
+    pub fn peek_next_mcp_tx_id(&self) -> Result<u64, StoreError> {
+        let stored: i64 = self
+            .conn()
+            .query_row("SELECT next_tx_id FROM mcp_tx_seq WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .map_err(backend)?;
+        from_sql_int(stored)
+    }
+
+    /// Insert the binding row of a freshly issued id. `false` (nothing changed) when the id
+    /// already has a row: an id is bound to exactly one `(agent, session)` forever.
+    pub fn insert_mcp_tx(&self, row: &McpTxRow) -> Result<bool, StoreError> {
+        let inserted = self
+            .conn()
+            .execute(
+                &format!(
+                    "INSERT OR IGNORE INTO mcp_txs({MCP_TX_COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                ),
+                params![
+                    to_sql_int(row.engine_tx_id)?,
+                    row.agent_id,
+                    row.session_id,
+                    row.ref_name,
+                    row.base_snapshot_id,
+                    row.durable_tx_id,
+                    to_sql_int(row.lease_ms)?,
+                    row.state.as_str(),
+                    row.staged_tx,
+                    to_sql_int(row.staged_version)?,
+                    to_sql_int(row.created_at_ms)?,
+                    to_sql_int(row.updated_at_ms)?,
+                ],
+            )
+            .map_err(backend)?;
+        Ok(inserted == 1)
+    }
+
+    /// The binding row of `engine_tx_id` (any state).
+    pub fn get_mcp_tx(&self, engine_tx_id: u64) -> Result<Option<McpTxRow>, StoreError> {
+        select_mcp_tx(&self.conn(), engine_tx_id)
+    }
+
+    /// Replace the staged tx (and its base) of an OPEN row and bump `staged_version`. `false`
+    /// when the row is missing or no longer open (nothing is written then).
+    pub fn save_mcp_tx_staged(
+        &self,
+        engine_tx_id: u64,
+        base_snapshot_id: &str,
+        staged_tx: &[u8],
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE mcp_txs SET staged_tx = ?1, base_snapshot_id = ?2, \
+                 staged_version = staged_version + 1, updated_at_ms = ?3 \
+                 WHERE engine_tx_id = ?4 AND state = 'open'",
+                params![
+                    staged_tx,
+                    base_snapshot_id,
+                    to_sql_int(now_ms)?,
+                    to_sql_int(engine_tx_id)?
+                ],
+            )
+            .map_err(backend)?;
+        Ok(changed == 1)
+    }
+
+    /// `Open` -> `Committing` before a commit runs. `false` unless the row was open.
+    pub fn mark_mcp_tx_committing(
+        &self,
+        engine_tx_id: u64,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.move_mcp_tx(engine_tx_id, "open", McpTxState::Committing, now_ms)
+    }
+
+    /// `Committing` -> `Open` after a commit was refused (the tx stays open for a retry).
+    pub fn reopen_mcp_tx(&self, engine_tx_id: u64, now_ms: u64) -> Result<bool, StoreError> {
+        self.move_mcp_tx(engine_tx_id, "committing", McpTxState::Open, now_ms)
+    }
+
+    fn move_mcp_tx(
+        &self,
+        engine_tx_id: u64,
+        from: &str,
+        to: McpTxState,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE mcp_txs SET state = ?1, updated_at_ms = ?2 \
+                 WHERE engine_tx_id = ?3 AND state = ?4",
+                params![
+                    to.as_str(),
+                    to_sql_int(now_ms)?,
+                    to_sql_int(engine_tx_id)?,
+                    from
+                ],
+            )
+            .map_err(backend)?;
+        Ok(changed == 1)
+    }
+
+    /// Close an `Open` or `Committing` row (`Committed` / `Aborted` / `Expired`). Terminal
+    /// states are final: returns `false` (nothing changed) for a missing or closed row.
+    pub fn close_mcp_tx(
+        &self,
+        engine_tx_id: u64,
+        state: McpTxState,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        if matches!(state, McpTxState::Open | McpTxState::Committing) {
+            return Err(StoreError::Backend(
+                "close_mcp_tx needs a terminal state".into(),
+            ));
+        }
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE mcp_txs SET state = ?1, updated_at_ms = ?2 \
+                 WHERE engine_tx_id = ?3 AND state IN ('open', 'committing')",
+                params![
+                    state.as_str(),
+                    to_sql_int(now_ms)?,
+                    to_sql_int(engine_tx_id)?
+                ],
+            )
+            .map_err(backend)?;
+        Ok(changed == 1)
+    }
+
+    /// Every row in `state` (all rows when `None`), oldest id first.
+    pub fn list_mcp_txs(&self, state: Option<McpTxState>) -> Result<Vec<McpTxRow>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {MCP_TX_COLUMNS} FROM mcp_txs \
+                 WHERE ?1 IS NULL OR state = ?1 ORDER BY engine_tx_id"
+            ))
+            .map_err(backend)?;
+        let raw = stmt
+            .query_map(params![state.map(McpTxState::as_str)], RawMcpTx::from_row)
+            .map_err(backend)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(backend)?;
+        raw.into_iter().map(RawMcpTx::decode).collect()
+    }
+
+    /// Delete tombstones (non-open rows) last updated before `older_than_ms`. The counter is
+    /// untouched, so a pruned id is still never reissued. Returns the number removed.
+    pub fn prune_closed_mcp_txs(&self, older_than_ms: u64) -> Result<usize, StoreError> {
+        self.conn()
+            .execute(
+                "DELETE FROM mcp_txs WHERE state NOT IN ('open', 'committing') \
+                 AND updated_at_ms < ?1",
+                params![to_sql_int(older_than_ms)?],
+            )
+            .map_err(backend)
+    }
+}
+
+#[cfg(test)]
+mod mcp_tx_tests {
+    use super::{McpTxRow, McpTxState};
+    use crate::SqliteStore;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Unique on-disk `SQLite` file (plus `-wal` / `-shm`), removed on drop.
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!(
+                "sace-mcp-tx-{name}-{}-{seq}.db",
+                std::process::id()
+            )))
+        }
+
+        fn open(&self) -> SqliteStore {
+            SqliteStore::open(&self.0, 4).unwrap()
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = self.0.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(PathBuf::from(p));
+            }
+        }
+    }
+
+    fn row(id: u64, session: &str) -> McpTxRow {
+        McpTxRow {
+            engine_tx_id: id,
+            agent_id: "agent".into(),
+            session_id: session.into(),
+            ref_name: "main".into(),
+            base_snapshot_id: "snap-0".into(),
+            durable_tx_id: format!("tx_{id}"),
+            lease_ms: 1_000,
+            state: McpTxState::Open,
+            staged_tx: b"{}".to_vec(),
+            staged_version: 0,
+            created_at_ms: 10,
+            updated_at_ms: 10,
+        }
+    }
+
+    #[test]
+    fn tx_id_sequence_starts_at_one_and_never_resets_across_reopen() {
+        let db = TempDb::new("seq");
+        let mut issued = Vec::new();
+        for _crash in 0..4 {
+            // Every reopen is a "restart": the counter must keep climbing (`tx 25` incident).
+            let store = db.open();
+            assert_eq!(
+                store.peek_next_mcp_tx_id().unwrap(),
+                issued.len() as u64 + 1
+            );
+            for _ in 0..3 {
+                issued.push(store.allocate_mcp_tx_id().unwrap());
+            }
+        }
+        let expected: Vec<u64> = (1..=12).collect();
+        assert_eq!(issued, expected, "ids are 1, 2, 3, ... with no reuse");
+    }
+
+    #[test]
+    fn allocation_never_falls_below_an_existing_row() {
+        let db = TempDb::new("floor");
+        let store = db.open();
+        // A row written by an older build that never bumped the counter.
+        assert!(store.insert_mcp_tx(&row(41, "s1")).unwrap());
+        assert_eq!(store.allocate_mcp_tx_id().unwrap(), 42);
+        assert_eq!(store.allocate_mcp_tx_id().unwrap(), 43);
+    }
+
+    #[test]
+    fn binding_rows_survive_reopen_and_close_exactly_once() {
+        let db = TempDb::new("rows");
+        {
+            let store = db.open();
+            let id = store.allocate_mcp_tx_id().unwrap();
+            assert!(store.insert_mcp_tx(&row(id, "s1")).unwrap());
+            assert!(
+                !store.insert_mcp_tx(&row(id, "s2")).unwrap(),
+                "an id is bound to exactly one session"
+            );
+            assert!(
+                store
+                    .save_mcp_tx_staged(id, "snap-1", b"{\"staged\":1}", 20)
+                    .unwrap()
+            );
+        }
+        let store = db.open();
+        let got = store.get_mcp_tx(1).unwrap().unwrap();
+        assert_eq!(got.session_id, "s1");
+        assert_eq!(got.base_snapshot_id, "snap-1");
+        assert_eq!(got.staged_tx, b"{\"staged\":1}".to_vec());
+        assert_eq!(got.staged_version, 1);
+        assert_eq!(store.list_mcp_txs(Some(McpTxState::Open)).unwrap().len(), 1);
+
+        assert!(store.close_mcp_tx(1, McpTxState::Committed, 30).unwrap());
+        assert!(
+            !store.close_mcp_tx(1, McpTxState::Expired, 31).unwrap(),
+            "terminal states are final"
+        );
+        assert!(
+            !store.save_mcp_tx_staged(1, "snap-2", b"late", 32).unwrap(),
+            "a closed tx never takes staged writes"
+        );
+        assert!(store.close_mcp_tx(1, McpTxState::Open, 33).is_err());
+        assert_eq!(
+            store.get_mcp_tx(1).unwrap().unwrap().state,
+            McpTxState::Committed
+        );
+        assert!(
+            store
+                .list_mcp_txs(Some(McpTxState::Open))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Pruning drops the tombstone but never rewinds the counter.
+        assert_eq!(store.prune_closed_mcp_txs(31).unwrap(), 1);
+        assert!(store.get_mcp_tx(1).unwrap().is_none());
+        assert_eq!(store.allocate_mcp_tx_id().unwrap(), 2);
     }
 }

@@ -1448,11 +1448,15 @@ async fn mcp_tx_durable_lease_heartbeats_expires_with_410_then_reaper_cleans_bot
         pins_before,
         "no pin leaks"
     );
-    // The dead tx is no longer owned by the session.
-    let (after, _) = mcp
+    // The reaped tx stays durably bound to its session as `Expired` (issue #99, Model 20): its
+    // owner keeps getting `410 Gone` (exactly as before the reap and after a restart), never a
+    // re-open, and HEAD does not move.
+    let (after, rpc) = mcp
         .call_raw("commit", &json!({ "tx_id": tx_id }), None)
         .await;
-    assert_eq!(after.status, StatusCode::FORBIDDEN, "{}", after.text());
+    assert_eq!(after.status, StatusCode::GONE, "{}", after.text());
+    assert_eq!(rpc["error"]["code"], json!(-32010), "{rpc}");
+    assert_eq!(head_commit(&mcp).await, head_before);
     let scrape = server.client.get("/metrics", None).await.text();
     assert_eq!(sample(&scrape, "sace_leases_reaped_total"), 1, "{scrape}");
     assert_eq!(sample(&scrape, "sace_active_txs"), 0, "{scrape}");

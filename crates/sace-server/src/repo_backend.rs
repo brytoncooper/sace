@@ -3,7 +3,11 @@
 //!
 //! Transaction-id model: MCP `begin_tx` returns the commit engine's `u64` tx id (owned by the MCP
 //! session that opened it and authored by its Bearer agent); `GET /v1/repos/{repo}/tx/{tx_id}/delta`
-//! addresses that same id.
+//! addresses that same id. The id is allocated from the repo's crash-durable `SQLite` sequence
+//! (`mcp_tx_seq`, never reset) and bound to its `(agent_id, session_id)` in `mcp_txs` together with
+//! its staged state, which is persisted before every acknowledged staging call; a restarted (or
+//! reopened) handle re-opens every live tx under its own id (Model 20,
+//! `models/durable_tx_restart.qnt`).
 //!
 //! Durable leases: every MCP tx is ALSO a leased row of the repo's [`DurableTxStore`]
 //! (`active_txs`, `tx_<hex>` id) linked to the engine tx id ([`LeaseLink`]). Every later tool
@@ -29,13 +33,17 @@ use crate::compiler_pool::{
     CommitOutcome, CompilerPool, CompilerPoolError, Phase2Path, RepoCommitter, SharedStore,
 };
 use crate::delta::{self, DeltaBackend, DeltaBundle, DeltaError};
-use crate::mcp_http::{McpBackend, rpc_code, rpc_error, tool_response};
+use crate::mcp_http::{
+    IdempotencyClaim, IdempotencyLog, McpBackend, TxBinding, TxBindingState, rpc_code, rpc_error,
+    tool_response,
+};
 use crate::registry::{RegistryError, RepoEntry, RepoHandle};
 use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
 use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
 use sace_mcp::test_runner::RunTestsCall;
 use sace_mcp::{McpServer, SharedDepCache, ToolResponse};
 use sace_store_sqlite::SqliteStore;
+use sace_store_sqlite::durable_tx::{McpTxRow, McpTxState};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1109,15 +1117,20 @@ impl RepoHandle {
             Err(TxStoreError::LeaseExpired {
                 lease_expires_at_ms,
                 ..
-            }) => Err(lease_expired_error(
-                id.clone(),
-                tx_id,
-                &link,
-                Some(lease_expires_at_ms),
-            )),
+            }) => {
+                // Durable tombstone: the tx answers 410 even after a restart.
+                self.close_binding(tx_id, McpTxState::Expired);
+                Err(lease_expired_error(
+                    id.clone(),
+                    tx_id,
+                    &link,
+                    Some(lease_expires_at_ms),
+                ))
+            }
             // Reaped, or aborted over REST: the tx is gone even if the reaper has not yet
             // torn down the engine side.
             Err(TxStoreError::NotFound(_)) => {
+                self.close_binding(tx_id, McpTxState::Expired);
                 Err(lease_expired_error(id.clone(), tx_id, &link, None))
             }
             Err(e) => Err(rpc_error(
@@ -1143,13 +1156,36 @@ impl RepoHandle {
                 }
             },
         };
-        let reply = self.raw_jsonrpc(session_key, msg)?;
+        // Model 20 `invNoTxIdReuse`: the id comes from the repo's crash-durable SQLite sequence
+        // (never reset by a restart) and the engine opens exactly that id.
+        let reserved = match self.tx_store().store().allocate_mcp_tx_id() {
+            Ok(id) => id,
+            Err(e) => {
+                return Some(rpc_error(
+                    call.id.clone(),
+                    rpc_code::INTERNAL_ERROR,
+                    format!("could not allocate a durable tx id: {e}"),
+                ));
+            }
+        };
+        let counted = self
+            .mcp()
+            .begin_with_id(self.adapter().as_ref(), session_key, msg, reserved);
+        let reply = self.apply_counts(counted)?;
         let Some(tx_id) = tool_response(&reply)
             .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
             .and_then(|r| r.get("result")?.get("tx_id")?.as_u64())
         else {
             return Some(reply);
         };
+        if tx_id != reserved {
+            let _closed = self.engine_abort(session_key, tx_id);
+            return Some(rpc_error(
+                call.id.clone(),
+                rpc_code::INTERNAL_ERROR,
+                format!("engine opened tx {tx_id} instead of durable id {reserved}"),
+            ));
+        }
         let Some(tx) = self.mcp().tx_snapshot(tx_id) else {
             return Some(reply);
         };
@@ -1178,6 +1214,16 @@ impl RepoHandle {
                 "target_ref": tx.target_ref,
             }),
         );
+        // Bind the id to (agent, session) with its staged state BEFORE acknowledging it.
+        if let Err(e) = self.bind_mcp_tx(&tx, session_key, &meta.tx_id, lease_ms) {
+            let _closed = self.engine_abort(session_key, tx_id);
+            let _released = tx_store.abort_tx(&meta.tx_id, &tx.agent_id);
+            return Some(rpc_error(
+                call.id.clone(),
+                rpc_code::INTERNAL_ERROR,
+                format!("could not persist tx {tx_id}: {e}"),
+            ));
+        }
         self.mcp().link_lease(
             tx_id,
             LeaseLink {
@@ -1229,6 +1275,9 @@ impl RepoHandle {
                 ),
             }
         }
+        if reply.as_ref().is_some_and(tool_ok) {
+            self.close_binding(tx_id, McpTxState::Aborted);
+        }
         reply
     }
 
@@ -1248,6 +1297,22 @@ impl RepoHandle {
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
+        // Durable commit intent: a crash from here on leaves the tx `Committing`, which recovery
+        // never re-opens (the commit may have landed): at most one commit per tx.
+        let marked = match self
+            .tx_store()
+            .store()
+            .mark_mcp_tx_committing(tx_id, self.durable_now_ms())
+        {
+            Ok(marked) => marked,
+            Err(e) => {
+                return Some(rpc_error(
+                    call.id.clone(),
+                    rpc_code::INTERNAL_ERROR,
+                    format!("could not record the commit intent of tx {tx_id}: {e}"),
+                ));
+            }
+        };
         let mcp = self.mcp();
         let runtime = tokio::runtime::Handle::try_current()
             .ok()
@@ -1269,6 +1334,20 @@ impl RepoHandle {
             };
             self.apply_counts(counted)
         };
+        if reply.as_ref().is_some_and(tool_ok) {
+            self.close_binding(tx_id, McpTxState::Committed);
+        } else if marked
+            && let Err(e) = self
+                .tx_store()
+                .store()
+                .reopen_mcp_tx(tx_id, self.durable_now_ms())
+        {
+            eprintln!(
+                "sace-server: repo `{}`: re-opening the durable binding of tx {tx_id} after a \
+                 refused commit failed: {e}",
+                self.repo_id()
+            );
+        }
         if reply.as_ref().is_some_and(tool_ok)
             && let Some(link) = self.mcp().unlink_lease(tx_id)
         {
@@ -1421,6 +1500,7 @@ impl RepoHandle {
             ) {
                 let reply = self.apply_counts(counted);
                 self.mcp().unlink_lease(tx_id);
+                self.close_binding(tx_id, McpTxState::Expired);
                 if reply.as_ref().is_some_and(tool_ok) {
                     tick.mcp_txs_aborted += 1;
                 }
@@ -1513,10 +1593,18 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx_id: u64,
     ) -> Option<Value> {
-        match self
-            .mcp()
-            .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
-        {
+        let adapter = self.adapter().as_ref();
+        let ran = if TX_READ_TOOLS.contains(&call.tool) {
+            self.mcp()
+                .handle_tx_jsonrpc(adapter, session_key, msg, tx_id)
+        } else {
+            // A call that may stage: its result is persisted before it is acknowledged.
+            self.mcp()
+                .handle_tx_jsonrpc_durable(adapter, session_key, msg, tx_id, &|tx| {
+                    self.persist_staged(tx)
+                })
+        };
+        match ran {
             Ok(counted) => self.apply_counts(counted),
             Err(TxBusy) => Some(tx_busy_error(call.id.clone(), tx_id)),
         }
@@ -1618,6 +1706,31 @@ impl RepoHandle {
         // even while every compiler worker sits in a slow `validate_scoped`.
         let (mut response, reads, staged) =
             self.run_on_tx_copy(self.fast_adapter().as_ref(), call.tool, &args, tx);
+        // Persist BEFORE landing, while the tx is still marked mutating (no other staging call
+        // or commit can interleave): an acknowledged stage is always durable.
+        if response.ok
+            && let Some(copy) = &staged
+            && let Err(e) = self.persist_staged(copy)
+        {
+            drop(guard);
+            let refused = ToolResponse {
+                ok: false,
+                warnings: sace_engine::WarningDelivery::default(),
+                result: json!({
+                    "error": format!(
+                        "tx {tx_id}: the staged change could not be persisted, so it was not \
+                         applied: {e}"
+                    ),
+                }),
+            };
+            return Some(self.reply_with_session_warnings(
+                session_key,
+                call,
+                &args,
+                refused,
+                &reads,
+            ));
+        }
         if let Err(gone) = guard.land(staged) {
             response = ToolResponse {
                 ok: false,
@@ -1727,6 +1840,72 @@ impl McpBackend for RepoHandle {
             }
             _ => self.raw_jsonrpc(session_key, msg),
         }
+    }
+
+    fn tx_binding(&self, tx_id: u64) -> Option<TxBinding> {
+        let row = self.mcp_tx_binding(tx_id)?;
+        let state = match row.state {
+            McpTxState::Open | McpTxState::Committing => TxBindingState::Open,
+            McpTxState::Committed | McpTxState::Aborted => TxBindingState::Closed,
+            McpTxState::Expired => TxBindingState::Expired,
+        };
+        Some(TxBinding {
+            agent_id: row.agent_id,
+            session_id: row.session_id,
+            state,
+        })
+    }
+
+    fn session_txs(&self, session_id: &str) -> Vec<u64> {
+        self.mcp_session_txs(session_id)
+    }
+
+    fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
+        Some(self)
+    }
+}
+
+/// MCP `Idempotency-Key`s in the repo DB's `idempotency_keys` (Model 20 `idemLog`): a reply
+/// recorded before a crash replays after it, and a reservation left pending by a crash keeps
+/// answering "in flight" (never re-executed) until the retention prune.
+impl IdempotencyLog for RepoHandle {
+    fn claim(&self, agent_id: &str, key: &str, fingerprint: &str) -> IdempotencyClaim {
+        let now = self.tx_store().now_ms();
+        match self
+            .tx_store()
+            .store()
+            .reserve_idempotency(agent_id, key, fingerprint, now)
+        {
+            Ok(None) => IdempotencyClaim::Fresh,
+            Ok(Some(record)) if record.request_hash != fingerprint => IdempotencyClaim::Mismatch,
+            Ok(Some(record)) if record.is_pending() => IdempotencyClaim::InFlight,
+            Ok(Some(record)) => match serde_json::from_str(&record.response_json) {
+                Ok(reply) => IdempotencyClaim::Replay(reply),
+                Err(e) => IdempotencyClaim::Unavailable(format!("stored reply unreadable: {e}")),
+            },
+            Err(e) => IdempotencyClaim::Unavailable(e.to_string()),
+        }
+    }
+
+    fn finish(&self, agent_id: &str, key: &str, fingerprint: &str, reply: &Value) {
+        if let Err(e) =
+            self.tx_store()
+                .store_idempotency(agent_id, key, fingerprint, 200, &reply.to_string())
+        {
+            // The reservation stays pending: retries answer "in flight", never re-execute.
+            eprintln!(
+                "sace-server: repo `{}`: recording an idempotent reply failed: {e}",
+                self.repo_id()
+            );
+        }
+    }
+
+    fn abandon(&self, agent_id: &str, key: &str, fingerprint: &str) {
+        // Best effort: a leaked reservation only answers "in flight" until the prune.
+        let _ = self
+            .tx_store()
+            .store()
+            .release_idempotency(agent_id, key, fingerprint);
     }
 }
 
@@ -2446,6 +2625,226 @@ impl RepoHandle {
                 json!({ "error": msg }),
             ),
         }
+    }
+}
+
+/// Durable `(agent, session)` bindings, persist-before-ack staging and crash hydration of MCP
+/// txs (Model 20, `models/durable_tx_restart.qnt`; `proofs/SACE/DurableTxRestart.lean`). Every
+/// issued `tx_id` has one `mcp_txs` row: its owner `(agent_id, session_id)`, its leased
+/// `active_txs` row and the serialized staged tx, written BEFORE the corresponding call is
+/// acknowledged and tombstoned (never deleted while live) on commit / abort / expiry.
+impl RepoHandle {
+    fn durable_now_ms(&self) -> u64 {
+        self.mcp().clock.now_ms()
+    }
+
+    /// Persist `tx` (serialized staged state and base) into its OPEN `mcp_txs` row. A tx with no
+    /// open row (unbound, or closed meanwhile: its lease check refuses it) has nothing to persist.
+    fn persist_staged(&self, tx: &TxHandle) -> Result<(), String> {
+        let bytes = serde_json::to_vec(tx).map_err(|e| e.to_string())?;
+        self.tx_store()
+            .store()
+            .save_mcp_tx_staged(
+                tx.tx_id,
+                &tx.base_snapshot_id,
+                &bytes,
+                self.durable_now_ms(),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Bind freshly opened `tx` to `(agent, session_key)` with its (empty) staged state.
+    fn bind_mcp_tx(
+        &self,
+        tx: &TxHandle,
+        session_key: &str,
+        durable_tx_id: &str,
+        lease_ms: u64,
+    ) -> Result<(), String> {
+        let now = self.durable_now_ms();
+        let row = McpTxRow {
+            engine_tx_id: tx.tx_id,
+            agent_id: tx.agent_id.clone(),
+            session_id: session_key.to_string(),
+            ref_name: tx.target_ref.clone(),
+            base_snapshot_id: tx.base_snapshot_id.clone(),
+            durable_tx_id: durable_tx_id.to_string(),
+            lease_ms,
+            state: McpTxState::Open,
+            staged_tx: serde_json::to_vec(tx).map_err(|e| e.to_string())?,
+            staged_version: 0,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        match self.tx_store().store().insert_mcp_tx(&row) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("tx id {} is already bound", tx.tx_id)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Tombstone `tx_id`'s binding (best effort: logged on failure).
+    fn close_binding(&self, tx_id: u64, state: McpTxState) {
+        if let Err(e) = self
+            .tx_store()
+            .store()
+            .close_mcp_tx(tx_id, state, self.durable_now_ms())
+        {
+            eprintln!(
+                "sace-server: repo `{}`: closing the durable binding of tx {tx_id} failed: {e}",
+                self.repo_id()
+            );
+        }
+    }
+
+    /// The durable binding of MCP tx `tx_id` (any state).
+    pub fn mcp_tx_binding(&self, tx_id: u64) -> Option<McpTxRow> {
+        self.tx_store().store().get_mcp_tx(tx_id).ok().flatten()
+    }
+
+    /// Open MCP txs durably bound to `session_id`.
+    pub fn mcp_session_txs(&self, session_id: &str) -> Vec<u64> {
+        self.tx_store()
+            .store()
+            .list_mcp_txs(Some(McpTxState::Open))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.session_id == session_id)
+            .map(|row| row.engine_tx_id)
+            .collect()
+    }
+
+    /// Crash recovery (a server restart, or an LRU reopen of this handle): re-open every OPEN
+    /// durable MCP tx in the fresh runtime under its own id, with exactly its last acknowledged
+    /// staged state, its lease link and its base pinned. A tx whose lease is dead (or whose row is
+    /// unreadable) is tombstoned `Expired` (every later call answers `410`); a tx that crashed
+    /// mid-commit is too, since its commit may have landed (at most one commit per tx). Returns
+    /// how many txs were re-opened.
+    pub(crate) fn hydrate_mcp_txs(&self) -> Result<usize, TxStoreError> {
+        let store = self.tx_store().store();
+        let now = self.durable_now_ms();
+        for row in store.list_mcp_txs(Some(McpTxState::Committing))? {
+            store.close_mcp_tx(row.engine_tx_id, McpTxState::Expired, now)?;
+            eprintln!(
+                "sace-server: repo `{}`: tx {} crashed mid-commit; its outcome is unknown, so it \
+                 is expired instead of re-opened",
+                self.repo_id(),
+                row.engine_tx_id
+            );
+        }
+        let mut hydrated = 0;
+        for row in store.list_mcp_txs(Some(McpTxState::Open))? {
+            let tx_id = row.engine_tx_id;
+            if self.mcp().tx_snapshot(tx_id).is_some() {
+                continue;
+            }
+            let lease = store
+                .get_active_tx(&row.durable_tx_id)?
+                .filter(|lease| lease.lease_expires_at_ms > now);
+            let Some(lease) = lease else {
+                store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
+                continue;
+            };
+            let reopened = serde_json::from_slice::<TxHandle>(&row.staged_tx)
+                .map_err(|e| e.to_string())
+                .and_then(|tx| {
+                    if tx.tx_id == tx_id && tx.agent_id == row.agent_id {
+                        self.mcp().hydrate_tx(tx)
+                    } else {
+                        Err("stored tx does not match its binding".to_string())
+                    }
+                });
+            if let Err(e) = reopened {
+                eprintln!(
+                    "sace-server: repo `{}`: could not re-open tx {tx_id} ({e}); expiring it",
+                    self.repo_id()
+                );
+                store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
+                continue;
+            }
+            self.mcp().link_lease(
+                tx_id,
+                LeaseLink {
+                    durable_tx_id: row.durable_tx_id.clone(),
+                    agent_id: row.agent_id.clone(),
+                    lease_ms: row.lease_ms,
+                },
+                lease.lease_expires_at_ms,
+            );
+            self.tx_opened();
+            hydrated += 1;
+        }
+        Ok(hydrated)
+    }
+}
+
+/// Crash-durable MCP transactions (Model 20, `models/durable_tx_restart.qnt`): explicit-id
+/// `begin_tx`, persist-before-ack staging and crash hydration, each inside ONE critical section
+/// of the runtime lock.
+impl McpRuntime {
+    /// Run a `begin_tx` message so the engine opens exactly `tx_id` (allocated from the repo's
+    /// crash-durable sequence): reserve and begin under one hold of the server lock.
+    fn begin_with_id(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+        tx_id: u64,
+    ) -> Counted {
+        let mut inner = self.lock();
+        inner.server.reserve_next_tx_id(tx_id);
+        self.run_locked(&mut inner, adapter, session_key, msg)
+    }
+
+    /// [`Self::handle_tx_jsonrpc`] that, when the call succeeds and `tx_id` is still open,
+    /// persists the resulting staged tx with `persist` BEFORE the lock is released, i.e. before
+    /// the reply is acknowledged (`invAckedStageDurable`). A failed persist restores the tx as it
+    /// was and turns the reply into an error: nothing unpersisted is ever acknowledged.
+    fn handle_tx_jsonrpc_durable(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+        tx_id: u64,
+        persist: &dyn Fn(&TxHandle) -> Result<(), String>,
+    ) -> Result<Counted, TxBusy> {
+        let mut inner = self.lock();
+        if inner.committing.contains(&tx_id) || inner.mutating.contains(&tx_id) {
+            return Err(TxBusy);
+        }
+        let checkpoint = inner.server.commit_engine().active_tx(tx_id).cloned();
+        let (reply, before, after) = self.run_locked(&mut inner, adapter, session_key, msg);
+        if !reply.as_ref().is_some_and(tool_ok) {
+            return Ok((reply, before, after));
+        }
+        let Some(staged) = inner.server.commit_engine().active_tx(tx_id).cloned() else {
+            return Ok((reply, before, after));
+        };
+        if let Err(e) = persist(&staged) {
+            if let Some(checkpoint) = checkpoint {
+                // Best effort: a rebase moved the base, so its checkpoint cannot be restored.
+                let _restored = inner.server.restore_detached_tx(checkpoint);
+            }
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let refusal = rpc_error(
+                id,
+                rpc_code::INTERNAL_ERROR,
+                format!(
+                    "tx {tx_id}: the staged change could not be persisted, so it was not applied: {e}"
+                ),
+            );
+            return Ok((Some(refusal), before, after));
+        }
+        Ok((reply, before, after))
+    }
+
+    /// Re-open a durable copy of an open tx under its own id after a restart (its base
+    /// snapshot is pinned first; an id already open is refused).
+    fn hydrate_tx(&self, tx: TxHandle) -> Result<u64, String> {
+        let mut inner = self.lock();
+        let mut store = self.store_lock();
+        inner.server.hydrate_tx(&mut *store, tx)
     }
 }
 

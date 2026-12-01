@@ -6,6 +6,7 @@ pub mod delta;
 pub mod events;
 pub mod git_client;
 pub mod hot_swap;
+pub mod in_process;
 pub mod mcp_http;
 pub mod metrics;
 pub mod promote;
@@ -13,6 +14,7 @@ pub mod proxy;
 pub mod registry;
 pub mod reload;
 pub mod rest;
+pub mod session_token;
 pub mod tls;
 pub mod tx_store;
 
@@ -119,11 +121,16 @@ pub struct AppState {
     pub clock: Arc<dyn sace_engine::Clock>,
     /// Status of `POST /v1/repos` initial imports (`GET /v1/repos/{repo}/import-status`).
     pub imports: Arc<repo_backend::ImportTracker>,
+    /// Signs and verifies the stateless `Mcp-Session-Id`s ([`session_token`]). Ephemeral unless
+    /// [`AppState::with_session_key_dir`] loaded the persisted `{data_dir}/session.key`, which is
+    /// what lets MCP sessions survive a server restart.
+    pub session_signer: session_token::SessionSigner,
 }
 
 impl AppState {
     /// Wire the shared state: the event hub and clock are taken FROM the registry, so the HTTP
-    /// layers and every [`registry::RepoHandle`] can never publish into divergent hubs.
+    /// layers and every [`registry::RepoHandle`] can never publish into divergent hubs. MCP
+    /// session ids are signed with an ephemeral key until [`Self::with_session_key_dir`].
     pub fn new(
         config: ServerConfig,
         auth: Arc<auth::TokenStore>,
@@ -140,7 +147,19 @@ impl AppState {
             auth,
             registry,
             metrics,
+            session_signer: session_token::SessionSigner::ephemeral(),
         }
+    }
+
+    /// Sign MCP session ids with the secret persisted in `{dir}/session.key` (created once,
+    /// owner-only), so every session survives a server restart. A corrupt key file is an
+    /// error: it is never regenerated behind the operator's back.
+    pub fn with_session_key_dir(
+        mut self,
+        dir: &std::path::Path,
+    ) -> Result<Self, session_token::SessionKeyError> {
+        self.session_signer = session_token::SessionSigner::load_or_create(dir)?;
+        Ok(self)
     }
 
     /// Admin reload: force re-read `tokens.json` (when the token store is file-backed) and
@@ -209,7 +228,7 @@ pub fn build_router(state: AppState) -> Router {
     };
     Router::new()
         .merge(rest::routes())
-        .merge(mcp_http::routes())
+        .merge(mcp_http::routes_with(state.session_signer.clone()))
         .merge(delta::routes())
         .merge(delta::routes_with::<AppState>(delta_backend))
         .merge(events::routes())

@@ -104,7 +104,10 @@ pub struct RebaseReport {
 /// Handle-only open transaction (`proofs/SACE/Memory.lean` `ram_strictly_bounded`):
 /// Stores ONLY `base_snapshot_id` (hash) + staged `writes` (O(k) RAM — NEVER clones the
 /// full repository `Snapshot` per open transaction!).
-#[derive(Debug, Clone)]
+///
+/// Serializable so a host can persist every acknowledged staged state and re-open the tx after a
+/// crash ([`CommitEngine::hydrate_tx`]; Model 20 `invAckedStageDurable`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxHandle {
     pub tx_id: TxId,
     pub agent_id: AgentId,
@@ -1187,6 +1190,10 @@ impl CommitEngine {
         let target_ref = target_ref.into();
         let base_commit_id = store.get_ref(&target_ref)?;
         let commit = store.get_commit(&base_commit_id)?;
+        // Never hand out an id that is still open (e.g. a hydrated tx or a host-reserved id).
+        while self.txs.contains_key(&self.next_tx_id) {
+            self.next_tx_id += 1;
+        }
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
 
@@ -3365,5 +3372,76 @@ fn merged_rank(old: u64, staged: u64, head: u64) -> u64 {
         head
     } else {
         staged.max(head)
+    }
+}
+
+/// Host-supplied transaction ids and crash recovery (Model 25, `models/durable_tx_restart.qnt`,
+/// `proofs/SACE/DurableTxRestart.lean`): a host that keeps its own crash-durable, monotonic
+/// `tx_id` sequence and a durable copy of every open tx makes this engine issue exactly those ids
+/// ([`Self::begin_tx_with_id`]) and re-open its txs after a restart ([`Self::hydrate_tx`]). An
+/// id that is still open is never handed out twice.
+impl CommitEngine {
+    /// The id the next [`Self::begin_tx`] tries first (ids still open are skipped).
+    pub fn next_tx_id(&self) -> TxId {
+        self.next_tx_id
+    }
+
+    /// Make the next [`Self::begin_tx`] try exactly `tx_id` first (e.g. an id a host allocated
+    /// from its crash-durable sequence and is about to hand to a tool-level `begin_tx`). An id
+    /// that is still open is still skipped, so the caller must compare the id it got.
+    pub fn reserve_next_tx_id(&mut self, tx_id: TxId) {
+        self.next_tx_id = tx_id;
+    }
+
+    /// [`Self::begin_tx`] under the explicitly supplied `tx_id` (e.g. allocated from a host's
+    /// crash-durable sequence). Refused, with nothing changed, when `tx_id` is still open. On
+    /// success the internal counter ends past both its old value and `tx_id`.
+    pub fn begin_tx_with_id(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        tx_id: TxId,
+        agent_id: impl Into<AgentId>,
+        target_ref: impl Into<RefName>,
+    ) -> Result<TxId, CommitError> {
+        if self.txs.contains_key(&tx_id) {
+            return Err(Self::id_in_use(tx_id));
+        }
+        let saved = self.next_tx_id;
+        self.next_tx_id = tx_id;
+        match self.begin_tx(store, agent_id, target_ref) {
+            Ok(id) => {
+                self.next_tx_id = saved.max(id.saturating_add(1));
+                Ok(id)
+            }
+            Err(e) => {
+                self.next_tx_id = saved;
+                Err(e)
+            }
+        }
+    }
+
+    /// Re-open `tx` under its own `tx_id` (a durable copy written while it was open, read back
+    /// after a crash): its base snapshot is pinned BEFORE the tx becomes visible (GC safety, as
+    /// in [`Self::begin_tx`]), an id that is already open is refused, and the counter moves past
+    /// the id so no later [`Self::begin_tx`] can reuse it.
+    pub fn hydrate_tx(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        tx: TxHandle,
+    ) -> Result<TxId, CommitError> {
+        let tx_id = tx.tx_id;
+        if self.txs.contains_key(&tx_id) {
+            return Err(Self::id_in_use(tx_id));
+        }
+        store.pin_snapshot(&self.pin_key(tx_id), tx.base_snapshot_id.clone())?;
+        self.next_tx_id = self.next_tx_id.max(tx_id.saturating_add(1));
+        self.txs.insert(tx_id, tx);
+        Ok(tx_id)
+    }
+
+    fn id_in_use(tx_id: TxId) -> CommitError {
+        CommitError::Store(StoreError::Backend(format!(
+            "transaction id {tx_id} is already open"
+        )))
     }
 }

@@ -15,6 +15,11 @@
 //!   default `serve --tool-profile` / `SACE_TOOL_PROFILE`, else `full`); it never changes what
 //!   `tools/call` accepts.
 //!
+//! Sessions are stateless ([`crate::session_token`]): an `Mcp-Session-Id` is an HMAC-SHA256-signed
+//! `(repo, agent, nonce)` token, and the session table is only a RAM cache. A token missing from
+//! it (server restart, cache eviction) is verified and rehydrated transparently, never answered
+//! with `SESSION_NOT_FOUND`; tampered, foreign-key, wrong-agent and wrong-repo tokens are refused.
+//!
 //! Identity is never taken from the client: `begin_tx` is always authored by the Bearer-token
 //! agent, and every `tx_id`-scoped tool is refused unless that agent opened the tx over this
 //! transport. `Idempotency-Key` makes `tools/call` retries exactly-once per (repo, agent, key).
@@ -22,6 +27,7 @@
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
 use crate::events::{BusMessage, RepoEvent};
+use crate::session_token::SessionSigner;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -34,9 +40,8 @@ use sace_mcp::ToolProfile;
 use sace_mcp::tool_profiles::ParseToolProfileError;
 use sace_model::sha256_hex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
-use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -46,6 +51,11 @@ use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 /// Mount MCP Streamable HTTP routes (`POST`/`GET`/`DELETE /v1/repos/{repo}/mcp`).
 pub fn routes() -> Router<AppState> {
     router::<AppState>()
+}
+
+/// [`routes`] with session ids signed by `signer` (the server's persisted `session.key`).
+pub fn routes_with(signer: SessionSigner) -> Router<AppState> {
+    router_with_table::<AppState>(Arc::new(SessionTable::with_signer(signer)))
 }
 
 /// Newest MCP protocol revision this transport speaks (Streamable HTTP).
@@ -86,6 +96,9 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 /// Open-transaction ownership records kept (the oldest tx ids are forgotten beyond this).
 const MAX_TX_OWNERS: usize = 65_536;
 
+/// Sessions `DELETE`d in this process remembered as tombstones (oldest forgotten first).
+const MAX_TERMINATED: usize = 65_536;
+
 /// Per-session buffered notifications before a slow `GET` stream starts dropping (lagging).
 const NOTIFY_BUFFER: usize = 256;
 
@@ -125,6 +138,54 @@ fn status_for_backend_code(code: i64) -> Option<StatusCode> {
 pub trait McpBackend: Send + Sync {
     /// Handle one message for warning-cursor session `session_key`; `None` for notifications.
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value>;
+
+    /// The durable `(agent, session)` binding of MCP tx `tx_id` (Model 20 `durableTxs` row),
+    /// consulted when the transport's RAM ownership cache misses (e.g. after a restart).
+    /// Default: the backend keeps none, so only RAM ownership applies.
+    fn tx_binding(&self, _tx_id: u64) -> Option<TxBinding> {
+        None
+    }
+
+    /// Open txs durably bound to `session_id` (aborted when the session is deleted).
+    fn session_txs(&self, _session_id: &str) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// The backend's crash-durable `Idempotency-Key` log. Default: none, so the transport keeps
+    /// keys in RAM (a retry after a restart re-executes).
+    fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
+        None
+    }
+}
+
+/// A crash-durable `Idempotency-Key` log (Model 20 `idemLog`): a recorded reply survives a
+/// server restart, so a retried `commit` is answered from it instead of executing twice.
+pub trait IdempotencyLog: Send + Sync {
+    /// Claim `key` of `agent_id` for a request with `fingerprint`.
+    fn claim(&self, agent_id: &str, key: &str, fingerprint: &str) -> IdempotencyClaim;
+    /// Record the final reply of a claimed key.
+    fn finish(&self, agent_id: &str, key: &str, fingerprint: &str, reply: &Value);
+    /// Drop a claim whose request produced no reply (so a retry executes).
+    fn abandon(&self, agent_id: &str, key: &str, fingerprint: &str);
+}
+
+/// Lifecycle of a durably bound MCP tx, as the transport needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxBindingState {
+    /// Open (or mid-commit): calls of its owner proceed to the backend.
+    Open,
+    /// Committed or aborted: no longer an open transaction (403).
+    Closed,
+    /// Its lease lapsed: `410 Gone`, also after a restart.
+    Expired,
+}
+
+/// Durable owner and state of one MCP tx, as the backend persisted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxBinding {
+    pub agent_id: String,
+    pub session_id: String,
+    pub state: TxBindingState,
 }
 
 /// What the transport needs from the server: Bearer-token verification and repo lookup.
@@ -310,15 +371,18 @@ enum IdempotencyEntry {
 
 /// Outcome of claiming an `Idempotency-Key` for a new request.
 #[derive(Debug)]
-enum IdempotencyClaim {
-    /// First use: execute, then [`SessionTable::finish_idempotent`].
+pub enum IdempotencyClaim {
+    /// First use: execute, then record the reply.
     Fresh,
     /// Already executed with the same request: replay this reply.
     Replay(Value),
-    /// The same key is executing right now.
+    /// The same key is executing right now (or its execution was cut short by a crash and is
+    /// held until the record's retention lapses: never re-executed).
     InFlight,
     /// The key was used for a different request.
     Mismatch,
+    /// The durable log could not be read or written (the request is not executed).
+    Unavailable(String),
 }
 
 /// Why a presented `Mcp-Session-Id` was refused.
@@ -336,19 +400,23 @@ type IdempotencyScope = (String, String, String);
 /// Mutable transport state (guarded by one mutex; every critical section is short and sync).
 #[derive(Debug, Default)]
 struct Tables {
+    /// RAM cache of verified sessions (the tokens themselves are stateless).
     sessions: BTreeMap<String, McpSession>,
     session_order: VecDeque<String>,
     tx_owners: BTreeMap<(String, u64), TxOwner>,
     idempotency: BTreeMap<IdempotencyScope, IdempotencyEntry>,
     idempotency_order: VecDeque<IdempotencyScope>,
-    next_seq: u64,
+    /// Session ids ended by `DELETE` in this process: never rehydrated from their tokens.
+    terminated: BTreeSet<String>,
+    terminated_order: VecDeque<String>,
 }
 
 /// Sessions, transaction ownership and idempotency records shared by every MCP HTTP handler.
 #[derive(Debug)]
 pub struct SessionTable {
     tables: Mutex<Tables>,
-    salt: u64,
+    /// Mints and verifies the stateless `Mcp-Session-Id`s.
+    signer: SessionSigner,
 }
 
 impl Default for SessionTable {
@@ -358,10 +426,17 @@ impl Default for SessionTable {
 }
 
 impl SessionTable {
+    /// A table over an ephemeral signing key (tests; sessions die with the process).
     pub fn new() -> Self {
+        Self::with_signer(SessionSigner::ephemeral())
+    }
+
+    /// A table whose session ids are signed by `signer` (production: the key persisted in
+    /// `{data_dir}/session.key`, so every session survives a restart).
+    pub fn with_signer(signer: SessionSigner) -> Self {
         Self {
             tables: Mutex::new(Tables::default()),
-            salt: RandomState::new().hash_one(0_u64),
+            signer,
         }
     }
 
@@ -369,12 +444,12 @@ impl SessionTable {
         self.tables.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Number of live sessions.
+    /// Number of cached sessions.
     pub fn session_count(&self) -> usize {
         self.lock().sessions.len()
     }
 
-    /// Live sessions of `agent_id` (all repos).
+    /// Cached sessions of `agent_id` (all repos).
     pub fn agent_session_count(&self, agent_id: &str) -> usize {
         self.lock()
             .sessions
@@ -383,19 +458,18 @@ impl SessionTable {
             .count()
     }
 
-    /// Mint an unguessable session id bound to `agent_id` and `repo_id`. Also returns the
-    /// `(repo_id, tx_id)`s still held by sessions evicted to make room (the oldest beyond
-    /// [`MAX_SESSIONS`], and this agent's oldest beyond [`MAX_SESSIONS_PER_AGENT`]): the caller
-    /// must abort them, or they would pin their snapshots until their leases lapse.
-    fn create_session(&self, agent_id: &str, repo_id: &str) -> (String, Vec<(String, u64)>) {
-        let mut t = self.lock();
-        t.next_seq += 1;
-        let seq = t.next_seq;
-        let nonce = RandomState::new().hash_one(seq);
-        let session_id = sha256_hex(
-            format!("{:016x}:{nonce:016x}:{seq}:{agent_id}:{repo_id}", self.salt).as_bytes(),
-        );
-        let mut evicted = Vec::new();
+    /// Mint a stateless, HMAC-signed session id bound to `agent_id` and `repo_id` and cache it.
+    fn create_session(&self, agent_id: &str, repo_id: &str, now_ms: u64) -> String {
+        let session_id = self.signer.mint(repo_id, agent_id, now_ms);
+        Self::cache_session(&mut self.lock(), &session_id, agent_id, repo_id);
+        session_id
+    }
+
+    /// Put a verified session in the RAM cache. Sessions evicted to make room (the oldest
+    /// beyond [`MAX_SESSIONS`], and this agent's oldest beyond [`MAX_SESSIONS_PER_AGENT`]) only
+    /// leave the cache: their tokens stay valid and their transactions stay open (durable and
+    /// leased), so their next request simply rehydrates them.
+    fn cache_session(t: &mut Tables, session_id: &str, agent_id: &str, repo_id: &str) {
         let own: Vec<String> = t
             .session_order
             .iter()
@@ -405,31 +479,72 @@ impl SessionTable {
         let excess = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_AGENT);
         for oldest in own.into_iter().take(excess) {
             t.session_order.retain(|s| *s != oldest);
-            evicted.extend(Self::drop_session(&mut t, &oldest));
+            t.sessions.remove(&oldest);
         }
         while t.sessions.len() >= MAX_SESSIONS {
             let Some(oldest) = t.session_order.pop_front() else {
                 break;
             };
-            evicted.extend(Self::drop_session(&mut t, &oldest));
+            t.sessions.remove(&oldest);
         }
         let (notify, _) = broadcast::channel(NOTIFY_BUFFER);
         t.sessions.insert(
-            session_id.clone(),
+            session_id.to_string(),
             McpSession {
                 agent_id: agent_id.to_string(),
                 repo_id: repo_id.to_string(),
                 notify,
             },
         );
-        t.session_order.push_back(session_id.clone());
-        (session_id, evicted)
+        t.session_order.push_back(session_id.to_string());
     }
 
-    /// Remove a session and forget its tx ownership; returns the `(repo_id, tx_id)`s it still
-    /// held.
-    fn drop_session(t: &mut Tables, session_id: &str) -> Vec<(String, u64)> {
+    /// Accept `session_id` for `agent_id` on `repo_id`. A cached session is checked against its
+    /// owner; an uncached one (server restart, eviction) is verified statelessly (constant-time
+    /// HMAC) and, when it names exactly this agent and repo, rehydrated into the cache.
+    fn check_session(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        repo_id: &str,
+    ) -> Result<(), SessionRefusal> {
+        let mut t = self.lock();
+        if let Some(s) = t.sessions.get(session_id) {
+            return if s.agent_id != agent_id || s.repo_id != repo_id {
+                Err(SessionRefusal::Foreign)
+            } else {
+                Ok(())
+            };
+        }
+        if t.terminated.contains(session_id) {
+            return Err(SessionRefusal::NotFound);
+        }
+        // Tampered, forged or signed under another key: unknown session.
+        let Ok(claims) = self.signer.verify(session_id) else {
+            return Err(SessionRefusal::NotFound);
+        };
+        if claims.agent_id != agent_id || claims.repo_id != repo_id {
+            return Err(SessionRefusal::Foreign);
+        }
+        Self::cache_session(&mut t, session_id, agent_id, repo_id);
+        Ok(())
+    }
+
+    /// Terminate a session (tombstoned in this process, so its token is not rehydrated); returns
+    /// the `(repo_id, tx_id)`s it is known to hold open.
+    fn terminate(&self, session_id: &str) -> Vec<(String, u64)> {
+        let mut t = self.lock();
+        t.session_order.retain(|s| s != session_id);
         t.sessions.remove(session_id);
+        if t.terminated.insert(session_id.to_string()) {
+            t.terminated_order.push_back(session_id.to_string());
+        }
+        while t.terminated.len() > MAX_TERMINATED {
+            let Some(oldest) = t.terminated_order.pop_front() else {
+                break;
+            };
+            t.terminated.remove(&oldest);
+        }
         let held: Vec<(String, u64)> = t
             .tx_owners
             .iter()
@@ -440,29 +555,6 @@ impl SessionTable {
             t.tx_owners.remove(key);
         }
         held
-    }
-
-    fn check_session(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        repo_id: &str,
-    ) -> Result<(), SessionRefusal> {
-        let t = self.lock();
-        match t.sessions.get(session_id) {
-            None => Err(SessionRefusal::NotFound),
-            Some(s) if s.agent_id != agent_id || s.repo_id != repo_id => {
-                Err(SessionRefusal::Foreign)
-            }
-            Some(_) => Ok(()),
-        }
-    }
-
-    /// Terminate a session; returns the `(repo_id, tx_id)`s it still held open.
-    fn terminate(&self, session_id: &str) -> Vec<(String, u64)> {
-        let mut t = self.lock();
-        t.session_order.retain(|s| s != session_id);
-        Self::drop_session(&mut t, session_id)
     }
 
     fn subscribe(&self, session_id: &str) -> Option<broadcast::Receiver<Value>> {
@@ -507,11 +599,12 @@ impl SessionTable {
         self.lock().tx_owners.remove(&(repo_id.to_string(), tx_id));
     }
 
-    fn owns_tx(&self, repo_id: &str, tx_id: u64, agent_id: &str) -> bool {
+    /// The cached `(agent, session)` owner of `tx_id` on `repo_id`, if any.
+    fn tx_owner(&self, repo_id: &str, tx_id: u64) -> Option<TxOwner> {
         self.lock()
             .tx_owners
             .get(&(repo_id.to_string(), tx_id))
-            .is_some_and(|owner| owner.agent_id == agent_id)
+            .cloned()
     }
 
     fn claim_idempotent(&self, scope: &IdempotencyScope, fingerprint: &str) -> IdempotencyClaim {
@@ -949,6 +1042,88 @@ struct PreparedCall {
     started_ms: u64,
 }
 
+/// Drop the claim on `scope` (no reply was produced: a retry must execute).
+fn abandon_idempotent<E>(ctx: &CallCtx<E>, scope: &IdempotencyScope, fingerprint: &str) {
+    match ctx.backend.idempotency_log() {
+        Some(log) => log.abandon(&scope.1, &durable_idempotency_key(scope), fingerprint),
+        None => ctx.table.abandon_idempotent(scope),
+    }
+}
+
+/// Record the final `reply` of a claimed `scope` (durable log, else RAM).
+fn finish_idempotent<E>(
+    ctx: &CallCtx<E>,
+    scope: &IdempotencyScope,
+    fingerprint: &str,
+    reply: &Value,
+) {
+    match ctx.backend.idempotency_log() {
+        Some(log) => log.finish(
+            &scope.1,
+            &durable_idempotency_key(scope),
+            fingerprint,
+            reply,
+        ),
+        None => ctx.table.finish_idempotent(scope, fingerprint, reply),
+    }
+}
+
+/// Claim `scope` in the backend's durable log when it keeps one (a retry after a restart still
+/// replays), else in the transport's RAM table.
+fn claim_idempotent<E>(
+    ctx: &CallCtx<E>,
+    scope: &IdempotencyScope,
+    fingerprint: &str,
+) -> IdempotencyClaim {
+    match ctx.backend.idempotency_log() {
+        Some(log) => log.claim(&scope.1, &durable_idempotency_key(scope), fingerprint),
+        None => ctx.table.claim_idempotent(scope, fingerprint),
+    }
+}
+
+/// Key of `scope` in the backend's durable log (namespaced away from REST `Idempotency-Key`s).
+fn durable_idempotency_key(scope: &IdempotencyScope) -> String {
+    format!("mcp\u{1f}{}", scope.2)
+}
+
+/// Ownership check of `tx_id` (Model 20 `owns`): the tx must be bound to BOTH the caller's
+/// agent AND its session, never the agent alone (several sessions may share one Bearer token).
+/// The RAM cache answers first; on a miss (server restart, cache eviction) the backend's durable
+/// binding decides, ownership before state, and an open binding is re-cached.
+fn tx_access<E>(ctx: &CallCtx<E>, tx_id: u64) -> TxAccess {
+    let agent = ctx.claims.agent_id.as_str();
+    let session = ctx.session_id.as_str();
+    if let Some(owner) = ctx.table.tx_owner(&ctx.repo_id, tx_id) {
+        return if owner.agent_id == agent && owner.session_id == session {
+            TxAccess::Owned
+        } else {
+            TxAccess::Refused
+        };
+    }
+    match ctx.backend.tx_binding(tx_id) {
+        Some(b) if b.agent_id == agent && b.session_id == session => match b.state {
+            TxBindingState::Open => {
+                ctx.table.record_tx(&ctx.repo_id, tx_id, agent, session);
+                TxAccess::Owned
+            }
+            TxBindingState::Expired => TxAccess::Expired,
+            TxBindingState::Closed => TxAccess::Refused,
+        },
+        _ => TxAccess::Refused,
+    }
+}
+
+/// How the caller's `(agent, session)` relates to a `tx_id` it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxAccess {
+    /// An open tx of exactly this session.
+    Owned,
+    /// This session's tx, but its lease lapsed (`410 Gone`).
+    Expired,
+    /// Another session's tx (even of the SAME Bearer agent), closed, or unknown (`403`).
+    Refused,
+}
+
 /// `tools/call` pre-execution checks: params, RBAC, identity pinning, the idempotency claim and
 /// tx ownership. `Err` is the final answer (a refusal or an idempotent replay).
 fn prepare_tool_call<E: McpEnv>(
@@ -1001,21 +1176,42 @@ fn prepare_tool_call<E: McpEnv>(
             .to_string()
             .as_bytes(),
     );
+    // Model 20: an `Idempotency-Key` is scoped to the session that sent it, so another session of
+    // the same Bearer agent can never replay (or collide with) this session's replies.
     let scope = ctx.idempotency_key.as_ref().map(|key| {
         (
             ctx.repo_id.clone(),
             ctx.claims.agent_id.clone(),
-            key.clone(),
+            format!("{}\u{1f}{key}", ctx.session_id),
         )
     });
     if let Some(scope) = &scope {
-        match ctx.table.claim_idempotent(scope, &fingerprint) {
+        match claim_idempotent(ctx, scope, &fingerprint) {
+            IdempotencyClaim::Unavailable(e) => {
+                return Err(Dispatch::Refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    rpc_error(
+                        id,
+                        rpc_code::INTERNAL_ERROR,
+                        format!("idempotency log unavailable, request not executed: {e}"),
+                    ),
+                ));
+            }
             IdempotencyClaim::Fresh => {}
             IdempotencyClaim::Replay(mut reply) => {
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("id".to_string(), id);
                 }
-                return Err(Dispatch::Reply(reply));
+                // A replayed refusal keeps its HTTP status (e.g. `410 Gone` for an expired
+                // lease), exactly as the original answer had it.
+                let refused = reply
+                    .pointer("/error/code")
+                    .and_then(Value::as_i64)
+                    .and_then(status_for_backend_code);
+                return Err(match refused {
+                    Some(status) => Dispatch::Refused(status, reply),
+                    None => Dispatch::Reply(reply),
+                });
             }
             IdempotencyClaim::InFlight => {
                 return Err(Dispatch::Refused(
@@ -1048,24 +1244,34 @@ fn prepare_tool_call<E: McpEnv>(
                 rpc_code::INVALID_PARAMS,
                 "`tx_id` must be a non-negative integer",
             ))),
-            Some(tx_id) if !ctx.table.owns_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id) => {
-                Some(Dispatch::Refused(
+            Some(tx_id) => match tx_access(ctx, tx_id) {
+                TxAccess::Owned => None,
+                TxAccess::Expired => Some(Dispatch::Refused(
+                    StatusCode::GONE,
+                    rpc_error(
+                        id.clone(),
+                        rpc_code::LEASE_EXPIRED,
+                        format!(
+                            "tx {tx_id} lease expired: the transaction is gone; begin_tx again"
+                        ),
+                    ),
+                )),
+                TxAccess::Refused => Some(Dispatch::Refused(
                     StatusCode::FORBIDDEN,
                     rpc_error(
                         id.clone(),
                         rpc_code::FORBIDDEN,
                         format!(
-                            "tx {tx_id} is not an open transaction of agent `{}`",
+                            "tx {tx_id} is not an open transaction of this MCP session (agent `{}`)",
                             ctx.claims.agent_id
                         ),
                     ),
-                ))
-            }
-            Some(_) => None,
+                )),
+            },
         };
         if let Some(refusal) = refusal {
             if let Some(scope) = &scope {
-                ctx.table.abandon_idempotent(scope);
+                abandon_idempotent(ctx, scope, &fingerprint);
             }
             return Err(refusal);
         }
@@ -1103,7 +1309,7 @@ fn finish_tool_call<E: McpEnv>(
     } = call;
     let Some(reply) = reply else {
         if let Some(scope) = &scope {
-            ctx.table.abandon_idempotent(scope);
+            abandon_idempotent(ctx, scope, &fingerprint);
         }
         return Dispatch::Reply(rpc_error(
             msg.get("id").cloned().unwrap_or(Value::Null),
@@ -1132,16 +1338,16 @@ fn finish_tool_call<E: McpEnv>(
         if let Some(scope) = &scope {
             if code == rpc_code::LEASE_EXPIRED {
                 // Final: a retry of the same request gets the same answer.
-                ctx.table.finish_idempotent(scope, &fingerprint, &reply);
+                finish_idempotent(ctx, scope, &fingerprint, &reply);
             } else {
                 // Transient (busy / overloaded): the retry must really execute.
-                ctx.table.abandon_idempotent(scope);
+                abandon_idempotent(ctx, scope, &fingerprint);
             }
         }
         return Dispatch::Refused(status, reply);
     }
     if let Some(scope) = &scope {
-        ctx.table.finish_idempotent(scope, &fingerprint, &reply);
+        finish_idempotent(ctx, scope, &fingerprint, &reply);
     }
     Dispatch::Reply(reply)
 }
@@ -1282,9 +1488,7 @@ async fn post_mcp<E: McpEnv>(
                 "`initialize` must not be part of a JSON-RPC batch",
             );
         }
-        let (session_id, evicted) = table.create_session(&claims.agent_id, &repo_id);
-        abort_evicted(&env, evicted).await;
-        session_id
+        table.create_session(&claims.agent_id, &repo_id, env.now_ms())
     } else {
         match require_session(&table, &headers, &claims, &repo_id) {
             Ok(sid) => sid,
@@ -1474,23 +1678,6 @@ fn stream_tool_call<E: McpEnv>(
     (StatusCode::OK, Sse::new(stream)).into_response()
 }
 
-/// Abort every `(repo_id, tx_id)` an evicted session still held (best effort: an unreachable
-/// repo's tx is torn down by its lease reaper instead).
-async fn abort_evicted<E: McpEnv>(env: &E, evicted: Vec<(String, u64)>) {
-    for (repo_id, tx_id) in evicted {
-        let Some(backend) = env.repo_backend(&repo_id) else {
-            continue;
-        };
-        let abort = json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "tools/call",
-            "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
-        });
-        let _ = run_backend(backend, "sace-server-evicted".to_string(), abort).await;
-    }
-}
-
 /// `GET /v1/repos/{repo}/mcp`: the session's server-initiated notification stream.
 async fn get_mcp<E: McpEnv>(
     State(env): State<E>,
@@ -1555,7 +1742,19 @@ async fn delete_mcp<E: McpEnv>(
         Ok(sid) => sid,
         Err(resp) => return *resp,
     };
-    for (_, tx_id) in table.terminate(&session_id) {
+    // Every tx this session holds: the RAM cache AND the durable bindings (after a restart the
+    // cache is empty, but the session's txs are still open).
+    let mut held: BTreeSet<u64> = table
+        .terminate(&session_id)
+        .into_iter()
+        .map(|(_, tx_id)| tx_id)
+        .collect();
+    let durable = backend.clone();
+    let sid = session_id.clone();
+    if let Ok(txs) = tokio::task::spawn_blocking(move || durable.session_txs(&sid)).await {
+        held.extend(txs);
+    }
+    for tx_id in held {
         let abort = json!({
             "jsonrpc": "2.0",
             "id": 0,
@@ -1567,8 +1766,15 @@ async fn delete_mcp<E: McpEnv>(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// MCP Streamable HTTP routes for any [`McpEnv`] (tests mount it on a fake env).
+/// MCP Streamable HTTP routes for any [`McpEnv`] (tests mount it on a fake env), signing
+/// sessions with an ephemeral key.
 pub fn router<E: McpEnv>() -> Router<E> {
+    router_with_table(Arc::new(SessionTable::new()))
+}
+
+/// [`router`] over an explicit session table (e.g. one whose signer uses the persisted
+/// `session.key`, or one shared across a simulated restart).
+pub fn router_with_table<E: McpEnv>(table: Arc<SessionTable>) -> Router<E> {
     Router::new()
         .route(
             "/v1/repos/{repo}/mcp",
@@ -1576,7 +1782,7 @@ pub fn router<E: McpEnv>() -> Router<E> {
                 .get(get_mcp::<E>)
                 .delete(delete_mcp::<E>),
         )
-        .layer(Extension(Arc::new(SessionTable::new())))
+        .layer(Extension(table))
 }
 
 /// Production environment: Bearer tokens from [`crate::auth`], repos from [`crate::registry`].
@@ -1858,6 +2064,15 @@ mod tests {
     }
 
     fn app_with_interval(backend: Arc<dyn McpBackend>, progress_interval: Duration) -> Router {
+        app_on(router::<TestEnv>(), backend, progress_interval)
+    }
+
+    /// The test tokens on `routes` (e.g. a router over an explicit, shared-key session table).
+    fn app_on(
+        routes: Router<TestEnv>,
+        backend: Arc<dyn McpBackend>,
+        progress_interval: Duration,
+    ) -> Router {
         let tokens = BTreeMap::from([
             (
                 "t-alice".to_string(),
@@ -1873,7 +2088,7 @@ mod tests {
                 claims("outsider", Role::Admin, &["other"]),
             ),
         ]);
-        router::<TestEnv>().with_state(TestEnv {
+        routes.with_state(TestEnv {
             tokens: Arc::new(tokens),
             backend,
             progress_interval,
@@ -2467,7 +2682,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn per_agent_session_cap_evicts_the_oldest_and_aborts_its_transactions() {
+    async fn per_agent_session_cap_evicts_only_the_cache_and_the_oldest_session_rehydrates() {
         let backend = seeded_mem_backend();
         let open_txs = {
             let backend = Arc::clone(&backend);
@@ -2491,20 +2706,140 @@ mod tests {
         for _ in 0..super::MAX_SESSIONS_PER_AGENT {
             newest = initialize(&app, "t-alice").await;
         }
-        // Alice's (MAX_SESSIONS_PER_AGENT + 1)th session evicted her oldest one AND aborted the
-        // tx it still held.
-        let gone = call(&app, "t-alice", &oldest, "head", json!({})).await;
-        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text);
-        assert_eq!(
-            open_txs(),
-            0,
-            "evicted session's tx was aborted, not leaked"
-        );
+        // Alice's (MAX_SESSIONS_PER_AGENT + 1)th session evicted her oldest one from the RAM
+        // cache only: its stateless token rehydrates on the next request and the (durable,
+        // leased) tx it holds stays open and owned by it.
+        assert_eq!(open_txs(), 1, "eviction never aborts a session's tx");
+        let back = call(&app, "t-alice", &oldest, "head", json!({})).await;
+        assert_eq!(back.status, StatusCode::OK, "{}", back.text);
+        let tx_id = begun.tool()["result"]["tx_id"].clone();
+        let aborted = call(&app, "t-alice", &oldest, "abort", json!({ "tx_id": tx_id })).await;
+        assert_eq!(aborted.tool()["ok"], json!(true), "{}", aborted.text);
+        assert_eq!(open_txs(), 0);
         let alive = call(&app, "t-alice", &newest, "head", json!({})).await;
         assert_eq!(alive.status, StatusCode::OK);
         // Other agents are untouched by alice's cap.
         let other = call(&app, "t-bob", &bob, "head", json!({})).await;
         assert_eq!(other.status, StatusCode::OK, "{}", other.text);
+    }
+
+    #[tokio::test]
+    async fn stateless_sessions_rehydrate_after_a_restart_and_reject_forgeries() {
+        use crate::session_token::{SessionKey, SessionSigner};
+        let backend = seeded_backend();
+        let signer = SessionSigner::new(SessionKey::from_bytes([9; 32]));
+        let boot = || {
+            let table = Arc::new(super::SessionTable::with_signer(signer.clone()));
+            app_on(
+                super::router_with_table::<TestEnv>(table),
+                backend.clone(),
+                super::DEFAULT_PROGRESS_INTERVAL,
+            )
+        };
+        let before = boot();
+        let alice = initialize(&before, "t-alice").await;
+        drop(before);
+        // "Restart": a brand-new, EMPTY session table under the same persisted key. The old
+        // session id is verified and rehydrated, never answered with SESSION_NOT_FOUND.
+        let after = boot();
+        let head = call(&after, "t-alice", &alice, "head", json!({})).await;
+        assert_eq!(head.status, StatusCode::OK, "{}", head.text);
+        // The same token under another Bearer agent: refused, never silently accepted.
+        let stolen = call(&after, "t-bob", &alice, "head", json!({})).await;
+        assert_eq!(stolen.status, StatusCode::FORBIDDEN, "{}", stolen.text);
+        // Tampered token (last tag digit flipped): unknown session.
+        let mut tampered = alice.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        let forged = call(&after, "t-alice", &tampered, "head", json!({})).await;
+        assert_eq!(forged.status, StatusCode::NOT_FOUND, "{}", forged.text);
+        // Signed under another key (a server whose key was regenerated): unknown session.
+        let other_key = app_on(
+            router::<TestEnv>(),
+            backend.clone(),
+            super::DEFAULT_PROGRESS_INTERVAL,
+        );
+        let foreign = call(&other_key, "t-alice", &alice, "head", json!({})).await;
+        assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.text);
+        // DELETE tombstones the session: its token is not rehydrated again in this process.
+        let deleted = send(
+            &after,
+            request(Method::DELETE, Some("t-alice"), Some(&alice), &[], None),
+        )
+        .await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        let dead = call(&after, "t-alice", &alice, "head", json!({})).await;
+        assert_eq!(dead.status, StatusCode::NOT_FOUND, "{}", dead.text);
+
+        // Repo and agent binding, straight on the table (wrong repo / wrong agent = foreign).
+        let t1 = super::SessionTable::with_signer(signer.clone());
+        let sid = t1.create_session("alice", "repo-a", 0);
+        let t2 = super::SessionTable::with_signer(signer.clone());
+        assert_eq!(
+            t2.check_session(&sid, "alice", "repo-b"),
+            Err(super::SessionRefusal::Foreign)
+        );
+        assert_eq!(
+            t2.check_session(&sid, "bob", "repo-a"),
+            Err(super::SessionRefusal::Foreign)
+        );
+        assert_eq!(t2.session_count(), 0, "a refused token is never cached");
+        assert_eq!(t2.check_session(&sid, "alice", "repo-a"), Ok(()));
+        assert_eq!(t2.session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_session_of_the_same_bearer_token_never_reaches_the_first_sessions_tx() {
+        let app = app();
+        let first = initialize(&app, "t-alice").await;
+        let second = initialize(&app, "t-alice").await;
+        let begun = call(&app, "t-alice", &first, "begin_tx", json!({})).await;
+        let tx_id = begun.tool()["result"]["tx_id"].clone();
+        // Model 20 `invNoCrossSessionAliasing`: same agent, valid token, different session.
+        for (tool, args) in [
+            ("preview_tx", json!({ "tx_id": tx_id })),
+            ("commit", json!({ "tx_id": tx_id })),
+            ("abort", json!({ "tx_id": tx_id })),
+        ] {
+            let stolen = call(&app, "t-alice", &second, tool, args).await;
+            assert_eq!(
+                stolen.status,
+                StatusCode::FORBIDDEN,
+                "{tool}: {}",
+                stolen.text
+            );
+        }
+        // The same Idempotency-Key in another session never replays the first session's reply.
+        let key = [(IDEMPOTENCY_HEADER, "k-1")];
+        let body = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                           "params": { "name": "head", "arguments": {} } });
+        let a = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&first),
+                &key,
+                Some(&body),
+            ),
+        )
+        .await;
+        let b = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&second),
+                &key,
+                Some(&body),
+            ),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+        assert_eq!(b.status, StatusCode::OK, "{}", b.text);
+        // The owner still holds it.
+        let owned = call(&app, "t-alice", &first, "abort", json!({ "tx_id": tx_id })).await;
+        assert_eq!(owned.tool()["ok"], json!(true), "{}", owned.text);
     }
 
     #[tokio::test]
