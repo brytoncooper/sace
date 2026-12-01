@@ -206,6 +206,7 @@ jobs:
       - name: Run test shard ${{ matrix.shard }}/6
         run: |
           cargo nextest run \
+            --profile ci \
             --archive-file /tmp/tests.tar.zst \
             --workspace-remap . \
             --extract-to . \

@@ -1262,7 +1262,7 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
 
     fn check(
         store: &SqliteStore,
-        path: &std::path::Path,
+        conn: &rusqlite::Connection,
         heads: &Heads,
         oracles: &mut BTreeMap<String, Reads>,
         ctx: &str,
@@ -1272,9 +1272,16 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
             heads.keys().cloned().collect::<Vec<_>>(),
             "{ctx}"
         );
+        let mut checked_sids: BTreeSet<&str> = BTreeSet::new();
         for (r, (cid, snap)) in heads {
             let sid = &snap.snapshot_id;
             assert_eq!(&store.get_ref(r).unwrap(), cid, "{ctx}: {r}");
+            // `get_snapshot` and `reads` are pure read-only queries keyed solely by `sid` (the
+            // bookkeeping assertions below already verify each distinct HEAD `sid` has exactly one
+            // index), so refs sharing `sid` within the same step need not repeat identical reads.
+            if !checked_sids.insert(sid.as_str()) {
+                continue;
+            }
             let got = store.get_snapshot(sid).unwrap();
             assert_eq!(got.symbols, snap.symbols, "{ctx}: {r} get_snapshot");
             assert_eq!(got.containers, snap.containers, "{ctx}: {r} get_snapshot");
@@ -1285,7 +1292,6 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
             });
             assert_eq!(reads(store, sid, snap), *want, "{ctx}: ref {r}");
         }
-        let conn = rusqlite::Connection::open(path).unwrap();
         let pairs = |sql: &str| -> Vec<(String, String)> {
             conn.prepare(sql)
                 .unwrap()
@@ -1347,8 +1353,10 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
         overlays.len()
     }
 
-    let mut overlay_heads_seen = 0usize;
-    for seed in 1..=30u64 {
+    /// One independent seed: its own temp database, RNG, store and oracle cache, so seeds can run
+    /// concurrently without changing any seed's deterministic trace. Returns its overlay HEADs.
+    fn run_seed(seed: u64) -> usize {
+        let mut overlay_heads_seen = 0usize;
         let mut syms = BTreeMap::new();
         let mut ctrs = BTreeMap::new();
         for c in 0..3u64 {
@@ -1378,6 +1386,10 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
         ));
         let mut store = SqliteStore::open_with_pool(&path, 0, 2).unwrap();
         let root = store.ensure_root(s0.clone(), "main").unwrap();
+        // One read-only inspection connection per seed (the schema exists now), reopened only
+        // around the store reopen at step 6: each statement runs in its own autocommit read
+        // transaction, so it sees every later commit without reopening the WAL file each step.
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
         let mut heads: Heads = BTreeMap::from([("main".to_string(), (root, s0))]);
         let mut oracles: BTreeMap<String, Reads> = BTreeMap::new();
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -1410,8 +1422,12 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
                     store.gc_sweep();
                 }
                 6 => {
+                    // Close the inspection connection first so the store is the last to close
+                    // (WAL checkpoint + cleanup) and the reopen starts cold, as before.
+                    drop(conn);
                     drop(store);
                     store = SqliteStore::open_with_pool(&path, 0, 2).unwrap();
+                    conn = rusqlite::Connection::open(&path).unwrap();
                 }
                 7 if !branches.is_empty() => {
                     // Full `cas_ref`: fast-forward a branch to main, or reset main onto a branch
@@ -1460,13 +1476,40 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
                     heads.insert(r, (cid, new));
                 }
             }
-            overlay_heads_seen += check(&store, &path, &heads, &mut oracles, &ctx);
+            overlay_heads_seen += check(&store, &conn, &heads, &mut oracles, &ctx);
         }
+        drop(conn);
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+        overlay_heads_seen
     }
+
+    // The 30 seeds are fully independent; a bounded worker pool pulls them off a shared counter.
+    let seeds: Vec<u64> = (1..=30u64).collect();
+    let next_seed = std::sync::atomic::AtomicUsize::new(0);
+    // Capped at 4: measured scaling flattens past 2-4 workers (8 was slower than 4).
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
+    let overlay_heads_seen: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut seen = 0usize;
+                    while let Some(&seed) =
+                        seeds.get(next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        seen += run_seed(seed);
+                    }
+                    seen
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .sum()
+    });
     assert!(
         overlay_heads_seen > 100,
         "the DST must exercise overlays: {overlay_heads_seen}"

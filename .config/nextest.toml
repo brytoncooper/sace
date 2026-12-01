@@ -31,6 +31,16 @@ filter = "binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/)"
 test-group = "process-e2e"
 slow-timeout = { period = "120s", terminate-after = 3 }
 
+# Wall-clock latency assertions must run exclusively so parallel shard load cannot skew them.
+[[profile.default.overrides]]
+filter = "test(/lands_under_/)"
+threads-required = "num-test-threads"
+
+# Multi-threaded DST spawns up to 4 internal worker threads across its 30 independent seeds.
+[[profile.default.overrides]]
+filter = "test(/dst_overlay_head_indexes_match_oracles_on_every_read/)"
+threads-required = 4
+
 [profile.ci]
 retries = 0
 fail-fast = false
@@ -44,6 +54,16 @@ success-output = "never"
 filter = "binary(/e2e|bench/) | test(/e2e|swarm|tsgo|python|bench/)"
 test-group = "process-e2e"
 slow-timeout = { period = "120s", terminate-after = 5 }
+
+# Wall-clock latency assertions must run exclusively so parallel shard load cannot skew them.
+[[profile.ci.overrides]]
+filter = "test(/lands_under_/)"
+threads-required = "num-test-threads"
+
+# Multi-threaded DST spawns up to 4 internal worker threads across its 30 independent seeds.
+[[profile.ci.overrides]]
+filter = "test(/dst_overlay_head_indexes_match_oracles_on_every_read/)"
+threads-required = 4
 
 [profile.ci.junit]
 path = "junit.xml"   # written to target/nextest/ci/junit.xml
