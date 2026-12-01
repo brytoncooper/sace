@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
+import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, readTsconfigChain, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
 import type { Container, Contract, DepOrderEntry, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion } from "./protocol.js";
 import type { ExportTarget, ImportBinding, ImportExtStyle, ModuleExports, ReexportDecl, WorkspaceConfig } from "./workspace.js";
 
@@ -2365,6 +2365,8 @@ interface DiscoveredRepoEnv {
   repoRelPrefix: string; // POSIX prefix of repoRoot inside workspaceRoot ("" if equal)
   nodeModulesDir: string | null;
   compilerOptions: Record<string, unknown>;
+  /** Absolute directory `paths` targets are relative to (`baseUrl` if set, else the config that set `paths`). */
+  pathsBase: string | null;
 }
 
 let tsgoWorkspaceDir: string | null = null;
@@ -2511,6 +2513,8 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
   const { nearestTsconfig, workspaceRoot, nodeModulesDir } = found;
   if (!nearestTsconfig) return null;
   const rawOptions = readRawTsconfigChain(nearestTsconfig, new Set<string>(), watch);
+  const chain = readTsconfigChain(nearestTsconfig, 0, new Set<string>(), watch);
+  const pathsBase = chain.baseUrlAbs ?? chain.pathsBase;
   const candidateWsRoot = workspaceRoot ?? path.dirname(nearestTsconfig);
   const rel = toPosix(path.relative(candidateWsRoot, absRepo));
   if (rel.startsWith("..")) {
@@ -2519,6 +2523,7 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
       repoRelPrefix: "",
       nodeModulesDir,
       compilerOptions: rawOptions,
+      pathsBase,
     };
   }
 
@@ -2527,6 +2532,7 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
     repoRelPrefix: rel === "." ? "" : rel,
     nodeModulesDir,
     compilerOptions: rawOptions,
+    pathsBase,
   };
 }
 
@@ -2698,16 +2704,24 @@ function buildTsgoConfigText(env: DiscoveredRepoEnv | null, targetFiles: string[
   // Overlay `wsDir` (edited projected files) on top of the real `workspaceRoot` (untouched siblings)!
   opts["rootDirs"] = [".", env.workspaceRoot];
 
-  // Remap monorepo `paths` so every alias checks `wsDir` first, then falls back to `workspaceRoot`.
+  // Remap monorepo `paths` so every alias checks `wsDir` first, then falls back to the real file.
+  // Targets are relative to `pathsBase` (`baseUrl`, else the config that set `paths`), which sits
+  // below `workspaceRoot` when the TypeScript workspace is a subdirectory of the repo (`frontend/`).
   if (opts["paths"] && typeof opts["paths"] === "object") {
     const origPaths = opts["paths"] as Record<string, string[]>;
+    const base = env.pathsBase ?? env.workspaceRoot;
+    const baseInWs = toPosix(path.relative(env.workspaceRoot, base));
     const remapped: Record<string, string[]> = {};
     for (const [alias, targets] of Object.entries(origPaths)) {
       const expanded: string[] = [];
       for (const t of targets) {
+        if (path.isAbsolute(t)) {
+          expanded.push(t);
+          continue;
+        }
         const cleaned = t.replace(/^\.\//, "");
-        expanded.push(`./${cleaned}`);
-        expanded.push(path.join(env.workspaceRoot, cleaned));
+        if (!baseInWs.startsWith("..")) expanded.push(`./${path.posix.join(baseInWs, cleaned)}`);
+        expanded.push(path.join(base, cleaned));
       }
       remapped[alias] = expanded;
     }
