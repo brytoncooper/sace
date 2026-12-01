@@ -296,8 +296,8 @@ pub struct TestRunSpec {
 
 impl TestRunSpec {
     /// Build a spec under the environment's [`TestRunConfig::from_env`]: `timeout_ms` is
-    /// clamped to `1_000..=300_000` (default `60_000`) unless `SACE_RUN_TESTS_MAX_TIMEOUT_MS`
-    /// raises the ceiling, and `max_output_bytes` to `1_024..=262_144` (default `65_536`).
+    /// clamped to `1_000..=300_000` (default `60_000`, or `SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS`)
+    /// unless `SACE_RUN_TESTS_MAX_TIMEOUT_MS` raises the ceiling, and `max_output_bytes` to `1_024..=262_144` (default `65_536`).
     pub fn new(
         command: impl Into<String>,
         args: Vec<String>,
@@ -336,7 +336,7 @@ impl TestRunSpec {
             command: command.into(),
             args,
             timeout_ms: timeout_ms
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .unwrap_or(config.default_timeout_ms)
                 .clamp(MIN_TIMEOUT_MS, ceiling),
             max_output_bytes: max_out,
             env: Vec::new(),
@@ -1308,6 +1308,15 @@ fn spawn_and_wait(
         ws,
         child_path_var(spec).as_deref(),
     );
+    // Never hand the server's own credentials (`SACE_TOKEN` and every other `SACE_*`) or
+    // well-known host secrets to a command a `Commit`-role agent chose (#97). Removed before
+    // `spec.env` is applied, and a key the caller passed explicitly is kept.
+    for key in secret_env_to_scrub(
+        std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()),
+        spec,
+    ) {
+        cmd.env_remove(key);
+    }
     cmd.args(child_args(spec, repo_root))
         .current_dir(ws)
         .stdin(Stdio::null())
@@ -1434,6 +1443,39 @@ fn spawn_and_wait(
         truncated: out_trunc || err_trunc,
     })
 }
+
+/// The `inherited` variable names to remove from a `run_tests` child: every secret
+/// ([`is_secret_env_key`]) that `spec.env` does not set explicitly.
+fn secret_env_to_scrub(
+    inherited: impl IntoIterator<Item = String>,
+    spec: &TestRunSpec,
+) -> Vec<String> {
+    inherited
+        .into_iter()
+        .filter(|key| is_secret_env_key(key) && !spec.env.iter().any(|(k, _)| k == key))
+        .collect()
+}
+
+/// Whether an inherited variable named `key` is a secret a `run_tests` child must not see:
+/// any `SACE_*` (`SACE_TOKEN`, `SACE_ADMIN_TOKEN`, `SACE_SESSION_KEY`, operator knobs) or one of
+/// [`SECRET_ENV_KEYS`]. Case-insensitive, as Windows environment names are.
+fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("SACE_") || SECRET_ENV_KEYS.contains(&upper.as_str())
+}
+
+/// Well-known host credentials a `run_tests` child never inherits (besides every `SACE_*`).
+const SECRET_ENV_KEYS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+];
 
 /// Mutable build-output / tool-cache directory names (`cargo`, `tsc`, bundlers, Next / Nuxt,
 /// Turborepo, Parcel, coverage reporters, `CPython`, `pytest`, the Nx cache, Gradle's project
@@ -4198,6 +4240,10 @@ pub struct TestRunConfig {
     /// Ceiling for a requested `timeout_ms` (`SACE_RUN_TESTS_MAX_TIMEOUT_MS`, clamped to
     /// `MIN_TIMEOUT_MS..=HARD_MAX_TIMEOUT_MS`; default [`MAX_TIMEOUT_MS`]).
     pub max_timeout_ms: u64,
+    /// Timeout applied when a caller omits `timeout_ms` (`SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS`;
+    /// default [`DEFAULT_TIMEOUT_MS`]); a spec always clamps it to `MIN_TIMEOUT_MS..=` the
+    /// ceiling, so it can never exceed `max_timeout_ms`.
+    pub default_timeout_ms: u64,
     /// `RUSTC_WRAPPER` policy (`SACE_RUSTC_WRAPPER`).
     pub rustc_wrapper: RustcWrapper,
 }
@@ -4207,6 +4253,7 @@ impl Default for TestRunConfig {
         Self {
             scaffold: ScaffoldCaps::default(),
             max_timeout_ms: MAX_TIMEOUT_MS,
+            default_timeout_ms: DEFAULT_TIMEOUT_MS,
             rustc_wrapper: RustcWrapper::Inherit,
         }
     }
@@ -4244,12 +4291,19 @@ impl TestRunConfig {
             .map_or(defaults.max_timeout_ms, |n| {
                 n.clamp(MIN_TIMEOUT_MS, HARD_MAX_TIMEOUT_MS)
             });
+        // Honoured when a caller omits `timeout_ms`, so a raised ceiling is actually usable
+        // without every agent passing `timeout_ms` (#97); never above the ceiling.
+        let default_timeout_ms = num("SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS")
+            .map_or(defaults.default_timeout_ms, |n| {
+                n.clamp(MIN_TIMEOUT_MS, max_timeout_ms)
+            });
         Self {
             scaffold: ScaffoldCaps {
                 max_files,
                 max_bytes,
             },
             max_timeout_ms,
+            default_timeout_ms,
             rustc_wrapper: RustcWrapper::parse(get("SACE_RUSTC_WRAPPER").as_deref()),
         }
     }
@@ -4486,6 +4540,44 @@ mod warm_target_and_caps_tests {
     }
 
     #[test]
+    fn an_omitted_timeout_uses_the_configured_default_never_above_the_ceiling() {
+        let spec = |config: TestRunConfig, timeout: Option<u64>| {
+            TestRunSpec::configured(config, "true", Vec::new(), timeout, None).timeout_ms
+        };
+        assert_eq!(config_of(&[]).default_timeout_ms, DEFAULT_TIMEOUT_MS);
+        // A raised ceiling plus a raised default: callers omitting `timeout_ms` get it (#97).
+        let raised = config_of(&[
+            ("SACE_RUN_TESTS_MAX_TIMEOUT_MS", "1_800_000"),
+            ("SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS", "900000"),
+        ]);
+        assert_eq!(raised.default_timeout_ms, 900_000);
+        assert_eq!(spec(raised.clone(), None), 900_000);
+        // An explicit `timeout_ms` still wins.
+        assert_eq!(spec(raised, Some(5_000)), 5_000);
+        // Clamped to the ceiling (default or raised) and to the floor; junk keeps the default.
+        let over = config_of(&[("SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS", "900000")]);
+        assert_eq!(over.default_timeout_ms, MAX_TIMEOUT_MS);
+        assert_eq!(spec(over, None), MAX_TIMEOUT_MS);
+        assert_eq!(
+            config_of(&[("SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS", "10")]).default_timeout_ms,
+            MIN_TIMEOUT_MS
+        );
+        for junk in ["", "0", "-1", "soon"] {
+            assert_eq!(
+                config_of(&[("SACE_RUN_TESTS_DEFAULT_TIMEOUT_MS", junk)]),
+                TestRunConfig::default(),
+                "{junk:?}"
+            );
+        }
+        // A hand-built default past the ceiling is still clamped by the spec.
+        let wild = TestRunConfig {
+            default_timeout_ms: u64::MAX,
+            ..TestRunConfig::default()
+        };
+        assert_eq!(spec(wild, None), MAX_TIMEOUT_MS);
+    }
+
+    #[test]
     fn a_warm_target_dir_is_reused_across_runs_and_never_lands_in_repo_root() {
         let repo = ScratchDir::create().unwrap();
         let root = repo.path();
@@ -4689,6 +4781,89 @@ mod warm_target_and_caps_tests {
         for (name, body) in files {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), body);
         }
+    }
+}
+
+// `run_tests` children never inherit `SACE_*` or well-known host secrets (#97) (Unix: `sh`).
+#[cfg(all(test, unix))]
+mod secret_env_tests {
+    use super::{
+        ScratchDir, TestRunConfig, TestRunSpec, is_secret_env_key, secret_env_to_scrub,
+        spawn_and_wait,
+    };
+
+    fn sh_spec(script: &str) -> TestRunSpec {
+        TestRunSpec::configured(
+            TestRunConfig::default(),
+            "sh",
+            vec!["-c".to_string(), script.to_string()],
+            Some(30_000),
+            None,
+        )
+    }
+
+    #[test]
+    fn sace_and_host_secrets_are_classified_case_insensitively() {
+        for secret in [
+            "SACE_TOKEN",
+            "SACE_ADMIN_TOKEN",
+            "SACE_SESSION_KEY",
+            "SACE_RUN_TESTS_MAX_TIMEOUT_MS",
+            "sace_token",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "gh_token",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+        ] {
+            assert!(is_secret_env_key(secret), "{secret}");
+        }
+        for plain in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTC_WRAPPER",
+            "AWS_REGION",
+            "MY_SACE_TOKEN",
+            "SACE",
+            "GITHUB_ACTIONS",
+        ] {
+            assert!(!is_secret_env_key(plain), "{plain}");
+        }
+    }
+
+    #[test]
+    fn scrub_list_keeps_explicit_spec_env_and_plain_vars() {
+        let mut spec = sh_spec("true");
+        spec.env
+            .push(("SACE_EXPLICIT".to_string(), "1".to_string()));
+        let inherited = [
+            "SACE_TOKEN",
+            "SACE_EXPLICIT",
+            "GITHUB_TOKEN",
+            "PATH",
+            "HOME",
+        ]
+        .map(String::from);
+        assert_eq!(
+            secret_env_to_scrub(inherited, &spec),
+            vec!["SACE_TOKEN".to_string(), "GITHUB_TOKEN".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_child_environment_carries_no_sace_vars_except_explicit_ones() {
+        let ws = ScratchDir::create().unwrap();
+        // Whatever this test process inherited, the child sees no `SACE_*` but the one the
+        // spec passes explicitly.
+        let mut spec = sh_spec("env | grep '^SACE_' || true");
+        spec.env
+            .push(("SACE_PROBE".to_string(), "kept".to_string()));
+        let out = spawn_and_wait(&spec, ws.path(), None).unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), "SACE_PROBE=kept");
     }
 }
 

@@ -43,6 +43,9 @@ Commands:
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
+                   read: graph queries; commit (alias agent): + stage, commit, branches,
+                   run_tests, REST git pull; admin: + host-path tools (pull_from_git, export_git,
+                   sync_from_git, slice_pr, gc_sweep) and repo / adapter administration
                  token list   --data-dir <dir>
                  token revoke --data-dir <dir> <token_id>
   repo         Register, list, or add adapters to repositories
