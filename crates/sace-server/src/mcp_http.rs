@@ -166,8 +166,14 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 /// or moves refs, `run_tests` (one explicit command in an ephemeral sandbox projected from
 /// the agent's own tx or a ref) and the tx dry runs `diff_tx` / `preview_tx` (only ever on the
 /// caller's own open tx), needs `Commit`; tools touching the server's filesystem,
-/// arbitrary processes or GC (`export_git`, `sync_from_git`, `pull_from_git`, `gc_sweep`, and
-/// every unknown tool) need `Admin`.
+/// arbitrary processes or GC (`export_git`, `sync_from_git`, `pull_from_git`, `slice_pr`,
+/// `gc_sweep`, and every unknown tool) need `Admin`.
+///
+/// `pull_from_git` vs `POST /v1/repos/{repo}/git/pull` (`sace-server git pull`): the MCP tool takes
+/// an arbitrary host `repo` path (and `export_git` / `slice_pr` write branches or directories at
+/// caller-chosen host paths), so it stays `Admin`. The REST pull only ever fetches and syncs the
+/// repo's REGISTERED `repo_root` with validated ref / remote names, so it needs just `Commit`.
+/// Agents without `Admin` pull through REST, never by widening the MCP tool.
 pub fn required_role(tool: &str) -> Role {
     match tool {
         "head"
@@ -2885,5 +2891,37 @@ mod stage_batch_role_tests {
         assert!(instr.contains("Do NOT create Git worktrees"), "{instr}");
         assert!(instr.contains("symbol-level MVCC"), "{instr}");
         assert!(instr.contains("rebase_tx"), "{instr}");
+    }
+}
+
+#[cfg(test)]
+mod host_boundary_role_tests {
+    //! Tools that touch caller-chosen host paths stay `Admin`-only (#97).
+    use super::{Role, required_role, tools_for_role};
+
+    #[test]
+    fn host_path_git_tools_need_admin_and_are_hidden_below_it() {
+        let names = |role: Role| -> Vec<String> {
+            tools_for_role(role)
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        let commit = names(Role::Commit);
+        for tool in [
+            "pull_from_git",
+            "export_git",
+            "sync_from_git",
+            "slice_pr",
+            "gc_sweep",
+        ] {
+            assert_eq!(required_role(tool), Role::Admin, "{tool}");
+            assert!(
+                !commit.iter().any(|n| n == tool),
+                "{tool} listed for Commit"
+            );
+        }
+        assert_eq!(required_role("run_tests"), Role::Commit);
+        assert_eq!(required_role("no_such_tool"), Role::Admin);
     }
 }

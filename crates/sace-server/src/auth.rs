@@ -316,10 +316,11 @@ impl std::str::FromStr for Role {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "read" => Ok(Self::Read),
-            "commit" => Ok(Self::Commit),
+            // `agent` is the agent-oriented spelling of `commit` (stage, commit, run_tests).
+            "commit" | "agent" => Ok(Self::Commit),
             "admin" => Ok(Self::Admin),
             _ => Err(AuthError::InvalidRequest(format!(
-                "unknown role `{s}` (expected read, commit, or admin)"
+                "unknown role `{s}` (expected read, commit (alias agent), or admin)"
             ))),
         }
     }
@@ -871,6 +872,12 @@ mod tests {
             );
         }
         assert_eq!(" Admin ".parse::<Role>().unwrap(), Role::Admin);
+        // `agent` is an input alias of `commit`; it is still stored and printed as `commit`.
+        for alias in ["agent", " Agent "] {
+            let role = alias.parse::<Role>().unwrap();
+            assert_eq!(role, Role::Commit, "{alias:?}");
+            assert_eq!(role.as_str(), "commit");
+        }
         assert!(matches!(
             "root".parse::<Role>(),
             Err(AuthError::InvalidRequest(_))
