@@ -314,7 +314,10 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         Arc::new(auth),
         Arc::new(registry),
         Arc::new(metrics::ServerMetrics::new()),
-    );
+    )
+    // MCP sessions are stateless HMAC tokens under `{data-dir}/session.key`: they survive this
+    // process. A corrupt key file fails startup instead of being regenerated.
+    .with_session_key_dir(&config.data_dir)?;
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&config.bind_addr).await?;

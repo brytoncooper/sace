@@ -1266,8 +1266,9 @@ impl RepoHandle {
             Arc::clone(&store),
             Arc::clone(clock),
             config.default_lease_ms,
-        );
-        Ok(Self {
+        )
+        .with_idempotency_ttl(crate::tx_store::DURABLE_RECORD_TTL_MS);
+        let handle = Self {
             entry,
             store,
             adapter,
@@ -1282,7 +1283,14 @@ impl RepoHandle {
             events,
             active_txs: AtomicUsize::new(0),
             mcp,
-        })
+        };
+        // Crash recovery (Model 20 `invAckedStageDurable`): a fresh runtime re-opens every live
+        // durable MCP tx under its own id with its last acknowledged staged state.
+        handle.hydrate_mcp_txs().map_err(|e| RegistryError::Store {
+            repo_id: handle.entry.repo_id.clone(),
+            message: format!("re-opening durable MCP transactions: {e}"),
+        })?;
+        Ok(handle)
     }
 
     /// This repo's MCP JSON-RPC runtime (see [`crate::repo_backend`]).

@@ -19,6 +19,7 @@ mod adapter_promotion_e2e;
 mod authoring_and_tests_e2e;
 mod bridges_e2e;
 mod dst_and_proptest;
+mod durable_tx_restart_dst;
 mod escape_fidelity_e2e;
 mod extract_soundness_e2e;
 mod git_bridge_e2e;

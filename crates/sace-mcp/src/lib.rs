@@ -2537,6 +2537,25 @@ impl McpServer {
     }
 }
 
+/// Crash-durable transaction hooks for hosts that persist their own `tx_id` sequence and every
+/// open tx (e.g. `sace-server`, Model 20 `models/durable_tx_restart.qnt`).
+impl McpServer {
+    /// Make the NEXT `begin_tx` tool call open exactly `tx_id` (allocated by the host from its
+    /// crash-durable sequence). The host must compare the id the call returns: an id that is
+    /// still open is skipped, never reused.
+    pub fn reserve_next_tx_id(&mut self, tx_id: u64) {
+        self.commit_engine.reserve_next_tx_id(tx_id);
+    }
+
+    /// Re-open a durable copy of an open tx under its own id after a restart (its base
+    /// snapshot is pinned first; an id already open is refused).
+    pub fn hydrate_tx(&mut self, store: &mut dyn ObjectStore, tx: TxHandle) -> Result<u64, String> {
+        self.commit_engine
+            .hydrate_tx(store, tx)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Wall clock for commit metadata (`Commit::timestamp_ms`): the injected
 /// [`sace_engine::Clock`] of the production server. The pure engine never reads time itself.
 #[derive(Debug, Default, Clone, Copy)]
