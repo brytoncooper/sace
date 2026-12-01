@@ -273,9 +273,24 @@ fn pull_response(repo_id: &str, report: &Value) -> Response {
 /// Merge retries after losing a CAS race on `target_ref` to concurrent agents.
 const PULL_MAX_CAS_RETRIES: usize = 8;
 
+/// [`sace_git::pull_from_git_advancing_worktree`] into the registered `repo_root`, which backs
+/// [`DEFAULT_TARGET_REF`] (#95): after the pull that checkout is fast-forwarded to the pulled Git
+/// commit, so `run_tests` never overlays the pulled symbols onto stale unmodelled files
+/// (`.lean`, `.qnt`, fixtures, `Cargo.lock`). Runs under the repo's writer lock, so concurrent
+/// pulls never race on the checkout.
+fn pull_into_repo_root(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn sace_engine::LanguageAdapter,
+    repo_root: &std::path::Path,
+    opts: &sace_git::PullOptions<'_>,
+) -> Result<sace_git::PullReport, GitBridgeError> {
+    sace_git::pull_from_git_advancing_worktree(store, adapter, repo_root, opts, DEFAULT_TARGET_REF)
+}
+
 /// Production [`RestBackend::git_pull`]: `git fetch` outside every lock (a slow remote never
 /// stalls this repo's writers), then `sace_git::pull_from_git` on the repo's ONE writer
-/// connection from its registered `repo_root`, authored by the caller. A merge / fast-forward
+/// connection from its registered `repo_root`, authored by the caller, then that checkout is
+/// fast-forwarded to the pulled commit ([`pull_into_repo_root`], #95). A merge / fast-forward
 /// that moved `target_ref` is published as a `commit` event so SSE subscribers see the new HEAD.
 pub(super) fn pull_on_runtime(
     state: &AppState,
@@ -305,9 +320,7 @@ pub(super) fn pull_on_runtime(
     let adapter = Arc::clone(handle.adapter());
     let mut report = handle
         .mcp()
-        .with_writer_store(|store| {
-            sace_git::pull_from_git(store, adapter.as_ref(), &repo_root, &opts)
-        })
+        .with_writer_store(|store| pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts))
         .map_err(|e| git_bridge_error(&e))?;
     report.fetched = params.fetch;
     if let Some(commit) = &report.merge_commit {
@@ -767,5 +780,216 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
         }
         assert_eq!(fake.pulls().len(), 3);
+    }
+
+    /// `git -C dir <args>` with a fixed identity; panics with stderr on failure.
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=sace-test",
+                "-c",
+                "user.email=sace-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    const LEAN_A: &str = "theorem pulled : True := trivial -- commit A\n";
+    const LEAN_B: &str = "theorem pulled : True := trivial -- commit B\n";
+
+    /// Server `repo_root` (`mirror`) of a bare `origin`, plus the teammate checkout `seed` that
+    /// pushes to it.
+    struct MirrorFixture {
+        seed: std::path::PathBuf,
+        mirror: std::path::PathBuf,
+        sha_a: String,
+        store: MemoryStore,
+        adapter: sace_adapter_md::MarkdownAdapter,
+    }
+
+    impl MirrorFixture {
+        /// Commit A (adapted `README.md` + unadapted `proofs/pulled.lean`) cloned into
+        /// `mirror` and imported into a `MemoryStore` with `main` and `origin-main` at A and
+        /// the Git cursor recorded, as `sace-server repo add --import` leaves it.
+        fn new(tag: &str) -> Self {
+            use sace_engine::LanguageAdapter as _;
+            let root = std::env::temp_dir().join(format!(
+                "sace-server-pull-worktree-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let seed = root.join("seed");
+            let origin = root.join("origin.git");
+            let mirror = root.join("mirror");
+            std::fs::create_dir_all(seed.join("proofs")).unwrap();
+            git_in(&seed, &["init", "--quiet", "--initial-branch=main"]);
+            std::fs::write(seed.join("README.md"), "# Notes\n\nAlpha.\n").unwrap();
+            std::fs::write(seed.join("proofs/pulled.lean"), LEAN_A).unwrap();
+            git_in(&seed, &["add", "-A"]);
+            git_in(&seed, &["commit", "--quiet", "-m", "A"]);
+            let (seed_s, origin_s, mirror_s) = (
+                seed.to_str().unwrap(),
+                origin.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            );
+            git_in(&root, &["clone", "--quiet", "--bare", seed_s, origin_s]);
+            git_in(&seed, &["remote", "add", "origin", origin_s]);
+            git_in(&root, &["clone", "--quiet", origin_s, mirror_s]);
+            let sha_a = git_in(&mirror, &["rev-parse", "HEAD"]);
+
+            let adapter = sace_adapter_md::MarkdownAdapter::new();
+            let mut store = MemoryStore::default();
+            let snapshot = adapter.import_repo(mirror_s).unwrap();
+            let snapshot_id = store.put_snapshot(snapshot).unwrap();
+            let commit_a = store
+                .put_commit(Commit::new(
+                    Vec::new(),
+                    snapshot_id,
+                    "seed",
+                    1,
+                    BTreeSet::new(),
+                ))
+                .unwrap();
+            store.cas_ref("main", None, commit_a.clone()).unwrap();
+            store
+                .cas_ref("origin-main", None, commit_a.clone())
+                .unwrap();
+            store.record_git_sha(&sha_a, &commit_a).unwrap();
+            store
+                .record_git_ref_cursor("origin-main", &sha_a, &commit_a)
+                .unwrap();
+            Self {
+                seed,
+                mirror,
+                sha_a,
+                store,
+                adapter,
+            }
+        }
+
+        /// A teammate pushes commit B editing BOTH the adapted `README.md` and the unadapted
+        /// `proofs/pulled.lean`; returns B's SHA.
+        fn teammate_pushes_b(&self) -> String {
+            std::fs::write(self.seed.join("README.md"), "# Notes\n\nBeta.\n").unwrap();
+            std::fs::write(self.seed.join("proofs/pulled.lean"), LEAN_B).unwrap();
+            git_in(&self.seed, &["commit", "--quiet", "-am", "B"]);
+            git_in(&self.seed, &["push", "--quiet", "origin", "main"]);
+            git_in(&self.seed, &["rev-parse", "HEAD"])
+        }
+
+        fn mirror_head(&self) -> String {
+            git_in(&self.mirror, &["rev-parse", "HEAD"])
+        }
+
+        fn mirror_lean(&self) -> String {
+            std::fs::read_to_string(self.mirror.join("proofs/pulled.lean")).unwrap()
+        }
+
+        fn pull(&mut self) -> sace_git::PullReport {
+            let opts = sace_git::PullOptions {
+                agent: "puller",
+                ..sace_git::PullOptions::default()
+            };
+            pull_into_repo_root(&mut self.store, &self.adapter, &self.mirror, &opts).unwrap()
+        }
+    }
+
+    #[test]
+    fn pull_fast_forwards_a_stale_repo_root_so_unadapted_files_match_the_pulled_commit() {
+        let mut fx = MirrorFixture::new("ff");
+        let sha_b = fx.teammate_pushes_b();
+
+        // #95: the bare Git bridge lands B in SACE but leaves repo_root's files at A.
+        let opts = sace_git::PullOptions {
+            agent: "puller",
+            ..sace_git::PullOptions::default()
+        };
+        let bare = sace_git::pull_from_git(&mut fx.store, &fx.adapter, &fx.mirror, &opts).unwrap();
+        assert!(bare.merged, "{bare:?}");
+        assert_eq!(bare.sync.git_to, sha_b);
+        assert_eq!(bare.worktree, None);
+        assert_eq!(fx.mirror_head(), fx.sha_a);
+        assert_eq!(
+            fx.mirror_lean(),
+            LEAN_A,
+            "stale unadapted file before the fix"
+        );
+
+        // The server's pull heals the already-stale checkout even though SACE is up to date.
+        let healed = fx.pull();
+        assert!(healed.merged, "{healed:?}");
+        assert_eq!(
+            healed.worktree,
+            Some(sace_git::WorktreeSync::Advanced {
+                from: fx.sha_a.clone(),
+                to: sha_b.clone(),
+            })
+        );
+        assert_eq!(fx.mirror_head(), sha_b);
+        assert_eq!(fx.mirror_lean(), LEAN_B);
+        assert_eq!(
+            std::fs::read_to_string(fx.mirror.join("README.md")).unwrap(),
+            "# Notes\n\nBeta.\n"
+        );
+        let report = serde_json::to_value(&healed).unwrap();
+        assert_eq!(report["worktree"]["status"], json!("advanced"));
+
+        let again = fx.pull();
+        assert_eq!(
+            again.worktree,
+            Some(sace_git::WorktreeSync::UpToDate { head: sha_b })
+        );
+    }
+
+    #[test]
+    fn pull_advances_a_clean_repo_root_in_the_same_call() {
+        let mut fx = MirrorFixture::new("same-call");
+        let sha_b = fx.teammate_pushes_b();
+        let report = fx.pull();
+        assert!(report.merged, "{report:?}");
+        assert!(
+            matches!(
+                report.worktree,
+                Some(sace_git::WorktreeSync::Advanced { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(fx.mirror_head(), sha_b);
+        assert_eq!(fx.mirror_lean(), LEAN_B);
+    }
+
+    #[test]
+    fn pull_never_clobbers_uncommitted_edits_in_repo_root() {
+        let mut fx = MirrorFixture::new("dirty");
+        let sha_b = fx.teammate_pushes_b();
+        let human = "theorem wip : True := trivial -- uncommitted human edit\n";
+        std::fs::write(fx.mirror.join("proofs/pulled.lean"), human).unwrap();
+
+        let report = fx.pull();
+        assert!(report.merged, "the SACE pull still lands: {report:?}");
+        assert_eq!(report.sync.git_to, sha_b);
+        assert!(
+            matches!(
+                report.worktree,
+                Some(sace_git::WorktreeSync::Skipped { .. })
+            ),
+            "{report:?}"
+        );
+        assert_eq!(fx.mirror_head(), fx.sha_a);
+        assert_eq!(fx.mirror_lean(), human);
     }
 }

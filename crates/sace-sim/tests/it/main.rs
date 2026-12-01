@@ -30,6 +30,7 @@ mod incremental_sync_e2e;
 mod merge_resolutions_e2e;
 mod offlock_tx_e2e;
 mod polyglot_and_fts_e2e;
+mod pull_mirror_sync_e2e;
 mod py_adapter_e2e;
 mod quint_adapter_e2e;
 mod rs_adapter_e2e;

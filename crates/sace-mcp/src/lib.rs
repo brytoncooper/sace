@@ -1026,7 +1026,7 @@ impl McpServer {
     /// MCP tool schema list for `tools/list`.
     /// `pull_from_git` (#55): one-step fetch + tracking-ref sync + symbol merge.
     fn pull_from_git_tool_schema() -> Value {
-        json!({ "name": "pull_from_git", "description": "One-step multi-dev pull: git fetch <remote> (working tree untouched), incrementally sync <remote>/<remote_branch> onto tracking_ref from its recorded Git cursor, then symbol-merge tracking_ref into target_ref (CAS-retried). Teammates' edits to other symbols of the same files merge cleanly; a same-symbol edit returns merged:false + conflicts with tracking_ref updated and target_ref untouched", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "remote": { "type": "string", "description": "Git remote (default origin)" }, "remote_branch": { "type": "string", "description": "Remote branch (default main)" }, "tracking_ref": { "type": "string", "description": "SACE ref mirroring remote/remote_branch (default origin-main)" }, "target_ref": { "type": "string", "description": "SACE ref to merge into (default main)" }, "from": { "type": "string", "description": "Git baseline (default: the cursor recorded for tracking_ref)" }, "fetch": { "type": "boolean", "description": "Run git fetch first (default true)" }, "max_cas_retries": { "type": "integer", "description": "Merge retries after losing a CAS race on target_ref (default 8)" } } } })
+        json!({ "name": "pull_from_git", "description": "One-step multi-dev pull: git fetch <remote>, incrementally sync <remote>/<remote_branch> onto tracking_ref from its recorded Git cursor, then symbol-merge tracking_ref into target_ref (CAS-retried). Teammates' edits to other symbols of the same files merge cleanly; a same-symbol edit returns merged:false + conflicts with tracking_ref updated and target_ref untouched", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "remote": { "type": "string", "description": "Git remote (default origin)" }, "remote_branch": { "type": "string", "description": "Remote branch (default main)" }, "tracking_ref": { "type": "string", "description": "SACE ref mirroring remote/remote_branch (default origin-main)" }, "target_ref": { "type": "string", "description": "SACE ref to merge into (default main)" }, "from": { "type": "string", "description": "Git baseline (default: the cursor recorded for tracking_ref)" }, "fetch": { "type": "boolean", "description": "Run git fetch first (default true)" }, "max_cas_retries": { "type": "integer", "description": "Merge retries after losing a CAS race on target_ref (default 8)" } } } })
     }
 
     pub fn tool_schemas() -> Value {
@@ -2098,8 +2098,24 @@ impl McpServer {
                         .and_then(|n| usize::try_from(n).ok())
                         .unwrap_or(8),
                 };
+                // #95: when `repo` IS this server's repo_root (the checkout run_tests overlays),
+                // fast-forward it to the pulled commit; any other host checkout is untouched.
+                let backs_run_tests = self
+                    .repo_root()
+                    .and_then(|root| fs::canonicalize(root).ok())
+                    .is_some_and(|root| fs::canonicalize(&repo).is_ok_and(|pulled| pulled == root));
                 if repo.is_empty() {
                     Err("repo is required".into())
+                } else if backs_run_tests {
+                    sace_git::pull_from_git_advancing_worktree(
+                        store,
+                        adapter,
+                        Path::new(&repo),
+                        &opts,
+                        "main",
+                    )
+                    .map_err(|e| e.to_string())
+                    .and_then(to_json)
                 } else {
                     sace_git::pull_from_git(store, adapter, Path::new(&repo), &opts)
                         .map_err(|e| e.to_string())
