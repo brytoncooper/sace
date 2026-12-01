@@ -983,7 +983,8 @@ impl McpServer {
                 json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "sace-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "sace-mcp", "version": "0.1.0" },
+                "instructions": SACE_MCP_AGENT_INSTRUCTIONS
                 })
             }
             "ping" => json!({}),
@@ -2524,6 +2525,20 @@ mod impact_tools;
 
 pub use dep_index::SharedDepCache;
 mod tx_reads;
+
+/// Concise workflow guidance returned in MCP `initialize.instructions` so every connected AI
+/// client uses SACE's symbol-level MVCC directly instead of falling back to Git worktrees or
+/// under-parallelizing out of fear of file conflicts.
+pub const SACE_MCP_AGENT_INSTRUCTIONS: &str = "\
+Use SACE MCP tools (read_symbol/read_symbols, read_container, grep_graph, search_symbols, \
+begin_tx, stage_batch, preview_tx, rebase_tx, run_tests, commit) for all code reading, editing, \
+testing, and committing. Do NOT create Git worktrees (git worktree / isolation:\"worktree\") or \
+duplicate local checkouts for parallel work: branch inside SACE (`create_branch` from `origin-main` \
+or `main`) instead, and only export to Git when opening a PR. SACE enforces symbol-level MVCC, so \
+many agents (10-20+) can safely work in parallel on the same SACE branch — even editing different \
+functions in the same file — and rebase cleanly with `rebase_tx`. Fan out boldly by module, symbol \
+group, and test suite instead of serializing a whole feature in one agent, and commit small \
+compiling slices (~3-10 symbols).";
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
 /// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
