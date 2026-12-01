@@ -104,15 +104,17 @@ fn tokenize(pattern: &str) -> Vec<Tok> {
             b'*' if b.get(i + 1) == Some(&b'*') => {
                 let at_segment_start = i == 0 || b[i - 1] == b'/';
                 if at_segment_start && b.get(i + 2) == Some(&b'/') {
+                    // `**/` ends at its slash: a `*` after it is the next segment's own token
+                    // (`**/*.ps1`), never part of the globstar.
                     out.push(Tok::GlobstarSlash);
                     i += 3;
                 } else {
                     out.push(Tok::Globstar);
                     i += 2;
-                }
-                // `***` and longer collapse into one globstar.
-                while b.get(i) == Some(&b'*') {
-                    i += 1;
+                    // `***` and longer collapse into one globstar.
+                    while b.get(i) == Some(&b'*') {
+                        i += 1;
+                    }
                 }
             }
             b'*' => {

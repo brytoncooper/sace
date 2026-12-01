@@ -1,0 +1,1090 @@
+//! Optional, sparse `sace.toml` repo facts (issue #142).
+//!
+//! A repository MAY commit a `sace.toml` at its root recording what auto-detection cannot know
+//! or gets wrong: adapter roots and path globs, named test commands, the paths the `run_tests`
+//! sandbox relies on, and Git bridge defaults. Four rules shape it:
+//!
+//! 1. **Optional and sparse.** No file means today's auto-detection, unchanged. Every key is an
+//!    override; nothing restates the repo.
+//! 2. **Validated on commit.** `sace.toml` is an ordinary container (imported by the built-in
+//!    `config` adapter), so it is edited through transactions, and the `commit` tool refuses a
+//!    commit that leaves it invalid or pointing at a path the commit removed
+//!    ([`snapshot::check_commit`]), naming the key.
+//! 3. **The snapshot is the source of truth.** It is read from a snapshot
+//!    ([`snapshot::load`]), never from the host checkout. Git settings live in the optional
+//!    `[bridges.git]` section.
+//! 4. **Repo facts only.** Secrets, ports, worker and memory limits and absolute paths are
+//!    refused. A value a machine must provide is NAMED (`requires_local`) and set in the repo's
+//!    `local.toml`, which lives in SACE's local state (`{data_dir}/{repo_id}.local.toml`), never
+//!    in the checkout ([`LocalConfig`]).
+
+pub mod snapshot;
+pub mod value;
+
+use sace_adapter_text::pattern::Pattern;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use value::Value;
+
+/// Repo-relative path of the committed file.
+pub const CONFIG_PATH: &str = "sace.toml";
+
+/// Largest accepted `sace.toml` / `local.toml`.
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+/// One problem with a config file: the dotted key it concerns (`adapters[0].root`, `""` for the
+/// whole file) and what is wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigIssue {
+    pub key: String,
+    pub message: String,
+}
+
+impl ConfigIssue {
+    fn new(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.key.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.key, self.message)
+        }
+    }
+}
+
+/// `issues` as one line per issue, prefixed with `file`.
+pub fn render_issues(file: &str, issues: &[ConfigIssue]) -> String {
+    issues
+        .iter()
+        .map(|i| format!("{file}: {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The error message of a commit refused by [`snapshot::check_commit`].
+pub fn commit_refusal(issues: &[ConfigIssue]) -> String {
+    format!(
+        "commit refused: it leaves {CONFIG_PATH} invalid or stale (the tx stays open; fix \
+         {CONFIG_PATH} in this tx and commit again)\n{}",
+        render_issues(CONFIG_PATH, issues)
+    )
+}
+
+/// The compiled path globs of a [`RepoConfig`] (see [`RepoConfig::admits`]).
+#[derive(Debug, Clone, Default)]
+pub struct PathScope {
+    exclude: Vec<Pattern>,
+    /// language -> (include, exclude); an empty include admits everything.
+    adapters: BTreeMap<String, (Vec<Pattern>, Vec<Pattern>)>,
+}
+
+impl PathScope {
+    /// Whether `language` may import repo-relative `path`.
+    pub fn admits(&self, language: &str, path: &str) -> bool {
+        let any = |patterns: &[Pattern]| patterns.iter().any(|p| p.matches(path));
+        if any(&self.exclude) {
+            return false;
+        }
+        match self.adapters.get(language) {
+            None => true,
+            Some((include, exclude)) => !any(exclude) && (include.is_empty() || any(include)),
+        }
+    }
+}
+
+/// The parsed, validated `sace.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RepoConfig {
+    pub repo: RepoSection,
+    pub adapters: Vec<AdapterSection>,
+    pub tests: BTreeMap<String, TestSuite>,
+    pub sandbox: SandboxSection,
+    #[serde(rename = "bridges.git")]
+    pub git: GitBridge,
+}
+
+/// `[repo]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RepoSection {
+    /// Globs no adapter imports (on top of each adapter's own exclusions).
+    pub exclude: Vec<String>,
+}
+
+/// One `[[adapters]]` entry: layout facts for an adapter registered for the repo. The command
+/// that runs the adapter stays in the server's registry (it is machine-specific).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AdapterSection {
+    pub lang: String,
+    /// Directory the adapter resolves from instead of walking up from each file (TypeScript:
+    /// the workspace root; `tsconfig` `paths` resolve from its project file).
+    pub root: Option<String>,
+    /// The project file the adapter reads its settings from (TypeScript: the `tsconfig`).
+    pub project: Option<String>,
+    /// When set, the adapter imports only paths matching one of these globs. For the built-in
+    /// `text` adapter they are ADDED to its registered patterns.
+    pub include: Vec<String>,
+    /// Paths the adapter never imports.
+    pub exclude: Vec<String>,
+}
+
+/// One `[tests.<name>]` suite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TestSuite {
+    /// Program and arguments (`run_tests(suite: name)` runs exactly this).
+    pub command: Vec<String>,
+    /// Working directory inside the sandbox (repo-relative; default the repo root).
+    pub cwd: Option<String>,
+    /// Test files this suite runs (`find_impacted_tests` groups impacted tests by suite).
+    #[serde(rename = "match")]
+    pub matches: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Environment variables each machine must provide (in `local.toml` `[env]`, or the
+    /// server's own environment); the values are never committed.
+    pub requires_local: Vec<String>,
+}
+
+/// `[sandbox]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SandboxSection {
+    /// Host directories the `run_tests` sandbox links instead of rebuilding (installed
+    /// dependencies, virtualenvs). The sandbox already links every untouched directory, so
+    /// these are a readiness contract: `doctor --runtime` and `repo config check` report the ones
+    /// missing from the host checkout.
+    pub reuse: Vec<String>,
+}
+
+/// `[bridges.git]`: defaults for `git pull` / `git status` (each field falls back to the
+/// built-in default when absent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct GitBridge {
+    pub remote: Option<String>,
+    pub branch: Option<String>,
+    pub tracking_ref: Option<String>,
+}
+
+impl GitBridge {
+    /// `self`, with each field `local` sets replaced.
+    #[must_use]
+    pub fn overlaid(&self, local: &Self) -> Self {
+        Self {
+            remote: local.remote.clone().or_else(|| self.remote.clone()),
+            branch: local.branch.clone().or_else(|| self.branch.clone()),
+            tracking_ref: local
+                .tracking_ref
+                .clone()
+                .or_else(|| self.tracking_ref.clone()),
+        }
+    }
+}
+
+/// The per-machine `local.toml` (`{data_dir}/{repo_id}.local.toml`): machine values and
+/// overrides that must never be committed. It may hold secrets and ports; it may NOT change the
+/// graph (`[repo]`, `[[adapters]]`), so every machine imports the same snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LocalConfig {
+    /// Machine values handed to every suite run (and satisfying `requires_local`).
+    pub env: BTreeMap<String, String>,
+    pub tests: BTreeMap<String, LocalSuite>,
+    #[serde(rename = "bridges.git")]
+    pub git: GitBridge,
+}
+
+/// A `local.toml` `[tests.<name>]`: overrides of the committed suite field by field (a suite
+/// that is only local must set `command`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LocalSuite {
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    #[serde(rename = "match")]
+    pub matches: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// A suite resolved for one run: committed suite, local overrides and machine values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedSuite {
+    pub name: String,
+    pub command: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Local file name of `repo_id`'s `local.toml` inside the data dir.
+pub fn local_file_name(repo_id: &str) -> String {
+    format!("{repo_id}.local.toml")
+}
+
+impl RepoConfig {
+    /// Parse and validate `sace.toml` text, collecting every issue.
+    pub fn parse(text: &str) -> Result<Self, Vec<ConfigIssue>> {
+        let root = parse_root(text)?;
+        let mut issues = Vec::new();
+        let config = Self::from_root(root, &mut issues);
+        if issues.is_empty() {
+            Ok(config)
+        } else {
+            Err(issues)
+        }
+    }
+
+    fn from_root(root: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssue>) -> Self {
+        let mut config = Self::default();
+        let mut top = Fields::new(String::new(), root);
+        if let Some(repo) = top.table("repo", issues) {
+            let mut f = Fields::new("repo".into(), repo);
+            if f.take("eol").is_some() {
+                issues.push(ConfigIssue::new(
+                    "repo.eol",
+                    "a line-ending policy is not supported yet (tracked in #61); remove the key",
+                ));
+            }
+            config.repo.exclude = f.globs("exclude", issues);
+            f.finish(&["exclude"], issues);
+        }
+        if let Some(list) = top.take("adapters") {
+            config.adapters = adapter_sections(list, issues);
+        }
+        if let Some(tests) = top.table("tests", issues) {
+            for (name, suite) in tests {
+                let key = format!("tests.{name}");
+                check_suite_name(&key, &name, issues);
+                let Value::Table(suite) = suite else {
+                    issues.push(ConfigIssue::new(&key, "must be a table"));
+                    continue;
+                };
+                config
+                    .tests
+                    .insert(name, test_suite(Fields::new(key, suite), issues));
+            }
+        }
+        if let Some(sandbox) = top.table("sandbox", issues) {
+            let mut f = Fields::new("sandbox".into(), sandbox);
+            config.sandbox.reuse = f.paths("reuse", issues);
+            f.finish(&["reuse"], issues);
+        }
+        if let Some(bridges) = top.table("bridges", issues) {
+            config.git = bridges_section(bridges, issues);
+        }
+        top.finish(&["repo", "adapters", "tests", "sandbox", "bridges"], issues);
+        config
+    }
+
+    /// Paths this config names that `paths` (every container path of a snapshot) does not hold:
+    /// `adapters[i].root` / `project` and `tests.<name>.cwd` must name a file or a directory
+    /// holding at least one file of the snapshot. Globs and `sandbox.reuse` (host directories
+    /// such as `node_modules`, never in the graph) are not checked here.
+    pub fn dangling_paths(&self, paths: &BTreeSet<String>) -> Vec<ConfigIssue> {
+        let mut out = Vec::new();
+        let mut check = |key: String, path: &str| {
+            if !path_exists(paths, path) {
+                out.push(ConfigIssue::new(
+                    key,
+                    format!(
+                        "`{path}` names no file or directory in this snapshot (renamed or \
+                         deleted?); update `{CONFIG_PATH}` in the same commit"
+                    ),
+                ));
+            }
+        };
+        for (i, a) in self.adapters.iter().enumerate() {
+            if let Some(root) = &a.root {
+                check(format!("adapters[{i}].root"), root);
+            }
+            if let Some(project) = &a.project {
+                check(format!("adapters[{i}].project"), project);
+            }
+        }
+        for (name, suite) in &self.tests {
+            if let Some(cwd) = &suite.cwd {
+                check(format!("tests.{name}.cwd"), cwd);
+            }
+        }
+        out
+    }
+
+    /// The `[[adapters]]` entry of `lang`, if any.
+    pub fn adapter(&self, lang: &str) -> Option<&AdapterSection> {
+        self.adapters.iter().find(|a| a.lang == lang)
+    }
+
+    /// Whether `language` may import repo-relative `path`: not excluded by `[repo].exclude` or
+    /// the language's `exclude`, and matched by its `include` when it sets one (`text` is
+    /// exempt from `include`: there the globs widen the adapter's own patterns).
+    pub fn admits(&self, language: &str, path: &str) -> bool {
+        self.path_scope().admits(language, path)
+    }
+
+    /// [`Self::admits`] with every glob parsed once (for checking many paths, e.g. an import).
+    pub fn path_scope(&self) -> PathScope {
+        let compile = |globs: &[String]| -> Vec<Pattern> {
+            globs
+                .iter()
+                .filter_map(|g| Pattern::parse(g).ok())
+                .collect()
+        };
+        PathScope {
+            exclude: compile(&self.repo.exclude),
+            adapters: self
+                .adapters
+                .iter()
+                .map(|a| {
+                    let include = if a.lang == sace_adapter_text::LANGUAGE {
+                        Vec::new()
+                    } else {
+                        compile(&a.include)
+                    };
+                    (a.lang.clone(), (include, compile(&a.exclude)))
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether this config changes which files are imported (any exclude or include).
+    pub fn scopes_paths(&self) -> bool {
+        !self.repo.exclude.is_empty()
+            || self
+                .adapters
+                .iter()
+                .any(|a| !a.exclude.is_empty() || !a.include.is_empty())
+    }
+
+    /// Names of the suites whose `match` globs select repo-relative `path`, with `local`'s
+    /// `match` overrides applied.
+    pub fn suites_for_path(&self, path: &str, local: Option<&LocalConfig>) -> Vec<String> {
+        let mut names: BTreeSet<&String> = self.tests.keys().collect();
+        if let Some(local) = local {
+            names.extend(local.tests.keys());
+        }
+        names
+            .into_iter()
+            .filter(|name| {
+                let globs = local
+                    .and_then(|l| l.tests.get(*name))
+                    .and_then(|s| s.matches.as_ref())
+                    .or_else(|| self.tests.get(*name).map(|s| &s.matches));
+                globs.is_some_and(|globs| {
+                    globs
+                        .iter()
+                        .filter_map(|g| Pattern::parse(g).ok())
+                        .any(|p| p.matches(path))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Resolve suite `name` for a run: the committed suite overlaid by `local`, its env plus
+    /// every local machine value, and each `requires_local` name taken from `local` or, failing
+    /// that, `host_env` (the server's own environment). A missing value is an error naming it
+    /// and where to set it.
+    pub fn resolve_suite(
+        &self,
+        name: &str,
+        local: Option<&LocalConfig>,
+        host_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedSuite, String> {
+        let committed = self.tests.get(name);
+        let overrides = local.and_then(|l| l.tests.get(name));
+        if committed.is_none() && overrides.is_none() {
+            let mut known: Vec<&String> = self.tests.keys().collect();
+            if let Some(l) = local {
+                known.extend(l.tests.keys());
+            }
+            return Err(format!(
+                "no test suite `{name}` in `{CONFIG_PATH}` or local.toml (known: {})",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known
+                        .iter()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+        let base = committed.cloned().unwrap_or_default();
+        let command = overrides
+            .and_then(|o| o.command.clone())
+            .unwrap_or(base.command);
+        if command.is_empty() {
+            return Err(format!(
+                "test suite `{name}` has no `command` (set one in `{CONFIG_PATH}` or local.toml)"
+            ));
+        }
+        let cwd = overrides.and_then(|o| o.cwd.clone()).or(base.cwd);
+        let mut env: BTreeMap<String, String> = base.env;
+        if let Some(local) = local {
+            env.extend(local.env.clone());
+        }
+        if let Some(o) = overrides {
+            env.extend(o.env.clone());
+        }
+        let mut missing = Vec::new();
+        for var in &base.requires_local {
+            if env.contains_key(var) {
+                continue;
+            }
+            match host_env(var) {
+                Some(v) => {
+                    env.insert(var.clone(), v);
+                }
+                None => missing.push(var.as_str()),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "test suite `{name}` requires local value(s) {} this machine does not provide: \
+                 set them under `[env]` in the repo's local.toml ({{data_dir}}/<repo>.local.toml) \
+                 or in the server's environment",
+                missing.join(", ")
+            ));
+        }
+        Ok(ResolvedSuite {
+            name: name.to_string(),
+            command,
+            cwd,
+            env: env.into_iter().collect(),
+        })
+    }
+
+    /// `requires_local` names of every suite that neither `local` nor `host_env` provides, as
+    /// `(suite, name)`.
+    pub fn missing_local_values(
+        &self,
+        local: Option<&LocalConfig>,
+        host_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (suite, s) in &self.tests {
+            for var in &s.requires_local {
+                let provided = local.is_some_and(|l| {
+                    l.env.contains_key(var)
+                        || l.tests.get(suite).is_some_and(|t| t.env.contains_key(var))
+                }) || s.env.contains_key(var)
+                    || host_env(var).is_some();
+                if !provided {
+                    out.push((suite.clone(), var.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl LocalConfig {
+    /// Parse and validate a `local.toml`.
+    pub fn parse(text: &str) -> Result<Self, Vec<ConfigIssue>> {
+        let root = parse_root(text)?;
+        let mut issues = Vec::new();
+        let mut local = Self::default();
+        let mut top = Fields::new(String::new(), root);
+        for graph_key in ["repo", "adapters"] {
+            if top.take(graph_key).is_some() {
+                issues.push(ConfigIssue::new(
+                    graph_key,
+                    "changes the graph, so it belongs in the committed sace.toml (every machine \
+                     must import the same snapshot)",
+                ));
+            }
+        }
+        if let Some(env) = top.table("env", &mut issues) {
+            local.env = string_map("env", env, false, &mut issues);
+        }
+        if let Some(tests) = top.table("tests", &mut issues) {
+            for (name, suite) in tests {
+                let key = format!("tests.{name}");
+                check_suite_name(&key, &name, &mut issues);
+                let Value::Table(suite) = suite else {
+                    issues.push(ConfigIssue::new(&key, "must be a table"));
+                    continue;
+                };
+                let mut f = Fields::new(key.clone(), suite);
+                let command = f
+                    .take("command")
+                    .map(|v| command_list(&format!("{key}.command"), v, false, &mut issues));
+                let cwd = f.path("cwd", &mut issues);
+                let matches = f
+                    .take("match")
+                    .map(|v| glob_list(&format!("{key}.match"), v, &mut issues));
+                let env = f
+                    .table("env", &mut issues)
+                    .map(|t| string_map(&format!("{key}.env"), t, false, &mut issues))
+                    .unwrap_or_default();
+                f.finish(&["command", "cwd", "match", "env"], &mut issues);
+                local.tests.insert(
+                    name,
+                    LocalSuite {
+                        command,
+                        cwd,
+                        matches,
+                        env,
+                    },
+                );
+            }
+        }
+        if let Some(bridges) = top.table("bridges", &mut issues) {
+            local.git = bridges_section(bridges, &mut issues);
+        }
+        top.finish(&["env", "tests", "bridges"], &mut issues);
+        if issues.is_empty() {
+            Ok(local)
+        } else {
+            Err(issues)
+        }
+    }
+}
+
+fn parse_root(text: &str) -> Result<BTreeMap<String, Value>, Vec<ConfigIssue>> {
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err(vec![ConfigIssue::new(
+            "",
+            format!("file is larger than {MAX_CONFIG_BYTES} bytes"),
+        )]);
+    }
+    value::parse(text).map_err(|e| {
+        vec![ConfigIssue::new(
+            "",
+            format!("line {}: {}", e.line, e.message),
+        )]
+    })
+}
+
+/// Whether `path` is a file of `paths` or a directory holding one.
+fn path_exists(paths: &BTreeSet<String>, path: &str) -> bool {
+    if paths.contains(path) {
+        return true;
+    }
+    let dir = format!("{path}/");
+    paths
+        .range(dir.clone()..)
+        .next()
+        .is_some_and(|p| p.starts_with(&dir))
+}
+
+/// The keys of one table, consumed as they are read; whatever is left over is an unknown key.
+struct Fields {
+    prefix: String,
+    table: BTreeMap<String, Value>,
+}
+
+impl Fields {
+    fn new(prefix: String, table: BTreeMap<String, Value>) -> Self {
+        Self { prefix, table }
+    }
+
+    fn key(&self, name: &str) -> String {
+        if self.prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}.{name}", self.prefix)
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<Value> {
+        self.table.remove(name)
+    }
+
+    fn table(
+        &mut self,
+        name: &str,
+        issues: &mut Vec<ConfigIssue>,
+    ) -> Option<BTreeMap<String, Value>> {
+        match self.take(name)? {
+            Value::Table(t) => Some(t),
+            other => {
+                issues.push(ConfigIssue::new(
+                    self.key(name),
+                    format!("must be a table, not {}", other.kind()),
+                ));
+                None
+            }
+        }
+    }
+
+    fn string(&mut self, name: &str, issues: &mut Vec<ConfigIssue>) -> Option<String> {
+        let key = self.key(name);
+        match self.take(name)? {
+            Value::String(s) => Some(s),
+            other => {
+                issues.push(ConfigIssue::new(
+                    key,
+                    format!("must be a string, not {}", other.kind()),
+                ));
+                None
+            }
+        }
+    }
+
+    fn path(&mut self, name: &str, issues: &mut Vec<ConfigIssue>) -> Option<String> {
+        let key = self.key(name);
+        let raw = self.string(name, issues)?;
+        match normalize_rel_path(&raw) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                issues.push(ConfigIssue::new(key, e));
+                None
+            }
+        }
+    }
+
+    fn paths(&mut self, name: &str, issues: &mut Vec<ConfigIssue>) -> Vec<String> {
+        let key = self.key(name);
+        let Some(v) = self.take(name) else {
+            return Vec::new();
+        };
+        strings(&key, v, issues)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, s)| match normalize_rel_path(&s) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    issues.push(ConfigIssue::new(format!("{key}[{i}]"), e));
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn globs(&mut self, name: &str, issues: &mut Vec<ConfigIssue>) -> Vec<String> {
+        let key = self.key(name);
+        self.take(name)
+            .map(|v| glob_list(&key, v, issues))
+            .unwrap_or_default()
+    }
+
+    /// Report every key not consumed (`expected` lists the valid ones).
+    fn finish(self, expected: &[&str], issues: &mut Vec<ConfigIssue>) {
+        for name in self.table.keys() {
+            let key = if self.prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{}.{name}", self.prefix)
+            };
+            issues.push(ConfigIssue::new(
+                key,
+                format!("unknown key (expected one of: {})", expected.join(", ")),
+            ));
+        }
+    }
+}
+
+fn adapter_sections(list: Value, issues: &mut Vec<ConfigIssue>) -> Vec<AdapterSection> {
+    let Value::Array(items) = list else {
+        issues.push(ConfigIssue::new(
+            "adapters",
+            "must be an array of tables (`[[adapters]]`)",
+        ));
+        return Vec::new();
+    };
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let key = format!("adapters[{i}]");
+        let Value::Table(table) = item else {
+            issues.push(ConfigIssue::new(&key, "must be a table"));
+            continue;
+        };
+        let mut f = Fields::new(key.clone(), table);
+        let lang = f.string("lang", issues).unwrap_or_default();
+        if lang.is_empty()
+            || !lang
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            issues.push(ConfigIssue::new(
+                format!("{key}.lang"),
+                "must be a registered adapter's language name (e.g. `typescript`, `text`)",
+            ));
+        } else if let Some(first) = seen.insert(lang.clone(), i) {
+            issues.push(ConfigIssue::new(
+                format!("{key}.lang"),
+                format!("`{lang}` is already configured by adapters[{first}]"),
+            ));
+        }
+        let section = AdapterSection {
+            root: f.path("root", issues),
+            project: f.path("project", issues),
+            include: f.globs("include", issues),
+            exclude: f.globs("exclude", issues),
+            lang,
+        };
+        f.finish(&["lang", "root", "project", "include", "exclude"], issues);
+        out.push(section);
+    }
+    out
+}
+
+fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
+    let key = f.prefix.clone();
+    let command = if let Some(v) = f.take("command") {
+        command_list(&format!("{key}.command"), v, true, issues)
+    } else {
+        issues.push(ConfigIssue::new(
+            format!("{key}.command"),
+            "is required (an array: program, then arguments)",
+        ));
+        Vec::new()
+    };
+    let cwd = f.path("cwd", issues);
+    let matches = f.globs("match", issues);
+    let env = f
+        .table("env", issues)
+        .map(|t| string_map(&format!("{key}.env"), t, true, issues))
+        .unwrap_or_default();
+    let requires_local: Vec<String> = f
+        .take("requires_local")
+        .map(|v| strings(&format!("{key}.requires_local"), v, issues))
+        .unwrap_or_default();
+    for (i, var) in requires_local.iter().enumerate() {
+        let k = format!("{key}.requires_local[{i}]");
+        if !is_env_name(var) {
+            issues.push(ConfigIssue::new(
+                k,
+                format!("`{var}` is not an environment variable name"),
+            ));
+        } else if env.contains_key(var) {
+            issues.push(ConfigIssue::new(
+                k,
+                format!("`{var}` is also set in `env`; a local value must not be committed"),
+            ));
+        }
+    }
+    f.finish(
+        &["command", "cwd", "match", "env", "requires_local"],
+        issues,
+    );
+    TestSuite {
+        command,
+        cwd,
+        matches,
+        env,
+        requires_local,
+    }
+}
+
+fn bridges_section(bridges: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssue>) -> GitBridge {
+    let mut top = Fields::new("bridges".into(), bridges);
+    let mut git = GitBridge::default();
+    if let Some(table) = top.table("git", issues) {
+        let mut f = Fields::new("bridges.git".into(), table);
+        git.remote = f.string("remote", issues);
+        git.branch = f.string("branch", issues);
+        git.tracking_ref = f.string("tracking_ref", issues);
+        for (name, v) in [
+            ("remote", &git.remote),
+            ("branch", &git.branch),
+            ("tracking_ref", &git.tracking_ref),
+        ] {
+            if let Some(v) = v
+                && !is_ref_name(v)
+            {
+                issues.push(ConfigIssue::new(
+                    format!("bridges.git.{name}"),
+                    "must be a non-blank name of at most 255 bytes without spaces or control \
+                     characters that does not start with `-`",
+                ));
+            }
+        }
+        if git.tracking_ref.as_deref() == Some("main") {
+            issues.push(ConfigIssue::new(
+                "bridges.git.tracking_ref",
+                "must not be `main`: the tracking ref mirrors the remote and is never the active \
+                 branch",
+            ));
+        }
+        f.finish(&["remote", "branch", "tracking_ref"], issues);
+    }
+    top.finish(&["git"], issues);
+    git
+}
+
+fn check_suite_name(key: &str, name: &str, issues: &mut Vec<ConfigIssue>) {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        issues.push(ConfigIssue::new(
+            key,
+            "suite names use letters, digits, `_` and `-` only",
+        ));
+    }
+}
+
+fn strings(key: &str, v: Value, issues: &mut Vec<ConfigIssue>) -> Vec<String> {
+    let Value::Array(items) = v else {
+        issues.push(ConfigIssue::new(
+            key,
+            format!("must be an array of strings, not {}", v.kind()),
+        ));
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            Value::String(s) => Some(s),
+            other => {
+                issues.push(ConfigIssue::new(
+                    format!("{key}[{i}]"),
+                    format!("must be a string, not {}", other.kind()),
+                ));
+                None
+            }
+        })
+        .collect()
+}
+
+fn glob_list(key: &str, v: Value, issues: &mut Vec<ConfigIssue>) -> Vec<String> {
+    strings(key, v, issues)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, g)| match Pattern::parse(&g) {
+            Ok(_) => Some(g),
+            Err(e) => {
+                issues.push(ConfigIssue::new(format!("{key}[{i}]"), e));
+                None
+            }
+        })
+        .collect()
+}
+
+/// A command array; `committed` refuses machine-specific programs and secret-looking arguments.
+fn command_list(
+    key: &str,
+    v: Value,
+    committed: bool,
+    issues: &mut Vec<ConfigIssue>,
+) -> Vec<String> {
+    let command = strings(key, v, issues);
+    if command.is_empty() || command.iter().any(String::is_empty) {
+        issues.push(ConfigIssue::new(
+            key,
+            "must be a non-empty array of non-empty strings (program, then arguments)",
+        ));
+        return command;
+    }
+    if committed {
+        if is_absolute_path(&command[0]) {
+            issues.push(ConfigIssue::new(
+                format!("{key}[0]"),
+                "is an absolute path, which is machine-specific: name a program on PATH or a \
+                 repo-relative path, and put machine paths in local.toml",
+            ));
+        }
+        for (i, arg) in command.iter().enumerate() {
+            if let Some(why) = secret_value(arg) {
+                issues.push(ConfigIssue::new(
+                    format!("{key}[{i}]"),
+                    format!("{why}; secrets belong in local.toml, never in the repo"),
+                ));
+            }
+        }
+    }
+    command
+}
+
+/// An `env` table; `committed` refuses secret, machine-specific and absolute-path values.
+fn string_map(
+    key: &str,
+    table: BTreeMap<String, Value>,
+    committed: bool,
+    issues: &mut Vec<ConfigIssue>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (name, v) in table {
+        let k = format!("{key}.{name}");
+        let Value::String(value) = v else {
+            issues.push(ConfigIssue::new(
+                k,
+                format!("must be a string, not {}", v.kind()),
+            ));
+            continue;
+        };
+        if !is_env_name(&name) {
+            issues.push(ConfigIssue::new(
+                k,
+                "is not an environment variable name ([A-Za-z_][A-Za-z0-9_]*)",
+            ));
+            continue;
+        }
+        if committed {
+            if let Some(why) = secret_env_name(&name) {
+                issues.push(ConfigIssue::new(
+                    k,
+                    format!(
+                        "{why}: secrets never go in the repo; list `{name}` in `requires_local` \
+                         and set it in local.toml"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(why) = machine_env_name(&name) {
+                issues.push(ConfigIssue::new(
+                    k,
+                    format!(
+                        "{why}: list `{name}` in `requires_local` and set it per machine in \
+                         local.toml"
+                    ),
+                ));
+                continue;
+            }
+            if is_absolute_path(&value) {
+                issues.push(ConfigIssue::new(
+                    k,
+                    "is an absolute path, which is machine-specific: use a repo-relative path or \
+                     set it in local.toml",
+                ));
+                continue;
+            }
+            if let Some(why) = secret_value(&value) {
+                issues.push(ConfigIssue::new(
+                    k,
+                    format!("{why}; secrets belong in local.toml, never in the repo"),
+                ));
+                continue;
+            }
+        }
+        out.insert(name, value);
+    }
+    out
+}
+
+/// `raw` as a normalised repo-relative path (`/`-separated, no leading `./`, no trailing `/`), or
+/// why it is not one.
+pub fn normalize_rel_path(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("./").unwrap_or(s);
+    let s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return Err("must be a non-empty repo-relative path".into());
+    }
+    if s.contains(['\\', '\0']) {
+        return Err(format!(
+            "`{}` holds a backslash or NUL; use `/` separators",
+            s.escape_default()
+        ));
+    }
+    if is_absolute_path(s) {
+        return Err(format!(
+            "`{s}` is absolute; paths in sace.toml are relative to the repo root"
+        ));
+    }
+    if s.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "`{s}` must not contain empty, `.` or `..` segments"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn is_absolute_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with("\\\\")
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+fn is_env_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_ref_name(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 255
+        && !s.starts_with('-')
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Why environment variable `name` looks like it holds a secret.
+fn secret_env_name(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    let segs: Vec<&str> = upper.split('_').filter(|s| !s.is_empty()).collect();
+    let secret = segs.iter().any(|s| {
+        matches!(
+            *s,
+            "TOKEN"
+                | "TOKENS"
+                | "SECRET"
+                | "SECRETS"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "APIKEY"
+        )
+    }) || segs.windows(2).any(|w| {
+        w[1] == "KEY" && matches!(w[0], "API" | "PRIVATE" | "ACCESS" | "SECRET" | "SIGNING")
+    });
+    secret.then_some("the name looks like a secret")
+}
+
+/// Why environment variable `name` looks machine-specific (ports, worker / memory limits).
+fn machine_env_name(name: &str) -> Option<&'static str> {
+    let upper = name.to_ascii_uppercase();
+    upper
+        .split('_')
+        .any(|s| {
+            matches!(
+                s,
+                "PORT" | "WORKERS" | "JOBS" | "THREADS" | "MEMORY" | "RAM" | "CPUS"
+            )
+        })
+        .then_some("a port, worker or memory setting is machine tuning, not a repo fact")
+}
+
+/// Why `value` looks like a credential (well-known token prefixes, private keys, URLs with a
+/// password).
+fn secret_value(value: &str) -> Option<&'static str> {
+    const PREFIXES: [&str; 11] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "sk-",
+        "sk_live_",
+        "AKIA",
+    ];
+    let v = value.trim();
+    if v.contains("-----BEGIN") {
+        return Some("the value looks like a private key");
+    }
+    if PREFIXES
+        .iter()
+        .any(|p| v.starts_with(p) && v.len() >= p.len() + 12)
+    {
+        return Some("the value looks like an access token");
+    }
+    if let Some((_, rest)) = v.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains(':')
+        {
+            return Some("the value is a URL with a password");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,173 @@
+# Repo facts: `sace.toml`
+
+A repository may commit a `sace.toml` at its root to record what SACE would otherwise guess about
+its layout: where a TypeScript workspace lives, which extra files the text adapter imports, which
+paths no adapter should import, the commands that run each test suite, and the Git branch the
+bridge follows. It is optional: without it, auto-detection works exactly as before.
+
+## Rules
+
+1. **Optional and sparse.** Write only the overrides and globs where detection is wrong or
+   ambiguous. An empty file, or none, changes nothing.
+2. **Validated on commit.** `sace.toml` is an ordinary container in the graph (the built-in
+   `config` adapter imports it, so register `--adapter config=builtin`). Edit it through a SACE
+   transaction like any file. The `commit` tool refuses a commit that:
+   - creates or edits `sace.toml` so that it is invalid or names a path the result does not hold;
+   - leaves an unedited `sace.toml` naming a path the commit removed (for example renaming
+     `frontend/` while `[[adapters]] root = "frontend"`).
+
+   The refusal names every bad key (`config_issues` in the result), and the transaction stays
+   open, so fix `sace.toml` in the same transaction and commit again. An import whose `sace.toml`
+   is invalid, stale, or not imported by any adapter is refused the same way.
+3. **The snapshot is the source of truth.** SACE reads `sace.toml` from the graph (the head of
+   `main` when a repo opens, or the tx or ref a tool targets), never from the host checkout. The
+   import is the one moment the checkout is read.
+4. **Repo facts only.** Tokens, passwords, keys, ports, worker or memory limits, and absolute paths
+   are refused. A value each machine must provide is named in `requires_local` and set in that
+   machine's `local.toml` (see below).
+
+## Schema
+
+```toml
+[repo]
+exclude = ["frontend/vendor/**"]        # globs no adapter imports
+
+[[adapters]]                            # layout facts for a REGISTERED adapter (commands stay in the registry)
+lang = "typescript"
+root = "frontend"                       # resolve from this directory instead of walking up from each file
+project = "frontend/tsconfig.base.json" # the tsconfig whose compilerOptions / paths apply
+include = ["frontend/**"]               # optional: import only these paths
+exclude = ["**/*.gen.ts"]               # optional: never import these paths
+
+[[adapters]]
+lang = "text"
+include = ["**/*.ps1", "**/*.psm1"]     # for the built-in text adapter, ADDED to its patterns
+
+[tests.backend]                         # one table per suite
+command = ["python", "-m", "pytest"]    # program, then arguments (no shell)
+cwd = "backend/django"                  # working directory in the run_tests sandbox
+match = ["backend/django/**/test_*.py"] # the test files this suite runs
+env = { DJANGO_ENV = "local_test" }
+requires_local = ["DJANGO_LOCAL_TEST_PG_PORT"]  # each machine provides it; never committed
+
+[sandbox]
+reuse = ["frontend/node_modules"]       # host dirs run_tests relies on (see below)
+
+[bridges.git]                           # defaults for git pull / git status
+remote = "origin"
+branch = "master"
+tracking_ref = "origin-main"
+```
+
+Paths are repo-relative with `/` separators on every OS. Globs use the text adapter's syntax: `*`
+(within a segment), `?`, `**` (any depth); a glob without `/` matches the file name. Only strings,
+booleans, arrays and tables are accepted. Unknown keys are refused with the list of valid ones.
+
+### What each section does
+
+| Section | Effect |
+|---|---|
+| `[repo] exclude` | The router imports no path these globs match, for every adapter it routes. Containers a sidecar imported there are dropped with their symbols and the edges into them, and no container can be created there. |
+| `[[adapters]] root` / `project` | Passed to that adapter's sidecar as absolute `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`. The TypeScript adapter then reads `compilerOptions` and `paths` from that project (default: the root's `tsconfig.base.json`, then `tsconfig.json`) instead of the nearest tsconfig it finds by walking up, and its type-check overlay stops being rebuilt per directory. Both must name something in the graph, so a commit that removes them is refused. |
+| `[[adapters]] include` / `exclude` | Scope that adapter's imports. For `lang = "text"`, `include` adds patterns to the registered `text=builtin` adapter. |
+| `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. `find_impacted_tests` adds `suites` (impacted test files grouped by `match`, with each suite's command) and `unmatched_tests`. |
+| `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
+| `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. |
+
+An `[[adapters]]` entry for a language the repo has no registered adapter for does nothing;
+`repo config check` and `doctor --runtime` warn about it.
+
+**Not supported yet:** a line-ending policy (`[repo] eol`) is refused until #61 lands, and
+`sace init` does not write a draft yet (#38). A commit that changes `[repo]` or `[[adapters]]`
+takes effect for the repo's adapters the next time its handle opens (a server restart); the
+commit check and the test map read the live snapshot every time.
+
+## Per-machine values: `local.toml`
+
+Each server keeps one per repo in its data dir: `<data-dir>/<repo_id>.local.toml`. It is never in
+the checkout and never committed, and it may hold secrets and ports.
+
+```toml
+[env]                                   # handed to every suite run; satisfies requires_local
+DJANGO_LOCAL_TEST_PG_PORT = "5434"
+
+[tests.backend]                         # field-by-field overrides of the committed suite
+command = ["venv_django/Scripts/python.exe", "-m", "pytest", "--reuse-db"]
+
+[bridges.git]
+remote = "upstream"
+```
+
+It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`; a suite that exists only
+locally must set `command`) and `[bridges.git]`. It refuses `[repo]` and `[[adapters]]`: they change
+the graph, and every machine must import the same snapshot. A `requires_local` value may also come
+from the server's own environment. The file is read on each `run_tests(suite)` call, so edits apply
+without a restart.
+
+## Checking a draft
+
+```bash
+# Syntax and schema only
+sace-server repo config check sace.toml
+
+# Also against a registered repo: paths in its `main` snapshot, its local.toml, its adapters and
+# the host checkout (sandbox.reuse)
+sace-server repo config check sace.toml --data-dir ~/.sace/data --id myrepo
+
+# Validate a local.toml draft for that repo
+sace-server repo config check my.local.toml --local --data-dir ~/.sace/data --id myrepo
+
+# What the repo uses now (read from `main`, plus local.toml)
+sace-server repo config show --data-dir ~/.sace/data --id myrepo
+```
+
+Each prints `{ "config", "local", "errors", "warnings" }` and exits `1` when `errors` is not empty.
+`doctor --runtime --data-dir ...` runs the same check as its `repo_config` line.
+
+## Example: TypeScript in a subdirectory plus Django
+
+A Git repo with an Nx/bun workspace in `frontend/` (its `paths` in `frontend/tsconfig.base.json`),
+a Django backend in `backend/django` with its own virtualenv, PowerShell tooling, and `master` as
+the GitHub branch:
+
+```toml
+# sace.toml: only what auto-detection cannot know.
+
+[[adapters]]
+lang = "typescript"
+root = "frontend"
+project = "frontend/tsconfig.base.json"
+
+[[adapters]]
+lang = "text"
+include = ["**/*.ps1", "**/*.psm1"]
+
+[tests.frontend]
+command = ["bun", "test"]
+cwd = "frontend"
+match = ["frontend/**/*.test.ts", "frontend/**/*.test.tsx", "frontend/**/*.spec.ts", "frontend/**/*.spec.tsx"]
+
+[tests.backend]
+command = ["python", "-m", "pytest", "--reuse-db"]
+cwd = "backend/django"
+match = ["backend/django/**/test_*.py", "backend/django/**/tests.py", "backend/django/**/tests/*.py"]
+env = { DJANGO_ENV = "local_test" }
+requires_local = ["DJANGO_LOCAL_TEST_PG_PORT"]
+
+[sandbox]
+reuse = ["frontend/node_modules", "backend/django/venv_django"]
+
+[bridges.git]
+branch = "master"
+```
+
+On a Windows machine, `<data-dir>/<repo_id>.local.toml` then supplies the test database port and
+the virtualenv's interpreter:
+
+```toml
+[env]
+DJANGO_LOCAL_TEST_PG_PORT = "5434"
+
+[tests.backend]
+command = ["venv_django/Scripts/python.exe", "-m", "pytest", "--reuse-db"]
+```

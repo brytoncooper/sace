@@ -2716,7 +2716,8 @@ async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
     };
     let stderr = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
 
-    // git status: defaults, --flag value and --flag=value, token via --token.
+    // git status: --flag value and --flag=value, token via --token. An omitted tracking ref is
+    // left to the server (the repo's sace.toml [bridges.git], else `origin-main`, #142).
     let out = run_cli(
         argv(&["git", "status", "--repo", "sace", "--token", GIT_STUB_TOKEN]),
         None,
@@ -2725,10 +2726,7 @@ async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let status = stdout_json(&out);
     assert_eq!(status["repo"], "sace");
-    assert_eq!(
-        status["query"],
-        json!({"target_ref": "main", "tracking_ref": "origin-main"})
-    );
+    assert_eq!(status["query"], json!({"target_ref": "main"}));
     assert_eq!(status["behind"], 3);
 
     // ... and via $SACE_TOKEN with overridden (percent-encoded) refs.
@@ -2750,7 +2748,7 @@ async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
         json!({"target_ref": "dev", "tracking_ref": "up/dev"})
     );
 
-    // git pull: default body, merged -> exit 0.
+    // git pull: default body (remote / branch / tracking ref left to the server), merged -> exit 0.
     let out = run_cli(
         argv(&["git", "pull", "--repo", "sace", "--token", GIT_STUB_TOKEN]),
         None,
@@ -2761,8 +2759,7 @@ async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
     assert_eq!(pulled["merged"], true);
     assert_eq!(
         pulled["request"],
-        json!({"remote": "origin", "branch": "main", "tracking_ref": "origin-main",
-               "target_ref": "main", "fetch": true})
+        json!({"target_ref": "main", "fetch": true})
     );
 
     // git pull with every option.

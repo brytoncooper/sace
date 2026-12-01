@@ -483,6 +483,40 @@ impl McpRuntime {
         })
     }
 
+    /// Read the repo's per-machine `local.toml` (#142) from `path` on every `run_tests(suite)`.
+    #[must_use]
+    pub fn with_local_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .server
+            .set_local_config_path(path);
+        self
+    }
+
+    /// The repo's `local.toml` (#142), read now.
+    pub fn local_config(&self) -> Result<Option<sace_mcp::repo_config::LocalConfig>, String> {
+        self.lock().server.local_config()
+    }
+
+    /// The `sace.toml` commit check (#142) of open tx `tx_id` against the current head, under
+    /// the same `inner` -> `store` lock order as tool calls. `Err` holds the refusal message and
+    /// the issues.
+    fn check_repo_config(&self, tx_id: u64) -> Result<(), (String, Value)> {
+        let inner = self.lock();
+        let store = self.store_lock();
+        inner
+            .server
+            .check_repo_config_commit(&*store, tx_id)
+            .map(drop)
+            .map_err(|issues| {
+                (
+                    sace_mcp::repo_config::commit_refusal(&issues),
+                    json!(issues),
+                )
+            })
+    }
+
     fn lock(&self) -> MutexGuard<'_, McpInner> {
         // Every critical section is a whole `handle_jsonrpc` call; the server stays consistent.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1338,6 +1372,16 @@ impl RepoHandle {
         };
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
+        }
+        // `sace.toml` (#142): refused before any commit intent is recorded, so the tx simply
+        // stays open (same contract as a validation failure).
+        if tx.is_some()
+            && let Err((message, issues)) = self.mcp().check_repo_config(tx_id)
+        {
+            let mut extra = Map::new();
+            extra.insert("config_issues".into(), issues);
+            let failure = commit_failure(tx_id, &message, false, extra);
+            return Some(tool_reply(call.id.clone(), false, no_warnings(), failure));
         }
         // Durable commit intent: a crash from here on leaves the tx `Committing`, which recovery
         // never re-opens (the commit may have landed): at most one commit per tx.

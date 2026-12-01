@@ -16,6 +16,7 @@ use axum::response::Response;
 use sace_engine::ObjectStore;
 use sace_engine::StoreError;
 use sace_git::GitBridgeError;
+use sace_mcp::repo_config::GitBridge;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -95,10 +96,21 @@ impl GitPullRequest {
     /// `400` for a blank, over-long, control-character or option-like (`-x`) name, and when
     /// `tracking_ref` equals `target_ref` (the mirror must never be the active branch).
     pub fn resolve(self) -> Result<GitPullParams, RestError> {
+        self.resolve_with(&GitBridge::default())
+    }
+
+    /// [`Self::resolve`] where the repo's `[bridges.git]` (#142) replaces the built-in defaults
+    /// of the fields the request omits.
+    pub fn resolve_with(self, bridge: &GitBridge) -> Result<GitPullParams, RestError> {
+        let or = |v: &Option<String>, builtin: &str| v.clone().unwrap_or_else(|| builtin.into());
         let params = GitPullParams {
-            remote: name_param(self.remote, "remote", DEFAULT_REMOTE)?,
-            branch: name_param(self.branch, "branch", DEFAULT_BRANCH)?,
-            tracking_ref: name_param(self.tracking_ref, "tracking_ref", DEFAULT_TRACKING_REF)?,
+            remote: name_param(self.remote, "remote", &or(&bridge.remote, DEFAULT_REMOTE))?,
+            branch: name_param(self.branch, "branch", &or(&bridge.branch, DEFAULT_BRANCH))?,
+            tracking_ref: name_param(
+                self.tracking_ref,
+                "tracking_ref",
+                &or(&bridge.tracking_ref, DEFAULT_TRACKING_REF),
+            )?,
             target_ref: name_param(self.target_ref, "target_ref", DEFAULT_TARGET_REF)?,
             from: self
                 .from
@@ -200,9 +212,13 @@ pub(super) async fn git_status<B: RestBackend>(
     authorize(&backend, &headers, Role::Read, Some(&repo_id))?;
     let Query(query) = query.map_err(|e| query_error(&e))?;
     let target_ref = name_param(query.target_ref, "target_ref", DEFAULT_TARGET_REF)?;
-    let tracking_ref = name_param(query.tracking_ref, "tracking_ref", DEFAULT_TRACKING_REF)?;
     let repo = repo_id.clone();
     let status = blocking(backend, move |b| {
+        let bridge = b.git_defaults(&repo)?;
+        let default_tracking = bridge
+            .tracking_ref
+            .unwrap_or_else(|| DEFAULT_TRACKING_REF.to_string());
+        let tracking_ref = name_param(query.tracking_ref, "tracking_ref", &default_tracking)?;
         b.git_status(&repo, &target_ref, &tracking_ref)
     })
     .await?;
@@ -226,9 +242,13 @@ pub(super) async fn git_pull<B: RestBackend>(
 ) -> RestResult {
     let Path(repo_id) = path.map_err(|e| path_error(&e))?;
     let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
-    let params = parse_body::<GitPullRequest>(&body, true)?.resolve()?;
+    let request = parse_body::<GitPullRequest>(&body, true)?;
     let repo = repo_id.clone();
-    let report = blocking(backend, move |b| b.git_pull(&repo, &claims, &params)).await?;
+    let report = blocking(backend, move |b| {
+        let params = request.resolve_with(&b.git_defaults(&repo)?)?;
+        b.git_pull(&repo, &claims, &params)
+    })
+    .await?;
     Ok(pull_response(&repo_id, &report))
 }
 
@@ -752,6 +772,26 @@ mod tests {
             let err = bad.clone().resolve().unwrap_err();
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pull_defaults_come_from_bridges_git_and_explicit_fields_still_win() {
+        let bridge = GitBridge {
+            remote: Some("upstream".to_string()),
+            branch: Some("master".to_string()),
+            tracking_ref: None,
+        };
+        let params = GitPullRequest::default().resolve_with(&bridge).unwrap();
+        assert_eq!(params.remote, "upstream");
+        assert_eq!(params.branch, "master");
+        assert_eq!(params.tracking_ref, "origin-main");
+        let explicit = GitPullRequest {
+            branch: Some("release".to_string()),
+            ..GitPullRequest::default()
+        }
+        .resolve_with(&bridge)
+        .unwrap();
+        assert_eq!(explicit.branch, "release");
     }
 
     #[test]

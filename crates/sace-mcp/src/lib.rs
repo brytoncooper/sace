@@ -11,6 +11,7 @@ mod move_containers;
 
 mod read_neighborhood;
 mod read_symbols;
+pub mod repo_config;
 mod response_budget;
 pub mod runtime_trace;
 pub mod stage_batch;
@@ -95,6 +96,9 @@ pub struct McpServer {
     /// record them (the server's read-only pooled export path): the host drains them with
     /// [`Self::take_pending_export_receipts`] and records them on its writer.
     pending_export_receipts: Vec<ExportReceipt>,
+    /// The repo's per-machine `local.toml` (#142; `{data_dir}/{repo_id}.local.toml` under
+    /// `sace-server`), read on each `run_tests(suite)` so edits apply without a restart.
+    local_config_path: Option<PathBuf>,
     /// Which tools `tools/list` advertises (`--tool-profile` / `SACE_TOOL_PROFILE`, #72);
     /// `tools/call` accepts every tool regardless.
     tool_profile: ToolProfile,
@@ -204,7 +208,63 @@ impl McpServer {
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
             tool_profile: ToolProfile::default(),
+            local_config_path: None,
         }
+    }
+
+    /// Read machine values and overrides from `path` (the repo's `local.toml`, #142).
+    #[must_use]
+    pub fn with_local_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.set_local_config_path(path);
+        self
+    }
+
+    /// In-place form of [`Self::with_local_config_path`].
+    pub fn set_local_config_path(&mut self, path: impl Into<PathBuf>) {
+        self.local_config_path = Some(path.into());
+    }
+
+    /// The repo's `local.toml`: `Ok(None)` when none is configured or the file does not exist.
+    pub fn local_config(&self) -> Result<Option<repo_config::LocalConfig>, String> {
+        let Some(path) = &self.local_config_path else {
+            return Ok(None);
+        };
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read `{}`: {e}", path.display())),
+        };
+        repo_config::LocalConfig::parse(&text)
+            .map(Some)
+            .map_err(|issues| repo_config::render_issues(&path.display().to_string(), &issues))
+    }
+
+    /// `[bridges.git]` of `main`'s `sace.toml` overlaid by `local.toml` (#142); empty (built-in
+    /// defaults) when either is missing or invalid.
+    pub fn git_bridge_defaults(&self, store: &dyn ObjectStore) -> repo_config::GitBridge {
+        let committed = repo_config::snapshot::load_at_ref(store, "main")
+            .ok()
+            .flatten()
+            .map(|c| c.git)
+            .unwrap_or_default();
+        match self.local_config() {
+            Ok(Some(local)) => committed.overlaid(&local.git),
+            _ => committed,
+        }
+    }
+
+    /// The `sace.toml` commit check (#142) of open tx `tx_id` against the head of its target ref.
+    /// `Ok(false)` when the tx is not open (the commit itself reports that).
+    pub fn check_repo_config_commit(
+        &self,
+        store: &dyn ObjectStore,
+        tx_id: u64,
+    ) -> Result<bool, Vec<repo_config::ConfigIssue>> {
+        let Some(tx) = self.commit_engine.active_tx(tx_id) else {
+            return Ok(false);
+        };
+        repo_config::snapshot::check_commit(store, &self.commit_engine, tx)
+            .map(|c| c.config_changed)
     }
 
     /// Drain the export receipts (#56) the last export could not record on its (read-only)
@@ -1324,7 +1384,7 @@ impl McpServer {
             { "name": "delete_container", "description": "Stage a container (file) deletion: ContainerNotEmpty while live symbols remain, unless cascade_symbols=true (tombstones them; advisory diagnostics for their callers)", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "cascade_symbols": { "type": "boolean" } } } },
             { "name": "update_container_imports", "description": "Edit a container's import / header lines. Prefer add / remove (remove applied first); external_imports replaces the whole list, and [] on a non-empty list needs confirm_clear=true. Revalidates every live member", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "add": { "type": "array", "items": { "type": "string" }, "description": "Kept if already present" }, "remove": { "type": "array", "items": { "type": "string" } }, "external_imports": { "type": "array", "items": { "type": "string" } }, "confirm_clear": { "type": "boolean" } } } },
             { "name": "create_symbol", "description": "Stage a new declaration in a live container (kind / namespace / display_name / visibility default from the adapter; refs + contract extracted; ScopeCollision on a same-scope create). Appended unless before_symbol_id / after_symbol_id (exclusive) names a live sibling, else InvalidPlacement", "inputSchema": { "type": "object", "required": ["tx_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "body": { "type": "string" }, "display_name": { "type": "string" }, "kind": { "type": "string" }, "namespace": { "type": "string" }, "visibility": { "type": "string" }, "symbol_id": { "type": "string" }, "contract_surface": { "type": "string" }, "before_symbol_id": { "type": "string" }, "after_symbol_id": { "type": "string" } } } },
-            { "name": "run_tests", "description": "Run a test command (command + args, no shell) in an isolated scratch workspace projected from YOUR open tx (tx_id) or a ref / commit; repo_root is never mutated, host SACE_* / credential envs scrubbed. projection: auto (default; full <=2048 containers, else delta) | full | delta. timeout_ms 1000..300000 (default 60000; SACE_RUN_TESTS_DEFAULT/MAX_TIMEOUT_MS) kills process group; max_output_bytes 1024..262144 (default 65536)", "inputSchema": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string", "description": "Executable, e.g. cargo, node, python3" }, "args": { "type": "array", "items": { "type": "string" } }, "tx_id": { "type": "integer" }, "ref": { "type": "string", "description": "Ref / commit when no tx_id (default main)" }, "projection": { "type": "string", "enum": ["auto", "full", "delta"] }, "timeout_ms": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "impacted_only": { "type": "boolean", "description": "With tx_id: run only the tests find_impacted_tests selects (cargo test, pytest, node --test, phpunit, vitest, nx, xcodebuild, gradle filters); falls back to the full command, see impact_note. Default false" } } } }
+            { "name": "run_tests", "description": "Run a test command (command + args, no shell) in an isolated scratch workspace projected from YOUR open tx (tx_id) or a ref / commit; repo_root is never mutated, host SACE_* / credential envs scrubbed. projection: auto (default; full <=2048 containers, else delta) | full | delta. timeout_ms 1000..300000 (default 60000; SACE_RUN_TESTS_DEFAULT/MAX_TIMEOUT_MS) kills process group; max_output_bytes 1024..262144 (default 65536)", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Executable, e.g. cargo, node, python3" }, "suite": { "type": "string", "description": "sace.toml [tests.<suite>] instead of command" }, "args": { "type": "array", "items": { "type": "string" } }, "tx_id": { "type": "integer" }, "ref": { "type": "string", "description": "Ref / commit when no tx_id (default main)" }, "projection": { "type": "string", "enum": ["auto", "full", "delta"] }, "timeout_ms": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "impacted_only": { "type": "boolean", "description": "With tx_id: run only the tests find_impacted_tests selects (cargo test, pytest, node --test, phpunit, vitest, nx, xcodebuild, gradle filters); falls back to the full command, see impact_note. Default false" } } } }
         ]);
         // Commit-history tools: a second literal (one `json!` this size hits the macro
         // recursion limit).
@@ -1813,38 +1873,48 @@ impl McpServer {
                     message: str_param(&req.params, "message").map(ToString::to_string),
                     timestamp_ms: Some(self.clock.0.now_ms()),
                 };
-                match self
-                    .commit_engine
-                    .commit_with_meta(store, adapter, tx_id, &meta)
-                {
-                    Ok(c) => to_json(c),
-                    Err(e) => {
-                        // A rejected commit keeps the tx open with everything staged: the agent
-                        // fixes the failing symbol (or `rebase_tx`es) and retries `commit`.
-                        let mut detail = serde_json::Map::new();
-                        detail.insert("tx_id".into(), json!(tx_id));
-                        detail.insert(
-                            "tx_alive".into(),
-                            json!(self.commit_engine.active_tx(tx_id).is_some()),
-                        );
-                        if let CommitError::WriteConflict(symbols) = &e
-                            && let Some(tx) = self.commit_engine.active_tx(tx_id)
-                            && let Ok(fresh) = apply_edits::ApplyConflict::write(
-                                store,
-                                &tx.target_ref,
-                                symbols.clone(),
-                            )
-                            && let Value::Object(mut fields) = fresh.into_result()
-                        {
-                            fields.remove("error");
-                            detail.extend(fields);
+                if let Err(issues) = self.check_repo_config_commit(store, tx_id) {
+                    // Refused before the engine runs: the tx stays open with everything staged.
+                    let mut detail = serde_json::Map::new();
+                    detail.insert("tx_id".into(), json!(tx_id));
+                    detail.insert("tx_alive".into(), json!(true));
+                    detail.insert("config_issues".into(), json!(issues));
+                    failure_detail = Some(Value::Object(detail));
+                    Err(repo_config::commit_refusal(&issues))
+                } else {
+                    match self
+                        .commit_engine
+                        .commit_with_meta(store, adapter, tx_id, &meta)
+                    {
+                        Ok(c) => to_json(c),
+                        Err(e) => {
+                            // A rejected commit keeps the tx open with everything staged: the agent
+                            // fixes the failing symbol (or `rebase_tx`es) and retries `commit`.
+                            let mut detail = serde_json::Map::new();
+                            detail.insert("tx_id".into(), json!(tx_id));
+                            detail.insert(
+                                "tx_alive".into(),
+                                json!(self.commit_engine.active_tx(tx_id).is_some()),
+                            );
+                            if let CommitError::WriteConflict(symbols) = &e
+                                && let Some(tx) = self.commit_engine.active_tx(tx_id)
+                                && let Ok(fresh) = apply_edits::ApplyConflict::write(
+                                    store,
+                                    &tx.target_ref,
+                                    symbols.clone(),
+                                )
+                                && let Value::Object(mut fields) = fresh.into_result()
+                            {
+                                fields.remove("error");
+                                detail.extend(fields);
+                            }
+                            // Surface the full structured `symbol_id:line` diagnostics, not just a count.
+                            if let CommitError::ValidationFailed(diags) = &e {
+                                detail.insert("diagnostics".into(), json!(diags));
+                            }
+                            failure_detail = Some(Value::Object(detail));
+                            Err(e.to_string())
                         }
-                        // Surface the full structured `symbol_id:line` diagnostics, not just a count.
-                        if let CommitError::ValidationFailed(diags) = &e {
-                            detail.insert("diagnostics".into(), json!(diags));
-                        }
-                        failure_detail = Some(Value::Object(detail));
-                        Err(e.to_string())
                     }
                 }
             }
@@ -2244,9 +2314,21 @@ impl McpServer {
                         .to_string()
                 };
                 let repo = s("repo", "");
-                let remote = s("remote", "origin");
-                let remote_branch = s("remote_branch", "main");
-                let tracking_ref = s("tracking_ref", "origin-main");
+                // `sace.toml` `[bridges.git]` (#142, overlaid by local.toml) replaces the
+                // built-in defaults; explicit arguments still win.
+                let bridge = self.git_bridge_defaults(store);
+                let d = |v: &Option<String>, builtin: &str| {
+                    v.clone().unwrap_or_else(|| builtin.to_string())
+                };
+                let pick = |k: &str, default: String| -> String {
+                    p.get(k)
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                        .map_or(default, ToString::to_string)
+                };
+                let remote = pick("remote", d(&bridge.remote, "origin"));
+                let remote_branch = pick("remote_branch", d(&bridge.branch, "main"));
+                let tracking_ref = pick("tracking_ref", d(&bridge.tracking_ref, "origin-main"));
                 let target_ref = s("target_ref", "main");
                 let from = p
                     .get("from")

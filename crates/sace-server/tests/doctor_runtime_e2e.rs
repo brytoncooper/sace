@@ -175,15 +175,18 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
             "git",
             "repo_root",
             "adapters",
+            "repo_config",
             "run_tests"
         ]
     );
+    // No sace.toml in the repo: `repo_config` is `ok` (auto-detection).
     for name in [
         "server",
         "mcp",
         "token",
         "repo_root",
         "adapters",
+        "repo_config",
         "run_tests",
     ] {
         assert_eq!(status_of(&report, name), "ok", "{name}: {report:#}");

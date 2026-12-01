@@ -329,6 +329,13 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    /// The repo's `[bridges.git]` defaults (#142: `main`'s `sace.toml` overlaid by its
+    /// `local.toml`) for `git/status` and `git/pull` fields the request omits. Default: none
+    /// (the built-in `origin` / `main` / `origin-main`).
+    fn git_defaults(&self, _repo_id: &str) -> Result<sace_mcp::repo_config::GitBridge, RestError> {
+        Ok(sace_mcp::repo_config::GitBridge::default())
+    }
+
     /// Run `sace_git::pull_from_git` as `claims.agent_id` (`POST /v1/repos/{repo}/git/pull`) and
     /// return the serialized `PullReport` (`fetched`, `sync`, `merged`, `merge_commit`,
     /// `conflicts`). A symbol-level conflict is NOT an error: it is a report with
@@ -1720,6 +1727,17 @@ impl RestBackend for AppState {
             .tx_store()
             .abort_tx(tx_id, &owner)
             .map_err(|e| tx_store_error(&e))
+    }
+
+    fn git_defaults(&self, repo_id: &str) -> Result<sace_mcp::repo_config::GitBridge, RestError> {
+        let handle = repo_handle(self, repo_id)?;
+        let committed =
+            sace_mcp::repo_config::snapshot::load_at_ref(handle.store().as_ref(), "main")
+                .map_err(|e| RestError::conflict(e.to_string()))?
+                .map(|c| c.git)
+                .unwrap_or_default();
+        let local = handle.mcp().local_config().map_err(RestError::conflict)?;
+        Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
     }
 
     fn git_status(

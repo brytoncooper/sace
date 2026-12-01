@@ -2488,6 +2488,32 @@ function readRawTsconfigChain(configPath: string, visited = new Set<string>(), w
   return merged;
 }
 
+/**
+ * The workspace `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT` name (the repo's `sace.toml`, #142), or
+ * `null` when neither is set (walk-up discovery). The project defaults to the root's
+ * `tsconfig.base.json`, then `tsconfig.json`; the root defaults to the project's directory.
+ */
+function configuredLayout(): { nearestTsconfig: string | null; workspaceRoot: string | null; nodeModulesDir: string | null } | null {
+  const rootEnv = process.env["SACE_ADAPTER_ROOT"];
+  const projectEnv = process.env["SACE_ADAPTER_PROJECT"];
+  if (!rootEnv && !projectEnv) return null;
+  const real = (p: string): string => (fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p));
+  const project = projectEnv ? real(projectEnv) : null;
+  const workspaceRoot = rootEnv ? real(rootEnv) : path.dirname(project!);
+  let nearestTsconfig = project && fs.existsSync(project) ? project : null;
+  if (!nearestTsconfig) {
+    for (const name of ["tsconfig.base.json", "tsconfig.json"]) {
+      const candidate = path.join(workspaceRoot, name);
+      if (fs.existsSync(candidate)) {
+        nearestTsconfig = candidate;
+        break;
+      }
+    }
+  }
+  const nodeModules = path.join(workspaceRoot, "node_modules");
+  return { nearestTsconfig, workspaceRoot, nodeModulesDir: fs.existsSync(nodeModules) ? nodeModules : null };
+}
+
 function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, watch?: ConfigWatch): DiscoveredRepoEnv | null {
   if (!repoRoot || !fs.existsSync(repoRoot)) return null;
   const absRepo = fs.realpathSync(resolveRepoRoot(repoRoot));
@@ -2534,8 +2560,11 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
     return { nearestTsconfig, workspaceRoot, nodeModulesDir };
   };
 
-  let found = walkUp(absRepo, null);
-  if (!found.nearestTsconfig && probePath) {
+  // `sace.toml` `[[adapters]] root` / `project` (#142), handed over by the server as absolute paths:
+  // the workspace and its tsconfig are known, so nothing is guessed by walking up from a file.
+  const layout = configuredLayout();
+  let found = layout ?? walkUp(absRepo, null);
+  if (!layout && !found.nearestTsconfig && probePath) {
     const startDir = path.dirname(path.join(absRepo, probePath));
     if (fs.existsSync(startDir)) {
       found = walkUp(fs.realpathSync(startDir), absRepo);
@@ -2571,7 +2600,11 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
 function ensureTsgoWorkspace(probePath?: string | null): { wsDir: string; env: DiscoveredRepoEnv | null } {
   const repoRoot = configuredRepoRoot;
   const envProbe = probePath ?? null;
-  const boundKey = `${repoRoot ?? ""}|${envProbe ? path.dirname(envProbe) : ""}`;
+  // A configured layout (#142) does not depend on the probed file, so the overlay is never rebuilt per directory.
+  const layoutKey = [process.env["SACE_ADAPTER_ROOT"], process.env["SACE_ADAPTER_PROJECT"]].filter(Boolean).join("|");
+  const boundKey = layoutKey
+    ? `${repoRoot ?? ""}|@${layoutKey}`
+    : `${repoRoot ?? ""}|${envProbe ? path.dirname(envProbe) : ""}`;
   if (tsgoWorkspaceDir && fs.existsSync(tsgoWorkspaceDir) && tsgoBoundRoot === boundKey) {
     return { wsDir: tsgoWorkspaceDir, env: tsgoRepoEnv };
   }

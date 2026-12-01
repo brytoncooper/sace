@@ -292,6 +292,9 @@ pub struct TestRunSpec {
     pub max_output_bytes: usize,
     /// Extra environment for the command (e.g. the `record_runtime_edges` tracer hook).
     pub env: Vec<(String, String)>,
+    /// Working directory relative to the workspace root (`sace.toml` `[tests.<name>].cwd`,
+    /// #142); `None` runs at the workspace root.
+    pub cwd: Option<String>,
     /// Operator knobs (scaffold caps, timeout ceiling, `RUSTC_WRAPPER`) this run honours.
     pub config: TestRunConfig,
 }
@@ -342,6 +345,7 @@ impl TestRunSpec {
                 .clamp(MIN_TIMEOUT_MS, ceiling),
             max_output_bytes: max_out,
             env: Vec::new(),
+            cwd: None,
             config,
         }
     }
@@ -644,17 +648,36 @@ impl McpServer {
         params: &Value,
     ) -> Result<PreparedTestRun, String> {
         let ref_name = str_param(params, "ref").unwrap_or("main");
-        let command = str_param(params, "command").unwrap_or_default().to_string();
+        let mut command = str_param(params, "command").unwrap_or_default().to_string();
         let tx_id = params.get("tx_id").and_then(Value::as_u64);
         let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
         let max_out = params.get("max_output_bytes").and_then(Value::as_u64);
-        let args = string_list(params, "args")?.unwrap_or_default();
+        let mut args = string_list(params, "args")?.unwrap_or_default();
         let mode = ProjectionMode::parse(str_param(params, "projection"))?;
         let impacted_only = params
             .get("impacted_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let spec = TestRunSpec::new(command, args, timeout_ms, max_out);
+        let suite = match str_param(params, "suite") {
+            None => None,
+            Some(_) if !command.is_empty() => {
+                return Err("`run_tests`: pass `suite` or `command`, not both".into());
+            }
+            Some(name) => {
+                let resolved = self.resolve_test_suite(store, tx_id, ref_name, name)?;
+                let mut words = resolved.command.clone().into_iter();
+                command = words.next().unwrap_or_default();
+                let mut full: Vec<String> = words.collect();
+                full.append(&mut args);
+                args = full;
+                Some(resolved)
+            }
+        };
+        let mut spec = TestRunSpec::new(command, args, timeout_ms, max_out);
+        if let Some(suite) = suite {
+            spec.env = suite.env;
+            spec.cwd = suite.cwd;
+        }
         let (spec, impact) = self.impacted_run_spec(store, tx_id, impacted_only, spec)?;
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
@@ -667,6 +690,32 @@ impl McpServer {
             },
         };
         Ok(prepare_tests(store, self.repo_root(), target, spec)?.with_impact(impact))
+    }
+
+    /// `run_tests(suite: name)` (#142): the `[tests.<name>]` suite of the `sace.toml` the run
+    /// targets (the open tx's view, else `ref_name`'s head), overlaid by the repo's `local.toml`.
+    fn resolve_test_suite(
+        &self,
+        store: &dyn ObjectStore,
+        tx_id: Option<u64>,
+        ref_name: &str,
+        name: &str,
+    ) -> Result<crate::repo_config::ResolvedSuite, String> {
+        use crate::repo_config::snapshot;
+        let config = if let Some(tx_id) = tx_id {
+            let tx = self
+                .commit_engine()
+                .active_tx(tx_id)
+                .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+            snapshot::load_in_tx(store, self.commit_engine(), tx)
+        } else {
+            let commit = Self::resolve_commit(store, ref_name)?;
+            snapshot::load(store, &commit.snapshot_id)
+        }
+        .map_err(|e| format!("`run_tests(suite)`: {e}"))?
+        .unwrap_or_default();
+        let local = self.local_config()?;
+        config.resolve_suite(name, local.as_ref(), &|var| std::env::var(var).ok())
     }
 
     /// Phase A of a lock-free `run_tests` `tools/call` for `session_id` (`sace-server`): plan
@@ -832,8 +881,20 @@ fn execute(
     };
     let materialize_ms = elapsed_ms(started);
 
-    // 3. Run the command.
-    let outcome = spawn_and_wait(spec, &ws, repo_root)?;
+    // 3. Run the command (in `spec.cwd` below the workspace root when the suite names one).
+    let run_dir = match &spec.cwd {
+        None => ws.clone(),
+        Some(cwd) => {
+            let dir = ws.join(cwd);
+            if !dir.is_dir() {
+                return Err(format!(
+                    "run_tests: working directory `{cwd}` does not exist in the workspace"
+                ));
+            }
+            dir
+        }
+    };
+    let outcome = spawn_and_wait(spec, &run_dir, repo_root)?;
     let report = TestRunReport {
         passed: !outcome.timed_out && outcome.success,
         exit_code: outcome.exit_code,
@@ -3123,6 +3184,7 @@ mod tests {
             timeout_ms: 500,
             max_output_bytes: 4096,
             env: Vec::new(),
+            cwd: None,
             config: super::TestRunConfig::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
@@ -3183,6 +3245,7 @@ mod windows_kill_tests {
             timeout_ms: 8_000,
             max_output_bytes: 4096,
             env: Vec::new(),
+            cwd: None,
             config: super::TestRunConfig::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
