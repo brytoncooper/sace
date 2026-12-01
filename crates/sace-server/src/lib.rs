@@ -9,11 +9,13 @@ pub mod hot_swap;
 pub mod in_process;
 pub mod mcp_http;
 pub mod metrics;
+pub mod pressure;
 pub mod promote;
 pub mod proxy;
 pub mod registry;
 pub mod reload;
 pub mod rest;
+pub mod scheduler;
 pub mod session_token;
 pub mod tls;
 pub mod tx_store;
@@ -40,6 +42,9 @@ pub struct ServerConfig {
     /// Default MCP `tools/list` profile (`serve --tool-profile` / `SACE_TOOL_PROFILE`, #72); a
     /// request's `?profile=` overrides it. Never changes which tools a role may call.
     pub tool_profile: sace_mcp::ToolProfile,
+    /// `serve --memory-budget-mb`: static `MemoryBudget` of the `Compile` / `Test` lanes in MiB
+    /// (`None` = auto-detect, [`pressure::detect_static_budget_mb`]).
+    pub memory_budget_mb: Option<u64>,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +60,7 @@ impl Default for ServerConfig {
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
             tool_profile: sace_mcp::ToolProfile::Full,
+            memory_budget_mb: None,
         }
     }
 }

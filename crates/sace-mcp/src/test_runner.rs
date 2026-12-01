@@ -6212,3 +6212,17 @@ mod workspace_slot_tests {
         assert!(!inside.exists(), "the refused slot was created");
     }
 }
+
+impl RunTestsCall {
+    /// Set `key=value` in the command's environment unless this run already sets `key`
+    /// (server-side resource caps such as a JVM heap limit, issue #101).
+    #[must_use]
+    pub fn with_default_env(mut self, key: &str, value: &str) -> Self {
+        if let Ok(run) = &mut self.run
+            && !run.spec.env.iter().any(|(set, _)| set == key)
+        {
+            run.spec.env.push((key.to_string(), value.to_string()));
+        }
+        self
+    }
+}

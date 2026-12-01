@@ -207,7 +207,14 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     // Sampling may spawn `ps`, so keep it off the async workers. A failed join only loses
     // this refresh; the last cached process values are still served.
     let _ = tokio::task::spawn_blocking(move || metrics.refresh_process_sample(now_ms)).await;
-    prometheus_response(&state.metrics)
+    // Lane scheduler gauges / 429 counters (issue #101) follow the server counters.
+    let mut body = state.metrics.render_prometheus();
+    state
+        .registry
+        .config()
+        .scheduler
+        .render_prometheus(&mut body);
+    ([(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)], body).into_response()
 }
 
 /// Mount Prometheus `/metrics`.

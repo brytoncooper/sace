@@ -334,6 +334,9 @@ pub struct McpRuntime {
     /// Set once a commit saw the repo above `two_phase_max_symbols`: later commits go straight
     /// to the engine's O(k) delta commit (no wasted full-snapshot load).
     large_repo: AtomicBool,
+    /// Process-wide lane scheduler (issue #101): every `run_tests` / `commit` / `preview_tx`
+    /// holds one of its permits for the whole call (`McpRuntime::with_scheduler`).
+    pub(crate) scheduler: Arc<crate::scheduler::LaneScheduler>,
 }
 
 /// State guarded by [`McpRuntime`]'s mutex.
@@ -473,6 +476,7 @@ impl McpRuntime {
             default_lease_ms,
             two_phase_max_symbols,
             large_repo: AtomicBool::new(false),
+            scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
         })
     }
 
@@ -1546,6 +1550,12 @@ impl RepoHandle {
             }
             None => pending,
         };
+        // Per-job memory caps (issue #101) unless the server's own environment overrides them.
+        let pending = crate::scheduler::default_child_env(|key| std::env::var_os(key).is_some())
+            .into_iter()
+            .fold(pending, |run, (key, value)| {
+                run.with_default_env(key, value)
+            });
         let response = pending.finish(self.adapter().as_ref());
         let warnings = serde_json::to_value(&response.warnings).unwrap_or_else(|_| no_warnings());
         tool_reply(call.id.clone(), response.ok, warnings, response.result)
@@ -1813,6 +1823,28 @@ impl McpBackend for RepoHandle {
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
         let Some(call) = ToolCall::parse(msg) else {
             return self.raw_jsonrpc(session_key, msg);
+        };
+        // Lane admission (issue #101, Model 27), held until this call returns: the reservation
+        // is released on success, error, timeout, cancellation and an unwinding panic alike. A
+        // heavy call on a tx renews its lease first, so an agent backing off on a `429` keeps
+        // its tx; a refusal reserves nothing (`OVERLOADED` / HTTP `429` + `Retry-After`).
+        let lane = crate::scheduler::tool_lane(call.tool, call.tx_id.is_some());
+        if lane != crate::scheduler::JobLane::FastAst
+            && let Some(tx_id) = call.tx_id
+            && let Err(refusal) = self.lease_check(&call.id, tx_id)
+        {
+            return Some(refusal);
+        }
+        let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
+        let _permit = match self.mcp().scheduler().admit_lane(lane, class) {
+            Ok(permit) => permit,
+            Err(refused) => {
+                return Some(crate::scheduler::admission_rejected_reply(
+                    call.id.clone(),
+                    call.tx_id,
+                    &refused,
+                ));
+            }
         };
         match (call.tool, call.tx_id) {
             ("begin_tx", _) => self.mcp_begin_tx(session_key, msg, &call),

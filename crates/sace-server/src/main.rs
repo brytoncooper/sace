@@ -39,6 +39,9 @@ Commands:
                  [--lease-ms <ms>] [--workers <n> (cores/2 clamped to 4..=16)]
                  [--two-phase-max-symbols <n> (unlimited, 0=off)]
                  [--tx-warn-threshold <n> (20, 0=off): soft advisory once a tx stages >= n items]
+                 [--memory-budget-mb <MiB> (min(70% RAM, 80% cgroup memory.max))]: Compile /
+                 Test admission budget, auto-throttled by memory pressure; 429 + Retry-After
+                 beyond it (reads and edits are never throttled)
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
                  [--tool-profile full|core|graph (full; else $SACE_TOOL_PROFILE)]: default MCP
@@ -254,6 +257,17 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
     let lease_ms: u64 = args.parsed("lease-ms", defaults.default_lease_ms)?;
     let workers: usize = args.parsed("workers", defaults.compiler_workers_per_repo)?;
     let test_slots: usize = args.parsed("test-slots", defaults.test_slots_per_repo)?;
+    let memory_budget_mb = match args.opt("memory-budget-mb") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(mb) if mb > 0 => Some(mb),
+            _ => {
+                return err(format!(
+                    "--memory-budget-mb must be a positive number of MiB, got `{raw}`"
+                ));
+            }
+        },
+    };
     if lease_ms == 0 || workers == 0 || test_slots == 0 {
         return err("--lease-ms, --workers and --test-slots must be greater than zero");
     }
@@ -278,6 +292,7 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
         test_slots_per_repo: test_slots,
         tool_profile,
+        memory_budget_mb,
         ..defaults
     })
 }
@@ -298,6 +313,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
             "tx-warn-threshold",
             "test-slots",
             "tool-profile",
+            "memory-budget-mb",
         ],
     )?;
     args.no_positional("serve")?;
@@ -336,7 +352,21 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         state.registry.list().len(),
     );
 
+    let scheduler = Arc::clone(&state.registry.config().scheduler);
+    eprintln!(
+        "sace-server: memory budget {} MiB for Compile / Test admission ({} compile slot(s)), \
+         auto-throttled by memory pressure every {} ms",
+        scheduler.static_budget_mb(),
+        scheduler.compile_slots(),
+        sace_server::pressure::SAMPLE_INTERVAL_MS,
+    );
+
     let (stop_reaper, reaper_stopped) = watch::channel(false);
+    let pressure_loop = tokio::spawn(sace_server::pressure::run_pressure_loop(
+        scheduler,
+        sace_server::pressure::SystemPressureSampler::default(),
+        reaper_stopped.clone(),
+    ));
     let reaper = tokio::spawn(reap_leases(state, reaper_stopped));
     let result = match server_tls {
         Some(server_tls) => serve_https(listener, server_tls, app, shutdown_signal()).await,
@@ -345,6 +375,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     stop_reaper.send_replace(true);
     // A panicked reaper must not mask the server result; it has nothing left to flush.
     let _reaper_done = reaper.await;
+    let _pressure_done = pressure_loop.await;
     result?;
     eprintln!("sace-server: stopped cleanly");
     Ok(())
@@ -793,6 +824,15 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     registry_config.two_phase_max_symbols = config.two_phase_max_symbols;
     registry_config.tx_warn_threshold = config.tx_warn_threshold;
     registry_config.test_slots_per_repo = config.test_slots_per_repo;
+    // ONE lane scheduler (issue #101) shared by every repo: `--memory-budget-mb` or the
+    // auto-detected budget, one exclusive `Compile` slot per compiler worker.
+    let budget_mb = config
+        .memory_budget_mb
+        .unwrap_or_else(sace_server::pressure::detect_static_budget_mb);
+    registry_config.scheduler = Arc::new(sace_server::scheduler::LaneScheduler::new(
+        budget_mb,
+        config.compiler_workers_per_repo,
+    ));
     Ok(RepoRegistry::open(
         registry_config,
         Arc::new(sace_mcp::SystemClock),
