@@ -31,6 +31,36 @@ use std::sync::Arc;
 /// [`RouterAdapter::set_path_filter`]).
 pub type PathFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
+/// `part` (imported by `language`) without the containers `filter` refuses, their symbols and
+/// every edge into them. Shared by [`RouterAdapter`] and adapters that wrap it from the outside
+/// (the Markdown overlay), so one `sace.toml` scope applies to every import path.
+pub fn scope_snapshot(filter: &PathFilter, language: &str, mut part: Snapshot) -> Snapshot {
+    part.containers
+        .retain(|_, c| filter(language, &c.path_meta));
+    let kept = &part.containers;
+    let dropped: BTreeSet<String> = part
+        .symbols
+        .iter()
+        .filter(|(_, sv)| !kept.contains_key(&sv.container_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if dropped.is_empty() {
+        return part;
+    }
+    part.symbols.retain(|id, _| !dropped.contains(id));
+    for sv in part.symbols.values_mut() {
+        sv.refs.retain(|e| !dropped.contains(&e.to));
+    }
+    for c in part.containers.values_mut() {
+        let before = c.members.len();
+        c.members.retain(|m| !dropped.contains(m));
+        if c.members.len() != before {
+            c.rehash();
+        }
+    }
+    part
+}
+
 /// Default file-extension → language table used by `import_files` / `language_for_path`
 /// (only languages that have a registered adapter are ever used).
 const DEFAULT_EXTENSIONS: &[(&str, &str)] = &[
@@ -145,34 +175,11 @@ impl RouterAdapter {
     }
 
     /// `part` (imported by `language`) without the containers the path filter refuses.
-    fn scoped_part(&self, language: &str, mut part: Snapshot) -> Snapshot {
-        if self.path_filter.is_none() {
-            return part;
+    fn scoped_part(&self, language: &str, part: Snapshot) -> Snapshot {
+        match &self.path_filter {
+            None => part,
+            Some(filter) => scope_snapshot(filter, language, part),
         }
-        part.containers
-            .retain(|_, c| self.admits(language, &c.path_meta));
-        let kept = &part.containers;
-        let dropped: BTreeSet<String> = part
-            .symbols
-            .iter()
-            .filter(|(_, sv)| !kept.contains_key(&sv.container_id))
-            .map(|(id, _)| id.clone())
-            .collect();
-        if dropped.is_empty() {
-            return part;
-        }
-        part.symbols.retain(|id, _| !dropped.contains(id));
-        for sv in part.symbols.values_mut() {
-            sv.refs.retain(|e| !dropped.contains(&e.to));
-        }
-        for c in part.containers.values_mut() {
-            let before = c.members.len();
-            c.members.retain(|m| !dropped.contains(m));
-            if c.members.len() != before {
-                c.rehash();
-            }
-        }
-        part
     }
 
     /// Register `adapter` as the handler of `language` (the name symbols / containers carry),

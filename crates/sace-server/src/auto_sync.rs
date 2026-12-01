@@ -1,7 +1,9 @@
 use crate::AppState;
 use crate::mcp_http::McpEnv;
 use crate::registry::{RepoEntry, RepoRegistry};
+use crate::repo_layout::RepoLayout;
 use sace_engine::Clock;
+use sace_mcp::repo_config::{GitBridge, LocalConfig};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -91,27 +93,59 @@ fn sync_one(
     entry: &RepoEntry,
 ) -> Result<sace_git::PullReport, &'static str> {
     let root = entry.repo_root.as_deref().ok_or("checkout unavailable")?;
-    fetch(root, registry.clock().as_ref())?;
     // Open a separate connection and parser so network I/O, diffing and importing
     // never occupy the repository's active commit writer or adapter workers.
     let mut store = SqliteStore::open(&entry.db_path, registry.config().store_cache_cap)
         .map_err(|_| "open sync store")?;
-    let router = crate::registry::spawn_adapters_checked(&entry.adapters, Some(root), false)
+    // `sace.toml` (#142) at `main`: the same adapter layout and path scope the repo's live
+    // routers use (so `[repo] exclude` paths are never re-imported), and `[bridges.git]`
+    // overlaid by `local.toml` in place of the built-in remote / branch / tracking ref.
+    let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
+    let bridge = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?;
+    let remote = bridge.remote.as_deref().unwrap_or("origin");
+    // `sace.toml` is agent-editable: only a remote the checkout already configures is fetched,
+    // never a URL or path written into `[bridges.git] remote`.
+    crate::cli::git::origin_url(root, remote).map_err(|_| "unknown git remote")?;
+    fetch(root, remote, registry.clock().as_ref())?;
+    let router = crate::registry::spawn_adapters_with_layout(&entry.adapters, Some(root), &layout)
         .map_err(|_| "load sync adapters")?;
+    let defaults = sace_git::PullOptions::default();
     sace_git::pull_from_git(
         &mut store,
         router.as_ref(),
         root,
         &sace_git::PullOptions {
+            remote,
+            remote_branch: bridge.branch.as_deref().unwrap_or(defaults.remote_branch),
+            tracking_ref: bridge
+                .tracking_ref
+                .as_deref()
+                .unwrap_or(defaults.tracking_ref),
             fetch: false,
             agent: "sace-auto-sync",
-            ..sace_git::PullOptions::default()
+            ..defaults
         },
     )
     .map_err(|_| "pull and merge")
 }
 
-fn fetch(root: &Path, clock: &dyn Clock) -> Result<(), &'static str> {
+/// `[bridges.git]` of `layout` overlaid by the repo's `local.toml` (an unreadable or invalid
+/// `local.toml` fails the sync rather than silently pulling the wrong branch).
+fn git_bridge(
+    layout: &RepoLayout,
+    data_dir: &Path,
+    repo_id: &str,
+) -> Result<GitBridge, &'static str> {
+    let committed = layout.config().map(|c| c.git.clone()).unwrap_or_default();
+    let local = crate::repo_layout::read_local_text(data_dir, repo_id)
+        .map_err(|_| "read local.toml")?
+        .map(|text| LocalConfig::parse(&text))
+        .transpose()
+        .map_err(|_| "invalid local.toml")?;
+    Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
+}
+
+fn fetch(root: &Path, remote: &str, clock: &dyn Clock) -> Result<(), &'static str> {
     let mut command = Command::new("git");
     command
         .args([
@@ -120,7 +154,7 @@ fn fetch(root: &Path, clock: &dyn Clock) -> Result<(), &'static str> {
             "fetch",
             "--quiet",
             "--",
-            "origin",
+            remote,
         ])
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -129,7 +163,7 @@ fn fetch(root: &Path, clock: &dyn Clock) -> Result<(), &'static str> {
         .stderr(Stdio::null());
     if let Some(stop) = std::env::var_os("SACE_MANAGED_STOP").map(PathBuf::from)
         && let Some(home) = stop.parent()
-        && let Ok(url) = crate::cli::git::origin_url(root, "origin")
+        && let Ok(url) = crate::cli::git::origin_url(root, remote)
     {
         crate::cli::git::configure_auth(home, &url, &mut command)
             .map_err(|_| "configure Git credentials")?;
@@ -195,8 +229,11 @@ mod tests {
         Ok(String::from_utf8(output.stdout)?.trim_end().into())
     }
 
+    /// The checkout's only remote is `upstream` and `sace.toml` says so (`[bridges.git]`), and it
+    /// excludes `vendor/**`: the worker fetches and pulls `upstream` and never imports the
+    /// excluded Markdown file the update adds (the overlay takes the router's path scope).
     #[tokio::test]
-    async fn worker_syncs_a_registered_repo_without_moving_its_checkout()
+    async fn worker_syncs_a_registered_repo_with_its_sace_toml_without_moving_its_checkout()
     -> Result<(), Box<dyn std::error::Error>> {
         let id = sace_mcp::SystemClock.now_ms();
         let scratch = Scratch(
@@ -206,6 +243,10 @@ mod tests {
         fs::create_dir_all(&remote)?;
         git(&remote, &["init", "-b", "main"])?;
         fs::write(remote.join("README.md"), "# Initial\n")?;
+        fs::write(
+            remote.join("sace.toml"),
+            "[repo]\nexclude = [\"vendor/**\"]\n\n[bridges.git]\nremote = \"upstream\"\n",
+        )?;
         git(&remote, &["add", "--all"])?;
         let commit = |message| {
             git(
@@ -222,7 +263,10 @@ mod tests {
             )
         };
         commit("initial")?;
-        git(&scratch.0, &["clone", "remote", "local"])?;
+        git(
+            &scratch.0,
+            &["clone", "--origin", "upstream", "remote", "local"],
+        )?;
         let checkout = scratch.0.join("local");
         let baseline = git(&checkout, &["rev-parse", "HEAD"])?;
         let config = RegistryConfig::new(scratch.0.join("data"));
@@ -230,7 +274,10 @@ mod tests {
         let mut entry = registry.new_entry(
             "test",
             Some(checkout.clone()),
-            vec![("markdown".into(), vec!["builtin".into()])],
+            vec![
+                ("config".into(), vec!["builtin".into()]),
+                ("markdown".into(), vec!["builtin".into()]),
+            ],
         )?;
         entry.auto_sync_secs = Some(1);
         registry.import_configured_repo(entry.clone(), &checkout, "test")?;
@@ -243,6 +290,8 @@ mod tests {
             Some(1)
         );
         fs::write(remote.join("README.md"), "# Updated\n")?;
+        fs::create_dir_all(remote.join("vendor"))?;
+        fs::write(remote.join("vendor").join("notes.md"), "# Vendored\n")?;
         git(&remote, &["add", "--all"])?;
         commit("update")?;
         let expected = git(&remote, &["rev-parse", "HEAD"])?;
@@ -270,6 +319,13 @@ mod tests {
         task.await?;
         updated?;
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"])?, baseline);
+        let store = sace_store_sqlite::SqliteStore::open(&entry.db_path, 16)?;
+        let (_, paths) = crate::repo_layout::snapshot_config_text(&store, "main")?;
+        assert!(paths.contains("README.md"), "{paths:?}");
+        assert!(
+            !paths.contains("vendor/notes.md"),
+            "an excluded path was imported: {paths:?}"
+        );
         Ok(())
     }
 }

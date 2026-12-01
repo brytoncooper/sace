@@ -77,15 +77,21 @@ booleans, arrays and tables are accepted. Unknown keys are refused with the list
 An `[[adapters]]` entry for a language the repo has no registered adapter for does nothing;
 `repo config check` and `doctor --runtime` warn about it.
 
-**Not supported yet:** a line-ending policy (`[repo] eol`) is refused until #61 lands, and
-`sace init` does not write a draft yet (#38). A commit that changes `[repo]` or `[[adapters]]`
-takes effect for the repo's adapters the next time its handle opens (a server restart); the
-commit check and the test map read the live snapshot every time.
+**Not configurable:** there is no line-ending policy (`[repo] eol` is refused): SACE keeps each
+file's own line endings on import and export (#151). `sace up` does not write a draft; write one
+by hand and check it with `sace-server repo config check <file>`.
+
+A commit that changes `[repo]` or `[[adapters]]` takes effect for the repo's live adapters the
+next time its handle opens (a server restart) and for the background Git sync on its next run;
+the commit check and the test map read the live snapshot every time.
 
 ## Per-machine values: `local.toml`
 
 Each server keeps one per repo in its data dir: `<data-dir>/<repo_id>.local.toml`. It is never in
-the checkout and never committed, and it may hold secrets and ports.
+the checkout and never committed. It holds test-scoped machine values (ports, a local database
+password): every suite run receives them, and suites run code agents can edit (or stage), so
+anything here is readable by any agent with the `Commit` role. Never put server credentials
+(`SACE_*` tokens, a GitHub token) in it.
 
 ```toml
 [env]                                   # handed to every suite run; satisfies requires_local
@@ -100,9 +106,12 @@ remote = "upstream"
 
 It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`; a suite that exists only
 locally must set `command`) and `[bridges.git]`. It refuses `[repo]` and `[[adapters]]`: they change
-the graph, and every machine must import the same snapshot. A `requires_local` value may also come
-from the server's own environment. The file is read on each `run_tests(suite)` call, so edits apply
-without a restart.
+the graph, and every machine must import the same snapshot. A `requires_local` value comes only
+from this file, never from the server's own environment: a suite can be staged in an uncommitted
+transaction, and reading host variables for it would hand the run the server's credentials. The
+file is read on each `run_tests(suite)` call, so edits apply without a restart. The background Git
+sync fetches `[bridges.git] remote` only when the checkout already configures a remote of that
+name.
 
 ## Checking a draft
 

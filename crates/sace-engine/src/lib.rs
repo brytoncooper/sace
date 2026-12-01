@@ -41,7 +41,7 @@ pub use impact::{
 };
 pub use merge::{MergeConflict, MergeEngine, MergeOutcome};
 pub use rename::rename_identifier_in_code;
-pub use router::{PathFilter, RouterAdapter};
+pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
 pub use store::{DeltaCommit, ExportProvenance, MemoryStore, ObjectStore, StoreError};

@@ -154,14 +154,13 @@ impl ConfigReport {
     /// Check `text` (a committed `sace.toml` or a draft of one; `None`: the repo has none)
     /// against `paths` (the container paths of the snapshot it must fit, if known), `local_text`
     /// (the repo's `local.toml`, if any), the registered `adapters` and the host `repo_root`
-    /// (for `sandbox.reuse`). `host_env` is the environment `requires_local` may also come from.
+    /// (for `sandbox.reuse`).
     pub fn build(
         text: Option<&str>,
         paths: Option<&std::collections::BTreeSet<String>>,
         local_text: Option<&str>,
         adapters: &[(String, Vec<String>)],
         repo_root: Option<&Path>,
-        host_env: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
         use sace_mcp::repo_config::{LocalConfig, render_issues};
         let mut report = Self::default();
@@ -193,10 +192,10 @@ impl ConfigReport {
                  it has no effect here"
             ));
         }
-        for (suite, var) in config.missing_local_values(report.local.as_ref(), host_env) {
+        for (suite, var) in config.missing_local_values(report.local.as_ref()) {
             report.warnings.push(format!(
                 "tests.{suite} requires local value `{var}`: set it under [env] in the repo's \
-                 local.toml (the server's own environment may also provide it)"
+                 local.toml"
             ));
         }
         if let Some(root) = repo_root {

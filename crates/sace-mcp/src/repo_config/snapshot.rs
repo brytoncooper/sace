@@ -140,16 +140,18 @@ enum TxConfig {
     Present { cid: ContainerId, edited: bool },
 }
 
-/// Text of `cid` as open tx `tx` stages it (`tx.base` + staged writes).
+/// Text of `cid` once open tx `tx` lands on `snapshot_id`: its staged writes and container
+/// operations overlaid exactly as the commit merges them (`tx.base`: the tx's own view; the
+/// current head: the post-commit file, including sections other commits added meanwhile).
 fn staged_text(
     store: &dyn ObjectStore,
-    engine: &CommitEngine,
     tx: &TxHandle,
+    snapshot_id: &str,
     cid: &ContainerId,
 ) -> Result<String, String> {
-    let overlay = engine
-        .tx_overlay_closure(store, tx.tx_id, &BTreeSet::from([cid.clone()]))
-        .map_err(|e| e.to_string())?;
+    let overlay =
+        CommitEngine::tx_overlay_closure_on(store, tx, snapshot_id, &BTreeSet::from([cid.clone()]))
+            .map_err(|e| e.to_string())?;
     project_text(&overlay, cid)
 }
 
@@ -161,7 +163,10 @@ pub struct CommitCheck {
 }
 
 /// Re-check `sace.toml` against what open tx `tx` would commit onto the current head of
-/// `tx.target_ref`. Refused (every issue names its key):
+/// `tx.target_ref`: the merged post-commit file, so two transactions that each add a valid
+/// section cannot together land an invalid one. Callers run it under the writer lock that also
+/// lands the commit (no other commit can move the head in between). Refused (every issue names
+/// its key):
 ///
 /// - the commit creates or edits `sace.toml` and the result is invalid or names a path the
 ///   resulting snapshot does not hold;
@@ -174,7 +179,6 @@ pub struct CommitCheck {
 /// the same.
 pub fn check_commit(
     store: &dyn ObjectStore,
-    engine: &CommitEngine,
     tx: &TxHandle,
 ) -> Result<CommitCheck, Vec<ConfigIssue>> {
     let read = |e: String| {
@@ -188,7 +192,6 @@ pub fn check_commit(
         .find_container_by_path_in_snapshot(&head, CONFIG_PATH)
         .map_err(|e| read(e.to_string()))?;
     let state = tx_config_state(tx, head_cid.as_ref());
-    let has_container_ops = !tx.container_writes.is_empty() || !tx.deleted_containers.is_empty();
     let (cid, edited) = match state {
         TxConfig::Absent => {
             return Ok(CommitCheck {
@@ -202,13 +205,16 @@ pub fn check_commit(
         }
         TxConfig::Present { cid, edited } => (cid, edited),
     };
-    if !edited && !has_container_ops {
+    // An unedited file can only go stale when a path disappears: creating or rewriting containers
+    // in place cannot strand a reference, so those commits skip the full path scan (which runs
+    // under the writer lock).
+    if !edited && !removes_paths(store, &head, tx).map_err(read)? {
         return Ok(CommitCheck {
             config_changed: false,
         });
     }
     let text = if edited {
-        staged_text(store, engine, tx, &cid)
+        staged_text(store, tx, &head, &cid)
     } else {
         container_snapshot(store, &head, &cid).and_then(|s| project_text(&s, &cid))
     }
@@ -257,8 +263,9 @@ fn tx_config_state(tx: &TxHandle, head_cid: Option<&ContainerId>) -> TxConfig {
         .find(|(cid, c)| c.path_meta == CONFIG_PATH && !tx.deleted_containers.contains(*cid))
         .map(|(cid, _)| cid.clone());
     if let Some(cid) = staged {
-        let edited = head_cid != Some(&cid) || container_text_touched(tx, &cid);
-        return TxConfig::Present { cid, edited };
+        // A staged container record (created, moved here, or its header / imports rewritten)
+        // changes the file even without a member write.
+        return TxConfig::Present { cid, edited: true };
     }
     let Some(cid) = head_cid else {
         return TxConfig::Absent;
@@ -274,6 +281,25 @@ fn tx_config_state(tx: &TxHandle, head_cid: Option<&ContainerId>) -> TxConfig {
         cid: cid.clone(),
         edited: container_text_touched(tx, cid),
     }
+}
+
+/// Whether `tx` deletes a container or moves one away from its path at `head` (`O(k)` lookups).
+fn removes_paths(store: &dyn ObjectStore, head: &str, tx: &TxHandle) -> Result<bool, String> {
+    if !tx.deleted_containers.is_empty() {
+        return Ok(true);
+    }
+    if tx.container_writes.is_empty() {
+        return Ok(false);
+    }
+    let ids: BTreeSet<ContainerId> = tx.container_writes.keys().cloned().collect();
+    let at_head = store
+        .get_containers_in_snapshot(head, &ids)
+        .map_err(|e| e.to_string())?;
+    Ok(at_head.iter().any(|(cid, c)| {
+        tx.container_writes
+            .get(cid)
+            .is_some_and(|staged| staged.path_meta != c.path_meta)
+    }))
 }
 
 /// Whether `tx` stages a member write or an order change in container `cid`.
@@ -311,11 +337,7 @@ fn paths_after(
 }
 
 /// The `sace.toml` an open tx sees (`tx.base` + its staged edits).
-pub fn load_in_tx(
-    store: &dyn ObjectStore,
-    engine: &CommitEngine,
-    tx: &TxHandle,
-) -> Result<Option<RepoConfig>, LoadError> {
+pub fn load_in_tx(store: &dyn ObjectStore, tx: &TxHandle) -> Result<Option<RepoConfig>, LoadError> {
     let base_cid = store
         .find_container_by_path_in_snapshot(&tx.base_snapshot_id, CONFIG_PATH)
         .map_err(|e| LoadError::Read(e.to_string()))?;
@@ -326,7 +348,7 @@ pub fn load_in_tx(
         }
         TxConfig::Present { cid, .. } => cid,
     };
-    let text = staged_text(store, engine, tx, &cid).map_err(LoadError::Read)?;
+    let text = staged_text(store, tx, &tx.base_snapshot_id, &cid).map_err(LoadError::Read)?;
     RepoConfig::parse(&text)
         .map(Some)
         .map_err(LoadError::Invalid)

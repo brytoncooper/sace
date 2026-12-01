@@ -311,7 +311,7 @@ sace doctor --runtime: `myrepo` is healthy
 
 **`--json`** prints `{ "ok": bool, "repo": "<id>", "checks": [{ "name", "status": "ok"|"warn"|"fail"|"skip", "detail", "hint"? }] }` in the order above. For agent instructions: *"Run `sace-server doctor --runtime --json ...` first; if it exits non-zero, report the `fail` checks with their `hint` and stop."*
 
-Setup-time detection (`sace doctor` without `--runtime`: toolchains, adapter discovery, writing a `sace.toml` draft) is tracked in #38.
+`sace up` and the setup-time `sace doctor` (#151) do not write a `sace.toml` draft: write one by hand ([repo facts](./REPO_CONFIG.md)) and validate it with `sace-server repo config check <file>`.
 
 ## Run parallel agents in one workspace
 

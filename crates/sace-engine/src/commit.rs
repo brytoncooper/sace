@@ -1096,10 +1096,23 @@ impl CommitEngine {
         extra_seeds: &BTreeSet<ContainerId>,
     ) -> Result<Snapshot, CommitError> {
         let tx = self.tx(tx_id)?;
+        Self::tx_overlay_closure_on(store, tx, &tx.base_snapshot_id, extra_seeds)
+    }
+
+    /// [`Self::tx_overlay_closure`] of `tx` over `snapshot_id` instead of `tx.base`: the same
+    /// overlay (staged writes, container operations, `members` reconciliation) every commit path
+    /// lands, so over the current `HEAD` it is what the touched containers hold once `tx` lands
+    /// there now. A post-commit check run under the writer lock reads the merged result here.
+    pub fn tx_overlay_closure_on(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        snapshot_id: &str,
+        extra_seeds: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, CommitError> {
         let mut seeds = Self::tx_seed_containers(tx, &[]);
         seeds.extend(tx.container_bases.keys().cloned());
         seeds.extend(extra_seeds.iter().cloned());
-        let base = store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?;
+        let base = store.get_closure_snapshot(snapshot_id, &seeds)?;
         Ok(Self::overlay(
             &base,
             &tx.writes,

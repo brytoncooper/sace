@@ -384,8 +384,29 @@ export interface WorkspaceConfig {
 
 const workspaceConfigCache = new Map<string, WorkspaceConfig>();
 
-/** Candidate tsconfig files: the root's own, then each ancestor's, up to the git root / $HOME. */
+/**
+ * The workspace the repo's `sace.toml` names for this sidecar (`[[adapters]] root` / `project`,
+ * #142), handed over by the server as the absolute `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`;
+ * `null` fields when unset (walk-up discovery).
+ */
+export function configuredAdapterLayout(): { root: string | null; project: string | null } {
+  const abs = (key: string): string | null => {
+    const v = (process.env[key] ?? "").trim();
+    return v ? realRoot(v) : null;
+  };
+  return { root: abs("SACE_ADAPTER_ROOT"), project: abs("SACE_ADAPTER_PROJECT") };
+}
+
+/**
+ * Candidate tsconfig files: the configured project alone when it exists, else the configured root's
+ * (or `absRoot`'s) own, then each ancestor's, up to the git root / $HOME.
+ */
 function tsconfigCandidates(absRoot: string, watch?: ConfigWatch): string[] {
+  const { root, project } = configuredAdapterLayout();
+  if (project) {
+    watch?.track(project);
+    if (fs.existsSync(project)) return [project];
+  }
   const out: string[] = [];
   let home = "";
   try {
@@ -393,7 +414,7 @@ function tsconfigCandidates(absRoot: string, watch?: ConfigWatch): string[] {
   } catch {
     home = os.homedir();
   }
-  let cur = absRoot;
+  let cur = root ?? (project ? path.dirname(project) : absRoot);
   for (let depth = 0; depth < 12; depth++) {
     for (const name of ["tsconfig.json", "tsconfig.base.json"]) {
       const p = path.join(cur, name);

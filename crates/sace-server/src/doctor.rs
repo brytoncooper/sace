@@ -575,7 +575,6 @@ fn check_repo_config(data_dir: &Path, entry: &RepoEntry) -> Check {
         local.as_deref(),
         &entry.adapters,
         entry.repo_root.as_deref(),
-        &|var| std::env::var(var).ok(),
     );
     evaluate_repo_config(&report)
 }
@@ -584,7 +583,8 @@ fn check_repo_config(data_dir: &Path, entry: &RepoEntry) -> Check {
 pub fn evaluate_repo_config(report: &crate::repo_layout::ConfigReport) -> Check {
     if !report.ok() {
         return Check::fail("repo_config", report.errors.join("; ")).hint(
-            "fix sace.toml in a SACE transaction (the commit check names each key) and              local.toml in the data dir; `sace-server repo config check <file>` validates a draft",
+            "fix sace.toml in a SACE transaction (the commit check names each key) and \
+             local.toml in the data dir; `sace-server repo config check <file>` validates a draft",
         );
     }
     if !report.warnings.is_empty() {

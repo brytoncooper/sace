@@ -9,7 +9,10 @@
 
 use crate::MarkdownAdapter;
 use crate::model::{LANGUAGE, is_markdown_path};
-use sace_engine::{CompatClass, LanguageAdapter, ParsedSymbol, SoundnessMode, SymbolAnalysis};
+use sace_engine::{
+    CompatClass, LanguageAdapter, ParsedSymbol, PathFilter, SoundnessMode, SymbolAnalysis,
+    scope_snapshot,
+};
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
     SymbolVersion,
@@ -25,6 +28,9 @@ const DIRECTIVE: &str = "@sace-contract";
 pub struct MarkdownOverlay {
     inner: Option<Box<dyn LanguageAdapter>>,
     md: MarkdownAdapter,
+    /// The repo's path scope (`sace.toml` `[repo] exclude` / per-adapter scope, #142), applied
+    /// to Markdown exactly as the inner router applies it to code.
+    path_filter: Option<PathFilter>,
 }
 
 impl fmt::Debug for MarkdownOverlay {
@@ -35,6 +41,7 @@ impl fmt::Debug for MarkdownOverlay {
                 &self.inner.as_ref().map(|i| i.language().to_string()),
             )
             .field("md", &self.md)
+            .field("path_filter", &self.path_filter.is_some())
             .finish()
     }
 }
@@ -45,12 +52,39 @@ impl MarkdownOverlay {
         Self {
             inner: Some(inner),
             md,
+            path_filter: None,
         }
     }
 
     /// Markdown only (no code adapter).
     pub fn markdown_only(md: MarkdownAdapter) -> Self {
-        Self { inner: None, md }
+        Self {
+            inner: None,
+            md,
+            path_filter: None,
+        }
+    }
+
+    /// Never import, or route to Markdown, a path `filter(LANGUAGE, path)` refuses (the same
+    /// filter the inner router was given).
+    #[must_use]
+    pub fn with_path_filter(mut self, filter: PathFilter) -> Self {
+        self.path_filter = Some(filter);
+        self
+    }
+
+    fn admits(&self, path: &str) -> bool {
+        self.path_filter
+            .as_ref()
+            .is_none_or(|filter| filter(LANGUAGE, path))
+    }
+
+    /// `docs` without the containers the path filter refuses.
+    fn scoped(&self, docs: Snapshot) -> Snapshot {
+        match &self.path_filter {
+            None => docs,
+            Some(filter) => scope_snapshot(filter, LANGUAGE, docs),
+        }
     }
 
     pub fn markdown(&self) -> &MarkdownAdapter {
@@ -277,7 +311,7 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let docs = self.md.import_repo(repo_root)?;
+        let docs = self.scoped(self.md.import_repo(repo_root)?);
         let Some(inner) = self.inner.as_deref() else {
             return Ok(docs);
         };
@@ -290,8 +324,9 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let (md, code): (Vec<String>, Vec<String>) =
+        let (mut md, code): (Vec<String>, Vec<String>) =
             rel_paths.iter().cloned().partition(|p| is_markdown_path(p));
+        md.retain(|p| self.admits(p));
         let docs = self.md.import_files(repo_root, &md)?;
         match self.inner.as_deref() {
             Some(inner) if !code.is_empty() => {
@@ -303,7 +338,7 @@ impl LanguageAdapter for MarkdownOverlay {
 
     fn language_for_path(&self, path: &str) -> Option<String> {
         if is_markdown_path(path) {
-            Some(LANGUAGE.to_string())
+            self.admits(path).then(|| LANGUAGE.to_string())
         } else {
             self.inner
                 .as_deref()
