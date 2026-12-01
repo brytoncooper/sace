@@ -155,11 +155,11 @@ fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
     }
 }
 
-/// Default soundness of a route: dynamically typed languages are `DynamicPartial`.
+/// Conservative default for routes with incomplete static dependency analysis.
 fn default_mode(language: &str) -> SoundnessMode {
     match language {
         "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-        | "sql" | "hcl" | "vue" | "svelte" | "astro" => SoundnessMode::DynamicPartial,
+        | "sql" | "hcl" | "vue" | "svelte" | "astro" | "lean" => SoundnessMode::DynamicPartial,
         _ => SoundnessMode::StaticSound,
     }
 }
@@ -174,6 +174,7 @@ fn run() -> Result<(), String> {
     let mut cache_cap: usize = 32;
     let mut language = "typescript".to_string();
     let mut specs: Vec<AdapterSpec> = Vec::new();
+    let mut default_text_fallback = true;
     let mut agent_id: Option<String> = None;
     let mut session_id: Option<String> = None;
     let mut tx_warn_threshold = sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD;
@@ -209,6 +210,10 @@ fn run() -> Result<(), String> {
             "--adapter" if i + 1 < args.len() => {
                 specs.push(parse_adapter_spec(&args[i + 1])?);
                 i += 2;
+            }
+            "--no-default-text" => {
+                default_text_fallback = false;
+                i += 1;
             }
             "--agent-id" if i + 1 < args.len() => {
                 agent_id = Some(args[i + 1].clone());
@@ -248,9 +253,9 @@ fn run() -> Result<(), String> {
                      --tx-warn-threshold <n> Soft advisory in staging results once a tx holds >= n\n                         \
                      staged items (default: 20, 0 = off); never blocks a commit\n  \
                      --language <name>      Adapter language label (default: typescript)\n  \
-                     --tool-profile <p>     tools/list profile: full (default, every tool) | core\n                         \
-                     (17 daily coding tools) | graph (read-only navigation); else\n                         \
-                     $SACE_TOOL_PROFILE. Hidden tools stay callable by name\n  \
+                     --tool-profile <p>     tools/list profile: core (daily coding tools) | full\n                         \
+                     (every tool) | graph (symbol tools). Default:\n                         \
+                     $SACE_TOOL_PROFILE, then core. Hidden tools stay callable by name\n  \
                      --agent-id <id>        Commit author of this server's transactions (else\n                         \
                      $SACE_AGENT_ID, else --session-id, else the MCP initialize\n                         \
                      clientInfo.name, else `stdio-session`)\n  \
@@ -268,8 +273,9 @@ fn run() -> Result<(), String> {
                      link ratchet via $SACE_MD_LINK_RATCHET (baseline-delta|touched-section|strict)\n                         \
                      --adapter text=builtin[:<pattern>,...]: in-process lossless passthrough FALLBACK\n                         \
                      for files no configured adapter owns ($SACE_TEXT_EXTENSIONS or the given\n                         \
-                     .ext / file name / glob list; `+` appends to the defaults); without it\n                         \
-                     unrouted files fail closed"
+                     .ext / file name / glob list; `+` appends to the defaults). With --adapter routes,\n                         \
+                     text=builtin:** is added unless a text route is supplied or\n                         \
+                     --no-default-text is set"
                 );
                 return Ok(());
             }
@@ -311,6 +317,17 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to spawn language adapter sidecar: {e}"))?,
         )
     } else {
+        if default_text_fallback
+            && !specs
+                .iter()
+                .any(|spec| spec.language == sace_adapter_text::LANGUAGE)
+        {
+            specs.push(AdapterSpec {
+                language: sace_adapter_text::LANGUAGE.to_owned(),
+                program: sace_adapter_text::CATCH_ALL_BUILTIN.to_owned(),
+                args: Vec::new(),
+            });
+        }
         let mut router = RouterAdapter::new();
         let builtin_md = register_builtins(&mut router, &specs)?;
         for spec in specs.iter().filter(|s| !is_builtin(s)) {

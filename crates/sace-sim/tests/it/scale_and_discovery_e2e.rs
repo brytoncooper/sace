@@ -787,7 +787,7 @@ fn rename_case(adapter: &dyn LanguageAdapter, repo: &Path, case: &RenameCase<'_>
     let staged_b = mcp.ok(
         "b",
         "write_symbol",
-        json!({ "tx_id": tx_b, "symbol_id": rival, "body": rival_body }),
+        json!({ "tx_id": tx_b, "symbol_id": rival, "body": rival_body, "include_refs": true }),
     );
     assert!(
         staged_b["refs"].to_string().contains(&def),

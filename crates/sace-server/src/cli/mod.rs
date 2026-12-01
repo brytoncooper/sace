@@ -1,0 +1,375 @@
+use std::process::ExitCode;
+mod detection;
+use std::path::PathBuf;
+mod daemon;
+use std::path::Path;
+mod options;
+mod up;
+use options::Options;
+pub(crate) mod git;
+mod project;
+mod share;
+pub use share::serve_shared;
+
+#[tokio::main]
+pub async fn entry(args: &[String]) -> ExitCode {
+    crate::tls::install_crypto_provider();
+    let Some((command, args)) = args.split_first() else {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    };
+    match command.as_str() {
+        "-h" | "--help" | "help" => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        "-V" | "--version" => {
+            println!("sace {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        "down" if args.is_empty() => {}
+        "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
+        | "join" | "mcp" | "service" => {}
+        _ => {
+            eprintln!("sace: unknown command or arguments. See sace --help.");
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(error) = run(command, args).await {
+        eprintln!("sace: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn home() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("SACE_HOME") {
+        return Ok(std::path::absolute(path)?);
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .ok_or("cannot locate your home directory, set SACE_HOME")?;
+    Ok(PathBuf::from(home).join(".sace"))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::registry::write_atomic(path, bytes)?;
+    Ok(())
+}
+
+const USAGE: &str = "\
+sace <command> [options]\n\n\
+  up [path-or-url]  Start the daemon and register a Git checkout or remote\n\
+  share [--repo <id>]  Print an invitation for another computer\n\
+  join <invite>   Connect this project to a shared repository\n\
+  connect [client] Refresh the registered project's MCP config\n\
+  pr              Export a pull request through the daemon\n\
+  diff [commit | from..to]  Review committed symbol changes [--repo <id>] [--path-prefix <path>]\n\
+  doctor [path] [--json] Detect project adapters and check the daemon\n\
+  status [--json] List repositories on the local daemon\n\
+  stats [--since <duration>] [--repo <id>] [--agent <id>] [--file <path>] [--json]\n\
+                  Summarize local MCP tool activity\n\
+  down            Stop the managed daemon\n\
+  service         Manage the per-user server\n\
+  server          Run the low-level server commands";
+
+async fn run(command: &str, args: &[String]) -> Result<()> {
+    let home = home()?;
+    match command {
+        "service" => crate::service::run(args)?,
+        "up" | "init" => {
+            let options = Options::parse(
+                args,
+                &["prompt", "json"],
+                &["repo", "token", "token-env", "username", "auto-sync-secs"],
+                1,
+            )?;
+            up::up(&home, &options).await?;
+        }
+        "connect" => {
+            let options = Options::parse(args, &[], &["repo"], 1)?;
+            let _lock = daemon::lock(&home)?;
+            let status = daemon::status(&home).await?;
+            let repo = select_repo(&status, options.value("repo"))?;
+            let root = status["repos"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["repo_id"].as_str() == Some(repo))
+                })
+                .and_then(|row| row["repo_root"].as_str())
+                .ok_or("registered repo has no checkout")?;
+            up::connect(
+                &home,
+                Path::new(root),
+                repo,
+                options.positional.first().copied(),
+            )?;
+        }
+        "pr" => pr(&home, args).await?,
+        "diff" => diff(&home, args).await?,
+        "stats" => stats(&home, args)?,
+        "share" => {
+            let options = Options::parse(args, &[], &["repo", "host"], 0)?;
+            share::share(&home, &options).await?;
+        }
+        "join" => {
+            let options = Options::parse(args, &[], &[], 1)?;
+            let invite = options
+                .positional
+                .first()
+                .ok_or("join needs an invitation URI")?;
+            share::join(&home, invite).await?;
+        }
+        "mcp" => {
+            let options = Options::parse(args, &[], &["repo", "remote"], 0)?;
+            match (options.value("repo"), options.value("remote")) {
+                (Some(repo), None) => up::mcp(&home, repo).await?,
+                (None, Some(remote)) => share::mcp(&home, remote).await?,
+                _ => return Err("mcp needs one of --repo or --remote".into()),
+            }
+        }
+        "status" => {
+            Options::parse(args, &["json"], &[], 0)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&daemon::status(&home).await?)?
+            );
+        }
+        "down" => daemon::down(&home).await?,
+        "doctor" => {
+            let options = Options::parse(args, &["json"], &[], 1)?;
+            let root = options
+                .positional
+                .first()
+                .map_or_else(std::env::current_dir, |path| Ok(PathBuf::from(*path)))?;
+            let report = detection::detect(&root, &home)?;
+            report.show_missing();
+            let live = daemon::status(&home).await.is_ok();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "project": report,
+                    "daemon_live": live,
+                }))?
+            );
+        }
+        _ => return Err("unknown command".into()),
+    }
+    Ok(())
+}
+
+fn stats(home: &Path, args: &[String]) -> Result<()> {
+    use crate::telemetry::{self, StatsFilter};
+    use sace_engine::Clock as _;
+
+    let options = Options::parse(args, &["json"], &["since", "repo", "agent", "file"], 0)?;
+    let since_ms = if let Some(duration) = options.value("since") {
+        let elapsed = telemetry::parse_duration_ms(duration)
+            .ok_or("invalid --since duration, expected minutes, hours, or days (e.g. 24h)")?;
+        Some(sace_mcp::SystemClock.now_ms().saturating_sub(elapsed))
+    } else {
+        None
+    };
+    let path = options
+        .value("file")
+        .map_or_else(|| telemetry::log_path(&home.join("data")), PathBuf::from);
+    let events = telemetry::read_events(&path)?;
+    let report = telemetry::summarize(
+        &events,
+        StatsFilter {
+            since_ms,
+            repo: options.value("repo"),
+            agent: options.value("agent"),
+        },
+    );
+    if options.flag("json") {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", telemetry::format_report(&report));
+    }
+    Ok(())
+}
+
+fn select_repo<'a>(status: &'a serde_json::Value, explicit: Option<&str>) -> Result<&'a str> {
+    let rows = status["repos"]
+        .as_array()
+        .ok_or("could not read the daemon's repository list")?;
+    let root = std::env::current_dir()?.canonicalize()?;
+    let row = if let Some(repo) = explicit {
+        crate::registry::validate_repo_id(repo)?;
+        rows.iter()
+            .find(|row| row["repo_id"].as_str() == Some(repo))
+    } else {
+        rows.iter()
+            .filter_map(|row| row["repo_root"].as_str().map(|path| (Path::new(path), row)))
+            .filter(|(path, _)| root.starts_with(path))
+            .max_by_key(|(path, _)| path.components().count())
+            .map(|(_, row)| row)
+            .or_else(|| (rows.len() == 1).then(|| &rows[0]))
+    };
+    row.and_then(|row| row["repo_id"].as_str())
+        .ok_or_else(|| "choose a registered repository with --repo <id>".into())
+}
+
+async fn pr(home: &Path, args: &[String]) -> Result<()> {
+    let options = Options::parse(
+        args,
+        &["stack", "draft", "dry-run", "no-push", "no-open-pr"],
+        &[
+            "repo",
+            "ref",
+            "commits",
+            "agent",
+            "groups",
+            "branch-prefix",
+            "title",
+        ],
+        0,
+    )?;
+    let token = std::fs::read_to_string(home.join("local-admin.token"))?;
+    let api = daemon::local_client(token, None)?;
+    let status = daemon::request(&api, "/v1/repos", None).await?;
+    let repo = select_repo(&status, options.value("repo"))?;
+    let dry_run = options.flag("dry-run");
+    let commits: Option<Vec<_>> = options
+        .value("commits")
+        .map(|items| items.split(',').collect());
+    let groups: Option<Vec<Vec<String>>> = options
+        .value("groups")
+        .map(serde_json::from_str)
+        .transpose()?;
+    let request = serde_json::json!({
+        "ref": options.value("ref"), "commits": commits, "agent": options.value("agent"),
+        "stack": options.flag("stack"), "groups": groups, "branch_prefix": options.value("branch-prefix"),
+        "title": options.value("title"), "draft": options.flag("draft"), "dry_run": dry_run,
+        "push": !dry_run && !options.flag("no-push"),
+        "open_pr": !dry_run && !options.flag("no-push") && !options.flag("no-open-pr"),
+    });
+    let path = format!("/v1/repos/{repo}/git/pr");
+    let report = match api.request_json(&path, Some(&request)).await {
+        Ok((http::StatusCode::NOT_FOUND, _))
+        | Err(crate::proxy::ProxyError::Status { status: 404, .. }) => {
+            local_pr(home, repo, request).await?
+        }
+        Ok((status, report)) if status.is_success() => report,
+        Ok((status, response)) => {
+            let message = response
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("PR export failed");
+            return Err(format!("{status}: {message}").into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+async fn local_pr(
+    home: &Path,
+    repo: &str,
+    request: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let data = home.join("data");
+    let repo = repo.to_string();
+    tokio::task::spawn_blocking(move || {
+        let registry = crate::registry::RepoRegistry::open(
+            crate::registry::RegistryConfig::new(data),
+            std::sync::Arc::new(sace_mcp::SystemClock),
+        )?;
+        let entry = registry
+            .get_entry(&repo)
+            .ok_or("registered repo not found")?;
+        let root = entry
+            .repo_root
+            .as_deref()
+            .ok_or("registered repo has no checkout")?;
+        let mut store = sace_store_sqlite::SqliteStore::open(
+            &entry.db_path,
+            registry.config().store_cache_cap,
+        )?;
+        let adapter = crate::registry::spawn_adapters_checked(&entry.adapters, Some(root), false)?;
+        let request = serde_json::from_value(request)?;
+        let report = sace_git::pr::export_pr(&mut store, adapter.as_ref(), root, &request)?;
+        Ok(serde_json::json!({ "ok": true, "repo": repo, "report": report }))
+    })
+    .await?
+}
+
+fn diff_query(target: Option<&str>, path_prefix: Option<&str>) -> Result<String> {
+    use crate::git_client::encode_component;
+
+    let mut params = Vec::new();
+    if let Some(target) = target {
+        if let Some((from, to)) = target.split_once("..") {
+            if from.is_empty() || to.is_empty() || to.starts_with('.') || to.contains("..") {
+                return Err("expected a range in the form from..to".into());
+            }
+            params.push(format!("from={}", encode_component(from)));
+            params.push(format!("to={}", encode_component(to)));
+        } else {
+            params.push(format!("commit={}", encode_component(target)));
+        }
+    }
+    if let Some(prefix) = path_prefix {
+        params.push(format!("path_prefix={}", encode_component(prefix)));
+    }
+    Ok(params.join("&"))
+}
+
+async fn diff(home: &Path, args: &[String]) -> Result<()> {
+    let options = Options::parse(args, &[], &["repo", "path-prefix"], 1)?;
+    let query = diff_query(
+        options.positional.first().copied(),
+        options.value("path-prefix"),
+    )?;
+    let token = std::fs::read_to_string(home.join("local-admin.token"))?;
+    let api = daemon::local_client(token, None)?;
+    let status = daemon::request(&api, "/v1/repos", None).await?;
+    let repo = select_repo(&status, options.value("repo"))?;
+    let path = if query.is_empty() {
+        format!("/v1/repos/{repo}/diff")
+    } else {
+        format!("/v1/repos/{repo}/diff?{query}")
+    };
+    let response = daemon::request(&api, &path, None).await?;
+    print_diff(&response["result"])
+}
+
+fn print_diff(result: &serde_json::Value) -> Result<()> {
+    let symbols = result["symbols"]
+        .as_array()
+        .ok_or("response has no symbol diffs")?;
+    let imports = result["imports"]
+        .as_array()
+        .ok_or("response has no import diffs")?;
+    let truncated = result["truncated"] == true;
+    for entry in symbols.iter().chain(imports) {
+        let path = entry["path"].as_str().unwrap_or("?");
+        let name = entry["name"].as_str().unwrap_or("Imports");
+        let status = entry["status"]
+            .as_str()
+            .map_or_else(String::new, |s| format!(" ({s})"));
+        let badge = if entry["contract_changed"] == true {
+            " [CONTRACT CHANGED]"
+        } else {
+            ""
+        };
+        println!("{path} · {name}{status}{badge}");
+        if let Some(diff) = entry["diff"].as_str().filter(|diff| !diff.is_empty()) {
+            print!("{diff}");
+        }
+        println!();
+    }
+    if truncated {
+        eprintln!("Diff truncated. Narrow it with --path-prefix.");
+    } else if symbols.is_empty() && imports.is_empty() {
+        println!("No changes.");
+    }
+    Ok(())
+}

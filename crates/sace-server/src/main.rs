@@ -17,11 +17,15 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 #[tokio::main]
-async fn main() -> ExitCode {
-    // Process-wide rustls provider for both the listener and client-side proxy / apply-delta / git.
+pub(crate) async fn main() -> ExitCode {
     sace_server::tls::install_crypto_provider();
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    match run(&raw).await {
+    let raw = if raw.first().is_some_and(|arg| arg == "server") {
+        &raw[1..]
+    } else {
+        &raw
+    };
+    match run(raw).await {
         Ok(code) => code,
         Err(e) => {
             eprintln!("sace-server: error: {e}");
@@ -44,8 +48,8 @@ Commands:
                  beyond it (reads and edits are never throttled)
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
-                 [--tool-profile full|core|graph (full; else $SACE_TOOL_PROFILE)]: default MCP
-                   tools/list profile; clients override it per request with ?profile=. Hidden
+                 [--tool-profile core|full|graph]: MCP tools/list profile. Default: $SACE_TOOL_PROFILE,
+                   then core. Clients override it per request with ?profile=. Hidden
                    tools stay callable and role checks are unchanged
                  [--group-commit-window-ms <ms> (0)] [--group-commit-max-batch <n> (16)]:
                    GroupCommitter config (RepoCommitter::group_committer); SqliteStore repos are
@@ -60,13 +64,15 @@ Commands:
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                    read: graph queries; commit (alias agent): + stage, commit, branches,
-                   run_tests, REST git pull; admin: + host-path tools (pull_from_git, export_git,
+                   run_tests, PR export, REST git pull; admin: + host-path tools (pull_from_git, export_git,
                    sync_from_git, slice_pr, gc_sweep) and repo / adapter administration
                  token list   --data-dir <dir>
                  token revoke --data-dir <dir> <token_id>
   repo         Register, list, inspect, pin, or add adapters to repositories
                  repo register --data-dir <dir> --id <repo> [--root <path>]
-                               [--adapter <spec>]... [--import [--agent <id>]] [--no-pin]
+                               [--adapter <spec>]... [--no-default-text] [--import [--agent <id>]] [--no-pin]
+                               defaults to text=builtin:** for unadapted text files,
+                               unless a text route is supplied or --no-default-text is set
                  repo add-adapter --data-dir <dir> --id <repo> --adapter <spec> [--adapter <spec>]...
                                [--no-promote] [--agent <id>] [--no-pin]
                                register adapter(s) on a live repo and promote matching containers
@@ -224,8 +230,6 @@ fn print_json(value: &serde_json::Value) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Resolves on the first SIGINT (Ctrl-C) or SIGTERM. If a handler cannot be installed, that
-/// signal source simply never fires (the other still works).
 async fn shutdown_signal() {
     let ctrl_c = async {
         if tokio::signal::ctrl_c().await.is_err() {
@@ -246,6 +250,8 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+        () = sace_server::service::wait_for_shutdown() => {},
+        () = managed_shutdown() => {}
     }
     eprintln!("sace-server: shutdown signal received, draining connections");
 }
@@ -453,6 +459,17 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         sace_server::pressure::SystemPressureSampler::default(),
         reaper_stopped.clone(),
     ));
+    let auto_sync = tokio::spawn(sace_server::auto_sync::run(
+        state.clone(),
+        reaper_stopped.clone(),
+    ));
+    let tls_app = app.clone();
+    let tls_stop = reaper_stopped.clone();
+    let sharing = tokio::spawn(async move {
+        if let Err(error) = sace_server::cli::serve_shared(tls_app, tls_stop).await {
+            eprintln!("sace-server: shared TLS listener failed: {error}");
+        }
+    });
     let reaper = tokio::spawn(reap_leases(state, reaper_stopped));
     let result = match server_tls {
         Some(server_tls) => serve_https(listener, server_tls, app, shutdown_signal()).await,
@@ -462,6 +479,8 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     // A panicked reaper must not mask the server result; it has nothing left to flush.
     let _reaper_done = reaper.await;
     let _pressure_done = pressure_loop.await;
+    let _sync_done = auto_sync.await;
+    let _sharing_done = sharing.await;
     result?;
     eprintln!("sace-server: stopped cleanly");
     Ok(())
@@ -610,7 +629,13 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
     };
     let args = Args::parse(
         rest,
-        &["import", "promote", "no-promote", "no-pin"],
+        &[
+            "import",
+            "promote",
+            "no-promote",
+            "no-pin",
+            "no-default-text",
+        ],
         &["data-dir", "id", "root", "adapter", "agent", "language"],
     )?;
     args.no_positional("repo")?;
@@ -619,6 +644,9 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
     }
     if args.opt("language").is_some() && sub != "pin" {
         return err("--language only applies to `repo pin`");
+    }
+    if args.flag("no-default-text") && sub != "register" {
+        return err("--no-default-text only applies to `repo register`");
     }
     match sub.as_str() {
         "add-adapter" => cmd_repo_add_adapter(&args),
@@ -637,7 +665,11 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
                 })
                 .transpose()?;
             // Same parser as `POST /v1/repos` `adapters`: the two can never drift.
-            let adapters = parse_adapter_specs(&args.all("adapter"))?;
+            let adapters = sace_server::registry::registration_adapters(
+                parse_adapter_specs(&args.all("adapter"))?,
+                &registry.config().default_adapters,
+                !args.flag("no-default-text"),
+            );
             let (entry, commit_id) = if args.flag("import") {
                 let Some(root) = root else {
                     return err("repo register --import requires --root <path>");
@@ -1645,5 +1677,16 @@ mod git_cli_tests {
         assert!(Args::parse(&raw(&["--no-fetch=1"]), &["no-fetch"], GIT_PULL_OPTS).is_err());
         assert!(Args::parse(&raw(&["--no-fetch"]), &[], GIT_STATUS_OPTS).is_err());
         assert!(Args::parse(&raw(&["--url"]), &[], GIT_STATUS_OPTS).is_err());
+    }
+}
+
+async fn managed_shutdown() {
+    if let Some(path) = std::env::var_os("SACE_MANAGED_STOP") {
+        let stop = PathBuf::from(path);
+        while !stop.is_file() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
     }
 }

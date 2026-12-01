@@ -37,10 +37,16 @@ const MTIME_TICK: Duration = Duration::from_millis(1_100);
 
 /// `(container_id, symbol_id, path, body)` of the imported snapshot. `repo_root` holds exactly
 /// their projection (`body` + newline) plus non-source files.
-const SOURCES: [(&str, &str, &str, &str); 3] = [
+const SOURCES: [(&str, &str, &str, &str); 4] = [
     ("ctr_keep", "sym_keep", "src/keep.mock", "fn keep() {}"),
     ("ctr_edit", "sym_edit", "src/edit.mock", "fn edit() { 1 }"),
     ("ctr_gone", "sym_gone", "src/gone.mock", "fn gone() {}"),
+    (
+        "ctr_adapter",
+        "sym_adapter",
+        "adapters/ts/src/index.mock",
+        "fn adapter() { 1 }",
+    ),
 ];
 
 /// Accept-everything adapter that projects a container as its live members' bodies, one per
@@ -456,4 +462,124 @@ fn concurrent_runs_on_slot_0_and_slot_1_stay_isolated() {
     let again = fx.run(&slot1, "set -e; test ! -e marker-a; pwd -P");
     assert!(same_path(&workspace_of(&again), &slot1));
     assert_eq!(tree(&fx.repo), repo_before, "run_tests mutated repo_root");
+}
+
+#[test]
+fn delta_copies_prebuilt_outputs_of_an_untouched_package() {
+    let mut fx = Fixture::new("prebuilt-artifacts");
+    put(&fx.repo, "adapters/ts/package.json", "{}\n");
+    put(&fx.repo, "adapters/ts/dist/index.js", "prebuilt\n");
+    put(
+        &fx.repo,
+        "adapters/ts/dist/lib/dependency.js",
+        "dependency\n",
+    );
+    std::os::unix::fs::symlink(
+        "../../../src/keep.mock",
+        fx.repo.join("adapters/ts/dist/escape"),
+    )
+    .unwrap();
+    let before = tree(&fx.repo);
+    let params = json!({
+        "projection": "delta",
+        "command": "sh",
+        "args": ["-ec", "grep -qx prebuilt adapters/ts/dist/index.js; \
+            test ! -L adapters/ts; test ! -L adapters/ts/dist; \
+            grep -qx dependency adapters/ts/dist/lib/dependency.js; \
+            test ! -L adapters/ts/dist/escape; \
+            printf replaced > adapters/ts/dist/index.js; \
+            rm adapters/ts/dist/lib/dependency.js; \
+            printf fresh > adapters/ts/dist/generated.js"]
+    });
+
+    // Exercise both a package that would be one symlink and a package whose source is
+    // mirrored because a root package edit widened the overlay.
+    let run = fx.call("run_tests", params.clone());
+    assert!(run.ok, "{}", run.result);
+    assert_eq!(run.result["passed"], true, "{}", run.result);
+    assert_eq!(run.result["projection_mode"], "delta");
+    assert_eq!(tree(&fx.repo), before, "run_tests mutated repo_root");
+
+    fx.edit_and_delete();
+    let run = fx.call("run_tests", params);
+    assert!(run.ok, "{}", run.result);
+    assert_eq!(run.result["passed"], true, "{}", run.result);
+    assert_eq!(run.result["projection_mode"], "delta");
+    assert_eq!(tree(&fx.repo), before, "run_tests mutated repo_root");
+}
+
+#[test]
+fn delta_drops_prebuilt_outputs_when_the_package_is_touched() {
+    let mut fx = Fixture::new("stale-artifacts");
+    put(&fx.repo, "adapters/ts/package.json", "{}\n");
+    put(&fx.repo, "adapters/ts/dist/index.js", "prebuilt\n");
+    put(&fx.repo, "adapters/ts/shared/bundle.js", "shared\n");
+    std::os::unix::fs::symlink("shared", fx.repo.join("adapters/ts/build")).unwrap();
+    let before = tree(&fx.repo);
+    let slot = fx.slot(0);
+    let mut params = json!({
+        "projection": "delta",
+        "command": "sh",
+        "args": ["-ec", "grep -qx prebuilt adapters/ts/dist/index.js; \
+            test ! -L adapters/ts; test ! -L adapters/ts/build"]
+    });
+    let first = fx
+        .server
+        .begin_run_tests(&mut fx.store, "s", &params)
+        .with_workspace_slot(&slot)
+        .finish(&LineAdapter);
+    assert_eq!(passed(first)["projection_mode"], "delta");
+
+    let tx = fx.call("begin_tx", json!({})).result["tx_id"]
+        .as_u64()
+        .unwrap();
+    let write = fx.call(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": "sym_adapter", "body": "fn adapter() { 2 }" }),
+    );
+    assert!(write.ok, "{}", write.result);
+    params["tx_id"] = json!(tx);
+    params["args"] = json!([
+        "-ec",
+        "test ! -e adapters/ts/dist; \
+        test ! -L adapters/ts/build; test ! -e adapters/ts/build; \
+        grep -qxF 'fn adapter() { 2 }' adapters/ts/src/index.mock; \
+        mkdir adapters/ts/dist adapters/ts/build; \
+        printf rebuilt > adapters/ts/dist/index.js; \
+        printf rebuilt > adapters/ts/build/bundle.js"
+    ]);
+    let second = fx
+        .server
+        .begin_run_tests(&mut fx.store, "s", &params)
+        .with_workspace_slot(&slot)
+        .finish(&LineAdapter);
+    assert_eq!(passed(second)["projection_mode"], "delta");
+    assert_eq!(tree(&fx.repo), before, "run_tests mutated repo_root");
+}
+
+#[test]
+fn delta_omits_an_oversized_prebuilt_output_tree_without_linking_it() {
+    let mut fx = Fixture::new("oversized-artifacts");
+    put(&fx.repo, "adapters/ts/package.json", "{}\n");
+    put(&fx.repo, "adapters/ts/dist/index.js", "prebuilt\n");
+    let large = fx.repo.join("adapters/ts/dist/large.bin");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(sace_mcp::test_runner::COPY_MAX_BYTES + 1)
+        .unwrap();
+    let before = tree(&fx.repo);
+
+    let run = fx.call(
+        "run_tests",
+        json!({
+            "projection": "delta",
+            "command": "sh",
+            "args": ["-ec", "test ! -e adapters/ts/dist; test ! -L adapters/ts/dist; \
+                mkdir adapters/ts/dist; printf built > adapters/ts/dist/index.js"]
+        }),
+    );
+    assert!(run.ok, "{}", run.result);
+    assert_eq!(run.result["passed"], true, "{}", run.result);
+    assert_eq!(run.result["projection_mode"], "delta");
+    assert_eq!(tree(&fx.repo), before, "run_tests mutated repo_root");
 }

@@ -342,3 +342,148 @@ fn simultaneous_parent_and_nested_edits_validate_against_the_edited_parent() {
     drop(adapter);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn member_only_import_preserves_workspace_lints_and_patch() {
+    let (root, repo) = fresh("member_policy");
+    write(
+        &repo,
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/*"]
+exclude = ["vendor/policy-patch", "workspaces"]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[patch.crates-io]
+sace-test-local-policy = { path = "vendor/policy-patch" }
+"#,
+    );
+    write(
+        &repo,
+        "vendor/policy-patch/Cargo.toml",
+        &package("sace-test-local-policy", "[workspace]\n"),
+    );
+    write(
+        &repo,
+        "vendor/policy-patch/src/lib.rs",
+        "pub fn number() -> u32 { 42 }\n",
+    );
+    write(
+        &repo,
+        "crates/policy/Cargo.toml",
+        &package(
+            "policy",
+            "[lints]\nworkspace = true\n\n[dependencies]\nsace-test-local-policy = \"0.1.0\"\n",
+        ),
+    );
+    write(
+        &repo,
+        "crates/policy/src/lib.rs",
+        "pub fn value() -> u32 { sace_test_local_policy::number() }\n",
+    );
+
+    let mut adapter = Adapter::spawn(&root);
+    let mut snap = adapter.call(
+        "import_repo",
+        json!({ "repo_root": repo.join("crates/policy") }),
+    );
+    let before = tree(&repo);
+    let value = symbol(&snap, "src/lib.rs", "value");
+    let clean = validate(&mut adapter, &snap, &[&value]);
+    assert_eq!(clean["diagnostics"], json!([]), "{clean}");
+    assert_eq!(
+        clean["manifest_dirs"],
+        json!([repo.join("crates/policy").to_string_lossy()]),
+        "{clean}"
+    );
+
+    snap["symbols"][&value]["body"] =
+        json!("pub fn value() -> u32 { unsafe { std::ptr::read(&42) } }");
+    let invalid = validate(&mut adapter, &snap, &[&value]);
+    assert!(
+        diags_on(&invalid, &value).iter().any(|d| d["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("usage of an `unsafe` block"))),
+        "{invalid}"
+    );
+
+    assert_repo_untouched(&repo, &before);
+    drop(adapter);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn nested_workspace_checks_sibling_path_and_patch_from_the_overlay() {
+    let (root, repo) = fresh("sibling_policy");
+    write(
+        &repo,
+        "workspaces/nested_app/Cargo.toml",
+        r#"[workspace]
+members = ["crates/app_worker"]
+resolver = "2"
+
+[patch.crates-io]
+sace-test-sibling-patch = { path = "../patched" }
+"#,
+    );
+    write(
+        &repo,
+        "workspaces/nested_app/crates/app_worker/Cargo.toml",
+        &package(
+            "app_worker",
+            "[dependencies]\npeer = { path = \"../../../peer\" }\nsace-test-sibling-patch = \"0.1.0\"\n",
+        ),
+    );
+    write(
+        &repo,
+        "workspaces/peer/Cargo.toml",
+        &package("peer", "[workspace]\n"),
+    );
+    write(
+        &repo,
+        "workspaces/peer/src/lib.rs",
+        "pub fn number() -> u32 { 1 }\n",
+    );
+    write(
+        &repo,
+        "workspaces/patched/Cargo.toml",
+        &package("sace-test-sibling-patch", "[workspace]\n"),
+    );
+    let patched_lib = "workspaces/patched/src/lib.rs";
+    write(&repo, patched_lib, "pub fn number() -> u32 { 2 }\n");
+    write(
+        &repo,
+        WORKER_LIB,
+        "pub fn work(x: u32) -> u32 { x + peer::number() + sace_test_sibling_patch::number() }\n",
+    );
+
+    let mut adapter = Adapter::spawn(&root);
+    let mut snap = adapter.call("import_repo", json!({ "repo_root": repo }));
+    let before = tree(&repo);
+    let work = symbol(&snap, WORKER_LIB, "work");
+    let patched = symbol(&snap, patched_lib, "number");
+    let clean = validate(&mut adapter, &snap, &[&work]);
+    assert_eq!(clean["diagnostics"], json!([]), "{clean}");
+
+    snap["symbols"][&patched]["body"] = json!("pub fn number() -> bool { true }");
+    snap["symbols"][&patched]["contract"]["surface"] = json!("pub fn number() -> bool;");
+    let invalid = validate(&mut adapter, &snap, &[&work, &patched]);
+    assert!(
+        diags_on(&invalid, &work).iter().any(|d| d["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot add `bool` to `u32`"))),
+        "{invalid}"
+    );
+    assert_eq!(
+        invalid["manifest_dirs"].as_array().unwrap().len(),
+        2,
+        "{invalid}"
+    );
+
+    assert_repo_untouched(&repo, &before);
+    drop(adapter);
+    let _ = fs::remove_dir_all(&root);
+}

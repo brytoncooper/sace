@@ -527,6 +527,21 @@ pub fn splice_container_text(
     base_header: &[String],
     target_header: &[String],
 ) -> Option<String> {
+    if base_text.contains("\r\n") {
+        let normalized = base_text.replace("\r\n", "\n");
+        // A mixed file has no single line ending to restore without altering untouched bytes.
+        if normalized.matches('\n').count() != base_text.matches("\r\n").count() {
+            return None;
+        }
+        return splice_container_text(
+            &normalized,
+            base_members,
+            target_members,
+            base_header,
+            target_header,
+        )
+        .map(|text| text.replace('\n', "\r\n"));
+    }
     if base_text.contains('\r') {
         return None;
     }
@@ -868,6 +883,139 @@ pub fn is_dependency_closed(graph: &EditGraph, applied: &BTreeSet<SymbolId>) -> 
     })
 }
 
+/// Project just the selected branch-tip symbols, their dependency closure and their containers.
+pub fn select_pr_snapshot(
+    store: &dyn ObjectStore,
+    base_commit: &str,
+    target_commit: &str,
+    base: &Snapshot,
+    target: &Snapshot,
+    selection: PrSelection<'_>,
+) -> Result<Snapshot, SliceError> {
+    let ahead = pr_commits(store, base_commit, target_commit)?;
+    let mut selected = BTreeSet::new();
+    match selection {
+        PrSelection::Commits(ids) => {
+            for id in ids {
+                if !ahead.contains(id) {
+                    return Err(SliceError::Invalid(format!(
+                        "commit `{id}` is outside the PR's base..target history"
+                    )));
+                }
+                selected.insert(id.clone());
+            }
+        }
+        PrSelection::Agent(agent) => {
+            for id in ahead {
+                if store.get_commit(&id)?.agent_id == agent {
+                    selected.insert(id);
+                }
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Err(SliceError::Invalid(
+            "no commits match the PR selection".into(),
+        ));
+    }
+
+    let mut seeds = BTreeSet::new();
+    let mut containers = BTreeSet::new();
+    for id in selected {
+        let (symbols, metadata) = pr_commit_edits(store, &id)?;
+        seeds.extend(symbols);
+        containers.extend(metadata);
+    }
+    let graph = edit_graph(base, target);
+    let applied = dependency_closure(&graph, &seeds);
+    for id in &applied {
+        for symbol in [base.symbols.get(id), target.symbols.get(id)]
+            .into_iter()
+            .flatten()
+        {
+            containers.insert(symbol.container_id.clone());
+        }
+    }
+
+    let mut mixed = build_mixed_snapshot(base, target, &graph, &applied);
+    // The ordinary stack planner carries metadata-only changes forward. A selective export
+    // carries them only if selected, or needed by a symbol edit in the closure.
+    mixed
+        .containers
+        .retain(|id, _| containers.contains(id) || base.containers.contains_key(id));
+    for (id, container) in &base.containers {
+        if !containers.contains(id) {
+            mixed.containers.insert(id.clone(), container.clone());
+        }
+    }
+    let present: BTreeSet<_> = mixed.containers.keys().cloned().collect();
+    for container in mixed.containers.values_mut() {
+        let before = container.dep_order.len();
+        container
+            .dep_order
+            .retain(|dep| present.contains(&dep.container_id));
+        if container.dep_order.len() != before {
+            container.rehash();
+        }
+    }
+    mixed.compute_id();
+    Ok(mixed)
+}
+
+/// The edits introduced by a commit. A merge contributes only changes that differ from
+/// every parent, since the history walk visits the merged commits independently.
+pub fn pr_commit_edits(
+    store: &dyn ObjectStore,
+    id: &str,
+) -> Result<(BTreeSet<SymbolId>, BTreeSet<ContainerId>), SliceError> {
+    let commit = store.get_commit(id)?;
+    let after = store.get_snapshot(&commit.snapshot_id)?;
+    let Some((first, rest)) = commit.parents.split_first() else {
+        return Ok((BTreeSet::new(), BTreeSet::new()));
+    };
+    let diff = |parent: &str| -> Result<_, SliceError> {
+        let before = store.get_snapshot(&store.get_commit(parent)?.snapshot_id)?;
+        let containers = before
+            .containers
+            .keys()
+            .chain(after.containers.keys())
+            .filter(
+                |id| match (before.containers.get(*id), after.containers.get(*id)) {
+                    (Some(a), Some(b)) => !container_meta_eq(a, b),
+                    _ => true,
+                },
+            )
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        Ok((changed_symbols(&before, &after), containers))
+    };
+    let (mut symbols, mut containers) = diff(first)?;
+    for parent in rest {
+        let (parent_symbols, parent_containers) = diff(parent)?;
+        symbols.retain(|id| parent_symbols.contains(id));
+        containers.retain(|id| parent_containers.contains(id));
+    }
+    Ok((symbols, containers))
+}
+
+/// Select commits reachable from the target but absent from the base's history.
+pub fn pr_commits(
+    store: &dyn ObjectStore,
+    base_commit: &str,
+    target_commit: &str,
+) -> Result<BTreeSet<CommitId>, SliceError> {
+    let base = store.ancestors(base_commit)?;
+    let target = store.ancestors(target_commit)?;
+    Ok(target.difference(&base).cloned().collect())
+}
+
+/// Select branch-tip edits by the commits that touched their symbols.
+#[derive(Debug, Clone, Copy)]
+pub enum PrSelection<'a> {
+    Commits(&'a [CommitId]),
+    Agent(&'a str),
+}
+
 /// Intermediate snapshot `mixed(base, target, applied)`: applied edits take their target record,
 /// everything else keeps its base record; containers follow their members.
 pub fn build_mixed_snapshot(
@@ -1178,6 +1326,53 @@ fn validate_slice(
     }
     let res = adapter.validate_scoped(snap, &to_check);
     (to_check, res)
+}
+
+/// A whole or selectively projected PR, validated as one slice including metadata-only edits.
+pub fn plan_single_pr(
+    adapter: &dyn LanguageAdapter,
+    base: &Snapshot,
+    target: &Snapshot,
+) -> SlicePlan {
+    let symbols = changed_symbols(base, target);
+    let containers = text_changed_containers(base, target);
+    let mut slices = Vec::new();
+    if !containers.is_empty() {
+        let (checked, validation) = validate_slice(adapter, target, &symbols, &containers);
+        let symbol_names = symbols
+            .iter()
+            .filter_map(|id| target.symbols.get(id).or_else(|| base.symbols.get(id)))
+            .map(|sv| sv.display_name.clone())
+            .collect();
+        let paths = containers
+            .iter()
+            .filter_map(|id| {
+                target
+                    .containers
+                    .get(id)
+                    .or_else(|| base.containers.get(id))
+            })
+            .map(|container| container.path_meta.clone())
+            .collect();
+        slices.push(PrSlice {
+            index: 0,
+            symbols,
+            symbol_names,
+            containers,
+            paths,
+            snapshot: target.clone(),
+            checked,
+            valid: validation.is_ok(),
+            diagnostics: validation.err().unwrap_or_default(),
+            commit_id: None,
+            ref_name: None,
+        });
+    }
+    SlicePlan {
+        base_snapshot_id: base.snapshot_id.clone(),
+        target_snapshot_id: target.snapshot_id.clone(),
+        slices,
+    }
 }
 
 /// Pure slice planner: ordered, dependency-closed, validated stacked slices from `base` to

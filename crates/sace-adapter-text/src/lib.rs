@@ -46,6 +46,9 @@ pub const PATTERNS_ENV: &str = "SACE_TEXT_EXTENSIONS";
 /// [`TextAdapter::from_builtin_command`]).
 pub const BUILTIN: &str = "builtin";
 
+/// Built-in command for the default fallback route.
+pub const CATCH_ALL_BUILTIN: &str = "builtin:**";
+
 /// Patterns selected when no custom ones are configured.
 pub const DEFAULT_PATTERNS: [&str; 14] = [
     ".txt",
@@ -242,7 +245,18 @@ impl TextAdapter {
     /// Whether repo-relative `rel` is a file this adapter imports.
     pub fn matches(&self, rel: &str) -> bool {
         let rel = rel.replace('\\', "/");
-        self.patterns.iter().any(|p| p.matches(&rel))
+        let rel = rel.trim_start_matches("./");
+        let mut components = rel.split('/').peekable();
+        while let Some(component) = components.next() {
+            if matches!(component, "" | "." | "..")
+                || component.eq_ignore_ascii_case(".git")
+                || component.contains('\0')
+                || (components.peek().is_some() && SKIP_DIRS.contains(&component))
+            {
+                return false;
+            }
+        }
+        !Path::new(rel).is_absolute() && self.patterns.iter().any(|p| p.matches(rel))
     }
 
     /// Check `bytes` against the byte cap, binary (NUL) content and UTF-8.
@@ -332,8 +346,17 @@ impl TextAdapter {
     }
 
     /// Every selected file under `root` (repo-relative, `/`-separated, sorted), skipping
-    /// [`SKIP_DIRS`] and symlinks.
+    /// [`SKIP_DIRS`], symlinks and untracked Git-ignored files.
     pub fn discover(&self, root: &Path) -> Result<Vec<String>, String> {
+        if let Some(paths) = git_visible_paths(root) {
+            return Ok(paths
+                .into_iter()
+                .filter(|rel| self.matches(rel))
+                .filter(|rel| {
+                    std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.is_file())
+                })
+                .collect());
+        }
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -352,9 +375,10 @@ impl TextAdapter {
                     }
                 } else if meta.is_file()
                     && let Ok(rel) = path.strip_prefix(root)
+                    && let Some(rel) = rel.to_str()
                 {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if self.matches(&rel) {
+                    let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+                    if !rel.contains('\\') && self.matches(&rel) {
                         out.push(rel);
                     }
                 }
@@ -376,8 +400,20 @@ impl TextAdapter {
         sorted.dedup();
         for rel in sorted {
             let file = root.join(&rel);
-            let meta = std::fs::metadata(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            if meta.len() > self.max_file_bytes {
+            let Ok(meta) = std::fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if !meta.is_file()
+                || meta.len() > self.max_file_bytes
+                || Path::new(&rel)
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| !parent.as_os_str().is_empty())
+                    .any(|parent| {
+                        !std::fs::symlink_metadata(root.join(parent))
+                            .is_ok_and(|meta| meta.is_dir())
+                    })
+            {
                 continue;
             }
             let bytes = std::fs::read(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
@@ -530,6 +566,38 @@ impl TextAdapter {
     }
 }
 
+/// List tracked and unignored files in a Git worktree, or fall back to walking a plain directory.
+fn git_visible_paths(root: &Path) -> Option<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let mut paths: Vec<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|path| !path.is_empty() && !path.contains('\\'))
+        .map(str::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
 impl LanguageAdapter for TextAdapter {
     fn language(&self) -> &str {
         LANGUAGE
@@ -665,13 +733,7 @@ impl LanguageAdapter for TextAdapter {
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let present: Vec<String> = rel_paths
-            .iter()
-            .filter(|p| root.join(p).is_file())
-            .cloned()
-            .collect();
-        self.import_paths(root, &present)
+        self.import_paths(Path::new(repo_root), rel_paths)
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

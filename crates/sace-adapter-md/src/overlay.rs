@@ -170,6 +170,12 @@ impl LanguageAdapter for MarkdownOverlay {
         out
     }
 
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.inner
+            .as_deref()
+            .map_or_else(Vec::new, LanguageAdapter::validation_auxiliary_files)
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,

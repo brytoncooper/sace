@@ -4,7 +4,6 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// The real adapter binary, with the `__sleep_ms` test hook enabled.
 fn adapter() -> Command {
@@ -18,6 +17,7 @@ fn adapter() -> Command {
 }
 
 /// Live child pids of `pid` (zombies excluded), from `ps`.
+#[cfg(unix)]
 fn children_of(pid: u32) -> Vec<u32> {
     let Ok(out) = Command::new("ps")
         .args(["-axo", "pid=,ppid=,stat="])
@@ -38,6 +38,7 @@ fn children_of(pid: u32) -> Vec<u32> {
 }
 
 /// Is `pid` a live (non-zombie) process?
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -49,9 +50,10 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Poll `done` every 100 ms for up to `tenths` tenths of a second.
+#[cfg(unix)]
 fn eventually(tenths: u32, mut done: impl FnMut() -> bool) -> bool {
     (0..tenths).any(|_| {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(100));
         done()
     })
 }

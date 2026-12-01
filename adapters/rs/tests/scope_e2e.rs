@@ -275,3 +275,147 @@ fn unmodified_proc_macro_replays_directly_and_editing_it_recaptures() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// Model the config adapter's snapshot input using one live member per manifest.
+fn snapshot_manifest(snapshot: &mut Value, path: &str, text: &str) {
+    let mut container = snapshot["containers"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let mut symbol = snapshot["symbols"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let container_id = format!("config:{path}");
+    let symbol_id = format!("{container_id}:body");
+    container["container_id"] = json!(container_id);
+    container["language"] = json!("config");
+    container["path_meta"] = json!(path);
+    container["members"] = json!([symbol_id]);
+    symbol["container_id"] = json!(container_id);
+    symbol["symbol_id"] = json!(symbol_id);
+    symbol["language"] = json!("config");
+    symbol["body"] = json!(text);
+    snapshot["containers"][&container_id] = container;
+    snapshot["symbols"][&symbol_id] = symbol;
+}
+
+#[test]
+fn staged_manifests_and_new_crate_reuse_a_snapshot_only_mirror() {
+    let root = std::env::temp_dir().join(format!("sace_rs_snapshot_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    let graph = root.join("fixture");
+    let cache = root.join("cache");
+    let workspace = "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n";
+    let app_manifest = package("app", "");
+    write(&repo, "Cargo.toml", workspace);
+    write(&repo, "crates/app/Cargo.toml", &app_manifest);
+    write(
+        &repo,
+        "crates/app/src/lib.rs",
+        "pub fn app() -> u32 { 0 }\n",
+    );
+    let mut adapter = Adapter::spawn(&cache);
+    adapter.call("import_repo", json!({ "repo_root": repo }));
+
+    let edited_workspace =
+        workspace.replace("\"crates/app\"", "\"crates/app\", \"crates/staged_dep\"");
+    let edited_app = package(
+        "app",
+        "[dependencies]\nstaged_dep = { path = \"../staged_dep\" }\n",
+    );
+    let dep_manifest = package("staged_dep", "");
+    write(&graph, "Cargo.toml", &edited_workspace);
+    write(&graph, "crates/app/Cargo.toml", &edited_app);
+    write(
+        &graph,
+        "crates/app/src/lib.rs",
+        "pub fn app() -> u32 { staged_dep::answer() }\n",
+    );
+    write(&graph, "crates/staged_dep/Cargo.toml", &dep_manifest);
+    write(
+        &graph,
+        "crates/staged_dep/src/lib.rs",
+        "pub fn answer() -> u32 { 42 }\n",
+    );
+    let mut snapshot = adapter.call("import_repo", json!({ "repo_root": graph }));
+    fs::remove_dir_all(&graph).unwrap();
+    snapshot_manifest(&mut snapshot, "Cargo.toml", &edited_workspace);
+    snapshot_manifest(&mut snapshot, "crates/app/Cargo.toml", &edited_app);
+    snapshot_manifest(&mut snapshot, "crates/staged_dep/Cargo.toml", &dep_manifest);
+    let app = symbol(&snapshot, "crates/app/src/lib.rs", "app");
+
+    let first = validate(&mut adapter, &snapshot, &app);
+    assert_eq!(first["diagnostics"], json!([]), "{first}");
+    assert_eq!(first["packages"], json!(["app"]), "{first}");
+    let mirror = fs::read_dir(cache.join("scratch"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().ends_with("-snapshot"))
+        .unwrap()
+        .path()
+        .join("repo");
+    let dep_source = mirror.join("crates/staged_dep/src/lib.rs");
+    let dep_mtime = fs::metadata(&dep_source).unwrap().modified().unwrap();
+    let target = fs::read_dir(cache.join("target"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path()
+        .join("debug/deps");
+    let artifact = fs::read_dir(target)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("libstaged_dep-") && name.ends_with(".rmeta")
+        })
+        .unwrap()
+        .path();
+    let artifact_mtime = fs::metadata(&artifact).unwrap().modified().unwrap();
+
+    snapshot["symbols"][&app]["body"] = json!("pub fn app() -> u32 { staged_dep::answer() + 1 }");
+    let second = validate(&mut adapter, &snapshot, &app);
+    assert_eq!(second["diagnostics"], json!([]), "{second}");
+    assert_eq!(
+        fs::metadata(dep_source).unwrap().modified().unwrap(),
+        dep_mtime
+    );
+    assert_eq!(
+        fs::metadata(artifact).unwrap().modified().unwrap(),
+        artifact_mtime
+    );
+
+    snapshot_manifest(&mut snapshot, "crates/app/Cargo.toml", &app_manifest);
+    let changed_manifest = validate(&mut adapter, &snapshot, &app);
+    assert_eq!(
+        changed_manifest["backend"], "cargo-capture",
+        "{changed_manifest}"
+    );
+    assert!(
+        changed_manifest["diagnostics"]
+            .to_string()
+            .contains("E0433"),
+        "{changed_manifest}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("Cargo.toml")).unwrap(),
+        workspace
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("crates/app/Cargo.toml")).unwrap(),
+        app_manifest
+    );
+    assert!(!repo.join("crates/staged_dep").exists());
+    drop(adapter);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -144,6 +144,71 @@ fn pattern_matching_extension_filename_glob() {
 }
 
 #[test]
+fn catch_all_imports_unadapted_text_and_skips_unsafe_paths() {
+    let pattern = Pattern::parse("**").unwrap();
+    assert!(pattern.matches("Cargo.lock"));
+    assert!(pattern.matches("./specs/logic.tla"));
+    let adapter = TextAdapter::from_builtin_command(CATCH_ALL_BUILTIN, &[])
+        .unwrap()
+        .unwrap();
+    for excluded in [
+        ".git",
+        ".git/config",
+        "target/out",
+        "nested/node_modules/a",
+        "../outside",
+    ] {
+        assert!(!adapter.matches(excluded), "{excluded}");
+    }
+
+    let oversized = vec![b'x'; usize::try_from(TextAdapter::MAX_FILE_BYTES).unwrap() + 1];
+    let root = fixture(
+        "catch-all",
+        &[
+            ("Cargo.lock", b"# lock\r\n"),
+            ("specs/logic.tla", NOTES),
+            ("hw/design.bsv", b"package A; endpackage"),
+            ("src/lib.rs", b"fn main() {}\n"),
+            ("assets/binary", b"data\0"),
+            ("assets/latin1", b"caf\xe9"),
+            ("assets/large", &oversized),
+            ("target/out", b"generated"),
+            (".git", b"gitdir: elsewhere\n"),
+        ],
+    );
+    let repo = root.to_str().unwrap();
+    let snapshot = adapter.import_repo(repo).unwrap();
+    assert_eq!(snapshot.containers.len(), 4);
+    for path in [
+        "Cargo.lock",
+        "specs/logic.tla",
+        "hw/design.bsv",
+        "src/lib.rs",
+    ] {
+        assert_eq!(
+            projected(&adapter, &snapshot, path).files[path].as_bytes(),
+            fs::read(root.join(path)).unwrap()
+        );
+    }
+    let excluded = [
+        ".git",
+        "target/out",
+        "assets/binary",
+        "assets/latin1",
+        "assets/large",
+    ]
+    .map(str::to_owned);
+    assert!(
+        adapter
+            .import_files(repo, &excluded)
+            .unwrap()
+            .containers
+            .is_empty()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn glob_match_edge_cases() {
     assert!(glob_match("*", "abc"));
     assert!(!glob_match("*", "a/b"));
@@ -160,6 +225,34 @@ fn glob_match_edge_cases() {
     let long = "a".repeat(10_000);
     assert!(!glob_match(&"*a".repeat(200), &format!("{long}b")));
     assert!(glob_match(&"*a".repeat(200), &long));
+}
+
+#[test]
+fn catch_all_respects_gitignore_and_keeps_tracked_files() {
+    let root = fixture(
+        "gitignore",
+        &[
+            (".gitignore", b"*.cache\n"),
+            ("untracked.cache", b"generated"),
+            ("tracked.cache", b"checked in"),
+            ("src/logic.tla", b"---- MODULE logic ----"),
+        ],
+    );
+    for args in [&["init", "-q"][..], &["add", "-f", "tracked.cache"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let adapter = TextAdapter::with_patterns(["**"]).unwrap();
+    let paths = adapter.discover(&root).unwrap();
+    assert_eq!(paths, [".gitignore", "src/logic.tla", "tracked.cache"]);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

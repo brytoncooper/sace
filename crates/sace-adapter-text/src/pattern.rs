@@ -67,6 +67,7 @@ impl Pattern {
                         .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
             }
             Self::FileName(file) => name == file,
+            Self::Glob(glob) if glob == "**" => !rel.is_empty(),
             Self::Glob(glob) if glob.contains('/') => glob_match(glob, rel),
             Self::Glob(glob) => glob_match(glob, name),
         }

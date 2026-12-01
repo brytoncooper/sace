@@ -192,7 +192,7 @@ impl Mcp<'_> {
         let staged = self.ok(
             agent,
             "write_symbol",
-            json!({ "tx_id": tx, "symbol_id": sid, "body": body }),
+            json!({ "tx_id": tx, "symbol_id": sid, "body": body, "include_refs": true }),
         );
         let refs: Vec<DependencyEdge> = serde_json::from_value(staged["refs"].clone()).unwrap();
         refs.into_iter()

@@ -190,16 +190,15 @@ pub struct CheckState {
     /// `container_id` -> `path_meta` of every Rust container seen, so a container deleted from
     /// a later snapshot (`delete_container`) can still be routed and removed from the mirror.
     ctr_paths: BTreeMap<String, String>,
-    /// Scratch dirs fully synchronised with their base tree by this process.
-    synced: BTreeSet<PathBuf>,
     /// Per-process scratch parent directories created when `SACE_RS_SCRATCH_DIR` is unset;
     /// removed on drop so concurrent adapter processes stay isolated without leaking temp space.
     owned_scratches: BTreeSet<PathBuf>,
     /// Overlay paths written into each scratch dir on the previous run.
     last_overlay: BTreeMap<PathBuf, BTreeSet<String>>,
-    /// External path packages (repo-relative dirs) fully synchronised into each repo-layout
-    /// mirror of a nested workspace ([`sync_external`]); a changed set forces a full re-sync.
-    ext_synced: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Cargo manifests found when the scratch tree was seeded, keyed by the mirror root.
+    mirrored_manifests: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Last overlay checksums and the original source roots of snapshot mirrors.
+    snapshot_mirrors: BTreeMap<PathBuf, SnapshotMirrorFiles>,
     /// Hash of the workspace `Cargo.lock` last copied into each scratch dir. Cargo trims that copy
     /// to the mirrored package on every run; re-copying it each call would make every check
     /// re-resolve and every direct-rustc fingerprint stale.
@@ -321,6 +320,13 @@ pub fn pick_root(state: &CheckState, snap: &Snapshot) -> Option<PathBuf> {
     if best.is_some() {
         return best.map(|(_, r)| r);
     }
+    if snap
+        .containers
+        .values()
+        .any(|c| is_cargo_manifest(&c.path_meta))
+    {
+        return cands.into_iter().last();
+    }
     // Fallback for transactions touching ONLY newly created SACE-only files that do not yet exist
     // on disk: pick the candidate root whose existing ancestor directories contain a Cargo.toml
     // for those paths.
@@ -377,13 +383,13 @@ fn workspace_root_of(state: &mut CheckState, pkg_dir: &Path) -> Result<PathBuf, 
 
 /// The manifest dir that validates `file` (an absolute path under the import `root`):
 /// - the legacy manifest (nearest `Cargo.toml` at or above the import root) when the file lives
-///   below it in the SAME Cargo workspace — so a member-crate import keeps its package-only mirror;
-/// - otherwise the file's own Cargo workspace root (a nested standalone `[workspace]` such as
-///   `tools/agent-context`, or an `exclude`d sub-workspace), resolved by Cargo itself;
+///   below it in the SAME Cargo workspace — so a member-crate import keeps its fast package-only
+///   mirror (with `[workspace.lints]` and `[patch]` carried into the synthesized manifest);
+/// - otherwise the file's own Cargo workspace root (a nested standalone `[workspace]` or an
+///   `exclude`d sub-workspace), resolved by Cargo itself;
 /// - otherwise (a package whose workspace root does not contain it) the package dir.
 ///
-/// A package Cargo cannot place in any workspace falls back to its own dir, where `cargo
-/// metadata` fails again and validation fails closed with Cargo's message.
+/// A package Cargo cannot place falls back to its own dir to report Cargo's error.
 fn manifest_for_file(
     state: &mut CheckState,
     legacy: Option<&Path>,
@@ -586,7 +592,7 @@ pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// `cargo metadata --no-deps` of `manifest_dir`, cached until any manifest that decides its
 /// workspace changes ([`membership_key`]).
-fn metadata(state: &mut CheckState, manifest_dir: &Path) -> Result<Value, String> {
+pub(crate) fn metadata(state: &mut CheckState, manifest_dir: &Path) -> Result<Value, String> {
     if let Some((key, v)) = state.meta_cache.get(manifest_dir)
         && *key == metadata_key(state, manifest_dir, v)
     {
@@ -656,9 +662,83 @@ fn rel_to(p: &str, base: &Path) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
+/// Extract top-level TOML `[header]` sections whose header name satisfies `pred`.
+fn extract_toml_sections(text: &str, pred: impl Fn(&str) -> bool) -> Vec<(String, Vec<String>)> {
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            if let Some(prev) = current.take() {
+                sections.push(prev);
+            }
+            if let Some(close) = trimmed.find(']') {
+                let header = trimmed[1..close].trim();
+                if pred(header) {
+                    current = Some((header.to_string(), Vec::new()));
+                }
+            }
+            continue;
+        }
+        if let Some((_, lines)) = &mut current {
+            lines.push(line.to_string());
+        }
+    }
+    if let Some(prev) = current {
+        sections.push(prev);
+    }
+    sections
+}
+
+/// Rewrite relative `path = "..."` / `path = '...'` assignments inside a `[patch.*]` line so
+/// they resolve from a synthesized standalone mirror anywhere in temp space.
+fn absolutize_patch_line(line: &str, ws_root: &Path) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("path") {
+        let before = &rest[..idx];
+        let prev_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        let after_key = &rest[idx + 4..];
+        let trimmed = after_key.trim_start();
+        if prev_ok && let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq_trim = after_eq.trim_start();
+            let quote = after_eq_trim.chars().next();
+            if let Some(q @ ('"' | '\'')) = quote
+                && let Some(val_rest) = after_eq_trim.get(1..)
+                && let Some(end_q) = val_rest.find(q)
+            {
+                let raw_path = &val_rest[..end_q];
+                let p = Path::new(raw_path);
+                let resolved = if p.is_absolute() {
+                    raw_path.to_string()
+                } else {
+                    let joined = ws_root.join(p);
+                    fs::canonicalize(&joined)
+                        .unwrap_or(joined)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                out.push_str(before);
+                out.push_str("path = ");
+                out.push_str(&toml_str(&resolved));
+                rest = &val_rest[end_q + 1..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..idx + 4]);
+        rest = after_key;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A standalone manifest for a package that inherits from an outer workspace
-/// (`version.workspace = true`, `serde.workspace = true`, ...), built from `cargo metadata`.
-fn synthesize_manifest(pkg: &Value, manifest_dir: &Path) -> String {
+/// (`version.workspace = true`, `serde.workspace = true`, `[lints] workspace = true`,
+/// `[patch.*]`, ...), built from `cargo metadata` plus workspace lints and patches.
+fn synthesize_manifest(pkg: &Value, manifest_dir: &Path, ws_root: &Path) -> String {
     let s = |k: &str| pkg[k].as_str().unwrap_or("").to_string();
     let mut t = String::new();
     t.push_str("# Generated by sace-adapter-rs from `cargo metadata` (standalone copy of a workspace member).\n");
@@ -798,6 +878,39 @@ fn synthesize_manifest(pkg: &Value, manifest_dir: &Path) -> String {
     }
     for (sec, lines) in sections {
         t.push_str(&format!("\n[{sec}]\n{}\n", lines.join("\n")));
+    }
+    let member_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
+    let ws_toml = fs::read_to_string(ws_root.join("Cargo.toml")).unwrap_or_default();
+    let member_lints =
+        extract_toml_sections(&member_toml, |h| h == "lints" || h.starts_with("lints."));
+    let inherits_ws_lints = member_lints.iter().any(|(h, lines)| {
+        h == "lints"
+            && lines.iter().any(|line| {
+                let code = line.split('#').next().unwrap_or("").trim();
+                code.split_once('=')
+                    .is_some_and(|(k, v)| k.trim() == "workspace" && v.trim() == "true")
+            })
+    });
+    if inherits_ws_lints {
+        for (header, lines) in extract_toml_sections(&ws_toml, |h| {
+            h == "workspace.lints" || h.starts_with("workspace.lints.")
+        }) {
+            let renamed = header.strip_prefix("workspace.").unwrap_or(&header);
+            t.push_str(&format!("\n[{renamed}]\n{}\n", lines.join("\n")));
+        }
+    } else {
+        for (header, lines) in member_lints {
+            t.push_str(&format!("\n[{header}]\n{}\n", lines.join("\n")));
+        }
+    }
+    for (header, lines) in extract_toml_sections(&ws_toml, |h| {
+        h.starts_with("patch.") || h.starts_with("\"patch\".") || h.starts_with("'patch'.")
+    }) {
+        let rewritten: Vec<String> = lines
+            .iter()
+            .map(|line| absolutize_patch_line(line, ws_root))
+            .collect();
+        t.push_str(&format!("\n[{header}]\n{}\n", rewritten.join("\n")));
     }
     t.push_str("\n# Standalone: never join an enclosing workspace.\n[workspace]\n");
     t
@@ -949,9 +1062,21 @@ impl Mirror {
     /// Whether the snapshot path lies in an external path package mirrored beside a nested
     /// workspace ([`Mirror::layout`]).
     fn is_external(&self, path_meta: &str) -> bool {
-        self.external
-            .iter()
-            .any(|d| path_meta.starts_with(&format!("{d}/")))
+        let workspace_path = self.paths.to_mirror(path_meta).is_some();
+        self.external.iter().any(|directory| {
+            if directory.is_empty() {
+                return !workspace_path;
+            }
+            let ancestor = self
+                .paths
+                .sub_prefix
+                .strip_prefix(directory)
+                .is_some_and(|tail| tail.starts_with('/'));
+            (!workspace_path || !ancestor)
+                && path_meta
+                    .strip_prefix(directory)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
     }
 
     /// Whether the snapshot changes a file of an external path package relative to `root` on
@@ -978,16 +1103,17 @@ impl Mirror {
     /// Snapshot path of a file rustc reported (relative to the mirror, or absolute; a file of an
     /// external path package maps to its repo-relative path).
     fn snapshot_path(&self, file: &str) -> String {
-        let p = Path::new(file);
-        if !p.is_absolute() {
-            return self.paths.to_snapshot(file);
+        let file = compiler_path(file);
+        if !compiler_path_is_absolute(&file) {
+            return normalize_rel(&self.paths.to_snapshot(&file));
         }
         if let Some(layout) = &self.layout
-            && let Ok(rel) = p.strip_prefix(layout)
+            && let Some(rel) = compiler_relative_to(&file, layout)
         {
-            return rel.to_string_lossy().replace('\\', "/");
+            return rel.to_owned();
         }
-        self.paths.to_snapshot(&rel_to(file, &self.scratch))
+        self.paths
+            .to_snapshot(compiler_relative_to(&file, &self.scratch).unwrap_or(&file))
     }
 }
 
@@ -1121,7 +1247,11 @@ impl PackageScope {
             return None;
         }
         // An edited external path package can break any member that depends on it.
-        if mirror.external_edited(&ctx.root, ctx.projections, ctx.deleted) {
+        let source_root = state
+            .snapshot_mirrors
+            .get(&ctx.root)
+            .map_or(ctx.root.as_path(), |m| m.source_root.as_path());
+        if mirror.external_edited(source_root, ctx.projections, ctx.deleted) {
             return None;
         }
         let rel: BTreeSet<String> = ctx
@@ -1169,8 +1299,9 @@ impl PathMap {
 
     /// Mirror path of a snapshot file, or `None` when the file is outside `manifest_dir`.
     fn to_mirror(&self, path_meta: &str) -> Option<String> {
+        let path_meta = compiler_path(path_meta);
         if self.sub_prefix.is_empty() {
-            Some(join_prefix(&self.root_prefix, path_meta))
+            Some(join_prefix(&self.root_prefix, &path_meta))
         } else {
             path_meta
                 .strip_prefix(&format!("{}/", self.sub_prefix))
@@ -1180,30 +1311,21 @@ impl PathMap {
 
     /// Snapshot path of a mirror-relative file (absolute paths are returned unchanged).
     fn to_snapshot(&self, rel: &str) -> String {
-        if Path::new(rel).is_absolute() {
-            return rel.to_string();
+        let rel = compiler_path(rel);
+        if compiler_path_is_absolute(&rel) {
+            return rel;
         }
         if !self.sub_prefix.is_empty() {
-            return join_prefix(&self.sub_prefix, rel);
-        }
-        if self.root_prefix.is_empty() {
-            return rel.to_string();
+            return join_prefix(&self.sub_prefix, &rel);
         }
         rel.strip_prefix(&format!("{}/", self.root_prefix))
-            .map(String::from)
-            .unwrap_or_else(|| rel.to_string())
+            .map_or(rel.clone(), String::from)
     }
 }
 
-/// Mirror the crate (or workspace) into a persistent scratch dir, with `.rs` files of every
-/// snapshot container replaced by their projection. Files are rewritten only when their bytes
-/// differ so cargo's fingerprints stay warm. `deleted` snapshot paths (whole-file deletes) are
-/// removed from the mirror, and restored from disk by the next call that no longer deletes them.
-///
-/// A nested workspace whose members reach `path` packages elsewhere in the repo
-/// (`../../../../crates/x`) is mirrored at its repo-relative path inside a repo-layout tree,
-/// beside overlaid copies of those packages ([`sync_external`]), so every relative path resolves
-/// inside the scratch dir and `root` is never written (#92).
+/// Mirror the requested workspace and overlay its snapshot, retaining the import's directory
+/// layout for nested workspaces. Cargo can then resolve sibling path dependencies and local
+/// patch sources, including transitive packages whose own manifests inherit from another root.
 fn sync_mirror(
     state: &mut CheckState,
     root: &Path,
@@ -1217,61 +1339,43 @@ fn sync_mirror(
     let ws_root = fs::canonicalize(&ws_root).unwrap_or(ws_root);
     let workspace_mode = ws_root == manifest_dir;
     let paths = PathMap::new(root, manifest_dir);
-    let external = if workspace_mode && !paths.sub_prefix.is_empty() {
+    if state.snapshot_mirrors.contains_key(root) {
+        let mut external = if !paths.sub_prefix.is_empty() {
+            external_path_packages(state, root, manifest_dir, &meta)?
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(files) = state.snapshot_mirrors.get(root) {
+            external.extend(possible_dependency_packages(
+                root,
+                root,
+                manifest_dir,
+                &meta,
+                files
+                    .overlays
+                    .iter()
+                    .filter(|(_, hash)| hash.is_some())
+                    .map(|(path, _)| path.as_str()),
+            ));
+        }
+        return Ok(Mirror {
+            scratch: manifest_dir.to_path_buf(),
+            paths,
+            workspace_mode,
+            scope: None,
+            layout: Some(root.to_path_buf()),
+            external,
+        });
+    }
+    let nested_workspace = workspace_mode && !paths.sub_prefix.is_empty();
+    let mut external = if nested_workspace {
         external_path_packages(state, root, manifest_dir, &meta)?
     } else {
         BTreeSet::new()
     };
-    let key = &sha256_hex(manifest_dir.to_string_lossy().as_bytes())[..16];
-    let explicit_scratch = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
-    let scratch_parent = if explicit_scratch {
-        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(key)
-    } else {
-        // Isolate per process so concurrent adapter processes working on the same repo never
-        // leak staged overlays into each other's validation mirror. Cleaned up in `Drop`.
-        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(format!("{key}-p{}", std::process::id()))
-    };
-    // Its own leaf, so a persistent scratch dir never mixes the flat and repo-layout mirrors.
-    let layout = (!external.is_empty()).then(|| scratch_parent.join(format!("{leaf}-repo")));
-    let scratch = match &layout {
-        Some(l) => l.join(&paths.sub_prefix),
-        None => scratch_parent.join(leaf),
-    };
-    fs::create_dir_all(&scratch).map_err(|e| format!("mkdir {}: {e}", scratch.display()))?;
-    let scratch_parent = fs::canonicalize(&scratch_parent).unwrap_or(scratch_parent);
-    if !explicit_scratch {
-        state.owned_scratches.insert(scratch_parent.clone());
-    }
-    // Canonical, so it matches the cwd cargo / rustc / rust-analyzer report paths against.
-    let scratch = fs::canonicalize(&scratch).unwrap_or(scratch);
-    let layout = layout.map(|l| fs::canonicalize(&l).unwrap_or(l));
-    sync_ancestor_config(&scratch_parent, root, manifest_dir)?;
-    if let Some(l) = &layout {
-        sync_external(state, root, l, &external, projections, deleted)?;
-    }
-
-    let mut overlay: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (path_meta, p) in projections {
-        if let Some(rel) = paths.to_mirror(path_meta) {
-            overlay.insert(rel, p.text.clone().into_bytes());
-        }
-    }
-    let gone: BTreeSet<String> = deleted
-        .iter()
-        .filter_map(|p| paths.to_mirror(p))
-        .filter(|rel| !overlay.contains_key(rel))
-        .collect();
     let manifest_text = if workspace_mode {
-        let orig = fs::read_to_string(manifest_dir.join("Cargo.toml"))
-            .map_err(|e| format!("read Cargo.toml: {e}"))?;
-        let has_ws = orig
-            .lines()
-            .any(|l| l.trim() == "[workspace]" || l.trim_start().starts_with("[workspace."));
-        if has_ws {
-            orig
-        } else {
-            format!("{orig}\n[workspace]\n")
-        }
+        fs::read_to_string(manifest_dir.join("Cargo.toml"))
+            .map_err(|e| format!("read Cargo.toml: {e}"))?
     } else {
         let want = manifest_dir.join("Cargo.toml");
         let pkg = meta["packages"]
@@ -1285,49 +1389,86 @@ fn sync_mirror(
                     == Some(want.clone())
             })
             .ok_or_else(|| format!("package for {} not found in cargo metadata", want.display()))?;
-        synthesize_manifest(pkg, manifest_dir)
+        synthesize_manifest(pkg, manifest_dir, &ws_root)
     };
-    overlay.insert("Cargo.toml".into(), manifest_text.into_bytes());
+    // Cargo's no-deps metadata omits patch sources, which can also live outside the workspace.
+    let repo_layout = nested_workspace
+        && (!external.is_empty()
+            || manifest_text.lines().any(|line| {
+                line.trim_start().strip_prefix('[').is_some_and(|table| {
+                    ["patch", "\"patch\"", "'patch'"].iter().any(|key| {
+                        table
+                            .trim_start()
+                            .strip_prefix(key)
+                            .is_some_and(|rest| rest.trim_start().starts_with(['.', ']']))
+                    })
+                })
+            }));
+    let key = &sha256_hex(manifest_dir.to_string_lossy().as_bytes())[..16];
+    let explicit_scratch = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
+    let scratch_parent = if explicit_scratch {
+        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(key)
+    } else {
+        // Concurrent adapter processes must use isolated projected sources.
+        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(format!("{key}-p{}", std::process::id()))
+    };
+    let layout = repo_layout.then(|| {
+        let root_key = &sha256_hex(root.to_string_lossy().as_bytes())[..16];
+        scratch_parent.join(format!("{leaf}-repo-{root_key}"))
+    });
+    let scratch = match &layout {
+        Some(layout) => layout.join(&paths.sub_prefix),
+        None => scratch_parent.join(leaf),
+    };
+    fs::create_dir_all(&scratch).map_err(|e| format!("mkdir {}: {e}", scratch.display()))?;
+    let scratch_parent = fs::canonicalize(&scratch_parent).unwrap_or(scratch_parent);
+    if !explicit_scratch {
+        state.owned_scratches.insert(scratch_parent.clone());
+    }
+    let scratch = fs::canonicalize(&scratch).unwrap_or(scratch);
+    let layout = layout.map(|layout| fs::canonicalize(&layout).unwrap_or(layout));
+    let mirror_root = layout.as_deref().unwrap_or(&scratch);
+    let source = if repo_layout { root } else { manifest_dir };
+    // A repo-layout mirror already contains the workspace's ancestor Cargo config.
+    sync_ancestor_config(&scratch_parent, root, source)?;
+    let source_paths = PathMap::new(root, source);
+
+    let mut overlay: BTreeMap<String, Vec<u8>> = projections
+        .iter()
+        .filter_map(|(path, projection)| {
+            let relative = source_paths.to_mirror(path)?;
+            Some((relative, projection.text.clone().into_bytes()))
+        })
+        .collect();
+    let gone: BTreeSet<String> = deleted
+        .iter()
+        .filter_map(|path| source_paths.to_mirror(path))
+        .filter(|path| !overlay.contains_key(path))
+        .collect();
+    let manifest_rel = if repo_layout {
+        join_prefix(&paths.sub_prefix, "Cargo.toml")
+    } else {
+        "Cargo.toml".to_string()
+    };
+    overlay.insert(manifest_rel, manifest_text.into_bytes());
     if !workspace_mode && let Ok(lock) = fs::read(ws_root.join("Cargo.lock")) {
         overlay.insert("Cargo.lock".into(), lock);
     }
 
-    if !state.synced.contains(&scratch) {
-        // First run in this process: full sync of the base tree, deleting stray files.
-        let base = mirror_base_files(manifest_dir);
-        let base_set: BTreeSet<String> = base.iter().cloned().collect();
-        for rel in &base {
-            if overlay.contains_key(rel) || gone.contains(rel) {
-                continue;
-            }
-            mirror_file(&manifest_dir.join(rel), &scratch.join(rel))?;
-        }
-        let mut existing = Vec::new();
-        walk_tree(&scratch, &mut existing);
-        for rel in existing {
-            if !base_set.contains(&rel) && !overlay.contains_key(&rel) {
-                let _ = fs::remove_file(scratch.join(&rel));
-            }
-        }
-        state.synced.insert(scratch.clone());
-    } else if let Some(prev) = state.last_overlay.get(&scratch) {
-        // Restore base files that the previous overlay replaced but this one does not.
-        for rel in prev {
-            if overlay.contains_key(rel) || gone.contains(rel) {
-                continue;
-            }
-            let src = manifest_dir.join(rel);
-            if src.is_file() {
-                mirror_file(&src, &scratch.join(rel))?;
-            } else {
-                let _ = fs::remove_file(scratch.join(rel));
-            }
-        }
+    sync_base_tree(state, source, manifest_dir, mirror_root, &overlay, &gone)?;
+    if let Some(manifests) = state.mirrored_manifests.get(mirror_root) {
+        external.extend(possible_dependency_packages(
+            root,
+            source,
+            manifest_dir,
+            &meta,
+            manifests.iter().map(String::as_str),
+        ));
     }
     for (rel, bytes) in &overlay {
         if rel == "Cargo.lock" && !workspace_mode {
             let src = sha256_hex(bytes);
-            let dst = scratch.join(rel);
+            let dst = mirror_root.join(rel);
             if state.lock_source.get(&scratch) == Some(&src) && dst.is_file() {
                 continue;
             }
@@ -1335,13 +1476,13 @@ fn sync_mirror(
             state.lock_source.insert(scratch.clone(), src);
             continue;
         }
-        write_if_changed(&scratch.join(rel), bytes)?;
+        write_if_changed(&mirror_root.join(rel), bytes)?;
     }
     for rel in &gone {
-        let _ = fs::remove_file(scratch.join(rel));
+        let _ = fs::remove_file(mirror_root.join(rel));
     }
     state.last_overlay.insert(
-        scratch.clone(),
+        mirror_root.to_path_buf(),
         overlay.keys().chain(&gone).cloned().collect(),
     );
     Ok(Mirror {
@@ -1354,109 +1495,12 @@ fn sync_mirror(
     })
 }
 
-/// Copy the external path packages `ext` (repo-relative dirs) of a nested workspace into
-/// `layout` at their repo-relative paths, plus the `Cargo.toml` of every ancestor dir up to the
-/// repo root (`*.workspace = true` inheritance resolves through it). Copies only: an overlay
-/// written through a link would mutate `root`. The snapshot's projections and whole-file deletes
-/// of their files are overlaid like the workspace's own: one full sync per process (or whenever
-/// `ext` changes), then only the files whose overlay state changed are rewritten.
-fn sync_external(
-    state: &mut CheckState,
-    root: &Path,
-    layout: &Path,
-    ext: &BTreeSet<String>,
-    projections: &BTreeMap<String, Projection>,
-    deleted: &BTreeSet<String>,
-) -> Result<(), String> {
-    let owned = |p: &str| ext.iter().any(|d| p.starts_with(&format!("{d}/")));
-    let overlay: BTreeMap<&str, &str> = projections
-        .iter()
-        .filter(|(p, _)| owned(p))
-        .map(|(p, pr)| (p.as_str(), pr.text.as_str()))
-        .collect();
-    let gone: BTreeSet<&str> = deleted
-        .iter()
-        .map(String::as_str)
-        .filter(|p| owned(p) && !overlay.contains_key(p))
-        .collect();
-    if state.ext_synced.get(layout) == Some(ext) {
-        // Restore base files that the previous overlay replaced but this one does not.
-        if let Some(prev) = state.last_overlay.get(layout) {
-            for rel in prev {
-                if overlay.contains_key(rel.as_str()) || gone.contains(rel.as_str()) {
-                    continue;
-                }
-                let src = root.join(rel);
-                if src.is_file() {
-                    mirror_file(&src, &layout.join(rel))?;
-                } else {
-                    let _ = fs::remove_file(layout.join(rel));
-                }
-            }
-        }
-    } else {
-        let dropped: Vec<String> = state
-            .ext_synced
-            .get(layout)
-            .map(|prev| prev.difference(ext).cloned().collect())
-            .unwrap_or_default();
-        for d in dropped {
-            let _ = fs::remove_dir_all(layout.join(d));
-        }
-        let mut want: BTreeSet<String> = BTreeSet::new();
-        for d in ext {
-            for f in mirror_base_files(&root.join(d)) {
-                want.insert(join_prefix(d, &f));
-            }
-            for a in Path::new(d).ancestors().skip(1) {
-                let rel = join_prefix(&a.to_string_lossy().replace('\\', "/"), "Cargo.toml");
-                if root.join(&rel).is_file() {
-                    want.insert(rel);
-                }
-            }
-        }
-        for d in ext {
-            let mut existing = Vec::new();
-            walk_tree(&layout.join(d), &mut existing);
-            for f in existing {
-                let rel = join_prefix(d, &f);
-                if !want.contains(&rel) && !overlay.contains_key(rel.as_str()) {
-                    let _ = fs::remove_file(layout.join(&rel));
-                }
-            }
-        }
-        for rel in &want {
-            if overlay.contains_key(rel.as_str()) || gone.contains(rel.as_str()) {
-                continue;
-            }
-            mirror_file(&root.join(rel), &layout.join(rel))?;
-        }
-        state.ext_synced.insert(layout.to_path_buf(), ext.clone());
-    }
-    for (rel, text) in &overlay {
-        write_if_changed(&layout.join(rel), text.as_bytes())?;
-    }
-    for rel in &gone {
-        let _ = fs::remove_file(layout.join(rel));
-    }
-    state.last_overlay.insert(
-        layout.to_path_buf(),
-        overlay
-            .keys()
-            .chain(gone.iter())
-            .map(|s| (*s).to_string())
-            .collect(),
-    );
-    Ok(())
-}
-
 /// Repo-relative dirs of every local (`path`) package the nested workspace at `manifest_dir`
 /// reaches outside itself, transitively (#92). A workspace mirror copies its manifests verbatim,
 /// so a relative path such as `../../../../crates/x` must find `crates/x` at the same relative
 /// spot inside the scratch dir. The closure walks `cargo metadata --no-deps` of each package
-/// (one call answers its whole workspace). Fails closed on a dependency that contains the nested
-/// workspace itself, and on a relative path that climbs above the import `root` (it cannot be
-/// mirrored); a dependency declared by an absolute path keeps being read in place.
+/// (one call answers its whole workspace). A relative dependency that climbs above the import
+/// root cannot be mirrored. An absolute dependency outside the repo is read in place.
 fn external_path_packages(
     state: &mut CheckState,
     root: &Path,
@@ -1480,14 +1524,6 @@ fn external_path_packages(
             continue;
         }
         if !dir.starts_with(&manifest_dir) {
-            if manifest_dir.starts_with(&dir) {
-                return Err(format!(
-                    "path dependency {} (declared in {}) contains the nested workspace {}: it cannot be mirrored beside it",
-                    dir.display(),
-                    declared_in.display(),
-                    manifest_dir.display()
-                ));
-            }
             let Ok(rel) = dir.strip_prefix(&root) else {
                 let text = fs::read_to_string(&declared_in).unwrap_or_default();
                 if text.contains(&*dep.to_string_lossy()) || text.contains(&*dir.to_string_lossy())
@@ -1552,9 +1588,9 @@ fn span_location(span: &Value) -> (String, u32) {
 fn in_crate_span<'a>(span: &'a Value, scratch: &Path) -> &'a Value {
     let mut cur = span;
     for _ in 0..16 {
-        let f = cur["file_name"].as_str().unwrap_or("");
+        let f = compiler_path(cur["file_name"].as_str().unwrap_or(""));
         let local = !f.starts_with('<')
-            && (!Path::new(f).is_absolute() || Path::new(f).starts_with(scratch));
+            && (!compiler_path_is_absolute(&f) || compiler_relative_to(&f, scratch).is_some());
         if local {
             return cur;
         }
@@ -1694,7 +1730,10 @@ fn prepare_shared_target(mirror: &Mirror, ctx: &Ctx<'_>, force: bool) {
 
 fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun {
     let target_dir = ctx.target_dir.clone();
-    prepare_shared_target(mirror, ctx, capture.is_some());
+    // An incremental snapshot check can legitimately have fresh units. Leave their
+    // mtimes alone and let the capture path fall back to warm Cargo when needed.
+    let snapshot_backed = mirror.layout.as_ref() == Some(&ctx.root);
+    prepare_shared_target(mirror, ctx, capture.is_some() && !snapshot_backed);
     let mut cmd = cargo_cmd();
     cmd.args(["check", "--message-format=json", "--quiet"]);
     if mirror.workspace_mode {
@@ -1819,10 +1858,15 @@ fn cargo_engine(state: &mut CheckState, ctx: &Ctx<'_>, v: &mut Validation) -> Ve
 fn touch_overlay(mirror: &Mirror, projections: &BTreeMap<String, Projection>) {
     let t = wall_now();
     for path in projections.keys() {
-        let Some(rel) = mirror.paths.to_mirror(path) else {
+        let p = if let Some(relative) = mirror.paths.to_mirror(path) {
+            mirror.scratch.join(relative)
+        } else if let Some(layout) = &mirror.layout
+            && mirror.is_external(path)
+        {
+            layout.join(path)
+        } else {
             continue;
         };
-        let p = mirror.scratch.join(rel);
         if let Ok(f) = fs::File::options().write(true).open(&p) {
             let _ = f.set_modified(t);
         }
@@ -1900,11 +1944,10 @@ fn rustc_engine(state: &mut CheckState, ctx: &Ctx<'_>, v: &mut Validation) -> Ve
     v.rustc_ms = Some(millis_since(t));
     v.backend = "cargo-capture".into();
     // Primary = the selected packages' manifests; an unselected member is a prebuilt dependency.
-    let primary = |manifest: &Path| match &mirror.scope {
-        None => manifest.starts_with(&mirror.scratch),
-        Some(scope) => manifest
-            .strip_prefix(&mirror.scratch)
-            .is_ok_and(|rel| scope.selects(&rel.to_string_lossy().replace('\\', "/"))),
+    let primary = |manifest: &Path| {
+        let path = compiler_path(&manifest.to_string_lossy());
+        compiler_relative_to(&path, &mirror.scratch)
+            .is_some_and(|rel| mirror.scope.as_ref().is_none_or(|scope| scope.selects(rel)))
     };
     let cached = if !run.success {
         "not cached: build failed".to_string()
@@ -1943,20 +1986,44 @@ fn scoped_fingerprint(
     dep_artifacts: &BTreeSet<String>,
 ) -> String {
     let base = rustc_direct::fingerprint(&mirror.scratch, units, dep_artifacts);
-    if mirror.scope.is_none() && mirror.external.is_empty() {
-        return base;
-    }
-    let prebuilt = |path: &str| match mirror.paths.to_mirror(path) {
-        Some(rel) => mirror
+    let prebuilt = |path: &str| {
+        if mirror.is_external(path) {
+            return Some(format!("external:{path}"));
+        }
+        let relative = mirror.paths.to_mirror(path)?;
+        mirror
             .scope
             .as_ref()
-            .is_some_and(|scope| !scope.selects(&rel))
-            .then_some(rel),
-        None => mirror.is_external(path).then(|| format!("external:{path}")),
+            .is_some_and(|scope| !scope.selects(&relative))
+            .then_some(relative)
     };
     let mut s = base;
+    let package_dirs: BTreeSet<&String> = units
+        .iter()
+        .filter_map(|unit| unit.env.get("CARGO_MANIFEST_DIR"))
+        .collect();
+    for dir in package_dirs {
+        let manifest = Path::new(dir).join("Cargo.toml");
+        let hash = fs::read(&manifest).map_or_else(|_| "missing".into(), |b| sha256_hex(&b));
+        s.push_str(&format!("\n{}|{hash}", manifest.display()));
+    }
+    let local_root = mirror
+        .layout
+        .clone()
+        .unwrap_or_else(|| mirror.scratch.join(&mirror.paths.root_prefix));
+    for directory in &mirror.external {
+        let manifest = local_root.join(directory).join("Cargo.toml");
+        if let Ok(bytes) = fs::read(manifest) {
+            s.push_str(&format!("\nmanifest:{directory}|{}", sha256_hex(&bytes)));
+        }
+    }
     for (path, p) in ctx.projections {
-        if let Some(rel) = prebuilt(path) {
+        let build_config = PackageScope::is_build_config(path)
+            && (mirror.paths.to_mirror(path).is_some() || mirror.is_external(path));
+        if let Some(rel) = build_config
+            .then(|| path.clone())
+            .or_else(|| prebuilt(path))
+        {
             s.push_str(&format!("\n{rel}|{}", sha256_hex(p.text.as_bytes())));
         }
     }
@@ -1991,6 +2058,12 @@ fn ra_engine(
     ctx: &Ctx<'_>,
     v: &mut Validation,
 ) -> Result<Vec<Diagnostic>, RaError> {
+    let snapshot_backed = state.snapshot_mirrors.contains_key(&ctx.root);
+    if snapshot_backed && !ctx.deleted.is_empty() {
+        return Err(RaError::Unsuitable(
+            "snapshot deletes require Cargo validation".into(),
+        ));
+    }
     let cfg = RaConfig::from_env();
     let mirror = sync_mirror(
         state,
@@ -2003,13 +2076,20 @@ fn ra_engine(
     .map_err(|e| RaError::Unsuitable(format!("rust-analyzer base mirror: {e}")))?;
     // RA overlays only documents inside the workspace; an edited external path package would be
     // analysed at its on-disk version and could fast-reject a correct edit.
-    if mirror.external_edited(&ctx.root, ctx.projections, ctx.deleted) {
+    let source_root = state
+        .snapshot_mirrors
+        .get(&ctx.root)
+        .map_or(ctx.root.as_path(), |m| m.source_root.as_path());
+    if mirror.external_edited(source_root, ctx.projections, ctx.deleted) {
         return Err(RaError::Unsuitable(
             "the change edits a path dependency outside the nested workspace".into(),
         ));
     }
     let root = mirror.scratch.clone();
-    let manifest_hash = sha256_hex(&fs::read(root.join("Cargo.toml")).unwrap_or_default());
+    let manifest_hash = state.snapshot_mirrors.get(&ctx.root).map_or_else(
+        || sha256_hex(&fs::read(root.join("Cargo.toml")).unwrap_or_default()),
+        |mirror| mirror.build_inputs_key.clone(),
+    );
     // `cfg(test)` is sticky per warm daemon: once it analyses test code, keep it for lib-only
     // calls too (a stricter superset view), instead of restarting a cold daemon every time calls
     // alternate between test and non-test edits.
@@ -2064,10 +2144,15 @@ fn ra_engine(
     let mut want: BTreeMap<String, String> = BTreeMap::new();
     let mut files: Vec<String> = Vec::new();
     for (path, p) in ctx.projections {
+        if !path.ends_with(".rs") {
+            continue;
+        }
         let Some(rel) = mirror.paths.to_mirror(path) else {
             continue;
         };
-        if fs::read_to_string(root.join(&rel)).ok().as_deref() != Some(p.text.as_str()) {
+        if snapshot_backed
+            || fs::read_to_string(root.join(&rel)).ok().as_deref() != Some(p.text.as_str())
+        {
             want.insert(rel.clone(), p.text.clone());
         }
         if ctx.all_targets || !is_aux_target_file(&rel) {
@@ -2192,7 +2277,8 @@ fn validate_inner(
             .map(Vec::as_slice)
             .unwrap_or_default();
         match project_with(snap, &c.container_id, syms) {
-            Ok(p) => {
+            Ok(mut p) => {
+                p.path = compiler_path(&p.path);
                 let verdict = match state.parse_memo.get(&p.path) {
                     Some((text, v)) if *text == p.text => v.clone(),
                     _ => {
@@ -2246,11 +2332,32 @@ fn validate_inner(
     if !out.is_empty() {
         return out;
     }
+    for c in snap.containers.values() {
+        let path = compiler_path(&c.path_meta);
+        if matches!(c.language.as_str(), "config" | "text") && PackageScope::is_build_config(&path)
+        {
+            let text = by_container
+                .get(c.container_id.as_str())
+                .into_iter()
+                .flatten()
+                .map(|sv| sv.body.as_str())
+                .collect();
+            projections.insert(
+                path.clone(),
+                Projection {
+                    path,
+                    text,
+                    map: Vec::new(),
+                },
+            );
+        }
+    }
     if projections.is_empty() {
         return Vec::new();
     }
 
-    let Some(root) = pick_root(state, snap) else {
+    let graph_manifests = projections.keys().any(|p| is_cargo_manifest(p));
+    let Some(original_root) = pick_root(state, snap) else {
         return vec![diag(
             ADAPTER_SYM,
             1,
@@ -2258,7 +2365,6 @@ fn validate_inner(
             Some("import the repo through this adapter process or set SACE_REPO_ROOT".into()),
         )];
     };
-    let legacy = find_manifest_dir(&root);
 
     // One check per Cargo manifest that owns a checked file (normally exactly one; a commit that
     // spans two workspaces of a multi-workspace repo gets two). Each group mirrors and checks
@@ -2266,13 +2372,38 @@ fn validate_inner(
     let override_all = all_targets_override();
     let test_only = test_only_containers(snap);
     for c in rust_containers(snap) {
-        if state.ctr_paths.get(&c.container_id) != Some(&c.path_meta) {
-            state
-                .ctr_paths
-                .insert(c.container_id.clone(), c.path_meta.clone());
+        let path = compiler_path(&c.path_meta);
+        if state.ctr_paths.get(&c.container_id) != Some(&path) {
+            state.ctr_paths.insert(c.container_id.clone(), path);
         }
     }
-    let mut deleted: BTreeSet<String> = BTreeSet::new();
+    let deleted: BTreeSet<String> = to_check
+        .iter()
+        .filter_map(|sid| snap.symbols.get(sid))
+        .filter(|sv| !sv.alive && !snap.containers.contains_key(&sv.container_id))
+        .filter_map(|sv| deleted_container_path(state, &original_root, &sv.container_id))
+        .collect();
+    // Cargo must resolve workspace membership against the same files it will compile.
+    let snapshot_mirror = if graph_manifests {
+        match sync_snapshot_mirror(state, &original_root, &projections, &deleted) {
+            Ok(mirror) => Some(mirror),
+            Err(e) => {
+                return vec![adapter_diag(format!(
+                    "snapshot mirror failed (fail-closed): {e}"
+                ))];
+            }
+        }
+    } else {
+        None
+    };
+    let root = snapshot_mirror
+        .as_ref()
+        .map_or_else(|| original_root.clone(), |mirror| mirror.root.clone());
+    let legacy = if graph_manifests {
+        projections.contains_key("Cargo.toml").then(|| root.clone())
+    } else {
+        find_manifest_dir(&root)
+    };
     // Per manifest: (wants test targets, snapshot paths of the files its checked symbols live in).
     let mut groups: BTreeMap<PathBuf, (bool, BTreeSet<String>)> = BTreeMap::new();
     // A changed file that cannot be attributed (an unroutable tombstone) or build configuration
@@ -2286,6 +2417,10 @@ fn validate_inner(
             && PackageScope::is_build_config(&c.path_meta)
         {
             unscoped = true;
+            let path = compiler_path(&c.path_meta);
+            if let Ok(manifest) = manifest_for_file(state, legacy.as_deref(), &root.join(&path)) {
+                groups.entry(manifest).or_default().0 = true;
+            }
         }
         if sv.language != "rust" {
             continue;
@@ -2296,17 +2431,16 @@ fn validate_inner(
         // known path, and take the file out of the mirror (or a dangling `mod x;` would still
         // compile against the copy on disk).
         let path_meta = match snap.containers.get(&sv.container_id) {
-            Some(c) if c.language == "rust" => c.path_meta.clone(),
-            None if !sv.alive => match deleted_container_path(state, &root, &sv.container_id) {
-                Some(p) => {
-                    deleted.insert(p.clone());
-                    p
+            Some(c) if c.language == "rust" => compiler_path(&c.path_meta),
+            None if !sv.alive => {
+                match deleted_container_path(state, &original_root, &sv.container_id) {
+                    Some(p) => p,
+                    None => {
+                        unscoped = true;
+                        continue;
+                    }
                 }
-                None => {
-                    unscoped = true;
-                    continue;
-                }
-            },
+            }
             _ => continue,
         };
         let file = root.join(&path_meta);
@@ -2341,11 +2475,16 @@ fn validate_inner(
         // Every group sees every projection: its own files map into the mirror, and a nested
         // workspace's external path packages are overlaid from the same map (#92).
         let all_targets = override_all.unwrap_or(wants_tests);
+        let original_manifest = match manifest_dir.strip_prefix(&root) {
+            Ok(rel) if rel.as_os_str().is_empty() => original_root.clone(),
+            Ok(rel) => original_root.join(rel),
+            Err(_) => manifest_dir.clone(),
+        };
         let ctx = Ctx {
             root: root.clone(),
             scratch_parent: env_dir("SACE_RS_SCRATCH_DIR", "scratch")
-                .join(&sha256_hex(manifest_dir.to_string_lossy().as_bytes())[..16]),
-            target_dir: target_dir_for(&manifest_dir),
+                .join(&sha256_hex(original_manifest.to_string_lossy().as_bytes())[..16]),
+            target_dir: target_dir_for(&original_manifest),
             manifest_dir,
             projections: &projections,
             ctr_of_path: &ctr_of_path,
@@ -2353,7 +2492,11 @@ fn validate_inner(
             all_targets,
             touched: (!unscoped).then_some(&touched),
         };
+        let manifest_count = v.manifest_dirs.len();
         diags.extend(validate_group(state, v, &ctx));
+        if let Some(last) = v.manifest_dirs.get_mut(manifest_count) {
+            *last = original_manifest.to_string_lossy().into_owned();
+        }
     }
     diags
 }
@@ -2492,12 +2635,21 @@ fn membership_key(state: &CheckState, pkg_dir: &Path, ws_root: &Path) -> String 
     dirs.insert(pkg_dir.to_path_buf());
     dirs.insert(ws_root.to_path_buf());
     for dir in pkg_dir.ancestors().skip(1) {
-        if !state.roots.iter().any(|r| dir.starts_with(r)) {
+        if !state
+            .roots
+            .iter()
+            .chain(state.snapshot_mirrors.keys())
+            .any(|r| dir.starts_with(r))
+        {
             break;
         }
         dirs.insert(dir.to_path_buf());
     }
-    let mut s = String::new();
+    let mut s = state
+        .snapshot_mirrors
+        .iter()
+        .find(|(root, _)| pkg_dir.starts_with(root))
+        .map_or_else(String::new, |(_, mirror)| mirror.build_inputs_key.clone());
     for d in dirs {
         let h = fs::read(d.join("Cargo.toml")).map_or_else(|_| "-".into(), |b| sha256_hex(&b));
         s.push_str(&format!("{}={h}\n", d.display()));
@@ -2709,7 +2861,7 @@ fn sync_ancestor_config(
 /// (`ctr_<path slug>`).
 fn deleted_container_path(state: &CheckState, root: &Path, container_id: &str) -> Option<String> {
     if let Some(p) = state.ctr_paths.get(container_id) {
-        return Some(p.clone());
+        return Some(compiler_path(p));
     }
     import::walk_rs_files(root).ok()?.into_iter().find(|rel| {
         let stem = rel.strip_suffix(".rs").unwrap_or(rel);
@@ -3960,4 +4112,326 @@ mod nested_path_dep_tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
+    #[test]
+    fn nested_workspace_can_use_the_repo_root_package() {
+        let (dir, snap, mut state) = repo(
+            "root-package",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"anchor\"\nversion.workspace = true\nedition.workspace = true\n\n[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "pub fn value() -> u32 { 42 }\n"),
+                (
+                    "workspaces/wq/crates/app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nanchor = { path = \"../../../..\" }\n",
+                ),
+                (
+                    "workspaces/wq/crates/app/src/lib.rs",
+                    "pub fn app() -> u32 { anchor::value() }\n",
+                ),
+            ],
+        );
+        let app = sym(&snap, "workspaces/wq/crates/app/src/lib.rs", "app");
+        let result = validate_scoped(&mut state, &snap, &set(&[&app]), Engine::Cargo);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.to_json());
+        assert!(!dir.join("Cargo.lock").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_diagnostic_paths_resolve_on_every_host() {
+    let paths = PathMap {
+        root_prefix: String::new(),
+        sub_prefix: "tools/check".into(),
+    };
+    assert_eq!(paths.to_snapshot(r"src\lib.rs"), "tools/check/src/lib.rs");
+    assert_eq!(paths.to_snapshot(r"C:\repo\lib.rs"), "C:/repo/lib.rs");
+    assert_eq!(
+        paths.to_snapshot(r"\\server\share\lib.rs"),
+        "//server/share/lib.rs"
+    );
+    assert_eq!(
+        paths.to_mirror(r"tools\check\src\removed.rs").as_deref(),
+        Some("src/removed.rs"),
+    );
+    let mirror = Mirror {
+        scratch: PathBuf::from(r"C:\mirror\tools\check"),
+        paths,
+        workspace_mode: true,
+        scope: None,
+        layout: Some(PathBuf::from(r"\\?\C:\mirror")),
+        external: BTreeSet::new(),
+    };
+    let projection = Projection {
+        path: "tools/check/src/lib.rs".into(),
+        text: "fn f() {}\n".into(),
+        map: Vec::new(),
+    };
+    let rel = projection.path.clone();
+    let projections = BTreeMap::from([(rel.clone(), projection)]);
+    let containers = BTreeMap::from([(rel, "ctr_lib".into())]);
+    let message = json!({
+        "level": "error",
+        "message": "file not found for module",
+        "code": {"code": "E0583"},
+        "spans": [{"file_name": r"C:\mirror\tools\check\src\lib.rs", "line_start": 1}]
+    });
+    let diagnostic = rustc_to_diag(&message, &mirror, &projections, &containers).unwrap();
+    assert_eq!(diagnostic.symbol_id, "ctr_lib");
+}
+
+/// Normalize compiler paths for comparison, including canonical Windows paths.
+pub(crate) fn compiler_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(unc) = path.strip_prefix("//?/UNC/") {
+        return format!("//{unc}");
+    }
+    path.strip_prefix("//?/").map_or(path.clone(), String::from)
+}
+
+fn compiler_path_is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        || matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+fn compiler_relative_to<'a>(path: &'a str, base: &Path) -> Option<&'a str> {
+    let base = compiler_path(&base.to_string_lossy());
+    path.strip_prefix(base.trim_end_matches('/'))?
+        .strip_prefix('/')
+}
+
+/// Seed the scratch tree with copies and restore files from the previous overlay on reuse.
+fn sync_base_tree(
+    state: &mut CheckState,
+    source: &Path,
+    manifest_dir: &Path,
+    mirror: &Path,
+    overlay: &BTreeMap<String, Vec<u8>>,
+    deleted: &BTreeSet<String>,
+) -> Result<(), String> {
+    if let Some(manifests) = state.mirrored_manifests.get(mirror) {
+        let previous = state.last_overlay.get(mirror).into_iter().flatten();
+        for relative in previous.chain(manifests) {
+            if overlay.contains_key(relative) || deleted.contains(relative) {
+                continue;
+            }
+            let from = source.join(relative);
+            let to = mirror.join(relative);
+            if from.is_file() {
+                mirror_file(&from, &to)?;
+            } else {
+                let _ = fs::remove_file(to);
+            }
+        }
+    } else {
+        let mut base: BTreeSet<String> = mirror_base_files(source).into_iter().collect();
+        if let Ok(workspace) = manifest_dir.strip_prefix(source)
+            && !workspace.as_os_str().is_empty()
+        {
+            // Preserve nested toolchain pins, lockfiles and Cargo configs even if untracked.
+            let prefix = compiler_path(&workspace.to_string_lossy());
+            base.extend(
+                mirror_base_files(manifest_dir)
+                    .into_iter()
+                    .map(|file| join_prefix(&prefix, &file)),
+            );
+        }
+        for relative in &base {
+            if !overlay.contains_key(relative) && !deleted.contains(relative) {
+                mirror_file(&source.join(relative), &mirror.join(relative))?;
+            }
+        }
+        let mut existing = Vec::new();
+        walk_tree(mirror, &mut existing);
+        for relative in existing {
+            if !base.contains(&relative) && !overlay.contains_key(&relative) {
+                let _ = fs::remove_file(mirror.join(relative));
+            }
+        }
+        let manifests = base
+            .into_iter()
+            .filter(|relative| {
+                Path::new(relative)
+                    .file_name()
+                    .is_some_and(|f| f == "Cargo.toml")
+            })
+            .collect();
+        state
+            .mirrored_manifests
+            .insert(mirror.to_path_buf(), manifests);
+    }
+    Ok(())
+}
+
+/// Cargo's no-deps metadata identifies workspace members but does not list local patch sources.
+/// Treat other in-repo packages as potential prebuilt inputs when caching direct-rustc results.
+fn possible_dependency_packages<'a>(
+    root: &Path,
+    source: &Path,
+    manifest_dir: &Path,
+    meta: &Value,
+    files: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let workspace_manifest = manifest_dir.join("Cargo.toml");
+    let members: BTreeSet<PathBuf> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package["manifest_path"].as_str())
+        .map(PathBuf::from)
+        .map(|manifest| fs::canonicalize(&manifest).unwrap_or(manifest))
+        .collect();
+    files
+        .into_iter()
+        .filter(|file| {
+            Path::new(file)
+                .file_name()
+                .is_some_and(|name| name == "Cargo.toml")
+        })
+        .filter_map(|file| {
+            let manifest = source.join(file);
+            if manifest == workspace_manifest || members.contains(&manifest) {
+                return None;
+            }
+            let directory = manifest.parent()?.strip_prefix(root).ok()?;
+            Some(compiler_path(&directory.to_string_lossy()))
+        })
+        .collect()
+}
+
+struct SnapshotMirror {
+    root: PathBuf,
+    _lock: fs::File,
+}
+
+struct SnapshotMirrorFiles {
+    source_root: PathBuf,
+    build_inputs_key: String,
+    overlays: BTreeMap<String, Option<String>>,
+}
+
+fn is_cargo_manifest(path: &str) -> bool {
+    path.rsplit('/').next() == Some("Cargo.toml")
+}
+
+fn remove_mirror_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+fn sync_snapshot_base(
+    source: &Path,
+    mirror: &Path,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<(), String> {
+    let base: BTreeSet<String> = mirror_base_files(source)
+        .into_iter()
+        .filter(|p| !is_cargo_manifest(p))
+        .collect();
+    for path in &base {
+        if !overlay.contains_key(path) {
+            mirror_file(&source.join(path), &mirror.join(path))?;
+        }
+    }
+    let mut existing = Vec::new();
+    walk_tree(mirror, &mut existing);
+    for path in existing {
+        if !base.contains(&path) && !overlay.contains_key(&path) {
+            remove_mirror_file(&mirror.join(path))?;
+        }
+    }
+    Ok(())
+}
+
+/// A repository-layout mirror whose Cargo manifests all come from the graph. A worker
+/// keeps its files and Cargo target warm between checks, even when validating another ref.
+fn sync_snapshot_mirror(
+    state: &mut CheckState,
+    source_root: &Path,
+    projections: &BTreeMap<String, Projection>,
+    deleted: &BTreeSet<String>,
+) -> Result<SnapshotMirror, String> {
+    let key = &sha256_hex(source_root.to_string_lossy().as_bytes())[..16];
+    let explicit = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
+    let cache = env_dir("SACE_RS_SCRATCH_DIR", "scratch");
+    let parent = if explicit {
+        cache.join(format!("{key}-snapshot"))
+    } else {
+        cache.join(format!("{key}-snapshot-p{}", std::process::id()))
+    };
+    fs::create_dir_all(&parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    let parent = fs::canonicalize(&parent).map_err(|e| format!("canonicalize mirror: {e}"))?;
+    if !explicit {
+        state.owned_scratches.insert(parent.clone());
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(parent.join(".sace.lock"))
+        .map_err(|e| format!("open snapshot mirror lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("lock snapshot mirror: {e}"))?;
+    let root = parent.join("repo");
+    fs::create_dir_all(&root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
+    // Forget the previous state until sync succeeds. A partial sync retries from the base.
+    let previous = state.snapshot_mirrors.remove(&root);
+    let mut next = BTreeMap::new();
+    for (path, file) in projections {
+        if path
+            .split('/')
+            .any(|p| matches!(p, "" | "." | "..") || p.contains(':'))
+        {
+            return Err(format!("unsafe path in Cargo snapshot: {path}"));
+        }
+        next.insert(path.clone(), Some(sha256_hex(file.text.as_bytes())));
+    }
+    for path in deleted {
+        next.entry(path.clone()).or_insert(None);
+    }
+    if let Some(previous) = &previous {
+        for path in previous.overlays.keys().filter(|p| !next.contains_key(*p)) {
+            let source = source_root.join(path);
+            if !is_cargo_manifest(path) && source.is_file() {
+                mirror_file(&source, &root.join(path))?;
+            } else {
+                remove_mirror_file(&root.join(path))?;
+            }
+        }
+    } else {
+        sync_snapshot_base(source_root, &root, &next)?;
+    }
+    for (path, hash) in &next {
+        if previous.as_ref().and_then(|p| p.overlays.get(path)) == Some(hash)
+            && path.rsplit('/').next() != Some("Cargo.lock")
+        {
+            continue;
+        }
+        let dest = root.join(path);
+        if let Some(file) = projections.get(path) {
+            write_if_changed(&dest, file.text.as_bytes())?;
+        } else {
+            remove_mirror_file(&dest)?;
+        }
+    }
+    let build_inputs: String = next
+        .iter()
+        .filter(|(path, _)| PackageScope::is_build_config(path))
+        .map(|(path, hash)| format!("{path}|{}\n", hash.as_deref().unwrap_or("deleted")))
+        .collect();
+    state.snapshot_mirrors.insert(
+        root.clone(),
+        SnapshotMirrorFiles {
+            source_root: source_root.to_path_buf(),
+            build_inputs_key: sha256_hex(build_inputs.as_bytes()),
+            overlays: next,
+        },
+    );
+    Ok(SnapshotMirror { root, _lock: lock })
 }

@@ -45,6 +45,8 @@ impl McpClient {
             import_dir.to_str().unwrap(),
             "--cache-cap",
             "8",
+            "--tool-profile",
+            "full",
         ])
     }
 
@@ -195,6 +197,8 @@ fn live_sace_mcp_stdio_server_end_to_end_with_tsgo_and_sqlite_persistence() {
             .as_str()
             .unwrap()
             .to_string();
+
+        assert_batch_discovery(&mut client, &add_id);
 
         let read = client.call_tool("read_symbol", &json!({ "symbol_id": add_id }));
         assert!(read["ok"].as_bool().unwrap());
@@ -397,4 +401,192 @@ fn polyglot_sace_mcp_binary_with_repeated_adapter_flags() {
     );
     drop(client);
     let _ = fs::remove_dir_all(&base);
+}
+
+fn assert_batch_discovery(client: &mut McpClient, add_id: &str) {
+    let batch_search = client.call_tool(
+        "search_symbols",
+        &json!({ "queries": ["add", "ad", "run"] }),
+    );
+    assert_eq!(batch_search["ok"], true, "{batch_search}");
+    let matches = batch_search["result"]["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["symbol_id"], add_id);
+    assert_eq!(matches[1]["name"], "run");
+
+    let batch_grep = client.call_tool(
+        "grep_graph",
+        &json!({ "patterns": ["return", "add(2, 3)"], "path_prefix": "src/app.ts" }),
+    );
+    assert_eq!(batch_grep["ok"], true, "{batch_grep}");
+    let batch = &batch_grep["result"];
+    let first = &batch["groups"][0]["hits"][0]["symbol_id"];
+    assert_eq!(*first, batch["groups"][1]["hits"][0]["symbol_id"]);
+    assert_eq!(batch["symbols"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        batch["symbols"][first.as_str().unwrap()]["path"],
+        "src/app.ts"
+    );
+
+    let batch_read = client.call_tool(
+        "read_container",
+        &json!({ "paths": ["src/math.ts", "src/app.ts"], "bodies": true }),
+    );
+    assert_eq!(batch_read["ok"], true, "{batch_read}");
+    assert!(
+        batch_read["result"]["containers"][1]["files"]["src/app.ts"]
+            .as_str()
+            .unwrap()
+            .contains("return add(2, 3);")
+    );
+}
+
+#[test]
+fn graph_stdio_profile_reads_cross_file_neighbors() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-graph-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/math.ts"),
+        "export function add(): number { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app.ts"),
+        "import { add } from \"./math.js\";\nexport function run(): number { return add(); }\n",
+    )
+    .unwrap();
+    let db_path = base.join("graph.db");
+    let adapter_js = workspace_root().join("adapters/ts/dist/index.js");
+    let mut client = McpClient::spawn_args(&[
+        "--db",
+        db_path.to_str().unwrap(),
+        "--adapter-cmd",
+        "node",
+        "--adapter-arg",
+        adapter_js.to_str().unwrap(),
+        "--import",
+        repo.to_str().unwrap(),
+        "--tool-profile",
+        "graph",
+    ]);
+    let init = client.call("initialize", &json!({}));
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("read_neighborhood")
+    );
+    let reply = client.call("tools/list", &json!({}));
+    let tools = reply["tools"].as_array().unwrap();
+    for name in [
+        "search_symbols",
+        "grep_graph",
+        "callers",
+        "read_symbol",
+        "read_symbols",
+        "read_neighborhood",
+        "run_tests",
+    ] {
+        assert!(tools.iter().any(|t| t["name"] == name), "{name}: {reply}");
+    }
+    for name in [
+        "read_container",
+        "list_containers",
+        "export_git",
+        "gc_sweep",
+    ] {
+        assert!(!tools.iter().any(|t| t["name"] == name), "{name}: {reply}");
+    }
+
+    let found = client.call_tool("search_symbols", &json!({ "query": "run" }));
+    let id = &found["result"]["matches"][0]["symbol_id"];
+    assert!(id.is_string(), "{found}");
+    let read = client.call_tool(
+        "read_neighborhood",
+        &json!({ "symbol_ids": [id], "dep_depth": 1 }),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["result"]["targets"][0]["symbol_id"], *id);
+    let neighbors = read["result"]["neighbors"].as_array().unwrap();
+    let add = neighbors
+        .iter()
+        .find(|symbol| symbol["display_name"] == "add")
+        .unwrap();
+    assert_eq!(add["dependency_hop"], 1, "{read}");
+    assert!(add.get("body").is_none(), "{read}");
+    drop(client);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apply_edits_over_stdio_runs_tests_against_the_staged_revision() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-apply-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let proj = base.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("demo.py"), "def answer():\n    return 1\n").unwrap();
+    let db = base.join("repo.db");
+    let root = workspace_root();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let adapter = format!(
+        "python={}",
+        json!([python, "-B", root.join("adapters/py/sace_adapter_py.py")]),
+    );
+    let mut client = McpClient::spawn_args(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--import",
+        proj.to_str().unwrap(),
+        "--adapter",
+        &adapter,
+        "--tool-profile",
+        "core",
+    ]);
+    client.call(
+        "initialize",
+        &json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "stdio-apply", "version": "1" },
+        }),
+    );
+    let tools = client.call("tools/list", &json!({}));
+    assert!(
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "apply_edits")
+    );
+    let found = client.call_tool("search_symbols", &json!({ "query": "answer" }));
+    let sid = &found["result"]["matches"][0]["symbol_id"];
+    let op =
+        json!({ "op": "write_symbol", "symbol_id": sid, "body": "def answer():\n    return 2\n" });
+    let failed = client.call_tool("apply_edits", &json!({
+        "ops": [op],
+        "test": { "command": python, "args": ["-B", "-c", "from demo import answer; assert answer() == 1"], "projection": "delta" },
+    }));
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["result"]["test"]["passed"], false);
+    assert_eq!(failed["result"]["tx_alive"], false);
+    let read = client.call_tool("read_symbol", &json!({ "symbol_id": sid }));
+    assert!(
+        read["result"]["symbol"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("return 1")
+    );
+    let result = client.call_tool("apply_edits", &json!({
+        "ops": [op],
+        "message": "checked answer",
+        "test": { "command": python, "args": ["-B", "-c", "from demo import answer; assert answer() == 2"], "projection": "delta" },
+    }));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["result"]["test"]["passed"], true);
+    assert_eq!(result["result"]["message"], "checked answer");
+    assert_eq!(result["result"]["agent_id"], "stdio-apply");
+    drop(client);
+    fs::remove_dir_all(base).unwrap();
 }

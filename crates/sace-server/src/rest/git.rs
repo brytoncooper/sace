@@ -232,6 +232,26 @@ pub(super) async fn git_pull<B: RestBackend>(
     Ok(pull_response(&repo_id, &report))
 }
 
+/// `POST /v1/repos/{repo}/git/pr` (`Commit` / `Admin`), exporting from this repo's registered root.
+pub(super) async fn git_pr<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> RestResult {
+    let Path(repo_id) = path.map_err(|e| path_error(&e))?;
+    authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
+    let params = parse_body::<serde_json::Map<String, Value>>(&body, true)?;
+    let request = serde_json::from_value::<sace_git::pr::ExportPrRequest>(Value::Object(params))
+        .map_err(|e| RestError::bad_request(format!("invalid JSON body: {e}")))?;
+    let repo = repo_id.clone();
+    let report = blocking(backend, move |b| b.git_pr(&repo, &request)).await?;
+    Ok(ok_json(
+        StatusCode::OK,
+        json!({ "ok": true, "repo": repo_id, "report": report }),
+    ))
+}
+
 /// `200 { "ok": true, "repo", "report": PullReport }`, or `409 { "ok": false, "error": {
 /// "code": "merge_conflict", "message" }, "repo", "report" }` when the merge stopped on
 /// symbol conflicts (`merged == false`, non-empty `conflicts`): the tracking ref is synced,
@@ -323,6 +343,13 @@ pub(super) fn pull_on_runtime(
         .with_writer_store(|store| pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts))
         .map_err(|e| git_bridge_error(&e))?;
     report.fetched = params.fetch;
+    if params.target_ref == "main" && params.tracking_ref == crate::registry::TRACKING_REF {
+        state.status.record_git_conflicts(
+            repo_id,
+            &report.tracking_commit_id,
+            report.conflicts.len(),
+        );
+    }
     if let Some(commit) = &report.merge_commit {
         crate::mcp_http::McpEnv::publish_commit(
             state,
@@ -373,6 +400,41 @@ fn git_bridge_error(err: &GitBridgeError) -> RestError {
     }
 }
 
+/// Export through the repo's existing writer, like `git_pull`, to serialize tracking-ref
+/// and provenance changes with other Git operations.
+pub(super) fn export_pr_on_runtime(
+    state: &AppState,
+    repo_id: &str,
+    request: &sace_git::pr::ExportPrRequest,
+) -> Result<sace_git::pr::ExportPrReport, RestError> {
+    let handle = super::repo_handle(state, repo_id)?;
+    let entry = handle.entry();
+    let root = entry.repo_root.as_deref().ok_or_else(|| {
+        RestError::conflict(format!(
+            "repo `{repo_id}` has no registered repo_root for PR export"
+        ))
+    })?;
+    let report = handle.mcp().with_writer_store(|store| {
+        sace_git::pr::export_pr(store, handle.adapter().as_ref(), root, request)
+    });
+    report.map_err(|error| {
+        let message = error.to_string();
+        match error {
+            GitBridgeError::Invalid(_) | GitBridgeError::Adapter(_) => RestError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "export_pr_rejected",
+                message,
+            ),
+            GitBridgeError::Git(_) => {
+                RestError::new(StatusCode::BAD_GATEWAY, "export_pr_git_failed", message)
+            }
+            GitBridgeError::Store(StoreError::RefNotFound(_)) => RestError::not_found(message),
+            GitBridgeError::Store(StoreError::CasFailed { .. }) => RestError::conflict(message),
+            GitBridgeError::Store(_) | GitBridgeError::Io(_) => RestError::internal(message),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! Route, RBAC and status/conflict mapping against a fake backend whose `git_status` reads a
@@ -397,6 +459,7 @@ mod tests {
     struct GitFake {
         store: Arc<Mutex<MemoryStore>>,
         pulls: Arc<Mutex<Vec<PullCall>>>,
+        exports: Arc<Mutex<Vec<sace_git::pr::ExportPrRequest>>>,
     }
 
     impl GitFake {
@@ -510,6 +573,24 @@ mod tests {
                 }))
             }
         }
+
+        fn git_pr(
+            &self,
+            repo_id: &str,
+            request: &sace_git::pr::ExportPrRequest,
+        ) -> Result<sace_git::pr::ExportPrReport, RestError> {
+            assert_eq!(repo_id, "alpha");
+            self.exports.lock().unwrap().push(request.clone());
+            Ok(sace_git::pr::ExportPrReport {
+                base_git_sha: "a".repeat(40),
+                base_commit_id: "base".to_string(),
+                target_commit_id: "target".to_string(),
+                dry_run: request.dry_run,
+                pushed: false,
+                receipts_recorded: 0,
+                slices: Vec::new(),
+            })
+        }
     }
 
     fn commit(store: &mut MemoryStore, parents: &[&str], seq: u64) -> String {
@@ -561,6 +642,75 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn git_pr_route_requires_commit_and_returns_export_report() {
+        let fake = GitFake::default();
+        let app = router::<GitFake>().with_state(fake.clone());
+        let uri = "/v1/repos/alpha/git/pr";
+        let (status, _) = send(&app, "POST", uri, Some("reader-tok"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/v1/repos/beta/git/pr",
+            Some("committer-tok"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for invalid in [r#"{"repo":"/tmp"}"#, "[]"] {
+            let (status, _) = send(&app, "POST", uri, Some("committer-tok"), Some(invalid)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert!(fake.exports.lock().unwrap().is_empty());
+
+        let request = json!({
+            "ref": "feature",
+            "commits": ["c1"],
+            "agent": null,
+            "stack": true,
+            "groups": [["src/lib.rs"]],
+            "branch_prefix": "sace/example",
+            "title": "Example",
+            "draft": true,
+            "dry_run": true,
+            "push": true,
+            "open_pr": true,
+        });
+        let request_json = request.to_string();
+        let (status, body) = send(
+            &app,
+            "POST",
+            uri,
+            Some("committer-tok"),
+            Some(&request_json),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "ok": true,
+                "repo": "alpha",
+                "report": {
+                    "base_git_sha": "a".repeat(40),
+                    "base_commit_id": "base",
+                    "target_commit_id": "target",
+                    "dry_run": true,
+                    "pushed": false,
+                    "receipts_recorded": 0,
+                    "slices": [],
+                }
+            })
+        );
+        let (status, _) = send(&app, "POST", uri, Some("admin-tok"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let exports = fake.exports.lock().unwrap();
+        assert_eq!(exports.len(), 2);
+        assert_eq!(serde_json::to_value(&exports[0]).unwrap(), request);
+        assert_eq!(exports[1], sace_git::pr::ExportPrRequest::default());
     }
 
     #[test]

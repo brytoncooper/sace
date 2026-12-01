@@ -20,7 +20,13 @@ pub mod reload;
 pub mod remote_worker;
 pub mod rest;
 pub mod scheduler;
+
+pub mod service;
 pub mod session_token;
+
+mod status_ui;
+
+pub mod telemetry;
 pub mod tls;
 pub mod tx_store;
 
@@ -69,7 +75,7 @@ impl Default for ServerConfig {
             two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
-            tool_profile: sace_mcp::ToolProfile::Full,
+            tool_profile: sace_mcp::ToolProfile::default(),
             memory_budget_mb: None,
             group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
             group_commit_max_batch: group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
@@ -132,6 +138,8 @@ pub struct AppState {
     pub auth: Arc<auth::TokenStore>,
     pub registry: Arc<registry::RepoRegistry>,
     pub metrics: Arc<metrics::ServerMetrics>,
+    pub(crate) telemetry: Option<Arc<telemetry::TelemetryLogger>>,
+    pub(crate) status: Arc<status_ui::StatusRuntime>,
     /// Per-repo SSE event buses (commit / contract-staleness fan-out to subscribed VMs). Always
     /// the registry's own hub ([`registry::RepoRegistry::event_hub`]), so one publish reaches
     /// `/v1/repos/{repo}/events`, every MCP `GET` stream and [`registry::RepoHandle::events`].
@@ -157,6 +165,7 @@ impl AppState {
         metrics: Arc<metrics::ServerMetrics>,
     ) -> Self {
         Self {
+            telemetry: telemetry::TelemetryLogger::from_env(&config.data_dir).map(Arc::new),
             config: Arc::new(config),
             events: Arc::clone(registry.event_hub()),
             clock: Arc::clone(registry.clock()),
@@ -166,6 +175,7 @@ impl AppState {
             auth,
             registry,
             metrics,
+            status: Arc::new(status_ui::StatusRuntime::new()),
             session_signer: session_token::SessionSigner::ephemeral(),
         }
     }
@@ -252,6 +262,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(delta::routes_with::<AppState>(delta_backend))
         .merge(events::routes())
         .merge(metrics::routes())
+        .merge(status_ui::routes())
         .layer(axum::middleware::from_fn_with_state(
             mw_state,
             count_and_rate_limit,
@@ -344,3 +355,10 @@ async fn count_and_rate_limit(
     next.run(request).await
 }
 pub mod hammer;
+
+/// Background Git synchronization for registered repositories.
+pub mod auto_sync;
+
+pub mod cli;
+
+mod tls_pin;

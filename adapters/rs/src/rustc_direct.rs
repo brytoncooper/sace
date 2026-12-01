@@ -17,6 +17,7 @@
 //! the crates that only USE it replay directly. A proc-macro linking another primary unit, or one
 //! without readable dep-info, is never cached.
 
+use crate::check::compiler_path;
 use crate::model::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,10 +129,11 @@ impl Invocation {
         ["rmeta", "rlib"]
             .iter()
             .map(|ext| {
-                Path::new(dir)
-                    .join(format!("lib{name}{extra}.{ext}"))
-                    .to_string_lossy()
-                    .to_string()
+                compiler_path(
+                    &Path::new(dir)
+                        .join(format!("lib{name}{extra}.{ext}"))
+                        .to_string_lossy(),
+                )
             })
             .collect()
     }
@@ -154,15 +156,16 @@ impl Invocation {
         let (Some(dir), Some(name)) = (self.out_dir(), self.crate_name()) else {
             return Vec::new();
         };
-        let extra = self.extra_filename();
-        [
-            format!("lib{name}{extra}.dylib"),
-            format!("lib{name}{extra}.so"),
-            format!("{name}{extra}.dll"),
-        ]
-        .iter()
-        .map(|f| Path::new(dir).join(f).to_string_lossy().to_string())
-        .collect()
+        // Proc macros are always loaded by the host compiler.
+        let filename = format!(
+            "{}{name}{}{}",
+            std::env::consts::DLL_PREFIX,
+            self.extra_filename(),
+            std::env::consts::DLL_SUFFIX,
+        );
+        vec![compiler_path(
+            &Path::new(dir).join(filename).to_string_lossy(),
+        )]
     }
 
     /// The dep-info file rustc writes for this unit (`<out-dir>/<name><extra>.d`).
@@ -179,10 +182,14 @@ impl Invocation {
         }
     }
 
-    /// The argv to replay: identical to Cargo's, except `--out-dir` points at `out_dir` and
-    /// `--extern`s of other local units are redirected to their fresh outputs there.
+    /// Redirect local outputs and let rustc find replayed crates through both direct
+    /// `--extern` flags and transitive dependency lookup.
     pub fn direct_args(&self, out_dir: &Path, remap: &BTreeMap<String, String>) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.args.len());
+        let mut out = Vec::with_capacity(self.args.len() + 2);
+        if !remap.is_empty() {
+            out.push("-L".to_string());
+            out.push(format!("dependency={}", out_dir.display()));
+        }
         let mut it = self.args.iter();
         while let Some(a) = it.next() {
             if a == "--out-dir" {
@@ -196,10 +203,14 @@ impl Invocation {
                 out.push(a.clone());
                 if let Some(v) = it.next() {
                     match v.split_once('=') {
-                        Some((name, p)) if remap.contains_key(p) => {
-                            out.push(format!("{name}={}", remap[p]));
+                        Some((name, p)) => {
+                            if let Some(mapped) = remap.get(&compiler_path(p)) {
+                                out.push(format!("{name}={mapped}"));
+                            } else {
+                                out.push(v.clone());
+                            }
                         }
-                        _ => out.push(v.clone()),
+                        None => out.push(v.clone()),
                     }
                 }
             } else {
@@ -300,7 +311,7 @@ pub fn topo_sort(units: Vec<Invocation>) -> Result<Vec<Invocation>, String> {
         .map(|(i, u)| {
             u.externs()
                 .iter()
-                .filter_map(|(_, p)| producer.get(*p).copied())
+                .filter_map(|(_, p)| producer.get(&compiler_path(p)).copied())
                 .filter(|j| *j != i)
                 .collect()
         })
@@ -401,7 +412,7 @@ pub fn fingerprint(
         ));
         stats.insert(u.rustc.clone());
         for (_, p) in u.externs() {
-            if !local.contains(p) {
+            if !local.contains(&compiler_path(p)) {
                 stats.insert(p.to_string());
             }
         }
@@ -520,13 +531,14 @@ pub fn replay_safe(units: &[Invocation], dep_artifacts: &BTreeSet<String>) -> Re
     for u in units {
         let macro_unit = u.is_pinned_proc_macro();
         for (name, p) in u.externs() {
-            if macro_unit && (local.contains(p) || pinned.contains(p)) {
+            let key = compiler_path(p);
+            if macro_unit && (local.contains(&key) || pinned.contains(&key)) {
                 return Err(format!(
                     "proc-macro `{}` links the workspace unit {name}={p}",
                     u.crate_name().unwrap_or("?")
                 ));
             }
-            if !local.contains(p) && !pinned.contains(p) && !dep_artifacts.contains(p) {
+            if !local.contains(&key) && !pinned.contains(&key) && !dep_artifacts.contains(&key) {
                 return Err(format!(
                     "--extern {name}={p} is neither a replayed unit nor a reported dependency"
                 ));
@@ -572,7 +584,7 @@ pub fn dependency_artifacts_by(
         }
         for f in v["filenames"].as_array().into_iter().flatten() {
             if let Some(f) = f.as_str() {
-                out.insert(f.to_string());
+                out.insert(compiler_path(f));
             }
         }
     }
@@ -606,6 +618,13 @@ pub fn capture_incomplete_by(cargo_stdout: &str, is_primary: impl Fn(&Path) -> b
 /// Replay every captured unit (except pinned proc-macros) with `rustc` directly. Returns rustc's JSON diagnostics (all
 /// levels; the caller maps errors), or `Err` when the flags must be considered stale.
 pub fn run_direct(units: &[Invocation], out_dir: &Path) -> Result<Vec<Value>, String> {
+    // This scratch directory is shared by different captured unit sets. Only the
+    // current replay's artifacts should be visible to the transitive crate loader.
+    match fs::remove_dir_all(out_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("remove {}: {e}", out_dir.display())),
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
     let mut remap: BTreeMap<String, String> = BTreeMap::new();
     for u in units {
@@ -619,7 +638,10 @@ pub fn run_direct(units: &[Invocation], out_dir: &Path) -> Result<Vec<Value>, St
     let mut messages = Vec::new();
     // Pinned proc-macros keep their captured `.dylib` (sources fingerprinted by content).
     for u in units.iter().filter(|u| !u.is_pinned_proc_macro()) {
-        if u.externs().iter().any(|(_, p)| failed.contains(*p)) {
+        if u.externs()
+            .iter()
+            .any(|(_, p)| failed.contains(&compiler_path(p)))
+        {
             // Cargo never starts a unit whose local dependency failed; neither do we.
             failed.extend(u.outputs());
             continue;
@@ -845,7 +867,17 @@ mod tests {
             joined.contains("-C incremental=/t/debug/incremental"),
             "{joined}"
         );
-        assert_eq!(args.len(), bin.args.len(), "no flags added or dropped");
+        assert_eq!(args[..2], ["-L", "dependency=/s"]);
+        assert_eq!(
+            args.len(),
+            bin.args.len() + 2,
+            "only the search path was added"
+        );
+        assert_eq!(
+            bin.direct_args(Path::new("/s"), &BTreeMap::new()).len(),
+            bin.args.len(),
+            "no search path is needed without remapped artifacts"
+        );
     }
 
     #[test]
@@ -1053,14 +1085,14 @@ mod proc_macro_tests {
             "the check unit is replayed like a lib"
         );
         assert!(!lib.is_pinned_proc_macro());
-        assert!(
-            link.pinned_outputs()
-                .contains(&"/t/debug/deps/libmac-l.dylib".to_string())
-        );
-        assert!(
-            link.pinned_outputs()
-                .contains(&"/t/debug/deps/libmac-l.so".to_string())
-        );
+        let expected = if cfg!(windows) {
+            "/t/debug/deps/mac-l.dll"
+        } else if cfg!(target_os = "macos") {
+            "/t/debug/deps/libmac-l.dylib"
+        } else {
+            "/t/debug/deps/libmac-l.so"
+        };
+        assert_eq!(link.pinned_outputs(), [expected]);
         assert!(check.pinned_outputs().is_empty());
         assert_eq!(
             link.dep_info(),
@@ -1089,6 +1121,7 @@ mod proc_macro_tests {
         assert!(err.contains("dep-info"), "{err}");
     }
 
+    #[cfg(unix)]
     fn write(root: &Path, rel: &str, text: &str) {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1159,6 +1192,59 @@ mod proc_macro_tests {
         }
         let arts = dependency_artifacts(&stdout, ws);
         (topo_sort(units).unwrap(), arts, stdout)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_loads_fresh_transitive_workspace_metadata() {
+        let ws = std::env::temp_dir().join(format!("sace_rs_chain_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        write(
+            &ws,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"leaf\", \"middle\", \"app\"]\nresolver = \"2\"\n",
+        );
+        for (name, dependency, source) in [
+            ("leaf", "", "pub struct Number(pub u32);\n"),
+            (
+                "middle",
+                "[dependencies]\nleaf = { path = \"../leaf\" }\n",
+                "pub fn number() -> leaf::Number { leaf::Number(1) }\n",
+            ),
+            (
+                "app",
+                "[dependencies]\nmiddle = { path = \"../middle\" }\n",
+                "pub fn value() -> u32 { middle::number().0 }\n",
+            ),
+        ] {
+            write(
+                &ws,
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{dependency}"
+                ),
+            );
+            write(&ws, &format!("{name}/src/lib.rs"), source);
+        }
+
+        let (units, artifacts, _) = capture(&ws);
+        assert_eq!(units.len(), 3);
+        replay_safe(&units, &artifacts).unwrap();
+        write(
+            &ws,
+            "leaf/src/lib.rs",
+            "pub struct Number(pub u32);\npub fn added() {}\n",
+        );
+
+        let out_dir = ws.join("direct-out");
+        write(&out_dir, "libstale.rmeta", "artifact from a prior replay");
+        let messages = run_direct(&units, &out_dir).unwrap();
+        assert!(
+            messages.iter().all(|message| message["level"] != "error"),
+            "{messages:?}"
+        );
+        assert!(!out_dir.join("libstale.rmeta").exists());
+        let _ = fs::remove_dir_all(&ws);
     }
 
     /// Real toolchain: a workspace whose primary proc-macro is untouched replays the crate that
@@ -1243,4 +1329,40 @@ mod proc_macro_tests {
         assert_ne!(fp0, fingerprint(&ws, &units, &arts));
         let _ = fs::remove_dir_all(&ws);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_artifact_paths_match_captured_externs_on_every_host() {
+    let producer = Invocation {
+        rustc: String::new(),
+        cwd: String::new(),
+        args: [
+            "--crate-name",
+            "dep",
+            "--out-dir",
+            r"C:\target\deps",
+            "src/lib.rs",
+        ]
+        .map(String::from)
+        .into(),
+        env: BTreeMap::new(),
+    };
+    let mut consumer = producer.clone();
+    consumer.args[1] = "app".into();
+    consumer
+        .args
+        .extend(["--extern".into(), r"dep=C:\target\deps\libdep.rmeta".into()]);
+    let order = topo_sort(vec![consumer.clone(), producer.clone()]).unwrap();
+    assert_eq!(order, [producer, consumer.clone()]);
+    assert!(replay_safe(&order, &BTreeSet::new()).is_ok());
+    let remap = BTreeMap::from([(
+        "C:/target/deps/libdep.rmeta".into(),
+        "direct/libdep.rmeta".into(),
+    )]);
+    assert!(
+        consumer
+            .direct_args(Path::new("direct"), &remap)
+            .contains(&"dep=direct/libdep.rmeta".into())
+    );
 }

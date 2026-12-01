@@ -28,6 +28,8 @@ pub struct RepoEntry {
     /// Always `{data_dir}/{repo_id}.sace.db`; [`RepoRegistry::new_entry`] derives it.
     pub db_path: PathBuf,
     pub repo_root: Option<PathBuf>,
+    /// Optional interval for pulling origin/main into the SACE graph.
+    pub auto_sync_secs: Option<u64>,
     /// Language adapter sidecars as `(language, [program, args...])`. A pinned sidecar's command
     /// points into its pinned bundle (see [`crate::adapter_pin`]).
     pub adapters: Vec<(String, Vec<String>)>,
@@ -174,6 +176,7 @@ impl RepoRegistry {
             repo_id: repo_id.to_string(),
             db_path: self.db_path_for(repo_id)?,
             repo_root,
+            auto_sync_secs: None,
             adapters,
             pins: BTreeMap::new(),
         })
@@ -505,7 +508,16 @@ impl RepoRegistry {
         agent_id: &str,
         adapters: Vec<(String, Vec<String>)>,
     ) -> Result<ImportOutcome, RegistryError> {
-        let mut entry = self.new_entry(repo_id, Some(repo_root.to_path_buf()), adapters)?;
+        let entry = self.new_entry(repo_id, Some(repo_root.to_path_buf()), adapters)?;
+        self.import_configured_repo(entry, repo_root, agent_id)
+    }
+
+    pub(crate) fn import_configured_repo(
+        &self,
+        mut entry: RepoEntry,
+        repo_root: &Path,
+        agent_id: &str,
+    ) -> Result<ImportOutcome, RegistryError> {
         if entry.adapters.is_empty() {
             return Err(RegistryError::NoAdapters(entry.repo_id));
         }
@@ -626,6 +638,7 @@ impl RepoRegistry {
                 .map(|e| PersistedRepo {
                     repo_id: e.repo_id.clone(),
                     repo_root: e.repo_root.clone(),
+                    auto_sync_secs: e.auto_sync_secs,
                     adapters: e.adapters.clone(),
                     pins: e.pins.clone(),
                 })
@@ -745,7 +758,9 @@ impl RepoRegistry {
                 handle.worker_count(),
                 false,
             ) {
-                Ok(routers) => handle.install_routers(routers, specs),
+                Ok((routers, workers)) => {
+                    handle.install_tracked_routers(routers, specs, workers);
+                }
                 Err(e) => eprintln!(
                     "sace-server: keeping the live adapters of `{}`; respawn failed: {e}",
                     handle.repo_id()
@@ -877,7 +892,7 @@ impl RepoRegistry {
         let added = spawn_adapters_checked(&request.adapters, Some(scratch.path()), true)
             .map_err(spawn_failed)?;
         let root = handle.entry.repo_root.clone();
-        let routers = spawn_live_routers(
+        let (routers, workers) = spawn_live_routers(
             &combined,
             root.as_deref(),
             handle.adapter_cache_dir(),
@@ -997,7 +1012,7 @@ impl RepoRegistry {
         // The journal (if any) still records the landed commit: a failure here is rolled
         // forward on the next start.
         self.set_adapters(repo_id, combined.clone(), new_pins)?;
-        handle.install_routers(routers, combined.clone());
+        handle.install_tracked_routers(routers, combined.clone(), workers);
         promote::remove_journal(&journal_path)?;
         Ok(AddAdaptersOutcome {
             repo_id: repo_id.to_string(),
@@ -1356,6 +1371,13 @@ pub struct ImportOutcome {
     pub commit_id: String,
 }
 
+type AdapterWorkers = BTreeMap<String, Vec<sace_adapter_stdio::StdioHealth>>;
+
+struct LiveAdapterStatus {
+    specs: Vec<AdapterSpec>,
+    workers: AdapterWorkers,
+}
+
 pub struct RepoHandle {
     entry: RepoEntry,
     store: Arc<SqliteStore>,
@@ -1373,7 +1395,7 @@ pub struct RepoHandle {
     /// ([`adapter_slot_dirs`]), `None` without a data dir.
     adapter_cache: Option<PathBuf>,
     /// The adapter set the slots route to right now (== the persisted entry's, once settled).
-    live_adapters: Mutex<Vec<AdapterSpec>>,
+    live_adapters: Mutex<LiveAdapterStatus>,
     tx_store: Arc<DurableTxStore>,
     compiler_pool: Arc<CompilerPool>,
     events: Arc<EventBus>,
@@ -1407,7 +1429,7 @@ impl RepoHandle {
         let adapters = effective_adapters(&entry, config).clone();
         let root = entry.repo_root.as_deref();
         let adapter_cache = adapter_cache_root(&config.data_dir, &entry.repo_id);
-        let routers = spawn_live_routers(
+        let (routers, health_workers) = spawn_live_routers(
             &adapters,
             root,
             adapter_cache.as_deref(),
@@ -1469,7 +1491,10 @@ impl RepoHandle {
             fast_slot,
             worker_slots,
             adapter_cache,
-            live_adapters: Mutex::new(adapters),
+            live_adapters: Mutex::new(LiveAdapterStatus {
+                specs: adapters,
+                workers: health_workers,
+            }),
             tx_store: Arc::new(tx_store),
             compiler_pool: Arc::new(compiler_pool),
             events,
@@ -1507,7 +1532,37 @@ impl RepoHandle {
         self.live_adapters
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .specs
             .clone()
+    }
+
+    /// Last health observed by the built-in routes and stdio supervisors.
+    pub fn adapter_health(&self) -> Vec<(String, &'static str)> {
+        let live = self
+            .live_adapters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        live.specs
+            .iter()
+            .map(|(language, command)| {
+                let observed = live.workers.get(language).and_then(|workers| {
+                    workers
+                        .iter()
+                        .map(sace_adapter_stdio::StdioHealth::status)
+                        .max()
+                });
+                let health = if let Some(observed) = observed {
+                    observed.name()
+                } else if command.first().is_some_and(|program| {
+                    program == BUILTIN_ADAPTER || program.starts_with("builtin:")
+                }) {
+                    "healthy"
+                } else {
+                    "unknown"
+                };
+                (language.clone(), health)
+            })
+            .collect()
     }
 
     /// Compiler-pool workers (each owns one adapter router).
@@ -1519,6 +1574,15 @@ impl RepoHandle {
     /// `specs`. Open transactions, leases, the writer connection and the event bus are kept;
     /// calls already running finish on the routers they started with.
     pub fn install_routers(&self, routers: LiveRouters, specs: Vec<AdapterSpec>) {
+        self.install_tracked_routers(routers, specs, AdapterWorkers::new());
+    }
+
+    fn install_tracked_routers(
+        &self,
+        routers: LiveRouters,
+        specs: Vec<AdapterSpec>,
+        workers: AdapterWorkers,
+    ) {
         let mut live = self
             .live_adapters
             .lock()
@@ -1533,7 +1597,7 @@ impl RepoHandle {
         }
         drop(self.fast_slot.swap(routers.fast));
         drop(self.guard_slot.swap(routers.guard));
-        *live = specs;
+        *live = LiveAdapterStatus { specs, workers };
     }
 
     /// The dedicated fast AST staging adapter (issue #100): `stage_batch` / `write_symbol` /
@@ -1636,6 +1700,8 @@ struct PersistedRepo {
     repo_id: String,
     #[serde(default)]
     repo_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_sync_secs: Option<u64>,
     #[serde(default)]
     adapters: Vec<(String, Vec<String>)>,
     /// Absent in registries written before pinning (#139): those adapters run unpinned.
@@ -1719,6 +1785,28 @@ fn effective_adapters<'a>(
     }
 }
 
+/// Resolve the adapters for a new CLI or REST registration and persist the selected routes.
+pub fn registration_adapters(
+    mut adapters: Vec<AdapterSpec>,
+    defaults: &[AdapterSpec],
+    default_text_fallback: bool,
+) -> Vec<AdapterSpec> {
+    if adapters.is_empty() {
+        adapters.extend_from_slice(defaults);
+    }
+    if default_text_fallback
+        && !adapters
+            .iter()
+            .any(|(language, _)| language == sace_adapter_text::LANGUAGE)
+    {
+        adapters.push((
+            sace_adapter_text::LANGUAGE.to_owned(),
+            vec![sace_adapter_text::CATCH_ALL_BUILTIN.to_owned()],
+        ));
+    }
+    adapters
+}
+
 /// The routers of one repo handle: the commit guard, the dedicated fast AST staging lane and one
 /// per compiler-pool worker. Each is its own sidecar set (stdio sidecars never share a pipe).
 pub struct LiveRouters {
@@ -1779,6 +1867,7 @@ fn spawn_slot_router(
     cache_root: Option<&Path>,
     slot: &str,
     probe: bool,
+    health: &mut AdapterWorkers,
 ) -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
     let has_sidecar = adapters
         .iter()
@@ -1802,7 +1891,11 @@ fn spawn_slot_router(
         ));
     }
     Ok(Arc::from(spawn_adapters_with_env(
-        adapters, repo_root, probe, &env,
+        adapters,
+        repo_root,
+        probe,
+        &env,
+        Some(health),
     )?))
 }
 
@@ -1816,18 +1909,23 @@ fn spawn_live_routers(
     cache_root: Option<&Path>,
     workers: usize,
     probe: bool,
-) -> Result<LiveRouters, RegistryError> {
-    let spawn = |slot: &str| spawn_slot_router(adapters, repo_root, cache_root, slot, probe);
+) -> Result<(LiveRouters, AdapterWorkers), RegistryError> {
+    let mut health = AdapterWorkers::new();
+    let mut spawn =
+        |slot: &str| spawn_slot_router(adapters, repo_root, cache_root, slot, probe, &mut health);
     let guard = spawn(GUARD_SLOT)?;
     let fast = spawn(FAST_SLOT)?;
     let workers = (0..workers.max(1))
         .map(|i| spawn(&worker_slot(i)))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(LiveRouters {
-        guard,
-        fast,
-        workers,
-    })
+    Ok((
+        LiveRouters {
+            guard,
+            fast,
+            workers,
+        },
+        health,
+    ))
 }
 
 /// [`spawn_adapters`]; with `probe`, every stdio sidecar must also answer one side-effect-free
@@ -1838,7 +1936,7 @@ pub(crate) fn spawn_adapters_checked(
     repo_root: Option<&Path>,
     probe: bool,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
-    spawn_adapters_with_env(adapters, repo_root, probe, &[])
+    spawn_adapters_with_env(adapters, repo_root, probe, &[], None)
 }
 
 /// Spawn every adapter of `adapters` (rooted at `repo_root`) and require each stdio sidecar to
@@ -1858,6 +1956,7 @@ fn spawn_adapters_with_env(
     repo_root: Option<&Path>,
     probe: bool,
     extra_env: &[(String, String)],
+    mut health: Option<&mut AdapterWorkers>,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     let mut owned_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 1);
     if let Some(root) = repo_root {
@@ -1944,7 +2043,7 @@ fn spawn_adapters_with_env(
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mode = match language.as_str() {
             "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-            | "sql" | "hcl" => SoundnessMode::DynamicPartial,
+            | "sql" | "hcl" | "lean" => SoundnessMode::DynamicPartial,
             _ => SoundnessMode::StaticSound,
         };
         let child = StdioAdapter::spawn_with_env(language.clone(), mode, program, &arg_refs, &envs)
@@ -1968,6 +2067,12 @@ fn spawn_adapters_with_env(
                     "`{language}` adapter answered its startup probe without `compat`: {reply}"
                 )));
             }
+        }
+        if let Some(workers) = health.as_deref_mut() {
+            workers
+                .entry(language.clone())
+                .or_default()
+                .push(child.health());
         }
         router.register_with_mode(language.clone(), Box::new(child), mode);
     }
@@ -2015,6 +2120,7 @@ fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, Registry
             db_path: db_path_in(data_dir, &repo.repo_id),
             repo_id: repo.repo_id.clone(),
             repo_root: repo.repo_root,
+            auto_sync_secs: repo.auto_sync_secs,
             adapters: repo.adapters,
             pins: repo.pins,
         };
@@ -2306,6 +2412,7 @@ mod tests {
             repo_id: "../escape".to_string(),
             db_path: dir.join("escape.sace.db"),
             repo_root: None,
+            auto_sync_secs: None,
             adapters: Vec::new(),
             pins: BTreeMap::new(),
         };
@@ -2806,7 +2913,7 @@ mod tests {
             let mut store = open_store(&entry, 4).unwrap();
             let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
             let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
-            let routers = spawn_live_routers(&combined, None, None, 1, true).unwrap();
+            let (routers, _) = spawn_live_routers(&combined, None, None, 1, true).unwrap();
             let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
             let scratch = ScratchDir::create("live").unwrap();
             let plan = promote::plan_promotion(

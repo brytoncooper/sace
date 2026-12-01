@@ -155,7 +155,7 @@ fn http_route_bridge_links_ts_clients_to_laravel_routes_through_mcp() {
             self.ok(
                 agent,
                 "write_symbol",
-                json!({ "tx_id": tx, "symbol_id": sid, "body": body }),
+                json!({ "tx_id": tx, "symbol_id": sid, "body": body, "include_refs": true }),
             )
         }
         fn head(&self) -> Snapshot {

@@ -1,0 +1,318 @@
+use serde_json::Value;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Fixture {
+    root: PathBuf,
+    bind: String,
+    share_port: String,
+}
+
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("sace-cli-{}-{id}", std::process::id()));
+        let local = TcpListener::bind("127.0.0.1:0")?;
+        let shared = TcpListener::bind("127.0.0.1:0")?;
+        let bind = local.local_addr()?.to_string();
+        let share_port = shared.local_addr()?.port().to_string();
+        fs::create_dir_all(&root)?;
+        Ok(Self {
+            root,
+            bind,
+            share_port,
+        })
+    }
+
+    fn cli(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_sace"))
+            .current_dir(root)
+            .env("SACE_HOME", self.root.join(home))
+            .env("SACE_LOCAL_BIND", &self.bind)
+            .env("SACE_SHARE_PORT", &self.share_port)
+            .env_remove("SACE_TELEMETRY")
+            .env_remove("SACE_TELEMETRY_PATH")
+            .args(args)
+            .output()?;
+        checked(output)
+    }
+
+    fn repo(&self, name: &str) -> TestResult<PathBuf> {
+        let path = self.root.join(name);
+        fs::create_dir_all(&path)?;
+        git(&path, &["init", "-b", "main"])?;
+        fs::write(path.join("README.md"), "# Original readme\n")?;
+        git(&path, &["add", "--all"])?;
+        git(
+            &path,
+            &[
+                "-c",
+                "user.name=SACE Test",
+                "-c",
+                "user.email=sace@example.invalid",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        )?;
+        Ok(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.cli(&self.root, "owner", &["down"]);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn checked(output: Output) -> TestResult<String> {
+    if output.status.success() {
+        Ok(String::from_utf8(output.stdout)?)
+    } else {
+        Err(format!(
+            "command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into())
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> TestResult<String> {
+    checked(Command::new("git").current_dir(root).args(args).output()?)
+}
+
+#[test]
+fn up_adds_a_second_repo_live_and_wires_the_project() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let alpha = fixture.repo("alpha")?;
+    let beta = fixture.repo("beta")?;
+    fs::write(alpha.join("AGENTS.md"), "# Existing project rules\n")?;
+    let onboarded = fixture.cli(&alpha, "owner", &["init", "--json"])?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&onboarded)?["repo_id"],
+        "alpha"
+    );
+    fs::remove_file(alpha.join(".agents/mcp_config.json"))?;
+    fixture.cli(&alpha, "owner", &["connect", "antigravity"])?;
+    assert!(alpha.join(".agents/mcp_config.json").is_file());
+    let status = fixture.cli(&alpha, "owner", &["status", "--json"])?;
+    assert_eq!(serde_json::from_str::<Value>(&status)?["count"], 1);
+    let remote = beta
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace(' ', "%20");
+    let beta_url = if remote.starts_with('/') {
+        format!("file://{remote}")
+    } else {
+        format!("file:///{remote}")
+    };
+    fixture.cli(&alpha, "owner", &["up", &beta_url])?;
+    fixture.cli(&alpha, "owner", &["up"])?;
+    let status = fixture.cli(&alpha, "owner", &["status"])?;
+    assert_eq!(serde_json::from_str::<Value>(&status)?["count"], 2);
+    let export = fixture.cli(&alpha, "owner", &["pr", "--repo", "beta", "--dry-run"])?;
+    let export: Value = serde_json::from_str(&export)?;
+    assert_eq!(export["report"]["dry_run"], true);
+    assert_eq!(export["report"]["pushed"], false);
+    let log = fs::read_to_string(fixture.root.join("owner/daemon.log"))?;
+    assert_eq!(log.matches("listening on").count(), 1);
+    for config in [
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".codex/config.toml",
+        ".agents/mcp_config.json",
+    ] {
+        assert!(alpha.join(config).is_file());
+        git(&alpha, &["check-ignore", "--", config])?;
+    }
+    let rules = fs::read_to_string(alpha.join("AGENTS.md"))?;
+    assert!(rules.contains("Existing project rules"));
+    assert_eq!(rules.matches("<!-- sace:begin -->").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn share_join_verifies_the_server_and_writes_a_project_connection() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let workspace = fixture.repo("alpha")?;
+    let invitee = fixture.root.join("invitee");
+    fs::create_dir_all(&invitee)?;
+    fixture.cli(&workspace, "owner", &["up"])?;
+    let reply = fixture.cli(&workspace, "owner", &["share", "--host", "127.0.0.1"])?;
+    let invite = reply
+        .trim()
+        .strip_prefix("sace join \"")
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or("share did not print one join command")?;
+    let (uri, _) = invite
+        .rsplit_once("fp=")
+        .ok_or("invite missing fingerprint")?;
+    let wrong = format!("{uri}{}", "0".repeat(64));
+    assert!(fixture.cli(&invitee, "peer", &["join", &wrong]).is_err());
+    assert!(!fixture.root.join("peer/remotes.toml").exists());
+    fixture.cli(&invitee, "peer", &["join", invite])?;
+    if TcpListener::bind("[::1]:0").is_ok() {
+        let ipv6 = fixture.cli(&workspace, "owner", &["share", "--host", "::1"])?;
+        let ipv6_invite = ipv6
+            .trim()
+            .strip_prefix("sace join \"")
+            .and_then(|value| value.strip_suffix('"'))
+            .ok_or("share did not print an IPv6 join command")?;
+        fixture.cli(&invitee, "peer", &["join", ipv6_invite])?;
+    }
+    let stored = fixture.root.join("peer/remotes.toml");
+    assert!(stored.is_file());
+    assert!(invitee.join(".mcp.json").is_file());
+    assert!(!fs::read_to_string(invitee.join(".mcp.json"))?.contains("sace_tok_"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&stored)?.permissions().mode() & 0o777, 0o600);
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_detects_language_and_project_manifest() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let checkout = fixture.repo("polyglot")?;
+    fs::create_dir_all(checkout.join("packages/site"))?;
+    fs::write(checkout.join("packages/site/package.json"), "{}")?;
+    fs::write(
+        checkout.join("packages/site/index.ts"),
+        "export const answer = 42;",
+    )?;
+    git(&checkout, &["add", "--all"])?;
+    let result = fixture.cli(&checkout, "owner", &["doctor", "--json"])?;
+    let result: Value = serde_json::from_str(&result)?;
+    assert_eq!(
+        result["project"]["project_roots"],
+        serde_json::json!(["packages/site"])
+    );
+    assert!(result["project"].to_string().contains("typescript"));
+    assert_eq!(result["daemon_live"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
+    use sace_server::proxy::{HttpMcpClient, ProxyConfig};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo("alpha")?;
+    let empty = fixture.cli(&repo, "owner", &["stats", "--json"])?;
+    assert_eq!(serde_json::from_str::<Value>(&empty)?["total_calls"], 0);
+
+    fixture.cli(&repo, "owner", &["up"])?;
+    let token = fs::read_to_string(fixture.root.join("owner/local-admin.token"))?;
+    let mut client = HttpMcpClient::new(&ProxyConfig {
+        endpoint_url: format!("http://{}/v1/repos/alpha/mcp", fixture.bind),
+        bearer_token: token.clone(),
+        ca_pem: None,
+        max_retries: 0,
+    })?;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "telemetry-test", "version": "1"}
+            }
+        }))
+        .await?;
+    let session = client
+        .session_id()
+        .ok_or("missing MCP session")?
+        .to_string();
+
+    let source = "# Original readme";
+    let reply = client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "read_container",
+                "_meta": {"progressToken": "telemetry-test"},
+                "arguments": {"path": "README.md", "bodies": true, "ref": "main"}
+            }
+        }))
+        .await?;
+    assert!(
+        reply
+            .iter()
+            .any(|message| message.to_string().contains(source))
+    );
+    let reply = client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "read_symbol", "arguments": {"symbol_id": &token, "ref": &token}}
+        }))
+        .await?;
+    assert_eq!(reply[0]["result"]["isError"], true);
+
+    let path = fixture.root.join("owner/data/agent-metrics.jsonl");
+    let log = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(log) = fs::read_to_string(&path)
+                && log.lines().count() == 2
+                && log.ends_with('\n')
+            {
+                break log;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(!log.contains(token.trim()));
+    assert!(!log.contains(&session));
+    assert!(!log.contains(source));
+    let events: Vec<Value> = log
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(events[0]["tool"], "read_container");
+    assert_eq!(events[0]["agent_id"], "sace-local");
+    assert_eq!(events[0]["branch"], "main");
+    assert_eq!(events[0]["ok"], true);
+    assert_eq!(events[1]["tool"], "read_symbol");
+    assert_eq!(events[1]["ok"], false);
+    assert_eq!(events[0]["session_id"], events[1]["session_id"]);
+    assert_ne!(events[0]["session_id"], "");
+    let response_bytes = events
+        .iter()
+        .map(|event| event["response_bytes"].as_u64().unwrap_or_default())
+        .sum::<u64>();
+    assert!(response_bytes > 0);
+
+    fixture.cli(&repo, "owner", &["down"])?;
+    let report = fixture.cli(
+        &repo,
+        "owner",
+        &[
+            "stats",
+            "--since",
+            "24h",
+            "--repo",
+            "alpha",
+            "--agent",
+            "sace-local",
+            "--json",
+        ],
+    )?;
+    let report: Value = serde_json::from_str(&report)?;
+    assert_eq!(report["total_calls"], 2);
+    assert_eq!(report["ok_calls"], 1);
+    assert_eq!(report["failed_calls"], 1);
+    assert_eq!(report["total_response_bytes"], response_bytes);
+    assert_eq!(report["tools"]["read_symbol"]["failures"], 1);
+    Ok(())
+}

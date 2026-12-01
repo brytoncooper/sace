@@ -1,15 +1,14 @@
 //! `cargo xtask` — pure-Rust, std-only automation for the SACE repository.
 //!
 //! ```text
-//! cargo xtask ci [--quint] [--skip-lean] [--skip-ts]   # everything CI runs, in CI order
+//! cargo xtask ci [--all-adapters] [--quint] [--skip-lean] [--skip-ts]
 //! cargo xtask check-sorry                                # fail on `sorry`/`admit`/`axiom` in proofs/
 //! cargo xtask check-harness                              # fail on unit tests in `test = false` crates
 //! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
 //! ```
+//! The default CI runs the core adapter suites and Lean proofs. Use `--all-adapters` for
+//! experimental adapter suites and `--quint` for the full model suite.
 //!
-//! `ci` order: rustfmt → clippy (`-D warnings`) → TS adapter build (the Rust E2E suites spawn
-//! `adapters/ts/dist/index.js`, so it must exist before tests) → `cargo test` → Lean `lake build`
-//! + zero-`sorry` scan → optional Quint (`--quint`, needs `quint` via `models/node_modules`).
 
 use std::env;
 use std::ffi::OsStr;
@@ -61,12 +60,12 @@ fn print_help() {
     println!(
         "cargo xtask <task>\n\n\
          Tasks:\n  \
-         ci [--quint] [--skip-lean] [--skip-ts]  fmt, clippy -D warnings, TS adapter build, tests,\n  \
-         {:38}lake build + zero-sorry scan, optional Quint\n  \
-         check-sorry                             fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
-         check-harness                           fail if a `test = false` crate grows #[cfg(test)] code\n  \
-         check-clippy-config                     fail if a per-crate clippy.toml drops a root rule",
-        ""
+         ci [--all-adapters] [--quint] [--skip-lean] [--skip-ts]\n    \
+           Run workspace checks, core adapter suites, and Lean proofs.\n    \
+           --all-adapters adds Go, PHP, Swift, SFC, HCL and SQL suites.\n  \
+         check-sorry           fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
+         check-harness         fail if a `test = false` crate grows #[cfg(test)] code\n  \
+         check-clippy-config   fail if a per-crate clippy.toml drops a root rule"
     );
 }
 
@@ -128,10 +127,9 @@ impl Ci {
 }
 
 fn ci(flags: &[String]) -> Result {
-    let has = |f: &str| flags.iter().any(|a| a == f);
     if let Some(bad) = flags
         .iter()
-        .find(|a| !["--quint", "--skip-lean", "--skip-ts"].contains(&a.as_str()))
+        .find(|a| !["--quint", "--skip-lean", "--skip-ts", "--all-adapters"].contains(&a.as_str()))
     {
         return Err(format!("unknown `ci` flag `{bad}`"));
     }
@@ -139,12 +137,7 @@ fn ci(flags: &[String]) -> Result {
         root: repo_root(),
         timings: Vec::new(),
     };
-    let result = ci_steps(
-        &mut ci,
-        has("--quint"),
-        has("--skip-lean"),
-        has("--skip-ts"),
-    );
+    let result = ci_steps(&mut ci, flags);
     println!("{}", ci.summary());
     if result.is_ok() {
         println!("xtask ci: OK");
@@ -152,7 +145,16 @@ fn ci(flags: &[String]) -> Result {
     result
 }
 
-fn ci_steps(ci: &mut Ci, quint: bool, skip_lean: bool, skip_ts: bool) -> Result {
+fn test_node_adapter(ci: &mut Ci, label: &str, dir: &str) -> Result {
+    if needs_npm_ci(&ci.root.join(dir)) {
+        ci.run(label, dir, "npm", &["ci", "--no-audit", "--no-fund"])?;
+    }
+    ci.run(label, dir, "npm", &["test"])
+}
+
+fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
+    let has = |flag: &str| flags.iter().any(|arg| arg == flag);
+    let all_adapters = has("--all-adapters");
     ci.run("fmt", ".", "cargo", &["fmt", "--all", "--", "--check"])?;
     let started = timer();
     let crates = check_harness(&ci.root)?;
@@ -164,34 +166,61 @@ fn ci_steps(ci: &mut Ci, quint: bool, skip_lean: bool, skip_ts: bool) -> Result 
     println!(
         "check-clippy-config: OK ({configs} per-crate clippy.toml files include every root rule)"
     );
-    ci.run(
-        "clippy",
-        ".",
-        "cargo",
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    if skip_ts {
+    let mut scope = vec!["--workspace"];
+    if !all_adapters {
+        scope.extend([
+            "--exclude",
+            "sace-adapter-hcl",
+            "--exclude",
+            "sace-adapter-sql",
+        ]);
+    }
+    let mut clippy = vec!["clippy"];
+    clippy.extend(&scope);
+    clippy.extend(["--all-targets", "--", "-D", "warnings"]);
+    ci.run("clippy", ".", "cargo", &clippy)?;
+
+    if has("--skip-ts") {
         println!("\n==> [ts-adapter] skipped (--skip-ts); E2E suites need adapters/ts/dist");
     } else {
-        if needs_npm_ci(&ci.root.join("adapters/ts")) {
-            ci.run(
-                "npm-ci",
-                "adapters/ts",
-                "npm",
-                &["ci", "--no-audit", "--no-fund"],
-            )?;
-        }
-        ci.run("ts-adapter", "adapters/ts", "npm", &["run", "build"])?;
+        test_node_adapter(ci, "ts-adapter", "adapters/ts")?;
     }
-    ci.run("test", ".", "cargo", &["test", "--workspace"])?;
-    if skip_lean {
+    test_node_adapter(ci, "quint-adapter", "adapters/quint")?;
+    ci.run("rs-adapter", "adapters/rs", "cargo", &["test", "--locked"])?;
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    ci.run(
+        "py-adapter",
+        ".",
+        python,
+        &[
+            "-B",
+            "-m",
+            "unittest",
+            "adapters/py/test_sace_adapter_py.py",
+        ],
+    )?;
+
+    if all_adapters {
+        test_experimental_adapters(ci)?;
+    }
+    let mut test = vec!["test"];
+    test.extend(&scope);
+    if !all_adapters {
+        // These suites live in shared test binaries. Keep general bridge and router coverage.
+        test.extend([
+            "--",
+            "--skip",
+            "go_adapter_e2e::",
+            "--skip",
+            "sfc_adapter_e2e::",
+            "--skip",
+            "swift_adapter_e2e::",
+            "--skip",
+            "hcl_builtin_imports_projects_and_renames_via_sace_mcp",
+        ]);
+    }
+    ci.run("test", ".", "cargo", &test)?;
+    if has("--skip-lean") {
         println!("\n==> [lean] skipped (--skip-lean)");
     } else {
         ci.run("lean", "proofs", "lake", &["build"])?;
@@ -200,10 +229,34 @@ fn ci_steps(ci: &mut Ci, quint: bool, skip_lean: bool, skip_ts: bool) -> Result 
         ci.record("check-sorry", started);
         println!("check-sorry: OK ({files} .lean files, zero sorry/admit/axiom)");
     }
-    if quint {
+    if has("--quint") {
         ci.run("quint", "models", "./check.sh", &["all"])?;
     }
     Ok(())
+}
+
+fn test_experimental_adapters(ci: &mut Ci) -> Result {
+    ci.run("go-vet", "adapters/go", "go", &["vet", "./..."])?;
+    ci.run(
+        "go-adapter",
+        "adapters/go",
+        "go",
+        &["test", "-race", "./..."],
+    )?;
+    ci.run(
+        "php-deps",
+        "adapters/php",
+        "composer",
+        &["install", "--no-interaction", "--no-progress"],
+    )?;
+    ci.run("php-adapter", "adapters/php", "php", &["tests/run.php"])?;
+    ci.run(
+        "swift-adapter",
+        "adapters/swift",
+        "swift",
+        &["build", "-c", "release"],
+    )?;
+    test_node_adapter(ci, "sfc-adapter", "adapters/sfc")
 }
 
 /// `npm ci` is needed when `node_modules` is missing or older than `package-lock.json`.

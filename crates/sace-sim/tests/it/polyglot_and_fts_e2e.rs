@@ -434,7 +434,12 @@ fn polyglot_rust_ts_python_contracts_in_one_db_and_one_mcp_server() {
         json!({
             "tx_id": tx_b,
             "container_id": ts_ctr,
-            "body": "export interface QuoteCard {\n  // @sace-contract QuoteResponse consumer\n  quote_id: string;\n  total_cents: number;\n}",
+            "include_refs": true,
+            // Keep the fixture directive opaque to the Rust source scanner.
+            "body": concat!(
+                "export interface QuoteCard {\n  // @sace-",
+                "contract QuoteResponse consumer\n  quote_id: string;\n  total_cents: number;\n}"
+            ),
         }),
     );
     let card_id = card["symbol_id"].as_str().unwrap().to_string();

@@ -284,6 +284,33 @@ impl TryFrom<ProxyConfig> for HttpMcpClient {
 }
 
 impl HttpMcpClient {
+    /// Connect only to the leaf certificate named by a verified SACE invitation.
+    pub fn new_pinned(
+        endpoint_url: &str,
+        bearer_token: String,
+        sha256: [u8; 32],
+    ) -> Result<Self, ProxyError> {
+        let endpoint = Endpoint::parse(endpoint_url)?;
+        if !endpoint.tls {
+            return Err(ProxyError::Config(
+                "pinned connections require HTTPS".into(),
+            ));
+        }
+        if HeaderValue::from_str(&format!("Bearer {bearer_token}")).is_err() {
+            return Err(ProxyError::Config("invalid Bearer token".into()));
+        }
+        let tls = crate::tls_pin::client_config(sha256)
+            .map_err(|error| ProxyError::Tls(error.to_string()))?;
+        Ok(Self {
+            endpoint,
+            bearer_token,
+            tls: Some(tls),
+            max_retries: 0,
+            session_id: None,
+            protocol_version: None,
+        })
+    }
+
     pub fn new(cfg: &ProxyConfig) -> Result<Self, ProxyError> {
         Self::try_from(cfg.clone())
     }
@@ -790,31 +817,8 @@ fn request_ids(message: &Value) -> Vec<Value> {
     }
 }
 
-/// Run the stdio proxy on this process's stdin/stdout until stdin reaches EOF.
-///
-/// Tokio's `io-std` feature is not enabled, so stdin/stdout are duplicated into
-/// `tokio::fs::File`s served by the blocking pool.
 pub async fn run_stdio_proxy(cfg: ProxyConfig) -> Result<(), ProxyError> {
-    #[cfg(unix)]
-    let (input, output) = {
-        use std::os::fd::AsFd;
-        (
-            std::io::stdin().as_fd().try_clone_to_owned()?,
-            std::io::stdout().as_fd().try_clone_to_owned()?,
-        )
-    };
-    #[cfg(windows)]
-    let (input, output) = {
-        use std::os::windows::io::AsHandle;
-        (
-            std::io::stdin().as_handle().try_clone_to_owned()?,
-            std::io::stdout().as_handle().try_clone_to_owned()?,
-        )
-    };
-    let mut client = HttpMcpClient::try_from(cfg)?;
-    let stdin = tokio::fs::File::from_std(std::fs::File::from(input));
-    let mut stdout = tokio::fs::File::from_std(std::fs::File::from(output));
-    proxy_lines(&mut client, BufReader::new(stdin), &mut stdout).await
+    run_stdio_client(HttpMcpClient::try_from(cfg)?).await
 }
 
 /// Forward newline-delimited JSON-RPC from `input` through `client`, writing every reply to
@@ -916,6 +920,28 @@ pub async fn fetch_and_apply_delta(
         .await
         .map_err(|e| ProxyError::Delta(format!("apply task failed: {e}")))?
         .map_err(|e| ProxyError::Delta(e.to_string()))
+}
+
+pub(crate) async fn run_stdio_client(mut client: HttpMcpClient) -> Result<(), ProxyError> {
+    #[cfg(unix)]
+    let (input, output) = {
+        use std::os::fd::AsFd;
+        (
+            std::io::stdin().as_fd().try_clone_to_owned()?,
+            std::io::stdout().as_fd().try_clone_to_owned()?,
+        )
+    };
+    #[cfg(windows)]
+    let (input, output) = {
+        use std::os::windows::io::AsHandle;
+        (
+            std::io::stdin().as_handle().try_clone_to_owned()?,
+            std::io::stdout().as_handle().try_clone_to_owned()?,
+        )
+    };
+    let stdin = tokio::fs::File::from_std(std::fs::File::from(input));
+    let mut stdout = tokio::fs::File::from_std(std::fs::File::from(output));
+    proxy_lines(&mut client, BufReader::new(stdin), &mut stdout).await
 }
 
 #[cfg(test)]

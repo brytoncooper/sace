@@ -204,13 +204,202 @@ pub fn flatten_use(
 
 type MemoKey = (ModKey, String, &'static str);
 
+/// Cargo packages with Rust source in the import, keyed by their manifest directory.
+struct WorkspaceCrates {
+    root: std::path::PathBuf,
+    packages: BTreeMap<std::path::PathBuf, serde_json::Value>,
+    libraries: BTreeMap<std::path::PathBuf, (String, String)>,
+}
+
+impl WorkspaceCrates {
+    fn load(snap: &Snapshot, root: &Path, state: &mut crate::check::CheckState) -> Option<Self> {
+        let root = root.canonicalize().ok()?;
+        let parents: BTreeSet<_> = snap
+            .containers
+            .values()
+            .filter(|c| c.language == "rust")
+            .filter_map(|c| Path::new(&c.path_meta).parent())
+            .collect();
+        let mut manifests: BTreeSet<_> = parents
+            .iter()
+            .filter_map(|parent| {
+                parent
+                    .ancestors()
+                    .map(|dir| root.join(dir))
+                    .find(|dir| dir.join("Cargo.toml").is_file())
+            })
+            .collect();
+        // A single package already resolves its own library without invoking Cargo.
+        if manifests.len() < 2 {
+            return None;
+        }
+        if root.join("Cargo.toml").is_file() {
+            manifests.insert(root.clone());
+        }
+        let mut packages = BTreeMap::new();
+        for dir in manifests {
+            if packages.contains_key(&dir) {
+                continue;
+            }
+            let Ok(metadata) = crate::check::metadata(state, &dir) else {
+                continue;
+            };
+            for package in metadata["packages"].as_array().into_iter().flatten() {
+                if let Some(dir) = package["manifest_path"]
+                    .as_str()
+                    .and_then(|path| Path::new(path).parent())
+                {
+                    packages
+                        .entry(dir.to_path_buf())
+                        .or_insert_with(|| package.clone());
+                }
+            }
+        }
+        let libraries = packages
+            .iter()
+            .filter_map(|(dir, package)| {
+                let target = package["targets"].as_array()?.iter().find(|target| {
+                    target["kind"].as_array().is_some_and(|kinds| {
+                        kinds
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .any(|kind| matches!(kind, "lib" | "rlib" | "dylib" | "proc-macro"))
+                    })
+                })?;
+                let name = target["name"].as_str()?.replace('-', "_");
+                let source = Path::new(target["src_path"].as_str()?)
+                    .strip_prefix(&root)
+                    .ok()?
+                    .to_str()?
+                    .replace('\\', "/");
+                Some((dir.clone(), (name, source)))
+            })
+            .collect();
+        Some(Self {
+            root,
+            packages,
+            libraries,
+        })
+    }
+
+    fn package(&self, path: &str) -> Option<(&std::path::PathBuf, &serde_json::Value)> {
+        self.root
+            .join(path)
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| self.packages.get_key_value(dir))
+    }
+
+    fn module_key(&self, path: &str) -> ModKey {
+        let fallback = module_key_for_path(path);
+        let Some((_, source)) = self
+            .package(path)
+            .and_then(|(dir, _)| self.libraries.get(dir))
+        else {
+            return fallback;
+        };
+        let Some(directory) = Path::new(source).parent().and_then(Path::to_str) else {
+            return fallback;
+        };
+        if path == source {
+            return ModKey {
+                krate: directory.to_string(),
+                path: Vec::new(),
+            };
+        }
+        if fallback.krate == directory || aux_package(&fallback.krate).is_some() {
+            return fallback;
+        }
+        // Cargo allows library roots outside `src/`. Their out-of-line modules still live
+        // alongside the root file and follow the usual `mod.rs` / `name.rs` conventions.
+        let Ok(relative) = Path::new(path).strip_prefix(directory) else {
+            return fallback;
+        };
+        if relative == Path::new("build.rs") {
+            return fallback;
+        }
+        let mut key = module_key_for_path(&format!("src/{}", relative.display()));
+        key.krate = directory.to_string();
+        key
+    }
+
+    fn library_keys(
+        &self,
+        path_to_ctr: &BTreeMap<&str, &str>,
+        ctr_mod: &BTreeMap<String, ModKey>,
+    ) -> BTreeMap<std::path::PathBuf, (String, ModKey)> {
+        self.libraries
+            .iter()
+            .filter_map(|(dir, (name, path))| {
+                let key = ctr_mod.get(*path_to_ctr.get(path.as_str())?)?;
+                Some((dir.clone(), (name.clone(), key.clone())))
+            })
+            .collect()
+    }
+
+    fn add_externs(
+        &self,
+        snap: &Snapshot,
+        ctr_mod: &BTreeMap<String, ModKey>,
+        libraries: &BTreeMap<std::path::PathBuf, (String, ModKey)>,
+        externs: &mut BTreeMap<String, BTreeMap<String, ModKey>>,
+    ) {
+        let mut seen = BTreeSet::new();
+        for (cid, from) in ctr_mod {
+            let Some(container) = snap.containers.get(cid) else {
+                continue;
+            };
+            let path = &container.path_meta;
+            if Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == "build.rs")
+            {
+                continue;
+            }
+            let Some((dir, package)) = self.package(path) else {
+                continue;
+            };
+            if !seen.insert((&from.krate, dir)) {
+                continue;
+            }
+            let names = externs.entry(from.krate.clone()).or_default();
+            for dep in package["dependencies"].as_array().into_iter().flatten() {
+                if dep["kind"] == "build" {
+                    continue;
+                }
+                let Some((name, library)) = dep["path"]
+                    .as_str()
+                    .and_then(|path| libraries.get(Path::new(path)))
+                else {
+                    continue;
+                };
+                let alias = dep["rename"].as_str().unwrap_or(name).replace('-', "_");
+                names.insert(alias, library.clone());
+            }
+            if let Some((name, library)) = libraries.get(dir)
+                && from.krate != library.krate
+            {
+                names.insert(name.clone(), library.clone());
+            }
+        }
+    }
+}
+
+/// A leading `::` starts in the extern prelude, bypassing local names.
+fn absolute_prefix(absolute: bool) -> Vec<String> {
+    if absolute {
+        vec![String::new()]
+    } else {
+        Vec::new()
+    }
+}
+
 pub struct CrateIndex {
     mods: BTreeMap<ModKey, ModInfo>,
     ctr_mod: BTreeMap<String, ModKey>,
     impls_of: BTreeMap<String, BTreeSet<String>>,
-    /// Crate key of a test / example / bench / binary crate -> (its package's library crate
-    /// name, the library root module).
-    ext: BTreeMap<String, (String, ModKey)>,
+    /// Crate key -> extern crate name -> the library's root module.
+    ext: BTreeMap<String, BTreeMap<String, ModKey>>,
     /// `(module, name, preference)` -> lookup result, for every lookup that hit no cycle cut.
     /// Repeated lookups of the same name (`String`, `Option`, a missing std name, ...) from the
     /// same module are answered once per index.
@@ -229,10 +418,18 @@ impl CrateIndex {
         Self::build_in(snap, None)
     }
 
-    /// [`CrateIndex::build`] with the import root on disk, so integration tests, examples,
-    /// benches and binaries resolve their package's library by the crate name its `Cargo.toml`
-    /// declares (`[lib] name`, else `[package] name`), not only by the package directory name.
+    /// Build the name index for an import, including workspace dependencies when present.
     pub fn build_in(snap: &Snapshot, root: Option<&Path>) -> Self {
+        Self::build_cached(snap, root, &mut crate::check::CheckState::default())
+    }
+
+    /// Reuse the adapter's Cargo metadata cache when re-analyzing edited symbols.
+    pub fn build_cached(
+        snap: &Snapshot,
+        root: Option<&Path>,
+        state: &mut crate::check::CheckState,
+    ) -> Self {
+        let workspace = root.and_then(|root| WorkspaceCrates::load(snap, root, state));
         let mut idx = CrateIndex {
             mods: BTreeMap::new(),
             ctr_mod: BTreeMap::new(),
@@ -253,9 +450,16 @@ impl CrateIndex {
 
         // Pass 1: default module keys from file paths, plus `#[path = ".."]` overrides.
         for c in snap.containers.values().filter(|c| c.language == "rust") {
-            idx.ctr_mod
-                .insert(c.container_id.clone(), module_key_for_path(&c.path_meta));
+            let key = workspace.as_ref().map_or_else(
+                || module_key_for_path(&c.path_meta),
+                |workspace| workspace.module_key(&c.path_meta),
+            );
+            idx.ctr_mod.insert(c.container_id.clone(), key);
         }
+        let libraries = workspace
+            .as_ref()
+            .map(|workspace| workspace.library_keys(&path_to_ctr, &idx.ctr_mod))
+            .unwrap_or_default();
         for c in snap.containers.values().filter(|c| c.language == "rust") {
             let parent = idx.ctr_mod[&c.container_id].clone();
             for sv in ctr_syms(&c.container_id) {
@@ -287,7 +491,10 @@ impl CrateIndex {
         for c in snap.containers.values().filter(|c| c.language == "rust") {
             if let Some(pkg) = c.path_meta.strip_suffix("src/main.rs")
                 && (pkg.is_empty() || pkg.ends_with('/'))
-                && path_to_ctr.contains_key(format!("{pkg}src/lib.rs").as_str())
+                && (path_to_ctr.contains_key(format!("{pkg}src/lib.rs").as_str())
+                    || libraries
+                        .values()
+                        .any(|(_, library)| idx.ctr_mod.get(&c.container_id) == Some(library)))
             {
                 idx.ctr_mod.insert(
                     c.container_id.clone(),
@@ -326,8 +533,11 @@ impl CrateIndex {
                 .or_insert_with(|| lib_crate_name(&pkg, root))
                 .clone();
             if let Some(name) = name {
-                idx.ext.insert(krate, (name, lib));
+                idx.ext.entry(krate).or_default().insert(name, lib);
             }
+        }
+        if let Some(workspace) = &workspace {
+            workspace.add_externs(snap, &idx.ctr_mod, &libraries, &mut idx.ext);
         }
 
         // Pass 2: items, child modules and `use` imports.
@@ -362,18 +572,32 @@ impl CrateIndex {
                     continue;
                 };
                 for it in &file.items {
-                    if let Item::Use(u) = it {
-                        if u.leading_colon.is_some() {
-                            continue;
+                    let mut pairs = Vec::new();
+                    match it {
+                        Item::Use(u) => {
+                            let mut prefix = absolute_prefix(u.leading_colon.is_some());
+                            flatten_use(&u.tree, &mut prefix, &mut pairs, &mut globs);
                         }
-                        let mut pairs = Vec::new();
-                        flatten_use(&u.tree, &mut Vec::new(), &mut pairs, &mut globs);
-                        for (alias, p) in pairs {
-                            if alias != "_" {
-                                uses.insert(alias, p.clone());
-                            }
-                            use_order.push(p);
+                        Item::ExternCrate(ext) => {
+                            let name = ext.ident.to_string();
+                            let alias = ext
+                                .rename
+                                .as_ref()
+                                .map_or_else(|| name.clone(), |(_, alias)| alias.to_string());
+                            let path = if name == "self" {
+                                vec!["crate".to_string()]
+                            } else {
+                                vec![String::new(), name]
+                            };
+                            pairs.push((alias, path));
                         }
+                        _ => continue,
+                    }
+                    for (alias, path) in pairs {
+                        if alias != "_" {
+                            uses.insert(alias, path.clone());
+                        }
+                        use_order.push(path);
                     }
                 }
             }
@@ -402,14 +626,9 @@ impl CrateIndex {
                 };
                 if let syn::Type::Path(tp) = &*i.self_ty
                     && tp.qself.is_none()
-                    && tp.path.leading_colon.is_none()
                 {
-                    let segs: Vec<String> = tp
-                        .path
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.to_string())
-                        .collect();
+                    let mut segs = absolute_prefix(tp.path.leading_colon.is_some());
+                    segs.extend(tp.path.segments.iter().map(|s| s.ident.to_string()));
                     if let Some((Res::Item(it), n)) =
                         idx.resolve(&key, &segs, TYPE_FIRST, &mut Guard::default())
                         && n == segs.len()
@@ -550,9 +769,7 @@ impl CrateIndex {
         pref: Pref,
         g: &mut Guard,
     ) -> Option<(Res, usize)> {
-        if segs.is_empty() {
-            return None;
-        }
+        let first = segs.first()?.as_str();
         let step_pref = |i: usize| {
             if i + 1 == segs.len() {
                 pref
@@ -560,22 +777,25 @@ impl CrateIndex {
                 TYPE_FIRST
             }
         };
-        let mut cur = match segs[0].as_str() {
-            "crate" => Res::Mod(from.root()),
-            "self" => Res::Mod(from.clone()),
-            "super" => Res::Mod(from.parent()?),
-            "Self" => return None,
-            name => match self.lookup_in(from, name, step_pref(0), g) {
-                Some(r) => r,
-                // `my_crate::f` from an integration test / example / bench / binary.
-                None => self
-                    .ext
-                    .get(&from.krate)
-                    .filter(|(n, _)| n == name)
-                    .map(|(_, lib)| Res::Mod(lib.clone()))?,
-            },
+        let extern_root = |name: &str| {
+            self.ext
+                .get(&from.krate)
+                .and_then(|names| names.get(name))
+                .cloned()
+                .map(Res::Mod)
         };
-        let mut i = 1;
+        let (mut cur, mut i) = match first {
+            "" => (extern_root(segs.get(1)?)?, 2),
+            "crate" => (Res::Mod(from.root()), 1),
+            "self" => (Res::Mod(from.clone()), 1),
+            "super" => (Res::Mod(from.parent()?), 1),
+            "Self" => return None,
+            name => (
+                self.lookup_in(from, name, step_pref(0), g)
+                    .or_else(|| extern_root(name))?,
+                1,
+            ),
+        };
         while i < segs.len() {
             let Res::Mod(m) = &cur else { break };
             let next = match segs[i].as_str() {
@@ -644,6 +864,17 @@ impl CrateIndex {
                     }
                 }
                 None => {}
+            }
+        }
+        // Stdio analysis starts with the current container's closure. Pull in declared
+        // workspace dependencies even before any symbol in this crate references them.
+        if key.path.is_empty()
+            && let Some(externs) = self.ext.get(&key.krate)
+        {
+            for library in externs.values() {
+                if let Some(cid) = self.mods.get(library).and_then(|info| info.ctr.as_deref()) {
+                    push(cid, true, &mut out);
+                }
             }
         }
         out
@@ -743,10 +974,8 @@ impl RefVisitor<'_> {
     }
 
     fn record_path(&mut self, path: &syn::Path, ctx: Ctx) {
-        if path.leading_colon.is_some() {
-            return;
-        }
-        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let mut segs = absolute_prefix(path.leading_colon.is_some());
+        segs.extend(path.segments.iter().map(|s| s.ident.to_string()));
         self.record_segs(segs, ctx);
     }
 
@@ -768,7 +997,7 @@ impl RefVisitor<'_> {
             .idx
             .resolve_path(&self.module, &segs, pref)
             .or_else(|| {
-                if matches!(segs[0].as_str(), "crate" | "self" | "super") {
+                if matches!(segs[0].as_str(), "" | "crate" | "self" | "super") {
                     return None;
                 }
                 // Names brought in by a body-local glob (`mod tests { use super::*; … }`).
@@ -885,12 +1114,10 @@ impl<'ast> Visit<'ast> for RefVisitor<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-        if u.leading_colon.is_some() {
-            return;
-        }
+        let mut prefix = absolute_prefix(u.leading_colon.is_some());
         let mut pairs = Vec::new();
         let mut globs = Vec::new();
-        flatten_use(&u.tree, &mut Vec::new(), &mut pairs, &mut globs);
+        flatten_use(&u.tree, &mut prefix, &mut pairs, &mut globs);
         for (alias, p) in pairs {
             // A `use` inside a body is itself a reference to the imported item.
             self.record_segs(p.clone(), Ctx::Value);
@@ -1511,5 +1738,95 @@ mod tests {
             "src/lib.rs",
             "bar"
         ));
+    }
+}
+
+#[cfg(test)]
+mod workspace_dependency_tests {
+    use super::{EdgeKind, impacted};
+    use crate::import::import_repo;
+
+    #[test]
+    fn workspace_dependency_edges_follow_cargo_names_and_renames() {
+        let root = std::env::temp_dir().join(format!(
+            "sace-rs-workspace-dependencies-{}",
+            std::process::id()
+        ));
+        for (path, source) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"util\", \"types\", \"client\", \"unrelated\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "util/Cargo.toml",
+                "[package]\nname = \"math-kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("util/src/lib.rs", "pub fn add() {}\n"),
+            (
+                "types/Cargo.toml",
+                "[package]\nname = \"data-kit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"actual_types\"\npath = \"code/entry.rs\"\n",
+            ),
+            ("types/code/entry.rs", "pub mod api;\n"),
+            (
+                "types/code/api.rs",
+                "pub struct Record;\npub fn read() {}\n",
+            ),
+            (
+                "client/Cargo.toml",
+                "[package]\nname = \"client\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmath-kit = { path = \"../util\" }\nrecord-api = { package = \"data-kit\", path = \"../types\" }\n",
+            ),
+            (
+                "client/src/lib.rs",
+                "extern crate record_api as local_types;\nuse ::record_api::api::Record;\n\npub fn consume(_: Record) {\n    math_kit::add();\n    local_types::api::read();\n}\n",
+            ),
+            (
+                "unrelated/Cargo.toml",
+                "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "unrelated/src/lib.rs",
+                "pub fn missing_dependency() { math_kit::add(); }\n",
+            ),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let snapshot = import_repo(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let find = |name| {
+            snapshot
+                .symbols
+                .values()
+                .find(|symbol| symbol.display_name == name)
+                .unwrap()
+        };
+        let caller = find("consume");
+        for (target, kind) in [
+            ("add", EdgeKind::Calls),
+            ("read", EdgeKind::Calls),
+            ("Record", EdgeKind::TypeRef),
+        ] {
+            let target = find(target);
+            assert!(
+                caller
+                    .refs
+                    .iter()
+                    .any(|edge| edge.to == target.symbol_id && edge.kind == kind),
+                "{caller:?} -> {target:?}"
+            );
+            assert!(impacted(&snapshot, &target.symbol_id).contains(&caller.symbol_id));
+        }
+        let record = find("Record");
+        assert!(
+            snapshot.containers[&caller.container_id]
+                .dep_order
+                .iter()
+                .any(|entry| entry.container_id == record.container_id)
+        );
+        assert!(
+            !impacted(&snapshot, &find("add").symbol_id)
+                .contains(&find("missing_dependency").symbol_id)
+        );
     }
 }

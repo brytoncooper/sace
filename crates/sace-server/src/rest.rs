@@ -169,6 +169,8 @@ pub struct RepoSummary {
     pub repo_id: String,
     pub db_path: String,
     pub repo_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_sync: Option<Value>,
 }
 
 /// `POST /v1/repos` body.
@@ -178,12 +180,17 @@ pub struct RegisterRepoRequest {
     pub repo_id: String,
     pub db_path: Option<PathBuf>,
     pub repo_root: Option<PathBuf>,
+    /// Optional interval (seconds) to pull origin/main after a clean Git import.
+    pub auto_sync_secs: Option<u64>,
     /// Adapter routes in the CLI `--adapter` syntax (`markdown=builtin`,
     /// `python=python3,-B,sace_adapter_py.py`, `go=["sace-go","--stdio"]`), parsed by
     /// [`crate::registry::parse_adapter_specs`] and persisted in `registry.json`. Empty = the
     /// server's default adapters.
     #[serde(default)]
     pub adapters: Vec<String>,
+    /// Whether to add `text=builtin:**` when no explicit text route is configured. Defaults
+    /// to true when omitted.
+    pub default_text_fallback: Option<bool>,
     /// Import `repo_root` as the root `main` commit before registering (fail closed: the repo is
     /// registered only once the import succeeded).
     #[serde(default)]
@@ -340,6 +347,19 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
         ))
     }
 
+    /// Export one PR or a stack from the registered Git checkout. Default: unsupported.
+    fn git_pr(
+        &self,
+        _repo_id: &str,
+        _request: &sace_git::pr::ExportPrRequest,
+    ) -> Result<sace_git::pr::ExportPrReport, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "PR export is not supported by this backend",
+        ))
+    }
+
     /// Live adapter promotion (`POST /v1/repos/{repo}/adapters`); RBAC and spec syntax were
     /// already checked. Default: unsupported.
     fn add_adapters(
@@ -460,6 +480,17 @@ pub struct SymbolQuery {
     pub tx_id: Option<String>,
 }
 
+/// Committed diff query for `GET /v1/repos/{repo}/diff`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffQuery {
+    commit: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    path_prefix: Option<String>,
+    max_bytes: Option<u64>,
+}
+
 /// `?path=...&symbol_id=...&context_lines=3` (`GET /v1/repos/{repo}/tx/{tx_id}/diff`)
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -506,7 +537,7 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, RestError> {
 }
 
 /// Authenticate, rate-limit, then check `min_role` and (when given) the repo ACL.
-fn authorize<B: RestBackend>(
+pub(crate) fn authorize<B: RestBackend>(
     backend: &B,
     headers: &HeaderMap,
     min_role: Role,
@@ -746,6 +777,19 @@ async fn register_repo<B: RestBackend>(
         return Err(RestError::forbidden(
             "stdio adapter commands run programs on the server host and require an admin token \
              granted on every repo (`*`); `<lang>=builtin` adapters need no such grant",
+        ));
+    }
+    if request
+        .auto_sync_secs
+        .is_some_and(|seconds| !(1..=86400).contains(&seconds))
+    {
+        return Err(RestError::bad_request(
+            "auto_sync_secs must be between 1 and 86400",
+        ));
+    }
+    if request.auto_sync_secs.is_some() && !(request.import || request.async_import) {
+        return Err(RestError::bad_request(
+            "auto_sync_secs requires a Git import",
         ));
     }
     if request.import || request.async_import {
@@ -1014,6 +1058,30 @@ async fn commit_info<B: RestBackend>(
     let claims = authorize(&backend, &headers, Role::Read, Some(&repo_id))?;
     let params = tool_params(vec![("commit_id", Some(Value::String(commit_id)))]);
     run_read_tool(backend, claims, repo_id, "commit_info", params).await
+}
+
+async fn diff<B: RestBackend>(
+    State(backend): State<B>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DiffQuery>, QueryRejection>,
+) -> RestResult {
+    let Path(repo_id) = path.map_err(|e| path_error(&e))?;
+    let claims = authorize(&backend, &headers, Role::Read, Some(&repo_id))?;
+    let Query(query) = query.map_err(|e| query_error(&e))?;
+    if query.commit.is_some() && (query.from.is_some() || query.to.is_some()) {
+        return Err(RestError::bad_request(
+            "commit cannot be combined with from or to",
+        ));
+    }
+    let params = json!({
+        "commit_id": query.commit,
+        "from": query.from,
+        "to": query.to,
+        "path_prefix": query.path_prefix,
+        "max_bytes": query.max_bytes,
+    });
+    run_read_tool(backend, claims, repo_id, "diff_refs", params).await
 }
 
 async fn symbol<B: RestBackend>(
@@ -1372,6 +1440,7 @@ pub fn router<B: RestBackend>() -> Router<B> {
         .route("/v1/repos/{repo}/callers/{symbol_id}", get(callers::<B>))
         .route("/v1/repos/{repo}/graph_health", get(graph_health::<B>))
         .route("/v1/repos/{repo}/unresolved", get(list_unresolved::<B>))
+        .route("/v1/repos/{repo}/diff", get(diff::<B>))
         .route("/v1/repos/{repo}/commits", get(commits::<B>))
         .route(
             "/v1/repos/{repo}/commits/{commit_id}",
@@ -1403,6 +1472,7 @@ pub fn router<B: RestBackend>() -> Router<B> {
         )
         .route("/v1/repos/{repo}/git/status", get(git::git_status::<B>))
         .route("/v1/repos/{repo}/git/pull", post(git::git_pull::<B>))
+        .route("/v1/repos/{repo}/git/pr", post(git::git_pr::<B>))
         .route("/v1/admin/reload", post(admin_reload::<B>))
 }
 
@@ -1430,14 +1500,15 @@ impl RestBackend for AppState {
     }
 
     fn register_repo(&self, request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
+        let adapters = crate::registry::registration_adapters(
+            crate::registry::parse_adapter_specs(&request.adapters)
+                .map_err(|e| registry_error(&e))?,
+            &self.registry.config().default_adapters,
+            request.default_text_fallback.unwrap_or(true),
+        );
         let entry = self
             .registry
-            .new_entry(
-                &request.repo_id,
-                request.repo_root.clone(),
-                crate::registry::parse_adapter_specs(&request.adapters)
-                    .map_err(|e| registry_error(&e))?,
-            )
+            .new_entry(&request.repo_id, request.repo_root.clone(), adapters)
             .map_err(|e| registry_error(&e))?;
         if let Some(db_path) = &request.db_path
             && *db_path != entry.db_path
@@ -1478,22 +1549,25 @@ impl RestBackend for AppState {
                 expected.display()
             )));
         }
-        let adapters = crate::registry::parse_adapter_specs(&request.adapters)
-            .map_err(|e| registry_error(&e))?;
-        if adapters.is_empty() {
-            return crate::repo_backend::import_repo_fail_closed(
-                &self.registry,
-                &request.repo_id,
-                repo_root,
-                agent_id,
-            )
-            .map_err(|e| registry_error(&e));
+        let adapters = crate::registry::registration_adapters(
+            crate::registry::parse_adapter_specs(&request.adapters)
+                .map_err(|e| registry_error(&e))?,
+            &self.registry.config().default_adapters,
+            request.default_text_fallback.unwrap_or(true),
+        );
+        if request.auto_sync_secs.is_some() && sace_git::clean_head_sha(repo_root).is_none() {
+            return Err(RestError::bad_request(
+                "auto_sync_secs requires a clean initial Git checkout",
+            ));
         }
-        // Explicit routes are persisted with the entry, which is registered only once the root
-        // commit landed (same fail-closed rollback as the default-adapter path).
+        let mut entry = self
+            .registry
+            .new_entry(&request.repo_id, Some(repo_root.into()), adapters)
+            .map_err(|e| registry_error(&e))?;
+        entry.auto_sync_secs = request.auto_sync_secs;
         crate::repo_backend::import_fail_closed_with(&self.registry, &request.repo_id, || {
             self.registry
-                .import_repo_with_adapters(&request.repo_id, repo_root, agent_id, adapters)
+                .import_configured_repo(entry, repo_root, agent_id)
         })
         .map_err(|e| registry_error(&e))
     }
@@ -1667,6 +1741,14 @@ impl RestBackend for AppState {
         git::pull_on_runtime(self, repo_id, claims, params)
     }
 
+    fn git_pr(
+        &self,
+        repo_id: &str,
+        request: &sace_git::pr::ExportPrRequest,
+    ) -> Result<sace_git::pr::ExportPrReport, RestError> {
+        git::export_pr_on_runtime(self, repo_id, request)
+    }
+
     fn add_adapters(
         &self,
         repo_id: &str,
@@ -1707,6 +1789,7 @@ const MAX_TOOL_WARNINGS: usize = 32;
 
 fn repo_summary(entry: RepoEntry) -> RepoSummary {
     RepoSummary {
+        auto_sync: crate::auto_sync::status(&entry),
         repo_id: entry.repo_id,
         db_path: entry.db_path.display().to_string(),
         repo_root: entry.repo_root.map(|p| p.display().to_string()),
@@ -1890,6 +1973,7 @@ mod tests {
                     return Err(RestError::conflict("repo already registered"));
                 }
                 let repo = RepoSummary {
+                    auto_sync: None,
                     repo_id: request.repo_id.clone(),
                     db_path: request.db_path.as_ref().map_or_else(
                         || format!("{}.sace.db", request.repo_id),
@@ -2039,6 +2123,7 @@ mod tests {
             s.rate_limited.insert("spammer".to_string());
             for id in ["alpha", "beta"] {
                 s.repos.push(RepoSummary {
+                    auto_sync: None,
                     repo_id: id.to_string(),
                     db_path: format!("/data/{id}.sace.db"),
                     repo_root: None,
@@ -3409,6 +3494,7 @@ mod import_route_tests {
             Self {
                 tokens: Arc::new(tokens),
                 repos: Arc::new(Mutex::new(vec![RepoSummary {
+                    auto_sync: None,
                     repo_id: "alpha".to_string(),
                     db_path: "/data/alpha.sace.db".to_string(),
                     repo_root: None,
@@ -3454,6 +3540,7 @@ mod import_route_tests {
                 return Err(RestError::conflict("repo already registered"));
             }
             let repo = RepoSummary {
+                auto_sync: None,
                 repo_id: request.repo_id.clone(),
                 db_path: format!("/data/{}.sace.db", request.repo_id),
                 repo_root: request.repo_root.as_ref().map(|p| p.display().to_string()),

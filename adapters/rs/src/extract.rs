@@ -234,7 +234,8 @@ pub fn collapse(s: &str) -> String {
 /// the first item, plus every later `extern crate`, which is hoisted), each group in file order. Each item's
 /// `order_rank` carries the number of slot imports before it, and the last item's the number
 /// after it (see [`crate::project::IMPORT_SLOT_SHIFT`]); a file whose imports all precede its
-/// items keeps the dense ranks `0..n`.
+/// items keeps the dense ranks `0..n`. In a run of `use` items, a blank-line gap is
+/// kept as leading whitespace on the following import.
 pub fn extract_file(src: &str) -> RawFile {
     let (base, shebang, file) = match parse_source(src) {
         Ok(v) => v,
@@ -275,11 +276,21 @@ pub fn extract_file(src: &str) -> RawFile {
     let mut pending: Vec<String> = Vec::new();
     let mut slots_before = 0u64;
     let mut rank = 0usize;
+    let mut prev_is_use = false;
     for item in &file.items {
         let (s, e) = span_range(item.span(), base);
         let a = attach_start(src, prev_end, s);
-        let text = src[a..e].to_string();
+        let is_use = matches!(item, Item::Use(_));
+        let gap = &src[prev_end..a];
+        let start =
+            if prev_is_use && is_use && gap.trim().is_empty() && gap.split('\n').nth(2).is_some() {
+                prev_end
+            } else {
+                a
+            };
+        let text = src[start..e].to_string();
         prev_end = e;
+        prev_is_use = is_use;
         match item_info(item, rank) {
             None if out.items.is_empty() || !crate::project::slot_eligible(&text) => {
                 header.push(text);

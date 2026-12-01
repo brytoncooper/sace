@@ -157,6 +157,15 @@ fn init_repo(tag: &str) -> PathBuf {
     repo
 }
 
+fn commit_crlf_fixture(repo: &Path, path: &str, text: &str) {
+    // Keep real CRLF bytes in the Git blob, even on Linux and macOS.
+    git(repo, &["config", "core.autocrlf", "false"]);
+    write(repo, ".gitattributes", &format!("{path} -text\n"));
+    write(repo, path, &text.replace('\n', "\r\n"));
+    git(repo, &["add", ".gitattributes", path]);
+    git(repo, &["commit", "-q", "-m", "Store CRLF fixture"]);
+}
+
 fn open_store(tag: &str) -> SqliteStore {
     let dir = fresh_dir(&format!("{tag}_db"));
     SqliteStore::open(dir.join("sace.db"), 8).expect("open sqlite store")
@@ -208,6 +217,7 @@ fn live_body_hashes(snap: &Snapshot) -> BTreeMap<SymbolId, String> {
 #[test]
 fn surgical_export_git_touches_only_the_modified_file() {
     let repo = init_repo("surgical");
+    commit_crlf_fixture(&repo, "src/billing/tax.ts", TAX_TS);
     let adapter = spawn_tsgo(&repo);
     let mut store = open_store("surgical");
     let base_snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
@@ -274,7 +284,9 @@ fn surgical_export_git_touches_only_the_modified_file() {
     let tax = fs::read_to_string(repo.join("src/billing/tax.ts")).unwrap();
     assert_eq!(
         tax,
-        TAX_TS.replace("Math.round(amount * rate)", "Math.ceil(amount * rate)")
+        TAX_TS
+            .replace("Math.round(amount * rate)", "Math.ceil(amount * rate)")
+            .replace('\n', "\r\n")
     );
     assert!(tax.contains(" * Tax helpers — keep this banner comment exactly as written."));
     assert!(tax.contains("// round half up, per finance team"));
@@ -505,6 +517,7 @@ fn checkout_with_receipt() -> String {
 #[test]
 fn slice_pr_splits_feature_into_two_stacked_typechecking_slices() {
     let repo = init_repo("slice");
+    commit_crlf_fixture(&repo, "src/checkout.ts", CHECKOUT_TS);
     let adapter = spawn_tsgo(&repo);
     let mut store = open_store("slice");
     let base_snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
@@ -514,7 +527,11 @@ fn slice_pr_splits_feature_into_two_stacked_typechecking_slices() {
     git(&repo, &["checkout", "-q", "-b", "feature"]);
     write(&repo, "src/shared/receipt.ts", RECEIPT_TS);
     write(&repo, "src/shared/format.ts", FORMAT_TS);
-    write(&repo, "src/checkout.ts", &checkout_with_receipt());
+    write(
+        &repo,
+        "src/checkout.ts",
+        &checkout_with_receipt().replace('\n', "\r\n"),
+    );
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "feature: receipts"]);
     git(&repo, &["checkout", "-q", "main"]);
@@ -617,6 +634,10 @@ fn slice_pr_splits_feature_into_two_stacked_typechecking_slices() {
     assert_eq!(m[0]["spliced"], json!([]));
     assert_eq!(m[1]["spliced"], json!(["src/checkout.ts"]));
     assert_eq!(m[1]["full_projection"], json!([]));
+    assert_eq!(
+        git(&repo, &["show", "stack/receipts/2:src/checkout.ts"]),
+        checkout_with_receipt().replace('\n', "\r\n")
+    );
     let b1 = git(&repo, &["rev-parse", "stack/receipts/1"])
         .trim()
         .to_string();

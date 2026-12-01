@@ -467,6 +467,8 @@ pub enum CommitOutcome {
     },
     /// The tx is invalid (on its base or after an auto-rebase onto `HEAD`).
     Rejected(CommitError),
+    /// A one-shot edit's client observations changed before the commit's writer boundary.
+    ReadConflict(sace_mcp::apply_edits::ApplyConflict),
     /// The base snapshot of a FULL-snapshot store exceeds [`RepoCommitter::with_max_symbols`]:
     /// nothing was validated or written; commit through the engine instead. Never returned by a
     /// delta store (`SqliteStore`), whose two-phase commit is `O(k)`.
@@ -489,6 +491,7 @@ enum Checked {
 
 /// Phase 2 outcome of either store kind ([`Phase2Outcome`] / [`Phase2DeltaOutcome`]).
 enum Landing {
+    ReadConflict(sace_mcp::apply_edits::ApplyConflict),
     Landed {
         commit: Commit,
         fast_forward: bool,
@@ -646,7 +649,7 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        self.two_phase_commit_mode(tx, meta, false).await
+        self.two_phase_commit_mode(tx, meta, false, None).await
     }
 
     /// [`Self::two_phase_commit`] for a caller already on a blocking thread (the MCP backend
@@ -661,7 +664,19 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true))
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, None))
+    }
+
+    /// Check MCP observations under the existing Phase 2 writer lock, then let `CommitEngine`'s
+    /// MVCC guards, revalidation and CAS decide whether the staged writes can land.
+    pub(crate) fn two_phase_commit_guarded(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        tx: &TxHandle,
+        meta: &CommitMeta,
+        reads: &sace_mcp::apply_edits::ApplyReadSet,
+    ) -> Result<CommitOutcome, CompilerPoolError> {
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, Some(reads)))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -736,6 +751,7 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
         inline: bool,
+        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
     ) -> Result<CommitOutcome, CompilerPoolError> {
         if tx.staged_len() == 0 && tx.order_touched.is_empty() {
             return Ok(CommitOutcome::Rejected(CommitError::EmptyTransaction(
@@ -788,7 +804,7 @@ impl RepoCommitter {
             };
             // Phase 1: pooled worker, NO store lock (and, optimistically, no commit lock) held.
             let mut lease = self.pool.acquire().await?;
-            let ready = if let Some(p) = &prepared {
+            let reanalyzed = if let Some(p) = &prepared {
                 Arc::clone(p)
             } else {
                 let (b, t) = (Arc::clone(&base), tx.clone());
@@ -802,7 +818,7 @@ impl RepoCommitter {
             };
             let checked = match &check {
                 CheckTarget::Full(snapshot) => {
-                    let (c, t) = (Arc::clone(snapshot), Arc::clone(&ready));
+                    let (c, t) = (Arc::clone(snapshot), Arc::clone(&reanalyzed));
                     lease
                         .run_mode(inline, move |a| {
                             CommitEngine::phase1_check_full(
@@ -823,11 +839,11 @@ impl RepoCommitter {
                         load_check_slice_delta(
                             s,
                             self.guard_adapter.as_ref(),
-                            &ready,
+                            &reanalyzed,
                             check_snap_id,
                         )
                     })??;
-                    let t = Arc::clone(&ready);
+                    let t = Arc::clone(&reanalyzed);
                     lease
                         .run_mode(inline, move |a| phase1_check_delta_on_slice(a, &t, slice))
                         .await?
@@ -853,7 +869,14 @@ impl RepoCommitter {
                     Some(guard) => guard,
                     None => self.commit_lock.lock().await,
                 };
-                let landed = self.with_store(|s| self.phase2(s, &ready, &base, &checked, meta))?;
+                let landed = self.with_store(|store| {
+                    if let Some(reads) = reads
+                        && let Some(conflict) = reads.conflict(store, &reanalyzed)?
+                    {
+                        return Ok(Landing::ReadConflict(conflict));
+                    }
+                    self.phase2(store, &reanalyzed, &base, &checked, meta)
+                })?;
                 match &landed {
                     Err(CommitError::Store(e))
                         if transient < MAX_TRANSIENT_STORE_RETRIES
@@ -872,6 +895,9 @@ impl RepoCommitter {
                 }
             };
             match landed {
+                Ok(Landing::ReadConflict(conflict)) => {
+                    return Ok(CommitOutcome::ReadConflict(conflict));
+                }
                 Ok(Landing::Landed {
                     commit,
                     fast_forward,
