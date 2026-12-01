@@ -216,6 +216,14 @@ fn glob_match_edge_cases() {
     assert!(glob_match("a/**/b", "a/b"));
     assert!(glob_match("a/**/b", "a/x/y/b"));
     assert!(!glob_match("a/**/b", "a/xb"));
+    // A `*` right after `**/` is the next segment's wildcard, not part of the globstar.
+    assert!(glob_match("**/*.ps1", "scripts/deploy.ps1"));
+    assert!(glob_match("**/*.ps1", "deploy.ps1"));
+    assert!(glob_match(
+        "frontend/**/*.test.ts",
+        "frontend/libs/ui/a.test.ts"
+    ));
+    assert!(!glob_match("**/*.ps1", "scripts/deploy.psm1"));
     assert!(glob_match("a*b*c", "aXXbYYc"));
     assert!(!glob_match("a*b*c", "aXXbYY"));
     assert!(glob_match("", ""));

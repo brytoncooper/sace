@@ -1,0 +1,271 @@
+//! `sace.toml` (#142) over an in-process `McpServer` with the built-in config + text adapters:
+//! the `commit` tool refuses a commit that leaves a path in it dangling or the file invalid
+//! (naming the key, tx kept open), accepts the same commit once `sace.toml` is fixed in the tx,
+//! changes nothing for a repo without one, and `run_tests(suite)` / `find_impacted_tests` use its
+//! test map with machine values from `local.toml`.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test-crate helpers (not only #[test] fns) abort on setup failure by design; \
+              clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
+)]
+
+use sace_adapter_config::ConfigAdapter;
+use sace_adapter_text::TextAdapter;
+use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter};
+use sace_mcp::{McpServer, ToolRequest};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(windows)]
+const SUITE_COMMAND: &str = r#"["cmd", "/C", "echo %SUITE_MARK% %LOCAL_MARK% & cd"]"#;
+#[cfg(not(windows))]
+const SUITE_COMMAND: &str = r#"["sh", "-c", "echo $SUITE_MARK $LOCAL_MARK; pwd"]"#;
+
+fn sace_toml() -> String {
+    format!(
+        "[[adapters]]\nlang = \"text\"\nroot = \"frontend\"\n\n\
+         [tests.web]\ncommand = {SUITE_COMMAND}\ncwd = \"frontend\"\nmatch = [\"frontend/**/*.txt\"]\n\
+         env = {{ SUITE_MARK = \"from-sace-toml\" }}\nrequires_local = [\"LOCAL_MARK\"]\n"
+    )
+}
+
+fn scratch(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "sace-repo-config-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (rel, text) in files {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn router() -> RouterAdapter {
+    RouterAdapter::new()
+        .with("config", Box::new(ConfigAdapter::new()))
+        .with_fallback("text", Box::new(TextAdapter::new()))
+}
+
+struct Harness {
+    server: McpServer,
+    store: MemoryStore,
+    adapter: RouterAdapter,
+}
+
+impl Harness {
+    fn import(root: &Path) -> Self {
+        let adapter = router();
+        let snap = adapter.import_repo(&root.to_string_lossy()).unwrap();
+        Self {
+            server: McpServer::new(3, 64).with_repo_root(root),
+            store: MemoryStore::init_with_root(snap, "main").0,
+            adapter,
+        }
+    }
+
+    fn tool(&mut self, tool: &str, params: Value) -> (bool, Value) {
+        let resp = self.server.handle(
+            &mut self.store,
+            &self.adapter,
+            &ToolRequest {
+                session_id: "agent".into(),
+                tool: tool.into(),
+                params,
+            },
+        );
+        (resp.ok, resp.result)
+    }
+
+    fn ok(&mut self, tool: &str, params: Value) -> Value {
+        let (ok, result) = self.tool(tool, params);
+        assert!(ok, "{tool} failed: {result}");
+        result
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap()
+    }
+
+    fn head_snapshot(&self) -> sace_model::Snapshot {
+        let head = self.store.get_ref("main").unwrap();
+        let commit = self.store.get_commit(&head).unwrap();
+        self.store.get_snapshot(&commit.snapshot_id).unwrap()
+    }
+
+    fn container_id(&self, path: &str) -> String {
+        self.head_snapshot()
+            .containers
+            .values()
+            .find(|c| c.path_meta == path)
+            .unwrap_or_else(|| panic!("no container at {path}"))
+            .container_id
+            .clone()
+    }
+
+    /// The `sace.toml` symbol whose body holds `needle`.
+    fn config_symbol(&self, needle: &str) -> (String, String) {
+        let cid = self.container_id("sace.toml");
+        self.head_snapshot()
+            .symbols
+            .values()
+            .find(|sv| sv.alive && sv.container_id == cid && sv.body.contains(needle))
+            .map_or_else(
+                || panic!("no sace.toml symbol holding {needle}"),
+                |sv| (sv.symbol_id.clone(), sv.body.clone()),
+            )
+    }
+}
+
+fn repo_with_config() -> PathBuf {
+    scratch(
+        "with",
+        &[
+            ("sace.toml", &sace_toml()),
+            ("frontend/a.txt", "hello\n"),
+            ("notes.txt", "notes\n"),
+        ],
+    )
+}
+
+#[test]
+fn deleting_the_directory_sace_toml_names_is_refused_naming_the_key_until_the_config_follows() {
+    let root = repo_with_config();
+    let mut h = Harness::import(&root);
+    let head = h.store.get_ref("main").unwrap();
+    let tx = h.begin();
+    let cid = h.container_id("frontend/a.txt");
+    h.ok(
+        "delete_container",
+        json!({ "tx_id": tx, "container_id": cid, "cascade_symbols": true }),
+    );
+    let (ok, result) = h.tool("commit", json!({ "tx_id": tx }));
+    assert!(
+        !ok,
+        "a commit leaving sace.toml stale must be refused: {result}"
+    );
+    let text = result.to_string();
+    assert!(text.contains("adapters[0].root"), "{text}");
+    assert!(text.contains("tests.web.cwd"), "{text}");
+    assert_eq!(result["tx_alive"], json!(true), "{result}");
+    assert_eq!(h.store.get_ref("main").unwrap(), head, "HEAD must not move");
+
+    // Fix sace.toml in the SAME tx: drop the adapter root and the suite's cwd.
+    let (adapter_sym, adapter_body) = h.config_symbol("[[adapters]]");
+    h.ok(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": adapter_sym,
+                "body": adapter_body.replace("root = \"frontend\"\n", "") }),
+    );
+    let (suite_sym, suite_body) = h.config_symbol("[tests.web]");
+    h.ok(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": suite_sym,
+                "body": suite_body.replace("cwd = \"frontend\"\n", "") }),
+    );
+    h.ok("commit", json!({ "tx_id": tx }));
+    assert_ne!(h.store.get_ref("main").unwrap(), head);
+}
+
+#[test]
+fn an_edit_that_makes_sace_toml_invalid_is_refused_naming_the_key() {
+    let root = repo_with_config();
+    let mut h = Harness::import(&root);
+    let tx = h.begin();
+    let (sym, body) = h.config_symbol("[tests.web]");
+    h.ok(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": sym, "body": format!("{body}cmd = \"oops\"\n") }),
+    );
+    let (ok, result) = h.tool("commit", json!({ "tx_id": tx }));
+    assert!(!ok, "{result}");
+    assert!(result.to_string().contains("tests.web.cmd"), "{result}");
+    assert!(
+        result["config_issues"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["key"] == "tests.web.cmd")),
+        "{result}"
+    );
+}
+
+#[test]
+fn unrelated_commits_are_not_charged_and_a_repo_without_sace_toml_commits_as_before() {
+    let root = repo_with_config();
+    let mut h = Harness::import(&root);
+    let tx = h.begin();
+    let cid = h.container_id("notes.txt");
+    h.ok(
+        "delete_container",
+        json!({ "tx_id": tx, "container_id": cid, "cascade_symbols": true }),
+    );
+    h.ok("commit", json!({ "tx_id": tx }));
+
+    let bare = scratch(
+        "without",
+        &[("frontend/a.txt", "hello\n"), ("notes.txt", "notes\n")],
+    );
+    let mut h = Harness::import(&bare);
+    let tx = h.begin();
+    let cid = h.container_id("frontend/a.txt");
+    h.ok(
+        "delete_container",
+        json!({ "tx_id": tx, "container_id": cid, "cascade_symbols": true }),
+    );
+    h.ok("commit", json!({ "tx_id": tx }));
+}
+
+#[test]
+fn run_tests_suite_runs_the_configured_command_in_its_cwd_with_committed_and_local_values() {
+    let root = repo_with_config();
+    let local_dir = scratch(
+        "local",
+        &[("repo.local.toml", "[env]\nLOCAL_MARK = \"from-local\"\n")],
+    );
+    let mut h = Harness::import(&root);
+
+    let (ok, result) = h.tool("run_tests", json!({ "suite": "web" }));
+    assert!(!ok, "a missing local value must refuse the run: {result}");
+    assert!(result.to_string().contains("LOCAL_MARK"), "{result}");
+
+    h.server
+        .set_local_config_path(local_dir.join("repo.local.toml"));
+    let report = h.ok("run_tests", json!({ "suite": "web" }));
+    let stdout = report["stdout"].as_str().unwrap();
+    assert!(report["passed"].as_bool().unwrap(), "{report}");
+    assert!(stdout.contains("from-sace-toml from-local"), "{stdout}");
+    assert!(
+        stdout.trim_end().ends_with("frontend"),
+        "the suite runs in its cwd: {stdout}"
+    );
+
+    let (ok, result) = h.tool("run_tests", json!({ "suite": "web", "command": "git" }));
+    assert!(!ok && result.to_string().contains("not both"), "{result}");
+    let (ok, result) = h.tool("run_tests", json!({ "suite": "nope" }));
+    assert!(!ok && result.to_string().contains("known: web"), "{result}");
+}
+
+#[test]
+fn find_impacted_tests_groups_impacted_files_by_suite() {
+    let root = repo_with_config();
+    let mut h = Harness::import(&root);
+    let a = h
+        .head_snapshot()
+        .symbols
+        .values()
+        .find(|sv| sv.alive && sv.container_id == h.container_id("frontend/a.txt"))
+        .unwrap()
+        .symbol_id
+        .clone();
+    let plan = h.ok("find_impacted_tests", json!({ "symbol_ids": [a] }));
+    // Text files hold no tests, so the suites are present but empty: the map itself is wired.
+    assert_eq!(plan["suites"]["web"]["tests"], json!([]), "{plan}");
+    assert!(plan["suites"]["web"]["command"].is_array(), "{plan}");
+}

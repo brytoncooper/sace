@@ -10,9 +10,11 @@
 //! | `git`      | `origin-main` exists, `main` contains it, and it matches the Git remote's head |
 //! | `repo_root`| the host checkout is clean and at the last pulled commit (what `run_tests` sees)|
 //! | `adapters` | every stdio adapter is pinned (#139), its bundle is intact and it starts       |
+//! | `repo_config` | `main`'s `sace.toml` (#142) and the repo's `local.toml` are valid, no path is |
+//! |            | stale, and every `requires_local` value and `sandbox.reuse` dir is present      |
 //! | `run_tests`| a trivial command runs in the `run_tests` sandbox                              |
 //!
-//! `repo_root` and `adapters` read the server's `--data-dir` (the doctor runs on the server
+//! `repo_root`, `adapters` and `repo_config` read the server's `--data-dir` (the doctor runs on the server
 //! host); without it they are skipped. The token role is read from `tools/list` with the `full`
 //! profile, which lists exactly the tools the caller's role may call.
 
@@ -227,6 +229,12 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
             .hint("pass the data dir the server runs with (`serve --data-dir`)"),
         Some(Ok(entry)) => check_adapters(entry),
     });
+    checks.push(match (&entry, cfg.data_dir.as_deref()) {
+        (Some(Ok(entry)), Some(data_dir)) => check_repo_config(data_dir, entry),
+        (Some(Err(e)), _) => Check::fail("repo_config", e.clone())
+            .hint("pass the data dir the server runs with (`serve --data-dir`)"),
+        _ => Check::skip("repo_config", "needs --data-dir <server data dir>"),
+    });
     // Keep the documented order: run_tests last.
     if let Some(pos) = checks.iter().position(|c| c.name == "run_tests") {
         let run_tests = checks.remove(pos);
@@ -291,7 +299,7 @@ async fn fetch_git_status(http: &ProxyConfig, cfg: &DoctorConfig) -> Result<Valu
     let request = crate::git_client::GitStatusRequest {
         repo: cfg.repo.clone(),
         target_ref: cfg.target_ref.clone(),
-        tracking_ref: cfg.tracking_ref.clone(),
+        tracking_ref: Some(cfg.tracking_ref.clone()),
     };
     match tokio::time::timeout(
         cfg.step_timeout,
@@ -544,6 +552,56 @@ fn local_entry(data_dir: &Path, repo: &str) -> Result<RepoEntry, String> {
             data_dir.display()
         )
     })
+}
+
+/// The `repo_config` check (#142): `main`'s `sace.toml` read from the repo DB (never from the
+/// checkout) plus `{data_dir}/{repo}.local.toml`.
+fn check_repo_config(data_dir: &Path, entry: &RepoEntry) -> Check {
+    let store = match sace_store_sqlite::SqliteStore::open(&entry.db_path, 64) {
+        Ok(store) => store,
+        Err(e) => return Check::fail("repo_config", format!("cannot open the repo DB: {e}")),
+    };
+    let (text, paths) = match crate::repo_layout::snapshot_config_text(&store, "main") {
+        Ok(found) => found,
+        Err(e) => return Check::fail("repo_config", format!("cannot read sace.toml: {e}")),
+    };
+    let local = match crate::repo_layout::read_local_text(data_dir, &entry.repo_id) {
+        Ok(local) => local,
+        Err(e) => return Check::fail("repo_config", e),
+    };
+    let report = crate::repo_layout::ConfigReport::build(
+        text.as_deref(),
+        Some(&paths),
+        local.as_deref(),
+        &entry.adapters,
+        entry.repo_root.as_deref(),
+        &|var| std::env::var(var).ok(),
+    );
+    evaluate_repo_config(&report)
+}
+
+/// The `repo_config` check from a [`crate::repo_layout::ConfigReport`].
+pub fn evaluate_repo_config(report: &crate::repo_layout::ConfigReport) -> Check {
+    if !report.ok() {
+        return Check::fail("repo_config", report.errors.join("; ")).hint(
+            "fix sace.toml in a SACE transaction (the commit check names each key) and              local.toml in the data dir; `sace-server repo config check <file>` validates a draft",
+        );
+    }
+    if !report.warnings.is_empty() {
+        return Check::warn("repo_config", report.warnings.join("; "));
+    }
+    match &report.config {
+        None if report.local.is_none() => Check::ok("repo_config", "no sace.toml (auto-detection)"),
+        None => Check::ok("repo_config", "no sace.toml; local.toml is valid"),
+        Some(config) => Check::ok(
+            "repo_config",
+            format!(
+                "sace.toml is valid: {} adapter layout(s), {} test suite(s)",
+                config.adapters.len(),
+                config.tests.len()
+            ),
+        ),
+    }
 }
 
 fn check_adapters(entry: &RepoEntry) -> Check {

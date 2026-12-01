@@ -25,6 +25,11 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+
+/// `(language, repo-relative path) -> may that language import the path?` (see
+/// [`RouterAdapter::set_path_filter`]).
+pub type PathFilter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// Default file-extension → language table used by `import_files` / `language_for_path`
 /// (only languages that have a registered adapter are ever used).
@@ -83,6 +88,7 @@ pub struct RouterAdapter {
     fallback: Option<String>,
     reserved: BTreeSet<String>,
     label: String,
+    path_filter: Option<PathFilter>,
 }
 
 impl fmt::Debug for RouterAdapter {
@@ -97,6 +103,7 @@ impl fmt::Debug for RouterAdapter {
             .field("extensions", &self.extensions)
             .field("fallback", &self.fallback)
             .field("reserved", &self.reserved)
+            .field("path_filter", &self.path_filter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -118,7 +125,54 @@ impl RouterAdapter {
             fallback: None,
             reserved: BTreeSet::new(),
             label: "polyglot".into(),
+            path_filter: None,
         }
+    }
+
+    /// Restrict which paths each language imports: a path `filter(language, path)` refuses is
+    /// routed to no adapter (so it is never imported and a new container there fails closed),
+    /// and `import_repo` drops the containers a child imported there, with their symbols and
+    /// every edge into them. The repo layout config (`sace.toml` excludes / includes, #142)
+    /// supplies it; without one, routing is unchanged.
+    pub fn set_path_filter(&mut self, filter: PathFilter) {
+        self.path_filter = Some(filter);
+    }
+
+    fn admits(&self, language: &str, path: &str) -> bool {
+        self.path_filter
+            .as_ref()
+            .is_none_or(|filter| filter(language, path))
+    }
+
+    /// `part` (imported by `language`) without the containers the path filter refuses.
+    fn scoped_part(&self, language: &str, mut part: Snapshot) -> Snapshot {
+        if self.path_filter.is_none() {
+            return part;
+        }
+        part.containers
+            .retain(|_, c| self.admits(language, &c.path_meta));
+        let kept = &part.containers;
+        let dropped: BTreeSet<String> = part
+            .symbols
+            .iter()
+            .filter(|(_, sv)| !kept.contains_key(&sv.container_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if dropped.is_empty() {
+            return part;
+        }
+        part.symbols.retain(|id, _| !dropped.contains(id));
+        for sv in part.symbols.values_mut() {
+            sv.refs.retain(|e| !dropped.contains(&e.to));
+        }
+        for c in part.containers.values_mut() {
+            let before = c.members.len();
+            c.members.retain(|m| !dropped.contains(m));
+            if c.members.len() != before {
+                c.rehash();
+            }
+        }
+        part
     }
 
     /// Register `adapter` as the handler of `language` (the name symbols / containers carry),
@@ -212,6 +266,11 @@ impl RouterAdapter {
     }
 
     fn language_of_path(&self, path: &str) -> Option<&str> {
+        self.language_of_path_unscoped(path)
+            .filter(|lang| self.admits(lang, path))
+    }
+
+    fn language_of_path_unscoped(&self, path: &str) -> Option<&str> {
         let file = path.rsplit('/').next().unwrap_or(path);
         if file.ends_with(".blade.php") {
             if self.routes.contains_key("html") {
@@ -685,7 +744,7 @@ impl LanguageAdapter for RouterAdapter {
                 .adapter
                 .import_repo(repo_root)
                 .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
-            parts.push((lang.clone(), part));
+            parts.push((lang.clone(), self.scoped_part(lang, part)));
         }
         if let Some((lang, r)) = fallback.and_then(|f| self.routes.get_key_value(f)) {
             let claimed: BTreeSet<String> = parts
@@ -696,7 +755,10 @@ impl LanguageAdapter for RouterAdapter {
                 .adapter
                 .import_repo(repo_root)
                 .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
-            parts.push((lang.clone(), self.fallback_part(part, &claimed)));
+            parts.push((
+                lang.clone(),
+                self.scoped_part(lang, self.fallback_part(part, &claimed)),
+            ));
         }
         Self::merge_language_snapshots(parts)
     }
@@ -1416,5 +1478,73 @@ mod tests {
                 ("src/lib.rs", "rust"),
             ])
         );
+    }
+
+    #[test]
+    fn path_filter_drops_refused_containers_their_symbols_and_edges_into_them() {
+        let mut router = RouterAdapter::new()
+            .with(
+                "rust",
+                Box::new(Greedy {
+                    lang: "rust",
+                    exts: &["rs"],
+                    paths: &["src/lib.rs", "vendor/dep.rs"],
+                }),
+            )
+            .with_fallback(
+                "text",
+                Box::new(Greedy {
+                    lang: "text",
+                    exts: &["txt"],
+                    paths: &["notes.txt", "vendor/notes.txt"],
+                }),
+            );
+        let unscoped = router.import_repo("/repo").unwrap();
+        assert_eq!(unscoped.containers.len(), 4);
+        router.set_path_filter(Arc::new(|_lang: &str, path: &str| {
+            !path.starts_with("vendor/")
+        }));
+        let snap = router.import_repo("/repo").unwrap();
+        let paths: BTreeSet<&str> = snap
+            .containers
+            .values()
+            .map(|c| c.path_meta.as_str())
+            .collect();
+        assert_eq!(paths, BTreeSet::from(["notes.txt", "src/lib.rs"]));
+        assert_eq!(snap.symbols.len(), 2);
+        // A refused path routes nowhere: never re-imported, no container can be created there.
+        assert_eq!(router.language_for_path("vendor/dep.rs"), None);
+        assert_eq!(
+            router.language_for_path("src/main.rs").as_deref(),
+            Some("rust")
+        );
+        let files = router
+            .import_files("/repo", &["vendor/dep.rs".into(), "src/lib.rs".into()])
+            .unwrap();
+        assert_eq!(files.containers.len(), 1);
+    }
+
+    #[test]
+    fn scoped_part_removes_edges_to_dropped_symbols() {
+        let mut router = RouterAdapter::new();
+        router.set_path_filter(Arc::new(|_: &str, path: &str| path != "b.rs"));
+        let mut part = Greedy {
+            lang: "rust",
+            exts: &[],
+            paths: &[],
+        }
+        .snapshot(&["a.rs", "b.rs"]);
+        let target = "sym_rust_b.rs".to_string();
+        for sv in part.symbols.values_mut() {
+            if sv.symbol_id != target {
+                sv.refs.insert(DependencyEdge {
+                    to: target.clone(),
+                    kind: EdgeKind::Calls,
+                });
+            }
+        }
+        let scoped = router.scoped_part("rust", part);
+        assert_eq!(scoped.symbols.len(), 1);
+        assert!(scoped.symbols.values().all(|sv| sv.refs.is_empty()));
     }
 }

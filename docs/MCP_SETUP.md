@@ -27,6 +27,8 @@ cp adapters/rs/target/release/sace-adapter-rs ~/.sace/bin/
   --import --agent setup
 ```
 
+A repo whose layout auto-detection gets wrong (a TypeScript workspace in a subdirectory, PowerShell scripts, per-suite test commands) can commit a sparse `sace.toml`; register the built-in `config` adapter so it is imported and checked on every commit. See [Repo facts: `sace.toml`](./REPO_CONFIG.md).
+
 Already running `sace-server`? Onboard further repositories over HTTPS instead, with no CLI access and no restart: see [§4 Onboard Repositories Dynamically over HTTPS](#4-onboard-repositories-dynamically-over-https).
 
 ### Pinned adapter bundles
@@ -300,15 +302,16 @@ sace doctor --runtime: `myrepo` is healthy
 | `git` | `origin-main` exists, `main` contains it, and it matches the remote's `HEAD` (`git ls-remote` in `repo_root`) | `main` lost `origin-main` (a pull did not merge), or a Git checkout was never pulled (a remote that moved, or no remote / an unreachable one, is a `warn`) |
 | `repo_root` | the host checkout is at the last pulled Git commit (what `run_tests` scaffolds from) | it is elsewhere or missing (tracked host edits are a `warn`) |
 | `adapters` | every adapter starts and answers its probe; stdio adapters are pinned ([§1](#pinned-adapter-bundles)) | a pinned bundle is missing or edited, or an adapter does not start (`unpinned` / `source-changed` are a `warn`) |
+| `repo_config` | `main`'s `sace.toml` and the repo's `local.toml` are valid and no path in them is stale ([repo facts](./REPO_CONFIG.md)); no `sace.toml` is `ok` | either file is invalid or names a missing path (a missing `requires_local` value or `sandbox.reuse` directory, or an `[[adapters]]` language with no registered adapter, is a `warn`) |
 | `run_tests` | `--test-command` (default `git --version`; add args with `--test-arg`) passes in the `run_tests` sandbox on `--target-ref` | it fails or times out (skipped for a read token or with `--no-run-tests`) |
 
-`repo_root` and `adapters` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000). The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
+`repo_root`, `adapters` and `repo_config` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000). The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
 
 **Exit code:** `0` when no check is `FAIL` (`warn` and `skip` pass), `1` otherwise, including bad arguments.
 
 **`--json`** prints `{ "ok": bool, "repo": "<id>", "checks": [{ "name", "status": "ok"|"warn"|"fail"|"skip", "detail", "hint"? }] }` in the order above. For agent instructions: *"Run `sace-server doctor --runtime --json ...` first; if it exits non-zero, report the `fail` checks with their `hint` and stop."*
 
-Setup-time detection (`sace doctor` without `--runtime`: toolchains, adapter discovery, `sace.toml`) is tracked in #38 and #142.
+Setup-time detection (`sace doctor` without `--runtime`: toolchains, adapter discovery, writing a `sace.toml` draft) is tracked in #38.
 
 ## Run parallel agents in one workspace
 

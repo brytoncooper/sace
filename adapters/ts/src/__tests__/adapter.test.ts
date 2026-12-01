@@ -923,6 +923,40 @@ test("tsconfig `paths` resolve from the config that sets them when the TypeScrip
   assert.ok(msgs.some((m) => m.includes("toUpperCase")), JSON.stringify(msgs));
 });
 
+test("SACE_ADAPTER_ROOT (sace.toml [[adapters]] root) picks the subdirectory workspace over an unrelated tsconfig at the repo root (tsgo)", () => {
+  // Walk-up discovery stops at the repo root's own tsconfig (here one for scripts), so the frontend's
+  // `paths` alias is never seen; the configured root names the workspace instead.
+  const root = scratch("layout-root");
+  fs.mkdirSync(path.join(root, ".git"));
+  writeTree(root, {
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true }, "include": ["scripts"] }\n`,
+    "scripts/tool.ts": "export const tool = 1;\n",
+    "frontend/tsconfig.base.json": `{
+  "compilerOptions": {
+    "strict": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "noEmit": true,
+    "paths": { "test-shim": ["./tools/test-shim.d.ts"] }
+  }
+}
+`,
+    "frontend/tools/test-shim.d.ts": "export declare const shimmed: number;\n",
+    "frontend/libs/a/tsconfig.json": `{ "extends": "../../tsconfig.base.json", "include": ["src"] }\n`,
+    "frontend/libs/a/src/use.ts": `import { shimmed } from "test-shim";\n\nexport function doubled(): number {\n  return shimmed * 2;\n}\n`,
+  });
+  const snap = importRepo(root);
+  const doubled = sym(snap, "doubled");
+  const guessed = validateScopedTsgo(snap, [doubled.symbol_id]).map((d) => d.message);
+  assert.ok(guessed.some((m) => m.includes("test-shim")), `walk-up must miss the alias: ${JSON.stringify(guessed)}`);
+  process.env["SACE_ADAPTER_ROOT"] = path.join(root, "frontend");
+  try {
+    assert.deepEqual(validateScopedTsgo(snap, [doubled.symbol_id]).map((d) => d.message), []);
+  } finally {
+    delete process.env["SACE_ADAPTER_ROOT"];
+  }
+});
+
 test("a package with its own node_modules still resolves hoisted @types from the workspace install (tsgo)", () => {
   // bun / pnpm layout: the workspace install holds the package and its hoisted `@types`; each workspace
   // package gets a small `node_modules` with only its direct deps (here the JS-only package itself).

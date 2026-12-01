@@ -18,6 +18,7 @@ pub mod proxy;
 pub mod registry;
 pub mod reload;
 pub mod remote_worker;
+pub mod repo_layout;
 pub mod rest;
 pub mod scheduler;
 

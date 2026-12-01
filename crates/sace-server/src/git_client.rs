@@ -31,19 +31,24 @@ const MAX_ERROR_BODY_CHARS: usize = 512;
 pub struct GitStatusRequest {
     pub repo: String,
     pub target_ref: String,
-    pub tracking_ref: String,
+    /// `None` leaves it to the server: the repo's `[bridges.git]` (#142), else `origin-main`.
+    pub tracking_ref: Option<String>,
 }
 
 impl GitStatusRequest {
     /// Origin-relative request target; the repo segment and every query value are
     /// percent-encoded.
     pub fn path(&self) -> String {
-        format!(
-            "/v1/repos/{}/git/status?target_ref={}&tracking_ref={}",
+        let mut path = format!(
+            "/v1/repos/{}/git/status?target_ref={}",
             encode_component(&self.repo),
             encode_component(&self.target_ref),
-            encode_component(&self.tracking_ref)
-        )
+        );
+        if let Some(tracking) = &self.tracking_ref {
+            path.push_str("&tracking_ref=");
+            path.push_str(&encode_component(tracking));
+        }
+        path
     }
 }
 
@@ -51,9 +56,11 @@ impl GitStatusRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPullRequest {
     pub repo: String,
-    pub remote: String,
-    pub branch: String,
-    pub tracking_ref: String,
+    /// `remote` / `branch` / `tracking_ref`: `None` leaves the field to the server, which applies
+    /// the repo's `[bridges.git]` (#142), else `origin` / `main` / `origin-main`.
+    pub remote: Option<String>,
+    pub branch: Option<String>,
+    pub tracking_ref: Option<String>,
     pub target_ref: String,
     /// Import this Git commit SHA instead of the fetched branch tip.
     pub from: Option<String>,
@@ -67,15 +74,19 @@ impl GitPullRequest {
         format!("/v1/repos/{}/git/pull", encode_component(&self.repo))
     }
 
-    /// JSON body: `remote`, `branch`, `tracking_ref`, `target_ref`, `fetch`, plus `from` when set.
+    /// JSON body: `target_ref`, `fetch`, plus `remote`, `branch`, `tracking_ref` and `from` when
+    /// set.
     pub fn body(&self) -> Value {
         let mut body = Map::new();
-        body.insert("remote".to_string(), Value::String(self.remote.clone()));
-        body.insert("branch".to_string(), Value::String(self.branch.clone()));
-        body.insert(
-            "tracking_ref".to_string(),
-            Value::String(self.tracking_ref.clone()),
-        );
+        for (key, value) in [
+            ("remote", &self.remote),
+            ("branch", &self.branch),
+            ("tracking_ref", &self.tracking_ref),
+        ] {
+            if let Some(value) = value {
+                body.insert(key.to_string(), Value::String(value.clone()));
+            }
+        }
         body.insert(
             "target_ref".to_string(),
             Value::String(self.target_ref.clone()),
@@ -253,9 +264,9 @@ mod tests {
     fn pull(from: Option<&str>, fetch: bool) -> GitPullRequest {
         GitPullRequest {
             repo: "my repo".to_string(),
-            remote: "origin".to_string(),
-            branch: "main".to_string(),
-            tracking_ref: "origin-main".to_string(),
+            remote: Some("origin".to_string()),
+            branch: Some("main".to_string()),
+            tracking_ref: Some("origin-main".to_string()),
             target_ref: "main".to_string(),
             from: from.map(ToString::to_string),
             fetch,
@@ -269,11 +280,19 @@ mod tests {
         let status = GitStatusRequest {
             repo: "sace".to_string(),
             target_ref: "main".to_string(),
-            tracking_ref: "origin/main&x".to_string(),
+            tracking_ref: Some("origin/main&x".to_string()),
         };
         assert_eq!(
             status.path(),
             "/v1/repos/sace/git/status?target_ref=main&tracking_ref=origin%2Fmain%26x"
+        );
+        let server_default = GitStatusRequest {
+            tracking_ref: None,
+            ..status
+        };
+        assert_eq!(
+            server_default.path(),
+            "/v1/repos/sace/git/status?target_ref=main"
         );
         assert_eq!(pull(None, true).path(), "/v1/repos/my%20repo/git/pull");
         assert_eq!(join_url("https://h:8443/", "/v1/x"), "https://h:8443/v1/x");
@@ -288,6 +307,16 @@ mod tests {
                    "target_ref": "main", "fetch": false})
         );
         assert_eq!(pull(Some("abc123"), true).body()["from"], "abc123");
+        let server_defaults = GitPullRequest {
+            remote: None,
+            branch: None,
+            tracking_ref: None,
+            ..pull(None, true)
+        };
+        assert_eq!(
+            server_defaults.body(),
+            json!({"target_ref": "main", "fetch": true})
+        );
         assert_eq!(pull(Some("abc123"), true).body()["fetch"], true);
     }
 

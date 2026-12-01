@@ -80,6 +80,13 @@ Commands:
                  repo list     --data-dir <dir>
                  repo show     --data-dir <dir> --id <repo>
                                the repo's adapters with their pinned bundle hash and pin state
+                 repo config check <file> [--local] [--data-dir <dir> --id <repo>]
+                               validate a sace.toml draft (or, with --local, a local.toml); with
+                               --id also against the repo's `main` snapshot, local values and
+                               host checkout. Exits 1 when it is invalid
+                 repo config show --data-dir <dir> --id <repo>
+                               the repo's committed sace.toml (read from `main`), its local.toml
+                               and what they report
                  repo pin      --data-dir <dir> --id <repo> [--language <lang>]...
                                (re-)pin stdio adapters from their source commands: the explicit
                                step that promotes a rebuilt adapter; a running `serve` hot-swaps
@@ -785,6 +792,90 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
     }
 }
 
+/// `repo config check|show` (#142): validate a `sace.toml` / `local.toml` draft, or show what a
+/// registered repo's `main` snapshot and local state hold. Nothing is written.
+fn cmd_repo_config(raw: &[String]) -> Result<ExitCode, CliError> {
+    use sace_server::repo_layout::{ConfigReport, read_local_text, snapshot_config_text};
+    let Some((sub, rest)) = raw.split_first() else {
+        return err("usage: sace-server repo config <check|show> ...");
+    };
+    let args = Args::parse(rest, &["local"], &["data-dir", "id"])?;
+    // The repo's snapshot, local state and registered adapters, when `--id` names one.
+    let repo = match args.opt("id") {
+        None => None,
+        Some(id) => {
+            let registry = open_registry(&args.data_dir())?;
+            let Some(entry) = registry.get_entry(id) else {
+                return err(format!("repo `{id}` is not registered"));
+            };
+            let store = sace_store_sqlite::SqliteStore::open(&entry.db_path, 64)
+                .map_err(|e| CliError(format!("cannot open `{}`: {e}", entry.db_path.display())))?;
+            let (text, paths) = snapshot_config_text(&store, "main").map_err(CliError)?;
+            let local = read_local_text(&args.data_dir(), id).map_err(CliError)?;
+            Some((entry, text, paths, local))
+        }
+    };
+    let host_env = |var: &str| std::env::var(var).ok();
+    let report = match sub.as_str() {
+        "check" => {
+            let [file] = args.positional.as_slice() else {
+                return err(
+                    "usage: sace-server repo config check <file> [--local] [--data-dir <dir> --id <repo>]",
+                );
+            };
+            let draft = std::fs::read_to_string(file)
+                .map_err(|e| CliError(format!("cannot read `{file}`: {e}")))?;
+            match (&repo, args.flag("local")) {
+                (None, false) => {
+                    ConfigReport::build(Some(&draft), None, None, &[], None, &host_env)
+                }
+                (None, true) => ConfigReport::build(None, None, Some(&draft), &[], None, &host_env),
+                (Some((entry, _, paths, local)), false) => ConfigReport::build(
+                    Some(&draft),
+                    Some(paths),
+                    local.as_deref(),
+                    &entry.adapters,
+                    entry.repo_root.as_deref(),
+                    &host_env,
+                ),
+                (Some((entry, text, paths, _)), true) => ConfigReport::build(
+                    text.as_deref(),
+                    Some(paths),
+                    Some(&draft),
+                    &entry.adapters,
+                    entry.repo_root.as_deref(),
+                    &host_env,
+                ),
+            }
+        }
+        "show" => {
+            args.no_positional("repo config show")?;
+            let Some((entry, text, paths, local)) = &repo else {
+                return err("repo config show needs --data-dir <dir> --id <repo>");
+            };
+            ConfigReport::build(
+                text.as_deref(),
+                Some(paths),
+                local.as_deref(),
+                &entry.adapters,
+                entry.repo_root.as_deref(),
+                &host_env,
+            )
+        }
+        other => {
+            return err(format!(
+                "unknown repo config subcommand `{other}` (expected check, show)"
+            ));
+        }
+    };
+    print_json(&serde_json::to_value(&report)?)?;
+    Ok(if report.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 /// A CLI registry over `--data-dir`: `pin` turns on adapter pinning (#139), `max_workers` caps
 /// the compiler routers a one-shot command spawns.
 fn cli_registry(
@@ -1007,14 +1098,23 @@ fn git_status_args(
     ),
     CliError,
 > {
-    use sace_server::git_client::{DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF, GitStatusRequest};
+    use sace_server::git_client::{DEFAULT_TARGET_REF, GitStatusRequest};
     let (cfg, repo) = git_common_args(args, "git status", 3)?;
     let request = GitStatusRequest {
         repo,
         target_ref: ref_arg(args, "target-ref", DEFAULT_TARGET_REF)?,
-        tracking_ref: ref_arg(args, "tracking-ref", DEFAULT_TRACKING_REF)?,
+        tracking_ref: given_ref_arg(args, "tracking-ref")?,
     };
     Ok((cfg, request))
+}
+
+/// `--<name>` validated like [`ref_arg`], or `None` when absent so the server applies the repo's
+/// `[bridges.git]` (#142) or its built-in default.
+fn given_ref_arg(args: &Args, name: &str) -> Result<Option<String>, CliError> {
+    args.opt(name)
+        .is_some()
+        .then(|| ref_arg(args, name, ""))
+        .transpose()
 }
 
 /// A pull is not idempotent once sent, so it defaults to zero retries (`--max-retries` opts in).
@@ -1027,9 +1127,7 @@ fn git_pull_args(
     ),
     CliError,
 > {
-    use sace_server::git_client::{
-        DEFAULT_BRANCH, DEFAULT_REMOTE, DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF, GitPullRequest,
-    };
+    use sace_server::git_client::{DEFAULT_TARGET_REF, GitPullRequest};
     let (cfg, repo) = git_common_args(args, "git pull", 0)?;
     let from = match args.opt("from") {
         Some(sha) if sha.trim().is_empty() => return err("--from must not be empty"),
@@ -1037,9 +1135,9 @@ fn git_pull_args(
     };
     let request = GitPullRequest {
         repo,
-        remote: ref_arg(args, "remote", DEFAULT_REMOTE)?,
-        branch: ref_arg(args, "branch", DEFAULT_BRANCH)?,
-        tracking_ref: ref_arg(args, "tracking-ref", DEFAULT_TRACKING_REF)?,
+        remote: given_ref_arg(args, "remote")?,
+        branch: given_ref_arg(args, "branch")?,
+        tracking_ref: given_ref_arg(args, "tracking-ref")?,
         target_ref: ref_arg(args, "target-ref", DEFAULT_TARGET_REF)?,
         from,
         fetch: !args.flag("no-fetch"),
@@ -1061,6 +1159,9 @@ async fn run(raw: &[String]) -> Result<ExitCode, CliError> {
         }
         "serve" => cmd_serve(rest).await,
         "token" => cmd_token(rest),
+        "repo" if rest.first().map(String::as_str) == Some("config") => {
+            return cmd_repo_config(&rest[1..]);
+        }
         "repo" => cmd_repo(rest),
         "proxy" => cmd_proxy(rest).await,
         "apply-delta" => cmd_apply_delta(rest).await,
@@ -1732,7 +1833,10 @@ mod git_cli_tests {
         assert_eq!(cfg.max_retries, 3);
         assert_eq!(request.repo, "sace");
         assert_eq!(request.target_ref, "main");
-        assert_eq!(request.tracking_ref, "origin-main");
+        assert_eq!(
+            request.tracking_ref, None,
+            "left to the server ([bridges.git])"
+        );
 
         let args = parse(
             &[
@@ -1750,8 +1854,8 @@ mod git_cli_tests {
         );
         let (_, request) = git_status_args(&args).unwrap();
         assert_eq!(
-            (request.target_ref.as_str(), request.tracking_ref.as_str()),
-            ("dev", "up-dev")
+            (request.target_ref.as_str(), request.tracking_ref.as_deref()),
+            ("dev", Some("up-dev"))
         );
     }
 
@@ -1760,9 +1864,10 @@ mod git_cli_tests {
         let base = ["--url", "http://h:1", "--repo", "r", "--token", "t"];
         let (cfg, request) = git_pull_args(&parse(&base, &["no-fetch"], GIT_PULL_OPTS)).unwrap();
         assert_eq!(cfg.max_retries, 0, "a pull is never retried unless asked");
-        assert_eq!(request.remote, "origin");
-        assert_eq!(request.branch, "main");
-        assert_eq!(request.tracking_ref, "origin-main");
+        // Omitted names are left to the server ([bridges.git], else its built-in defaults).
+        assert_eq!(request.remote, None);
+        assert_eq!(request.branch, None);
+        assert_eq!(request.tracking_ref, None);
         assert_eq!(request.target_ref, "main");
         assert_eq!(request.from, None);
         assert!(request.fetch);
@@ -1783,9 +1888,9 @@ mod git_cli_tests {
         let (cfg, request) = git_pull_args(&parse(&raw, &["no-fetch"], GIT_PULL_OPTS)).unwrap();
         assert_eq!(cfg.max_retries, 2);
         assert_eq!(request.from.as_deref(), Some("abc123"));
-        assert_eq!(request.remote, "upstream");
-        assert_eq!(request.branch, "trunk");
-        assert_eq!(request.tracking_ref, "upstream-trunk");
+        assert_eq!(request.remote.as_deref(), Some("upstream"));
+        assert_eq!(request.branch.as_deref(), Some("trunk"));
+        assert_eq!(request.tracking_ref.as_deref(), Some("upstream-trunk"));
         assert_eq!(request.target_ref, "dev");
         assert!(!request.fetch);
     }

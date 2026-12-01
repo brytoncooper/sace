@@ -8,9 +8,11 @@ use crate::promote::{
     self, AdapterSpec, PromotedContainer, PromotionError, PromotionJournal, PromotionPlan,
 };
 use crate::reload::{FileFingerprint, WatchState};
+use crate::repo_layout::RepoLayout;
 use crate::tx_store::DurableTxStore;
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{Clock, LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
+use sace_mcp::repo_config::CONFIG_PATH;
 use sace_model::{Commit, Contract, Snapshot};
 use sace_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
@@ -524,12 +526,16 @@ impl RepoRegistry {
         let _reservation = self.reserve_import(&entry.repo_id)?;
         // The import itself already runs the pinned build.
         self.pin_entry(&mut entry)?;
-        let adapter = spawn_adapters(&entry.adapters, Some(repo_root))?;
+        // `sace.toml` (#142) shapes the import: read through the config adapter, validated first.
+        let layout = RepoLayout::for_import(repo_root).map_err(RegistryError::Adapter)?;
+        let adapter =
+            spawn_adapters_with_env(&entry.adapters, Some(repo_root), false, &[], None, &layout)?;
         let root = repo_root.to_string_lossy();
         let snapshot = adapter.import_repo(&root).map_err(|e| {
             RegistryError::Adapter(format!("failed to import `{}`: {e}", repo_root.display()))
         })?;
         drop(adapter);
+        check_imported_config(&layout, &snapshot)?;
         self.finish_import(entry, agent_id, snapshot)
     }
 
@@ -757,6 +763,7 @@ impl RepoRegistry {
                 handle.adapter_cache_dir(),
                 handle.worker_count(),
                 false,
+                handle.layout(),
             ) {
                 Ok((routers, workers)) => {
                     handle.install_tracked_routers(routers, specs, workers);
@@ -898,6 +905,7 @@ impl RepoRegistry {
             handle.adapter_cache_dir(),
             handle.worker_count(),
             true,
+            handle.layout(),
         )
         .map_err(spawn_failed)?;
 
@@ -1396,6 +1404,9 @@ pub struct RepoHandle {
     adapter_cache: Option<PathBuf>,
     /// The adapter set the slots route to right now (== the persisted entry's, once settled).
     live_adapters: Mutex<LiveAdapterStatus>,
+    /// The `sace.toml` adapter layout (#142) read from `main` when the handle opened; respawned
+    /// routers (hot swap, `add-adapter`) reuse it.
+    layout: RepoLayout,
     tx_store: Arc<DurableTxStore>,
     compiler_pool: Arc<CompilerPool>,
     events: Arc<EventBus>,
@@ -1429,12 +1440,15 @@ impl RepoHandle {
         let adapters = effective_adapters(&entry, config).clone();
         let root = entry.repo_root.as_deref();
         let adapter_cache = adapter_cache_root(&config.data_dir, &entry.repo_id);
+        // `sace.toml` (#142) at `main`, read from the snapshot, never from the checkout.
+        let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
         let (routers, health_workers) = spawn_live_routers(
             &adapters,
             root,
             adapter_cache.as_deref(),
             config.compiler.max_workers.max(1),
             false,
+            &layout,
         )?;
         let guard_slot = Arc::new(AdapterSlot::new(routers.guard));
         let fast_slot = Arc::new(AdapterSlot::new(routers.fast));
@@ -1474,7 +1488,12 @@ impl RepoHandle {
             config.tx_warn_threshold,
         )?
         .with_test_slots(config.test_slots_per_repo)
-        .with_scheduler(Arc::clone(&config.scheduler));
+        .with_scheduler(Arc::clone(&config.scheduler))
+        .with_local_config_path(
+            config
+                .data_dir
+                .join(sace_mcp::repo_config::local_file_name(&entry.repo_id)),
+        );
         let store = Arc::new(store);
         let tx_store = DurableTxStore::new(
             Arc::clone(&store),
@@ -1495,6 +1514,7 @@ impl RepoHandle {
                 specs: adapters,
                 workers: health_workers,
             }),
+            layout,
             tx_store: Arc::new(tx_store),
             compiler_pool: Arc::new(compiler_pool),
             events,
@@ -1610,6 +1630,11 @@ impl RepoHandle {
     /// target dirs ([`adapter_slot_dirs`]); `None` without a data dir.
     pub fn adapter_cache_dir(&self) -> Option<&Path> {
         self.adapter_cache.as_deref()
+    }
+
+    /// The `sace.toml` adapter layout this handle's routers were spawned with (#142).
+    pub fn layout(&self) -> &RepoLayout {
+        &self.layout
     }
 
     pub fn store(&self) -> &Arc<SqliteStore> {
@@ -1766,11 +1791,54 @@ fn open_store(entry: &RepoEntry, cache_cap: usize) -> Result<SqliteStore, Regist
 /// [`sace_adapter_text::TextAdapter`] as the router's FALLBACK: it only gets files it selects that
 /// no configured specific adapter (or the Markdown overlay) owns; without it, files and symbols
 /// of unconfigured languages keep failing closed.
+#[cfg(test)]
 fn spawn_adapters(
     adapters: &[(String, Vec<String>)],
     repo_root: Option<&Path>,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     spawn_adapters_checked(adapters, repo_root, false)
+}
+
+/// [`spawn_adapters`] shaped by `layout` (a repo's `sace.toml`, #142).
+pub fn spawn_adapters_with_layout(
+    adapters: &[(String, Vec<String>)],
+    repo_root: Option<&Path>,
+    layout: &RepoLayout,
+) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
+    spawn_adapters_with_env(adapters, repo_root, false, &[], None, layout)
+}
+
+/// Refuse an import whose `sace.toml` names paths the imported snapshot lacks, or that no
+/// adapter imported (so it would never be validated on commit).
+fn check_imported_config(layout: &RepoLayout, snapshot: &Snapshot) -> Result<(), RegistryError> {
+    let Some(config) = layout.config() else {
+        return Ok(());
+    };
+    if snapshot
+        .containers
+        .values()
+        .all(|c| c.path_meta != CONFIG_PATH)
+    {
+        return Err(RegistryError::Adapter(format!(
+            "{CONFIG_PATH} is in the checkout but no adapter imported it: register the built-in \
+             config adapter (`--adapter config=builtin`) so it is part of the graph and checked \
+             on every commit"
+        )));
+    }
+    let paths = snapshot
+        .containers
+        .values()
+        .map(|c| c.path_meta.clone())
+        .collect();
+    let dangling = config.dangling_paths(&paths);
+    if dangling.is_empty() {
+        Ok(())
+    } else {
+        Err(RegistryError::Adapter(format!(
+            "{CONFIG_PATH} names paths the imported snapshot does not hold:\n{}",
+            sace_mcp::repo_config::render_issues(CONFIG_PATH, &dangling)
+        )))
+    }
 }
 
 /// The adapter set a handle of `entry` serves (`config.default_adapters` when it has none).
@@ -1868,6 +1936,7 @@ fn spawn_slot_router(
     slot: &str,
     probe: bool,
     health: &mut AdapterWorkers,
+    layout: &RepoLayout,
 ) -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
     let has_sidecar = adapters
         .iter()
@@ -1896,6 +1965,7 @@ fn spawn_slot_router(
         probe,
         &env,
         Some(health),
+        layout,
     )?))
 }
 
@@ -1909,10 +1979,20 @@ fn spawn_live_routers(
     cache_root: Option<&Path>,
     workers: usize,
     probe: bool,
+    layout: &RepoLayout,
 ) -> Result<(LiveRouters, AdapterWorkers), RegistryError> {
     let mut health = AdapterWorkers::new();
-    let mut spawn =
-        |slot: &str| spawn_slot_router(adapters, repo_root, cache_root, slot, probe, &mut health);
+    let mut spawn = |slot: &str| {
+        spawn_slot_router(
+            adapters,
+            repo_root,
+            cache_root,
+            slot,
+            probe,
+            &mut health,
+            layout,
+        )
+    };
     let guard = spawn(GUARD_SLOT)?;
     let fast = spawn(FAST_SLOT)?;
     let workers = (0..workers.max(1))
@@ -1936,7 +2016,14 @@ pub(crate) fn spawn_adapters_checked(
     repo_root: Option<&Path>,
     probe: bool,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
-    spawn_adapters_with_env(adapters, repo_root, probe, &[], None)
+    spawn_adapters_with_env(
+        adapters,
+        repo_root,
+        probe,
+        &[],
+        None,
+        &RepoLayout::default(),
+    )
 }
 
 /// Spawn every adapter of `adapters` (rooted at `repo_root`) and require each stdio sidecar to
@@ -1957,6 +2044,7 @@ fn spawn_adapters_with_env(
     probe: bool,
     extra_env: &[(String, String)],
     mut health: Option<&mut AdapterWorkers>,
+    layout: &RepoLayout,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     let mut owned_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 1);
     if let Some(root) = repo_root {
@@ -1966,11 +2054,10 @@ fn spawn_adapters_with_env(
         ));
     }
     owned_env.extend(extra_env.iter().cloned());
-    let envs: Vec<(&str, &str)> = owned_env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
     let mut router = RouterAdapter::new();
+    if let Some(filter) = layout.path_filter() {
+        router.set_path_filter(filter);
+    }
     let mut enable_markdown = false;
     for (language, command) in adapters {
         let Some((program, args)) = command.split_first() else {
@@ -1981,8 +2068,21 @@ fn spawn_adapters_with_env(
         if language == sace_adapter_text::LANGUAGE
             && let Some(text) = sace_adapter_text::TextAdapter::from_builtin_command(program, args)
         {
-            let text =
+            let mut text =
                 text.map_err(|e| RegistryError::Adapter(format!("adapter `{language}`: {e}")))?;
+            if !layout.text_include().is_empty() {
+                let specs: Vec<String> = text
+                    .patterns()
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(layout.text_include().iter().cloned())
+                    .collect();
+                text = sace_adapter_text::TextAdapter::with_patterns(specs)
+                    .map(|t| t.with_max_file_bytes(text.max_file_bytes()))
+                    .map_err(|e| {
+                        RegistryError::Adapter(format!("{CONFIG_PATH} text include: {e}"))
+                    })?;
+            }
             router.register_fallback(language.clone(), Box::new(text));
             continue;
         }
@@ -2046,6 +2146,12 @@ fn spawn_adapters_with_env(
             | "sql" | "hcl" | "lean" => SoundnessMode::DynamicPartial,
             _ => SoundnessMode::StaticSound,
         };
+        let mut sidecar_env = owned_env.clone();
+        sidecar_env.extend(layout.sidecar_env(language, repo_root));
+        let envs: Vec<(&str, &str)> = sidecar_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let child = StdioAdapter::spawn_with_env(language.clone(), mode, program, &arg_refs, &envs)
             .map_err(|e| {
                 RegistryError::Adapter(format!("failed to spawn `{language}` adapter: {e}"))
@@ -2913,7 +3019,8 @@ mod tests {
             let mut store = open_store(&entry, 4).unwrap();
             let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
             let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
-            let (routers, _) = spawn_live_routers(&combined, None, None, 1, true).unwrap();
+            let (routers, _) =
+                spawn_live_routers(&combined, None, None, 1, true, &RepoLayout::default()).unwrap();
             let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
             let scratch = ScratchDir::create("live").unwrap();
             let plan = promote::plan_promotion(
