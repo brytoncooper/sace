@@ -813,9 +813,10 @@ fn durable_tx_restart_mid_commit_crash_closed_txs_and_rebased_base() {
         "landed before the crash\n"
     );
     assert_eq!(repo.mcp().open_tx_count(), 0);
-    eprintln!(
-        "durable_tx_restart edges: active_pins with every tx closed = {}",
-        repo.store().stats().active_pins
+    assert_eq!(
+        repo.store().stats().active_pins,
+        0,
+        "closing every tx after crash/restart must release every snapshot pin"
     );
     drop(repo);
     drop(srv);
