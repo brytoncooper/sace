@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
+import { ConfigWatch, ExportGraph, ModuleResolver, collectSourceFiles, containerImportExtStyle, discoverWorkspacePackages, findSiblingDeclaration, getWorkspaceConfig, importBindingsOf, isExcludedName, isJsSourcePath, isRelativeSpecifier, isSourcePath, reexportsOf, refreshWorkspaceConfigIfChanged, repoImportExtStyle, requireBindingsOf, resetWorkspaceConfig, resolveRepoRoot, siblingDeclarationExports, toPosix, unresolvedBindings, usesNodeNextResolution } from "./workspace.js";
 import type { Container, Contract, DepOrderEntry, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion } from "./protocol.js";
 import type { ExportTarget, ImportBinding, ImportExtStyle, ModuleExports, ReexportDecl, WorkspaceConfig } from "./workspace.js";
 
@@ -374,6 +374,14 @@ function isHeaderImportLine(line: string): boolean {
   return t.startsWith("#!") || t.startsWith("//") || t.startsWith("/*");
 }
 
+function isEmptyExportMarker(stmt: ts.Statement): boolean {
+  return (
+    ts.isExportDeclaration(stmt) &&
+    !stmt.moduleSpecifier &&
+    Boolean(stmt.exportClause && ts.isNamedExports(stmt.exportClause) && stmt.exportClause.elements.length === 0)
+  );
+}
+
 function extractTopLevelDecls(
   sf: ts.SourceFile,
   relPath: string,
@@ -387,6 +395,12 @@ function extractTopLevelDecls(
   const labelCounts = new Map<string, number>();
   let rank = 1;
   let inPrologue = true;
+  // A standalone `export {};` (with no other non-directive statements) is the empty-module marker
+  // emitted by `projectContainerMembers` when all symbols are tombstoned; ignore it so empty
+  // modules round-trip cleanly without turning files like `declare global { ... }; export {};`
+  // into global scripts.
+  const onlyEmptyExportMarkers =
+    !js && sf.statements.every((s) => isDirectivePrologue(s) || isEmptyExportMarker(s));
 
   const uniqueSymId = (ns: string, name: string): string => {
     const baseKey = `${relPath}:${ns}:${name}`;
@@ -406,6 +420,7 @@ function extractTopLevelDecls(
     inPrologue = false;
 
     if (ts.isImportDeclaration(stmt) || prelude.requireImports.has(stmt)) continue;
+    if (onlyEmptyExportMarkers && isEmptyExportMarker(stmt)) continue;
 
     const trivia = leadingTriviaOf(sf, stmt, prelude.headerEnd);
     const rawText = normalizeDeclarationText(stmt.getText(sf));
@@ -823,7 +838,7 @@ function installResolverHook(
     return literals.map((lit) => {
       if (fromRel !== null) {
         const r = resolver.resolve(fromRel, lit.text);
-        if (r.kind === "file") {
+        if (r.kind === "file" && !r.queryTransform) {
           const resolvedFileName = absOf(r.rel);
           return {
             resolvedModule: { resolvedFileName, extension: tsExtensionOf(resolvedFileName), isExternalLibraryImport: false },
@@ -862,6 +877,7 @@ function buildModuleExports(
   decls: readonly ExportableDecl[],
   reexports: ReexportDecl[],
   imports: Map<string, ImportBinding>,
+  ambientExports?: ReadonlySet<string>,
 ): ModuleExports {
   const local = new Map<string, ExportTarget[]>();
   const declMap = new Map<string, ExportTarget[]>();
@@ -900,7 +916,10 @@ function buildModuleExports(
     }
   }
   if (cjs && !local.has("default")) local.set("default", []);
-  return opaque ? { local, decls: declMap, reexports, imports, opaque } : { local, decls: declMap, reexports, imports };
+  const out: ModuleExports = { local, decls: declMap, reexports, imports };
+  if (opaque) out.opaque = true;
+  if (ambientExports && ambientExports.size > 0) out.ambientExports = ambientExports;
+  return out;
 }
 
 /**
@@ -919,7 +938,7 @@ function syntacticBindingEdges(
   for (const u of used) {
     if (localNames.has(u.name)) continue;
     const b = bindings.get(u.name);
-    if (!b || typeof b.targetRel !== "string") continue;
+    if (!b || typeof b.targetRel !== "string" || b.queryTransform) continue;
     if (!b.require && !isJsSourcePath(b.targetRel)) continue;
     const name = b.imported === "*" ? (b.require ? "default" : null) : b.imported;
     if (name === null) continue;
@@ -929,6 +948,33 @@ function syntacticBindingEdges(
       if (inTypePos && t.ns === "value") continue;
       if (!inTypePos && t.ns === "type") continue;
       out.set(`${t.id}:${u.kind}`, { to: t.id, kind: u.kind });
+    }
+  }
+  return Array.from(out.values());
+}
+
+/**
+ * Edges for bundler query-transformed imports of internal source files (`./worker.ts?raw`,
+ * `./worker.ts?worker`): the bundler synthesizes the module's exports from the whole target file,
+ * so referencing the binding depends on every live declaration in that file (preserving impact).
+ */
+function queryTransformEdges(
+  used: ReadonlyArray<{ name: string; kind: EdgeKind }>,
+  bindings: ReadonlyMap<string, ImportBinding>,
+  targetDeclsOf: (rel: string) => readonly ExportableDecl[] | undefined,
+  localNames: ReadonlySet<string>,
+  ownId: string,
+): DependencyEdge[] {
+  const out = new Map<string, DependencyEdge>();
+  for (const u of used) {
+    if (localNames.has(u.name)) continue;
+    const b = bindings.get(u.name);
+    if (!b || !b.queryTransform || typeof b.targetRel !== "string") continue;
+    const decls = targetDeclsOf(b.targetRel);
+    if (!decls) continue;
+    for (const d of decls) {
+      if (d.symbolId === ownId) continue;
+      out.set(`${d.symbolId}:References`, { to: d.symbolId, kind: "References" });
     }
   }
   return Array.from(out.values());
@@ -1015,7 +1061,7 @@ function reexportEdges(
   const resolved = new Map<string, DependencyEdge>();
   const unresolved = new Map<string, DependencyEdge>();
   for (const re of res) {
-    if (re.targetRel === undefined || re.external) continue;
+    if (re.targetRel === undefined || re.external || re.queryTransform) continue;
     if (re.targetRel === null) {
       const names = re.star ? ["*"] : re.names.map((n) => n.imported);
       for (const n of names) {
@@ -1108,26 +1154,62 @@ function importRepoFullChecker(
   const host = ts.createCompilerHost(options);
   installResolverHook(host, resolver, relOfAbs, (rel) => path.join(absRoot, rel));
 
-  const program = ts.createProgram(rootFiles, options, host);
-  const checker = program.getTypeChecker();
+  let program = ts.createProgram(rootFiles, options, host);
+  let checker = program.getTypeChecker();
   // Incremental mode: index every in-repo source file the program loaded (for edge resolution), but
-  // emit containers/symbols only for `emitOnly`.
+  // emit containers/symbols only for `emitOnly`. Also pull in internal targets of sibling `.d.ts`
+  // re-exports (since `installResolverHook` loads the `.js` sibling rather than the `.d.ts`).
   const extra = new Set(
     (process.env["SACE_EXCLUDE"] ?? "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
   );
-  const files = emitOnly
-    ? program
-        .getSourceFiles()
-        .map((sf) => path.resolve(sf.fileName))
-        .filter((f) => {
-          const rel = relOfAbs(f);
-          return rel !== null && !rel.split("/").some((seg) => isExcludedName(seg, extra)) && isSourcePath(f);
-        })
-        .sort()
-    : rootFiles;
+  const programRepoFiles = (prog: ts.Program): string[] =>
+    prog
+      .getSourceFiles()
+      .map((sf) => path.resolve(sf.fileName))
+      .filter((f) => {
+        const rel = relOfAbs(f);
+        return rel !== null && !rel.split("/").some((seg) => isExcludedName(seg, extra)) && isSourcePath(f);
+      })
+      .sort();
+
+  let files = emitOnly ? programRepoFiles(program) : rootFiles;
+  if (emitOnly) {
+    const loadedAbs = new Set(files);
+    const extraRoots: string[] = [];
+    const seenExtra = new Set<string>();
+    const enqueueExtra = (targetRel: string): void => {
+      const abs = path.resolve(absRoot, targetRel);
+      if (!loadedAbs.has(abs) && !seenExtra.has(abs)) {
+        seenExtra.add(abs);
+        extraRoots.push(abs);
+        queue.push(targetRel);
+      }
+    };
+    const queue = files.map((f) => relOfAbs(f)).filter((r): r is string => r !== null);
+    while (queue.length > 0) {
+      const rel = queue.pop()!;
+      const sib = siblingDeclarationExports(rel, resolver);
+      if (sib) {
+        for (const re of sib.reexports) {
+          if (typeof re.targetRel === "string") enqueueExtra(re.targetRel);
+        }
+      }
+      const sf = program.getSourceFile(path.resolve(absRoot, rel));
+      if (sf) {
+        for (const b of importBindingsOf(sf, rel, resolver).values()) {
+          if (b.queryTransform && typeof b.targetRel === "string") enqueueExtra(b.targetRel);
+        }
+      }
+    }
+    if (extraRoots.length > 0) {
+      program = ts.createProgram([...rootFiles, ...extraRoots], options, host);
+      checker = program.getTypeChecker();
+      files = programRepoFiles(program);
+    }
+  }
 
   interface FileInfo {
     sf: ts.SourceFile;
@@ -1152,9 +1234,12 @@ function importRepoFullChecker(
 
     const { decls, directives, requireImports } = extractTopLevelDecls(sf, relPath, checker);
     const imports = importBindingsOf(sf, relPath, resolver);
-    const reexports = reexportsOf(sf.statements, relPath, resolver);
+    const siblingDecl = siblingDeclarationExports(relPath, resolver);
+    const reexports = siblingDecl
+      ? [...reexportsOf(sf.statements, relPath, resolver), ...siblingDecl.reexports]
+      : reexportsOf(sf.statements, relPath, resolver);
     declsByFile.set(absFile, { sf, relPath, ctrId, decls, directives, imports, requireImports });
-    moduleExportsByRel.set(relPath, buildModuleExports(decls, reexports, imports));
+    moduleExportsByRel.set(relPath, buildModuleExports(decls, reexports, imports, siblingDecl?.names));
 
     const expNames = new Set<string>();
     for (const d of decls) {
@@ -1172,7 +1257,12 @@ function importRepoFullChecker(
     }
     ctrExportedNames.set(ctrId, expNames);
   }
-  const graph = new ExportGraph((rel) => moduleExportsByRel.get(rel));
+  const declsByRel = new Map<string, ExtractedDecl[]>();
+  for (const [, info] of declsByFile) declsByRel.set(info.relPath, info.decls);
+  const graph = new ExportGraph(
+    (rel) => moduleExportsByRel.get(rel),
+    (fromRel, spec) => resolver.resolveExternalExports(fromRel, spec),
+  );
 
   const symbols: Record<string, SymbolVersion> = {};
   const containers: Record<string, Container> = {};
@@ -1231,6 +1321,7 @@ function importRepoFullChecker(
       // `allowImportingTsExtensions`, `rewriteRelativeImportExtensions`) stays verbatim: derived
       // imports would be re-spelled in the repo-wide style (`./assets.js`).
       const derivable =
+        !r.queryTransform &&
         isRelativeSpecifier(spec) &&
         !/\.[cm]?tsx?$/.test(spec) &&
         simpleNames !== null &&
@@ -1270,6 +1361,9 @@ function importRepoFullChecker(
         }
       }
       for (const e of syntacticBindingEdges(used, imports, graph, localNames, d.symbolId)) {
+        edgeMap.set(`${e.to}:${e.kind}`, e);
+      }
+      for (const e of queryTransformEdges(used, imports, (r) => declsByRel.get(r), localNames, d.symbolId)) {
         edgeMap.set(`${e.to}:${e.kind}`, e);
       }
       if (ts.isExportDeclaration(d.node)) {
@@ -1416,6 +1510,8 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
     isTypeOnly: boolean;
     sideEffectOnly: boolean;
     simpleNames: string[] | null;
+    /** Bundler query transform on an internal source file (always verbatim). */
+    queryTransform?: boolean;
     /** Resolved targets of a CommonJS `require` import line (kept verbatim). */
     deps?: string[];
   }
@@ -1429,6 +1525,7 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
     imports: PendingImport[];
     bindings: Map<string, ImportBinding>;
     reexports: ReexportDecl[];
+    ambientExports?: ReadonlySet<string> | undefined;
   }
 
   const parsed = new Map<string, PendingFile | null>();
@@ -1497,8 +1594,13 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
         sideEffectOnly: !stmt.importClause,
         // JavaScript keeps every import line verbatim.
         simpleNames: js ? null : isSimpleDerivableNamedImport(stmt),
+        ...(r.kind === "file" && r.queryTransform ? { queryTransform: true } : {}),
       });
     }
+    const siblingDecl = siblingDeclarationExports(rel, resolver);
+    const reexports = siblingDecl
+      ? [...reexportsOf(sf.statements, rel, resolver), ...siblingDecl.reexports]
+      : reexportsOf(sf.statements, rel, resolver);
     const pf: PendingFile = {
       absFile,
       relPath: rel,
@@ -1507,7 +1609,8 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
       decls: pendingDecls,
       imports,
       bindings: importBindingsOf(sf, rel, resolver),
-      reexports: reexportsOf(sf.statements, rel, resolver),
+      reexports,
+      ambientExports: siblingDecl?.names,
     };
     parsed.set(rel, pf);
     // `sf` goes out of scope here and can be garbage-collected immediately!
@@ -1548,15 +1651,18 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
   }
 
   const moduleExportsCache = new Map<string, ModuleExports>();
-  const graph = new ExportGraph((rel) => {
-    const hit = moduleExportsCache.get(rel);
-    if (hit) return hit;
-    const pf = parsed.get(rel);
-    if (!pf) return undefined;
-    const me = buildModuleExports(pf.decls, pf.reexports, pf.bindings);
-    moduleExportsCache.set(rel, me);
-    return me;
-  });
+  const graph = new ExportGraph(
+    (rel) => {
+      const hit = moduleExportsCache.get(rel);
+      if (hit) return hit;
+      const pf = parsed.get(rel);
+      if (!pf) return undefined;
+      const me = buildModuleExports(pf.decls, pf.reexports, pf.bindings, pf.ambientExports);
+      moduleExportsCache.set(rel, me);
+      return me;
+    },
+    (fromRel, spec) => resolver.resolveExternalExports(fromRel, spec),
+  );
   const ownExportNamesCache = new Map<string, Set<string> | undefined>();
   const ownExportNames = (rel: string): Set<string> | undefined => {
     if (ownExportNamesCache.has(rel)) return ownExportNamesCache.get(rel);
@@ -1602,6 +1708,7 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
       const targetOwnExports = ownExportNames(imp.targetRel);
       // Explicit TS-extension specifiers stay verbatim (see `importRepoFullChecker`).
       const derivable =
+        !imp.queryTransform &&
         isRelativeSpecifier(imp.spec) &&
         !/\.[cm]?tsx?$/.test(imp.spec) &&
         imp.simpleNames !== null &&
@@ -1617,7 +1724,7 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
 
     const importedLookup = new Map<string, ExportTarget[]>();
     for (const [local, b] of pf.bindings) {
-      if (typeof b.targetRel !== "string") continue;
+      if (typeof b.targetRel !== "string" || b.queryTransform) continue;
       // A whole-module CommonJS `require` binds `module.exports` (the ESM `default`).
       const imported = b.imported === "*" ? (b.require ? "default" : null) : b.imported;
       if (imported === null) continue;
@@ -1652,6 +1759,9 @@ function importRepoStreaming(absRoot: string, files: string[], emitOnly?: Set<st
         }
       }
       for (const e of unresolvedUseEdges(d.usedIdents, unresolved, localNames)) {
+        edgeMap.set(`${e.to}:${e.kind}`, e);
+      }
+      for (const e of queryTransformEdges(d.usedIdents, pf.bindings, (r) => parsed.get(r)?.decls, localNames, d.symbolId)) {
         edgeMap.set(`${e.to}:${e.kind}`, e);
       }
       if (d.ownReexports.length > 0) {
@@ -1897,6 +2007,12 @@ function projectContainerMembers(
 
   if (emittedHeaderLines) {
     pushGenerated("\n");
+  }
+
+  if (liveMembers.length === 0 && !emittedHeaderLines && !jsCtr) {
+    // Keep empty projected TypeScript containers valid ES modules so `export * from "./mod"`
+    // barrels and `isolatedModules` importers don't fail with TS2306 when all symbols are tombstoned.
+    pushGenerated("export {};\n");
   }
 
   for (const sv of liveMembers) {
@@ -2157,6 +2273,7 @@ export function analyzeSymbol(snapshot: Snapshot, symbolId: string): SymbolAnaly
   const targetDecls: ExtractedDecl[] = [];
   const targetPath = path.posix.join(VIRTUAL_ROOT, targetCtr.path_meta);
   const moduleExportsByRel = new Map<string, ModuleExports>();
+  const declsByRel = new Map<string, ExportableDecl[]>();
   let targetSf: ts.SourceFile | undefined;
   let targetFileDecls: ExportableDecl[] = [];
 
@@ -2185,7 +2302,12 @@ export function analyzeSymbol(snapshot: Snapshot, symbolId: string): SymbolAnaly
       if (vPath === targetPath && saceId === symbolId) targetDecls.push(d);
     }
     const imports = importBindingsOf(sf, relPath, resolver);
-    moduleExportsByRel.set(relPath, buildModuleExports(mapped, reexportsOf(sf.statements, relPath, resolver), imports));
+    const siblingDecl = siblingDeclarationExports(relPath, resolver);
+    const reexports = siblingDecl
+      ? [...reexportsOf(sf.statements, relPath, resolver), ...siblingDecl.reexports]
+      : reexportsOf(sf.statements, relPath, resolver);
+    declsByRel.set(relPath, mapped);
+    moduleExportsByRel.set(relPath, buildModuleExports(mapped, reexports, imports, siblingDecl?.names));
     if (vPath === targetPath) {
       targetSf = sf;
       targetFileDecls = mapped;
@@ -2200,7 +2322,10 @@ export function analyzeSymbol(snapshot: Snapshot, symbolId: string): SymbolAnaly
 
   // Unresolved edges use the importers' exact syntactic rule, so a re-analysed unchanged body keeps
   // the `Unresolved` edges a fresh import gave it.
-  const graph = new ExportGraph((rel) => moduleExportsByRel.get(rel));
+  const graph = new ExportGraph(
+    (rel) => moduleExportsByRel.get(rel),
+    (fromRel, spec) => resolver.resolveExternalExports(fromRel, spec),
+  );
   const localNames = localDeclNames(targetFileDecls);
   const targetBindings = targetSf ? importBindingsOf(targetSf, targetCtr.path_meta, resolver) : new Map<string, ImportBinding>();
   const unresolved = targetSf ? unresolvedBindings(targetBindings, graph, localNames) : new Map<string, string>();
@@ -2218,6 +2343,9 @@ export function analyzeSymbol(snapshot: Snapshot, symbolId: string): SymbolAnaly
       edges.set(`${e.to}:${e.kind}`, e);
     }
     for (const e of syntacticBindingEdges(used, targetBindings, graph, localNames, symbolId)) {
+      edges.set(`${e.to}:${e.kind}`, e);
+    }
+    for (const e of queryTransformEdges(used, targetBindings, (r) => declsByRel.get(r), localNames, symbolId)) {
       edges.set(`${e.to}:${e.kind}`, e);
     }
     if (ts.isExportDeclaration(d.node)) {
@@ -2714,6 +2842,26 @@ function syncTsgoOverlay(snapshot: Snapshot, toCheck: string[]): TsgoOverlayStat
         fs.writeFileSync(outPath, content, "utf8");
         tsgoWrittenFiles.set(wsRel, content);
         (onDisk === undefined ? created : changed).push(outPath);
+      }
+      // Mirror any sibling `.d.ts` / `.d.mts` / `.d.cts` beside a projected JS container so `tsgo`
+      // does not shadow the declaration file with an untyped overlay `.js` copy.
+      const sib = findSiblingDeclaration(configuredRepoRoot, relPath);
+      if (sib) {
+        try {
+          const sibContent = fs.readFileSync(sib.abs, "utf8");
+          const sibWsRel = mapRel(sib.rel);
+          currentWsPaths.add(sibWsRel);
+          const sibOnDisk = tsgoWrittenFiles.get(sibWsRel);
+          if (sibOnDisk !== sibContent) {
+            const sibOutPath = path.join(wsDir, sibWsRel);
+            fs.mkdirSync(path.dirname(sibOutPath), { recursive: true });
+            fs.writeFileSync(sibOutPath, sibContent, "utf8");
+            tsgoWrittenFiles.set(sibWsRel, sibContent);
+            (sibOnDisk === undefined ? created : changed).push(sibOutPath);
+          }
+        } catch {
+          // unreadable sibling declaration
+        }
       }
     }
   }
