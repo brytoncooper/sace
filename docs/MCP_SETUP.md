@@ -305,7 +305,7 @@ sace doctor --runtime: `myrepo` is healthy
 | `repo_config` | `main`'s `sace.toml` and the repo's `local.toml` are valid and no path in them is stale ([repo facts](./REPO_CONFIG.md)); no `sace.toml` is `ok` | either file is invalid or names a missing path (a missing `requires_local` value or `sandbox.reuse` directory, or an `[[adapters]]` language with no registered adapter, is a `warn`) |
 | `run_tests` | `--test-command` (default `git --version`; add args with `--test-arg`) passes in the `run_tests` sandbox on `--target-ref` | it fails or times out (skipped for a read token or with `--no-run-tests`) |
 
-`repo_root`, `adapters` and `repo_config` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000). The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
+`repo_root`, `adapters` and `repo_config` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000), except the `run_tests` reply, which waits up to `--run-tests-timeout-ms` (default 300000): the first run after a server restart builds the sandbox before the command starts, which can take minutes on a large repo. The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
 
 **Exit code:** `0` when no check is `FAIL` (`warn` and `skip` pass), `1` otherwise, including bad arguments.
 

@@ -52,6 +52,10 @@ pub struct DoctorConfig {
     pub proxy_exe: PathBuf,
     /// Upper bound of every single network or subprocess step.
     pub step_timeout: Duration,
+    /// How long the `run_tests` check waits for the server's reply. Longer than `step_timeout`
+    /// because the first run after a restart builds the sandbox (a copy of the repo plus its
+    /// dependency links) before the command starts, which takes minutes on a large repo.
+    pub run_tests_timeout: Duration,
 }
 
 /// Outcome of one check.
@@ -797,9 +801,13 @@ fn mcp_session_blocking(cfg: &DoctorConfig) -> Vec<Check> {
         (None, _) => Check::skip("run_tests", "disabled (--no-run-tests)"),
         (_, _) if !mcp_ok => Check::skip("run_tests", "MCP round trip failed"),
         (_, Some(Role::Read) | None) => Check::skip("run_tests", "needs a commit or admin token"),
-        (Some(command), Some(_)) => {
-            run_tests_check(&mut proxy, command, &cfg.target_ref, cfg.step_timeout)
-        }
+        (Some(command), Some(_)) => run_tests_check(
+            &mut proxy,
+            command,
+            &cfg.target_ref,
+            cfg.step_timeout,
+            cfg.run_tests_timeout,
+        ),
     });
     checks
 }
@@ -809,6 +817,7 @@ fn run_tests_check(
     command: &[String],
     target_ref: &str,
     timeout: Duration,
+    reply_timeout: Duration,
 ) -> Check {
     let Some((program, args)) = command.split_first() else {
         return Check::skip("run_tests", "empty --test-command");
@@ -817,7 +826,8 @@ fn run_tests_check(
     let timeout_ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
         .clamp(1_000, 300_000);
-    let reply = proxy.call(
+    let reply = proxy.call_within(
+        reply_timeout.max(timeout),
         4,
         "tools/call",
         &json!({
@@ -826,8 +836,9 @@ fn run_tests_check(
         }),
     );
     match reply.and_then(|r| tool_outcome(&r)) {
-        Err(e) => Check::fail("run_tests", format!("`{shown}` could not run: {e}"))
-            .hint("check the run_tests sandbox (test slots, disk space) in the server log"),
+        Err(e) => Check::fail("run_tests", format!("`{shown}` could not run: {e}")).hint(
+            "check the run_tests sandbox (test slots, disk space) in the server log; a cold              sandbox on a large repo can need a longer --run-tests-timeout-ms",
+        ),
         Ok(result) => {
             let passed = result
                 .get("passed")
@@ -964,12 +975,23 @@ impl ProxyChild {
 
     /// Send one request and wait for the reply with the same id.
     fn call(&mut self, id: u64, method: &str, params: &Value) -> Result<Value, String> {
+        self.call_within(self.timeout, id, method, params)
+    }
+
+    /// [`Self::call`] waiting up to `timeout` for each reply line instead of the step timeout.
+    fn call_within(
+        &mut self,
+        timeout: Duration,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         loop {
             let line = self
                 .lines
-                .recv_timeout(self.timeout)
-                .map_err(|_| format!("no reply to `{method}` within {:?}", self.timeout))?;
+                .recv_timeout(timeout)
+                .map_err(|_| format!("no reply to `{method}` within {timeout:?}"))?;
             let Ok(reply) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
