@@ -16,6 +16,10 @@ test = true
 name = "sace-server"
 path = "src/main.rs"
 
+[[bin]]
+name = "sace-hammer"
+path = "src/bin/sace_hammer.rs"
+
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true
