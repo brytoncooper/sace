@@ -64,8 +64,8 @@ impl McpServer {
             }
         });
         json!([
-            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the language adapter plans every moved container's new path and header plus every caller's rewritten imports and bodies (plan_move_containers); unless dry_run=true, ALL of it is staged into tx_id as one all-or-nothing step (rolled back on any error), so commit validates the whole move at once. Returns the plan, including advisory external_file_edits (non-container files such as templates), dynamic_string_warnings and runtime_persistence_warnings to review before committing", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" } } } },
-            { "name": "plan_move_containers", "description": "Dry run of move_containers: the adapter's move plan against tx_id's base + staged edits, nothing staged", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves } } }
+            { "name": "move_containers", "description": "Atomic bulk file / namespace move: the adapter plans new paths + headers and every caller's rewritten imports / bodies; unless dry_run=true, all of it is staged in tx_id all-or-nothing. Returns the plan incl. advisory external_file_edits, dynamic_string_warnings, runtime_persistence_warnings to review before commit", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves, "dry_run": { "type": "boolean", "description": "Only return the plan; stage nothing" } } } },
+            { "name": "plan_move_containers", "description": "Dry run of move_containers against tx_id's base + staged edits; stages nothing", "inputSchema": { "type": "object", "required": ["tx_id", "moves"], "properties": { "tx_id": { "type": "integer" }, "moves": moves } } }
         ])
     }
 

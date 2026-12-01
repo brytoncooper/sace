@@ -65,9 +65,9 @@ impl McpServer {
     /// `tools/list` schemas of [`BRANCH_TOOLS`].
     pub(crate) fn branch_tool_schemas() -> Value {
         json!([
-            { "name": "create_branch", "description": "Fork prototype branch ref `name` from `from_ref` (default main; a ref, SACE commit id or Git SHA) atomically: CAS create, refused when the ref already exists. Names: [A-Za-z0-9._/-], no `..`, no leading / trailing `/`, no `//`. Work on it with begin_tx(ref: name) and run_tests(ref: name); land it with merge_branches", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string", "description": "New ref name, e.g. proto/experiment" }, "from_ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA / >= 7-char prefix" } } } },
-            { "name": "list_branches", "description": "Every ref (branch) sorted by name with its HEAD commit_id and snapshot_id", "inputSchema": { "type": "object", "properties": {} } },
-            { "name": "delete_branch", "description": "Delete branch ref `name`. Refuses main and any ref an open transaction targets (commit or abort it first). Snapshots only the branch reached become reclaimable by gc_sweep", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } } }
+            { "name": "create_branch", "description": "Atomically create branch `name` (e.g. proto/x) from from_ref; refused if it exists. Names: [A-Za-z0-9._/-], no `..`, no leading / trailing / double `/`. Use begin_tx(ref) / run_tests(ref); land with merge_branches", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "from_ref": { "type": "string", "description": crate::REF_PARAM_DESC } } } },
+            { "name": "list_branches", "description": "Every ref by name, with HEAD commit_id and snapshot_id", "inputSchema": { "type": "object", "properties": {} } },
+            { "name": "delete_branch", "description": "Delete branch `name`. Refuses main and any ref an open tx targets (commit or abort it first); snapshots only it reached become gc_sweep-able", "inputSchema": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } } }
         ])
     }
 

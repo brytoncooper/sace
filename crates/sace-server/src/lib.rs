@@ -35,6 +35,9 @@ pub struct ServerConfig {
     pub tx_warn_threshold: usize,
     /// See [`registry::RegistryConfig::test_slots_per_repo`] (`serve --test-slots`).
     pub test_slots_per_repo: usize,
+    /// Default MCP `tools/list` profile (`serve --tool-profile` / `SACE_TOOL_PROFILE`, #72); a
+    /// request's `?profile=` overrides it. Never changes which tools a role may call.
+    pub tool_profile: sace_mcp::ToolProfile,
 }
 
 impl Default for ServerConfig {
@@ -49,6 +52,7 @@ impl Default for ServerConfig {
             two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
+            tool_profile: sace_mcp::ToolProfile::Full,
         }
     }
 }

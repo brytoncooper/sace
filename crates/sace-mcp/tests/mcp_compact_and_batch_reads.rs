@@ -1,6 +1,7 @@
 //! Regression tests for #69 (compact MCP JSON, empty-warnings omission, `list_containers` compact),
 //! #70 (slim `read_symbol` + opt-in context pack + read-set preservation), #71 (deduplicated batch
 //! `read_symbols` for snapshot and open-tx reads), slim `stage_batch` replies, and `grep_graph` `path_prefix`.
+//! Also #72: the response token budget on the unbounded read tools (structural truncation).
 
 #![allow(
     clippy::unwrap_used,
@@ -10,7 +11,7 @@
 )]
 
 use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
-use sace_mcp::{McpServer, ToolRequest, ToolResponse};
+use sace_mcp::{McpServer, ToolRequest, ToolResponse, token_budget::TokenBudget};
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
     Snapshot, SymbolId, SymbolVersion,
@@ -418,4 +419,270 @@ fn grep_graph_path_prefix_scopes_results() {
     let hits = scoped.result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["path"], json!("pkg/a/mod.mock"));
+}
+
+/// A store whose one container holds `n` members, every body containing `needle`, served by a
+/// server pinned to the default response budget (independent of the environment).
+fn wide(n: usize) -> (McpServer, MemoryStore) {
+    let ids: Vec<String> = (0..n).map(|i| format!("sym_w{i:05}")).collect();
+    let mut ctr = Container::new("ctr_wide", "mock", "module", "pkg/wide/mod.mock", false);
+    ctr.members = ids.iter().map(|id| id.as_str().into()).collect();
+    ctr.rehash();
+    let symbols: BTreeMap<SymbolId, SymbolVersion> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let name = format!("wide_{i:05}");
+            let body = format!("fn {name}(input: &str) -> usize {{ needle(input); input.len() }}");
+            let order = u32::try_from(i).unwrap();
+            (
+                id.as_str().into(),
+                sym(id, "ctr_wide", &name, &body, order, &[]),
+            )
+        })
+        .collect();
+    let snap = Snapshot::from_maps(symbols, BTreeMap::from([("ctr_wide".into(), ctr)]));
+    let (store, _root) = MemoryStore::init_with_root(snap, "main");
+    let server = McpServer::new(2, 10).with_response_budget(Some(TokenBudget::default()));
+    (server, store)
+}
+
+#[test]
+fn response_budget_truncates_huge_read_replies_into_valid_marked_json() {
+    let (mut server, mut store) = wide(1_000);
+    let cases = [
+        (
+            "grep_graph",
+            json!({ "pattern": "needle", "limit": 5_000 }),
+            "/hits",
+        ),
+        (
+            "search_symbols",
+            json!({ "query": "wide_", "limit": 5_000 }),
+            "/matches",
+        ),
+        (
+            "read_container",
+            json!({ "container_id": "ctr_wide" }),
+            "/outline",
+        ),
+    ];
+    for (tool, params, list) in cases {
+        let resp = call(&mut server, &mut store, "s1", tool, params);
+        assert!(resp.ok, "{tool}: {}", resp.result);
+        let text = serde_json::to_string(&resp.result).unwrap();
+        assert!(text.len() <= 100_000, "{tool}: {} bytes", text.len());
+        // Always valid structured JSON, never a cut-off string.
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["truncated"], json!(true), "{tool}");
+        let kept = parsed
+            .pointer(list)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert!(kept > 0 && kept < 1_000, "{tool}: kept {kept}");
+        assert_eq!(parsed["omitted_items"], json!(1_000 - kept), "{tool}");
+        assert!(parsed["total_bytes"].as_u64().unwrap() > 100_000, "{tool}");
+        let hint = parsed["continuation_hint"].as_str().unwrap();
+        assert!(hint.contains(tool), "{tool}: {hint}");
+        assert_eq!(
+            parsed["truncation"]["sites"][0]["pointer"],
+            json!(list),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn per_call_max_bytes_and_max_tokens_override_the_server_budget() {
+    let (mut server, mut store) = wide(1_000);
+    let grep = |extra: Value| {
+        let mut params = json!({ "pattern": "needle", "limit": 5_000 });
+        if let (Value::Object(params), Value::Object(extra)) = (&mut params, extra) {
+            params.extend(extra);
+        }
+        params
+    };
+    let size = |resp: &ToolResponse| serde_json::to_string(&resp.result).unwrap().len();
+
+    let open = call(
+        &mut server,
+        &mut store,
+        "s1",
+        "grep_graph",
+        grep(json!({ "max_bytes": 10_000_000 })),
+    );
+    assert!(open.ok, "{}", open.result);
+    assert!(open.result.get("truncated").is_none());
+    assert_eq!(open.result["hits"].as_array().unwrap().len(), 1_000);
+
+    let by_tokens = call(
+        &mut server,
+        &mut store,
+        "s1",
+        "grep_graph",
+        grep(json!({ "max_tokens": 1_000 })),
+    );
+    assert_eq!(by_tokens.result["truncated"], json!(true));
+    assert!(size(&by_tokens) <= 4_000, "{}", size(&by_tokens));
+
+    // Both given: the tighter one wins.
+    let tighter = call(
+        &mut server,
+        &mut store,
+        "s1",
+        "grep_graph",
+        grep(json!({ "max_bytes": 2_000, "max_tokens": 1_000_000 })),
+    );
+    assert_eq!(tighter.result["truncated"], json!(true));
+    assert!(size(&tighter) <= 2_000, "{}", size(&tighter));
+
+    // A per-call budget below the floor is raised to it (1 KiB), never below.
+    let floor = call(
+        &mut server,
+        &mut store,
+        "s1",
+        "grep_graph",
+        grep(json!({ "max_bytes": 1 })),
+    );
+    assert_eq!(floor.result["truncated"], json!(true));
+    assert!(size(&floor) <= 1_024, "{}", size(&floor));
+
+    // Server-wide guard off: replies pass whole unless the call asks for a budget.
+    let mut server = server.with_response_budget(None);
+    assert_eq!(server.response_budget(), None);
+    let whole = call(&mut server, &mut store, "s1", "grep_graph", grep(json!({})));
+    assert!(whole.result.get("truncated").is_none());
+    assert_eq!(whole.result["hits"].as_array().unwrap().len(), 1_000);
+    let asked = call(
+        &mut server,
+        &mut store,
+        "s1",
+        "grep_graph",
+        grep(json!({ "max_bytes": 5_000 })),
+    );
+    assert_eq!(asked.result["truncated"], json!(true));
+    assert!(size(&asked) <= 5_000, "{}", size(&asked));
+}
+
+#[test]
+fn response_budget_never_touches_small_replies_failures_or_diagnostic_tools() {
+    // Default budget: small replies are identical to an unbudgeted server's.
+    let (budgeted, mut store) = seeded();
+    let mut budgeted = budgeted.with_response_budget(Some(TokenBudget::default()));
+    let mut unbudgeted = McpServer::new(2, 10).with_response_budget(None);
+    let reads = [
+        ("list_containers", json!({})),
+        ("search_symbols", json!({ "query": "o" })),
+        ("grep_graph", json!({ "pattern": "needle" })),
+        ("read_container", json!({ "container_id": "ctr_a" })),
+    ];
+    for (tool, params) in reads {
+        let with = call(&mut budgeted, &mut store, "s1", tool, params.clone());
+        let without = call(&mut unbudgeted, &mut store, "s2", tool, params);
+        assert!(with.ok, "{tool}: {}", with.result);
+        assert_eq!(with.result, without.result, "{tool}");
+        assert!(with.result.get("truncated").is_none(), "{tool}");
+    }
+
+    // A tiny server budget still cuts a budgeted read down to valid JSON...
+    let mut tiny =
+        McpServer::new(2, 10).with_response_budget(TokenBudget::with_hard_bytes(64).ok());
+    let grep = call(
+        &mut tiny,
+        &mut store,
+        "t",
+        "grep_graph",
+        json!({ "pattern": "needle" }),
+    );
+    assert!(grep.ok, "{}", grep.result);
+    assert_eq!(grep.result["truncated"], json!(true));
+    let text = serde_json::to_string(&grep.result).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), grep.result);
+
+    // ...but never another tool's reply, nor any failure. (`diff_tx` carries its own
+    // `truncated: false` field, so look for the budget marker's own keys.)
+    let untouched = |resp: &ToolResponse| {
+        assert_ne!(
+            resp.result.get("truncated"),
+            Some(&json!(true)),
+            "{}",
+            resp.result
+        );
+        for key in ["omitted_items", "total_bytes", "truncation"] {
+            assert!(resp.result.get(key).is_none(), "{key}: {}", resp.result);
+        }
+        assert!(serde_json::to_string(&resp.result).unwrap().len() > 64);
+    };
+    let read = call(
+        &mut tiny,
+        &mut store,
+        "t",
+        "read_symbol",
+        json!({ "symbol_id": "sym_1" }),
+    );
+    assert!(read.ok, "{}", read.result);
+    untouched(&read);
+    assert_eq!(
+        read.result["symbol"]["body"],
+        json!("fn one() { needle(); dep(); }")
+    );
+    let missing = call(
+        &mut tiny,
+        &mut store,
+        "t",
+        "read_container",
+        json!({ "container_id": "no_such_container_and_a_name_long_enough_to_bust_the_budget" }),
+    );
+    assert!(!missing.ok);
+    untouched(&missing);
+    assert!(
+        missing.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("no_such_container")
+    );
+
+    let empty_tx = call(&mut tiny, &mut store, "t", "begin_tx", json!({})).result["tx_id"]
+        .as_u64()
+        .unwrap();
+    let refused = call(
+        &mut tiny,
+        &mut store,
+        "t",
+        "commit",
+        json!({ "tx_id": empty_tx }),
+    );
+    assert!(!refused.ok, "{}", refused.result);
+    untouched(&refused);
+
+    let tx = call(&mut tiny, &mut store, "t", "begin_tx", json!({})).result["tx_id"]
+        .as_u64()
+        .unwrap();
+    let staged = call(
+        &mut tiny,
+        &mut store,
+        "t",
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": "sym_3", "body": "fn three() { needle(); }" }),
+    );
+    assert!(staged.ok, "{}", staged.result);
+    untouched(&staged);
+    for tool in ["preview_tx", "diff_tx"] {
+        let resp = call(&mut tiny, &mut store, "t", tool, json!({ "tx_id": tx }));
+        untouched(&resp);
+    }
+}
+
+#[test]
+fn budgeted_tools_advertise_max_bytes() {
+    let schemas = McpServer::tool_schemas();
+    for tool in schemas.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let props = &tool["inputSchema"]["properties"];
+        let budgeted = matches!(
+            name,
+            "list_containers" | "search_symbols" | "grep_graph" | "read_container"
+        );
+        assert_eq!(props.get("max_bytes").is_some(), budgeted, "{name}");
+    }
 }

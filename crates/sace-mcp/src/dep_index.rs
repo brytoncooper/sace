@@ -143,26 +143,24 @@ pub(crate) fn extend_tool_schemas(tools: &mut Value) {
                 "include_deps".into(),
                 json!({
                     "type": "boolean",
-                    "description": "Also search the read-only, lockfile-keyed external dependency \
-                        index (vendor/, node_modules/*.d.ts, .venv/) after the repo hits; \
-                        dependency hits carry source=dependency, package and read_only=true \
-                        (default false: results unchanged)",
+                    "description": "Also search the read-only lockfile-keyed dependency index \
+                        (vendor/, node_modules/*.d.ts, .venv/) after repo hits; those carry \
+                        source=dependency, package, read_only=true. Default false",
                 }),
             );
         } else if name == "read_symbol"
             && let Some(Value::String(desc)) = tool.get_mut("description")
         {
             desc.push_str(
-                ". A `dep:` symbol_id (from search_symbols include_deps) reads the read-only \
-                 dependency symbol instead (same as read_dependency)",
+                ". A `dep:` id reads the read-only dependency symbol (= read_dependency)",
             );
         }
     }
     all.push(json!({
         "name": "read_dependency",
-        "description": "Read one external dependency symbol (a `dep:` id from search_symbols \
-            include_deps=true): exact signature (contract), doc and body from the read-only, \
-            lockfile-keyed dependency index; never stageable or committable",
+        "description": "Read one external dependency symbol (`dep:` id from search_symbols \
+            include_deps): contract, doc and body from the read-only lockfile-keyed index; never \
+            stageable",
         "inputSchema": {
             "type": "object",
             "required": ["symbol_id"],

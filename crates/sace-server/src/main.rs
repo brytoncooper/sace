@@ -41,6 +41,9 @@ Commands:
                  [--tx-warn-threshold <n> (20, 0=off): soft advisory once a tx stages >= n items]
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
+                 [--tool-profile full|core|graph (full; else $SACE_TOOL_PROFILE)]: default MCP
+                   tools/list profile; clients override it per request with ?profile=. Hidden
+                   tools stay callable and role checks are unchanged
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
                    read: graph queries; commit (alias agent): + stage, commit, branches,
@@ -254,6 +257,17 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
     if lease_ms == 0 || workers == 0 || test_slots == 0 {
         return err("--lease-ms, --workers and --test-slots must be greater than zero");
     }
+    // Fail closed on a typo instead of silently advertising every tool.
+    let env_profile = std::env::var(sace_mcp::tool_profiles::TOOL_PROFILE_ENV).ok();
+    let tool_profile =
+        sace_mcp::ToolProfile::resolve(args.opt("tool-profile"), env_profile.as_deref()).map_err(
+            |e| {
+                CliError(format!(
+                    "--tool-profile / ${}: {e}",
+                    sace_mcp::tool_profiles::TOOL_PROFILE_ENV
+                ))
+            },
+        )?;
     Ok(ServerConfig {
         bind_addr: args.opt("bind").unwrap_or(&defaults.bind_addr).to_string(),
         data_dir: args.data_dir(),
@@ -263,6 +277,7 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             .parsed("two-phase-max-symbols", defaults.two_phase_max_symbols)?,
         tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
         test_slots_per_repo: test_slots,
+        tool_profile,
         ..defaults
     })
 }
@@ -282,6 +297,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
             "two-phase-max-symbols",
             "tx-warn-threshold",
             "test-slots",
+            "tool-profile",
         ],
     )?;
     args.no_positional("serve")?;

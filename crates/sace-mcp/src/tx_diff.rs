@@ -180,12 +180,12 @@ impl McpServer {
     pub(crate) fn diff_tx_tool_schema() -> Value {
         json!({
             "name": "diff_tx",
-            "description": "Read-only unified diff of YOUR open tx against its base snapshot (never commits or mutates it): per-symbol changes (created / modified / deleted with the changed fields: body, contract, moved, renamed, meta; re-rank-only and byte-identical writes are omitted) with a body diff each, and every touched container projected at tx.base and tx.base + staged and diffed per file (created / deleted files, import / header edits, members added / removed). unified_diff concatenates the file diffs (git diff format)",
+            "description": "Read-only diff of YOUR open tx vs its base: per-symbol changes (created / modified / deleted; changed fields body, contract, moved, renamed, meta; re-rank-only and identical writes omitted) with body diffs, plus every touched container diffed per file (base vs base + staged). unified_diff = all file diffs (git format)",
             "inputSchema": { "type": "object", "required": ["tx_id"], "properties": {
                 "tx_id": { "type": "integer" },
-                "path": { "type": "string", "description": "Only containers (and their symbols) whose path equals or starts with this" },
+                "path": { "type": "string", "description": "Container path prefix" },
                 "symbol_id": { "type": "string", "description": "Only this staged symbol and its container(s)" },
-                "context_lines": { "type": "integer", "description": "Unchanged lines around each change (default 3, max 1000)" }
+                "context_lines": { "type": "integer", "description": "Default 3, max 1000" }
             } }
         })
     }

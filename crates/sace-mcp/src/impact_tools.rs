@@ -14,10 +14,10 @@ impl McpServer {
     pub(crate) fn impact_tool_schema() -> Value {
         json!({
             "name": "find_impacted_tests",
-            "description": "Impact-scoped test selection: transitive, cycle-safe reverse-edge BFS from the seeds (YOUR open tx's staged writes + import-changed containers, and/or symbol_ids) to every reachable test symbol (Rust #[test] / #[tokio::test] fns and test modules, TS/JS test()/it() in *.test.* / *.spec.*, Python test_* in test_*.py / *_test.py, PHP test* / #[Test] / @test in *Test.php / tests/). Returns tests, visited_symbols, suggested_filters per runner (cargo / pytest / node / phpunit) and fallback_to_full + fallback_reason when selection is not provably sound (manifest / build script / test config edit, macro seed, unresolved edges naming a visited symbol, no tests, BFS cap): then run the FULL suite",
+            "description": "Impact-scoped test selection: cycle-safe reverse-edge BFS from seeds (YOUR open tx's staged writes + import-changed containers, and/or symbol_ids) to reachable tests (Rust #[test], TS/JS test() / it() in *.test.* / *.spec.*, Python test_*, PHP *Test.php). Returns tests, visited_symbols, suggested_filters per runner, and fallback_to_full + fallback_reason when selection is not provably sound (manifest / build / test-config edit, macro seed, unresolved edge, no tests, BFS cap): then run the FULL suite",
             "inputSchema": { "type": "object", "properties": {
-                "tx_id": { "type": "integer", "description": "Seeds = this open tx's staged writes (+ symbol_ids); mutually exclusive with ref" },
-                "ref": { "type": "string", "description": "Ref name (default main), a SACE commit id, or a Git commit SHA; needs symbol_ids" },
+                "tx_id": { "type": "integer", "description": "Seeds = this open tx's staged writes; exclusive with ref" },
+                "ref": { "type": "string", "description": "Ref, commit id or Git SHA (default main); needs symbol_ids" },
                 "symbol_ids": { "type": "array", "items": { "type": "string" }, "description": "Extra (or, without tx_id, the only) seed symbols" }
             } }
         })
