@@ -39,7 +39,7 @@ The failure mode to avoid is **split-brain**: some of a repository's files live 
 
 Register the repository with an opaque passthrough adapter for the files your language will own: every file becomes ONE container holding ONE `document` symbol whose body is the whole file, so projection is byte-exact by construction and agents edit those files through SACE transactions like everything else.
 
-- The built-in `text=builtin` passthrough is tracked in [#3](https://github.com/brytoncooper/sace/issues/3). Until it lands on `main`, any stdio passthrough sidecar works; [`crates/sace-server/tests/fixtures/passthrough_adapter.py`](../crates/sace-server/tests/fixtures/passthrough_adapter.py) is a ~100-line reference (one `document` symbol per file, empty diagnostics, byte-exact `project_container`).
+- The built-in `text=builtin:**` passthrough is enabled by default ([#128](https://github.com/sace-dev/sace/issues/128), [#3](https://github.com/sace-dev/sace/issues/3)); [`crates/sace-server/tests/fixtures/passthrough_adapter.py`](../crates/sace-server/tests/fixtures/passthrough_adapter.py) is a ~100-line stdio reference (one `document` symbol per file, empty diagnostics, byte-exact `project_container`).
 - Edits to those files are whole-file edits (no symbol-level `callers` / `impact` yet), but nothing drifts between disk and the graph, and Git export stays lossless.
 
 ### Build the adapter

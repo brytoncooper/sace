@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to SACE are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and SACE follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- **Unified `sace` CLI** (`sace up`, `share`, `join`, `connect`, `pr`, `diff`, `doctor`, `status`, `stats`, `down`, `service`, `server`) with live repo onboarding, background `origin/main` auto-sync, pinned-TLS Ed25519 sharing, and per-project MCP + no-worktree agent configuration.
+- **Embedded live status & diff UI** served at `/` and `/ui` with strict SHA-256 CSP, dark/light mode, DB health, load metrics, repo sync state, live SSE feed, and clickable commit-diff drawers.
+- **Symbol-grouped diffs** via `sace diff`, `diff_refs` MCP, and `GET /v1/repos/{repo}/diff` (omitting rank-only shifts and flagging `[CONTRACT CHANGED]`).
+- **1-step & stacked GitHub PR export** via `sace pr`, `export_pr` MCP, and `POST /v1/repos/{repo}/git/pr` with `--commits`, `--agent`, and `--stack` dependency closure.
+- **Lean 4 language adapter** (`adapters/lean/`) with byte-exact projection over all 30 SACE Lean 4 proofs, Lake checking, and `sorry` rejection.
+- **Fast Rust & Windows parity:** snapshot-only `Cargo.toml` / new-crate validation with incremental mirrors, multi-workspace monorepo support with `[workspace.lints]` and `[patch]`, cross-crate workspace dependency edges, transitive `rustc-direct` replay, Windows path & CRLF surgical export parity, grouped `use` blank-line preservation, and prebuilt build-artifact pass-through in `run_tests` sandboxes.
+- **Lean MCP agent loop:** one-shot `apply_edits` with MVCC read-set guard, batch discovery (`grep_graph`, `search_symbols`, `read_container`), `read_neighborhood`, `--tool-profile graph`, default `core` MCP profile, slim staging receipts (`include_refs` opt-in), and default `text=builtin:**` catch-all passthrough.
+- **Operations & observability:** `sace service` (launchd / systemd / Windows Task Scheduler), non-root `Dockerfile`, stdio adapter bundle pinning (`repo pin`), `doctor --runtime` health check, and automatic local metadata-only agent workflow telemetry with offline `sace stats`.

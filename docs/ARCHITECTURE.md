@@ -1,6 +1,6 @@
 # SACE Architecture
 
-For full wire schemas and protocol rules, read [SACE-v2-spec.md](../SACE-v2-spec.md). For the 3-ring maintenance boundary (Ring 0 frozen substrate vs. Ring 1 language adapters vs. Ring 2 framework/runner surface), see [MAINTENANCE_SURFACE.md](./MAINTENANCE_SURFACE.md). This document summarizes how the running system fits together.
+For full wire schemas and protocol rules, read [SACE-v2-spec.md](./SACE-v2-spec.md). For the 3-ring maintenance boundary (Ring 0 frozen substrate vs. Ring 1 language adapters vs. Ring 2 framework/runner surface), see [MAINTENANCE_SURFACE.md](./MAINTENANCE_SURFACE.md). This document summarizes how the running system fits together.
 
 ## Three-Layer Separation
 
@@ -15,7 +15,7 @@ flowchart TD
     Core -. "commit events & CAS refs" .-> CI["Layer 3 (Parked): Optional CI / Verification Consumers"]
 ```
 
-- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-mcp`; crate DAG in [`/ARCHITECTURE.md`](../ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, snapshot pinning, GC, and the MCP tool interface. Contains zero language-specific parsing or type rules.
+- **Layer 1 (`crates/sace-model`, `sace-engine`, `sace-store-sqlite`, `sace-adapter-stdio`, `sace-git`, `sace-mcp`; crate DAG in [`CRATE_ARCHITECTURE.md`](./CRATE_ARCHITECTURE.md)):** Owns immutable symbols, containers, dependency edges, handle-only transactions, two-phase commits, interactive `rebase_tx`, N-way causal merges, snapshot pinning, GC, and the MCP tool interface. Contains zero language-specific parsing or type rules.
 - **Layer 2 (`adapters/`):** Implements the 7-method stdio JSON-RPC `LanguageAdapter` protocol (`import_repo`, `project_container`, `validate_scoped`, `impacted`, `compute_derived_writes`, `classify_compat`, plus parse/extract hooks). Any adapter satisfying the locality and reverse-impact axioms inherits the Lean 4 global soundness proofs.
 - **Layer 3 (Parked):** Test selection, coverage maps, `green` ref promotion, and auto-revert policies sit outside the core.
 

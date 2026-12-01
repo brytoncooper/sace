@@ -1,9 +1,9 @@
 //! # `sace-engine` — pure deterministic SACE state machine
 //!
 //! Deterministic-by-construction engine matching the formally verified SACE v3 specification
-//! (`SACE-v2-spec.md`), Quint models (`models/`) and Lean 4 proofs (`proofs/`).
+//! (`docs/SACE-v2-spec.md`), Quint models (`models/`) and Lean 4 proofs (`proofs/`).
 //!
-//! Invariants (see `ARCHITECTURE.md`):
+//! Invariants (see `docs/CRATE_ARCHITECTURE.md`):
 //! - zero storage-backend or language assumptions: storage plugs in via [`ObjectStore`], every
 //!   language via [`LanguageAdapter`]. Enforced by the crate DAG (this crate cannot name
 //!   `rusqlite`, `sace-store-sqlite`, `sace-adapter-stdio` or `sace-git`) and `deny.toml`.

@@ -6,7 +6,7 @@ The protocol models in [`models/`](../../models/README.md) are SACE's own Quint 
 
 - **Runtime:** a Node ESM package (`dist/index.js`, built with `tsc`). It wraps the official `@informalsystems/quint` front end, which is a regular dependency in `package.json`.
 - **Language / soundness:** container and symbol language `quint`, `SoundnessMode::StaticSound`. Quint is statically typed and resolves every name, so the adapter checks the graph exactly.
-- **Issue:** [#9](https://github.com/brytoncooper/sace/issues/9).
+- **Issue:** [#9](https://github.com/sace-dev/sace/issues/9).
 
 ## Build and Run
 
