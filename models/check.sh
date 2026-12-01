@@ -23,6 +23,10 @@
 #        ./check.sh git_provenance Model 22: export -> GitHub squash/rebase merge -> re-import provenance (no false self-conflict, fail-closed on human edit, no local clobber)
 #        ./check.sh promote        Model 23: atomic live adapter promotion (byte-exact gate, fail-closed, journaled crash recovery, MVCC tx safety, admin RBAC)
 #        ./check.sh offlock_tx_staging Model 24: off-lock tx staging & preview (per-tx Mutating/Committing guard, no lost writes, no resurrection, cross-tx progress, pure preview)
+#        ./check.sh durable_tx_restart Model 25: crash-durable monotonic tx_id, (agent, session) ownership, durable staged ops, stateless HMAC sessions, idempotent commits (#99)
+#        ./check.sh remote_worker_pool Model 26: supervised sidecars & remote compiler/test worker pool (fail-closed, generation fencing, scratch isolation, crash respawn) (#100)
+#        ./check.sh server_scheduler_lanes Model 27: 3-lane scheduler & weighted MemoryBudget admission control (bounded RAM, exclusive slots, zero fast-lane HOL, clean idle) (#101)
+#        ./check.sh group_commit_bisect Model 28: pre-commit bisecting group commit (soundness, zero reverts, MVCC serializability, bad-peer isolation) (#102)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -724,6 +728,70 @@ check_offlock_tx_staging() {
   echo
 }
 
+check_durable_tx_restart() {
+  local f=durable_tx_restart.qnt
+  echo "#### Model 25: crash-durable monotonic tx_id, (agent, session) ownership & stateless HMAC sessions ($f)"
+  tlc $f "real: all 5 invariants (exhaustive)"                    dtr_real "invAll" ok
+  tlc $f "bug 1: RAM tx_id counter    -> tx_id reused on crash"   dtr_bug_ram_counter_reset     "invNoTxIdReuse"            violation
+  tlc $f "bug 1: RAM tx_id counter    -> cross-session aliasing"  dtr_bug_ram_counter_reset     "invNoCrossSessionAliasing" violation
+  tlc $f "bug 2: agent-only ownership -> cross-session aliasing"  dtr_bug_agent_only_ownership  "invNoCrossSessionAliasing" violation
+  tlc $f "bug 3: drop staged on crash -> acked stage lost"        dtr_bug_drop_staged_on_crash  "invAckedStageDurable"      violation
+  tlc $f "bug 4: RAM session table    -> session lost on restart" dtr_bug_ram_session_table     "invSessionSurvivesRestart" violation
+  tlc $f "bug 5: RAM idem log         -> duplicate commit"        dtr_bug_idem_log_in_ram       "invIdempotentCommit"       violation
+  obs $f "reachable: staged op survives crash and commits"        dtr_real "obsStageSurvivesCrashAndCommits"
+  obs $f "reachable: cross-session access on same token refused"  dtr_real "obsCrossSessionSameTokenRefused"
+  obs $f "reachable: commit retry after crash is idempotent"      dtr_real "obsRetryAfterCrashIdempotent"
+  obs $f "reachable: begin_tx after restart gets fresh id"        dtr_real "obsBeginAfterRestart"
+  echo
+}
+
+check_remote_worker_pool() {
+  local f=remote_worker_pool.qnt
+  echo "#### Model 26: supervised sidecars & remote compiler/test worker pool ($f)"
+  tlc $f "real: fail-closed, isolated, no wedge, stale gen rej"   rwp_real         "invAll" ok
+  tlc $f "real: retries exhausted -> fail closed (Error)"         rwp_real_exhaust "invAll" ok
+  tlc $f "bug 1: no respawn           -> permanent Broken pipe"   rwp_bug_no_respawn         "invNoPermanentWedge"             violation
+  tlc $f "bug 2: EOF read as Pass     -> fail-open validation"    rwp_bug_fail_open_on_crash "invFailClosedValidation"         violation
+  tlc $f "bug 3: accept stale gen     -> fail-open validation"    rwp_bug_accept_stale_gen   "invFailClosedValidation"         violation
+  tlc $f "bug 3: accept stale gen     -> stale gen accepted"      rwp_bug_accept_stale_gen   "invStaleGenRejected"             violation
+  tlc $f "bug 4: dirty scratch        -> cross-snapshot bytes"    rwp_bug_dirty_scratch      "invNoCrossSnapshotContamination" violation
+  obs $f "reachable: crash -> respawn -> valid job passes"        rwp_real "obsCrashThenRespawnThenPass"
+  obs $f "reachable: invalid job fails closed after crash"        rwp_real "obsInvalidFailsClosedAfterCrash"
+  obs $f "reachable: stale-generation reply ignored"              rwp_real "obsStaleReplyIgnored"
+  echo
+}
+
+check_server_scheduler_lanes() {
+  local f=server_scheduler_lanes.qnt
+  echo "#### Model 27: 3-lane scheduler & weighted MemoryBudget admission control ($f)"
+  tlc $f "real: bounded RAM, exclusive slots, no HOL, clean idle" ssl_real "invAll" ok
+  tlc $f "bug 1: count-only test cap  -> RAM budget exceeded"     ssl_bug_unbounded_test_ram    "invMemBounded"        violation
+  tlc $f "bug 2: leak permit on cancel -> leaked weight"          ssl_bug_leak_permit_on_cancel "invMemBounded"        violation
+  tlc $f "bug 2: leak permit on cancel -> dirty idle state"       ssl_bug_leak_permit_on_cancel "invCleanIdle"         violation
+  tlc $f "bug 3: no slot check        -> shared worker slot"      ssl_bug_shared_slot           "invSlotExclusive"     violation
+  tlc $f "bug 4: fast lane needs slot -> head-of-line block"      ssl_bug_shared_pool_hol       "invNoFastHolBlocking" violation
+  obs $f "reachable: fast AST admitted while RAM+slots full"      ssl_real "obsFastDuringFullMem"
+  obs $f "reachable: overloaded test rejected with 429"           ssl_real "obsReject429"
+  obs $f "reachable: cancel + timeout recover cleanly"            ssl_real "obsRecoverAfterCancelTimeout"
+  obs $f "reachable: all compiler slots run in parallel"          ssl_real "obsAllSlotsUsedInParallel"
+  echo
+}
+
+check_group_commit_bisect() {
+  local f=group_commit_bisect.qnt
+  echo "#### Model 28: pre-commit bisecting group commit ($f)"
+  tlc $f "real: sound, no reverts, no lost updates, good kept"    gcb_real "invAll" ok
+  tlc $f "bug 1: commit before check  -> invalid tx on main"      gcb_bug_commit_before_validate         "invNeverCommitsInvalid"     violation
+  tlc $f "bug 1: commit before check  -> main reverted"           gcb_bug_commit_before_validate         "invNoReverts"               violation
+  tlc $f "bug 2: reject whole batch   -> valid peer dropped"      gcb_bug_reject_whole_batch             "invValidNotDroppedByBadPeer" violation
+  tlc $f "bug 3: skip right recheck   -> pairwise conflict lands" gcb_bug_skip_recheck_after_left_commit "invNeverCommitsInvalid"     violation
+  tlc $f "reachable (TLC): multi-tx batch lands in 1 pass"        gcb_real "notObsBatchLandedMulti"               violation
+  tlc $f "reachable (TLC): bisect isolates bad & lands good"      gcb_real "notObsBisectIsolatedBadAndLandedGood" violation
+  tlc $f "reachable (TLC): pairwise conflict isolated on split"   gcb_real "notObsPairwiseConflictIsolated"       violation
+  tlc $f "reachable (TLC): stale tx rebased & landed"             gcb_real "notObsStaleRebasedLanded"             violation
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -749,8 +817,12 @@ case "$which" in
   git_provenance) check_git_provenance ;;
   promote)   check_adapter_promotion ;;
   offlock_tx_staging) check_offlock_tx_staging ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings or all)"; exit 2 ;;
+  durable_tx_restart) check_durable_tx_restart ;;
+  remote_worker_pool) check_remote_worker_pool ;;
+  server_scheduler_lanes) check_server_scheduler_lanes ;;
+  group_commit_bisect) check_group_commit_bisect ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
