@@ -923,6 +923,41 @@ test("tsconfig `paths` resolve from the config that sets them when the TypeScrip
   assert.ok(msgs.some((m) => m.includes("toUpperCase")), JSON.stringify(msgs));
 });
 
+test("a package with its own node_modules still resolves hoisted @types from the workspace install (tsgo)", () => {
+  // bun / pnpm layout: the workspace install holds the package and its hoisted `@types`; each workspace
+  // package gets a small `node_modules` with only its direct deps (here the JS-only package itself).
+  const root = scratch("pkg-node-modules");
+  fs.mkdirSync(path.join(root, ".git"));
+  const jsOnly = { "package.json": `{ "name": "fake-lib", "main": "index.js" }\n`, "index.js": "exports.shout = (s) => s.toUpperCase();\n" };
+  const files: Record<string, string> = {
+    "frontend/package.json": `{ "name": "workspace", "private": true }\n`,
+    "frontend/tsconfig.base.json": `{
+  "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "noEmit": true }
+}
+`,
+    "frontend/node_modules/@types/fake-lib/package.json": `{ "name": "@types/fake-lib", "types": "index.d.ts" }\n`,
+    "frontend/node_modules/@types/fake-lib/index.d.ts": "export declare function shout(s: string): string;\n",
+    "frontend/libs/b/package.json": `{ "name": "b", "dependencies": { "fake-lib": "1.0.0" } }\n`,
+    "frontend/libs/b/tsconfig.json": `{ "extends": "../../tsconfig.base.json", "include": ["src"] }\n`,
+    "frontend/libs/b/src/use.ts": `import { shout } from "fake-lib";\n\nexport function loud(): string {\n  return shout("hi");\n}\n`,
+  };
+  for (const [rel, text] of Object.entries(jsOnly)) {
+    files[`frontend/node_modules/fake-lib/${rel}`] = text;
+    files[`frontend/libs/b/node_modules/fake-lib/${rel}`] = text;
+  }
+  writeTree(root, files);
+  const snap = importRepo(root);
+  const loud = sym(snap, "loud");
+  assert.deepEqual(validateScopedTsgo(snap, [loud.symbol_id]).map((d) => d.message), []);
+  // The types really are in use: a wrong argument type through the import still fails.
+  const broken: Snapshot = {
+    ...snap,
+    symbols: { ...snap.symbols, [loud.symbol_id]: { ...loud, body: loud.body.replace('shout("hi")', "shout(42)") } },
+  };
+  const msgs = validateScopedTsgo(broken, [loud.symbol_id]).map((d) => d.message);
+  assert.ok(msgs.some((m) => m.includes("TS2345")), JSON.stringify(msgs));
+});
+
 test("pre-existing TS2307 of an unbuilt external module is baselined; new imports and type errors still fail (tsc and tsgo)", () => {
   const root = scratch("unbuilt");
   writeTree(root, {

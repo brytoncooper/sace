@@ -2380,6 +2380,35 @@ let tsgoEnvWatch: ConfigWatch | null = null;
 
 const tsgoWrittenFiles = new Map<string, string>();
 
+/** Repo-relative directories already checked for a package-local `node_modules` in the current overlay. */
+const tsgoNodeModulesChecked = new Set<string>();
+
+/**
+ * Mirror every package-local `node_modules` from `relFile`'s directory up to the repo root into the
+ * overlay at the same relative position, so a projected file resolves packages exactly as it does on
+ * disk (its own package's direct deps first, then the workspace install). Each directory is checked once
+ * per overlay.
+ */
+function linkPackageNodeModules(wsDir: string, relFile: string, mapRel: (rel: string) => string): void {
+  const repoRoot = configuredRepoRoot;
+  if (!repoRoot) return;
+  let dir = path.posix.dirname(toPosix(relFile));
+  while (dir && dir !== "." && dir !== "/" && !tsgoNodeModulesChecked.has(dir)) {
+    tsgoNodeModulesChecked.add(dir);
+    const real = path.join(repoRoot, dir, "node_modules");
+    if (fs.existsSync(real)) {
+      const dest = path.join(wsDir, mapRel(dir), "node_modules");
+      try {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.symlinkSync(real, dest, "junction");
+      } catch {
+        // already linked
+      }
+    }
+    dir = path.posix.dirname(dir);
+  }
+}
+
 let tsgoWrittenConfig: string | null = null;
 
 type ProjectionFingerprint = Array<string | number | boolean | null>;
@@ -2488,7 +2517,10 @@ function discoverRepoEnv(repoRoot: string | null, probePath?: string | null, wat
       if (fs.existsSync(path.join(cur, "tsconfig.base.json")) || fs.existsSync(path.join(cur, "nx.json"))) {
         workspaceRoot = cur;
       }
-      if (!nodeModulesDir && fs.existsSync(path.join(cur, "node_modules")) && fs.existsSync(path.join(cur, "package.json"))) {
+      // Keep the outermost `node_modules` (the workspace install, where hoisted `@types/*` live), not
+      // the nearest: bun / pnpm give every package its own small `node_modules` of direct deps only.
+      // Package-local ones are mirrored per directory by `linkPackageNodeModules`.
+      if (fs.existsSync(path.join(cur, "node_modules")) && fs.existsSync(path.join(cur, "package.json"))) {
         nodeModulesDir = path.join(cur, "node_modules");
         if (!workspaceRoot) workspaceRoot = cur;
       }
@@ -2545,6 +2577,7 @@ function ensureTsgoWorkspace(probePath?: string | null): { wsDir: string; env: D
   }
   closeTsgoApiSession();
   tsgoWrittenFiles.clear();
+  tsgoNodeModulesChecked.clear();
   tsgoWrittenConfig = null;
   tsgoOverlayCache.clear();
   if (tsgoWorkspaceDir && fs.existsSync(tsgoWorkspaceDir)) {
@@ -2849,6 +2882,7 @@ function syncTsgoOverlay(snapshot: Snapshot, toCheck: string[]): TsgoOverlayStat
       currentWsPaths.add(wsRel);
       symbolMaps.set(wsRel, proj.maps[relPath] ?? []);
       fileTexts.set(wsRel, content);
+      linkPackageNodeModules(wsDir, relPath, mapRel);
       const onDisk = tsgoWrittenFiles.get(wsRel);
       if (onDisk !== content) {
         const outPath = path.join(wsDir, wsRel);
