@@ -3443,3 +3443,320 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
         "already registered after restart"
     );
 }
+
+/// Gate of [`GatedPython`]: every gated call reports itself on `entered`, then waits until the
+/// test opens the gate.
+#[derive(Default)]
+struct AdapterGate {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<&'static str>>>,
+}
+
+impl AdapterGate {
+    fn hold(&self, method: &'static str) {
+        if let Some(sent) = self.entered.lock().unwrap().as_ref() {
+            let _ = sent.send(method);
+        }
+        // Bounded (~1 min) without reading a clock: 20 ms waits.
+        let mut open = self.open.lock().unwrap();
+        for _ in 0..3_000 {
+            if *open {
+                break;
+            }
+            open = self
+                .opened
+                .wait_timeout(open, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// The real Python sidecar behind a gate: with `gate`, its symbol analysis and validation (the
+/// slow compiler calls of `write_symbol` / `preview_tx`) block until the gate opens. Every
+/// other method passes straight through. One sidecar answers one call at a time.
+struct GatedPython {
+    inner: sace_adapter_stdio::StdioAdapter,
+    gate: Option<Arc<AdapterGate>>,
+}
+
+impl GatedPython {
+    fn spawn(repo_root: &Path, gate: Option<Arc<AdapterGate>>) -> Self {
+        let (_, command) = python_adapters().remove(0);
+        let rest: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+        let root = repo_root.display().to_string();
+        let inner = sace_adapter_stdio::StdioAdapter::spawn_with_env(
+            "python",
+            sace_engine::SoundnessMode::DynamicPartial,
+            &command[0],
+            &rest,
+            &[("SACE_REPO_ROOT", root.as_str())],
+        )
+        .unwrap();
+        Self { inner, gate }
+    }
+
+    fn hold(&self, method: &'static str) {
+        if let Some(gate) = &self.gate {
+            gate.hold(method);
+        }
+    }
+}
+
+impl sace_engine::LanguageAdapter for GatedPython {
+    fn language(&self) -> &str {
+        self.inner.language()
+    }
+    fn soundness_mode(&self) -> sace_engine::SoundnessMode {
+        self.inner.soundness_mode()
+    }
+    fn compute_derived_writes(
+        &self,
+        snapshot: &sace_model::Snapshot,
+        writes: &BTreeMap<String, sace_model::SymbolVersion>,
+    ) -> BTreeMap<String, sace_model::SymbolVersion> {
+        self.inner.compute_derived_writes(snapshot, writes)
+    }
+    fn classify_compat(
+        &self,
+        old: &sace_model::Contract,
+        new: &sace_model::Contract,
+    ) -> sace_engine::CompatClass {
+        self.inner.classify_compat(old, new)
+    }
+    fn impacted(&self, snapshot: &sace_model::Snapshot, target: &String) -> BTreeSet<String> {
+        self.inner.impacted(snapshot, target)
+    }
+    fn validate_scoped(
+        &self,
+        overlay: &sace_model::Snapshot,
+        to_check: &BTreeSet<String>,
+    ) -> Result<(), Vec<sace_model::Diagnostic>> {
+        self.hold("validate_scoped");
+        self.inner.validate_scoped(overlay, to_check)
+    }
+    fn project_container(
+        &self,
+        snapshot: &sace_model::Snapshot,
+        container_id: &String,
+    ) -> Result<sace_model::ProjectedContainer, String> {
+        self.inner.project_container(snapshot, container_id)
+    }
+    fn analyze_symbol(
+        &self,
+        overlay: &sace_model::Snapshot,
+        symbol: &sace_model::SymbolVersion,
+    ) -> Result<(BTreeSet<sace_model::DependencyEdge>, sace_model::Contract), String> {
+        self.hold("analyze_symbol");
+        self.inner.analyze_symbol(overlay, symbol)
+    }
+    fn analyze_symbol_with_doc(
+        &self,
+        overlay: &sace_model::Snapshot,
+        symbol: &sace_model::SymbolVersion,
+    ) -> Result<sace_engine::SymbolAnalysis, String> {
+        self.hold("analyze_symbol_with_doc");
+        self.inner.analyze_symbol_with_doc(overlay, symbol)
+    }
+    fn parse_symbol(&self, body: &str) -> Result<sace_engine::ParsedSymbol, String> {
+        self.hold("parse_symbol");
+        self.inner.parse_symbol(body)
+    }
+    fn parse_symbol_in_language(
+        &self,
+        language: &str,
+        body: &str,
+    ) -> Result<sace_engine::ParsedSymbol, String> {
+        self.hold("parse_symbol_in_language");
+        self.inner.parse_symbol_in_language(language, body)
+    }
+    fn import_repo(&self, repo_root: &str) -> Result<sace_model::Snapshot, String> {
+        self.inner.import_repo(repo_root)
+    }
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        self.inner.language_for_path(path)
+    }
+    fn finalize_contract(
+        &self,
+        symbol: &sace_model::SymbolVersion,
+        contract: &sace_model::Contract,
+    ) -> sace_model::Contract {
+        self.inner.finalize_contract(symbol, contract)
+    }
+    fn analysis_seed_patterns(&self, symbol: &sace_model::SymbolVersion) -> Vec<String> {
+        self.inner.analysis_seed_patterns(symbol)
+    }
+    fn link_partial_import(
+        &self,
+        context: &sace_model::Snapshot,
+        partial: &mut sace_model::Snapshot,
+    ) -> Result<(), String> {
+        self.inner.link_partial_import(context, partial)
+    }
+    fn import_files(
+        &self,
+        repo_root: &str,
+        rel_paths: &[String],
+    ) -> Result<sace_model::Snapshot, String> {
+        self.inner.import_files(repo_root, rel_paths)
+    }
+    fn plan_move_containers(
+        &self,
+        snapshot: &sace_model::Snapshot,
+        moves: &[sace_engine::ContainerMoveRequest],
+    ) -> Result<sace_engine::MovePlan, String> {
+        self.inner.plan_move_containers(snapshot, moves)
+    }
+    fn rename_symbol_body(
+        &self,
+        language: &str,
+        body: &str,
+        old_name: &str,
+        new_name: &str,
+        is_definition: bool,
+    ) -> Result<(String, usize), String> {
+        sace_engine::LanguageAdapter::rename_symbol_body(
+            &self.inner,
+            language,
+            body,
+            old_name,
+            new_name,
+            is_definition,
+        )
+    }
+}
+
+/// Opens the gate when dropped (also on a panicking test).
+struct OpenGateOnDrop(Arc<AdapterGate>);
+
+impl Drop for OpenGateOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// A `read_symbol` result's body without its trailing newline.
+fn body_of(read: &Value) -> &str {
+    read["symbol"]["body"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_end()
+}
+
+/// Issue #64 over real HTTPS: while agent A's `write_symbol` sits in a slow adapter call on the
+/// compiler pool's worker, agent B's `begin_tx`, tx-scoped and tx-free `read_symbol` and
+/// `abort` all answer (A still blocked); a second mutation or a commit of A's OWN tx meanwhile
+/// is refused `409` (`TX_BUSY`), and A's write lands exactly once (then previews and commits
+/// through the pool).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
+    let server = boot_server("slow-adapter", &["repo-a"]).await;
+    let repo = server.repo("repo-a");
+    let root = server.dir.join("src").join("repo-a");
+    let gate = Arc::new(AdapterGate::default());
+    // A failed assertion must not leave A's call parked in the adapter.
+    let _open_on_exit = OpenGateOnDrop(Arc::clone(&gate));
+    let (sent, entered) = std::sync::mpsc::channel();
+    *gate.entered.lock().unwrap() = Some(sent);
+    // Distinct sidecars: an ungated guard (reads, Phase 2 guards) and gated pool workers.
+    let workers: Vec<Arc<dyn sace_engine::LanguageAdapter>> = (0..repo.worker_count())
+        .map(|_| {
+            let w: Arc<dyn sace_engine::LanguageAdapter> =
+                Arc::new(GatedPython::spawn(&root, Some(Arc::clone(&gate))));
+            w
+        })
+        .collect();
+    repo.install_routers(
+        registry::LiveRouters {
+            guard: Arc::new(GatedPython::spawn(&root, None)),
+            workers,
+        },
+        repo.adapter_specs(),
+    );
+    let alice_token = server.token("slow-alice", auth::Role::Commit, &["repo-a"]);
+    let bob_token = server.token("slow-bob", auth::Role::Commit, &["repo-a"]);
+    let alice = Arc::new(server.mcp("repo-a", &alice_token).await);
+    let bob = server.mcp("repo-a", &bob_token).await;
+    let ids = symbol_ids(&bob, "app.py").await;
+    let sym = ids["sym_03"].clone();
+    let tx_a = alice.ok("begin_tx", json!({})).await["tx_id"].clone();
+
+    // A's write blocks inside the gated worker's analysis.
+    let write = {
+        let (alice, sym, tx_a) = (Arc::clone(&alice), sym.clone(), tx_a.clone());
+        tokio::spawn(async move {
+            alice
+                .tool(
+                    "write_symbol",
+                    json!({ "tx_id": tx_a, "symbol_id": sym, "body": sym_body(3, 303) }),
+                )
+                .await
+        })
+    };
+    let wait_entered = || {
+        entered
+            .recv_timeout(Duration::from_mins(1))
+            .expect("A never reached the slow adapter")
+    };
+    tokio::task::block_in_place(wait_entered);
+
+    let bob_round = || async {
+        let started = tokio::time::Instant::now();
+        let tx_b = bob.ok("begin_tx", json!({})).await["tx_id"].clone();
+        let read = bob
+            .ok("read_symbol", json!({ "symbol_id": sym, "tx_id": tx_b }))
+            .await;
+        assert_eq!(body_of(&read), sym_body(3, 3).trim_end(), "{read}");
+        let read = bob.ok("read_symbol", json!({ "symbol_id": sym })).await;
+        assert_eq!(body_of(&read), sym_body(3, 3).trim_end(), "{read}");
+        bob.ok("abort", json!({ "tx_id": tx_b })).await;
+        started.elapsed()
+    };
+    let took = bob_round().await;
+    assert!(took < Duration::from_secs(5), "agent B waited {took:?}");
+    assert!(
+        !write.is_finished(),
+        "A's write finished before the gate opened"
+    );
+
+    // A's OWN tx is busy while its stage is in flight: a commit or second write is refused.
+    for (tool, args) in [
+        ("commit", json!({ "tx_id": tx_a, "message": "racing" })),
+        (
+            "write_symbol",
+            json!({ "tx_id": tx_a, "symbol_id": ids["sym_04"], "body": sym_body(4, 404) }),
+        ),
+    ] {
+        let (resp, rpc) = alice.call_raw(tool, &args, None).await;
+        assert_eq!(resp.status, StatusCode::CONFLICT, "{tool}: {}", resp.text());
+        assert_eq!(rpc["error"]["code"], json!(-32011), "{rpc}");
+    }
+
+    gate.release();
+    let staged = write.await.unwrap();
+    assert_eq!(staged["ok"], json!(true), "{staged}");
+    let mine = alice
+        .ok("read_symbol", json!({ "symbol_id": sym, "tx_id": tx_a }))
+        .await;
+    assert_eq!(body_of(&mine), sym_body(3, 303).trim_end(), "{mine}");
+    let preview = alice.ok("preview_tx", json!({ "tx_id": tx_a })).await;
+    assert_eq!(preview["would_commit"], json!(true), "{preview}");
+    let landed = alice
+        .ok(
+            "commit",
+            json!({ "tx_id": tx_a, "message": "slow but sound" }),
+        )
+        .await;
+    assert!(landed["commit_id"].is_string(), "{landed}");
+    let main = bob.ok("read_symbol", json!({ "symbol_id": sym })).await;
+    assert_eq!(body_of(&main), sym_body(3, 303).trim_end(), "{main}");
+    assert_eq!(repo.mcp().open_tx_count(), 0);
+    assert!(repo.mcp().idle_readers() <= sace_server::repo_backend::MCP_MAX_IDLE_READERS);
+    assert!(repo.mcp().readers_share_dep_cache());
+}

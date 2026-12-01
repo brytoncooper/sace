@@ -1160,6 +1160,20 @@ impl CommitEngine {
         Ok(())
     }
 
+    /// Hold a DETACHED copy of a tx another engine owns (and pins), e.g. so a host can run a
+    /// tx-scoped tool call on a scratch engine outside the owner's lock. No pin is taken: the
+    /// owning engine's pin keeps the base snapshot alive. Returns the copy it replaced, if any.
+    /// Hand the result back with [`Self::release_detached_tx`] + the owner's
+    /// [`Self::restore_tx`]; never `commit` / `abort` a detached copy.
+    pub fn adopt_detached_tx(&mut self, tx: TxHandle) -> Option<TxHandle> {
+        self.txs.insert(tx.tx_id, tx)
+    }
+
+    /// Remove a [`Self::adopt_detached_tx`] copy WITHOUT touching any pin.
+    pub fn release_detached_tx(&mut self, tx_id: TxId) -> Option<TxHandle> {
+        self.txs.remove(&tx_id)
+    }
+
     /// Begin a handle-only transaction pinned to current `HEAD` of `target_ref` (O(1) RAM).
     pub fn begin_tx(
         &mut self,

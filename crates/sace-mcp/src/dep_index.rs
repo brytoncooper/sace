@@ -15,13 +15,48 @@ use sace_store_sqlite::dep_index::{
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Per-server dependency-index state: the cache directory and the last opened index (reused
-/// while the lockfile key is unchanged).
+/// Dependency-index state: the cache directory and the last opened index (reused while the
+/// repo root and lockfile key are unchanged).
 #[derive(Debug, Default)]
 pub(crate) struct DepState {
     cache_dir: Option<PathBuf>,
-    open: Option<DepIndex>,
+    /// `(repo root, cache dir)` the open index was built for, and the index itself.
+    open: Option<(PathBuf, PathBuf, DepIndex)>,
+}
+
+/// Thread-safe dependency-index cache that several [`McpServer`]s share (issue #64): a host
+/// running many pooled reader servers over one repo injects ONE of these into every reader and
+/// its stateful server ([`McpServer::with_shared_dep_cache`]), so the repo keeps one open
+/// read-only `SQLite` dependency cache instead of one per idle reader.
+///
+/// A [`DepIndex`] owns one `SQLite` connection (`Send`, not `Sync`), so concurrent dependency
+/// queries serialize on this cache's mutex for the duration of one indexed query; repo reads,
+/// staging and commits never take it. A standalone `McpServer` gets a private cache.
+#[derive(Debug, Clone, Default)]
+pub struct SharedDepCache(Arc<Mutex<DepState>>);
+
+impl SharedDepCache {
+    /// An empty cache (no index open yet; default directory `$TMPDIR/sace-deps`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` when `self` and `other` are the same shared cache.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// `true` while a dependency index is open in this cache.
+    pub fn is_open(&self) -> bool {
+        self.state().open.is_some()
+    }
+
+    fn state(&self) -> MutexGuard<'_, DepState> {
+        // Every critical section leaves the state whole (an index is opened, then stored).
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Write tools refuse `dep:` symbol ids: dependency symbols are read-only.
@@ -138,52 +173,96 @@ pub(crate) fn extend_tool_schemas(tools: &mut Value) {
 
 impl McpServer {
     /// Directory of the lockfile-keyed dependency caches (default: `$TMPDIR/sace-deps`). Never
-    /// point it inside the repo tree.
-    pub fn with_dep_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.deps.cache_dir = Some(dir.into());
-        self.deps.open = None;
+    /// point it inside the repo tree. On a shared cache it applies to every sharing server.
+    pub fn with_dep_cache_dir(self, dir: impl Into<PathBuf>) -> Self {
+        {
+            let mut state = self.deps.state();
+            state.cache_dir = Some(dir.into());
+            state.open = None;
+        }
         self
+    }
+
+    /// Share `cache` (one open dependency index) with every other server holding it, instead of
+    /// this server's private cache. A directory set on this server before is carried over when
+    /// `cache` has none.
+    #[must_use]
+    pub fn with_shared_dep_cache(mut self, cache: SharedDepCache) -> Self {
+        let own_dir = self.deps.state().cache_dir.clone();
+        if let Some(dir) = own_dir {
+            let mut shared = cache.state();
+            if shared.cache_dir.is_none() {
+                shared.cache_dir = Some(dir);
+            }
+        }
+        self.deps = cache;
+        self
+    }
+
+    /// The dependency-index cache this server uses (private unless shared).
+    pub fn dep_cache(&self) -> &SharedDepCache {
+        &self.deps
     }
 
     /// The effective dependency cache directory.
     pub fn dep_cache_dir(&self) -> PathBuf {
-        self.deps
+        Self::effective_cache_dir(&self.deps.state())
+    }
+
+    fn effective_cache_dir(state: &DepState) -> PathBuf {
+        state
             .cache_dir
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("sace-deps"))
     }
 
-    /// The dependency index of the repo root's CURRENT lockfiles: the open handle while the key
-    /// is unchanged, else a cache-hit open or a fresh build. `Ok((None, _))` when the server
-    /// has no repo root or the repo has no lockfile; the flag reports "no re-indexing".
-    pub(crate) fn dep_index(
-        &mut self,
+    /// Run `query` on the dependency index of the repo root's CURRENT lockfiles: the open
+    /// handle while root, directory and key are unchanged, else a cache-hit open or a fresh
+    /// build. `query` gets `None` when the server has no repo root or the repo has no
+    /// lockfile; its flag reports "no re-indexing". The shared cache stays locked only while
+    /// the index is (re)opened and `query` runs.
+    pub(crate) fn with_dep_index<R>(
+        &self,
         store: &dyn ObjectStore,
-    ) -> Result<(Option<&DepIndex>, bool), String> {
+        query: impl FnOnce(Option<&DepIndex>, bool) -> Result<R, String>,
+    ) -> Result<R, String> {
         let Some(root) = self.repo_root.clone() else {
-            return Ok((None, false));
+            return query(None, false);
         };
+        // Hashing the lockfiles is file I/O: done before the shared cache is locked.
         let Some(key) = lockfile_key(&root).map_err(|e| e.to_string())? else {
-            self.deps.open = None;
-            return Ok((None, false));
+            let mut state = self.deps.state();
+            if state.open.as_ref().is_some_and(|(r, _, _)| *r == root) {
+                state.open = None;
+            }
+            drop(state);
+            return query(None, false);
         };
-        if self.deps.open.as_ref().is_some_and(|idx| idx.key() == &key) {
-            return Ok((self.deps.open.as_ref(), true));
-        }
-        let seq = Self::resolve_commit(store, "main").map_or(0, |c| c.seq);
-        let cache_dir = self.dep_cache_dir();
-        let idx = DepIndex::open_or_build_keyed(&root, &cache_dir, key, &DepLimits::default(), seq)
-            .map_err(|e| e.to_string())?;
-        let hit = idx.cache_hit();
-        self.deps.open = Some(idx);
-        Ok((self.deps.open.as_ref(), hit))
+        let mut state = self.deps.state();
+        let cache_dir = Self::effective_cache_dir(&state);
+        let reusable = state
+            .open
+            .as_ref()
+            .is_some_and(|(r, d, idx)| *r == root && *d == cache_dir && idx.key() == &key);
+        let hit = if reusable {
+            true
+        } else {
+            let seq = Self::resolve_commit(store, "main").map_or(0, |c| c.seq);
+            let idx =
+                DepIndex::open_or_build_keyed(&root, &cache_dir, key, &DepLimits::default(), seq)
+                    .map_err(|e| e.to_string())?;
+            let hit = idx.cache_hit();
+            state.open = Some((root, cache_dir, idx));
+            hit
+        };
+        query(state.open.as_ref().map(|(_, _, idx)| idx), hit)
     }
 
     /// `search_symbols` post-step: with `include_deps: true`, append the dependency hits (same
     /// query, mode, limit and filters) after the repo hits and add a `deps` summary. Otherwise
     /// `result` is returned untouched.
     pub(crate) fn attach_dep_hits(
-        &mut self,
+        &self,
         store: &dyn ObjectStore,
         params: &Value,
         mut result: Value,
@@ -217,14 +296,13 @@ impl McpServer {
                     .unwrap_or(default_limit),
             ),
         };
-        let (idx, cache_hit) = self.dep_index(store)?;
-        let summary = match idx {
-            None => json!({
+        let summary = self.with_dep_index(store, |idx, cache_hit| match idx {
+            None => Ok(json!({
                 "available": false,
                 "reason": "no repo root or no known lockfile (composer.lock, package-lock.json, \
                     pnpm-lock.yaml, yarn.lock, Cargo.lock, poetry.lock, uv.lock, requirements.txt)",
                 "match_count": 0,
-            }),
+            })),
             Some(idx) => {
                 let hits = idx
                     .search(query, mode, &filter)
@@ -242,9 +320,9 @@ impl McpServer {
                 if let Some(Value::Array(matches)) = result.get_mut("matches") {
                     matches.extend(hits.iter().map(dep_hit));
                 }
-                summary
+                Ok(summary)
             }
-        };
+        })?;
         if let Value::Object(o) = &mut result {
             o.insert("deps".into(), summary);
         }
@@ -254,7 +332,7 @@ impl McpServer {
     /// `read_dependency` (and `read_symbol` with a `dep:` id): the exact signature, doc and body
     /// of one dependency symbol.
     pub(crate) fn read_dependency(
-        &mut self,
+        &self,
         store: &dyn ObjectStore,
         params: &Value,
     ) -> Result<Value, String> {
@@ -265,20 +343,21 @@ impl McpServer {
                  search_symbols include_deps=true); use read_symbol for repo symbols"
             ));
         }
-        let (idx, cache_hit) = self.dep_index(store)?;
-        let idx = idx.ok_or("no dependency index: no repo root or no known lockfile")?;
-        let sym = idx
-            .get(sid)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("dependency symbol not found: {sid}"))?;
-        Ok(json!({
-            "symbol": dep_symbol_json(&sym),
-            "path": sym.path,
-            "package": sym.package,
-            "source": "dependency",
-            "read_only": true,
-            "lockfile_hash": idx.key().hash,
-            "cache_hit": cache_hit,
-        }))
+        self.with_dep_index(store, |idx, cache_hit| {
+            let idx = idx.ok_or("no dependency index: no repo root or no known lockfile")?;
+            let sym = idx
+                .get(sid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("dependency symbol not found: {sid}"))?;
+            Ok(json!({
+                "symbol": dep_symbol_json(&sym),
+                "path": sym.path,
+                "package": sym.package,
+                "source": "dependency",
+                "read_only": true,
+                "lockfile_hash": idx.key().hash,
+                "cache_hit": cache_hit,
+            }))
+        })
     }
 }

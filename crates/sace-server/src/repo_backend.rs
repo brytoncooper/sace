@@ -33,8 +33,8 @@ use crate::mcp_http::{McpBackend, rpc_code, rpc_error, tool_response};
 use crate::registry::{RegistryError, RepoEntry, RepoHandle};
 use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
 use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
-use sace_mcp::McpServer;
 use sace_mcp::test_runner::RunTestsCall;
+use sace_mcp::{McpServer, SharedDepCache, ToolResponse};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,9 +60,10 @@ const MCP_STORE_CACHE_CAP: usize = 32;
 /// Warning-cursor key of server-internal tool calls (reaper teardown).
 const INTERNAL_SESSION: &str = "sace-server-internal";
 
-/// Idle reader servers kept per repo for pooled reads (more concurrent reads build extra ones
-/// on demand and drop them afterwards).
-const MCP_MAX_IDLE_READERS: usize = 64;
+/// Idle reader servers kept per repo for pooled reads and detached tx calls (more concurrent
+/// calls build extra ones on demand and drop them afterwards). Readers are cheap: they share
+/// the runtime's ONE dependency-index cache ([`SharedDepCache`]) and hold no tx between calls.
+pub const MCP_MAX_IDLE_READERS: usize = 16;
 
 /// Read-only tools that run WITHOUT a `tx_id` on the lock-free pooled read path
 /// ([`RepoHandle::mcp_pooled_read`]): reader servers over the repo's pooled read-only WAL
@@ -85,6 +86,49 @@ const POOLED_READ_TOOLS: [&str; 15] = [
     "preview_merge",
     "graph_health",
     "list_unresolved",
+];
+
+/// Read-only tools that, WITH a `tx_id`, run detached ([`RepoHandle::mcp_tx_read`]): the open
+/// tx is cloned under a microsecond server lock, then the read runs on a pooled reader holding
+/// that copy, over the repo's pooled read connections, so a tx-scoped read never waits for
+/// `begin_tx`, `abort`, a commit or another agent's slow staging call (issue #64).
+const TX_READ_TOOLS: [&str; 16] = [
+    "head",
+    "list_containers",
+    "search_symbols",
+    "grep_graph",
+    "read_symbol",
+    "read_container",
+    "callers",
+    "read_dependency",
+    "log_commits",
+    "commit_info",
+    "list_branches",
+    "find_impacted_tests",
+    "preview_merge",
+    "graph_health",
+    "list_unresolved",
+    "diff_tx",
+];
+
+/// Staging tools that, WITH a `tx_id`, run detached ([`RepoHandle::mcp_tx_stage`]): Phase 1
+/// marks the tx busy and clones it under a microsecond server lock; Phase 2 stages on a pooled
+/// reader holding that copy (its adapter calls on a compiler-pool worker), holding NO runtime
+/// lock and NO writer connection; Phase 3 installs the staged copy over the still-open tx and
+/// clears the mark in ONE microsecond critical section. Every one of them only READS the store
+/// (a write through the detached path is refused by `PooledReads`, failing closed).
+const TX_STAGE_TOOLS: [&str; 11] = [
+    "write_symbol",
+    "replace_in_symbol",
+    "create_symbol",
+    "stage_batch",
+    "rename_symbol",
+    "move_symbol",
+    "delete_symbol",
+    "create_container",
+    "delete_container",
+    "update_container_imports",
+    "move_containers",
 ];
 
 /// Non-Cargo `run_tests` commands (`vitest`, `pytest`, `go test`, `sh -c "echo ok"`, ...) of one
@@ -256,8 +300,11 @@ pub struct McpRuntime {
     /// warnings step. Lock order: `inner` -> `store` -> one slot; the map lock is never held
     /// while a slot is locked.
     cursors: Mutex<BTreeMap<String, Arc<Mutex<sace_engine::WarningCursor>>>>,
-    /// Idle reader servers for pooled reads (each keeps its own read-only dependency index).
+    /// Idle reader servers for pooled reads and detached tx calls (at most
+    /// [`MCP_MAX_IDLE_READERS`]; none holds a tx while idle).
     readers: Mutex<Vec<McpServer>>,
+    /// ONE read-only dependency-index cache shared by the stateful server and every reader.
+    dep_cache: SharedDepCache,
     /// Held for a whole off-lock `export_git`, and ONLY by it: exports of this repo never
     /// interleave their file writes (they used to serialize on `inner`), while every other
     /// call proceeds.
@@ -285,6 +332,11 @@ struct McpInner {
     /// Engine txs whose commit is in flight: every other call on them is refused until it ends,
     /// so a staged write can never race (and be lost by) a landing commit.
     committing: BTreeSet<u64>,
+    /// Engine txs with a detached staging call in flight ([`RepoHandle::mcp_tx_stage`]): a
+    /// commit, another staging call or any other mutating call on the SAME tx is refused
+    /// ([`TxBusy`]) until it lands, so no staged write is ever lost. `abort` (and the reaper)
+    /// still close the tx; the in-flight call then reports `tx not found` and stages nothing.
+    mutating: BTreeSet<u64>,
 }
 
 impl std::fmt::Debug for McpRuntime {
@@ -296,7 +348,7 @@ impl std::fmt::Debug for McpRuntime {
     }
 }
 
-/// A tx-scoped call refused because the tx is mid-commit.
+/// A tx-scoped call refused because the tx is mid-commit (or, for mutating calls, mid-stage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxBusy;
 
@@ -309,6 +361,45 @@ struct CommitGuard<'a> {
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
         self.runtime.lock().committing.remove(&self.tx_id);
+    }
+}
+
+/// Marks one engine tx as having a detached staging call in flight ([`McpInner::mutating`]).
+/// [`Self::land`] clears it together with installing the staged copy; on any other exit
+/// (pool overload, panic) the drop clears it. Never dropped while `inner` is held.
+struct StageGuard<'a> {
+    runtime: &'a McpRuntime,
+    tx_id: u64,
+    armed: bool,
+}
+
+impl StageGuard<'_> {
+    /// Install `staged` (the detached copy as the staging call left it) over the still-open tx
+    /// and clear the busy mark in ONE critical section. `Err` (`tx not found`) when the tx was
+    /// aborted or reaped meanwhile: nothing is staged then.
+    fn land(mut self, staged: Option<TxHandle>) -> Result<(), String> {
+        let tx_id = self.tx_id;
+        let landed = {
+            let mut inner = self.runtime.lock();
+            inner.mutating.remove(&tx_id);
+            match staged {
+                Some(tx) => inner
+                    .server
+                    .restore_detached_tx(tx)
+                    .map_err(|_| format!("tx not found: {tx_id}")),
+                None => Err(format!("tx not found: {tx_id}")),
+            }
+        };
+        self.armed = false;
+        landed
+    }
+}
+
+impl Drop for StageGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runtime.lock().mutating.remove(&self.tx_id);
+        }
     }
 }
 
@@ -336,7 +427,13 @@ impl McpRuntime {
         };
         let store = Arc::new(Mutex::new(open(MCP_STORE_CACHE_CAP)?));
         let commit_store: SharedStore = store.clone();
-        let server = mcp_server(clock, entry.repo_root.as_ref(), tx_warn_threshold);
+        let dep_cache = SharedDepCache::new();
+        let server = mcp_server(
+            clock,
+            entry.repo_root.as_ref(),
+            tx_warn_threshold,
+            &dep_cache,
+        );
         let committer = RepoCommitter::new(
             commit_store,
             compiler_pool.clone(),
@@ -349,6 +446,7 @@ impl McpRuntime {
             inner: Mutex::new(McpInner {
                 server,
                 committing: BTreeSet::new(),
+                mutating: BTreeSet::new(),
             }),
             store,
             cargo_slots: TestSlotPool::new(crate::default_test_slots()),
@@ -356,6 +454,7 @@ impl McpRuntime {
             leases: Mutex::new(BTreeMap::new()),
             cursors: Mutex::new(BTreeMap::new()),
             readers: Mutex::new(Vec::new()),
+            dep_cache,
             export_slot: Mutex::new(()),
             repo_root: entry.repo_root.clone(),
             tx_warn_threshold,
@@ -411,8 +510,26 @@ impl McpRuntime {
         (reply, before, after)
     }
 
-    /// [`Self::handle_jsonrpc`] for a call scoped to `tx_id`, refused while that tx commits.
+    /// [`Self::handle_jsonrpc`] for a call scoped to `tx_id`, refused while that tx commits or
+    /// has a detached staging call in flight (the call may mutate the tx).
     fn handle_tx_jsonrpc(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        session_key: &str,
+        msg: &Value,
+        tx_id: u64,
+    ) -> Result<Counted, TxBusy> {
+        let mut inner = self.lock();
+        if inner.committing.contains(&tx_id) || inner.mutating.contains(&tx_id) {
+            return Err(TxBusy);
+        }
+        Ok(self.run_locked(&mut inner, adapter, session_key, msg))
+    }
+
+    /// [`Self::handle_jsonrpc`] for `abort` of `tx_id`: refused only while that tx commits. An
+    /// abort during a detached staging call closes the tx; that call then lands nothing and
+    /// reports `tx not found` ([`StageGuard::land`]).
+    fn handle_abort_jsonrpc(
         &self,
         adapter: &dyn LanguageAdapter,
         session_key: &str,
@@ -426,10 +543,39 @@ impl McpRuntime {
         Ok(self.run_locked(&mut inner, adapter, session_key, msg))
     }
 
+    /// Phase 1 of a detached tx call: under a microsecond server lock, refuse a busy tx and
+    /// clone it (`Ok(None)`: not an open tx). With `stage`, the tx is also marked mutating
+    /// until the returned guard lands or drops; a second staging call on it is refused.
+    fn detach_tx(
+        &self,
+        tx_id: u64,
+        stage: bool,
+    ) -> Result<Option<(TxHandle, Option<StageGuard<'_>>)>, TxBusy> {
+        let mut inner = self.lock();
+        if inner.committing.contains(&tx_id) || (stage && inner.mutating.contains(&tx_id)) {
+            return Err(TxBusy);
+        }
+        let Some(tx) = inner.server.commit_engine().active_tx(tx_id).cloned() else {
+            return Ok(None);
+        };
+        if stage {
+            inner.mutating.insert(tx_id);
+        }
+        drop(inner);
+        // Built only after `inner` is released: its drop locks `inner`.
+        let guard = stage.then_some(StageGuard {
+            runtime: self,
+            tx_id,
+            armed: true,
+        });
+        Ok(Some((tx, guard)))
+    }
+
     /// Mark `tx_id` as committing and snapshot its handle (`Ok(None)`: not an open tx).
+    /// Refused while it commits already or has a detached staging call in flight.
     fn begin_commit(&self, tx_id: u64) -> Result<(CommitGuard<'_>, Option<TxHandle>), TxBusy> {
         let mut inner = self.lock();
-        if !inner.committing.insert(tx_id) {
+        if inner.mutating.contains(&tx_id) || !inner.committing.insert(tx_id) {
             return Err(TxBusy);
         }
         let tx = inner.server.commit_engine().active_tx(tx_id).cloned();
@@ -617,8 +763,38 @@ impl McpRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         idle.unwrap_or_else(|| {
-            mcp_server(&self.clock, self.repo_root.as_ref(), self.tx_warn_threshold)
+            mcp_server(
+                &self.clock,
+                self.repo_root.as_ref(),
+                self.tx_warn_threshold,
+                &self.dep_cache,
+            )
         })
+    }
+
+    /// Idle reader servers right now (never above [`MCP_MAX_IDLE_READERS`]).
+    pub fn idle_readers(&self) -> usize {
+        self.readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// The dependency-index cache shared by this runtime's stateful server and every reader.
+    pub fn dep_cache(&self) -> &SharedDepCache {
+        &self.dep_cache
+    }
+
+    /// `true` when every idle reader AND the stateful server share [`Self::dep_cache`].
+    pub fn readers_share_dep_cache(&self) -> bool {
+        let shared = |server: &McpServer| server.dep_cache().ptr_eq(&self.dep_cache);
+        shared(&self.lock().server)
+            && self
+                .readers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .all(shared)
     }
 
     /// The repo's `export_git` slot (one export at a time per repo; see `export_slot`).
@@ -639,11 +815,12 @@ impl McpRuntime {
 }
 
 /// A fresh [`McpServer`] with this server's limits: the stateful one of [`McpRuntime::open`]
-/// and every pooled reader.
+/// and every pooled reader, all sharing `dep_cache`.
 fn mcp_server(
     clock: &Arc<dyn Clock>,
     repo_root: Option<&std::path::PathBuf>,
     tx_warn_threshold: usize,
+    dep_cache: &SharedDepCache,
 ) -> McpServer {
     let server = McpServer::with_limits(
         MCP_MAX_RETRIES,
@@ -652,7 +829,8 @@ fn mcp_server(
         MCP_MAX_STAGED_PER_TX,
     )
     .with_clock(Arc::clone(clock))
-    .with_tx_warn_threshold(tx_warn_threshold);
+    .with_tx_warn_threshold(tx_warn_threshold)
+    .with_shared_dep_cache(dep_cache.clone());
     match repo_root {
         Some(root) => server.with_repo_root(root.clone()),
         None => server,
@@ -765,8 +943,54 @@ fn tx_busy_error(id: Value, tx_id: u64) -> Value {
     rpc_error(
         id,
         rpc_code::TX_BUSY,
-        format!("tx {tx_id} is committing; retry once that commit finishes"),
+        format!(
+            "tx {tx_id} is committing (or has a staging call in flight); retry once that call \
+             finishes"
+        ),
     )
+}
+
+/// The compiler pool's `429` backpressure refusal of a call on `tx_id` (the tx stays open).
+fn overloaded_error(id: Value, tx_id: u64, retry_after_secs: u64) -> Value {
+    let mut err = rpc_error(
+        id,
+        rpc_code::OVERLOADED,
+        format!("compiler pool overloaded: retry after {retry_after_secs}s"),
+    );
+    if let Some(obj) = err.get_mut("error").and_then(Value::as_object_mut) {
+        obj.insert(
+            "data".into(),
+            json!({
+                "retry_after_secs": retry_after_secs,
+                "tx_id": tx_id,
+                "tx_alive": true,
+                "http_status": 429,
+            }),
+        );
+    }
+    err
+}
+
+/// The reply to a tx call the compiler pool refused or failed (`Overloaded` -> `429`).
+fn pool_error_reply(id: Value, tx_id: u64, e: &CompilerPoolError) -> Value {
+    match e {
+        CompilerPoolError::Overloaded { retry_after_secs } => {
+            overloaded_error(id, tx_id, *retry_after_secs)
+        }
+        other => tool_reply(
+            id,
+            false,
+            no_warnings(),
+            json!({ "error": other.to_string(), "tx_id": tx_id }),
+        ),
+    }
+}
+
+/// `McpServer::handle_jsonrpc`'s own `arguments` default.
+fn call_arguments(msg: &Value) -> Value {
+    msg.pointer("/params/arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
 }
 
 fn lease_expired_error(id: Value, tx_id: u64, link: &LeaseLink, expired_at: Option<u64>) -> Value {
@@ -801,7 +1025,7 @@ fn is_pooled_read(call: &ToolCall<'_>) -> bool {
 
 /// The `tools/call` envelope [`McpServer::handle_jsonrpc`] builds around `response`, byte for
 /// byte (the `ToolResponse` text keeps its `ok`, `warnings`, `result` field order).
-fn detached_reply(id: &Value, response: &sace_mcp::ToolResponse) -> Value {
+fn detached_reply(id: &Value, response: &ToolResponse) -> Value {
     let text = serde_json::to_string_pretty(response).unwrap_or_default();
     json!({
         "jsonrpc": "2.0",
@@ -968,7 +1192,7 @@ impl RepoHandle {
         let reply =
             match self
                 .mcp()
-                .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
+                .handle_abort_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
             {
                 Ok(counted) => self.apply_counts(counted),
                 Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
@@ -1123,23 +1347,7 @@ impl RepoHandle {
                 )
             }
             Err(CompilerPoolError::Overloaded { retry_after_secs }) => {
-                let mut err = rpc_error(
-                    id,
-                    rpc_code::OVERLOADED,
-                    format!("compiler pool overloaded: retry after {retry_after_secs}s"),
-                );
-                if let Some(obj) = err.get_mut("error").and_then(Value::as_object_mut) {
-                    obj.insert(
-                        "data".into(),
-                        json!({
-                            "retry_after_secs": retry_after_secs,
-                            "tx_id": tx_id,
-                            "tx_alive": true,
-                            "http_status": 429,
-                        }),
-                    );
-                }
-                err
+                overloaded_error(id, tx_id, retry_after_secs)
             }
             Err(e) => tool_reply(
                 id,
@@ -1185,8 +1393,9 @@ impl RepoHandle {
                 "method": "tools/call",
                 "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
             });
-            // Busy = mid-commit: left to that commit, retried next tick.
-            if let Ok(counted) = self.mcp().handle_tx_jsonrpc(
+            // Busy = mid-commit: left to that commit, retried next tick. A detached staging
+            // call in flight does not hold it back: that call then lands nothing.
+            if let Ok(counted) = self.mcp().handle_abort_jsonrpc(
                 self.adapter().as_ref(),
                 INTERNAL_SESSION,
                 &abort,
@@ -1233,8 +1442,11 @@ impl RepoHandle {
     }
 
     /// `preview_tx`: lease check, then [`sace_mcp::tx_preview::preview_tx_report`] on a CLONE of
-    /// the engine tx over a fresh read connection, holding NO server or store lock (its Phase 1
-    /// may type-check for seconds, like a commit's pooled Phase 1). A tx that is not open is
+    /// the engine tx, run on a compiler-pool worker ([`CompilerPool::run_preview_blocking`],
+    /// with the commit's queue backpressure: `OVERLOADED` / HTTP `429` beyond
+    /// `max_queue_depth`) over the repo's pooled read connections, holding NO server or writer
+    /// store lock: its Phase 1 may type-check for seconds, like a commit's pooled Phase 1.
+    /// Outside a Tokio runtime it runs on the guard adapter instead. A tx that is not open is
     /// answered by the engine (its usual `tx not found` error).
     fn mcp_preview_tx(
         &self,
@@ -1243,34 +1455,156 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx_id: u64,
     ) -> Option<Value> {
-        /// Page-cache size of the short-lived read connection.
-        const PREVIEW_STORE_CACHE_CAP: usize = 4;
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
         let Some(tx) = self.mcp().tx_snapshot(tx_id) else {
-            return match self.mcp().handle_tx_jsonrpc(
-                self.adapter().as_ref(),
-                session_key,
-                msg,
-                tx_id,
-            ) {
-                Ok(counted) => self.apply_counts(counted),
-                Err(TxBusy) => Some(tx_busy_error(call.id.clone(), tx_id)),
-            };
+            return self.locked_tx_call(session_key, msg, call, tx_id);
         };
-        let store = match SqliteStore::open(&self.entry().db_path, PREVIEW_STORE_CACHE_CAP) {
-            Ok(store) => store,
-            Err(e) => {
-                return Some(rpc_error(
-                    call.id.clone(),
-                    rpc_code::INTERNAL_ERROR,
-                    format!("preview_tx: cannot open a read connection: {e}"),
-                ));
-            }
+        let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let report = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => match self
+                .compiler_pool()
+                .run_preview_blocking(&runtime, store, &tx)
+            {
+                Ok(report) => report,
+                Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
+            },
+            Err(_) => sace_mcp::tx_preview::preview_tx_report(store, self.adapter().as_ref(), &tx),
         };
-        let report = sace_mcp::tx_preview::preview_tx_report(&store, self.adapter().as_ref(), &tx);
         Some(tool_reply(call.id.clone(), true, no_warnings(), report))
+    }
+
+    /// A tx-scoped call on the stateful path: the whole call under the server lock and the
+    /// writer connection, refused ([`TxBusy`]) while the tx commits or stages.
+    fn locked_tx_call(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        match self
+            .mcp()
+            .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
+        {
+            Ok(counted) => self.apply_counts(counted),
+            Err(TxBusy) => Some(tx_busy_error(call.id.clone(), tx_id)),
+        }
+    }
+
+    /// Run `tool` on a pooled reader holding a detached COPY of open tx `tx`, over the repo's
+    /// pooled read connections (`PooledReads`: writes refused), with no runtime lock and no
+    /// writer connection held. Returns the response (no warnings yet), the symbols it returned
+    /// and the tx copy as the call left it. The reader gives the copy back before it is
+    /// pooled again (a panicking call drops the reader instead).
+    fn run_on_tx_copy(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        tool: &str,
+        args: &Value,
+        tx: TxHandle,
+    ) -> (ToolResponse, BTreeSet<String>, Option<TxHandle>) {
+        let tx_id = tx.tx_id;
+        let mcp = self.mcp();
+        let mut reader = mcp.checkout_reader();
+        reader.adopt_detached_tx(tx);
+        let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let (response, reads) =
+            reader.handle_detached_read(&mut pooled_reads::PooledReads(store), adapter, tool, args);
+        let copy = reader.release_detached_tx(tx_id);
+        mcp.return_reader(reader);
+        (response, reads, copy)
+    }
+
+    /// Attach `session_key`'s piggybacked stale-contract warnings to `response` (only this step
+    /// locks the session's cursor slot) and build the `tools/call` reply.
+    fn reply_with_session_warnings(
+        &self,
+        session_key: &str,
+        call: &ToolCall<'_>,
+        args: &Value,
+        mut response: ToolResponse,
+        reads: &BTreeSet<String>,
+    ) -> Value {
+        let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+        let slot = self.mcp().cursor_slot(session_key);
+        let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        response.warnings = McpServer::piggyback_warnings(store, &mut cursor, args, reads);
+        drop(cursor);
+        detached_reply(&call.id, &response)
+    }
+
+    /// A [`TX_READ_TOOLS`] call with a `tx_id`: clone the tx under a microsecond server lock
+    /// (refused while it commits), then read on a pooled reader holding that copy
+    /// ([`Self::run_on_tx_copy`]). It never waits for `begin_tx`, `abort`, another agent's
+    /// staging call or a commit's Phase 1. A tx that is not open is answered by the engine.
+    fn mcp_tx_read(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        let tx = match self.mcp().detach_tx(tx_id, false) {
+            Ok(Some((tx, _))) => tx,
+            Ok(None) => return self.locked_tx_call(session_key, msg, call, tx_id),
+            Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
+        };
+        let args = call_arguments(msg);
+        let (response, reads, _) =
+            self.run_on_tx_copy(self.adapter().as_ref(), call.tool, &args, tx);
+        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads))
+    }
+
+    /// A [`TX_STAGE_TOOLS`] call with a `tx_id`, in three phases (issue #64):
+    ///
+    /// 1. microsecond server lock: refuse the tx if it commits or already stages ([`TxBusy`]),
+    ///    mark it mutating and clone it;
+    /// 2. NO runtime lock, NO writer connection: lease a compiler-pool worker (commit Phase 1
+    ///    backpressure: `OVERLOADED` / HTTP `429`) and run the call on a pooled reader holding
+    ///    the copy, so the adapter's parse / analysis runs there. Outside a Tokio runtime the
+    ///    guard adapter runs it instead;
+    /// 3. microsecond server lock: install the staged copy over the STILL OPEN tx and clear the
+    ///    mark together ([`StageGuard::land`]). A tx aborted or reaped meanwhile stages nothing
+    ///    and the call reports `tx not found`.
+    ///
+    /// Different txs therefore stage in parallel, and `begin_tx`, `abort` and reads never wait
+    /// for another agent's slow adapter call; the same tx is staged by one call at a time.
+    fn mcp_tx_stage(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        call: &ToolCall<'_>,
+        tx_id: u64,
+    ) -> Option<Value> {
+        let (tx, guard) = match self.mcp().detach_tx(tx_id, true) {
+            Ok(Some((tx, Some(guard)))) => (tx, guard),
+            Ok(_) => return self.locked_tx_call(session_key, msg, call, tx_id),
+            Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
+        };
+        let args = call_arguments(msg);
+        let ran = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => self
+                .compiler_pool()
+                .with_worker_blocking(&runtime, |worker| {
+                    self.run_on_tx_copy(worker, call.tool, &args, tx)
+                }),
+            Err(_) => Ok(self.run_on_tx_copy(self.adapter().as_ref(), call.tool, &args, tx)),
+        };
+        let (mut response, reads, staged) = match ran {
+            Ok(ran) => ran,
+            // The guard drops here and clears the mark: nothing was staged.
+            Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
+        };
+        if let Err(gone) = guard.land(staged) {
+            response = ToolResponse {
+                ok: false,
+                warnings: sace_engine::WarningDelivery::default(),
+                result: json!({ "error": gone }),
+            };
+        }
+        Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads))
     }
 }
 
@@ -1292,13 +1626,9 @@ impl RepoHandle {
         session_key: &str,
         msg: &Value,
         call: &ToolCall<'_>,
-        after: impl FnOnce(&mut McpServer, &mut sace_mcp::ToolResponse),
+        after: impl FnOnce(&mut McpServer, &mut ToolResponse),
     ) -> Value {
-        // `McpServer::handle_jsonrpc`'s own argument default.
-        let args = msg
-            .pointer("/params/arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let args = call_arguments(msg);
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
         let mcp = self.mcp();
         let mut reader = mcp.checkout_reader();
@@ -1310,11 +1640,7 @@ impl RepoHandle {
         );
         after(&mut reader, &mut response);
         mcp.return_reader(reader);
-        let slot = mcp.cursor_slot(session_key);
-        let mut cursor = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        response.warnings = McpServer::piggyback_warnings(store, &mut cursor, &args, &reads);
-        drop(cursor);
-        detached_reply(&call.id, &response)
+        self.reply_with_session_warnings(session_key, call, &args, response, &reads)
     }
 
     /// `export_git` (Admin) without a `tx_id`: store READS plus an adapter projection of a whole
@@ -1366,16 +1692,16 @@ impl McpBackend for RepoHandle {
                 Some(self.mcp_export_git(session_key, msg, &call))
             }
             ("preview_tx", Some(tx_id)) => self.mcp_preview_tx(session_key, msg, &call, tx_id),
-            (_, Some(tx_id)) => {
+            (tool, Some(tx_id)) => {
                 if let Err(refusal) = self.lease_check(&call.id, tx_id) {
                     return Some(refusal);
                 }
-                match self
-                    .mcp()
-                    .handle_tx_jsonrpc(self.adapter().as_ref(), session_key, msg, tx_id)
-                {
-                    Ok(counted) => self.apply_counts(counted),
-                    Err(TxBusy) => Some(tx_busy_error(call.id, tx_id)),
+                if TX_READ_TOOLS.contains(&tool) {
+                    self.mcp_tx_read(session_key, msg, &call, tx_id)
+                } else if TX_STAGE_TOOLS.contains(&tool) {
+                    self.mcp_tx_stage(session_key, msg, &call, tx_id)
+                } else {
+                    self.locked_tx_call(session_key, msg, &call, tx_id)
                 }
             }
             _ => self.raw_jsonrpc(session_key, msg),
@@ -2873,6 +3199,712 @@ mod read_pool_tests {
         });
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #64: tx-scoped reads, staging calls and `preview_tx` run detached from the
+    /// runtime's server lock and writer connection; slow adapter work runs on a compiler-pool
+    /// worker; the same tx is staged by one call at a time.
+    mod detached_tx {
+        use super::super::{MCP_MAX_IDLE_READERS, TX_READ_TOOLS, TX_STAGE_TOOLS};
+        use super::{call_as, ok_response, seed_snapshot};
+        use crate::compiler_pool::CompilerPoolConfig;
+        use crate::mcp_http::{rpc_code, tool_response};
+        use crate::registry::{LiveRouters, RegistryConfig, RepoHandle, RepoRegistry};
+        use sace_engine::{Clock, CompatClass, LanguageAdapter, SimClock, SoundnessMode};
+        use sace_model::{
+            ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
+            SymbolId, SymbolVersion,
+        };
+        use serde_json::{Value, json};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::time::Duration;
+
+        /// Budget of a call that must never wait for another agent's adapter call.
+        const FAST: Duration = Duration::from_millis(100);
+        /// Budget of the full tx-read sweep's heavier tools (still far below the gate's hold).
+        const SWEEP: Duration = Duration::from_secs(1);
+        /// Bound on waiting for a gated call to be entered (or a reply to arrive).
+        const PATIENCE: Duration = Duration::from_mins(1);
+
+        /// Holds every gated adapter call until the test opens it.
+        #[derive(Default)]
+        struct Gate {
+            open: Mutex<bool>,
+            opened: Condvar,
+        }
+
+        impl Gate {
+            fn wait(&self) {
+                // Bounded (~PATIENCE) without reading a clock: 20 ms waits.
+                let mut open = self.open.lock().unwrap();
+                for _ in 0..PATIENCE.as_millis() / 20 {
+                    if *open {
+                        break;
+                    }
+                    open = self
+                        .opened
+                        .wait_timeout(open, Duration::from_millis(20))
+                        .unwrap()
+                        .0;
+                }
+            }
+
+            fn release(&self) {
+                *self.open.lock().unwrap() = true;
+                self.opened.notify_all();
+            }
+
+            /// Hold every LATER gated call again.
+            fn close(&self) {
+                *self.open.lock().unwrap() = false;
+            }
+        }
+
+        /// A slow adapter instance: `analyze_symbol` and `validate_scoped` report
+        /// `(instance, method)` on `entered`, then block until the gate opens, holding this
+        /// instance's `pipe` (one call at a time, like one stdio sidecar).
+        struct GatedAdapter {
+            name: String,
+            gate: Arc<Gate>,
+            entered: Mutex<mpsc::Sender<(String, &'static str)>>,
+            pipe: Mutex<()>,
+        }
+
+        impl GatedAdapter {
+            fn hold(&self, method: &'static str) {
+                let _pipe = self.pipe.lock().unwrap();
+                let _ = self
+                    .entered
+                    .lock()
+                    .unwrap()
+                    .send((self.name.clone(), method));
+                self.gate.wait();
+            }
+        }
+
+        impl LanguageAdapter for GatedAdapter {
+            fn language(&self) -> &'static str {
+                "test"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::StaticSound
+            }
+            fn compute_derived_writes(
+                &self,
+                _snapshot: &Snapshot,
+                _writes: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+                if old.contract_hash == new.contract_hash {
+                    CompatClass::Identical
+                } else {
+                    CompatClass::Breaking
+                }
+            }
+            fn impacted(&self, _snapshot: &Snapshot, _target: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _overlay: &Snapshot,
+                _to_check: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                self.hold("validate_scoped");
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _snapshot: &Snapshot,
+                _container_id: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Err("projection unsupported by the gated test adapter".into())
+            }
+            fn analyze_symbol(
+                &self,
+                _overlay: &Snapshot,
+                symbol: &SymbolVersion,
+            ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+                self.hold("analyze_symbol");
+                Ok((symbol.refs.clone(), symbol.contract.clone()))
+            }
+        }
+
+        /// A seeded repo whose guard and pool workers are distinct [`GatedAdapter`]s sharing
+        /// one gate.
+        struct Gated {
+            _reg: RepoRegistry,
+            h: Arc<RepoHandle>,
+            dir: PathBuf,
+            gate: Arc<Gate>,
+            entered: mpsc::Receiver<(String, &'static str)>,
+            rt: tokio::runtime::Runtime,
+        }
+
+        impl Drop for Gated {
+            fn drop(&mut self) {
+                self.gate.release();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        impl Gated {
+            fn open(name: &str, compiler: CompilerPoolConfig) -> Self {
+                let dir = std::env::temp_dir()
+                    .join("sace-detached-tx-tests")
+                    .join(format!("{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+                let mut config = RegistryConfig::new(&dir);
+                config.compiler = compiler;
+                let reg = RepoRegistry::open(config, clock).unwrap();
+                reg.import_snapshot(
+                    reg.new_entry("r", None, Vec::new()).unwrap(),
+                    "seed",
+                    seed_snapshot(),
+                )
+                .unwrap();
+                let h = reg.open_or_get("r").unwrap();
+                let gate = Arc::new(Gate::default());
+                let (sent, entered) = mpsc::channel();
+                let adapter = |name: String| -> Arc<dyn LanguageAdapter> {
+                    Arc::new(GatedAdapter {
+                        name,
+                        gate: Arc::clone(&gate),
+                        entered: Mutex::new(sent.clone()),
+                        pipe: Mutex::new(()),
+                    })
+                };
+                let workers = (0..h.worker_count())
+                    .map(|i| adapter(format!("worker-{i}")))
+                    .collect();
+                h.install_routers(
+                    LiveRouters {
+                        guard: adapter("guard".into()),
+                        workers,
+                    },
+                    h.adapter_specs(),
+                );
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                Self {
+                    _reg: reg,
+                    h,
+                    dir,
+                    gate,
+                    entered,
+                    rt,
+                }
+            }
+
+            /// `(instance, method)` of the next gated adapter call.
+            fn next_entered(&self) -> (String, &'static str) {
+                self.entered
+                    .recv_timeout(PATIENCE)
+                    .expect("no gated adapter call was entered")
+            }
+
+            fn begin(&self, session: &str) -> u64 {
+                let begun = ok_response(
+                    "begin_tx",
+                    &call_as(
+                        &self.h,
+                        session,
+                        "begin_tx",
+                        &json!({ "agent_id": session }),
+                    ),
+                );
+                begun["result"]["tx_id"].as_u64().unwrap()
+            }
+
+            /// Run `tool` on another thread (inside the Tokio runtime's context, like the HTTP
+            /// transport's `spawn_blocking` workers); its reply arrives on the receiver.
+            fn spawn_call<'scope>(
+                &self,
+                scope: &'scope std::thread::Scope<'scope, '_>,
+                session: &'static str,
+                tool: &'static str,
+                args: Value,
+            ) -> mpsc::Receiver<Value> {
+                let (sent, received) = mpsc::channel();
+                let (h, runtime) = (Arc::clone(&self.h), self.rt.handle().clone());
+                scope.spawn(move || {
+                    let _ctx = runtime.enter();
+                    let _ = sent.send(call_as(&h, session, tool, &args));
+                });
+                received
+            }
+        }
+
+        /// `call_as` on the test thread with a measured duration.
+        fn timed(h: &RepoHandle, session: &str, tool: &str, args: &Value) -> (Value, Duration) {
+            let started = tokio::time::Instant::now();
+            let reply = call_as(h, session, tool, args);
+            (reply, started.elapsed())
+        }
+
+        fn rpc_error_code(reply: &Value) -> Option<i64> {
+            reply.pointer("/error/code").and_then(Value::as_i64)
+        }
+
+        fn assert_fast(tool: &str, elapsed: Duration) {
+            assert!(
+                elapsed < FAST,
+                "{tool} took {elapsed:?} while another agent's adapter call was in flight"
+            );
+        }
+
+        #[test]
+        fn another_agents_slow_staging_never_blocks_begin_abort_or_reads() {
+            let g = Gated::open("stage-unblocked", CompilerPoolConfig::default());
+            let _ctx = g.rt.enter();
+            let tx_a = g.begin("agent-a");
+            let tx_b = g.begin("agent-b");
+            std::thread::scope(|scope| {
+                let staged = g.spawn_call(
+                    scope,
+                    "agent-a",
+                    "write_symbol",
+                    json!({ "tx_id": tx_a, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                );
+                // Agent A is now inside the (slow) adapter, on a compiler-pool worker.
+                let (instance, method) = g.next_entered();
+                assert!(instance.starts_with("worker-"), "{instance} ran {method}");
+
+                // Agent B: begin_tx, tx-scoped read, tx-free read, staging its OWN tx's
+                // bookkeeping and abort all answer at once.
+                let (begun, t) = timed(&g.h, "agent-b", "begin_tx", &json!({}));
+                assert_fast("begin_tx", t);
+                let tx_c = ok_response("begin_tx", &begun)["result"]["tx_id"]
+                    .as_u64()
+                    .unwrap();
+                let (read, t) = timed(
+                    &g.h,
+                    "agent-b",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
+                );
+                assert_fast("tx read_symbol", t);
+                let read = ok_response("read_symbol", &read);
+                assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() {}"));
+                let (read, t) = timed(
+                    &g.h,
+                    "agent-b",
+                    "read_symbol",
+                    &json!({ "symbol_id": "beta" }),
+                );
+                assert_fast("read_symbol", t);
+                ok_response("read_symbol", &read);
+                for tool in TX_READ_TOOLS {
+                    if tool == "read_dependency" {
+                        continue;
+                    }
+                    let args = json!({ "tx_id": tx_b, "symbol_id": "alpha", "query": "alp",
+                        "pattern": "alpha", "target": "main" });
+                    let (_, t) = timed(&g.h, "agent-b", tool, &args);
+                    // A lock wait would last until the gate opens; heavier reads (e.g.
+                    // `find_impacted_tests`) get CPU headroom under a loaded test run.
+                    assert!(
+                        t < SWEEP,
+                        "{tool} took {t:?} while A's adapter call was in flight"
+                    );
+                }
+                let (aborted, t) = timed(&g.h, "agent-b", "abort", &json!({ "tx_id": tx_c }));
+                assert_fast("abort", t);
+                ok_response("abort", &aborted);
+                // ... all while A's call is still blocked in the adapter.
+                assert!(
+                    staged.try_recv().is_err(),
+                    "A finished before the gate opened"
+                );
+
+                g.gate.release();
+                let reply = staged.recv_timeout(PATIENCE).unwrap();
+                ok_response("write_symbol", &reply);
+            });
+            // A's write landed on its tx; B's tx never saw it; `main` is untouched.
+            let mine = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx_a }),
+                ),
+            );
+            assert_eq!(mine["result"]["symbol"]["body"], json!("fn alpha() { 1 }"));
+            let theirs = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-b",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
+                ),
+            );
+            assert_eq!(theirs["result"]["symbol"]["body"], json!("fn alpha() {}"));
+            assert_eq!(g.h.mcp().open_tx_count(), 2);
+        }
+
+        #[test]
+        fn a_second_mutation_or_commit_on_a_staging_tx_is_busy_and_no_write_is_lost() {
+            let g = Gated::open("stage-busy", CompilerPoolConfig::default());
+            let _ctx = g.rt.enter();
+            let tx = g.begin("agent-a");
+            std::thread::scope(|scope| {
+                let staged = g.spawn_call(
+                    scope,
+                    "agent-a",
+                    "write_symbol",
+                    json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                );
+                g.next_entered();
+                for (tool, args) in [
+                    ("commit", json!({ "tx_id": tx, "message": "racing" })),
+                    (
+                        "write_symbol",
+                        json!({ "tx_id": tx, "symbol_id": "beta", "body": "fn beta() { 2 }" }),
+                    ),
+                    (
+                        "replace_in_symbol",
+                        json!({ "tx_id": tx, "symbol_id": "alpha", "old": "{}", "new": "{ 3 }" }),
+                    ),
+                    (
+                        "delete_symbol",
+                        json!({ "tx_id": tx, "symbol_id": "gamma" }),
+                    ),
+                    (
+                        "stage_batch",
+                        json!({ "tx_id": tx, "ops": [{ "op": "delete_symbol", "symbol_id": "gamma" }] }),
+                    ),
+                    ("rebase_tx", json!({ "tx_id": tx })),
+                ] {
+                    let (reply, t) = timed(&g.h, "agent-a", tool, &args);
+                    assert_fast(tool, t);
+                    assert_eq!(
+                        rpc_error_code(&reply),
+                        Some(rpc_code::TX_BUSY),
+                        "{tool}: {reply}"
+                    );
+                }
+                // Reads of the same tx still answer (from the tx as it was before the stage).
+                let (read, t) = timed(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx }),
+                );
+                assert_fast("tx read_symbol", t);
+                let read = ok_response("read_symbol", &read);
+                assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() {}"));
+                g.gate.release();
+                ok_response("write_symbol", &staged.recv_timeout(PATIENCE).unwrap());
+            });
+            // The in-flight write landed, the refused ones staged nothing, and it commits.
+            let read = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "gamma", "tx_id": tx }),
+                ),
+            );
+            assert_eq!(
+                read["result"]["symbol"]["body"],
+                json!("fn gamma() { alpha() }")
+            );
+            let diff = ok_response(
+                "diff_tx",
+                &call_as(&g.h, "agent-a", "diff_tx", &json!({ "tx_id": tx })),
+            );
+            assert_eq!(
+                diff["result"]["summary"]["symbols_modified"],
+                json!(1),
+                "{diff}"
+            );
+            ok_response(
+                "commit",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "commit",
+                    &json!({ "tx_id": tx, "message": "landed" }),
+                ),
+            );
+            let main = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha" }),
+                ),
+            );
+            assert_eq!(main["result"]["symbol"]["body"], json!("fn alpha() { 1 }"));
+            assert_eq!(g.h.mcp().open_tx_count(), 0);
+        }
+
+        #[test]
+        fn abort_during_an_off_lock_stage_lands_nothing_and_reports_tx_not_found() {
+            let g = Gated::open("stage-abort", CompilerPoolConfig::default());
+            let _ctx = g.rt.enter();
+            let tx = g.begin("agent-a");
+            std::thread::scope(|scope| {
+                let staged = g.spawn_call(
+                    scope,
+                    "agent-a",
+                    "write_symbol",
+                    json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                );
+                g.next_entered();
+                let (aborted, t) = timed(&g.h, "agent-a", "abort", &json!({ "tx_id": tx }));
+                assert_fast("abort", t);
+                ok_response("abort", &aborted);
+                assert_eq!(g.h.mcp().open_tx_count(), 0);
+                g.gate.release();
+                let reply = staged.recv_timeout(PATIENCE).unwrap();
+                let resp = tool_response(&reply).unwrap();
+                assert_eq!(resp["ok"], json!(false), "{resp}");
+                assert_eq!(
+                    resp["result"]["error"],
+                    json!(format!("tx not found: {tx}"))
+                );
+            });
+            assert_eq!(g.h.mcp().open_tx_count(), 0);
+            // Nothing leaked: `main` is untouched and a fresh tx stages and reads normally.
+            let main = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha" }),
+                ),
+            );
+            assert_eq!(main["result"]["symbol"]["body"], json!("fn alpha() {}"));
+            let next = g.begin("agent-a");
+            ok_response(
+                "write_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "write_symbol",
+                    &json!({ "tx_id": next, "symbol_id": "alpha", "body": "fn alpha() { 2 }" }),
+                ),
+            );
+        }
+
+        #[test]
+        fn slow_preview_tx_runs_on_a_pool_worker_and_never_blocks_other_agents() {
+            let g = Gated::open("preview", CompilerPoolConfig::default());
+            let _ctx = g.rt.enter();
+            let tx_a = g.begin("agent-a");
+            // Stage with the gate open, then close it for the preview's validation.
+            g.gate.release();
+            ok_response(
+                "delete_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "delete_symbol",
+                    &json!({ "tx_id": tx_a, "symbol_id": "gamma" }),
+                ),
+            );
+            while g.entered.try_recv().is_ok() {}
+            g.gate.close();
+            std::thread::scope(|scope| {
+                let preview =
+                    g.spawn_call(scope, "agent-a", "preview_tx", json!({ "tx_id": tx_a }));
+                let (instance, method) = g.next_entered();
+                assert!(instance.starts_with("worker-"), "{instance} ran {method}");
+                let (begun, t) = timed(&g.h, "agent-b", "begin_tx", &json!({}));
+                assert_fast("begin_tx", t);
+                let tx_b = ok_response("begin_tx", &begun)["result"]["tx_id"]
+                    .as_u64()
+                    .unwrap();
+                let (read, t) = timed(
+                    &g.h,
+                    "agent-b",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
+                );
+                assert_fast("tx read_symbol", t);
+                ok_response("read_symbol", &read);
+                let (aborted, t) = timed(&g.h, "agent-b", "abort", &json!({ "tx_id": tx_b }));
+                assert_fast("abort", t);
+                ok_response("abort", &aborted);
+                assert!(preview.try_recv().is_err());
+                g.gate.release();
+                let report = ok_response("preview_tx", &preview.recv_timeout(PATIENCE).unwrap());
+                assert_eq!(report["result"]["would_commit"], json!(true), "{report}");
+            });
+        }
+
+        #[test]
+        fn a_saturated_pool_refuses_staging_and_preview_with_overloaded_and_keeps_the_tx() {
+            let g = Gated::open(
+                "overloaded",
+                CompilerPoolConfig {
+                    max_workers: 1,
+                    max_queue_depth: 0,
+                    retry_after_secs: 3,
+                },
+            );
+            g.gate.release();
+            let _ctx = g.rt.enter();
+            let tx = g.begin("agent-a");
+            let held = g.rt.block_on(g.h.compiler_pool().acquire()).unwrap();
+            for (tool, args) in [
+                ("preview_tx", json!({ "tx_id": tx })),
+                (
+                    "write_symbol",
+                    json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                ),
+            ] {
+                let reply = call_as(&g.h, "agent-a", tool, &args);
+                assert_eq!(
+                    rpc_error_code(&reply),
+                    Some(rpc_code::OVERLOADED),
+                    "{tool}: {reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"]["retry_after_secs"],
+                    json!(3),
+                    "{reply}"
+                );
+                assert_eq!(reply["error"]["data"]["tx_alive"], json!(true), "{reply}");
+            }
+            assert_eq!(g.h.mcp().open_tx_count(), 1);
+            drop(held);
+            // The refused stage left no busy mark behind: the retry stages.
+            ok_response(
+                "write_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "write_symbol",
+                    &json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                ),
+            );
+        }
+
+        /// Every routed staging tool runs on the detached path without a store write being
+        /// refused (`PooledReads`) and leaves its effect on the stateful tx.
+        #[test]
+        fn every_detached_staging_tool_only_reads_the_store() {
+            let g = Gated::open("stage-tools", CompilerPoolConfig::default());
+            g.gate.release();
+            let _ctx = g.rt.enter();
+            let tx = g.begin("agent-a");
+            let calls = [
+                (
+                    "write_symbol",
+                    json!({ "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
+                ),
+                (
+                    "replace_in_symbol",
+                    json!({ "symbol_id": "alpha", "old": "1", "new": "2" }),
+                ),
+                (
+                    "rename_symbol",
+                    json!({ "symbol_id": "beta", "new_name": "beta2", "update_references": false }),
+                ),
+                (
+                    "rename_symbol",
+                    json!({ "symbol_id": "gamma", "new_name": "gamma2" }),
+                ),
+                (
+                    "move_symbol",
+                    json!({ "symbol_id": "beta", "container_id": "ctr_b" }),
+                ),
+                ("delete_symbol", json!({ "symbol_id": "gamma" })),
+                (
+                    "create_container",
+                    json!({ "path": "src/new_mod.test", "language": "test" }),
+                ),
+                (
+                    "create_symbol",
+                    json!({ "path": "src/new_mod.test", "body": "fn fresh() {}", "name": "fresh",
+                        "kind": "function", "namespace": "value", "contract_surface": "fn fresh()" }),
+                ),
+                (
+                    "update_container_imports",
+                    json!({ "path": "src/new_mod.test", "external_imports": ["use x;"] }),
+                ),
+                (
+                    "stage_batch",
+                    json!({ "ops": [{ "op": "write_symbol", "symbol_id": "alpha", "body": "fn alpha() { 4 }" }] }),
+                ),
+                ("delete_container", json!({ "path": "src/new_mod.test" })),
+                ("move_containers", json!({ "moves": [] })),
+            ];
+            let mut seen = BTreeSet::new();
+            for (tool, mut args) in calls {
+                assert!(TX_STAGE_TOOLS.contains(&tool), "{tool}");
+                seen.insert(tool);
+                args["tx_id"] = json!(tx);
+                let reply = call_as(&g.h, "agent-a", tool, &args);
+                let text = reply.to_string();
+                assert!(
+                    !text.contains("pooled read path is read-only"),
+                    "{tool}: {reply}"
+                );
+                assert!(!text.contains("tx not found"), "{tool}: {reply}");
+            }
+            assert_eq!(
+                seen.len(),
+                TX_STAGE_TOOLS.len(),
+                "every staging tool is exercised"
+            );
+            let read = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "alpha", "tx_id": tx }),
+                ),
+            );
+            assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() { 4 }"));
+        }
+
+        #[test]
+        fn readers_share_one_dep_cache_and_idle_readers_stay_bounded() {
+            let g = Gated::open("reader-bound", CompilerPoolConfig::default());
+            g.gate.release();
+            let tx = g.begin("agent-a");
+            let (h, rt) = (&g.h, g.rt.handle());
+            std::thread::scope(|scope| {
+                for i in 0..4 * MCP_MAX_IDLE_READERS {
+                    scope.spawn(move || {
+                        let _ctx = rt.enter();
+                        let args = if i % 2 == 0 {
+                            json!({ "symbol_id": "alpha" })
+                        } else {
+                            json!({ "symbol_id": "alpha", "tx_id": tx })
+                        };
+                        ok_response(
+                            "read_symbol",
+                            &call_as(h, &format!("s{i}"), "read_symbol", &args),
+                        );
+                    });
+                }
+            });
+            let idle = g.h.mcp().idle_readers();
+            assert!(
+                (1..=MCP_MAX_IDLE_READERS).contains(&idle),
+                "{idle} idle readers"
+            );
+            assert!(g.h.mcp().readers_share_dep_cache());
+        }
     }
 }
 

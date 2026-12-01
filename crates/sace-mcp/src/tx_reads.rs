@@ -503,4 +503,24 @@ impl McpServer {
     pub fn put_warning_cursor(&mut self, session_id: &str, cursor: sace_engine::WarningCursor) {
         self.sessions.insert(session_id.to_string(), cursor);
     }
+
+    /// Detached tx-scoped calls (issue #64): give this READER server a copy of a tx the stateful
+    /// server owns (and pins), so a tx-scoped read or staging call runs here, over pooled read
+    /// connections and outside the stateful server's lock. No pin is taken or released. Always
+    /// hand it back with [`Self::release_detached_tx`] before the reader serves anything else.
+    pub fn adopt_detached_tx(&mut self, tx: TxHandle) {
+        let _replaced = self.commit_engine.adopt_detached_tx(tx);
+    }
+
+    /// Take back a [`Self::adopt_detached_tx`] copy (with whatever a staging call staged on it).
+    pub fn release_detached_tx(&mut self, tx_id: u64) -> Option<TxHandle> {
+        self.commit_engine.release_detached_tx(tx_id)
+    }
+
+    /// Install `tx` (a detached copy staged off-lock) over the STILL OPEN tx of the same id and
+    /// base on this (stateful) server. `Err` when that tx is gone (aborted or reaped meanwhile):
+    /// nothing is changed then.
+    pub fn restore_detached_tx(&mut self, tx: TxHandle) -> Result<(), String> {
+        self.commit_engine.restore_tx(tx).map_err(|e| e.to_string())
+    }
 }
