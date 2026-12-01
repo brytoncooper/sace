@@ -1,5 +1,6 @@
 //! Multi-repo registry mapping `repo_id` to its isolated `SQLite` WAL DB, read pool, compiler pool, and event bus.
 
+use crate::adapter_pin::{self, AdapterPin};
 use crate::compiler_pool::{CompilerPool, CompilerPoolConfig};
 use crate::events::{BROADCAST_CAPACITY, EventBus, EventHub, RING_CAPACITY};
 use crate::hot_swap::AdapterSlot;
@@ -27,8 +28,12 @@ pub struct RepoEntry {
     /// Always `{data_dir}/{repo_id}.sace.db`; [`RepoRegistry::new_entry`] derives it.
     pub db_path: PathBuf,
     pub repo_root: Option<PathBuf>,
-    /// Language adapter sidecars as `(language, [program, args...])`.
+    /// Language adapter sidecars as `(language, [program, args...])`. A pinned sidecar's command
+    /// points into its pinned bundle (see [`crate::adapter_pin`]).
     pub adapters: Vec<(String, Vec<String>)>,
+    /// Pinned bundles by language (issue #139); a stdio adapter without one runs from the path
+    /// its command names (registered before pinning, or with `--no-pin`).
+    pub pins: BTreeMap<String, AdapterPin>,
 }
 
 /// Multi-repo registry (one `SQLite` WAL DB per repo, lazy open, bounded LRU eviction).
@@ -170,7 +175,105 @@ impl RepoRegistry {
             db_path: self.db_path_for(repo_id)?,
             repo_root,
             adapters,
+            pins: BTreeMap::new(),
         })
+    }
+
+    /// With [`RegistryConfig::pin_adapters`], copy every not-yet-pinned stdio adapter of
+    /// `adapters` into `{data_dir}/adapters/` and point its command at the copy, recording the
+    /// pin in `pins`. Builtins and `PATH` programs are left as they are.
+    fn pin_specs(
+        &self,
+        adapters: &mut [AdapterSpec],
+        pins: &mut BTreeMap<String, AdapterPin>,
+    ) -> Result<(), RegistryError> {
+        if !self.config.pin_adapters || !self.persist_metadata {
+            return Ok(());
+        }
+        for (language, command) in adapters.iter_mut() {
+            if pins.contains_key(language) {
+                continue;
+            }
+            let pinned = adapter_pin::pin_command(&self.config.data_dir, language, command)
+                .map_err(|e| RegistryError::Pin(format!("adapter `{language}`: {e}")))?;
+            if let Some((argv, pin)) = pinned {
+                *command = argv;
+                pins.insert(language.clone(), pin);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::pin_specs`] over an entry's own adapters and pins.
+    fn pin_entry(&self, entry: &mut RepoEntry) -> Result<(), RegistryError> {
+        let mut adapters = std::mem::take(&mut entry.adapters);
+        let result = self.pin_specs(&mut adapters, &mut entry.pins);
+        entry.adapters = adapters;
+        result
+    }
+
+    /// Explicitly (re-)pin `repo_id`'s stdio adapters from their SOURCE commands (issue #139):
+    /// the only step that changes which adapter build a repo runs once pinned. `languages`
+    /// selects adapters (empty = all). An unpinned adapter is pinned for the first time; a
+    /// pinned one whose source changed gets a new pin beside the old one (never deleted, so a
+    /// process still running it is undisturbed). Persists `registry.json` when anything changed;
+    /// a running `serve` hot-swaps the repo's sidecars on its next registry reload.
+    pub fn repin_adapters(
+        &self,
+        repo_id: &str,
+        languages: &[String],
+    ) -> Result<Vec<RepinOutcome>, RegistryError> {
+        validate_repo_id(repo_id)?;
+        self.merge_disk_edits();
+        let entry = self
+            .get_entry(repo_id)
+            .ok_or_else(|| RegistryError::NotFound(repo_id.to_string()))?;
+        if let Some(unknown) = languages
+            .iter()
+            .find(|l| !entry.adapters.iter().any(|(lang, _)| lang == *l))
+        {
+            return Err(RegistryError::Pin(format!(
+                "repo `{repo_id}` has no adapter for language `{unknown}`"
+            )));
+        }
+        let mut adapters = entry.adapters.clone();
+        let mut pins = entry.pins.clone();
+        let mut outcomes = Vec::new();
+        for (language, command) in &mut adapters {
+            if !languages.is_empty() && !languages.contains(language) {
+                continue;
+            }
+            let previous = pins.get(language.as_str()).cloned();
+            let source = previous
+                .as_ref()
+                .map_or_else(|| command.clone(), |pin| pin.source_command.clone());
+            let pinned = adapter_pin::pin_command(&self.config.data_dir, language, &source)
+                .map_err(|e| RegistryError::Pin(format!("adapter `{language}`: {e}")))?;
+            let Some((argv, pin)) = pinned else {
+                if previous.is_some() {
+                    return Err(RegistryError::Pin(format!(
+                        "adapter `{language}`: its source command {source:?} no longer names a \
+                         bundle to pin (moved or deleted); the current pin is kept"
+                    )));
+                }
+                continue;
+            };
+            let changed = previous.as_ref().is_none_or(|p| p.hash != pin.hash);
+            outcomes.push(RepinOutcome {
+                language: language.clone(),
+                previous_hash: previous.map(|p| p.hash),
+                hash: pin.hash.clone(),
+                bundle: pin.bundle.clone(),
+                changed,
+            });
+            *command = argv;
+            pins.insert(language.clone(), pin);
+        }
+        if outcomes.iter().any(|o| o.changed) {
+            self.set_adapters(repo_id, adapters, pins)
+                .map_err(|e| RegistryError::Pin(e.to_string()))?;
+        }
+        Ok(outcomes)
     }
 
     fn check_entry(&self, entry: &RepoEntry) -> Result<(), RegistryError> {
@@ -213,8 +316,9 @@ impl RepoRegistry {
     /// Register `entry` and persist `registry.json`. The DB file is opened lazily. The live
     /// registry serves the repo as soon as this returns (no restart); out-of-process edits of
     /// `registry.json` are merged first so this write never drops them.
-    pub fn register_repo(&self, entry: RepoEntry) -> Result<(), RegistryError> {
+    pub fn register_repo(&self, mut entry: RepoEntry) -> Result<(), RegistryError> {
         self.check_entry(&entry)?;
+        self.pin_entry(&mut entry)?;
         self.merge_disk_edits();
         let mut state = self.state();
         let repo_id = entry.repo_id.clone();
@@ -401,11 +505,13 @@ impl RepoRegistry {
         agent_id: &str,
         adapters: Vec<(String, Vec<String>)>,
     ) -> Result<ImportOutcome, RegistryError> {
-        let entry = self.new_entry(repo_id, Some(repo_root.to_path_buf()), adapters)?;
+        let mut entry = self.new_entry(repo_id, Some(repo_root.to_path_buf()), adapters)?;
         if entry.adapters.is_empty() {
             return Err(RegistryError::NoAdapters(entry.repo_id));
         }
         let _reservation = self.reserve_import(&entry.repo_id)?;
+        // The import itself already runs the pinned build.
+        self.pin_entry(&mut entry)?;
         let adapter = spawn_adapters(&entry.adapters, Some(repo_root))?;
         let root = repo_root.to_string_lossy();
         let snapshot = adapter.import_repo(&root).map_err(|e| {
@@ -419,12 +525,13 @@ impl RepoRegistry {
     /// the repo is registered or its DB already has a `main` ref.
     pub fn import_snapshot(
         &self,
-        entry: RepoEntry,
+        mut entry: RepoEntry,
         agent_id: &str,
         snapshot: Snapshot,
     ) -> Result<ImportOutcome, RegistryError> {
         self.check_entry(&entry)?;
         let _reservation = self.reserve_import(&entry.repo_id)?;
+        self.pin_entry(&mut entry)?;
         self.finish_import(entry, agent_id, snapshot)
     }
 
@@ -520,6 +627,7 @@ impl RepoRegistry {
                     repo_id: e.repo_id.clone(),
                     repo_root: e.repo_root.clone(),
                     adapters: e.adapters.clone(),
+                    pins: e.pins.clone(),
                 })
                 .collect(),
         };
@@ -684,26 +792,35 @@ impl RepoRegistry {
         )?;
         drop(store);
         if landed {
-            self.set_adapters(repo_id, journal.adapters)?;
+            self.set_adapters(repo_id, journal.adapters, journal.pins)?;
         }
         promote::remove_journal(&path)?;
         Ok(landed)
     }
 
-    /// Replace `repo_id`'s persisted adapter set (`registry.json`, atomically).
+    /// Replace `repo_id`'s persisted adapter set (`registry.json`, atomically). `pins` override
+    /// the entry's pins per language; pins of languages no longer in `adapters` are dropped (an
+    /// older journal without pins keeps the existing ones).
     fn set_adapters(
         &self,
         repo_id: &str,
         adapters: Vec<AdapterSpec>,
+        pins: BTreeMap<String, AdapterPin>,
     ) -> Result<(), PromotionError> {
         let mut state = self.state();
         let Some(entry) = state.entries.get_mut(repo_id) else {
             return Err(PromotionError::RepoNotFound(repo_id.to_string()));
         };
-        let previous = std::mem::replace(&mut entry.adapters, adapters);
+        let mut next_pins = entry.pins.clone();
+        next_pins.extend(pins);
+        next_pins.retain(|language, _| adapters.iter().any(|(l, _)| l == language));
+        let previous = (
+            std::mem::replace(&mut entry.adapters, adapters),
+            std::mem::replace(&mut entry.pins, next_pins),
+        );
         if let Err(e) = self.persist(&mut state) {
             if let Some(entry) = state.entries.get_mut(repo_id) {
-                entry.adapters = previous;
+                (entry.adapters, entry.pins) = previous;
             }
             return Err(PromotionError::Registry(e.to_string()));
         }
@@ -739,6 +856,14 @@ impl RepoRegistry {
         })?;
         let existing = handle.adapter_specs();
         promote::check_new_languages(repo_id, &existing, &request.adapters)?;
+        // The byte-exact gate below already runs the pinned copies of the new adapters.
+        let mut request = request;
+        let mut new_pins = BTreeMap::new();
+        self.pin_specs(&mut request.adapters, &mut new_pins)
+            .map_err(|e| PromotionError::Failed {
+                path: format!("adapter:{}", join_languages_of(&request.adapters)),
+                reason: e.to_string(),
+            })?;
         let new_languages: BTreeSet<String> =
             request.adapters.iter().map(|(l, _)| l.clone()).collect();
         let mut combined = existing;
@@ -800,6 +925,7 @@ impl RepoRegistry {
             );
             let persist = self.persist_metadata;
             let adapters_after = combined.clone();
+            let pins_after = new_pins.clone();
             let mut intended: Option<Commit> = None;
             let now = self.clock.now_ms();
             let landed = handle.mcp().with_writer_store(|store| {
@@ -814,6 +940,7 @@ impl RepoRegistry {
                         adapters: adapters_after.clone(),
                         commit_id: commit.commit_id.clone(),
                         seq: commit.seq,
+                        pins: pins_after.clone(),
                     };
                     let bytes = serde_json::to_vec_pretty(&record)
                         .map_err(|e| PromotionError::Registry(e.to_string()))?;
@@ -869,7 +996,7 @@ impl RepoRegistry {
         }
         // The journal (if any) still records the landed commit: a failure here is rolled
         // forward on the next start.
-        self.set_adapters(repo_id, combined.clone())?;
+        self.set_adapters(repo_id, combined.clone(), new_pins)?;
         handle.install_routers(routers, combined.clone());
         promote::remove_journal(&journal_path)?;
         Ok(AddAdaptersOutcome {
@@ -909,6 +1036,22 @@ pub struct AddAdaptersOutcome {
 
 fn join_languages(languages: &BTreeSet<String>) -> String {
     languages.iter().cloned().collect::<Vec<_>>().join(",")
+}
+
+fn join_languages_of(adapters: &[AdapterSpec]) -> String {
+    join_languages(&adapters.iter().map(|(l, _)| l.clone()).collect())
+}
+
+/// One adapter of [`RepoRegistry::repin_adapters`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepinOutcome {
+    pub language: String,
+    /// The pin it ran before (`None`: it was unpinned).
+    pub previous_hash: Option<String>,
+    pub hash: String,
+    pub bundle: PathBuf,
+    /// `false` when the source still matched the existing pin (nothing changed).
+    pub changed: bool,
 }
 
 /// Bounded retries of an open that raced an adapter-set change ([`RegistryError::Stale`]).
@@ -1108,6 +1251,9 @@ pub enum RegistryError {
     /// A handle was opened from an adapter set that changed meanwhile (retried internally).
     #[error("repo `{0}` changed its adapter set while opening; retry")]
     Stale(String),
+    /// Copying an adapter bundle into the data dir failed (issue #139).
+    #[error("adapter pinning failed: {0}")]
+    Pin(String),
 }
 
 /// Registry tuning knobs.
@@ -1159,6 +1305,11 @@ pub struct RegistryConfig {
     /// slot runs its Phase 1 `validate_scoped` on them
     /// ([`crate::remote_worker::RemoteCompilerAdapter`]), failing closed; `None` validates locally.
     pub remote_workers: Option<Arc<crate::remote_worker::RemoteWorkerPool>>,
+    /// Pin stdio adapter bundles into `{data_dir}/adapters/` when a repo is registered,
+    /// imported or gains adapters (issue #139, see [`crate::adapter_pin`]). Off for library and
+    /// test registries; `sace-server serve` and `repo register|add-adapter` turn it on unless
+    /// `--no-pin` is given.
+    pub pin_adapters: bool,
 }
 
 /// Default [`RegistryConfig::two_phase_max_symbols`]: unlimited (the two-phase commit is `O(k)`
@@ -1183,6 +1334,7 @@ impl RegistryConfig {
             group_commit_window_ms: crate::group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
             group_commit_max_batch: crate::group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
             remote_workers: None,
+            pin_adapters: false,
         }
     }
 
@@ -1486,6 +1638,9 @@ struct PersistedRepo {
     repo_root: Option<PathBuf>,
     #[serde(default)]
     adapters: Vec<(String, Vec<String>)>,
+    /// Absent in registries written before pinning (#139): those adapters run unpinned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pins: BTreeMap<String, AdapterPin>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1851,6 +2006,7 @@ fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, Registry
             repo_id: repo.repo_id.clone(),
             repo_root: repo.repo_root,
             adapters: repo.adapters,
+            pins: repo.pins,
         };
         if entries.insert(repo.repo_id.clone(), entry).is_some() {
             return Err(bad(format!("duplicate repo_id `{}`", repo.repo_id)));
@@ -2141,6 +2297,7 @@ mod tests {
             db_path: dir.join("escape.sace.db"),
             repo_root: None,
             adapters: Vec::new(),
+            pins: BTreeMap::new(),
         };
         assert!(matches!(
             reg.register_repo(smuggled.clone()),
@@ -2657,6 +2814,7 @@ mod tests {
                     adapters: combined.clone(),
                     commit_id: c.commit_id.clone(),
                     seq: c.seq,
+                    pins: BTreeMap::new(),
                 };
                 write_atomic(&journal_path, &serde_json::to_vec(&j).unwrap())
                     .map_err(|e| PromotionError::Registry(e.to_string()))
@@ -2678,6 +2836,7 @@ mod tests {
             adapters: vec![passthrough("text", false)],
             commit_id: "never-landed".into(),
             seq: 99,
+            pins: BTreeMap::new(),
         };
         write_atomic(&journal_path, &serde_json::to_vec(&ghost).unwrap()).unwrap();
         let reg = day0_reopen(&dir);

@@ -1727,6 +1727,11 @@ fn registry_error(err: &RegistryError) -> RestError {
         RegistryError::Adapter(_) => {
             RestError::new(StatusCode::UNPROCESSABLE_ENTITY, "import_failed", message)
         }
+        RegistryError::Pin(_) => RestError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "adapter_pin_failed",
+            message,
+        ),
         RegistryError::Saturated { .. } => RestError::unavailable(message),
         _ => RestError::internal(message),
     }

@@ -64,14 +64,21 @@ Commands:
                    sync_from_git, slice_pr, gc_sweep) and repo / adapter administration
                  token list   --data-dir <dir>
                  token revoke --data-dir <dir> <token_id>
-  repo         Register, list, or add adapters to repositories
+  repo         Register, list, inspect, pin, or add adapters to repositories
                  repo register --data-dir <dir> --id <repo> [--root <path>]
-                               [--adapter <spec>]... [--import [--agent <id>]]
+                               [--adapter <spec>]... [--import [--agent <id>]] [--no-pin]
                  repo add-adapter --data-dir <dir> --id <repo> --adapter <spec> [--adapter <spec>]...
-                               [--no-promote] [--agent <id>]
+                               [--no-promote] [--agent <id>] [--no-pin]
                                register adapter(s) on a live repo and promote matching containers
                                on `main` in place (byte-exact gate, fail-closed, one commit)
                  repo list     --data-dir <dir>
+                 repo show     --data-dir <dir> --id <repo>
+                               the repo's adapters with their pinned bundle hash and pin state
+                 repo pin      --data-dir <dir> --id <repo> [--language <lang>]...
+                               (re-)pin stdio adapters from their source commands: the explicit
+                               step that promotes a rebuilt adapter; a running `serve` hot-swaps
+               stdio adapters are pinned into <dir>/adapters/<lang>@<hash>/ at register /
+               add-adapter time and run from there (--no-pin runs the source path directly)
                <spec> = lang=builtin | lang=program[,arg...] | lang=[\"program\",\"arg\",...]
   proxy        Stdio-to-HTTPS MCP bridge for local clients
                  proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
@@ -391,6 +398,11 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     let server_tls = tls.as_ref().map(load_server_config).transpose()?;
     let auth = TokenStore::load_from_file(config.data_dir.join(TOKENS_FILE))?;
     let registry = open_serve_registry(&config)?;
+    for entry in registry.list() {
+        for warning in sace_server::adapter_pin::unpinned_warnings(&entry) {
+            eprintln!("sace-server: warning: {warning}");
+        }
+    }
     let state = AppState::new(
         config.clone(),
         Arc::new(auth),
@@ -590,17 +602,25 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
     };
     let args = Args::parse(
         rest,
-        &["import", "promote", "no-promote"],
-        &["data-dir", "id", "root", "adapter", "agent"],
+        &["import", "promote", "no-promote", "no-pin"],
+        &["data-dir", "id", "root", "adapter", "agent", "language"],
     )?;
     args.no_positional("repo")?;
+    if args.flag("no-pin") && !matches!(sub.as_str(), "register" | "add-adapter") {
+        return err("--no-pin only applies to `repo register` and `repo add-adapter`");
+    }
+    if args.opt("language").is_some() && sub != "pin" {
+        return err("--language only applies to `repo pin`");
+    }
     match sub.as_str() {
         "add-adapter" => cmd_repo_add_adapter(&args),
+        "show" => cmd_repo_show(&args),
+        "pin" => cmd_repo_pin(&args),
         "register" => {
             if args.flag("promote") || args.flag("no-promote") {
                 return err("--promote / --no-promote only apply to `repo add-adapter`");
             }
-            let registry = open_registry(&args.data_dir())?;
+            let registry = cli_registry(&args, !args.flag("no-pin"), None)?;
             let id = args.required("id")?;
             let root = args
                 .opt("root")
@@ -628,6 +648,7 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
                 "db_path": entry.db_path,
                 "repo_root": entry.repo_root,
                 "adapters": entry.adapters,
+                "pins": entry.pins,
                 "imported_commit_id": commit_id,
                 "registry": registry.registry_path(),
             }))
@@ -648,9 +669,58 @@ fn cmd_repo(raw: &[String]) -> Result<(), CliError> {
             print_json(&json!(rows))
         }
         other => err(format!(
-            "unknown repo subcommand `{other}` (expected register, add-adapter, list)"
+            "unknown repo subcommand `{other}` (expected register, add-adapter, list, show, pin)"
         )),
     }
+}
+
+/// A CLI registry over `--data-dir`: `pin` turns on adapter pinning (#139), `max_workers` caps
+/// the compiler routers a one-shot command spawns.
+fn cli_registry(
+    args: &Args,
+    pin: bool,
+    max_workers: Option<usize>,
+) -> Result<RepoRegistry, CliError> {
+    let mut config = RegistryConfig::new(args.data_dir());
+    config.pin_adapters = pin;
+    if let Some(workers) = max_workers {
+        config.compiler.max_workers = workers;
+    }
+    Ok(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?)
+}
+
+/// `repo show`: one repo's entry with the pin state of every adapter (hashes the pinned bundles
+/// and their sources, so it runs on demand rather than per request).
+fn cmd_repo_show(args: &Args) -> Result<(), CliError> {
+    let registry = open_registry(&args.data_dir())?;
+    let id = args.required("id")?;
+    let Some(entry) = registry.get_entry(id) else {
+        return err(format!("repo `{id}` is not registered"));
+    };
+    print_json(&json!({
+        "repo_id": entry.repo_id,
+        "db_path": entry.db_path,
+        "repo_root": entry.repo_root,
+        "adapters": sace_server::adapter_pin::entry_pin_reports(&entry),
+        "registry": registry.registry_path(),
+    }))
+}
+
+/// `repo pin`: [`RepoRegistry::repin_adapters`], the explicit promotion of rebuilt adapters.
+fn cmd_repo_pin(args: &Args) -> Result<(), CliError> {
+    let registry = open_registry(&args.data_dir())?;
+    let id = args.required("id")?;
+    let outcomes = registry.repin_adapters(id, &args.all("language"))?;
+    if outcomes.iter().any(|o| o.changed) {
+        eprintln!("{RESTART_NOTE_ADAPTERS}");
+    } else {
+        eprintln!("sace-server: every selected adapter already runs its current source build");
+    }
+    print_json(&json!({
+        "repo_id": id,
+        "adapters": outcomes,
+        "registry": registry.registry_path(),
+    }))
 }
 
 /// `repo add-adapter`: the same spec parser and promotion engine as
@@ -666,10 +736,8 @@ fn cmd_repo_add_adapter(args: &Args) -> Result<(), CliError> {
     }
     let id = args.required("id")?;
     let adapters = promote::parse_adapter_specs(&args.all("adapter"))?;
-    let mut config = RegistryConfig::new(args.data_dir());
     // One-shot CLI: one worker router is enough to validate and hand over.
-    config.compiler.max_workers = 1;
-    let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?;
+    let registry = cli_registry(args, !args.flag("no-pin"), Some(1))?;
     let outcome = registry.add_adapters(
         id,
         AddAdaptersRequest {
@@ -936,6 +1004,8 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     registry_config
         .remote_workers
         .clone_from(&config.remote_workers);
+    // Repos registered or extended over REST pin their stdio adapters too (#139).
+    registry_config.pin_adapters = true;
     Ok(RepoRegistry::open(
         registry_config,
         Arc::new(sace_mcp::SystemClock),
@@ -1149,6 +1219,97 @@ mod tests {
         drop((store, reg));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn repo_register_pins_by_default_and_repo_pin_promotes_a_rebuilt_adapter() {
+        let dir = std::env::temp_dir().join(format!("sace-cli-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let script = checkout.join("passthrough_adapter.py");
+        let (_, fixture) = passthrough_spec();
+        std::fs::copy(&fixture[1], &script).unwrap();
+        let data = dir.join("data").display().to_string();
+        let python = &fixture[0];
+        let spec = format!("text={python},{}", script.display());
+        let other = format!("notes={python},{}", script.display());
+
+        repo_cli(&[
+            "register",
+            "--data-dir",
+            &data,
+            "--id",
+            "pinned",
+            "--adapter",
+            &spec,
+        ])
+        .unwrap();
+        repo_cli(&[
+            "register",
+            "--data-dir",
+            &data,
+            "--id",
+            "raw",
+            "--adapter",
+            &other,
+            "--no-pin",
+        ])
+        .unwrap();
+        let reg = RepoRegistry::open_at(dir.join("data")).unwrap();
+        let pinned = reg.get_entry("pinned").unwrap();
+        let hash = pinned.pins["text"].hash.clone();
+        assert_ne!(pinned.adapters[0].1[1], script.display().to_string());
+        let raw = reg.get_entry("raw").unwrap();
+        assert!(raw.pins.is_empty());
+        assert_eq!(raw.adapters[0].1[1], script.display().to_string());
+        drop(reg);
+
+        repo_cli(&["show", "--data-dir", &data, "--id", "pinned"]).unwrap();
+        for bad in [
+            vec!["show", "--data-dir", &data, "--id", "nope"],
+            vec!["pin", "--data-dir", &data, "--id", "pinned", "--no-pin"],
+            vec!["list", "--data-dir", &data, "--language", "text"],
+            vec![
+                "pin",
+                "--data-dir",
+                &data,
+                "--id",
+                "pinned",
+                "--language",
+                "go",
+            ],
+        ] {
+            assert!(repo_cli(&bad).is_err(), "{bad:?} must be refused");
+        }
+
+        std::fs::write(
+            &script,
+            std::fs::read_to_string(&fixture[1]).unwrap() + "\n# rebuilt\n",
+        )
+        .unwrap();
+        let unchanged = RepoRegistry::open_at(dir.join("data")).unwrap();
+        assert_eq!(
+            unchanged.get_entry("pinned").unwrap().pins["text"].hash,
+            hash
+        );
+        drop(unchanged);
+        repo_cli(&[
+            "pin",
+            "--data-dir",
+            &data,
+            "--id",
+            "pinned",
+            "--language",
+            "text",
+        ])
+        .unwrap();
+        repo_cli(&["pin", "--data-dir", &data, "--id", "raw"]).unwrap();
+        let reg = RepoRegistry::open_at(dir.join("data")).unwrap();
+        assert_ne!(reg.get_entry("pinned").unwrap().pins["text"].hash, hash);
+        assert!(reg.get_entry("raw").unwrap().pins.contains_key("notes"));
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use sace_server::{
         ServerConfig, compiler_workers_for_cores, default_compiler_workers, default_test_slots,
         test_slots_for_cores,
