@@ -686,13 +686,29 @@ pub fn run_seeded_dst(
                     }
                 }
             }
-            // 3: Interactive `rebase_tx`
+            // 3: Interactive `rebase_tx`. A genuine concurrent double edit fails closed (issue
+            // #63): the tx must stay open on its old base with its staged writes untouched.
             3 if !active_txs.is_empty() => {
                 let tx_id = active_txs[rng.gen_range(active_txs.len())];
-                engine
-                    .rebase_tx(&mut store, &adapter, tx_id)
-                    .map_err(commit_err(step))?;
-                summary.rebases += 1;
+                let before = engine.checkpoint_tx(tx_id).map_err(commit_err(step))?;
+                match engine.rebase_tx(&mut store, &adapter, tx_id) {
+                    Ok(_) => summary.rebases += 1,
+                    Err(CommitError::WriteConflict(_)) => {
+                        let after = engine.active_tx(tx_id).ok_or_else(|| {
+                            violated(step, format!("fail-closed rebase closed tx {tx_id}"))
+                        })?;
+                        if after.base_commit != before.base_commit
+                            || after.base_snapshot_id != before.base_snapshot_id
+                            || after.writes != before.writes
+                        {
+                            return Err(violated(
+                                step,
+                                format!("fail-closed rebase of tx {tx_id} mutated it"),
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(commit_err(step)(e)),
+                }
             }
             // 4: Commit transaction
             4 if !active_txs.is_empty() => {

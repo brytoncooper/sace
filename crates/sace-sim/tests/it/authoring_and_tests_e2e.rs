@@ -1814,13 +1814,29 @@ fn run_authoring_dst(kind: StoreKind, seed: u64, steps: usize, stats: &mut DstSt
                 check_dst_head(store, &ad, &ctx);
                 Ok(())
             }
-            12 => match eng.rebase_tx(store, &ad, tx) {
-                Ok(_) => {
-                    stats.rebases += 1;
-                    Ok(())
+            12 => {
+                let before = eng.checkpoint_tx(tx).unwrap();
+                match eng.rebase_tx(store, &ad, tx) {
+                    Ok(_) => {
+                        stats.rebases += 1;
+                        Ok(())
+                    }
+                    // Issue #63: a genuine concurrent double edit fails the rebase closed and
+                    // leaves the tx exactly as it was (its commit is rejected later as well).
+                    Err(CommitError::WriteConflict(ids)) => {
+                        let after = eng.active_tx(tx).unwrap();
+                        assert!(
+                            after.base_commit == before.base_commit
+                                && after.base_snapshot_id == before.base_snapshot_id
+                                && after.writes == before.writes,
+                            "{ctx}: fail-closed rebase mutated tx {tx} ({ids:?})"
+                        );
+                        stats.stage_rejects += 1;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             _ => Ok(()),
         };
         stats.trace.push(format!(

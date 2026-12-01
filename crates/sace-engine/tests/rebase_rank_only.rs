@@ -22,7 +22,6 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const LANG: &str = "rust";
-
 const CTR: &str = "ctr_src_lib";
 
 /// Minimal body-derived adapter: the contract surface is the body, refs are kept as staged.
@@ -463,5 +462,96 @@ fn rebase_keeps_own_edit_when_head_only_reranked_the_symbol() {
     assert!(
         rank("a") < rank("n") && rank("n") < rank("b") && rank("b") < rank("c"),
         "the edit keeps HEAD's re-ranked position: a < n < b < c"
+    );
+}
+
+/// A concurrent change that only re-analysed `c` on `HEAD` (new refs, same body and contract, as
+/// `update_container_imports` re-stages members) is not a double edit: this tx's body edit of `c`
+/// survives the rebase and the commit.
+#[test]
+fn rebase_keeps_own_edit_when_head_only_reanalysed_the_symbol() {
+    let adapter = BodyAdapter;
+    let mut store = root_store();
+    let mut engine = CommitEngine::new(2);
+    let tx = engine
+        .begin_tx(&mut store, "editor", "main")
+        .expect("begin_tx");
+    let mut mine = head_symbol(&store, "c").expect("c is live");
+    mine.body = "fn c() { mine(); }".into();
+    engine
+        .stage_write(&store, &adapter, tx, mine, BTreeSet::new())
+        .expect("edit c");
+
+    let mut other = CommitEngine::new(2);
+    let other_tx = other
+        .begin_tx(&mut store, "importer", "main")
+        .expect("begin_tx");
+    let mut reanalysed = head_symbol(&store, "c").expect("c is live");
+    reanalysed.refs.insert(DependencyEdge {
+        to: "a".into(),
+        kind: sace_model::EdgeKind::Calls,
+    });
+    other
+        .stage_write(&store, &adapter, other_tx, reanalysed, BTreeSet::new())
+        .expect("stage refs-only change");
+    other
+        .commit(&mut store, &adapter, other_tx)
+        .expect("refs-only change lands first");
+    assert_eq!(
+        head_symbol(&store, "c").expect("c is live").body,
+        "fn c() {}",
+        "HEAD changed only c's refs"
+    );
+
+    let report = engine
+        .rebase_tx(&mut store, &adapter, tx)
+        .expect("HEAD only re-analysed c: not a double edit");
+    assert!(report.conflicting_symbols.is_empty(), "{report:?}");
+    engine.commit(&mut store, &adapter, tx).expect("commit");
+    assert_eq!(
+        head_symbol(&store, "c").expect("c is live").body,
+        "fn c() { mine(); }"
+    );
+}
+
+/// This tx moves `c` to the front of the container (a rank-only write of its own); an unrelated
+/// concurrent commit forces a rebase. The tx's own reorder must survive: `HEAD` never moved `c`.
+#[test]
+fn rebase_keeps_the_txs_own_reorder_when_head_did_not_move_the_symbol() {
+    let adapter = BodyAdapter;
+    let mut store = root_store();
+    let mut engine = CommitEngine::new(2);
+    let tx = engine
+        .begin_tx(&mut store, "reorderer", "main")
+        .expect("begin_tx");
+    let mut moved = head_symbol(&store, "c").expect("c is live");
+    moved.order_rank = 0;
+    moved.rehash();
+    engine
+        .stage_write(
+            &store,
+            &adapter,
+            tx,
+            moved,
+            BTreeSet::from([CTR.to_string()]),
+        )
+        .expect("move c to the front");
+
+    concurrent_commit(&mut store, "a", Some("fn a() { unrelated(); }"));
+    let report = engine
+        .rebase_tx(&mut store, &adapter, tx)
+        .expect("rebase_tx");
+    assert!(report.conflicting_symbols.is_empty(), "{report:?}");
+    assert_eq!(
+        engine.active_tx(tx).expect("tx").writes["c"].order_rank,
+        0,
+        "the rebase discarded the tx's own reorder"
+    );
+    engine.commit(&mut store, &adapter, tx).expect("commit");
+    let rank = |id: &str| head_symbol(&store, id).expect("live").order_rank;
+    assert!(rank("c") < rank("a"), "c moved to the front");
+    assert_eq!(
+        head_symbol(&store, "a").expect("a is live").body,
+        "fn a() { unrelated(); }"
     );
 }
