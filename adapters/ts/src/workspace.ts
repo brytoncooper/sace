@@ -699,8 +699,8 @@ export function usesNodeNextResolution(cfg: WorkspaceConfig | null): boolean {
 // ── Module resolver ─────────────────────────────────────────────────────────────────────────
 
 export type ResolveResult =
-  /** Resolved to a source file in the file set. */
-  | { kind: "file"; rel: string }
+  /** Resolved to a source file in the file set (`queryTransform`: bundler `?raw`/`?worker`/`?url` synthetic exports). */
+  | { kind: "file"; rel: string; queryTransform?: true }
   /** Relative / alias / workspace specifier that matches nothing in the file set. */
   | { kind: "unresolved" }
   /** npm package, `node:` builtin, or anything else outside the repository. */
@@ -711,6 +711,15 @@ export function isRelativeSpecifier(spec: string): boolean {
 }
 
 /**
+ * Strip a bundler query or fragment suffix (`./foo.css?inline`, `./worker.ts?worker`,
+ * `./sprite.svg#icon`) while leaving Node `#subpath` imports (leading `#`) untouched.
+ */
+function stripQueryOrHash(spec: string): string | null {
+  const idx = spec.search(/[?#]/);
+  return idx > 0 ? spec.slice(0, idx) : null;
+}
+
+/**
  * The one module resolver: relative specifiers, tsconfig `paths` (exact first, then longest
  * wildcard prefix — like TypeScript) and workspace packages (`exports` / `types` / `main`, with
  * `dist/` -> `src/` and `.js` -> `.ts` source mapping). Answers are over repo-relative paths in
@@ -718,6 +727,8 @@ export function isRelativeSpecifier(spec: string): boolean {
  */
 export class ModuleResolver {
   private readonly bareCache = new Map<string, ResolveResult>();
+  private readonly externalSpecCache = new Map<string, ReadonlySet<string> | null>();
+  private readonly externalFileCache = new Map<string, { names: Set<string>; open: boolean }>();
 
   /**
    * @param probeRoot absolute repository root used to recognise relative imports of NON-TypeScript
@@ -839,7 +850,25 @@ export class ModuleResolver {
       const hit = this.resolveBase(base);
       if (hit) return { kind: "file", rel: hit };
       if (this.existsOnDisk(base)) return { kind: "external" };
-      return this.resolveViaRootDirs(base) ?? { kind: "unresolved" };
+      const rootDirHit = this.resolveViaRootDirs(base);
+      if (rootDirHit) return rootDirHit;
+      // Bundler query / fragment asset imports (`./preview.css?inline`, `./icon.svg?react`,
+      // `./worker.ts?worker`): strip `?` / `#`. Internal source targets stay `{ kind: "file", queryTransform: true }`
+      // so `dep_order` and impact edges are preserved; non-TS disk assets become `{ kind: "external" }`.
+      const stripped = stripQueryOrHash(spec);
+      if (stripped) {
+        const cleanBase = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), stripped));
+        const cleanHit = this.resolveBase(cleanBase);
+        if (cleanHit) return { kind: "file", rel: cleanHit, queryTransform: true };
+        if (this.existsOnDisk(cleanBase)) return { kind: "external" };
+        const cleanRootDir = this.resolveViaRootDirs(cleanBase);
+        if (cleanRootDir) {
+          return cleanRootDir.kind === "file"
+            ? { kind: "file", rel: cleanRootDir.rel, queryTransform: true }
+            : cleanRootDir;
+        }
+      }
+      return { kind: "unresolved" };
     }
     const cached = this.bareCache.get(spec);
     if (cached) return cached;
@@ -855,19 +884,36 @@ export class ModuleResolver {
     const cfg = this.cfg;
     if (!cfg) return { kind: "external" };
 
+    const direct = this.resolveBareExact(spec, cfg, false);
+    if (direct.kind !== "unresolved") return direct;
+    const stripped = stripQueryOrHash(spec);
+    if (stripped) {
+      const clean = this.resolveBareExact(stripped, cfg, true);
+      if (clean.kind === "file") return { kind: "file", rel: clean.rel, queryTransform: true };
+      if (clean.kind === "external") return { kind: "external" };
+    }
+    return { kind: "unresolved" };
+  }
+
+  private resolveBareExact(spec: string, cfg: WorkspaceConfig, allowQueryAsset: boolean): ResolveResult {
     let matchedAlias = false;
     const exact = cfg.pathsExact.get(spec);
-    const tryTargets = (entry: PathsEntry, star: string): string | null => {
+    const tryTargets = (entry: PathsEntry, star: string): ResolveResult | null => {
       for (const t of entry.targets) {
-        const hit = this.resolveBase(t.replace("*", star));
-        if (hit) return hit;
+        const targetRel = path.posix.normalize(t.replace("*", star));
+        const hit = this.resolveBase(targetRel);
+        if (hit) return { kind: "file", rel: hit };
+        // Non-TS assets referenced via tsconfig `paths` (e.g. `@app/logo.svg`, `@app/styles.css?inline`).
+        if ((allowQueryAsset || !isTsSourcePath(targetRel)) && this.existsOnDisk(targetRel)) {
+          return { kind: "external" };
+        }
       }
       return null;
     };
     if (exact) {
       matchedAlias = true;
       const hit = tryTargets(exact, "");
-      if (hit) return { kind: "file", rel: hit };
+      if (hit) return hit;
     } else {
       for (const entry of cfg.pathsWildcard) {
         if (spec.length < entry.prefix.length + entry.suffix.length) continue;
@@ -876,7 +922,7 @@ export class ModuleResolver {
         if (entry.prefix !== "" || entry.suffix !== "") matchedAlias = true;
         const star = spec.slice(entry.prefix.length, spec.length - entry.suffix.length);
         const hit = tryTargets(entry, star);
-        if (hit) return { kind: "file", rel: hit };
+        if (hit) return hit;
         break;
       }
     }
@@ -887,9 +933,184 @@ export class ModuleResolver {
     if (pkg) {
       const sub = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : ".";
       const hit = this.resolvePackageSubpath(pkg, sub);
-      return hit ? { kind: "file", rel: hit } : { kind: "unresolved" };
+      if (hit) return { kind: "file", rel: hit };
+      if (this.resolvePackageDiskAsset(pkg, sub, allowQueryAsset)) return { kind: "external" };
+      return { kind: "unresolved" };
     }
     return matchedAlias ? { kind: "unresolved" } : { kind: "external" };
+  }
+
+  private tsResolutionOptions(): ts.CompilerOptions {
+    const mr = this.cfg?.moduleResolution;
+    const moduleResolution =
+      mr === "nodenext"
+        ? ts.ModuleResolutionKind.NodeNext
+        : mr === "node16" || mr === "node18"
+          ? ts.ModuleResolutionKind.Node16
+          : ts.ModuleResolutionKind.Bundler;
+    return {
+      moduleResolution,
+      module: moduleResolution === ts.ModuleResolutionKind.Bundler ? ts.ModuleKind.ESNext : ts.ModuleKind.NodeNext,
+      resolvePackageJsonExports: true,
+      resolvePackageJsonImports: true,
+      allowJs: false,
+    };
+  }
+
+  /**
+   * Resolve exported names of an external package or on-disk declaration file (used for
+   * `export * from "<pkg>"`) via TypeScript's own `ts.resolveModuleName`.
+   *
+   * Returns a closed `ReadonlySet<string>` when declaration files exist and are complete, or `null`
+   * (open-world fallback) when `node_modules` is absent, the package is untyped JS, or a transitive
+   * star re-export cannot be resolved on disk.
+   */
+  resolveExternalExports(fromRel: string, spec: string): ReadonlySet<string> | null {
+    if (!this.probeRoot) return null;
+    const dirRel = path.posix.dirname(fromRel);
+    const cacheKey = `${dirRel}\0${spec}`;
+    const cached = this.externalSpecCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const opts = this.tsResolutionOptions();
+    const fromAbs = path.join(this.probeRoot, fromRel);
+    const resolved = ts.resolveModuleName(spec, fromAbs, opts, ts.sys).resolvedModule;
+    if (!resolved) {
+      this.externalSpecCache.set(cacheKey, null);
+      return null;
+    }
+    const collected = this.collectExternalFileExports(resolved.resolvedFileName, opts, new Set<string>(), 0);
+    const out: ReadonlySet<string> | null = collected.open ? null : collected.names;
+    this.externalSpecCache.set(cacheKey, out);
+    return out;
+  }
+
+  private collectExternalFileExports(
+    absFile: string,
+    opts: ts.CompilerOptions,
+    inProgress: Set<string>,
+    depth: number,
+  ): { names: Set<string>; open: boolean } {
+    const abs = path.resolve(absFile);
+    const cached = this.externalFileCache.get(abs);
+    if (cached) return cached;
+    if (depth > 16 || inProgress.has(abs)) return { names: new Set<string>(), open: false };
+    if (!TS_SOURCE_RE.test(abs)) return { names: new Set<string>(), open: true };
+
+    let text: string;
+    try {
+      text = fs.readFileSync(abs, "utf8");
+    } catch {
+      return { names: new Set<string>(), open: true };
+    }
+
+    inProgress.add(abs);
+    const names = new Set<string>();
+    const declared = new Set<string>();
+    const namespaceExports = new Map<string, Set<string>>();
+    let open = false;
+    let hasAmbientModule = false;
+    try {
+      const scriptKind = abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, false, scriptKind);
+      const collectDecls = (stmts: readonly ts.Statement[], declSet: Set<string>, expSet: Set<string>): void => {
+        for (const stmt of stmts) {
+          const isExp = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+          const isDef = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+          const record = (n: string | undefined): void => {
+            if (!n) return;
+            declSet.add(n);
+            if (isExp) expSet.add(n);
+          };
+          if (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+            record(stmt.name.text);
+          } else if (ts.isClassDeclaration(stmt) || ts.isFunctionDeclaration(stmt)) {
+            record(stmt.name?.text);
+            if (isExp && isDef) expSet.add("default");
+          } else if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              const bound = new Set<string>();
+              collectBindingNames(d.name, bound);
+              for (const n of bound) record(n);
+            }
+          } else if (ts.isModuleDeclaration(stmt)) {
+            if (ts.isIdentifier(stmt.name)) {
+              record(stmt.name.text);
+              if (stmt.body && ts.isModuleBlock(stmt.body)) {
+                const nsNames = namespaceExports.get(stmt.name.text) ?? new Set<string>();
+                collectDecls(stmt.body.statements, new Set<string>(), nsNames);
+                namespaceExports.set(stmt.name.text, nsNames);
+              }
+            } else {
+              hasAmbientModule = true;
+            }
+          }
+        }
+      };
+      collectDecls(sf.statements, declared, names);
+
+      for (const stmt of sf.statements) {
+        if (ts.isExportAssignment(stmt)) {
+          names.add("default");
+          if (stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+            for (const n of namespaceExports.get(stmt.expression.text) ?? []) names.add(n);
+          }
+          continue;
+        }
+        if (!ts.isExportDeclaration(stmt)) continue;
+        const clause = stmt.exportClause;
+        if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const subSpec = stmt.moduleSpecifier.text;
+          if (!clause) {
+            const subResolved = ts.resolveModuleName(subSpec, abs, opts, ts.sys).resolvedModule;
+            if (!subResolved) {
+              open = true;
+            } else {
+              const sub = this.collectExternalFileExports(subResolved.resolvedFileName, opts, inProgress, depth + 1);
+              for (const n of sub.names) {
+                if (n !== "default") names.add(n);
+              }
+              if (sub.open) open = true;
+            }
+          } else if (ts.isNamespaceExport(clause)) {
+            names.add(clause.name.text);
+          } else {
+            for (const el of clause.elements) names.add(el.name.text);
+          }
+        } else if (clause && ts.isNamedExports(clause)) {
+          for (const el of clause.elements) names.add(el.name.text);
+        }
+      }
+      if (names.size === 0 && hasAmbientModule) open = true;
+    } finally {
+      inProgress.delete(abs);
+    }
+
+    const res = { names, open };
+    // Only memoize complete (non-cyclic) results; root call has `inProgress.size === 0`.
+    if (inProgress.size === 0) this.externalFileCache.set(abs, res);
+    return res;
+  }
+
+  private resolvePackageDiskAsset(pkg: WorkspacePackage, sub: string, allowQueryAsset: boolean): boolean {
+    if (!this.probeRoot || sub === ".") return false;
+    const check = (rel: string): boolean => {
+      const targetRel = path.posix.normalize(path.posix.join(pkg.dirRel || ".", rel));
+      return (allowQueryAsset || !isTsSourcePath(targetRel)) && this.existsOnDisk(targetRel);
+    };
+    const direct = pkg.exports.get(sub);
+    if (direct?.some(check)) return true;
+    for (const [key, targets] of pkg.exports) {
+      const star = key.indexOf("*");
+      if (star < 0) continue;
+      const pre = key.slice(0, star);
+      const post = key.slice(star + 1);
+      if (!sub.startsWith(pre) || !sub.endsWith(post) || sub.length < pre.length + post.length) continue;
+      const mid = sub.slice(pre.length, sub.length - post.length);
+      if (targets.some((t) => check(t.replace("*", mid)))) return true;
+    }
+    const rest = sub.slice(2);
+    return check(rest) || check(`src/${rest}`);
   }
 
   /** Map one package target (`./dist/index.js`) to a source file (`./src/index.ts`) in the file set. */
@@ -976,6 +1197,8 @@ export interface ReexportDecl {
   nsName: string | null;
   /** `export { imported as exported }` */
   names: Array<{ exported: string; imported: string }>;
+  /** Bundler query transform on an internal source file (`./worker.ts?raw`). */
+  queryTransform?: boolean;
 }
 
 /** How a module binds a local name through an import declaration. */
@@ -987,6 +1210,8 @@ export interface ImportBinding {
   imported: string;
   /** Bound by a CommonJS `require(...)` declaration (JavaScript only) rather than an `import`. */
   require?: boolean;
+  /** Bundler query transform on an internal source file (`./worker.ts?raw`, `./worker.ts?worker`). */
+  queryTransform?: boolean;
 }
 
 export interface ModuleExports {
@@ -998,18 +1223,23 @@ export interface ModuleExports {
   imports: Map<string, ImportBinding>;
   /** CommonJS module whose `module.exports` is not a static object literal: any name may exist. */
   opaque?: boolean;
+  /** Exported names declared only in a sibling `.d.ts` / `.d.mts` / `.d.cts` file beside a JS module. */
+  ambientExports?: ReadonlySet<string>;
 }
 
 /**
  * Cycle-safe, memoized resolution of `(module, exportName)` to canonical declarations through any
- * number of barrel hops. Returns the targets, `[]` for a namespace re-export (`export * as ns`), or
- * `null` when the name cannot be resolved.
+ * number of barrel hops. Returns the targets, `[]` for a namespace / external / sibling-declaration
+ * export, or `null` when the name cannot be resolved.
  */
 export class ExportGraph {
   private readonly memo = new Map<string, ExportTarget[] | null>();
   private readonly inProgress = new Set<string>();
 
-  constructor(private readonly lookup: (rel: string) => ModuleExports | undefined) {}
+  constructor(
+    private readonly lookup: (rel: string) => ModuleExports | undefined,
+    private readonly externalExports?: (fromRel: string, spec: string) => ReadonlySet<string> | null,
+  ) {}
 
   resolveExport(rel: string, name: string): ExportTarget[] | null {
     return this.resolve(rel, name).result;
@@ -1025,14 +1255,18 @@ export class ExportGraph {
     this.inProgress.add(key);
     let cyclic = false;
     let result: ExportTarget[] | null = null;
+    let resolvedExternal = false;
     try {
       const local = mod.local.get(name);
-      if (local) result = local;
+      if (local) {
+        if (local.length > 0) result = local;
+        else resolvedExternal = true;
+      }
       if (!result) {
         for (const re of mod.reexports) {
-          if (re.nsName === name && re.targetRel) {
-            result = [];
-            break;
+          if (re.nsName === name && (re.targetRel || re.external)) {
+            resolvedExternal = true;
+            continue;
           }
           const hit = re.names.find((n) => n.exported === name);
           if (!hit) continue;
@@ -1044,48 +1278,233 @@ export class ExportGraph {
               break;
             }
             const imp = mod.imports.get(hit.imported);
-            if (imp && imp.targetRel) {
-              if (imp.imported === "*") {
-                result = [];
-                break;
-              }
-              const r = this.resolve(imp.targetRel, imp.imported);
-              cyclic ||= r.cyclic;
-              if (r.result) {
-                result = r.result;
-                break;
+            if (imp) {
+              if (imp.targetRel === undefined || imp.queryTransform) {
+                // Re-export of an external package symbol, on-disk asset, or query-transformed module.
+                resolvedExternal = true;
+              } else if (imp.targetRel) {
+                if (imp.imported === "*") {
+                  resolvedExternal = true;
+                } else {
+                  const r = this.resolve(imp.targetRel, imp.imported);
+                  cyclic ||= r.cyclic;
+                  if (r.result) {
+                    if (r.result.length > 0) {
+                      result = r.result;
+                      break;
+                    }
+                    resolvedExternal = true;
+                  }
+                }
               }
             }
+          } else if (re.external || re.queryTransform) {
+            // Named re-export from an external package, on-disk asset, or query-transformed module.
+            resolvedExternal = true;
           } else if (re.targetRel) {
             const r = this.resolve(re.targetRel, hit.imported);
             cyclic ||= r.cyclic;
             if (r.result) {
-              result = r.result;
-              break;
+              if (r.result.length > 0) {
+                result = r.result;
+                break;
+              }
+              resolvedExternal = true;
             }
           }
         }
       }
       if (!result && name !== "default") {
+        let hasExternalStar = false;
         for (const re of mod.reexports) {
-          if (!re.star || re.nsName !== null || !re.targetRel) continue;
+          if (!re.star || re.nsName !== null) continue;
+          if (re.external) {
+            const extNames = this.externalExports ? this.externalExports(rel, re.spec) : null;
+            if (extNames === null || extNames.has(name)) hasExternalStar = true;
+            continue;
+          }
+          if (!re.targetRel) continue;
           const r = this.resolve(re.targetRel, name);
           cyclic ||= r.cyclic;
           if (r.result) {
-            result = r.result;
-            break;
+            if (r.result.length > 0) {
+              result = r.result;
+              break;
+            }
+            resolvedExternal = true;
           }
         }
+        if (!result && hasExternalStar) resolvedExternal = true;
       }
-      // `module.exports = value` of a CommonJS module: names are not statically known (never unresolved).
-      if (!result && mod.opaque) result = [];
+      // External / namespace / sibling-declaration / opaque CJS resolution: known to exist, no local symbol_id.
+      if (!result && (resolvedExternal || mod.opaque || mod.ambientExports?.has(name))) result = [];
     } finally {
       this.inProgress.delete(key);
     }
     // A miss caused by hitting an in-progress cycle is only valid for this traversal: never memoize it.
-    if (result || !cyclic) this.memo.set(key, result);
+    // Likewise, a fallback `[]` reached while a cycle was in progress might have missed a local symbol
+    // behind the cycle, so only memoize `[]` when no cycle was encountered.
+    if ((result && (result.length > 0 || !cyclic)) || (!result && !cyclic)) this.memo.set(key, result);
     return { result, cyclic };
   }
+}
+
+// ── Sibling `.d.ts` / `.d.mts` / `.d.cts` declarations beside JS modules ────────────────────
+
+export interface SiblingDeclExports {
+  names: Set<string>;
+  reexports: ReexportDecl[];
+}
+
+function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+    return;
+  }
+  for (const el of name.elements) {
+    if (ts.isOmittedExpression(el)) continue;
+    collectBindingNames(el.name, out);
+  }
+}
+
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  return Boolean(ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === kind));
+}
+
+function siblingDeclCandidates(relPath: string): string[] {
+  if (relPath.endsWith(".mjs")) return [`${relPath.slice(0, -4)}.d.mts`, `${relPath.slice(0, -4)}.d.ts`];
+  if (relPath.endsWith(".cjs")) return [`${relPath.slice(0, -4)}.d.cts`, `${relPath.slice(0, -4)}.d.ts`];
+  if (relPath.endsWith(".jsx")) return [`${relPath.slice(0, -4)}.d.ts`, `${relPath.slice(0, -4)}.d.tsx`];
+  if (relPath.endsWith(".js")) return [`${relPath.slice(0, -3)}.d.ts`];
+  return [];
+}
+
+/** Locate the sibling `.d.ts` / `.d.mts` / `.d.cts` file beside a JS source file on disk, if any. */
+export function findSiblingDeclaration(
+  probeRoot: string | null,
+  relPath: string,
+): { rel: string; abs: string } | null {
+  if (!probeRoot || !isJsSourcePath(relPath)) return null;
+  for (const cand of siblingDeclCandidates(relPath)) {
+    const abs = path.join(probeRoot, cand);
+    try {
+      if (fs.statSync(abs).isFile()) return { rel: cand, abs };
+    } catch {
+      // missing
+    }
+  }
+  return null;
+}
+
+/**
+ * Exported names and re-exports declared in a sibling `.d.ts` / `.d.mts` / `.d.cts` file beside
+ * a JavaScript module (`tree.js` + `tree.d.ts`, `script.mjs` + `script.d.mts`). Returns `null`
+ * when `relPath` is not JavaScript, has no `probeRoot`, or has no sibling declaration file.
+ */
+export function siblingDeclarationExports(relPath: string, resolver: ModuleResolver): SiblingDeclExports | null {
+  const hit = findSiblingDeclaration(resolver.probeRoot, relPath);
+  if (!hit) return null;
+  const { rel: siblingRel, abs: siblingAbs } = hit;
+  let text: string;
+  try {
+    text = fs.readFileSync(siblingAbs, "utf8");
+  } catch {
+    return null;
+  }
+  const scriptKind = siblingRel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(siblingAbs, text, ts.ScriptTarget.Latest, true, scriptKind);
+
+  const names = new Set<string>();
+  const declared = new Set<string>();
+  const namespaceExports = new Map<string, Set<string>>();
+  const reexports: ReexportDecl[] = [];
+
+  const collectDeclNames = (
+    stmts: readonly ts.Statement[],
+    targetDeclared: Set<string>,
+    targetExported: Set<string>,
+  ): void => {
+    for (const stmt of stmts) {
+      const isExp = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      const isDef = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+      const record = (n: string | undefined): void => {
+        if (!n) return;
+        targetDeclared.add(n);
+        if (isExp) targetExported.add(n);
+      };
+      if (
+        ts.isTypeAliasDeclaration(stmt) ||
+        ts.isInterfaceDeclaration(stmt) ||
+        ts.isEnumDeclaration(stmt)
+      ) {
+        record(stmt.name.text);
+      } else if (ts.isClassDeclaration(stmt) || ts.isFunctionDeclaration(stmt)) {
+        record(stmt.name?.text);
+        if (isExp && isDef) targetExported.add("default");
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const d of stmt.declarationList.declarations) {
+          const bound = new Set<string>();
+          collectBindingNames(d.name, bound);
+          for (const n of bound) record(n);
+        }
+      } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+        record(stmt.name.text);
+        if (stmt.body && ts.isModuleBlock(stmt.body)) {
+          const nsNames = namespaceExports.get(stmt.name.text) ?? new Set<string>();
+          const nsDecl = new Set<string>();
+          collectDeclNames(stmt.body.statements, nsDecl, nsNames);
+          namespaceExports.set(stmt.name.text, nsNames);
+        }
+      }
+    }
+  };
+
+  collectDeclNames(sf.statements, declared, names);
+
+  const declImports = importBindingsOf(sf, siblingRel, resolver);
+
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt)) {
+      names.add("default");
+      // `export = Foo`: if `namespace Foo` is also declared, expose its exported types/values too.
+      if (stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+        for (const n of namespaceExports.get(stmt.expression.text) ?? []) names.add(n);
+      }
+      continue;
+    }
+    if (!ts.isExportDeclaration(stmt)) continue;
+    if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      reexports.push(...reexportsOf([stmt], siblingRel, resolver));
+      continue;
+    }
+    if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        const exported = el.name.text;
+        const imported = (el.propertyName ?? el.name).text;
+        if (declared.has(imported)) {
+          names.add(exported);
+          continue;
+        }
+        const imp = declImports.get(imported);
+        if (!imp) continue;
+        if (imp.targetRel === undefined || imp.imported === "*" || imp.queryTransform) {
+          names.add(exported);
+        } else if (imp.targetRel) {
+          reexports.push({
+            spec: imp.spec,
+            external: false,
+            targetRel: imp.targetRel,
+            star: false,
+            nsName: null,
+            names: [{ exported, imported: imp.imported }],
+          });
+        }
+      }
+    }
+  }
+
+  if (names.size === 0 && reexports.length === 0) return null;
+  return { names, reexports };
 }
 
 // ── Syntactic module facts ──────────────────────────────────────────────────────────────────
@@ -1168,14 +1587,15 @@ export function importBindingsOf(
     const spec = stmt.moduleSpecifier.text;
     const r = resolver.resolve(fromRel, spec);
     const targetRel = r.kind === "file" ? r.rel : r.kind === "unresolved" ? null : undefined;
+    const qt = r.kind === "file" && r.queryTransform ? { queryTransform: true as const } : {};
     const clause = stmt.importClause;
-    if (clause.name) out.set(clause.name.text, { spec, targetRel, imported: "default" });
+    if (clause.name) out.set(clause.name.text, { spec, targetRel, imported: "default", ...qt });
     if (clause.namedBindings) {
       if (ts.isNamespaceImport(clause.namedBindings)) {
-        out.set(clause.namedBindings.name.text, { spec, targetRel, imported: "*" });
+        out.set(clause.namedBindings.name.text, { spec, targetRel, imported: "*", ...qt });
       } else {
         for (const el of clause.namedBindings.elements) {
-          out.set(el.name.text, { spec, targetRel, imported: (el.propertyName ?? el.name).text });
+          out.set(el.name.text, { spec, targetRel, imported: (el.propertyName ?? el.name).text, ...qt });
         }
       }
     }
@@ -1195,19 +1615,22 @@ export function reexportsOf(
     let targetRel: string | null | undefined;
     let spec = "";
     let external = false;
+    let queryTransform = false;
     if (stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       spec = stmt.moduleSpecifier.text;
       const r = resolver.resolve(fromRel, spec);
       targetRel = r.kind === "file" ? r.rel : null;
       external = r.kind === "external";
+      queryTransform = r.kind === "file" && Boolean(r.queryTransform);
     } else {
       targetRel = undefined;
     }
+    const qt = queryTransform ? { queryTransform: true as const } : {};
     const clause = stmt.exportClause;
     if (!clause) {
-      out.push({ spec, external, targetRel, star: true, nsName: null, names: [] });
+      out.push({ spec, external, targetRel, star: true, nsName: null, names: [], ...qt });
     } else if (ts.isNamespaceExport(clause)) {
-      out.push({ spec, external, targetRel, star: true, nsName: clause.name.text, names: [] });
+      out.push({ spec, external, targetRel, star: true, nsName: clause.name.text, names: [], ...qt });
     } else {
       out.push({
         spec,
@@ -1216,6 +1639,7 @@ export function reexportsOf(
         star: false,
         nsName: null,
         names: clause.elements.map((el) => ({ exported: el.name.text, imported: (el.propertyName ?? el.name).text })),
+        ...qt,
       });
     }
   }
@@ -1244,7 +1668,7 @@ export function unresolvedBindings(
       out.set(local, unresolvedKey(b));
       continue;
     }
-    if (b.imported === "*") continue;
+    if (b.imported === "*" || b.queryTransform) continue;
     if (graph.resolveExport(b.targetRel, b.imported) === null) out.set(local, unresolvedKey(b));
   }
   return out;
