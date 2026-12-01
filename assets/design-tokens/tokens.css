@@ -1,0 +1,204 @@
+/* Generated from assets/design-tokens/tokens.json by build_tokens.py.
+ * Do not hand-edit. SACE Apollo Design System canonical tokens.
+ */
+
+:root {
+  /* Brand anchors */
+  --sace-brand-slate: #171B20;
+  --sace-brand-cream: #F4EBD9;
+  --sace-brand-offwhite: #F8F7F4;
+  --sace-brand-terracotta: #D86036;
+  --sace-brand-ochre: #DCA54A;
+  --sace-brand-ochre-light: #C99536;
+  --sace-brand-teal: #477F91;
+
+  /* Primitive palette */
+  --sace-slate-950: #101317;
+  --sace-slate-900: #171B20;
+  --sace-slate-850: #1E232A;
+  --sace-slate-800: #262C35;
+  --sace-slate-700: #333B46;
+  --sace-slate-600: #495361;
+  --sace-slate-500: #5B6470;
+  --sace-slate-400: #949BA3;
+  --sace-slate-300: #B8C0C8;
+  --sace-paper-0: #FFFFFF;
+  --sace-paper-50: #F8F7F4;
+  --sace-paper-100: #F4EBD9;
+  --sace-paper-200: #EBE3D4;
+  --sace-paper-300: #D6CEC0;
+  --sace-paper-400: #B5AC9C;
+  --sace-paper-500: #CFC6B4;
+  --sace-terracotta-300: #F09B7A;
+  --sace-terracotta-400: #E57A52;
+  --sace-terracotta-500: #D86036;
+  --sace-terracotta-600: #AE431E;
+  --sace-terracotta-700: #8D3415;
+  --sace-ochre-300: #E9BE73;
+  --sace-ochre-400: #DCA54A;
+  --sace-ochre-500: #C99536;
+  --sace-ochre-600: #9C6E19;
+  --sace-ochre-700: #7D560F;
+  --sace-teal-300: #8EC0D0;
+  --sace-teal-400: #6BA7BA;
+  --sace-teal-500: #477F91;
+  --sace-teal-600: #2F6374;
+  --sace-teal-700: #224B59;
+  --sace-sage-300: #90CCB0;
+  --sace-sage-400: #6EB392;
+  --sace-sage-500: #4E8A6E;
+  --sace-sage-600: #2D6A4F;
+  --sace-sage-700: #21513C;
+  --sace-crimson-300: #EE9595;
+  --sace-crimson-400: #E47373;
+  --sace-crimson-500: #C44545;
+  --sace-crimson-600: #A63030;
+  --sace-crimson-700: #822222;
+
+  /* Typography */
+  --sace-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sace-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sace-text-xs: 0.75rem;
+  --sace-text-sm: 0.875rem;
+  --sace-text-base: 1rem;
+  --sace-text-lg: 1.125rem;
+  --sace-text-xl: 1.25rem;
+  --sace-text-2xl: 1.5rem;
+  --sace-text-3xl: 2rem;
+
+  /* Radii & Spacing */
+  --sace-radius-sm: 4px;
+  --sace-radius-md: 8px;
+  --sace-radius-lg: 12px;
+  --sace-radius-xl: 16px;
+  --sace-radius-pill: 9999px;
+  --sace-space-1: 4px;
+  --sace-space-2: 8px;
+  --sace-space-3: 12px;
+  --sace-space-4: 16px;
+  --sace-space-5: 20px;
+  --sace-space-6: 24px;
+  --sace-space-8: 32px;
+  --sace-space-10: 40px;
+  --sace-space-12: 48px;
+
+  /* Semantic tokens — Light theme (default) */
+  color-scheme: light;
+  --sace-bg-canvas: #F8F7F4;
+  --sace-bg-surface: #FFFFFF;
+  --sace-bg-elevated: #F4EBD9;
+  --sace-bg-inset: #EBE3D4;
+  --sace-border-subtle: #D6CEC0;
+  --sace-border-strong: #B5AC9C;
+  --sace-fg-primary: #171B20;
+  --sace-fg-secondary: #3A424D;
+  --sace-fg-muted: #5B6470;
+  --sace-fg-on-accent: #FFFFFF;
+  --sace-accent-primary: #AE431E;
+  --sace-accent-primary-hover: #8D3415;
+  --sace-accent-primary-text: #AE431E;
+  --sace-accent-primary-surface: #FBECE6;
+  --sace-accent-secondary: #2F6374;
+  --sace-accent-secondary-text: #2F6374;
+  --sace-accent-secondary-surface: #E4EFF2;
+  --sace-focus-ring: #2F6374;
+  --sace-status-success: #2D6A4F;
+  --sace-status-success-surface: #E3F0EA;
+  --sace-status-warning: #7D560F;
+  --sace-status-warning-surface: #F7EEDB;
+  --sace-status-danger: #A63030;
+  --sace-status-danger-surface: #F8E4E4;
+  --sace-status-info: #2F6374;
+  --sace-status-info-surface: #E4EFF2;
+  --sace-diff-added: #2D6A4F;
+  --sace-diff-added-surface: #E3F0EA;
+  --sace-diff-removed: #A63030;
+  --sace-diff-removed-surface: #F8E4E4;
+  --sace-diff-modified: #7D560F;
+  --sace-diff-modified-surface: #F7EEDB;
+  --sace-stripe1: #D86036;
+  --sace-stripe2: #C99536;
+  --sace-stripe3: #477F91;
+}
+
+:root[data-theme='dark'],
+.theme-dark {
+  /* Semantic tokens — Dark theme (Apollo native) */
+  color-scheme: dark;
+  --sace-bg-canvas: #171B20;
+  --sace-bg-surface: #1E232A;
+  --sace-bg-elevated: #262C35;
+  --sace-bg-inset: #101317;
+  --sace-border-subtle: #333B46;
+  --sace-border-strong: #495361;
+  --sace-fg-primary: #F4EBD9;
+  --sace-fg-secondary: #CFC6B4;
+  --sace-fg-muted: #949BA3;
+  --sace-fg-on-accent: #171B20;
+  --sace-accent-primary: #D86036;
+  --sace-accent-primary-hover: #E57A52;
+  --sace-accent-primary-text: #E57A52;
+  --sace-accent-primary-surface: #2D211E;
+  --sace-accent-secondary: #477F91;
+  --sace-accent-secondary-text: #6BA7BA;
+  --sace-accent-secondary-surface: #1B2930;
+  --sace-focus-ring: #6BA7BA;
+  --sace-status-success: #6EB392;
+  --sace-status-success-surface: #1A2B24;
+  --sace-status-warning: #DCA54A;
+  --sace-status-warning-surface: #2C261B;
+  --sace-status-danger: #E47373;
+  --sace-status-danger-surface: #2E1E21;
+  --sace-status-info: #6BA7BA;
+  --sace-status-info-surface: #1B2930;
+  --sace-diff-added: #6EB392;
+  --sace-diff-added-surface: #1A2B24;
+  --sace-diff-removed: #E47373;
+  --sace-diff-removed-surface: #2E1E21;
+  --sace-diff-modified: #DCA54A;
+  --sace-diff-modified-surface: #2C261B;
+  --sace-stripe1: #D86036;
+  --sace-stripe2: #DCA54A;
+  --sace-stripe3: #477F91;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --sace-bg-canvas: #171B20;
+    --sace-bg-surface: #1E232A;
+    --sace-bg-elevated: #262C35;
+    --sace-bg-inset: #101317;
+    --sace-border-subtle: #333B46;
+    --sace-border-strong: #495361;
+    --sace-fg-primary: #F4EBD9;
+    --sace-fg-secondary: #CFC6B4;
+    --sace-fg-muted: #949BA3;
+    --sace-fg-on-accent: #171B20;
+    --sace-accent-primary: #D86036;
+    --sace-accent-primary-hover: #E57A52;
+    --sace-accent-primary-text: #E57A52;
+    --sace-accent-primary-surface: #2D211E;
+    --sace-accent-secondary: #477F91;
+    --sace-accent-secondary-text: #6BA7BA;
+    --sace-accent-secondary-surface: #1B2930;
+    --sace-focus-ring: #6BA7BA;
+    --sace-status-success: #6EB392;
+    --sace-status-success-surface: #1A2B24;
+    --sace-status-warning: #DCA54A;
+    --sace-status-warning-surface: #2C261B;
+    --sace-status-danger: #E47373;
+    --sace-status-danger-surface: #2E1E21;
+    --sace-status-info: #6BA7BA;
+    --sace-status-info-surface: #1B2930;
+    --sace-diff-added: #6EB392;
+    --sace-diff-added-surface: #1A2B24;
+    --sace-diff-removed: #E47373;
+    --sace-diff-removed-surface: #2E1E21;
+    --sace-diff-modified: #DCA54A;
+    --sace-diff-modified-surface: #2C261B;
+    --sace-stripe1: #D86036;
+    --sace-stripe2: #DCA54A;
+    --sace-stripe3: #477F91;
+  }
+}
