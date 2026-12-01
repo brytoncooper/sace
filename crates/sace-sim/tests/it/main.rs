@@ -31,6 +31,7 @@ mod offlock_tx_e2e;
 mod polyglot_and_fts_e2e;
 mod py_adapter_e2e;
 mod quint_adapter_e2e;
+mod remote_worker_pool_dst;
 mod rs_adapter_e2e;
 mod scale_and_discovery_e2e;
 mod sfc_adapter_e2e;
