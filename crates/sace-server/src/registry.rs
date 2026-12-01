@@ -1841,6 +1841,16 @@ pub(crate) fn spawn_adapters_checked(
     spawn_adapters_with_env(adapters, repo_root, probe, &[])
 }
 
+/// Spawn every adapter of `adapters` (rooted at `repo_root`) and require each stdio sidecar to
+/// answer its startup probe, then stop them again: the `adapters` check of
+/// `sace-server doctor --runtime` (#141). Nothing is registered or mutated.
+pub fn probe_adapters(
+    adapters: &[AdapterSpec],
+    repo_root: Option<&Path>,
+) -> Result<(), RegistryError> {
+    spawn_adapters_checked(adapters, repo_root, true).map(drop)
+}
+
 /// [`spawn_adapters_checked`] whose stdio sidecars additionally receive `extra_env` (e.g. a
 /// router slot's private `SACE_RS_SCRATCH_DIR` / `SACE_RS_TARGET_DIR`).
 fn spawn_adapters_with_env(

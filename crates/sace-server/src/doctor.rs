@@ -1,0 +1,1133 @@
+//! `sace-server doctor --runtime` (issue #141): an end-to-end health check of a RUNNING server
+//! that an agent can gate on before starting work. Each check yields one [`Check`] line with a
+//! fix hint; the command exits non-zero when any check fails (warnings and skips do not fail).
+//!
+//! | check      | what it proves                                                                 |
+//! |------------|--------------------------------------------------------------------------------|
+//! | `server`   | `GET /healthz` + `/readyz` answer                                              |
+//! | `mcp`      | a FRESH `sace-server proxy` child completes `initialize` + `list_branches`     |
+//! | `token`    | the token authenticates for the repo and holds at least `--min-role`           |
+//! | `git`      | `origin-main` exists, `main` contains it, and it matches the Git remote's head |
+//! | `repo_root`| the host checkout is clean and at the last pulled commit (what `run_tests` sees)|
+//! | `adapters` | every stdio adapter is pinned (#139), its bundle is intact and it starts       |
+//! | `run_tests`| a trivial command runs in the `run_tests` sandbox                              |
+//!
+//! `repo_root` and `adapters` read the server's `--data-dir` (the doctor runs on the server
+//! host); without it they are skipped. The token role is read from `tools/list` with the `full`
+//! profile, which lists exactly the tools the caller's role may call.
+
+use crate::adapter_pin::{PinState, entry_pin_reports};
+use crate::auth::Role;
+use crate::proxy::{HttpMcpClient, ProxyConfig};
+use crate::registry::{RepoEntry, RepoRegistry};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// Inputs of [`run_runtime_checks`].
+#[derive(Debug, Clone)]
+pub struct DoctorConfig {
+    /// Server origin, e.g. `http://127.0.0.1:8443`.
+    pub url: String,
+    pub repo: String,
+    pub token: String,
+    pub ca_pem: Option<PathBuf>,
+    /// The server's data dir (enables the `repo_root` and `adapters` checks).
+    pub data_dir: Option<PathBuf>,
+    /// Lowest token role that passes the `token` check.
+    pub min_role: Role,
+    pub target_ref: String,
+    pub tracking_ref: String,
+    /// Git remote of `repo_root` compared against `tracking_ref`.
+    pub remote: String,
+    /// `run_tests` command (`None` skips the check); default `git --version`.
+    pub test_command: Option<Vec<String>>,
+    /// The `sace-server` binary spawned as the fresh proxy (normally this executable).
+    pub proxy_exe: PathBuf,
+    /// Upper bound of every single network or subprocess step.
+    pub step_timeout: Duration,
+}
+
+/// Outcome of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+impl CheckStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok  ",
+            Self::Warn => "warn",
+            Self::Fail => "FAIL",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+/// One line of the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Check {
+    pub name: &'static str,
+    pub status: CheckStatus,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl Check {
+    fn new(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            status,
+            detail: detail.into(),
+            hint: None,
+        }
+    }
+
+    fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    fn ok(name: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Ok, detail)
+    }
+
+    fn warn(name: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Warn, detail)
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Fail, detail)
+    }
+
+    fn skip(name: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Skip, detail)
+    }
+}
+
+/// Every check, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub repo: String,
+    pub checks: Vec<Check>,
+}
+
+impl DoctorReport {
+    /// `true` when no check failed (the exit-code contract).
+    pub fn ok(&self) -> bool {
+        self.checks.iter().all(|c| c.status != CheckStatus::Fail)
+    }
+
+    /// The `--json` document: `{ "ok", "repo", "checks": [{ name, status, detail, hint? }] }`.
+    pub fn to_json(&self) -> Value {
+        json!({ "ok": self.ok(), "repo": self.repo, "checks": self.checks })
+    }
+
+    /// One line per check (`ok  `, `warn`, `FAIL`, `skip`), the hint indented under it.
+    pub fn render_text(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for check in &self.checks {
+            lines.push(format!(
+                "{} {:<9} {}",
+                check.status.label(),
+                check.name,
+                check.detail
+            ));
+            if let Some(hint) = &check.hint {
+                lines.push(format!("               fix: {hint}"));
+            }
+        }
+        let failed = self
+            .checks
+            .iter()
+            .filter(|c| c.status == CheckStatus::Fail)
+            .count();
+        lines.push(if failed == 0 {
+            format!("sace doctor --runtime: `{}` is healthy", self.repo)
+        } else {
+            format!(
+                "sace doctor --runtime: {failed} check(s) failed for `{}`",
+                self.repo
+            )
+        });
+        lines.join("\n") + "\n"
+    }
+}
+
+/// Run every runtime check against the server at `cfg.url`.
+pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
+    let mut checks = Vec::new();
+    let http = ProxyConfig {
+        endpoint_url: cfg.url.clone(),
+        bearer_token: cfg.token.clone(),
+        ca_pem: cfg.ca_pem.clone(),
+        max_retries: 0,
+    };
+    let server = check_server(&http, cfg.step_timeout).await;
+    let server_up = server.status == CheckStatus::Ok;
+    checks.push(server);
+    let entry = cfg
+        .data_dir
+        .as_deref()
+        .map(|dir| local_entry(dir, &cfg.repo));
+
+    if server_up {
+        let mcp = run_mcp_session(cfg).await;
+        checks.extend(mcp);
+        let git_status = fetch_git_status(&http, cfg).await;
+        let repo_root = match &entry {
+            Some(Ok(entry)) => entry.repo_root.clone(),
+            _ => None,
+        };
+        let remote_head = repo_root
+            .as_deref()
+            .map(|root| remote_head(root, &cfg.remote, cfg.step_timeout));
+        checks.push(evaluate_git(
+            &git_status,
+            remote_head.as_ref(),
+            &cfg.tracking_ref,
+            &cfg.target_ref,
+            &cfg.repo,
+        ));
+        checks.push(match &entry {
+            None => Check::skip("repo_root", "needs --data-dir <server data dir>"),
+            Some(Err(e)) => Check::fail("repo_root", e.clone())
+                .hint("pass the data dir the server runs with (`serve --data-dir`)"),
+            Some(Ok(entry)) => match &entry.repo_root {
+                None => Check::skip("repo_root", "repo has no repo_root"),
+                Some(root) => evaluate_repo_root(
+                    &repo_root_state(root, cfg.step_timeout),
+                    git_status
+                        .as_ref()
+                        .ok()
+                        .and_then(|s| s.get("last_synced_git_sha"))
+                        .and_then(Value::as_str),
+                    &cfg.repo,
+                ),
+            },
+        });
+    } else {
+        for name in ["mcp", "token", "git", "repo_root", "run_tests"] {
+            checks.push(Check::skip(name, "server is not reachable"));
+        }
+    }
+    checks.push(match &entry {
+        None => Check::skip("adapters", "needs --data-dir <server data dir>"),
+        Some(Err(e)) => Check::fail("adapters", e.clone())
+            .hint("pass the data dir the server runs with (`serve --data-dir`)"),
+        Some(Ok(entry)) => check_adapters(entry),
+    });
+    // Keep the documented order: run_tests last.
+    if let Some(pos) = checks.iter().position(|c| c.name == "run_tests") {
+        let run_tests = checks.remove(pos);
+        checks.push(run_tests);
+    }
+    DoctorReport {
+        repo: cfg.repo.clone(),
+        checks,
+    }
+}
+
+async fn check_server(http: &ProxyConfig, timeout: Duration) -> Check {
+    let client = match HttpMcpClient::new(http) {
+        Ok(client) => client,
+        Err(e) => {
+            return Check::fail("server", format!("cannot build an HTTP client: {e}"))
+                .hint("check --url and --ca");
+        }
+    };
+    let probe = async {
+        let health = client
+            .request_json(&join(&http.endpoint_url, "/healthz"), None)
+            .await?;
+        let ready = client
+            .request_json(&join(&http.endpoint_url, "/readyz"), None)
+            .await?;
+        Ok::<_, crate::proxy::ProxyError>((health, ready))
+    };
+    match tokio::time::timeout(timeout, probe).await {
+        Err(_) => Check::fail(
+            "server",
+            format!("no answer from {} within {timeout:?}", http.endpoint_url),
+        )
+        .hint("start the server (`sace-server serve`) or fix --url"),
+        Ok(Err(e)) => Check::fail("server", format!("{}: {e}", http.endpoint_url))
+            .hint("start the server (`sace-server serve`), or fix --url / --ca"),
+        Ok(Ok(((hs, _), (rs, ready)))) if hs.is_success() && rs.is_success() => Check::ok(
+            "server",
+            format!(
+                "{} healthy ({} repo(s), {} token(s))",
+                http.endpoint_url,
+                ready.get("repo_count").and_then(Value::as_u64).unwrap_or(0),
+                ready
+                    .get("token_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ),
+        ),
+        Ok(Ok(((hs, _), (rs, body)))) => {
+            Check::fail("server", format!("/healthz {hs}, /readyz {rs}: {body}")).hint(
+                "read the server log; `/readyz` fails while the token store or registry is broken",
+            )
+        }
+    }
+}
+
+fn join(base: &str, path: &str) -> String {
+    format!("{}{path}", base.trim_end_matches('/'))
+}
+
+async fn fetch_git_status(http: &ProxyConfig, cfg: &DoctorConfig) -> Result<Value, String> {
+    let request = crate::git_client::GitStatusRequest {
+        repo: cfg.repo.clone(),
+        target_ref: cfg.target_ref.clone(),
+        tracking_ref: cfg.tracking_ref.clone(),
+    };
+    match tokio::time::timeout(
+        cfg.step_timeout,
+        crate::git_client::git_status(http, &request),
+    )
+    .await
+    {
+        Err(_) => Err(format!("git status timed out after {:?}", cfg.step_timeout)),
+        Ok(result) => result.map_err(|e| e.to_string()),
+    }
+}
+
+/// The `git` check from `GET /v1/repos/{repo}/git/status` and the remote head (`Some` only
+/// when `repo_root` is known: `Ok(Some(sha))`, `Ok(None)` = no such remote, `Err` = unreachable).
+pub fn evaluate_git(
+    status: &Result<Value, String>,
+    remote_head: Option<&Result<Option<String>, String>>,
+    tracking_ref: &str,
+    target_ref: &str,
+    repo: &str,
+) -> Check {
+    let pull = format!("sace-server git pull --url <url> --repo {repo}");
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => {
+            return Check::fail("git", format!("git status failed: {e}")).hint(format!(
+                "does `{target_ref}` exist? check the token's repo access"
+            ));
+        }
+    };
+    let Some(tracking) = status.get("tracking_commit_id").and_then(Value::as_str) else {
+        return if remote_head.is_some() {
+            Check::fail(
+                "git",
+                format!("no `{tracking_ref}` tracking ref: the repo was never synced from Git"),
+            )
+            .hint(pull)
+        } else {
+            Check::skip(
+                "git",
+                format!("no `{tracking_ref}` tracking ref (repo not bridged to Git)"),
+            )
+        };
+    };
+    let synced = status
+        .get("last_synced_git_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if status
+        .get("tracking_is_ancestor_of_target")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Check::fail(
+            "git",
+            format!("`{target_ref}` does not contain `{tracking_ref}` ({}): a pull did not merge", short(tracking)),
+        )
+        .hint(format!(
+            "resolve the pull conflicts with `merge_branches` from `{tracking_ref}` into `{target_ref}`"
+        ));
+    }
+    let ahead = status
+        .get("target_ahead_commits")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let base = format!(
+        "`{target_ref}` contains `{tracking_ref}` (git {}), {ahead} SACE commit(s) ahead",
+        short(synced)
+    );
+    match remote_head {
+        None => Check::ok(
+            "git",
+            format!("{base}; remote not compared (needs --data-dir)"),
+        ),
+        Some(Ok(None)) => Check::warn("git", format!("{base}; repo_root has no such remote"))
+            .hint("pass --remote <name> for the remote `git pull` syncs from"),
+        Some(Err(e)) => Check::warn("git", format!("{base}; remote unreachable: {e}"))
+            .hint("check network / credentials for `git ls-remote` in repo_root"),
+        Some(Ok(Some(head))) if head == synced => {
+            Check::ok("git", format!("{base}; in step with the remote"))
+        }
+        Some(Ok(Some(head))) => Check::warn(
+            "git",
+            format!(
+                "{base}; the remote moved to {} since the last pull",
+                short(head)
+            ),
+        )
+        .hint(format!("{pull} (or check the scheduled sync job)")),
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// `git ls-remote --symref <remote> HEAD` in `repo_root`: the remote default branch's sha.
+fn remote_head(root: &Path, remote: &str, timeout: Duration) -> Result<Option<String>, String> {
+    let remotes = run_git(root, &["remote"], timeout)?;
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Ok(None);
+    }
+    let out = run_git(root, &["ls-remote", remote, "HEAD"], timeout)?;
+    Ok(out.split_whitespace().next().map(ToString::to_string))
+}
+
+/// Local state of `repo_root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoRootState {
+    Missing(String),
+    NotGit(String),
+    Checkout { head: String, dirty: Vec<String> },
+}
+
+fn repo_root_state(root: &Path, timeout: Duration) -> RepoRootState {
+    if !root.is_dir() {
+        return RepoRootState::Missing(root.display().to_string());
+    }
+    let head = match run_git(root, &["rev-parse", "HEAD"], timeout) {
+        Ok(head) => head.trim().to_string(),
+        Err(e) => return RepoRootState::NotGit(e),
+    };
+    let dirty = run_git(
+        root,
+        &["status", "--porcelain", "--untracked-files=no"],
+        timeout,
+    )
+    .map(|s| {
+        s.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_default();
+    RepoRootState::Checkout { head, dirty }
+}
+
+/// The `repo_root` check: the host checkout must sit at the last pulled Git commit, clean,
+/// because `run_tests` scaffolds unadapted files from it (#95).
+pub fn evaluate_repo_root(state: &RepoRootState, last_synced: Option<&str>, repo: &str) -> Check {
+    let pull = format!("sace-server git pull --url <url> --repo {repo}");
+    match state {
+        RepoRootState::Missing(path) => {
+            Check::fail("repo_root", format!("`{path}` does not exist"))
+                .hint("restore the checkout or re-register the repo with the right --root")
+        }
+        RepoRootState::NotGit(e) => Check::warn("repo_root", format!("not a Git checkout: {e}")),
+        RepoRootState::Checkout { head, dirty } => {
+            let Some(synced) = last_synced else {
+                return Check::warn(
+                    "repo_root",
+                    format!("at {}; no pulled commit to compare", short(head)),
+                )
+                .hint(pull);
+            };
+            if head != synced {
+                return Check::fail(
+                    "repo_root",
+                    format!(
+                        "at {} but the last pull imported {}",
+                        short(head),
+                        short(synced)
+                    ),
+                )
+                .hint(format!(
+                    "{pull} fast-forwards a clean repo_root; or `git -C <repo_root> checkout {}`",
+                    short(synced)
+                ));
+            }
+            if dirty.is_empty() {
+                Check::ok(
+                    "repo_root",
+                    format!("clean at the last pulled commit {}", short(head)),
+                )
+            } else {
+                Check::warn(
+                    "repo_root",
+                    format!("at the last pulled commit but {} tracked file(s) modified", dirty.len()),
+                )
+                .hint("commit or discard host edits in repo_root; run_tests copies them into sandboxes")
+            }
+        }
+    }
+}
+
+/// Run `git -C root args...` with `timeout`, never prompting for credentials.
+fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    let out = run_with_timeout(cmd, timeout)?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Spawn `cmd` and wait at most `timeout`, killing it on expiry (polls; no clock reads).
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
+    const TICK: Duration = Duration::from_millis(25);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {cmd:?}: {e}"))?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let ticks = timeout.as_millis() / TICK.as_millis();
+    for _ in 0..=ticks {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: stdout.join().unwrap_or_default(),
+                    stderr: stderr.join().unwrap_or_default(),
+                });
+            }
+            Ok(None) => std::thread::sleep(TICK),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(format!("timed out after {timeout:?}"))
+}
+
+fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// `data_dir`'s registry entry of `repo` (read-only; nothing is spawned or written).
+fn local_entry(data_dir: &Path, repo: &str) -> Result<RepoEntry, String> {
+    if !data_dir.join(crate::registry::REGISTRY_FILE).is_file() {
+        return Err(format!("no registry.json in `{}`", data_dir.display()));
+    }
+    let registry = RepoRegistry::open_at(data_dir).map_err(|e| e.to_string())?;
+    registry.get_entry(repo).ok_or_else(|| {
+        format!(
+            "repo `{repo}` is not registered in `{}`",
+            data_dir.display()
+        )
+    })
+}
+
+fn check_adapters(entry: &RepoEntry) -> Check {
+    let reports = entry_pin_reports(entry);
+    let probe = crate::registry::probe_adapters(&entry.adapters, entry.repo_root.as_deref());
+    evaluate_adapters(&reports, probe.map_err(|e| e.to_string()))
+}
+
+/// The `adapters` check from the pin reports and a startup probe of every adapter.
+pub fn evaluate_adapters(
+    reports: &[crate::adapter_pin::PinReport],
+    probe: Result<(), String>,
+) -> Check {
+    let summary = reports
+        .iter()
+        .map(|r| format!("{}={}", r.language, pin_label(r.state)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(bad) = reports.iter().find(|r| r.state.is_failure()) {
+        let mut check = Check::fail(
+            "adapters",
+            format!("{summary}: `{}` cannot start as recorded", bad.language),
+        );
+        if let Some(hint) = &bad.hint {
+            check = check.hint(hint.clone());
+        }
+        return check;
+    }
+    if let Err(e) = probe {
+        return Check::fail("adapters", format!("{summary}: {e}"))
+            .hint("run the adapter command by hand to see why it does not start");
+    }
+    match reports.iter().find(|r| r.state.is_warning()) {
+        Some(warn) => {
+            let mut check = Check::warn("adapters", format!("all start; {summary}"));
+            if let Some(hint) = &warn.hint {
+                check = check.hint(hint.clone());
+            }
+            check
+        }
+        None => Check::ok("adapters", format!("all start; {summary}")),
+    }
+}
+
+fn pin_label(state: PinState) -> &'static str {
+    match state {
+        PinState::Builtin => "builtin",
+        PinState::Pinned => "pinned",
+        PinState::SourceChanged => "source-changed",
+        PinState::SourceMissing => "source-missing",
+        PinState::PinMissing => "pin-missing",
+        PinState::PinModified => "pin-modified",
+        PinState::Unpinned => "unpinned",
+        PinState::NotPinnable => "not-pinnable",
+    }
+}
+
+/// The token's role as `tools/list` (full profile) reveals it: it lists exactly the tools the
+/// caller may call, so `export_git` means admin, `commit` means commit, otherwise read.
+pub fn role_from_tools(tools: &[String]) -> Role {
+    if tools.iter().any(|t| t == "export_git") {
+        Role::Admin
+    } else if tools.iter().any(|t| t == "commit") {
+        Role::Commit
+    } else {
+        Role::Read
+    }
+}
+
+/// The `token` check.
+pub fn evaluate_role(role: Role, min_role: Role, repo: &str) -> Check {
+    let detail = format!("role {} on `{repo}`", role_name(role));
+    if role >= min_role {
+        Check::ok("token", detail)
+    } else {
+        Check::fail("token", format!("{detail}, below the required {}", role_name(min_role))).hint(
+            format!(
+                "mint one: sace-server token create --data-dir <dir> --agent <id> --role {} --repo {repo}",
+                role_name(min_role)
+            ),
+        )
+    }
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Read => "read",
+        Role::Commit => "commit",
+        Role::Admin => "admin",
+    }
+}
+
+/// `mcp`, `token` and `run_tests` over ONE fresh `sace-server proxy` child process.
+async fn run_mcp_session(cfg: &DoctorConfig) -> Vec<Check> {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || mcp_session_blocking(&cfg))
+        .await
+        .unwrap_or_else(|e| vec![Check::fail("mcp", format!("doctor task failed: {e}"))])
+}
+
+fn mcp_session_blocking(cfg: &DoctorConfig) -> Vec<Check> {
+    let mut proxy = match ProxyChild::spawn(cfg) {
+        Ok(proxy) => proxy,
+        Err(e) => {
+            return vec![
+                Check::fail("mcp", e).hint("is the `sace-server` binary on disk and runnable?"),
+                Check::skip("token", "no MCP session"),
+                Check::skip("run_tests", "no MCP session"),
+            ];
+        }
+    };
+    let mut checks = Vec::new();
+    let init = proxy.call(
+        1,
+        "initialize",
+        &json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "sace-doctor", "version": env!("CARGO_PKG_VERSION") },
+        }),
+    );
+    let init = match init {
+        Ok(reply) if reply.get("result").is_some() => reply,
+        other => {
+            let why = match other {
+                Ok(reply) => reply.get("error").cloned().unwrap_or(reply).to_string(),
+                Err(e) => e,
+            };
+            let stderr = proxy.stderr_tail();
+            return vec![
+                Check::fail("mcp", format!("initialize through a fresh proxy failed: {why}{stderr}"))
+                    .hint("a 401/403 means a bad or revoked token (`sace-server token list`); a 404 an unregistered repo"),
+                Check::skip("token", "no MCP session"),
+                Check::skip("run_tests", "no MCP session"),
+            ];
+        }
+    };
+    proxy.notify("notifications/initialized");
+    let server_version = init
+        .pointer("/result/serverInfo/version")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string();
+    let branches = proxy.call(
+        2,
+        "tools/call",
+        &json!({ "name": "list_branches", "arguments": {} }),
+    );
+    let mcp = match branches.and_then(|r| tool_outcome(&r)) {
+        Ok(_) if server_version == env!("CARGO_PKG_VERSION") => Check::ok(
+            "mcp",
+            format!("initialize + list_branches through a fresh proxy (server {server_version})"),
+        ),
+        Ok(_) => Check::warn(
+            "mcp",
+            format!(
+                "round trip works, but the server runs {server_version} and this binary is {}",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .hint("upgrade so the server, proxies and CLI run one version (`sace-server upgrade`)"),
+        Err(e) => Check::fail("mcp", format!("list_branches failed: {e}"))
+            .hint("read the server log for the failing tool call"),
+    };
+    let mcp_ok = mcp.status != CheckStatus::Fail;
+    checks.push(mcp);
+
+    let role = proxy
+        .call(3, "tools/list", &json!({}))
+        .ok()
+        .and_then(|reply| {
+            reply
+                .pointer("/result/tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| {
+                            t.get("name")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .collect::<Vec<_>>()
+                })
+        });
+    let role = role.map(|tools| role_from_tools(&tools));
+    checks.push(match role {
+        Some(role) => evaluate_role(role, cfg.min_role, &cfg.repo),
+        None => Check::fail("token", "tools/list failed").hint("read the server log"),
+    });
+
+    checks.push(match (&cfg.test_command, role) {
+        (None, _) => Check::skip("run_tests", "disabled (--no-run-tests)"),
+        (_, _) if !mcp_ok => Check::skip("run_tests", "MCP round trip failed"),
+        (_, Some(Role::Read) | None) => Check::skip("run_tests", "needs a commit or admin token"),
+        (Some(command), Some(_)) => {
+            run_tests_check(&mut proxy, command, &cfg.target_ref, cfg.step_timeout)
+        }
+    });
+    checks
+}
+
+fn run_tests_check(
+    proxy: &mut ProxyChild,
+    command: &[String],
+    target_ref: &str,
+    timeout: Duration,
+) -> Check {
+    let Some((program, args)) = command.split_first() else {
+        return Check::skip("run_tests", "empty --test-command");
+    };
+    let shown = command.join(" ");
+    let timeout_ms = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1_000, 300_000);
+    let reply = proxy.call(
+        4,
+        "tools/call",
+        &json!({
+            "name": "run_tests",
+            "arguments": { "command": program, "args": args, "ref": target_ref, "timeout_ms": timeout_ms },
+        }),
+    );
+    match reply.and_then(|r| tool_outcome(&r)) {
+        Err(e) => Check::fail("run_tests", format!("`{shown}` could not run: {e}"))
+            .hint("check the run_tests sandbox (test slots, disk space) in the server log"),
+        Ok(result) => {
+            let passed = result
+                .get("passed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ms = result
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if passed {
+                Check::ok(
+                    "run_tests",
+                    format!("`{shown}` passed in the sandbox ({ms} ms)"),
+                )
+            } else {
+                let stderr: String = result
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect();
+                Check::fail(
+                    "run_tests",
+                    format!(
+                        "`{shown}` failed in the sandbox (exit {}, timed out {}): {stderr}",
+                        result.get("exit_code").map_or_else(|| "?".to_string(), Value::to_string),
+                        result.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+                    ),
+                )
+                .hint("install the missing tool / dependency on the server host, or pick another --test-command")
+            }
+        }
+    }
+}
+
+/// The tool's own `result` from a `tools/call` reply, or why the call failed.
+fn tool_outcome(reply: &Value) -> Result<Value, String> {
+    if let Some(error) = reply.get("error") {
+        return Err(error.to_string());
+    }
+    let text = reply
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("unexpected reply {reply}"))?;
+    let body: Value = serde_json::from_str(text).map_err(|e| format!("{e}: {text}"))?;
+    if reply.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+        || body.get("ok").and_then(Value::as_bool) == Some(false)
+    {
+        return Err(body.get("error").cloned().unwrap_or(body).to_string());
+    }
+    Ok(body.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// A `sace-server proxy` child speaking newline-delimited JSON-RPC on stdio.
+struct ProxyChild {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    stderr: std::thread::JoinHandle<Vec<u8>>,
+    timeout: Duration,
+}
+
+impl ProxyChild {
+    fn spawn(cfg: &DoctorConfig) -> Result<Self, String> {
+        let url = format!(
+            "{}/v1/repos/{}/mcp?profile=full",
+            cfg.url.trim_end_matches('/'),
+            cfg.repo
+        );
+        let mut cmd = Command::new(&cfg.proxy_exe);
+        cmd.args(["proxy", "--url", &url, "--max-retries", "0"])
+            // The token travels in the environment, never on a command line.
+            .env("SACE_TOKEN", &cfg.token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ca) = &cfg.ca_pem {
+            cmd.arg("--ca").arg(ca);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot spawn `{} proxy`: {e}", cfg.proxy_exe.display()))?;
+        let stdout = child.stdout.take();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Some(stdout) = stdout {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let stderr = drain(child.stderr.take());
+        Ok(Self {
+            child,
+            lines,
+            stderr,
+            timeout: cfg.step_timeout,
+        })
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), String> {
+        let stdin = self.child.stdin.as_mut().ok_or("proxy stdin closed")?;
+        writeln!(stdin, "{message}")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("proxy exited: {e}"))
+    }
+
+    fn notify(&mut self, method: &str) {
+        let _ = self.send(&json!({ "jsonrpc": "2.0", "method": method }));
+    }
+
+    /// Send one request and wait for the reply with the same id.
+    fn call(&mut self, id: u64, method: &str, params: &Value) -> Result<Value, String> {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(self.timeout)
+                .map_err(|_| format!("no reply to `{method}` within {:?}", self.timeout))?;
+            let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            // A refusal the server could not tie to a request (401 / 403 / 404) carries
+            // `"id": null`: it answers this call too.
+            let unattributed_error =
+                reply.get("id").is_none_or(Value::is_null) && reply.get("error").is_some();
+            if reply.get("id") == Some(&json!(id)) || unattributed_error {
+                return Ok(reply);
+            }
+        }
+    }
+
+    /// The proxy's stderr after it was stopped, as a `: ...` suffix (empty when silent).
+    fn stderr_tail(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let handle = std::mem::replace(&mut self.stderr, std::thread::spawn(Vec::new));
+        let text = String::from_utf8_lossy(&handle.join().unwrap_or_default())
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" (proxy: {})", text.chars().take(400).collect::<String>())
+        }
+    }
+}
+
+impl Drop for ProxyChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter_pin::PinReport;
+
+    fn report(language: &str, state: PinState, hint: Option<&str>) -> PinReport {
+        PinReport {
+            language: language.to_string(),
+            command: vec![],
+            state,
+            hash: None,
+            source: None,
+            bundle: None,
+            source_hash: None,
+            hint: hint.map(ToString::to_string),
+        }
+    }
+
+    fn status(tracking: Option<&str>, synced: &str, ancestor: Option<bool>) -> Value {
+        json!({
+            "target_ref": "main",
+            "tracking_commit_id": tracking,
+            "last_synced_git_sha": synced,
+            "tracking_is_ancestor_of_target": ancestor,
+            "target_ahead_commits": 2,
+        })
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+    #[test]
+    fn git_check_fails_when_main_lost_origin_main_and_warns_when_the_remote_moved() {
+        let st = Ok(status(Some("c1"), SHA, Some(true)));
+        let in_step = evaluate_git(
+            &st,
+            Some(&Ok(Some(SHA.to_string()))),
+            "origin-main",
+            "main",
+            "r",
+        );
+        assert_eq!(in_step.status, CheckStatus::Ok, "{in_step:?}");
+        let moved = evaluate_git(
+            &st,
+            Some(&Ok(Some(OTHER.to_string()))),
+            "origin-main",
+            "main",
+            "r",
+        );
+        assert_eq!(moved.status, CheckStatus::Warn);
+        assert!(moved.hint.unwrap().contains("git pull"));
+        let unreachable = evaluate_git(&st, Some(&Err("dns".into())), "origin-main", "main", "r");
+        assert_eq!(unreachable.status, CheckStatus::Warn);
+        assert_eq!(
+            evaluate_git(&st, None, "origin-main", "main", "r").status,
+            CheckStatus::Ok
+        );
+
+        let diverged = evaluate_git(
+            &Ok(status(Some("c1"), SHA, Some(false))),
+            None,
+            "origin-main",
+            "main",
+            "r",
+        );
+        assert_eq!(diverged.status, CheckStatus::Fail);
+        assert!(diverged.hint.unwrap().contains("merge_branches"));
+        let never_synced = Ok(status(None, "", None));
+        assert_eq!(
+            evaluate_git(&never_synced, Some(&Ok(None)), "origin-main", "main", "r").status,
+            CheckStatus::Fail,
+            "a Git checkout that was never pulled"
+        );
+        assert_eq!(
+            evaluate_git(&never_synced, None, "origin-main", "main", "r").status,
+            CheckStatus::Skip,
+            "a repo not bridged to Git"
+        );
+        let refused = evaluate_git(&Err("404".into()), None, "origin-main", "main", "r");
+        assert_eq!(refused.status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn repo_root_check_requires_the_last_pulled_commit_and_flags_host_edits() {
+        let at = |head: &str, dirty: &[&str]| RepoRootState::Checkout {
+            head: head.to_string(),
+            dirty: dirty.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(
+            evaluate_repo_root(&at(SHA, &[]), Some(SHA), "r").status,
+            CheckStatus::Ok
+        );
+        let stale = evaluate_repo_root(&at(OTHER, &[]), Some(SHA), "r");
+        assert_eq!(stale.status, CheckStatus::Fail);
+        assert!(stale.hint.unwrap().contains("git pull"));
+        assert_eq!(
+            evaluate_repo_root(&at(SHA, &["M src/a.rs"]), Some(SHA), "r").status,
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            evaluate_repo_root(&RepoRootState::Missing("/x".into()), Some(SHA), "r").status,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            evaluate_repo_root(&at(SHA, &[]), None, "r").status,
+            CheckStatus::Warn
+        );
+    }
+
+    #[test]
+    fn adapters_check_fails_on_a_broken_pin_or_probe_and_warns_on_drift() {
+        let healthy = [
+            report("sql", PinState::Builtin, None),
+            report("ts", PinState::Pinned, None),
+        ];
+        assert_eq!(evaluate_adapters(&healthy, Ok(())).status, CheckStatus::Ok);
+        let drift = [report(
+            "ts",
+            PinState::SourceChanged,
+            Some("promote with repo pin"),
+        )];
+        let warn = evaluate_adapters(&drift, Ok(()));
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert_eq!(warn.hint.as_deref(), Some("promote with repo pin"));
+        let unpinned = [report("ts", PinState::Unpinned, Some("pin it"))];
+        assert_eq!(
+            evaluate_adapters(&unpinned, Ok(())).status,
+            CheckStatus::Warn
+        );
+        let missing = [report("ts", PinState::PinMissing, Some("re-pin"))];
+        assert_eq!(
+            evaluate_adapters(&missing, Ok(())).status,
+            CheckStatus::Fail
+        );
+        let dead = evaluate_adapters(&healthy, Err("failed its startup probe".into()));
+        assert_eq!(dead.status, CheckStatus::Fail);
+        assert!(dead.detail.contains("startup probe"));
+    }
+
+    #[test]
+    fn token_role_comes_from_the_tools_the_role_may_call() {
+        let names = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            role_from_tools(&names(&["head", "read_symbol"])),
+            Role::Read
+        );
+        assert_eq!(role_from_tools(&names(&["head", "commit"])), Role::Commit);
+        assert_eq!(
+            role_from_tools(&names(&["commit", "export_git"])),
+            Role::Admin
+        );
+        assert_eq!(
+            evaluate_role(Role::Commit, Role::Commit, "r").status,
+            CheckStatus::Ok
+        );
+        let low = evaluate_role(Role::Read, Role::Commit, "r");
+        assert_eq!(low.status, CheckStatus::Fail);
+        assert!(low.hint.unwrap().contains("--role commit"));
+    }
+
+    #[test]
+    fn report_fails_only_on_a_failed_check_and_renders_one_line_per_check_with_hints() {
+        let mut report = DoctorReport {
+            repo: "r".to_string(),
+            checks: vec![
+                Check::ok("server", "up"),
+                Check::warn("git", "remote moved").hint("pull"),
+                Check::skip("run_tests", "disabled"),
+            ],
+        };
+        assert!(report.ok());
+        assert_eq!(report.to_json()["ok"], json!(true));
+        report
+            .checks
+            .push(Check::fail("repo_root", "stale").hint("git pull"));
+        assert!(!report.ok());
+        let json = report.to_json();
+        assert_eq!(json["ok"], json!(false));
+        assert_eq!(json["checks"][3]["status"], json!("fail"));
+        assert_eq!(json["checks"][3]["hint"], json!("git pull"));
+        assert!(json["checks"][0].get("hint").is_none());
+        let text = report.render_text();
+        assert!(text.lines().next().unwrap().starts_with("ok   server"));
+        assert!(text.contains("FAIL repo_root"));
+        assert!(text.contains("fix: git pull"));
+        assert!(text.trim_end().ends_with("1 check(s) failed for `r`"));
+    }
+
+    #[test]
+    fn run_with_timeout_kills_a_hung_command() {
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            (
+                "powershell",
+                &["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+            )
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        let err = run_with_timeout(cmd, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+}

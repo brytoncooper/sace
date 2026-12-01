@@ -93,7 +93,15 @@ Commands:
                             [--remote origin] [--branch main] [--tracking-ref origin-main]
                             [--target-ref main] [--from <sha>] [--no-fetch] [--ca <pem>]
                             [--max-retries <n> (0)]
-                   exits 2 (conflicting symbol_ids on stderr) when the pull did not merge";
+                   exits 2 (conflicting symbol_ids on stderr) when the pull did not merge
+  doctor       End-to-end health check of a running server, for agents to gate on
+                 doctor --runtime --url <http(s)://host:port> --repo <id> (--token <tok> | $SACE_TOKEN)
+                        [--ca <pem>] [--data-dir <server data dir>] [--min-role read|commit|admin (read)]
+                        [--target-ref main] [--tracking-ref origin-main] [--remote origin]
+                        [--test-command <program> [--test-arg <arg>]... (git --version) | --no-run-tests]
+                        [--timeout-ms <ms> (30000)] [--json]
+                   checks server, mcp (fresh proxy), token, git, repo_root, adapters, run_tests;
+                   one line per check with a fix hint (or --json); exits 1 if any check FAILs";
 
 /// Token store file inside `--data-dir`, shared by `serve` and `token ...`.
 const TOKENS_FILE: &str = "tokens.json";
@@ -954,11 +962,92 @@ async fn run(raw: &[String]) -> Result<ExitCode, CliError> {
         "proxy" => cmd_proxy(rest).await,
         "apply-delta" => cmd_apply_delta(rest).await,
         "git" => return cmd_git(rest).await,
+        "doctor" => return cmd_doctor(rest).await,
         other => err(format!(
             "unknown command `{other}` (run `sace-server --help`)"
         )),
     }
     .map(|()| ExitCode::SUCCESS)
+}
+
+/// Value options of `doctor`.
+const DOCTOR_OPTS: &[&str] = &[
+    "url",
+    "repo",
+    "token",
+    "ca",
+    "data-dir",
+    "min-role",
+    "target-ref",
+    "tracking-ref",
+    "remote",
+    "test-command",
+    "test-arg",
+    "timeout-ms",
+];
+
+/// `doctor --runtime` (issue #141). Setup-time detection (`doctor` without `--runtime`) is
+/// #38's `sace doctor`; this binary only implements the runtime half.
+async fn cmd_doctor(raw: &[String]) -> Result<ExitCode, CliError> {
+    let args = Args::parse(raw, &["runtime", "json", "no-run-tests"], DOCTOR_OPTS)?;
+    let cfg = doctor_config(&args)?;
+    let report = sace_server::doctor::run_runtime_checks(&cfg).await;
+    if args.flag("json") {
+        print_json(&report.to_json())?;
+    } else {
+        print!("{}", report.render_text());
+    }
+    Ok(if report.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn doctor_config(args: &Args) -> Result<sace_server::doctor::DoctorConfig, CliError> {
+    use sace_server::git_client::{DEFAULT_REMOTE, DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF};
+    if !args.flag("runtime") {
+        return err(
+            "only `doctor --runtime` is implemented (setup-time checks are `sace doctor`, #38)",
+        );
+    }
+    if args.flag("no-run-tests") && args.opt("test-command").is_some() {
+        return err("--no-run-tests conflicts with --test-command");
+    }
+    let (proxy, repo) = git_common_args(args, "doctor", 0)?;
+    let min_role: Role = args.opt("min-role").unwrap_or("read").parse()?;
+    let test_command = if args.flag("no-run-tests") {
+        None
+    } else {
+        let program = args.opt("test-command").unwrap_or("git");
+        let mut command = vec![program.to_string()];
+        match args.opt("test-command") {
+            Some(_) => command.extend(args.all("test-arg")),
+            None if args.opt("test-arg").is_some() => {
+                return err("--test-arg needs --test-command");
+            }
+            None => command.push("--version".to_string()),
+        }
+        Some(command)
+    };
+    let timeout_ms: u64 = args.parsed("timeout-ms", 30_000)?;
+    if timeout_ms == 0 {
+        return err("--timeout-ms must be greater than zero");
+    }
+    Ok(sace_server::doctor::DoctorConfig {
+        url: proxy.endpoint_url,
+        repo,
+        token: proxy.bearer_token,
+        ca_pem: proxy.ca_pem,
+        data_dir: args.opt("data-dir").map(PathBuf::from),
+        min_role,
+        target_ref: ref_arg(args, "target-ref", DEFAULT_TARGET_REF)?,
+        tracking_ref: ref_arg(args, "tracking-ref", DEFAULT_TRACKING_REF)?,
+        remote: ref_arg(args, "remote", DEFAULT_REMOTE)?,
+        test_command,
+        proxy_exe: std::env::current_exe()?,
+        step_timeout: Duration::from_millis(timeout_ms),
+    })
 }
 
 /// `--token`, else `$SACE_TOKEN` (keeps the secret out of `ps` and shell history).

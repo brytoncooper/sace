@@ -269,3 +269,43 @@ The same parser and promotion engine, run directly against the data dir (local f
 ```
 
 `--no-promote` registers without promoting; `--agent` sets the commit author (default `sace-server`). The command prints the same JSON fields as the REST response plus the `registry` path, and exits non-zero (nothing mutated) on any of the errors above. A running `serve` notices the changed `registry.json` within a few seconds (or at once via `POST /v1/admin/reload`) and hot-swaps the repo's adapters without a restart.
+
+## 7. Runtime Health Check (`doctor --runtime`)
+
+Before an agent starts work, it can confirm the whole runtime path in a few seconds and gate on the exit code:
+
+```bash
+SACE_TOKEN=<token> ~/.sace/bin/sace-server doctor --runtime \
+  --url http://127.0.0.1:8443 --repo myrepo \
+  --data-dir ~/.sace/data --min-role commit
+```
+
+```
+ok   server    http://127.0.0.1:8443 healthy (1 repo(s), 2 token(s))
+ok   mcp       initialize + list_branches through a fresh proxy (server 0.1.0)
+ok   token     role commit on `myrepo`
+warn git       `main` contains `origin-main` (git 80905207aa08), 0 SACE commit(s) ahead; the remote moved to 1f2e3d4c5b6a since the last pull
+               fix: sace-server git pull --url <url> --repo myrepo (or check the scheduled sync job)
+ok   repo_root clean at the last pulled commit 80905207aa08
+ok   adapters  all start; text=builtin, typescript=pinned
+ok   run_tests `git --version` passed in the sandbox (71 ms)
+sace doctor --runtime: `myrepo` is healthy
+```
+
+| Check | Passes when | Fails when |
+|---|---|---|
+| `server` | `GET /healthz` and `/readyz` answer | the server is down, or `--url` / `--ca` is wrong |
+| `mcp` | a **fresh** `sace-server proxy` child completes `initialize` + `list_branches` | the token is bad or revoked, the repo is unknown, or the tool call errors (a version mismatch between this binary and the server is a `warn`) |
+| `token` | `tools/list` (full profile) shows a role at least `--min-role` (default `read`) | the role is lower |
+| `git` | `origin-main` exists, `main` contains it, and it matches the remote's `HEAD` (`git ls-remote` in `repo_root`) | `main` lost `origin-main` (a pull did not merge), or a Git checkout was never pulled (a remote that moved, or no remote / an unreachable one, is a `warn`) |
+| `repo_root` | the host checkout is at the last pulled Git commit (what `run_tests` scaffolds from) | it is elsewhere or missing (tracked host edits are a `warn`) |
+| `adapters` | every adapter starts and answers its probe; stdio adapters are pinned ([§1](#pinned-adapter-bundles)) | a pinned bundle is missing or edited, or an adapter does not start (`unpinned` / `source-changed` are a `warn`) |
+| `run_tests` | `--test-command` (default `git --version`; add args with `--test-arg`) passes in the `run_tests` sandbox on `--target-ref` | it fails or times out (skipped for a read token or with `--no-run-tests`) |
+
+`repo_root` and `adapters` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000). The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
+
+**Exit code:** `0` when no check is `FAIL` (`warn` and `skip` pass), `1` otherwise, including bad arguments.
+
+**`--json`** prints `{ "ok": bool, "repo": "<id>", "checks": [{ "name", "status": "ok"|"warn"|"fail"|"skip", "detail", "hint"? }] }` in the order above. For agent instructions: *"Run `sace-server doctor --runtime --json ...` first; if it exits non-zero, report the `fail` checks with their `hint` and stop."*
+
+Setup-time detection (`sace doctor` without `--runtime`: toolchains, adapter discovery, `sace.toml`) is tracked in #38 and #142.

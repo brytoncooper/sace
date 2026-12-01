@@ -4,6 +4,7 @@ pub mod adapter_pin;
 pub mod auth;
 pub mod compiler_pool;
 pub mod delta;
+pub mod doctor;
 pub mod events;
 pub mod git_client;
 pub mod group_commit;
