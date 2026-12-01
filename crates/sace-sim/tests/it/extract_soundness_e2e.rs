@@ -1215,8 +1215,18 @@ fn ts_edit_then_revert_in_one_tx_restores_imported_refs_and_contract() {
     );
     let calc = m.symbol_id("calculateTax");
     let otc = m.symbol_id("orderTaxCents");
-    let imported_otc = m.ok("lead", "read_symbol", json!({ "symbol_id": otc }))["symbol"].clone();
-    let imported_calc = m.ok("lead", "read_symbol", json!({ "symbol_id": calc }))["symbol"].clone();
+    let imported_otc = m.ok(
+        "lead",
+        "read_symbol",
+        json!({ "symbol_id": otc, "include_metadata": true }),
+    )["symbol"]
+        .clone();
+    let imported_calc = m.ok(
+        "lead",
+        "read_symbol",
+        json!({ "symbol_id": calc, "include_metadata": true }),
+    )["symbol"]
+        .clone();
     let tx = m.begin_tx("agent");
 
     // Drop the call, then restore it: the second write must regain the `Calls` edge.
