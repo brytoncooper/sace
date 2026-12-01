@@ -1,0 +1,197 @@
+# Cross-platform release pipeline for SACE.
+#
+# Pushing a version tag (`v0.1.0`, `v0.2.0`, ...) builds release binaries for macOS (arm64/x64),
+# Linux (x64/arm64), and Windows (x64), verifies smoke checks on every runner, generates
+# SHA256SUMS.txt, and publishes a GitHub Release with `sace-installer.sh` and `sace-installer.ps1`
+# so `curl -fsSL https://sace.sh/install | sh` and `irm https://sace.sh/install.ps1 | iex` work.
+#
+# Triggering via `workflow_dispatch` runs the full 5-platform build and packaging dry run without
+# publishing a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry-run version label for archive naming (does not publish a release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            tag="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v0.0.0-dryrun-${GITHUB_SHA::7}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            adapters/rs -> adapters/rs/target
+            adapters/lean -> adapters/lean/target
+
+      - name: Build sace and sace-server
+        shell: bash
+        run: cargo build --release --locked -p sace-server --bin sace --bin sace-server
+
+      - name: Build Rust adapter
+        shell: bash
+        run: cargo build --release --locked --manifest-path adapters/rs/Cargo.toml --bin sace-adapter-rs
+
+      - name: Build Lean adapter
+        shell: bash
+        run: cargo build --release --locked --manifest-path adapters/lean/Cargo.toml --bin sace-adapter-lean
+
+      - name: Smoke test binaries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ./target/release/sace --help >/dev/null
+          ./target/release/sace-server --help >/dev/null
+
+      - name: Smoke test binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\sace.exe --help | Out-Null
+          .\target\release\sace-server.exe --help | Out-Null
+
+      - name: Package tarball (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="sace-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "dist/${pkg}"
+          cp target/release/sace "dist/${pkg}/sace"
+          cp target/release/sace-server "dist/${pkg}/sace-server"
+          cp adapters/rs/target/release/sace-adapter-rs "dist/${pkg}/sace-adapter-rs"
+          cp adapters/lean/target/release/sace-adapter-lean "dist/${pkg}/sace-adapter-lean"
+          cp LICENSE README.md "dist/${pkg}/"
+          chmod 0755 "dist/${pkg}/sace" "dist/${pkg}/sace-server" "dist/${pkg}/sace-adapter-rs" "dist/${pkg}/sace-adapter-lean"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          rm -rf "dist/${pkg}"
+
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pkg = "sace-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          $stage = Join-Path "dist" $pkg
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item target\release\sace.exe (Join-Path $stage "sace.exe")
+          Copy-Item target\release\sace-server.exe (Join-Path $stage "sace-server.exe")
+          Copy-Item adapters\rs\target\release\sace-adapter-rs.exe (Join-Path $stage "sace-adapter-rs.exe")
+          Copy-Item adapters\lean\target\release\sace-adapter-lean.exe (Join-Path $stage "sace-adapter-lean.exe")
+          Copy-Item LICENSE, README.md $stage
+          Compress-Archive -Path $stage -DestinationPath (Join-Path "dist" "${pkg}.zip") -Force
+          Remove-Item -Path $stage -Recurse -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/sace-*.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare installers and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n packaging/sace-installer.sh
+          cp packaging/sace-installer.sh dist/sace-installer.sh
+          cp packaging/sace-installer.ps1 dist/sace-installer.ps1
+          chmod 0755 dist/sace-installer.sh
+          (
+            cd dist
+            sha256sum sace-*.tar.gz sace-*.zip > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          prerelease_flag=()
+          if [[ "$TAG" == *-* ]]; then
+            prerelease_flag+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            dist/sace-*.tar.gz \
+            dist/sace-*.zip \
+            dist/SHA256SUMS.txt \
+            dist/sace-installer.sh \
+            dist/sace-installer.ps1 \
+            --title "SACE ${TAG}" \
+            --generate-notes \
+            "${prerelease_flag[@]}"
