@@ -3760,3 +3760,570 @@ async fn slow_adapter_staging_never_blocks_other_agents_over_https() {
     assert!(repo.mcp().idle_readers() <= sace_server::repo_backend::MCP_MAX_IDLE_READERS);
     assert!(repo.mcp().readers_share_dep_cache());
 }
+
+/// Issue #66 over the real HTTP transport: hand-written JSON-RPC bodies sent over a raw
+/// `std::net::TcpStream` to `build_router` (Bearer auth, `mcp_http` sessions, `repo_backend`
+/// replies, the registry's built-in config + text adapters) stay byte-exact through
+/// `replace_in_symbol`, `write_symbol`, `commit`, `read_symbol`, `log_commits` and surgical
+/// `export_git`. The sync twin over `McpServer` + `SqliteStore` + stdio framing is
+/// `crates/sace-sim/tests/it/escape_fidelity_e2e.rs`.
+///
+/// The agent tool layer that authors this file decodes a lone backslash-u-XXXX sequence before
+/// SACE sees it (the upstream #66 root cause), so every lone backslash-u escape TEXT here is
+/// spelled `%U` and expanded by `fx`, and every fixture is pinned to numeric byte windows before
+/// anything runs.
+mod escape_fidelity_66 {
+    use sace_server::auth::{Role, TokenStore};
+    use sace_server::metrics::ServerMetrics;
+    use sace_server::registry::{RegistryConfig, RepoRegistry, parse_adapter_specs};
+    use sace_server::{AppState, ServerConfig, build_router};
+    use serde_json::Value;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const REPO: &str = "escape66";
+    const TS: &str = "web/escapes.ts";
+    const JSON: &str = "config/escapes.json";
+    const TXT: &str = "notes/crlf.txt";
+    /// The six ASCII bytes of the escape TEXT backslash-u-`00e9` (never the decoded `é`).
+    const LIT_U00E9: &[u8] = &[0x5c, 0x75, 0x30, 0x30, 0x65, 0x39];
+    /// Two backslashes, then `u00e9`: the TEXT of an escaped backslash before `u00e9`.
+    const LIT_BS_U00E9: &[u8] = &[0x5c, 0x5c, 0x75, 0x30, 0x30, 0x65, 0x39];
+    /// The six ASCII bytes of the JSON escape TEXT backslash-u-`001b`.
+    const LIT_U001B: &[u8] = &[0x5c, 0x75, 0x30, 0x30, 0x31, 0x62];
+    /// The escape TEXT `\x1b` (never the ESC control byte).
+    const LIT_X1B: &[u8] = &[0x5c, 0x78, 0x31, 0x62];
+    /// The escape TEXT `\r\n` (never CR LF).
+    const LIT_R_N: &[u8] = &[0x5c, 0x72, 0x5c, 0x6e];
+    /// Real UTF-8 `é` (U+00E9).
+    const UTF8_E_ACUTE: &[u8] = &[0xc3, 0xa9];
+    /// A real CR LF line ending.
+    const CRLF: &[u8] = &[0x0d, 0x0a];
+    /// The real ESC control byte (U+001B).
+    const ESC: &[u8] = &[0x1b];
+
+    /// `web/escapes.ts` (expanded by [`fx`]): a whole-file document of the built-in text adapter.
+    const ESCAPES_TS: &str = r#"export const accent = "caf%U00e9";
+export const literal = "caf\\u00e9";
+export const esc = "\x1b[0m";
+export const real = "café";
+"#;
+    /// `config/escapes.json` (expanded by [`fx`]): served by the REAL built-in config adapter,
+    /// where a parse-and-re-emit would normalise its JSON escapes.
+    const ESCAPES_JSON: &str = r#"{
+  "accent": "caf%U00e9",
+  "literal": "na\\u00efve",
+  "esc": "%U001b[0m",
+  "real": "café"
+}
+"#;
+    /// The JSON accent value before the edit (expanded by [`fx`]).
+    const ACCENT_OLD: &str = r#""caf%U00e9""#;
+
+    /// JSON-RPC `initialize`. Every template below is hand-written JSON TEXT whose escapes the
+    /// server's JSON parser decodes exactly once.
+    const INIT: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","#,
+        r#""params":{"protocolVersion":"2025-03-26","capabilities":{},"#,
+        r#""clientInfo":{"name":"escape66","version":"1"}}}"#,
+    );
+    /// `tools/call begin_tx`.
+    const BEGIN: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","#,
+        r#""params":{"name":"begin_tx","arguments":{}}}"#,
+    );
+    /// `tools/call replace_in_symbol` on the JSON accent entry (expanded by [`fx`]): `old`
+    /// decodes to the escape TEXT, `new` to that TEXT followed by a real `é`.
+    const REPLACE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"replace_in_symbol","#,
+        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","old":"\"caf\\u00e9\"","#,
+        r#""new":"\"caf\\u00e9 %U00e9\""}}}"#,
+    );
+    /// `tools/call write_symbol` of the whole TypeScript document (expanded by [`fx`]).
+    const TS_WRITE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_symbol","#,
+        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","body":"#,
+        r#""export const accent = \"caf\\u00e9\";\nexport const real = \"caf%U00e9\";\n"#,
+        r#"export const esc = \"\\x1b[0m\";\nexport const nl = \"a\\nb\";\n"}}}"#,
+    );
+    /// `tools/call write_symbol` of the whole CRLF document (expanded by [`fx`]): real CR LF,
+    /// the escape TEXT `\r\n` and a real ESC byte.
+    const TXT_WRITE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"write_symbol","#,
+        r#""arguments":{"tx_id":TXID,"symbol_id":"SID","#,
+        r#""body":"crlf\r\nliteral \\r\\n\r\nesc %U001b[0m\r\n"}}}"#,
+    );
+    /// `tools/call commit` (expanded by [`fx`]): the message holds `%U00e9` (decodes to `é`)
+    /// and an escaped backslash before `u00e9` (decodes to TEXT).
+    const COMMIT: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"commit","#,
+        r#""arguments":{"tx_id":TXID,"message":"wire caf%U00e9 \\u00e9"}}}"#,
+    );
+    /// `tools/call read_symbol` on `main`.
+    const READ: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_symbol","#,
+        r#""arguments":{"symbol_id":"SID"}}}"#,
+    );
+    /// `tools/call read_symbol` inside an open tx.
+    const READ_TX: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"read_symbol","#,
+        r#""arguments":{"tx_id":TXID,"symbol_id":"SID"}}}"#,
+    );
+    /// `tools/call log_commits` (newest commit only).
+    const LOG: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"log_commits","#,
+        r#""arguments":{"limit":1}}}"#,
+    );
+    /// `tools/call read_container` outline of one file.
+    const OUTLINE: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_container","#,
+        r#""arguments":{"path":"PATH"}}}"#,
+    );
+    /// `tools/call read_container` projection (`bodies`) of one file.
+    const PROJECT: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_container","#,
+        r#""arguments":{"path":"PATH","bodies":true}}}"#,
+    );
+    /// `tools/call export_git`, surgical, into `OUT` against `BASE`.
+    const EXPORT: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"export_git","#,
+        r#""arguments":{"out_dir":"OUT","surgical":true,"base_ref":"BASE"}}}"#,
+    );
+
+    /// Expands every `%U` placeholder into a backslash and `u` (see the module docs).
+    fn fx(template: &str) -> String {
+        template.replace("%U", "\\u")
+    }
+
+    /// True when `needle` occurs in `hay` (byte-window search).
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// Byte-for-byte equality, printing both sides escaped on failure.
+    fn assert_bytes(ctx: &str, actual: &[u8], expected: &[u8]) {
+        assert!(
+            actual == expected,
+            "{ctx}: bytes differ\n  actual:   {:?}\n  expected: {:?}",
+            String::from_utf8_lossy(actual),
+            String::from_utf8_lossy(expected),
+        );
+    }
+
+    /// A wire template (expanded by [`fx`]) with its ASCII placeholders (`TXID`, `SID`, `PATH`,
+    /// `OUT`, `BASE`) substituted; its escape sequences are never touched.
+    fn wire(template: &str, subs: &[(&str, &str)]) -> String {
+        assert!(
+            template.is_ascii(),
+            "wire templates are pure ASCII: {template}"
+        );
+        subs.iter()
+            .fold(fx(template), |text, &(from, to)| text.replace(from, to))
+    }
+
+    /// `notes/crlf.txt` (expanded): real CR LF endings, the escape TEXT and a real `é`.
+    fn crlf_txt() -> String {
+        fx("line one\r\ncaf%U00e9 literal\r\ncaf\u{e9} real\r\n")
+    }
+
+    /// The JSON accent value JSON decodes [`REPLACE`]'s `new` to.
+    fn accent_new() -> String {
+        fx("\"caf%U00e9 \u{e9}\"")
+    }
+
+    /// The TypeScript document JSON decodes [`TS_WRITE`] to.
+    fn ts_body() -> String {
+        fx(concat!(
+            "export const accent = \"caf%U00e9\";\nexport const real = \"caf\u{e9}\";\n",
+            "export const esc = \"\\x1b[0m\";\nexport const nl = \"a\\nb\";\n",
+        ))
+    }
+
+    /// The CRLF document JSON decodes [`TXT_WRITE`] to.
+    fn txt_body() -> String {
+        "crlf\r\nliteral \\r\\n\r\nesc \u{1b}[0m\r\n".to_string()
+    }
+
+    /// The commit message JSON decodes [`COMMIT`] to.
+    fn wire_message() -> String {
+        fx("wire caf\u{e9} %U00e9")
+    }
+
+    /// Pins every fixture, wire template and expectation to numeric byte windows first.
+    fn assert_fixture_bytes() {
+        assert_eq!(fx("%U00e9").as_bytes(), LIT_U00E9);
+        let pins: Vec<(&str, String, &[u8], bool)> = vec![
+            ("ts text", fx(ESCAPES_TS), LIT_U00E9, true),
+            ("ts bs", fx(ESCAPES_TS), LIT_BS_U00E9, true),
+            ("ts x1b", fx(ESCAPES_TS), LIT_X1B, true),
+            ("ts real", fx(ESCAPES_TS), UTF8_E_ACUTE, true),
+            ("ts no ESC", fx(ESCAPES_TS), ESC, false),
+            ("json text", fx(ESCAPES_JSON), LIT_U00E9, true),
+            ("json u001b", fx(ESCAPES_JSON), LIT_U001B, true),
+            ("json real", fx(ESCAPES_JSON), UTF8_E_ACUTE, true),
+            ("json no ESC", fx(ESCAPES_JSON), ESC, false),
+            ("accent old", fx(ACCENT_OLD), LIT_U00E9, true),
+            ("notes CRLF", crlf_txt(), CRLF, true),
+            ("notes text", crlf_txt(), LIT_U00E9, true),
+            ("notes real", crlf_txt(), UTF8_E_ACUTE, true),
+            ("replace bs", fx(REPLACE), LIT_BS_U00E9, true),
+            ("replace text", fx(REPLACE), LIT_U00E9, true),
+            ("ts write text", fx(TS_WRITE), LIT_U00E9, true),
+            ("txt write u001b", fx(TXT_WRITE), LIT_U001B, true),
+            ("commit bs", fx(COMMIT), LIT_BS_U00E9, true),
+            ("accent new real", accent_new(), UTF8_E_ACUTE, true),
+            ("accent new text", accent_new(), LIT_U00E9, true),
+            ("ts body text", ts_body(), LIT_U00E9, true),
+            ("ts body real", ts_body(), UTF8_E_ACUTE, true),
+            ("ts body x1b", ts_body(), LIT_X1B, true),
+            ("txt body ESC", txt_body(), ESC, true),
+            ("txt body r n", txt_body(), LIT_R_N, true),
+            ("txt body CRLF", txt_body(), CRLF, true),
+            ("message real", wire_message(), UTF8_E_ACUTE, true),
+            ("message text", wire_message(), LIT_U00E9, true),
+        ];
+        for (label, text, needle, present) in &pins {
+            assert_eq!(
+                has(text.as_bytes(), needle),
+                *present,
+                "fixture pin `{label}`: {text:?}"
+            );
+        }
+    }
+
+    /// The `ToolResponse` a JSON-RPC `tools/call` reply carries in `result.content[0].text`,
+    /// asserted successful; returns its `result`.
+    fn tool_result(reply: &Value) -> Value {
+        assert!(
+            reply.get("error").is_none() && reply["result"]["isError"].as_bool() != Some(true),
+            "tools/call failed: {reply}"
+        );
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text content: {reply}"));
+        let response: Value = serde_json::from_str(text).unwrap();
+        assert!(
+            response["ok"].as_bool() != Some(false),
+            "tool refused: {response}"
+        );
+        response.get("result").cloned().unwrap_or(response)
+    }
+
+    /// Writes `files` (relative path, exact text) under `root`.
+    fn write_repo(root: &Path, files: &[(&str, String)]) {
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// Owned set of `items`.
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    /// The string entries of a JSON array (the path lists of an `export_git` report).
+    fn paths(list: &Value) -> BTreeSet<String> {
+        let items = list
+            .as_array()
+            .unwrap_or_else(|| panic!("not an array: {list}"));
+        items
+            .iter()
+            .map(|item| item.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The only entry of `ids` (`what` names it on failure).
+    fn one(ids: Vec<String>, what: &str) -> String {
+        assert_eq!(ids.len(), 1, "expected exactly one {what}: {ids:?}");
+        ids.into_iter().next().unwrap()
+    }
+
+    /// Raw HTTP/1.1 client of `POST /v1/repos/{REPO}/mcp`: every request body is the caller's
+    /// exact bytes, and every reply is parsed from the exact bytes read off the socket.
+    struct Http {
+        addr: SocketAddr,
+        token: String,
+        session: Option<String>,
+    }
+
+    impl Http {
+        /// One `POST` on a fresh connection: status, lower-cased headers and body bytes.
+        fn post(&self, body: &[u8]) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+            let session = self
+                .session
+                .as_ref()
+                .map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+            let head = format!(
+                "POST /v1/repos/{REPO}/mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nAccept: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n{session}\r\n",
+                self.addr,
+                self.token,
+                body.len(),
+            );
+            let mut stream = TcpStream::connect(self.addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_mins(5)))
+                .unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            parse_http(&raw)
+        }
+
+        /// One JSON-RPC request (hand-written JSON text); asserts HTTP 200 and a JSON reply.
+        fn rpc(&self, body: &str) -> Value {
+            let (status, _, bytes) = self.post(body.as_bytes());
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, 200, "HTTP {status}: {text}");
+            // JSON forbids raw control characters in strings: an ESC byte must travel escaped.
+            assert!(!has(&bytes, ESC), "raw ESC byte in a JSON reply: {text}");
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| panic!("reply is not JSON ({e}): {text}"))
+        }
+
+        /// One `tools/call`, asserted successful: its `ToolResponse` `result`.
+        fn tool(&self, body: &str) -> Value {
+            tool_result(&self.rpc(body))
+        }
+
+        /// Symbol ids of the file `path` (`read_container` outline), in file order.
+        fn outline_ids(&self, path: &str) -> Vec<String> {
+            let read = self.tool(&wire(OUTLINE, &[("PATH", path)]));
+            let outline = read["outline"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no outline: {read}"));
+            outline
+                .iter()
+                .map(|member| member["symbol_id"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// Projected text of the file `path` on `main`.
+        fn projected(&self, path: &str) -> String {
+            let read = self.tool(&wire(PROJECT, &[("PATH", path)]));
+            let text = read["files"][path].as_str();
+            text.unwrap_or_else(|| panic!("no `{path}` projection: {read}"))
+                .to_string()
+        }
+
+        /// `read_symbol` body on `main`, or inside the open tx `tx`.
+        fn body(&self, symbol_id: &str, tx: Option<&str>) -> String {
+            let request = match tx {
+                Some(tx) => wire(READ_TX, &[("TXID", tx), ("SID", symbol_id)]),
+                None => wire(READ, &[("SID", symbol_id)]),
+            };
+            let read = self.tool(&request);
+            read["symbol"]["body"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no body: {read}"))
+                .to_string()
+        }
+    }
+
+    /// Status code, lower-cased headers and (de-chunked) body of one raw HTTP/1.1 response.
+    fn parse_http(raw: &[u8]) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("no header terminator: {}", String::from_utf8_lossy(raw)));
+        let head = std::str::from_utf8(&raw[..split]).unwrap();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split(' ').nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("bad status line: {head}"));
+        let headers: BTreeMap<String, String> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        let body = &raw[split + 4..];
+        let chunked = headers
+            .get("transfer-encoding")
+            .is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
+        (
+            status,
+            headers,
+            if chunked {
+                dechunk(body)
+            } else {
+                body.to_vec()
+            },
+        )
+    }
+
+    /// Decodes a `Transfer-Encoding: chunked` body.
+    fn dechunk(mut rest: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let eol = rest
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .expect("chunk size line");
+            let size_line = std::str::from_utf8(&rest[..eol]).unwrap();
+            let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size_hex, 16).unwrap();
+            rest = &rest[eol + 2..];
+            if size == 0 {
+                return out;
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest = &rest[size + 2..];
+        }
+    }
+
+    #[test]
+    fn escape_bytes_survive_sace_server_http_jsonrpc_and_surgical_export() {
+        assert_fixture_bytes();
+        let dir = super::scratch_dir("escape66_http");
+        let root = dir.join("repo");
+        let fixture = [
+            (TS, fx(ESCAPES_TS)),
+            (JSON, fx(ESCAPES_JSON)),
+            (TXT, crlf_txt()),
+        ];
+        write_repo(&root, &fixture);
+
+        // ── The real server: registry + built-in adapters + token auth + the full router ──
+        let mut config = RegistryConfig::new(dir.join("data"));
+        config.compiler.max_workers = 1;
+        let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        let specs = parse_adapter_specs(&["config=builtin", "text=builtin:.ts,.txt"]).unwrap();
+        let root_cid = registry
+            .import_repo_with_adapters(REPO, &root, "seed", specs)
+            .unwrap()
+            .commit_id;
+        let auth = Arc::new(TokenStore::new());
+        let token = auth
+            .mint_token("escape-agent", Role::Admin, vec![REPO.to_string()])
+            .unwrap()
+            .token;
+        let state = AppState::new(
+            ServerConfig {
+                data_dir: dir.join("data"),
+                ..ServerConfig::default()
+            },
+            auth,
+            Arc::new(registry),
+            Arc::new(ServerMetrics::new()),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let mut http = Http {
+            addr,
+            token,
+            session: None,
+        };
+        let (status, headers, body) = http.post(wire(INIT, &[]).as_bytes());
+        assert_eq!(
+            status,
+            200,
+            "initialize: {}",
+            String::from_utf8_lossy(&body)
+        );
+        http.session = headers.get("mcp-session-id").cloned();
+        assert!(
+            http.session.is_some(),
+            "no Mcp-Session-Id header: {headers:?}"
+        );
+
+        // ── Import over HTTP: every projected file is the fixture's exact bytes ──
+        for (path, text) in &fixture {
+            let projected = http.projected(path);
+            assert_bytes(
+                &format!("HTTP imported {path}"),
+                projected.as_bytes(),
+                text.as_bytes(),
+            );
+        }
+        let ts_doc = one(http.outline_ids(TS), TS);
+        let notes_doc = one(http.outline_ids(TXT), TXT);
+        let accent_old = fx(ACCENT_OLD);
+        let holders: Vec<String> = http
+            .outline_ids(JSON)
+            .into_iter()
+            .filter(|sid| http.body(sid, None).contains(&accent_old))
+            .collect();
+        let accent = one(holders, "JSON accent entry");
+        let accent_after = http
+            .body(&accent, None)
+            .replacen(&accent_old, &accent_new(), 1);
+
+        // ── ONE tx over HTTP, every edit a hand-written JSON body ──
+        let tx = http.tool(&wire(BEGIN, &[]))["tx_id"]
+            .as_u64()
+            .unwrap()
+            .to_string();
+        http.tool(&wire(REPLACE, &[("TXID", &tx), ("SID", &accent)]));
+        http.tool(&wire(TS_WRITE, &[("TXID", &tx), ("SID", &ts_doc)]));
+        http.tool(&wire(TXT_WRITE, &[("TXID", &tx), ("SID", &notes_doc)]));
+        let edits = [
+            (&accent, accent_after, "JSON accent"),
+            (&ts_doc, ts_body(), TS),
+            (&notes_doc, txt_body(), TXT),
+        ];
+        for (sid, want, what) in &edits {
+            let body = http.body(sid, Some(tx.as_str()));
+            assert_bytes(
+                &format!("HTTP staged {what}"),
+                body.as_bytes(),
+                want.as_bytes(),
+            );
+        }
+        http.tool(&wire(COMMIT, &[("TXID", &tx)]));
+        for (sid, want, what) in &edits {
+            let body = http.body(sid, None);
+            assert_bytes(
+                &format!("HTTP main {what}"),
+                body.as_bytes(),
+                want.as_bytes(),
+            );
+        }
+        let log = http.tool(&wire(LOG, &[]));
+        let message = log["commits"][0]["message"].as_str().unwrap_or_default();
+        assert_bytes(
+            "HTTP commit message",
+            message.as_bytes(),
+            wire_message().as_bytes(),
+        );
+
+        // ── Surgical export_git over HTTP writes those exact bytes to disk ──
+        let out = root.to_str().unwrap();
+        assert!(!out.contains(['"', '\\']), "wire-unsafe path: {out}");
+        let rep = http.tool(&wire(EXPORT, &[("OUT", out), ("BASE", &root_cid)]));
+        eprintln!("[#66] HTTP surgical export: {rep}");
+        assert_eq!(
+            paths(&rep["files_written"]),
+            set(&[TS, JSON, TXT]),
+            "{rep:#}"
+        );
+        assert!(
+            paths(&rep["spliced"]).contains(JSON),
+            "the config file must be spliced: {rep:#}"
+        );
+        let config_after = fixture[1].1.replacen(&accent_old, &accent_new(), 1);
+        for (path, want) in [(TS, ts_body()), (JSON, config_after), (TXT, txt_body())] {
+            let on_disk = std::fs::read(root.join(path)).unwrap();
+            assert_bytes(&format!("HTTP exported {path}"), &on_disk, want.as_bytes());
+        }
+        runtime.shutdown_timeout(Duration::from_secs(5));
+    }
+}

@@ -41,13 +41,13 @@ use std::process::Command;
 /// Test-local Rust block adapter: one symbol per blank-line-separated block of a canonical file
 /// (blocks joined by exactly one blank line, one trailing `\n`), so projection is byte-exact.
 #[derive(Debug)]
-struct BlockAdapter {
+pub(crate) struct BlockAdapter {
     lang: &'static str,
     exts: &'static [&'static str],
 }
 
 impl BlockAdapter {
-    const RUST: Self = Self {
+    pub(crate) const RUST: Self = Self {
         lang: "rust",
         exts: &["rs"],
     };
