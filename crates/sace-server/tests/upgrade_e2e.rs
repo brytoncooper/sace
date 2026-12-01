@@ -45,6 +45,34 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Turn a copy of the binary into a different build of the same program (another SHA-256).
+/// macOS kills a Mach-O whose code signature no longer matches (Apple Silicon requires one), so
+/// there the copy is re-signed ad hoc under another identifier, which keeps it valid.
+fn make_distinct_build(binary: &Path) {
+    if cfg!(target_os = "macos") {
+        let out = Command::new("codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "sace-upgrade-e2e-new-build",
+            ])
+            .arg(binary)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "codesign: {out:?}");
+    } else {
+        // Trailing bytes after the image are ignored by the PE (overlay) and ELF loaders.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(binary)
+            .unwrap()
+            .write_all(b"\0sace-upgrade-e2e-new-build")
+            .unwrap();
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     data: PathBuf,
@@ -64,17 +92,10 @@ fn fixture(tag: &str) -> Fixture {
     let installed = dir.join("bin").join(EXE);
     std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
     std::fs::copy(built, &installed).unwrap();
-    // A different build of the same program: trailing bytes after the image are ignored by the
-    // Windows (PE overlay) and Unix (ELF / Mach-O) loaders but change the SHA-256.
     let new_binary = dir.join("new").join(EXE);
     std::fs::create_dir_all(new_binary.parent().unwrap()).unwrap();
     std::fs::copy(built, &new_binary).unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&new_binary)
-        .unwrap()
-        .write_all(b"\0sace-upgrade-e2e-new-build")
-        .unwrap();
+    make_distinct_build(&new_binary);
 
     let data = dir.join("data");
     let root = dir.join("checkout");
@@ -115,10 +136,12 @@ fn fixture(tag: &str) -> Fixture {
 }
 
 impl Fixture {
-    /// Start the installed binary's `serve` and wait until it recorded itself and answers.
-    fn start_server(&self) -> u32 {
+    /// Start the installed binary's `serve` with `env` added and wait until it recorded itself
+    /// and answers.
+    fn start_server(&self, env: &[(&str, &Path)]) -> u32 {
         let bind = self.url.trim_start_matches("http://").to_string();
         let child = Command::new(&self.installed)
+            .envs(env.iter().copied())
             .args([
                 "serve",
                 "--bind",
@@ -199,17 +222,27 @@ impl Fixture {
         upgrade::file_sha256(&self.installed).unwrap()
     }
 
-    /// Stop whatever server `serve.json` names (test cleanup).
-    fn shutdown(&self) {
-        if let Some(state) = upgrade::read_serve_state(&self.data) {
-            upgrade::request_stop(&self.data, state.pid).unwrap();
-            for _ in 0..80 {
-                if !upgrade::process_alive(state.pid) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(250));
+    /// Stop whatever server `serve.json` names through its stop file; `true` once it exited.
+    fn stop_recorded_server(&self) -> bool {
+        let Some(state) = upgrade::read_serve_state(&self.data) else {
+            return true;
+        };
+        let stop = state
+            .stop_file
+            .unwrap_or_else(|| self.data.join(upgrade::SERVE_STOP_FILE));
+        upgrade::request_stop(&stop).unwrap();
+        for _ in 0..80 {
+            if !upgrade::process_alive(state.pid) {
+                return true;
             }
+            std::thread::sleep(Duration::from_millis(250));
         }
+        false
+    }
+
+    /// Stop the server and remove the scratch dir (test cleanup).
+    fn shutdown(&self) {
+        self.stop_recorded_server();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -232,7 +265,9 @@ fn step<'a>(report: &'a Value, name: &str) -> Vec<&'a Value> {
 #[test]
 fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
     let fx = fixture("success");
-    let old_pid = fx.start_server();
+    // Started like `sace up` does: `sace down` stops it through this file.
+    let managed_stop = fx.dir.join("managed.stop");
+    let old_pid = fx.start_server(&[("SACE_MANAGED_STOP", managed_stop.as_path())]);
     let mut proxy = fx.start_proxy();
     let proxy_pid = proxy.id();
     // Keep the client end of its stdin open (the proxy runs until EOF) while a thread reaps it
@@ -284,13 +319,24 @@ fn upgrade_swaps_a_running_binary_restarts_it_and_stops_stale_proxies() {
     for check in report["smoke"].as_array().unwrap() {
         assert_ne!(check["status"], "fail", "{report:#}");
     }
+
+    // The restarted server kept its environment, so `sace down`'s stop file still stops it.
+    assert_eq!(
+        state.env.get("SACE_MANAGED_STOP").map(PathBuf::from),
+        Some(managed_stop.clone())
+    );
+    assert_eq!(state.stop_file.as_deref(), Some(managed_stop.as_path()));
+    assert!(
+        fx.stop_recorded_server(),
+        "the new server drains on SACE_MANAGED_STOP"
+    );
     fx.shutdown();
 }
 
 #[test]
 fn failed_smoke_test_restores_the_old_binary_data_and_server() {
     let fx = fixture("rollback");
-    let old_pid = fx.start_server();
+    let old_pid = fx.start_server(&[]);
     let db = fx.data.join("live.sace.db");
     let db_before = std::fs::read(&db).unwrap();
 
@@ -325,7 +371,7 @@ fn failed_smoke_test_restores_the_old_binary_data_and_server() {
 #[test]
 fn upgrade_refuses_before_touching_anything_when_the_new_file_is_not_sace_server() {
     let fx = fixture("preflight");
-    let old_pid = fx.start_server();
+    let old_pid = fx.start_server(&[]);
     std::fs::write(&fx.new_binary, b"not a binary").unwrap();
     let (code, report) = fx.upgrade(&[]);
     assert_eq!(code, 1, "{report:#}");

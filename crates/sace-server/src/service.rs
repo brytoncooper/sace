@@ -41,13 +41,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     };
 
-    let home = std::env::home_dir()
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| io::Error::other("could not locate the current user's home directory"))?;
-    let sace = std::env::var_os("SACE_HOME")
-        .map(std::path::absolute)
-        .transpose()?
-        .unwrap_or_else(|| home.join(".sace"));
+    let (home, sace) = service_home()?;
     let data = sace.join("data");
     let logs = sace.join("logs");
     let executable = std::env::current_exe()?;
@@ -171,6 +165,112 @@ fn print_logs(paths: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+/// The supervisor of the server `sace service` installs.
+pub const SACE_SERVICE: &str = "sace-service";
+
+/// What supervises this process, as `serve` records it for `upgrade`: [`SACE_SERVICE`] for the
+/// server `sace service` runs, the supervisor's name for any other one (which would restart or
+/// lose a server stopped behind its back), `None` for a server started by a shell, a script or
+/// `sace up`. `serve` reads it first thing, while the parent is most likely still the process
+/// that started it.
+pub fn supervisor() -> Option<String> {
+    match std::env::consts::OS {
+        "windows" => std::env::var_os("SACE_SERVICE_SHUTDOWN_FILE").map(|_| SACE_SERVICE.into()),
+        "macos" => supervisor_from(
+            parent_pid(),
+            None,
+            std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+            "",
+        ),
+        "linux" => {
+            let ppid = parent_pid();
+            let parent = ppid.and_then(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok());
+            let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            supervisor_from(ppid, parent.as_deref().map(str::trim), None, &cgroup)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the non-Unix version, which has no parent pid"
+)]
+fn parent_pid() -> Option<u32> {
+    Some(std::os::unix::process::parent_id())
+}
+
+#[cfg(not(unix))]
+fn parent_pid() -> Option<u32> {
+    None
+}
+
+/// [`supervisor`] from its inputs: the parent pid, the parent's name (Linux), the launchd job
+/// label (macOS) and `/proc/self/cgroup` (Linux).
+///
+/// A process whose launcher exited is reparented to pid 1 or `systemd --user` too, so the parent
+/// alone proves nothing: on Linux a supervised process also sits in a `*.service` cgroup (an
+/// orphan stays in its session's `*.scope`); on macOS it carries a real job label, not the
+/// `0` / `application.*` label a terminal hands down.
+fn supervisor_from(
+    ppid: Option<u32>,
+    parent: Option<&str>,
+    launchd_label: Option<&str>,
+    cgroup: &str,
+) -> Option<String> {
+    let init_child = ppid == Some(1);
+    if let Some(label) = launchd_label.filter(|label| {
+        init_child && !label.is_empty() && *label != "0" && !label.starts_with("application.")
+    }) {
+        return Some(if label == macos::LABEL {
+            SACE_SERVICE.into()
+        } else {
+            "launchd".into()
+        });
+    }
+    if !(init_child || parent == Some("systemd")) {
+        return None;
+    }
+    let unit = cgroup
+        .lines()
+        .filter_map(|line| line.rsplit('/').next())
+        .find(|leaf| leaf.ends_with(".service"))?;
+    Some(if unit == linux::NAME {
+        SACE_SERVICE.into()
+    } else {
+        parent.unwrap_or("init").to_string()
+    })
+}
+
+/// The data dir of the installed `sace service` server, `None` when it is not installed.
+pub fn installed_data_dir() -> io::Result<Option<PathBuf>> {
+    let (home, sace) = service_home()?;
+    let definition = match std::env::consts::OS {
+        "linux" => linux::unit_path(&home),
+        "macos" => macos::plist_path(&home),
+        "windows" => sace.join("service.ps1"),
+        _ => return Ok(None),
+    };
+    Ok(require_managed(&definition)?.then(|| sace.join("data")))
+}
+
+/// Start or stop the installed `sace service` server through its service manager.
+pub fn control(start: bool) -> io::Result<()> {
+    run(&[if start { "start" } else { "stop" }.to_string()])
+}
+
+fn service_home() -> io::Result<(PathBuf, PathBuf)> {
+    let home = std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("could not locate the current user's home directory"))?;
+    let sace = std::env::var_os("SACE_HOME")
+        .map(std::path::absolute)
+        .transpose()?
+        .unwrap_or_else(|| home.join(".sace"));
+    Ok((home, sace))
+}
+
 /// Wait for a stop request from the Windows Task Scheduler launcher.
 pub async fn wait_for_shutdown() {
     if std::env::consts::OS == "windows"
@@ -194,14 +294,18 @@ mod linux {
     use std::path::Path;
     use std::process::Command;
 
-    const NAME: &str = "sace.service";
+    pub(super) const NAME: &str = "sace.service";
 
-    pub(super) fn run(action: Action, home: &Path, argv: &[&str]) -> io::Result<()> {
+    pub(super) fn unit_path(home: &Path) -> std::path::PathBuf {
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        let unit = config_home.join("systemd/user").join(NAME);
+        config_home.join("systemd/user").join(NAME)
+    }
+
+    pub(super) fn run(action: Action, home: &Path, argv: &[&str]) -> io::Result<()> {
+        let unit = unit_path(home);
         match action {
             Action::Install => {
                 install_file(&unit, &render(argv))?;
@@ -309,7 +413,12 @@ mod macos {
     use std::path::Path;
     use std::process::Command;
 
-    const LABEL: &str = "com.sace.server";
+    pub(super) const LABEL: &str = "com.sace.server";
+
+    pub(super) fn plist_path(home: &Path) -> std::path::PathBuf {
+        home.join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist"))
+    }
 
     pub(super) fn run(action: Action, home: &Path, logs: &Path, argv: &[&str]) -> io::Result<()> {
         let stdout = logs.join("server.out.log");
@@ -318,9 +427,7 @@ mod macos {
             return print_logs(&[stdout, stderr]);
         }
 
-        let plist = home
-            .join("Library/LaunchAgents")
-            .join(format!("{LABEL}.plist"));
+        let plist = plist_path(home);
         let uid = checked(Command::new("/usr/bin/id").arg("-u"))?;
         let uid = String::from_utf8_lossy(&uid.stdout);
         let domain = format!("gui/{}", uid.trim());
@@ -614,7 +721,53 @@ switch ($env:SACE_SERVICE_ACTION) {
 
 #[cfg(test)]
 mod tests {
-    use super::{linux, macos, windows};
+    use super::{SACE_SERVICE, linux, macos, supervisor_from, windows};
+
+    #[test]
+    fn supervisor_names_the_sace_service_another_supervisor_or_none() {
+        let user_unit = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/sace.service\n";
+        let shell = "0::/user.slice/user-1000.slice/session-2.scope\n";
+        let other = "0::/system.slice/other.service\n";
+        assert_eq!(
+            supervisor_from(Some(812), Some("systemd"), None, user_unit).as_deref(),
+            Some(SACE_SERVICE)
+        );
+        assert_eq!(
+            supervisor_from(Some(1), Some("systemd"), None, other).as_deref(),
+            Some("systemd")
+        );
+        assert_eq!(supervisor_from(Some(4242), Some("bash"), None, shell), None);
+        assert_eq!(
+            supervisor_from(Some(1), None, Some("com.sace.server"), "").as_deref(),
+            Some(SACE_SERVICE)
+        );
+        assert_eq!(
+            supervisor_from(Some(1), None, Some("com.example.agent"), "").as_deref(),
+            Some("launchd")
+        );
+        assert_eq!(
+            supervisor_from(Some(530), None, Some("application.com.apple.Terminal"), ""),
+            None,
+            "a terminal's launchd label is inherited, not a supervisor"
+        );
+        // Orphans of a launcher that exited are reparented, but are not supervised.
+        assert_eq!(
+            supervisor_from(Some(812), Some("systemd"), None, shell),
+            None,
+            "a `nohup ... &` server adopted by systemd --user stays in its session scope"
+        );
+        assert_eq!(supervisor_from(Some(1), None, None, "0::/\n"), None);
+        assert_eq!(
+            supervisor_from(
+                Some(1),
+                None,
+                Some("application.com.googlecode.iterm2.1"),
+                ""
+            ),
+            None
+        );
+        assert_eq!(supervisor_from(Some(1), None, Some("0"), ""), None);
+    }
 
     #[test]
     fn systemd_unit_escapes_each_argument_and_disables_environment_expansion() {
