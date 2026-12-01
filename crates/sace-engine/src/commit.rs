@@ -858,6 +858,11 @@ pub struct CommitEngine {
     /// store (e.g. `sace-mcp` passes its pid). The engine never reads OS state itself.
     pin_namespace: String,
     instance_id: u64,
+    /// Optional deterministic pin prefix (`tx:<prefix>:<tx_id>`) for hosts whose `tx_id`
+    /// sequence is crash-durable and globally unique per store (e.g. `sace-server`): pins
+    /// created before a crash are cleanly overwritten on [`Self::hydrate_tx`] and released
+    /// when the tx later commits, aborts, or expires, avoiding leaked cross-restart pins.
+    stable_pin_prefix: Option<String>,
     next_tx_id: TxId,
     max_retries: u32,
     max_staged_per_tx: usize,
@@ -877,6 +882,7 @@ impl CommitEngine {
         Self {
             pin_namespace: String::from("local"),
             instance_id: NEXT_ENGINE_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            stable_pin_prefix: None,
             next_tx_id: 1,
             max_retries,
             max_staged_per_tx,
@@ -909,8 +915,27 @@ impl CommitEngine {
         self
     }
 
+    /// Use a deterministic GC pin prefix (`tx:<prefix>:<tx_id>`) without a per-process or
+    /// per-instance discriminator. Safe when the host allocates strictly monotonic, store-unique
+    /// `tx_id`s (e.g. `sace-server`'s durable `mcp_tx_seq`), so pins survive restarts under the
+    /// same key and are released cleanly on commit, abort, or crash-expiry.
+    #[must_use]
+    pub fn with_stable_pin_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.stable_pin_prefix = Some(prefix.into());
+        self
+    }
+
+    /// The GC snapshot pin key used for `tx_id`.
+    pub fn tx_pin_key(&self, tx_id: TxId) -> String {
+        self.pin_key(tx_id)
+    }
+
     fn pin_key(&self, tx_id: TxId) -> String {
-        format!("tx:{}:{}:{tx_id}", self.pin_namespace, self.instance_id)
+        if let Some(prefix) = &self.stable_pin_prefix {
+            format!("tx:{prefix}:{tx_id}")
+        } else {
+            format!("tx:{}:{}:{tx_id}", self.pin_namespace, self.instance_id)
+        }
     }
 
     pub fn active_tx(&self, tx_id: TxId) -> Option<&TxHandle> {

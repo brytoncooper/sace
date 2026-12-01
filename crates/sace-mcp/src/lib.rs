@@ -2538,8 +2538,21 @@ impl McpServer {
 }
 
 /// Crash-durable transaction hooks for hosts that persist their own `tx_id` sequence and every
-/// open tx (e.g. `sace-server`, Model 20 `models/durable_tx_restart.qnt`).
+/// open tx (e.g. `sace-server`, Model 25 `models/durable_tx_restart.qnt`).
 impl McpServer {
+    /// Use deterministic GC pin keys (`tx:<prefix>:<tx_id>`) so pins created before a crash are
+    /// reclaimed cleanly after [`Self::hydrate_tx`] or crash-expiry.
+    #[must_use]
+    pub fn with_stable_pin_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.commit_engine = self.commit_engine.with_stable_pin_prefix(prefix);
+        self
+    }
+
+    /// The GC snapshot pin key used for `tx_id`.
+    pub fn tx_pin_key(&self, tx_id: u64) -> String {
+        self.commit_engine.tx_pin_key(tx_id)
+    }
+
     /// Make the NEXT `begin_tx` tool call open exactly `tx_id` (allocated by the host from its
     /// crash-durable sequence). The host must compare the id the call returns: an id that is
     /// still open is skipped, never reused.

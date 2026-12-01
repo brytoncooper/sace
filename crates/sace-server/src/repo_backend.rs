@@ -838,6 +838,7 @@ fn mcp_server(
         MCP_MAX_SESSIONS,
         MCP_MAX_STAGED_PER_TX,
     )
+    .with_stable_pin_prefix("mcp-server")
     .with_clock(Arc::clone(clock))
     .with_tx_warn_threshold(tx_warn_threshold)
     .with_shared_dep_cache(dep_cache.clone());
@@ -2726,6 +2727,8 @@ impl RepoHandle {
         let now = self.durable_now_ms();
         for row in store.list_mcp_txs(Some(McpTxState::Committing))? {
             store.close_mcp_tx(row.engine_tx_id, McpTxState::Expired, now)?;
+            self.mcp().release_tx_pin(row.engine_tx_id);
+            let _ = store.delete_active_tx(&row.durable_tx_id, None);
             eprintln!(
                 "sace-server: repo `{}`: tx {} crashed mid-commit; its outcome is unknown, so it \
                  is expired instead of re-opened",
@@ -2744,6 +2747,8 @@ impl RepoHandle {
                 .filter(|lease| lease.lease_expires_at_ms > now);
             let Some(lease) = lease else {
                 store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
+                self.mcp().release_tx_pin(tx_id);
+                let _ = store.delete_active_tx(&row.durable_tx_id, None);
                 continue;
             };
             let reopened = serde_json::from_slice::<TxHandle>(&row.staged_tx)
@@ -2761,6 +2766,8 @@ impl RepoHandle {
                     self.repo_id()
                 );
                 store.close_mcp_tx(tx_id, McpTxState::Expired, now)?;
+                self.mcp().release_tx_pin(tx_id);
+                let _ = store.delete_active_tx(&row.durable_tx_id, None);
                 continue;
             }
             self.mcp().link_lease(
@@ -2845,6 +2852,14 @@ impl McpRuntime {
         let mut inner = self.lock();
         let mut store = self.store_lock();
         inner.server.hydrate_tx(&mut *store, tx)
+    }
+
+    /// Release the deterministic engine snapshot pin of a tx that was expired during crash
+    /// recovery without being re-opened in the engine.
+    fn release_tx_pin(&self, tx_id: u64) {
+        let inner = self.lock();
+        let mut store = self.store_lock();
+        sace_engine::ObjectStore::unpin(&mut *store, &inner.server.tx_pin_key(tx_id));
     }
 }
 
