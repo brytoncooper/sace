@@ -366,3 +366,28 @@ Send the printed `sace join "sace://…"` command privately to the teammate who 
 `sace init` is an alias for `sace up`. Use `sace connect <client>` to refresh one client’s configuration. `status` and `doctor` emit JSON, and `sace up --json` returns the repository id and checkout path. Unknown commands exit with code 2, and command failures exit with code 1.
 
 `sace down` drains and stops the local daemon. `sace server --help` lists the legacy server commands.
+
+## 9. Upgrade a Running Server (`upgrade`)
+
+One command replaces the binary of a running server, restarts it, smoke-tests it, and rolls back automatically when the new build does not come up healthy:
+
+```bash
+SACE_TOKEN=<admin-or-commit token> ~/.sace/bin/sace-server upgrade \
+  --from ./target/release/sace-server \
+  --data-dir ~/.sace/data --url http://127.0.0.1:8443 --repo myrepo
+```
+
+Run it from the installed binary (or pass `--binary <installed path>`). The steps, in order:
+
+1. **Preflight** (nothing changes yet): `--from` runs and prints `sace-server` usage, differs from the installed binary, and the running server passes the doctor's `server` and `mcp` checks (`--force` skips this gate, for example when no server runs).
+2. **Stop:** `serve` records itself in `<data-dir>/serve.json` (pid, binary path and SHA-256, argv, working directory) and drains and exits when `<data-dir>/serve.stop` names its pid. Servers older than this feature ignore the stop file and are force-stopped after `--stop-timeout-ms` (default 20000): `taskkill /T /F` on Windows, `SIGTERM` then `SIGKILL` elsewhere.
+3. **Backup:** every `*.sace.db` (with `-wal` / `-shm`), `registry.json`, `tokens.json`, `session.key` and promotion journals are copied to `<data-dir>/backups/upgrade-<UTC stamp>/`. The server is stopped at this point, so the copy is consistent.
+4. **Swap:** the installed binary is renamed to `<binary>.old-<stamp>` (Windows can rename a running executable but cannot overwrite it), and the new one is copied beside it and renamed into place.
+5. **Restart:** the recorded `serve` argv runs again in the recorded working directory, or `--restart-command <program> [--restart-arg <arg>]...` does (use this for servers launched by a script that sets their environment). Output is appended to `<data-dir>/serve-upgrade.log`. On Windows the server is started through WMI (`Win32_Process.Create`), so it inherits no handles and does not belong to the shell or tool that ran `upgrade`. It starts with the user's default environment.
+6. **Wait** (up to `--start-timeout-ms`, default 60000) until `serve.json` names a new pid running the new binary's SHA-256 and `/healthz` answers.
+7. **Smoke test:** the doctor's `server`, `mcp`, `token`, `adapters` and `run_tests` checks through a fresh proxy of the new binary ([§7](#7-runtime-health-check-doctor---runtime); `--test-command` / `--no-run-tests` apply). `git` and `repo_root` describe repo sync, not the binary, so they never trigger a rollback.
+8. **Proxies:** `sace-server proxy` processes still running the old binary are listed. `--stop-stale-proxies` ends them so their MCP clients reconnect through the new binary (in Claude Code, `/mcp` then reconnect).
+
+If step 4, 5, 6 or 7 fails, the new server is stopped, the new binary is moved aside as `<binary>.failed-<stamp>`, the old binary and the backed-up data files are restored, and the old server is restarted the same way. The exit code is `0` only when the new binary serves and passed the smoke test. `--json` prints `{ upgraded, rolled_back, steps: [{ step, status, detail }], backup_dir, previous_binary, smoke, stale_proxies }`.
+
+`<binary>.old-<stamp>` and the backups are kept for a manual rollback; delete them once you are satisfied. A server started before this feature has no `serve.json`: for the first upgrade, pass `--pid <its pid>` and `--restart-command` (for example `powershell -NoProfile -File <start script>`).

@@ -107,7 +107,19 @@ Commands:
                         [--test-command <program> [--test-arg <arg>]... (git --version) | --no-run-tests]
                         [--timeout-ms <ms> (30000)] [--json]
                    checks server, mcp (fresh proxy), token, git, repo_root, adapters, run_tests;
-                   one line per check with a fix hint (or --json); exits 1 if any check FAILs";
+                   one line per check with a fix hint (or --json); exits 1 if any check FAILs
+  upgrade      Upgrade a running server in one command, rolling back on failure
+                 upgrade --from <new sace-server binary> --data-dir <dir> --url <http(s)://host:port>
+                         --repo <id> (--token <tok> | $SACE_TOKEN) [--ca <pem>]
+                         [--binary <installed binary> (this executable)]
+                         [--restart-command <program> [--restart-arg <arg>]... (the recorded serve argv)]
+                         [--pid <running server pid> (from <dir>/serve.json)]
+                         [--stop-timeout-ms <ms> (20000)] [--start-timeout-ms <ms> (60000)]
+                         [--min-role read|commit|admin] [--test-command <program> [--test-arg <arg>]...
+                         | --no-run-tests] [--stop-stale-proxies] [--force] [--json]
+                   stop -> back up DBs -> swap binary (rename, then copy) -> restart -> smoke test
+                   (doctor checks) -> report stale proxies; restores the old binary and data if the
+                   new server fails to start or the smoke test fails; exits 1 unless upgraded";
 
 /// Token store file inside `--data-dir`, shared by `serve` and `token ...`.
 const TOKENS_FILE: &str = "tokens.json";
@@ -453,6 +465,12 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         sace_server::pressure::SAMPLE_INTERVAL_MS,
     );
 
+    // `<data-dir>/serve.json` lets `upgrade` (#140) find, stop and restart this server. It
+    // stops it through the file `$SACE_MANAGED_STOP` names (what `sace down` writes), or
+    // `<data-dir>/serve.stop` without one: no signals, so it works the same on Windows.
+    let pid = std::process::id();
+    let stop_file = sace_server::upgrade::serve_stop_file(&config.data_dir);
+    record_serve_state(&config.data_dir, pid, &addr.to_string(), &stop_file);
     let (stop_reaper, reaper_stopped) = watch::channel(false);
     let pressure_loop = tokio::spawn(sace_server::pressure::run_pressure_loop(
         scheduler,
@@ -471,9 +489,10 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         }
     });
     let reaper = tokio::spawn(reap_leases(state, reaper_stopped));
+    let shutdown = shutdown_or_stop_file(stop_file);
     let result = match server_tls {
-        Some(server_tls) => serve_https(listener, server_tls, app, shutdown_signal()).await,
-        None => serve_http(listener, app, shutdown_signal()).await,
+        Some(server_tls) => serve_https(listener, server_tls, app, shutdown).await,
+        None => serve_http(listener, app, shutdown).await,
     };
     stop_reaper.send_replace(true);
     // A panicked reaper must not mask the server result; it has nothing left to flush.
@@ -481,9 +500,44 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     let _pressure_done = pressure_loop.await;
     let _sync_done = auto_sync.await;
     let _sharing_done = sharing.await;
+    sace_server::upgrade::clear_serve_state(&config.data_dir, pid);
     result?;
     eprintln!("sace-server: stopped cleanly");
     Ok(())
+}
+
+/// Write `<data-dir>/serve.json` for `upgrade`. A failure only disables upgrades of this
+/// process, so it is reported and serving continues.
+fn record_serve_state(data_dir: &Path, pid: u32, bind: &str, stop_file: &Path) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let state = sace_server::upgrade::ServeState {
+        pid,
+        exe_sha256: sace_server::upgrade::file_sha256(&exe).unwrap_or_default(),
+        exe,
+        args: std::env::args().skip(1).collect(),
+        cwd: std::env::current_dir().unwrap_or_default(),
+        bind: bind.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        stop_file: Some(stop_file.to_path_buf()),
+        supervisor: sace_server::service::supervisor(),
+        env: std::env::vars().collect(),
+    };
+    if let Err(e) = sace_server::upgrade::write_serve_state(data_dir, &state) {
+        eprintln!(
+            "sace-server: warning: cannot write serve.json ({e}); `upgrade` cannot restart this server"
+        );
+    }
+}
+
+/// Resolves on SIGINT / SIGTERM, a service stop, or once `stop_file` (see
+/// [`sace_server::upgrade::serve_stop_file`]) exists.
+async fn shutdown_or_stop_file(stop_file: PathBuf) {
+    tokio::select! {
+        () = shutdown_signal() => {}
+        () = sace_server::upgrade::wait_for_stop_file(&stop_file) => {
+            eprintln!("sace-server: {} requested a shutdown, draining connections", stop_file.display());
+        }
+    }
 }
 
 /// `serve --worker-mode`: a STATELESS remote compiler worker (no repos, no store, no txs) that
@@ -995,6 +1049,7 @@ async fn run(raw: &[String]) -> Result<ExitCode, CliError> {
         "apply-delta" => cmd_apply_delta(rest).await,
         "git" => return cmd_git(rest).await,
         "doctor" => return cmd_doctor(rest).await,
+        "upgrade" => return cmd_upgrade(rest).await,
         other => err(format!(
             "unknown command `{other}` (run `sace-server --help`)"
         )),
@@ -1018,6 +1073,88 @@ const DOCTOR_OPTS: &[&str] = &[
     "timeout-ms",
 ];
 
+/// Value options of `upgrade` (its own plus the doctor's for the health gate and smoke test).
+const UPGRADE_OPTS: &[&str] = &[
+    "from",
+    "binary",
+    "restart-command",
+    "restart-arg",
+    "pid",
+    "stop-timeout-ms",
+    "start-timeout-ms",
+    "url",
+    "repo",
+    "token",
+    "ca",
+    "data-dir",
+    "min-role",
+    "target-ref",
+    "tracking-ref",
+    "remote",
+    "test-command",
+    "test-arg",
+    "timeout-ms",
+];
+
+/// `upgrade --from <binary>` (issue #140); see [`sace_server::upgrade`].
+async fn cmd_upgrade(raw: &[String]) -> Result<ExitCode, CliError> {
+    let args = Args::parse(
+        raw,
+        &["json", "no-run-tests", "stop-stale-proxies", "force"],
+        UPGRADE_OPTS,
+    )?;
+    let from = PathBuf::from(args.required("from")?);
+    let data_dir = PathBuf::from(args.required("data-dir")?);
+    let mut doctor = doctor_config_from(&args)?;
+    doctor.data_dir = Some(data_dir.clone());
+    let binary = match args.opt("binary") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?,
+    };
+    let restart = match args.opt("restart-command") {
+        Some(program) => {
+            let mut command = vec![program.to_string()];
+            command.extend(args.all("restart-arg"));
+            sace_server::upgrade::Restart::Command(command)
+        }
+        None if args.opt("restart-arg").is_some() => {
+            return err("--restart-arg needs --restart-command");
+        }
+        None => sace_server::upgrade::Restart::Recorded,
+    };
+    let pid = args
+        .opt("pid")
+        .map(|raw| {
+            raw.parse::<u32>()
+                .map_err(|_| CliError(format!("invalid --pid `{raw}`")))
+        })
+        .transpose()?;
+    let cfg = sace_server::upgrade::UpgradeConfig {
+        from,
+        binary,
+        data_dir,
+        doctor,
+        restart,
+        pid,
+        stop_timeout: Duration::from_millis(args.parsed("stop-timeout-ms", 20_000)?),
+        start_timeout: Duration::from_millis(args.parsed("start-timeout-ms", 60_000)?),
+        stop_stale_proxies: args.flag("stop-stale-proxies"),
+        force: args.flag("force"),
+        now_ms: sace_server::upgrade::wall_clock_ms,
+    };
+    let report = sace_server::upgrade::run_upgrade(cfg).await;
+    if args.flag("json") {
+        print_json(&report.to_json())?;
+    } else {
+        print!("{}", report.render_text());
+    }
+    Ok(if report.upgraded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 /// `doctor --runtime` (issue #141). Setup-time detection (`doctor` without `--runtime`) is
 /// #38's `sace doctor`; this binary only implements the runtime half.
 async fn cmd_doctor(raw: &[String]) -> Result<ExitCode, CliError> {
@@ -1037,16 +1174,21 @@ async fn cmd_doctor(raw: &[String]) -> Result<ExitCode, CliError> {
 }
 
 fn doctor_config(args: &Args) -> Result<sace_server::doctor::DoctorConfig, CliError> {
-    use sace_server::git_client::{DEFAULT_REMOTE, DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF};
     if !args.flag("runtime") {
         return err(
             "only `doctor --runtime` is implemented (setup-time checks are `sace doctor`, #38)",
         );
     }
+    doctor_config_from(args)
+}
+
+/// The doctor settings shared by `doctor --runtime` and `upgrade`.
+fn doctor_config_from(args: &Args) -> Result<sace_server::doctor::DoctorConfig, CliError> {
+    use sace_server::git_client::{DEFAULT_REMOTE, DEFAULT_TARGET_REF, DEFAULT_TRACKING_REF};
     if args.flag("no-run-tests") && args.opt("test-command").is_some() {
         return err("--no-run-tests conflicts with --test-command");
     }
-    let (proxy, repo) = git_common_args(args, "doctor", 0)?;
+    let (proxy, repo) = git_common_args(args, "doctor / upgrade", 0)?;
     let min_role: Role = args.opt("min-role").unwrap_or("read").parse()?;
     let test_command = if args.flag("no-run-tests") {
         None
