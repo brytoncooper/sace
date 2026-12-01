@@ -3223,6 +3223,8 @@ mod read_pool_tests {
 
         /// Budget of a call that must never wait for another agent's adapter call.
         const FAST: Duration = Duration::from_millis(100);
+        /// Budget of the full tx-read sweep's heavier tools (still far below the gate's hold).
+        const SWEEP: Duration = Duration::from_secs(1);
         /// Bound on waiting for a gated call to be entered (or a reply to arrive).
         const PATIENCE: Duration = Duration::from_mins(1);
 
@@ -3507,7 +3509,12 @@ mod read_pool_tests {
                     let args = json!({ "tx_id": tx_b, "symbol_id": "alpha", "query": "alp",
                         "pattern": "alpha", "target": "main" });
                     let (_, t) = timed(&g.h, "agent-b", tool, &args);
-                    assert_fast(tool, t);
+                    // A lock wait would last until the gate opens; heavier reads (e.g.
+                    // `find_impacted_tests`) get CPU headroom under a loaded test run.
+                    assert!(
+                        t < SWEEP,
+                        "{tool} took {t:?} while A's adapter call was in flight"
+                    );
                 }
                 let (aborted, t) = timed(&g.h, "agent-b", "abort", &json!({ "tx_id": tx_c }));
                 assert_fast("abort", t);
