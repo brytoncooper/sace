@@ -767,3 +767,92 @@ fn sace_repository_docs_round_trip_byte_for_byte() {
         .count();
     assert!(arch > 3, "ARCHITECTURE.md has sections");
 }
+
+/// Issue #63 (Markdown): an agent adding a row to a section another agent concurrently extended
+/// must never silently drop the other agent's row. `rebase_tx` fails closed with an explicit
+/// `WriteConflict` (every time, the tx untouched) and `commit` refuses too.
+#[test]
+fn concurrent_edits_to_one_section_fail_rebase_closed_and_keep_head_rows() {
+    let mut repo = Repo::new("samesection", LinkRatchet::BaselineDelta);
+    let section = repo.sym("c.md", "A").symbol_id;
+    let tx = repo.begin("adder");
+    repo.stage(tx, "c.md", "A", "Text a.\n", "Text a.\n- row from adder\n");
+    repo.edit("c.md", "A", "Text a.\n", "Text a.\n- row from other\n")
+        .unwrap();
+    for attempt in 0..2 {
+        let err = repo
+            .engine
+            .rebase_tx(&mut repo.store, repo.adapter.as_ref(), tx)
+            .expect_err("a concurrent edit of the same section must fail the rebase closed");
+        assert_eq!(
+            err,
+            CommitError::WriteConflict(vec![section.clone()]),
+            "attempt {attempt}"
+        );
+    }
+    let err = repo
+        .engine
+        .commit(&mut repo.store, repo.adapter.as_ref(), tx)
+        .expect_err("commit must not drop HEAD's concurrent row");
+    assert!(matches!(err, CommitError::WriteConflict(_)), "{err}");
+    let text = repo.projected("c.md");
+    assert!(
+        text.contains("Text a.\n- row from other\n") && !text.contains("row from adder"),
+        "{text}"
+    );
+}
+
+/// Issue #63 (Markdown): inserting a section before `Usage` re-ranks `Usage` (a rank-only write of
+/// a sibling the inserter never edited). Another agent's concurrent edit of `Usage` must survive
+/// the inserter's rebase and commit.
+#[test]
+fn mid_file_section_insert_keeps_concurrent_sibling_edits_across_rebase() {
+    let mut repo = Repo::new("midinsert", LinkRatchet::BaselineDelta);
+    let usage = repo.sym("a.md", "Usage");
+    let body = "## Extra\n\nMore.\n\n";
+    let parsed = repo
+        .adapter
+        .parse_symbol_in_language(LANGUAGE, body)
+        .unwrap();
+    let mut sv = usage.clone();
+    sv.symbol_id = "sym_md_a_md__extra".into();
+    sv.display_name = parsed.display_name.unwrap();
+    sv.body = body.into();
+    sv.refs.clear();
+    sv.rehash();
+    let tx = repo.begin("inserter");
+    repo.engine
+        .stage_create_symbol_placed(
+            &repo.store,
+            repo.adapter.as_ref(),
+            tx,
+            sv,
+            None,
+            &sace_engine::commit::SymbolPlacement::Before(usage.symbol_id.clone()),
+        )
+        .unwrap();
+    let staged_usage = repo.engine.active_tx(tx).unwrap().writes[&usage.symbol_id].clone();
+    assert!(
+        staged_usage.order_rank > usage.order_rank && staged_usage.body == usage.body,
+        "the insert must stage a rank-only re-rank of `Usage`"
+    );
+
+    repo.edit("a.md", "Usage", "Uses ", "Concurrent row. Uses ")
+        .unwrap();
+    let report = repo
+        .engine
+        .rebase_tx(&mut repo.store, repo.adapter.as_ref(), tx)
+        .expect("a rank-only re-rank never fails the rebase");
+    assert!(report.conflicting_symbols.is_empty(), "{report:?}");
+    repo.commit(tx).unwrap();
+
+    let text = repo.projected("a.md");
+    assert!(
+        text.contains("## Extra\n\nMore.\n\n## Usage\n"),
+        "the new section sits right before Usage: {text}"
+    );
+    assert!(
+        text.contains("Concurrent row. Uses `CommitEngine`"),
+        "the inserter's commit reverted HEAD's concurrent Usage edit: {text}"
+    );
+}

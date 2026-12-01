@@ -367,32 +367,6 @@ fn head_change_breaking_the_staged_write_shows_in_head_diagnostics() {
 }
 
 #[test]
-fn write_conflict_needs_rebase_then_rebased_tx_would_commit() {
-    let (mut server, mut store) = Harness::boot();
-    let tx = Harness::begin(&mut server, &mut store);
-    Harness::write(&mut server, &mut store, tx, "sym_beta", "fn beta() { 200 }");
-    Harness::land(&mut server, &mut store, "sym_beta", "fn beta() { 100 }");
-    let p = Harness::preview(&mut server, &mut store, tx);
-    assert_eq!(p["base_stale"], true, "{p:#}");
-    assert_eq!(p["needs_rebase"], true, "{p:#}");
-    assert_eq!(p["write_conflicts"], json!(["sym_beta"]));
-    assert_eq!(p["would_commit"], false);
-    assert_eq!(
-        p["head_diagnostics"],
-        Value::Null,
-        "no HEAD rerun under conflicts"
-    );
-    let (ok, refused) = Harness::raw(&mut server, &mut store, "commit", json!({ "tx_id": tx }));
-    assert!(!ok, "{refused:#}");
-    Harness::call(&mut server, &mut store, "rebase_tx", json!({ "tx_id": tx }));
-    let rebased = Harness::preview(&mut server, &mut store, tx);
-    assert_eq!(rebased["base_stale"], false, "{rebased:#}");
-    assert_eq!(rebased["would_commit"], true, "{rebased:#}");
-    let c = Harness::call(&mut server, &mut store, "commit", json!({ "tx_id": tx }));
-    assert!(c["commit_id"].is_string(), "{c:#}");
-}
-
-#[test]
 fn concurrent_create_of_the_same_scope_key_is_a_scope_collision() {
     let (mut server, mut store) = Harness::boot();
     let tx = Harness::begin(&mut server, &mut store);
@@ -455,4 +429,56 @@ fn empty_and_unknown_txs() {
             .any(|t| t["name"] == "preview_tx"),
         "preview_tx is listed"
     );
+}
+
+/// A genuine double edit: `preview_tx` reports the write conflict, `commit` refuses, and (issue
+/// #63) `rebase_tx` fails closed instead of advancing the base past HEAD's concurrent edit. The tx
+/// stays open and unchanged; aborting and redoing the edit on top of HEAD commits.
+#[test]
+fn write_conflict_fails_rebase_closed_and_redo_on_head_commits() {
+    let (mut server, mut store) = Harness::boot();
+    let tx = Harness::begin(&mut server, &mut store);
+    Harness::write(&mut server, &mut store, tx, "sym_beta", "fn beta() { 200 }");
+    Harness::land(&mut server, &mut store, "sym_beta", "fn beta() { 100 }");
+    let p = Harness::preview(&mut server, &mut store, tx);
+    assert_eq!(p["base_stale"], true, "{p:#}");
+    assert_eq!(p["needs_rebase"], true, "{p:#}");
+    assert_eq!(p["write_conflicts"], json!(["sym_beta"]));
+    assert_eq!(p["would_commit"], false);
+    assert_eq!(
+        p["head_diagnostics"],
+        Value::Null,
+        "no HEAD rerun under conflicts"
+    );
+    let (ok, refused) = Harness::raw(&mut server, &mut store, "commit", json!({ "tx_id": tx }));
+    assert!(!ok, "{refused:#}");
+
+    let (ok, refused) = Harness::raw(&mut server, &mut store, "rebase_tx", json!({ "tx_id": tx }));
+    let message = refused.to_string();
+    assert!(
+        !ok && message.contains("write conflict") && message.contains("sym_beta"),
+        "a double edit must fail the rebase closed: {refused:#}"
+    );
+    let still = Harness::preview(&mut server, &mut store, tx);
+    assert_eq!(
+        still["base_stale"], true,
+        "the rejected rebase left the base alone: {still:#}"
+    );
+    assert_eq!(still["write_conflicts"], json!(["sym_beta"]));
+    let (ok, refused) = Harness::raw(&mut server, &mut store, "commit", json!({ "tx_id": tx }));
+    assert!(!ok, "commit must not overwrite HEAD's edit: {refused:#}");
+
+    Harness::call(&mut server, &mut store, "abort", json!({ "tx_id": tx }));
+    let redo = Harness::begin(&mut server, &mut store);
+    Harness::write(
+        &mut server,
+        &mut store,
+        redo,
+        "sym_beta",
+        "fn beta() { 300 }",
+    );
+    let p = Harness::preview(&mut server, &mut store, redo);
+    assert_eq!(p["would_commit"], true, "{p:#}");
+    let c = Harness::call(&mut server, &mut store, "commit", json!({ "tx_id": redo }));
+    assert!(c["commit_id"].is_string(), "{c:#}");
 }

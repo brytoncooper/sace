@@ -27,6 +27,7 @@
 #        ./check.sh remote_worker_pool Model 26: supervised sidecars & remote compiler/test worker pool (fail-closed, generation fencing, scratch isolation, crash respawn) (#100)
 #        ./check.sh server_scheduler_lanes Model 27: 3-lane scheduler & weighted MemoryBudget admission control (bounded RAM, exclusive slots, zero fast-lane HOL, clean idle) (#101)
 #        ./check.sh group_commit_bisect Model 28: pre-commit bisecting group commit (soundness, zero reverts, MVCC serializability, bad-peer isolation) (#102)
+#        ./check.sh rebase_tx_rank_shift Model 29: rebase_tx mid-container rank-shift & body conflict safety (#63)
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -792,6 +793,17 @@ check_group_commit_bisect() {
   echo
 }
 
+check_rebase_tx_rank_shift() {
+  local f=rebase_tx_rank_shift.qnt
+  echo "#### Model 29: rebase_tx mid-container rank-shift & body conflict safety ($f)"
+  tlc $f "real: shifted bodies fresh, conflicts fail closed, ranks ok" rtr_real "invAll" ok
+  tlc $f "bug 1: keep stale shifted body -> HEAD body reverted"         rtr_bug_keep_stale_shifted_body   "invNoStaleBodyOnRankShift" violation
+  tlc $f "bug 2: silent drop conflict    -> HEAD overwritten"          rtr_bug_silent_drop_body_conflict "invBodyConflictFailClosed" violation
+  obs $f "reachable: mid-insert rebased over sibling edit"             rtr_real "obsMidInsertRebasedOverSiblingEdit"
+  obs $f "reachable: concurrent same-body edit conflicted"             rtr_real "obsConcurrentBodyEditConflicted"
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -821,8 +833,9 @@ case "$which" in
   remote_worker_pool) check_remote_worker_pool ;;
   server_scheduler_lanes) check_server_scheduler_lanes ;;
   group_commit_bisect) check_group_commit_bisect ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, merge, commit, warnings or all)"; exit 2 ;;
+  rebase_tx_rank_shift) check_rebase_tx_rank_shift ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
