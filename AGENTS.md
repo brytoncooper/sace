@@ -1,6 +1,6 @@
 # Agent Rules for SACE
 
-Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) before making non-trivial changes. These rules apply to every AI coding agent working in this repository.
+Read [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`REVIEW.md`](./REVIEW.md), and [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) before making non-trivial changes. These rules apply to every AI coding agent working in this repository.
 
 ## 1. Before You Start
 
@@ -15,7 +15,7 @@ Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`docs/ARCHITECTURE.md`](./docs/
 2. **Every bug fix needs a failing-before regression test.** Crash/parser fixes must add the trigger input to hostile-input or fuzz tests.
 3. **Never weaken, delete, or `#[ignore]` tests** to make CI pass.
 4. **Report honestly:** Run `cargo xtask ci` plus the suites for every adapter you touch. State exactly what ran and what did not; never report an unrun check as passed.
-
+5. **Run a self-review pass before pushing:** Review the full diff against [`REVIEW.md`](./REVIEW.md) (security, concurrency/rollback, cross-platform, CLI/MCP integration, and boundaries) before pushing or marking a PR ready.
 ## 3. Hard Codebase Boundaries
 
 - `unsafe_code = "forbid"`, pedantic Clippy `-D warnings`, no `unwrap`/`expect`/`panic`/`todo`/`unimplemented`/`wildcard_imports` in production code.
