@@ -112,7 +112,7 @@ Commands:
                         [--ca <pem>] [--data-dir <server data dir>] [--min-role read|commit|admin (read)]
                         [--target-ref main] [--tracking-ref origin-main] [--remote origin]
                         [--test-command <program> [--test-arg <arg>]... (git --version) | --no-run-tests]
-                        [--timeout-ms <ms> (30000)] [--json]
+                        [--timeout-ms <ms> (30000)] [--run-tests-timeout-ms <ms> (300000)] [--json]
                    checks server, mcp (fresh proxy), token, git, repo_root, adapters, run_tests;
                    one line per check with a fix hint (or --json); exits 1 if any check FAILs
   upgrade      Upgrade a running server in one command, rolling back on failure
@@ -1183,6 +1183,7 @@ const DOCTOR_OPTS: &[&str] = &[
     "test-command",
     "test-arg",
     "timeout-ms",
+    "run-tests-timeout-ms",
 ];
 
 /// Value options of `upgrade` (its own plus the doctor's for the health gate and smoke test).
@@ -1337,6 +1338,10 @@ fn doctor_config_from(args: &Args) -> Result<sace_server::doctor::DoctorConfig, 
     if timeout_ms == 0 {
         return err("--timeout-ms must be greater than zero");
     }
+    let run_tests_timeout_ms: u64 = args.parsed("run-tests-timeout-ms", 300_000)?;
+    if run_tests_timeout_ms == 0 {
+        return err("--run-tests-timeout-ms must be greater than zero");
+    }
     Ok(sace_server::doctor::DoctorConfig {
         url: proxy.endpoint_url,
         repo,
@@ -1350,6 +1355,7 @@ fn doctor_config_from(args: &Args) -> Result<sace_server::doctor::DoctorConfig, 
         test_command,
         proxy_exe: std::env::current_exe()?,
         step_timeout: Duration::from_millis(timeout_ms),
+        run_tests_timeout: Duration::from_millis(run_tests_timeout_ms),
     })
 }
 
