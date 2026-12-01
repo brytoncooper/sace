@@ -763,6 +763,9 @@ pub struct PromotionJournal {
     pub adapters: Vec<AdapterSpec>,
     pub commit_id: String,
     pub seq: u64,
+    /// Pins of the newly added adapters (issue #139); absent in older journals.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pins: BTreeMap<String, crate::adapter_pin::AdapterPin>,
 }
 
 /// Path of `repo_id`'s promotion journal inside `data_dir`.
@@ -1219,6 +1222,7 @@ pub(crate) mod tests {
             adapters: vec![spec("sql", &["builtin"])],
             commit_id: "c1".into(),
             seq: 3,
+            pins: BTreeMap::new(),
         };
         crate::registry::write_atomic(&path, &serde_json::to_vec(&journal).unwrap()).unwrap();
         assert_eq!(read_journal(&path).unwrap(), Some(journal));

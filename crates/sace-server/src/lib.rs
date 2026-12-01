@@ -1,5 +1,6 @@
 //! `sace-server` — multi-repo HTTPS/MCP network server for 1,000+ concurrent VM agents.
 
+pub mod adapter_pin;
 pub mod auth;
 pub mod compiler_pool;
 pub mod delta;

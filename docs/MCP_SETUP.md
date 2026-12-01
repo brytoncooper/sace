@@ -29,6 +29,16 @@ cp adapters/rs/target/release/sace-adapter-rs ~/.sace/bin/
 
 Already running `sace-server`? Onboard further repositories over HTTPS instead, with no CLI access and no restart: see [§4 Onboard Repositories Dynamically over HTTPS](#4-onboard-repositories-dynamically-over-https).
 
+### Pinned adapter bundles
+
+`repo register`, `repo add-adapter`, and their REST equivalents (`POST /v1/repos`, `POST /v1/repos/{repo}/adapters`) copy every stdio adapter's bundle into the data dir as `<data-dir>/adapters/<lang>@<hash16>/` and record the command rewritten to run that copy, plus a `pins` entry (SHA-256 `hash`, `source_command`, `source`, `bundle`) in `registry.json`. Rebuilding, pulling, or switching branches in the checkout you registered from no longer changes the adapter a running server, a respawned sidecar, or a restarted server uses.
+
+- **What is copied:** for `<interpreter> <script>`, the script's package directory when the script's directory or its parent holds a `package.json`, `composer.json` or `pyproject.toml` (so `adapters/ts` is pinned with `dist/`, `package.json` and `node_modules/`); otherwise the script alone (the stdlib-only Python adapter). For a program given by path (`~/.sace/bin/sace-adapter-rs`), the binary itself. The interpreter is never copied. Symlinks and Windows junctions are followed and copied as real files, and `.git` is skipped.
+- **Inspect:** `sace-server repo show --data-dir <dir> --id <repo>` prints each adapter's pin `state`: `pinned`, `source-changed` (still running the pinned build), `source-missing`, `pin-missing` or `pin-modified` (the pinned copy is gone or was edited), `unpinned`, `not-pinnable` (a program found on `PATH`), or `builtin`.
+- **Promote a new build:** `sace-server repo pin --data-dir <dir> --id <repo> [--language <lang>]...` re-pins from each adapter's `source_command`. A running `serve` hot-swaps the repo's sidecars within seconds (or at once via `POST /v1/admin/reload`), with no restart. Old pins are never rewritten or deleted, because a running process may still execute them; remove unused `<lang>@<hash>` directories by hand once nothing runs them.
+- **Registries written before pinning** keep working: their adapters run unpinned from the recorded paths, and `serve` prints one startup warning per unpinned adapter. Adopt pinning with `repo pin`; nothing is migrated automatically.
+- **Opting out:** pass `--no-pin` to `repo register` / `repo add-adapter`, for example while developing an adapter and wanting every rebuild picked up.
+
 Mint a scoped Bearer token (saved once; never commit tokens to Git):
 
 ```bash
