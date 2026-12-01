@@ -811,8 +811,11 @@ async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
             "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") },
             "instructions": format!(
                 "SACE symbol graph for repo `{}`; you are agent `{}` (role {:?}). Commits are \
-                 authored by your Bearer-token identity.",
-                ctx.repo_id, ctx.claims.agent_id, ctx.claims.role
+                 authored by your Bearer-token identity. {}",
+                ctx.repo_id,
+                ctx.claims.agent_id,
+                ctx.claims.role,
+                sace_mcp::SACE_MCP_AGENT_INSTRUCTIONS,
             ),
         }),
     )
@@ -2873,5 +2876,14 @@ mod stage_batch_role_tests {
         assert!(!visible(Role::Read), "stage_batch hidden from Read");
         assert!(visible(Role::Commit), "stage_batch listed for Commit");
         assert!(visible(Role::Admin), "stage_batch listed for Admin");
+    }
+
+    #[test]
+    fn mcp_agent_instructions_forbid_worktrees_and_describe_symbol_mvcc() {
+        let instr = sace_mcp::SACE_MCP_AGENT_INSTRUCTIONS;
+        assert!(instr.contains("SACE MCP tools"), "{instr}");
+        assert!(instr.contains("Do NOT create Git worktrees"), "{instr}");
+        assert!(instr.contains("symbol-level MVCC"), "{instr}");
+        assert!(instr.contains("rebase_tx"), "{instr}");
     }
 }

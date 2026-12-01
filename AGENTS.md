@@ -5,8 +5,9 @@ Read [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`docs/ARCHITECTURE.md`](./docs/
 ## 1. Before You Start
 
 1. **Claim the issue first:** Check open and closed PRs for `#N`, then post a short comment on the issue (for example, `Working on this.`) before writing code. Do not duplicate an issue with a live claim.
-2. **Use SACE when available:** If `sace-server` MCP is configured, read, search, edit, and commit through SACE instead of creating duplicate Git worktrees. See [`docs/MCP_SETUP.md`](./docs/MCP_SETUP.md).
-3. **Commit small compiling slices:** Commit one coherent, compiling vertical layer at a time (~3-10 symbols) rather than holding 40+ symbols in one transaction.
+2. **Use SACE MCP — never Git worktrees:** When `sace-server` MCP is configured, read, search, edit, test (`run_tests`), and commit **through SACE** (`create_branch(from_ref: "origin-main")` or the target SACE branch) instead of creating Git worktrees (`git worktree` / `isolation: "worktree"`) or duplicate local checkouts. Only export to Git when opening a PR. See [`docs/MCP_SETUP.md`](./docs/MCP_SETUP.md).
+3. **Fan out boldly on one shared SACE branch:** SACE merges at **symbol granularity** via MVCC (`rebase_tx`), not file or worktree granularity. Multiple agents (10–20+) can safely work in parallel on the **same SACE branch** — even editing different functions in the same file. Split multi-module work across focused parallel agents (by module, symbol group, and test/DST suite) instead of serializing an entire feature inside one agent out of Git-era fear of file conflicts.
+4. **Commit small compiling slices:** Commit one coherent, compiling vertical layer at a time (~3-10 symbols) rather than holding 40+ symbols in one transaction.
 
 ## 2. Prove It (Do Not Ship and Hope)
 
