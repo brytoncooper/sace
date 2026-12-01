@@ -810,6 +810,93 @@ fn clobber_guard(
     )))
 }
 
+/// [`pull_from_git`] into the checkout `repo` that backs the SACE ref `backed_ref` (the
+/// server's `repo_root`, which `run_tests` overlays snapshots onto), then fast-forward it to the
+/// pulled Git commit with [`advance_worktree`] (#95), recorded in [`PullReport::worktree`].
+///
+/// The checkout only moves when the pull landed on `backed_ref` (`merged` and
+/// `opts.target_ref == backed_ref`, including an up-to-date pull, which heals a checkout left
+/// stale earlier); a conflicted pull or one into another ref is reported as
+/// [`WorktreeSync::Skipped`] and leaves it untouched. Worktree problems are never errors: the
+/// SACE pull has already landed.
+///
+/// # Errors
+///
+/// Exactly those of [`pull_from_git`].
+pub fn pull_from_git_advancing_worktree(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    opts: &PullOptions<'_>,
+    backed_ref: &str,
+) -> Result<PullReport, GitBridgeError> {
+    let mut report = pull_from_git(store, adapter, repo, opts)?;
+    let worktree = match (report.merged, opts.target_ref == backed_ref) {
+        (true, true) => advance_worktree(repo, &report.sync.git_to),
+        (true, false) => WorktreeSync::Skipped {
+            reason: format!(
+                "pulled into `{}`, not `{backed_ref}` (the ref this checkout backs)",
+                opts.target_ref
+            ),
+        },
+        (false, _) => WorktreeSync::Skipped {
+            reason: format!(
+                "the merge into `{}` conflicted; the checkout stays at its commit",
+                opts.target_ref
+            ),
+        },
+    };
+    report.worktree = Some(worktree);
+    Ok(report)
+}
+
+/// One merge attempt of [`pull_from_git`] against the current HEAD of `target_ref`.
+fn merge_tracking_once(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    opts: &PullOptions<'_>,
+    tracking: &CommitId,
+    report: &mut PullReport,
+) -> Result<(), GitBridgeError> {
+    let Ok(head) = store.get_ref(opts.target_ref) else {
+        store.cas_ref(opts.target_ref, None, tracking.clone())?;
+        report.merged = true;
+        report.outcome = PullOutcome::FastForward;
+        report.merge_commit = Some(store.get_commit(tracking)?);
+        return Ok(());
+    };
+    if head == *tracking || store.ancestors(&head)?.contains(tracking) {
+        report.merged = true;
+        report.outcome = PullOutcome::UpToDate;
+        return Ok(());
+    }
+    if store.ancestors(tracking)?.contains(&head) {
+        store.cas_ref(opts.target_ref, Some(&head), tracking.clone())?;
+        report.merged = true;
+        report.outcome = PullOutcome::FastForward;
+        report.merge_commit = Some(store.get_commit(tracking)?);
+        return Ok(());
+    }
+    match MergeEngine::merge_into_ref(
+        store,
+        adapter,
+        std::slice::from_ref(tracking),
+        opts.target_ref,
+        opts.agent,
+    )? {
+        Ok(commit) => {
+            report.merged = true;
+            report.outcome = PullOutcome::Merged;
+            report.merge_commit = Some(commit);
+        }
+        Err(conflicts) => {
+            report.outcome = PullOutcome::Conflicted;
+            report.conflicts = conflicts;
+        }
+    }
+    Ok(())
+}
+
 /// [`sync_from_git`] with explicit [`SyncOptions`].
 #[expect(
     clippy::too_many_arguments,
@@ -1062,6 +1149,25 @@ pub struct PullReport {
     pub conflicts: Vec<MergeConflict>,
     /// CAS races on `target_ref` lost (and retried) before the merge landed.
     pub cas_retries: usize,
+    /// What happened to the Git checkout after the pull when the caller advanced it with
+    /// [`advance_worktree`] (`sace-server` does for its registered `repo_root`, #95). `None`:
+    /// [`pull_from_git`] itself never touches the working tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeSync>,
+}
+
+/// What [`advance_worktree`] did to a checkout after a pull (#95).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorktreeSync {
+    /// `HEAD`, index and working tree were fast-forwarded from `from` to `to`.
+    Advanced { from: String, to: String },
+    /// `HEAD` already contains the pulled commit; nothing was touched.
+    UpToDate { head: String },
+    /// The checkout was left exactly as it was; `reason` says why (tracked files with
+    /// uncommitted edits, a history that is not a fast-forward, a pull that did not land on the
+    /// ref the checkout backs, or a failing `git`).
+    Skipped { reason: String },
 }
 
 /// One-step multi-dev Git pull (#55): fetch `remote`, incrementally sync
@@ -1141,6 +1247,7 @@ pub fn pull_from_git(
         merge_commit: None,
         conflicts: Vec::new(),
         cas_retries: 0,
+        worktree: None,
     };
     loop {
         match merge_tracking_once(store, adapter, opts, &tracking_commit_id, &mut report) {
@@ -1154,49 +1261,46 @@ pub fn pull_from_git(
     }
 }
 
-/// One merge attempt of [`pull_from_git`] against the current HEAD of `target_ref`.
-fn merge_tracking_once(
-    store: &mut dyn ObjectStore,
-    adapter: &dyn LanguageAdapter,
-    opts: &PullOptions<'_>,
-    tracking: &CommitId,
-    report: &mut PullReport,
-) -> Result<(), GitBridgeError> {
-    let Ok(head) = store.get_ref(opts.target_ref) else {
-        store.cas_ref(opts.target_ref, None, tracking.clone())?;
-        report.merged = true;
-        report.outcome = PullOutcome::FastForward;
-        report.merge_commit = Some(store.get_commit(tracking)?);
-        return Ok(());
+/// Fast-forward the checkout `repo` (its `HEAD`, index and working tree) to `to` (a commit-ish,
+/// typically [`PullReport::sync`]`.git_to`) after a pull, so every file SACE does not model
+/// (proofs, fixtures, lockfiles, binaries) matches the pulled commit (#95). `run_tests` overlays
+/// the SACE snapshot onto this checkout, so a checkout left at the old commit would pair the
+/// pulled symbols with stale unmodelled files.
+///
+/// Only ever a fast-forward (`git merge --ff-only`): a checkout with uncommitted edits to
+/// tracked files, or whose `HEAD` is not an ancestor of `to`, is reported as
+/// [`WorktreeSync::Skipped`] and left untouched. Never fails: the pull itself has already
+/// landed, so every problem is reported as a skip.
+#[must_use]
+pub fn advance_worktree(repo: &Path, to: &str) -> WorktreeSync {
+    let skipped = |reason: String| WorktreeSync::Skipped { reason };
+    let head = match rev_parse_commit(repo, "HEAD") {
+        Ok(head) => head,
+        Err(e) => return skipped(format!("cannot resolve HEAD: {e}")),
     };
-    if head == *tracking || store.ancestors(&head)?.contains(tracking) {
-        report.merged = true;
-        report.outcome = PullOutcome::UpToDate;
-        return Ok(());
+    let to = match rev_parse_commit(repo, to) {
+        Ok(to) => to,
+        Err(e) => return skipped(format!("cannot resolve the pulled commit: {e}")),
+    };
+    if head == to || git_ok(repo, &["merge-base", "--is-ancestor", &to, &head]) {
+        return WorktreeSync::UpToDate { head };
     }
-    if store.ancestors(tracking)?.contains(&head) {
-        store.cas_ref(opts.target_ref, Some(&head), tracking.clone())?;
-        report.merged = true;
-        report.outcome = PullOutcome::FastForward;
-        report.merge_commit = Some(store.get_commit(tracking)?);
-        return Ok(());
+    if !git_ok(repo, &["merge-base", "--is-ancestor", &head, &to]) {
+        return skipped(format!(
+            "HEAD {head} is not an ancestor of {to}; refusing a non-fast-forward checkout"
+        ));
     }
-    match MergeEngine::merge_into_ref(
-        store,
-        adapter,
-        std::slice::from_ref(tracking),
-        opts.target_ref,
-        opts.agent,
-    )? {
-        Ok(commit) => {
-            report.merged = true;
-            report.outcome = PullOutcome::Merged;
-            report.merge_commit = Some(commit);
+    match git(repo, &["status", "--porcelain", "--untracked-files=no"]) {
+        Ok(dirty) if dirty.trim().is_empty() => {}
+        Ok(_) => {
+            return skipped(
+                "tracked files have uncommitted edits; leaving the checkout untouched".to_string(),
+            );
         }
-        Err(conflicts) => {
-            report.outcome = PullOutcome::Conflicted;
-            report.conflicts = conflicts;
-        }
+        Err(e) => return skipped(e.to_string()),
     }
-    Ok(())
+    match git(repo, &["merge", "--ff-only", "--quiet", &to]) {
+        Ok(_) => WorktreeSync::Advanced { from: head, to },
+        Err(e) => skipped(e.to_string()),
+    }
 }

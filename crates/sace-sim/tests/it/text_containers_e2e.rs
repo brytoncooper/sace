@@ -404,7 +404,7 @@ impl LanguageAdapter for BlockAdapter {
 
 /// Production polyglot router: the Rust route plus the REAL `sace-adapter-text` built-in as the
 /// fallback, exactly as `--adapter text=builtin:.txt,.tmpl,.nix` wires it.
-fn router() -> RouterAdapter {
+pub(crate) fn router() -> RouterAdapter {
     let program = "builtin:.txt".to_string();
     let args = [".tmpl".to_string(), ".nix".to_string()];
     let text = TextAdapter::from_builtin_command(&program, &args)

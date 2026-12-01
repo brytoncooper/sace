@@ -63,11 +63,13 @@ The CLI calls `GET /v1/repos/{repo}/git/status` and `POST /v1/repos/{repo}/git/p
 
 A pull does three things:
 
-1. `git fetch origin` (the working tree is never touched).
+1. `git fetch origin` (the fetch itself never touches the working tree).
 2. Incrementally imports only the files that changed between the stored cursor and `origin/main` onto `origin-main`, then advances the cursor.
 3. Merges `origin-main` into `main` with the symbol-level DAG merge, retrying on contention with active agents.
 
-The result is a `PullReport`: `fetched`, `tracking_ref`, `target_ref`, `sync` (the incremental import: `git_from`, `git_to`, `changes`, `symbols_written`, `provenance_restored`, ...), `tracking_commit_id`, `merged`, `outcome` (`merged`, `fast_forward`, `up_to_date` or `conflicted`), `merge_commit`, `conflicts` and `cas_retries`. Over REST it is wrapped as `{ "ok": true, "repo": "app", "report": { ... } }`; a conflicted pull answers HTTP `409` with `{ "ok": false, "error": { "code": "merge_conflict", "message": "..." }, "repo": "app", "report": { ... } }`.
+A pull through `sace-server` (`git pull` / `POST /v1/repos/{repo}/git/pull`) then fast-forwards the registered `repo_root` checkout to the pulled commit, so `run_tests` never overlays the new symbols onto stale files SACE does not model (`.lean`, `.qnt`, fixtures, `Cargo.lock`). It only ever fast-forwards: when the checkout has uncommitted edits to tracked files, is not a fast-forward of the pulled commit, or the pull conflicted or targeted a ref other than `main`, the checkout is left untouched and the skip is reported. The MCP `pull_from_git` tool does the same when its `repo` is the server's registered `repo_root`, and never touches any other `repo` working tree. After resolving a conflicted pull with `merge_branches`, run `git pull` again so `repo_root` catches up.
+
+The result is a `PullReport`: `fetched`, `tracking_ref`, `target_ref`, `sync` (the incremental import: `git_from`, `git_to`, `changes`, `symbols_written`, `provenance_restored`, ...), `tracking_commit_id`, `merged`, `outcome` (`merged`, `fast_forward`, `up_to_date` or `conflicted`), `merge_commit`, `conflicts` and `cas_retries`, plus `worktree` from `sace-server`: `{ "status": "advanced", "from", "to" }`, `{ "status": "up_to_date", "head" }` or `{ "status": "skipped", "reason" }`. Over REST it is wrapped as `{ "ok": true, "repo": "app", "report": { ... } }`; a conflicted pull answers HTTP `409` with `{ "ok": false, "error": { "code": "merge_conflict", "message": "..." }, "repo": "app", "report": { ... } }`.
 
 ### Why same-file edits are not clobbered
 

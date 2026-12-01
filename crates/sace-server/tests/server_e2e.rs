@@ -2728,6 +2728,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
+            "-c",
+            "pull.rebase=false",
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -2999,6 +3001,80 @@ async fn git_status_and_pull_over_https_merge_a_real_remote_and_409_on_conflicts
             StatusCode::BAD_REQUEST
         );
     }
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+/// Issue #95 over real HTTPS: a pull must leave the registered `repo_root` checkout on the pulled
+/// commit, so `run_tests` sees the teammate's unadapted files (`.lean`), never the stale copy.
+/// Covers the REST pull (`git pull` CLI path) and the admin MCP `pull_from_git` tool pointed at
+/// the server's own `repo_root`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
+    let server = boot_server("git-pull-worktree", &[]).await;
+    let (teammate, seed_sha) = seed_git_remote(&server, "gitroot");
+    let root = server.dir.join("src").join("gitroot");
+    let committer = server.token("vm-puller", auth::Role::Commit, &["gitroot"]);
+    let admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let lean_b = "theorem pulled : True := trivial -- commit B\n";
+    let lean_c = "theorem pulled : True := trivial -- commit C\n";
+    let push_lean = |content: &str, i: usize, value: usize| {
+        std::fs::create_dir_all(teammate.join("proofs")).unwrap();
+        std::fs::write(teammate.join("proofs/pulled.lean"), content).unwrap();
+        run_git(&teammate, &["add", "proofs/pulled.lean"]);
+        teammate_push(&teammate, i, value)
+    };
+
+    // Teammate commit B touches BOTH an adapted file (app.py) and an unadapted one (.lean).
+    let sha_b = push_lean(lean_b, 2, 222);
+    assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), seed_sha);
+    let resp = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/gitroot/git/pull",
+            Some(&committer),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let report = resp.json()["report"].clone();
+    assert_eq!(report["merged"], json!(true), "{report}");
+    assert_eq!(report["worktree"]["status"], json!("advanced"), "{report}");
+    assert_eq!(report["worktree"]["to"], json!(sha_b), "{report}");
+    assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), sha_b);
+    assert_eq!(
+        std::fs::read_to_string(root.join("proofs/pulled.lean")).unwrap(),
+        lean_b
+    );
+
+    // run_tests overlays main's snapshot onto repo_root: it sees commit B's unadapted file.
+    let mcp = server.mcp("gitroot", &committer).await;
+    let run = mcp
+        .ok(
+            "run_tests",
+            json!({ "command": "cat", "args": ["proofs/pulled.lean"] }),
+        )
+        .await;
+    assert_eq!(run["exit_code"], json!(0), "{run}");
+    assert_eq!(run["stdout"], json!(lean_b), "{run}");
+
+    // The admin MCP tool pointed at the server's own repo_root advances it the same way.
+    let sha_c = push_lean(lean_c, 4, 444);
+    let admin_mcp = server.mcp("gitroot", &admin).await;
+    let pulled = admin_mcp
+        .ok("pull_from_git", json!({ "repo": root.to_str().unwrap() }))
+        .await;
+    assert_eq!(pulled["merged"], json!(true), "{pulled}");
+    assert_eq!(pulled["worktree"]["status"], json!("advanced"), "{pulled}");
+    assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), sha_c);
+    let run = mcp
+        .ok(
+            "run_tests",
+            json!({ "command": "cat", "args": ["proofs/pulled.lean"] }),
+        )
+        .await;
+    assert_eq!(run["stdout"], json!(lean_c), "{run}");
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
