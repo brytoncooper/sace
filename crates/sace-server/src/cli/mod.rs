@@ -11,6 +11,7 @@ use options::Options;
 pub(crate) mod git;
 mod project;
 mod share;
+mod ui;
 pub use share::serve_shared;
 
 #[tokio::main]
@@ -31,7 +32,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         }
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "mcp" | "service" | "new" | "deps" => {}
+        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -77,6 +78,8 @@ sace <command> [options]\n\n\
   diff [commit | from..to]  Review committed symbol changes [--repo <id>] [--path-prefix <path>]\n\
   doctor [path] [--json] Detect project adapters and check the daemon\n\
   status [--json] List repositories on the local daemon\n\
+  ui [--url <url>] [--data-dir <dir>] [--token <tok>] [--no-open] [--copy] [--json]\n\
+                  Open the Swarm Observatory dashboard (alias: dashboard)\n\
   stats [--since <duration>] [--repo <id>] [--agent <id>] [--file <path>] [--json]\n\
                   Summarize local MCP tool activity\n\
   down            Stop the managed daemon\n\
@@ -120,6 +123,15 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "deps" => deps_cmd::run(&home, args).await?,
         "pr" => pr(&home, args).await?,
         "diff" => diff(&home, args).await?,
+        "ui" | "dashboard" => {
+            let options = Options::parse(
+                args,
+                &["no-open", "copy", "json"],
+                &["url", "data-dir", "token"],
+                0,
+            )?;
+            ui::ui(&home, &options).await?;
+        }
         "stats" => stats(&home, args)?,
         "share" => {
             let options = Options::parse(args, &[], &["repo", "host"], 0)?;

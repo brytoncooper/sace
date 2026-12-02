@@ -7,9 +7,9 @@ pub use tool_profiles::ToolProfile;
 
 pub mod branches;
 pub mod deps;
+mod diff_refs;
 pub mod graph_audit;
 mod move_containers;
-
 mod read_neighborhood;
 mod read_symbols;
 pub mod repo_config;
@@ -19,8 +19,6 @@ pub mod stage_batch;
 pub mod test_runner;
 pub mod token_budget;
 pub mod tool_profiles;
-
-mod diff_refs;
 pub mod tx_diff;
 pub mod tx_preview;
 
@@ -1372,7 +1370,7 @@ impl McpServer {
             { "name": "move_symbol", "description": "Move a symbol to another container (body_hash unchanged)", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "container_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "container_id": { "type": "string" } } } },
             { "name": "delete_symbol", "description": "Stage a symbol tombstone", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" } } } },
             { "name": "rebase_tx", "description": "Move an open tx's base to HEAD, keeping staged writes", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
-            { "name": "commit", "description": "Validate and commit a tx atomically (refused when nothing is staged). A rejected commit keeps the tx open with its writes (error has tx_alive, tx_id): fix or rebase_tx, then retry; only success or abort closes it", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string" } } } },
+            { "name": "commit", "description": "Atomically validate and commit a tx with staged writes. On rejection, the tx stays open with its writes (tx_alive, tx_id). Fix or rebase_tx, then retry.", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string", "description": "Brief 1-sentence summary of changes" } } } },
             { "name": "abort", "description": "Discard a tx and release its GC pin", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
             { "name": "merge_branches", "description": "N-way causal merge of commits onto target_ref (default main; its HEAD is always a parent). Any unresolvable entry errors with target_ref unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "target_ref": { "type": "string", "description": "Ref to advance (default main)" }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },
             { "name": "preview_merge", "description": "Dry-run merge of exactly these commits; no ref changes (returns resolved commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },

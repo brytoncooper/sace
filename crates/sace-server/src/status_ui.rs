@@ -3,32 +3,105 @@ use crate::auth::{AgentClaims, Role};
 use crate::registry::{RepoEntry, TRACKING_REF};
 use crate::rest::{RestError, authorize};
 use crate::scheduler::JobLane;
+use crate::telemetry::{self, MetricEvent, StatsFilter};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use sace_engine::{ObjectStore, StoreError};
+use sace_model::Commit;
 use sace_store_sqlite::SqliteStore;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 const TARGET_REF: &str = "main";
+const RECENT_TOKEN_WINDOW_MS: u64 = 300_000;
+const RECENT_VELOCITY_WINDOW_MS: u64 = 60_000;
+const MAX_TELEMETRY_TOOLS: usize = 8;
+const MAX_RECENT_COMMITS: usize = 24;
+
+/// Distinct `(agent, repo)` callers remembered for `recent_clients` (oldest evicted first).
+const MAX_RECENT_CLIENTS: usize = 64;
+
+/// The machine one agent last called a repo from (`X-Sace-Host` and / or the TCP peer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ClientSeen {
+    agent_id: String,
+    repo_id: String,
+    /// Sanitized `X-Sace-Host` the client declared (display only).
+    host: Option<String>,
+    /// Peer address (`localhost` for loopback).
+    ip: Option<String>,
+    last_seen_ms: u64,
+    calls: u64,
+}
+
+impl ClientSeen {
+    /// Best display name of the originating machine.
+    fn machine(&self) -> Option<&str> {
+        self.host.as_deref().or(self.ip.as_deref())
+    }
+}
 
 /// Shared across router clones. Keep only the latest graph summary for each registered repo.
 pub(crate) struct StatusRuntime {
     started: Instant,
     graphs: Mutex<BTreeMap<String, (GraphKey, GraphStatus)>>,
     conflicts: Mutex<BTreeMap<String, (String, usize)>>,
+    branch_stats: crate::branch_stats::BranchStatsCache,
+    last_pulls: Mutex<BTreeMap<String, u64>>,
+    telemetry: Mutex<Option<TelemetryCache>>,
+    clients: Mutex<BTreeMap<(String, String), ClientSeen>>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+struct TelemetryCache {
+    path: PathBuf,
+    primary: Option<FileStamp>,
+    rotated: Option<FileStamp>,
+    events: Vec<MetricEvent>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 impl StatusRuntime {
+    pub(crate) fn valid_sub_agent(agent_id: &str, sub_agent: &str) -> bool {
+        (1..=48).contains(&sub_agent.len())
+            && sub_agent != agent_id
+            && sub_agent
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }
+
+    fn lease_display_agent(agent_id: &str, staged_json: &[u8]) -> String {
+        if let Ok(metadata) = serde_json::from_slice::<Value>(staged_json)
+            && metadata["kind"] == "mcp"
+            && let Some(sub_agent) = metadata["display_sub_agent"].as_str()
+            && Self::valid_sub_agent(agent_id, sub_agent)
+        {
+            return format!("{agent_id}/{sub_agent}");
+        }
+        agent_id.to_owned()
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "server uptime telemetry is non-replayed live observability"
@@ -38,7 +111,79 @@ impl StatusRuntime {
             started: Instant::now(),
             graphs: Mutex::default(),
             conflicts: Mutex::default(),
+            branch_stats: crate::branch_stats::BranchStatsCache::new(),
+            last_pulls: Mutex::default(),
+            telemetry: Mutex::default(),
+            clients: Mutex::default(),
         }
+    }
+
+    /// Remember that `agent_id` called `repo_id` from `host` / `ip` (bounded; display only).
+    pub(crate) fn record_client(
+        &self,
+        agent_id: &str,
+        repo_id: &str,
+        host: Option<String>,
+        ip: Option<String>,
+        now_ms: u64,
+    ) {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (agent_id.to_owned(), repo_id.to_owned());
+        if !clients.contains_key(&key) && clients.len() >= MAX_RECENT_CLIENTS {
+            let oldest = clients
+                .iter()
+                .min_by_key(|(_, seen)| seen.last_seen_ms)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                clients.remove(&oldest);
+            }
+        }
+        let seen = clients.entry(key).or_insert_with(|| ClientSeen {
+            agent_id: agent_id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            host: None,
+            ip: None,
+            last_seen_ms: now_ms,
+            calls: 0,
+        });
+        if host.is_some() {
+            seen.host = host;
+        }
+        if ip.is_some() {
+            seen.ip = ip;
+        }
+        seen.last_seen_ms = seen.last_seen_ms.max(now_ms);
+        seen.calls = seen.calls.saturating_add(1);
+    }
+
+    /// The machine `agent_id` last called `repo_id` from, if known.
+    pub(crate) fn client_machine(&self, agent_id: &str, repo_id: &str) -> Option<String> {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(agent_id.to_owned(), repo_id.to_owned()))
+            .and_then(|seen| seen.machine().map(str::to_owned))
+    }
+
+    /// Remembered callers of repos `allowed` lets the viewer see, most recent first.
+    fn recent_clients<F>(&self, allowed: F) -> Vec<ClientSeen>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut clients: Vec<ClientSeen> = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|seen| allowed(&seen.repo_id))
+            .cloned()
+            .collect();
+        clients.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        clients
     }
 
     pub(crate) fn record_git_conflicts(&self, repo: &str, tracking: &str, count: usize) {
@@ -51,6 +196,23 @@ impl StatusRuntime {
         } else {
             conflicts.insert(repo.to_owned(), (tracking.to_owned(), count));
         }
+    }
+
+    pub(crate) fn record_git_pull(&self, repo: &str, now_ms: u64) {
+        let mut pulls = self
+            .last_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let last_pull = pulls.entry(repo.to_owned()).or_insert(now_ms);
+        *last_pull = (*last_pull).max(now_ms);
+    }
+
+    fn last_pull_ms(&self, repo: &str) -> Option<u64> {
+        self.last_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(repo)
+            .copied()
     }
 
     fn conflict_count(&self, repo: &str, tracking: &str) -> Option<usize> {
@@ -76,6 +238,14 @@ impl StatusRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|repo, _| registered(repo));
+        self.last_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|repo, _| registered(repo));
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, repo), _| registered(repo));
     }
 
     fn repo_graph(
@@ -87,6 +257,7 @@ impl StatusRuntime {
             db_path: entry.db_path.clone(),
             target: store.status_ref_head(TARGET_REF)?,
             tracking: store.status_ref_head(TRACKING_REF)?,
+            refs: store.list_refs(),
         };
         let cached = self
             .graphs
@@ -98,12 +269,44 @@ impl StatusRuntime {
         if let Some(graph) = cached {
             return Ok(graph);
         }
-        let graph = graph_status(store, &key)?;
+        let graph = graph_status(store, &key, &self.branch_stats)?;
         self.graphs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(entry.repo_id.clone(), (key, graph.clone()));
         Ok(graph)
+    }
+
+    fn telemetry_status<F>(&self, data_dir: &Path, now_ms: u64, allowed: F) -> TelemetryStatus
+    where
+        F: Fn(&str) -> bool,
+    {
+        let path = telemetry::log_path(data_dir);
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let primary_stamp = file_stamp(&path);
+        let rotated_stamp = file_stamp(Path::new(&rotated));
+
+        let mut cache_guard = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let needs_reload = cache_guard.as_ref().is_none_or(|cache| {
+            cache.path != path || cache.primary != primary_stamp || cache.rotated != rotated_stamp
+        });
+        if needs_reload {
+            let events = telemetry::read_events(&path).unwrap_or_default();
+            *cache_guard = Some(TelemetryCache {
+                path,
+                primary: primary_stamp,
+                rotated: rotated_stamp,
+                events,
+            });
+        }
+        let events = cache_guard
+            .as_ref()
+            .map_or(&[][..], |cache| cache.events.as_slice());
+        summarize_telemetry(events, now_ms, &allowed)
     }
 }
 
@@ -112,6 +315,7 @@ struct GraphKey {
     db_path: PathBuf,
     target: Option<String>,
     tracking: Option<String>,
+    refs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +325,10 @@ struct GraphStatus {
     last_commit: Option<CommitStatus>,
     ahead: Option<usize>,
     behind: Option<usize>,
+    branches: Vec<BranchStatus>,
+    recent_commits: Vec<RecentCommitStatus>,
+    merges_count: usize,
+    recent_agents: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -131,9 +339,104 @@ struct CommitStatus {
     message: Option<String>,
 }
 
-fn graph_status(store: &SqliteStore, key: &GraphKey) -> Result<GraphStatus, StoreError> {
+#[derive(Clone, Serialize)]
+struct TelemetryToolStatus {
+    tool: String,
+    calls: usize,
+    failures: usize,
+    p50_ms: u64,
+    p95_ms: u64,
+    avg_response_bytes: f64,
+    response_bytes: usize,
+    estimated_tokens: usize,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct TelemetryStatus {
+    calls: usize,
+    ok: usize,
+    failed: usize,
+    truncated: usize,
+    commits: usize,
+    calls_per_commit: f64,
+    response_bytes: usize,
+    avg_response_bytes: f64,
+    estimated_tokens: usize,
+    p50_ms: u64,
+    p95_ms: u64,
+    avg_ms: f64,
+    recent_calls_per_min: usize,
+    recent_tokens: usize,
+    tools: Vec<TelemetryToolStatus>,
+}
+
+#[derive(Clone, Serialize)]
+struct RecentCommitStatus {
+    commit_id: String,
+    parents: Vec<String>,
+    agent_id: String,
+    message: Option<String>,
+    timestamp_ms: Option<u64>,
+    changed_symbols: usize,
+    is_merge: bool,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct BranchStatus {
+    name: String,
+    commit_id: String,
+    is_default: bool,
+    is_tracking: bool,
+    symbols_added: usize,
+    symbols_modified: usize,
+    symbols_removed: usize,
+    commits_ahead: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_commit_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_message: Option<String>,
+}
+
+fn graph_status(
+    store: &SqliteStore,
+    key: &GraphKey,
+    branch_stats: &crate::branch_stats::BranchStatsCache,
+) -> Result<GraphStatus, StoreError> {
+    let mut branches = collect_branches(&key.refs);
+    for branch in &mut branches {
+        let stats = branch_stats.get_or_compute(store, &branch.commit_id, key.target.as_deref());
+        branch.symbols_added = stats.symbols_added;
+        branch.symbols_modified = stats.symbols_modified;
+        branch.symbols_removed = stats.symbols_removed;
+        branch.commits_ahead = stats.commits_ahead;
+        branch.last_commit_ms = stats.last_commit_ms;
+        branch.last_agent_id = stats.last_agent_id;
+        branch.last_message = stats.last_message;
+    }
+    let mut recent_commits = collect_recent_commits(store, &key.refs);
+    let merges_count = recent_commits
+        .iter()
+        .filter(|commit| commit.is_merge)
+        .count();
+    let mut seen_agents = BTreeSet::new();
+    let recent_agents: Vec<String> = recent_commits
+        .iter()
+        .filter(|commit| !commit.agent_id.is_empty())
+        .filter(|commit| seen_agents.insert(commit.agent_id.clone()))
+        .map(|commit| commit.agent_id.clone())
+        .collect();
+    // Counted above from the true recent window; the anchor only keeps `main` drawable.
+    append_trunk_anchor(store, &key.refs, &mut recent_commits);
     let Some(target) = key.target.as_deref() else {
-        return Ok(GraphStatus::default());
+        return Ok(GraphStatus {
+            branches,
+            recent_commits,
+            merges_count,
+            recent_agents,
+            ..GraphStatus::default()
+        });
     };
     let commit = store.get_commit(target)?;
     let mut graph = GraphStatus {
@@ -145,6 +448,10 @@ fn graph_status(store: &SqliteStore, key: &GraphKey) -> Result<GraphStatus, Stor
             agent_id: commit.agent_id,
             message: commit.message,
         }),
+        branches,
+        recent_commits,
+        merges_count,
+        recent_agents,
         ..GraphStatus::default()
     };
     if let Some(tracking) = key.tracking.as_deref() {
@@ -159,6 +466,225 @@ fn graph_status(store: &SqliteStore, key: &GraphKey) -> Result<GraphStatus, Stor
         }
     }
     Ok(graph)
+}
+
+fn collect_recent_commits(
+    store: &SqliteStore,
+    refs: &BTreeMap<String, String>,
+) -> Vec<RecentCommitStatus> {
+    let mut visited = BTreeSet::<String>::new();
+    let mut frontier = BTreeSet::<(u64, u64, String)>::new();
+    let mut loaded = BTreeMap::<String, Commit>::new();
+    for commit_id in refs.values() {
+        if visited.insert(commit_id.clone())
+            && let Ok(commit) = store.get_commit(commit_id)
+        {
+            frontier.insert((
+                commit.seq,
+                commit.timestamp_ms.unwrap_or(0),
+                commit.commit_id.clone(),
+            ));
+            loaded.insert(commit.commit_id.clone(), commit);
+        }
+    }
+    let mut recent = Vec::with_capacity(MAX_RECENT_COMMITS);
+    while recent.len() < MAX_RECENT_COMMITS {
+        let Some((_, _, commit_id)) = frontier.pop_last() else {
+            break;
+        };
+        let Some(commit) = loaded.remove(&commit_id) else {
+            continue;
+        };
+        for parent_id in &commit.parents {
+            if visited.insert(parent_id.clone())
+                && let Ok(parent) = store.get_commit(parent_id)
+            {
+                frontier.insert((
+                    parent.seq,
+                    parent.timestamp_ms.unwrap_or(0),
+                    parent.commit_id.clone(),
+                ));
+                loaded.insert(parent.commit_id.clone(), parent);
+            }
+        }
+        recent.push(recent_commit_status(commit));
+    }
+    recent
+}
+
+#[cfg(test)]
+#[test]
+fn recent_commits_use_sequence_before_timestamp() -> Result<(), Box<dyn std::error::Error>> {
+    let mut store = SqliteStore::open_in_memory(16)?;
+    let snapshot = store.put_snapshot(sace_model::Snapshot::from_maps(
+        BTreeMap::new(),
+        BTreeMap::new(),
+    ))?;
+    let local = Commit::new(Vec::new(), snapshot.clone(), "local", 0, BTreeSet::new())
+        .with_meta(None, Some(1_000));
+    let local_id = store.put_commit(local)?;
+    let upstream = Commit::new(
+        vec![local_id.clone()],
+        snapshot,
+        "git-sync",
+        1,
+        BTreeSet::new(),
+    );
+    let upstream_id = store.put_commit(upstream)?;
+    let refs = BTreeMap::from([
+        (TARGET_REF.to_owned(), local_id),
+        (TRACKING_REF.to_owned(), upstream_id.clone()),
+    ]);
+
+    let commits = collect_recent_commits(&store, &refs);
+    assert_eq!(
+        commits.first().map(|commit| commit.commit_id.as_str()),
+        Some(upstream_id.as_str())
+    );
+    Ok(())
+}
+
+fn recent_commit_status(commit: Commit) -> RecentCommitStatus {
+    RecentCommitStatus {
+        is_merge: commit.parents.len() > 1,
+        commit_id: commit.commit_id,
+        parents: commit.parents,
+        agent_id: commit.agent_id,
+        message: commit.message,
+        timestamp_ms: commit.timestamp_ms,
+        changed_symbols: commit.written_symbols.len(),
+    }
+}
+
+/// Keep `main` drawable as the graph's trunk: when its tip is older than the recent window,
+/// append that tip so feature branches forked off `main` can be anchored to it.
+fn append_trunk_anchor(
+    store: &SqliteStore,
+    refs: &BTreeMap<String, String>,
+    recent: &mut Vec<RecentCommitStatus>,
+) {
+    if let Some(tip) = refs.get(TARGET_REF)
+        && !recent.iter().any(|commit| &commit.commit_id == tip)
+        && let Ok(commit) = store.get_commit(tip)
+    {
+        recent.push(recent_commit_status(commit));
+    }
+}
+
+fn collect_branches(refs: &BTreeMap<String, String>) -> Vec<BranchStatus> {
+    let mut branches: Vec<BranchStatus> = refs
+        .iter()
+        .map(|(name, commit_id)| BranchStatus {
+            is_default: name == TARGET_REF,
+            is_tracking: name == TRACKING_REF,
+            name: name.clone(),
+            commit_id: commit_id.clone(),
+            ..BranchStatus::default()
+        })
+        .collect();
+    branches.sort_by(|left, right| {
+        let rank = |branch: &BranchStatus| {
+            if branch.is_default {
+                0_u8
+            } else if branch.is_tracking {
+                1_u8
+            } else {
+                2_u8
+            }
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    branches
+}
+
+fn summarize_telemetry(
+    events: &[MetricEvent],
+    now_ms: u64,
+    allowed: &dyn Fn(&str) -> bool,
+) -> TelemetryStatus {
+    let scoped: Vec<MetricEvent>;
+    let matching: &[MetricEvent] = if events.iter().all(|event| allowed(&event.repo)) {
+        events
+    } else {
+        scoped = events
+            .iter()
+            .filter(|event| allowed(&event.repo))
+            .cloned()
+            .collect();
+        &scoped
+    };
+    let report = telemetry::summarize(matching, StatsFilter::default());
+    let cutoff_1m = now_ms.saturating_sub(RECENT_VELOCITY_WINDOW_MS);
+    let cutoff_5m = now_ms.saturating_sub(RECENT_TOKEN_WINDOW_MS);
+    let mut recent_calls_per_min = 0usize;
+    let mut recent_bytes_5m = 0usize;
+    let mut tool_bytes = BTreeMap::<&str, usize>::new();
+    for event in matching {
+        if event.ts_ms >= cutoff_1m {
+            recent_calls_per_min = recent_calls_per_min.saturating_add(1);
+        }
+        if event.ts_ms >= cutoff_5m {
+            recent_bytes_5m = recent_bytes_5m.saturating_add(event.response_bytes);
+        }
+        let entry = tool_bytes.entry(event.tool.as_str()).or_default();
+        *entry = entry.saturating_add(event.response_bytes);
+    }
+    let mut tools: Vec<TelemetryToolStatus> = report
+        .tools
+        .into_iter()
+        .map(|(tool, stats)| {
+            let response_bytes = tool_bytes.get(tool.as_str()).copied().unwrap_or(0);
+            TelemetryToolStatus {
+                tool,
+                calls: stats.calls,
+                failures: stats.failures,
+                p50_ms: stats.p50_ms,
+                p95_ms: stats.p95_ms,
+                avg_response_bytes: stats.avg_response_bytes,
+                response_bytes,
+                estimated_tokens: response_bytes / 4,
+            }
+        })
+        .collect();
+    tools.sort_by(|left, right| {
+        right
+            .calls
+            .cmp(&left.calls)
+            .then_with(|| right.response_bytes.cmp(&left.response_bytes))
+            .then_with(|| left.tool.cmp(&right.tool))
+    });
+    tools.truncate(MAX_TELEMETRY_TOOLS);
+    TelemetryStatus {
+        calls: report.total_calls,
+        ok: report.ok_calls,
+        failed: report.failed_calls,
+        truncated: report.truncated_calls,
+        commits: report.total_commits,
+        calls_per_commit: report.calls_per_commit,
+        response_bytes: report.total_response_bytes,
+        avg_response_bytes: report.avg_response_bytes,
+        estimated_tokens: report.total_response_bytes / 4,
+        p50_ms: report.overall_p50_ms,
+        p95_ms: report.overall_p95_ms,
+        avg_ms: avg_ms(report.total_duration_ms, report.total_calls),
+        recent_calls_per_min,
+        recent_tokens: recent_bytes_5m / 4,
+        tools,
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "telemetry average latency is approximate display observability"
+)]
+fn avg_ms(total_duration_ms: u64, total_calls: usize) -> f64 {
+    if total_calls == 0 {
+        0.0
+    } else {
+        total_duration_ms as f64 / total_calls as f64
+    }
 }
 
 fn sync_state(
@@ -193,30 +719,66 @@ fn repo_status(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
     };
-    let (db_health, graph, leases, git_sync) = match SqliteStore::open_status_reader(&entry.db_path)
-    {
-        Ok(store) => {
-            let graph = state.status.repo_graph(entry, &store);
-            let leases = store.status_live_leases(now_ms).ok();
-            let git_sync = graph.as_ref().map_or_else(
-                |_| json!({"state": "unavailable"}),
-                |graph| git_sync_status(state, entry, &store, graph),
-            );
-            let health = if graph.is_ok() && leases.is_some() {
-                "healthy"
-            } else {
-                "unavailable"
-            };
-            (health, graph.ok(), leases, git_sync)
-        }
-        Err(_) if db_missing => (
-            "uninitialized",
-            None,
-            Some(0),
-            json!({"state": "untracked"}),
-        ),
-        Err(_) => ("unavailable", None, None, json!({"state": "unavailable"})),
-    };
+    let (db_health, graph, leases, lease_agents, git_sync) =
+        match SqliteStore::open_status_reader(&entry.db_path) {
+            Ok(store) => {
+                let graph = state.status.repo_graph(entry, &store);
+                let leases = store.status_live_leases(now_ms).ok();
+                let lease_agents = store
+                    .list_active_txs(None)
+                    .ok()
+                    .map(|rows| {
+                        let mut seen = BTreeSet::new();
+                        rows.into_iter()
+                            .filter(|row| {
+                                row.lease_expires_at_ms > now_ms && !row.agent_id.is_empty()
+                            })
+                            .map(|row| {
+                                StatusRuntime::lease_display_agent(&row.agent_id, &row.staged_json)
+                            })
+                            .filter(|agent| seen.insert(agent.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let git_sync = graph.as_ref().map_or_else(
+                    |_| json!({"state": "unavailable"}),
+                    |graph| git_sync_status(state, entry, &store, graph),
+                );
+                let health = if graph.is_ok() && leases.is_some() {
+                    "healthy"
+                } else {
+                    "unavailable"
+                };
+                (health, graph.ok(), leases, lease_agents, git_sync)
+            }
+            Err(_) if db_missing => (
+                "uninitialized",
+                None,
+                Some(0),
+                Vec::new(),
+                json!({"state": "untracked"}),
+            ),
+            Err(_) => (
+                "unavailable",
+                None,
+                None,
+                Vec::new(),
+                json!({"state": "unavailable"}),
+            ),
+        };
+    let recent_agents = graph
+        .as_ref()
+        .map_or(&[][..], |value| value.recent_agents.as_slice());
+    let active_agents = merge_active_agents(&lease_agents, recent_agents);
+    let agent_hosts: BTreeMap<&str, String> = active_agents
+        .iter()
+        .filter_map(|agent| {
+            state
+                .status
+                .client_machine(agent, &entry.repo_id)
+                .map(|machine| (agent.as_str(), machine))
+        })
+        .collect();
     json!({
         "repo_id": entry.repo_id,
         "db_health": db_health,
@@ -228,7 +790,24 @@ fn repo_status(
         "active_leases": leases,
         "adapters": adapter_status(state, entry, live_adapters),
         "git_sync": git_sync,
+        "branches": graph.as_ref().map_or(&[][..], |value| value.branches.as_slice()),
+        "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
+        "merges_count": graph.as_ref().map_or(0, |value| value.merges_count),
+        "active_agents": active_agents,
+        "lease_agents": lease_agents,
+        "agent_hosts": agent_hosts,
     })
+}
+
+fn merge_active_agents(lease_agents: &[String], recent_agents: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut active = Vec::new();
+    for agent in lease_agents.iter().chain(recent_agents.iter()) {
+        if !agent.is_empty() && seen.insert(agent.as_str()) {
+            active.push(agent.clone());
+        }
+    }
+    active
 }
 
 fn adapter_status(
@@ -251,6 +830,21 @@ fn adapter_status(
         .into_iter()
         .map(|(language, health)| json!({ "language": language, "health": health }))
         .collect()
+}
+
+#[derive(Serialize)]
+struct GitSyncStatus<'a> {
+    state: &'static str,
+    tracking_ref: &'static str,
+    last_synced_git_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_synced_at_ms: Option<u64>,
+    auto_sync_interval_seconds: Option<u64>,
+    auto_sync_last_attempt_ms: Option<u64>,
+    auto_sync_outcome: Option<&'a str>,
+    ahead: Option<usize>,
+    behind: Option<usize>,
+    conflicts: Option<usize>,
 }
 
 fn git_sync_status(
@@ -278,16 +872,28 @@ fn git_sync_status(
         .and_then(|tracking| state.status.conflict_count(&entry.repo_id, &tracking))
         .or(background_conflicts)
         .filter(|_| graph.behind.is_some_and(|behind| behind > 0));
-    json!({
-        "state": sync_state(graph.ahead, graph.behind, conflicts),
-        "tracking_ref": TRACKING_REF,
-        "last_synced_git_sha": git_sha,
-        "auto_sync_interval_seconds": auto_sync.as_ref().and_then(|status| status["interval_secs"].as_u64()),
-        "auto_sync_last_attempt_ms": auto_sync.as_ref().and_then(|status| status["last"]["last_attempt_ms"].as_u64()),
-        "auto_sync_outcome": auto_sync.as_ref().and_then(|status| status["last"]["outcome"].as_str()),
-        "ahead": graph.ahead,
-        "behind": graph.behind,
-        "conflicts": conflicts,
+    let auto_sync_last_attempt_ms = auto_sync
+        .as_ref()
+        .and_then(|status| status["last"]["last_attempt_ms"].as_u64());
+    let last_synced_at_ms = state
+        .status
+        .last_pull_ms(&entry.repo_id)
+        .or(auto_sync_last_attempt_ms);
+    json!(GitSyncStatus {
+        state: sync_state(graph.ahead, graph.behind, conflicts),
+        tracking_ref: TRACKING_REF,
+        last_synced_git_sha: git_sha,
+        last_synced_at_ms,
+        auto_sync_interval_seconds: auto_sync
+            .as_ref()
+            .and_then(|status| status["interval_secs"].as_u64()),
+        auto_sync_last_attempt_ms,
+        auto_sync_outcome: auto_sync
+            .as_ref()
+            .and_then(|status| status["last"]["outcome"].as_str()),
+        ahead: graph.ahead,
+        behind: graph.behind,
+        conflicts,
     })
 }
 
@@ -299,6 +905,9 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
     let entries = state.registry.list();
     state.status.retain_registered(&entries);
     let allowed = |id: &str| claims.is_none_or(|agent| agent.can_access(id, Role::Read));
+    let telemetry = state
+        .status
+        .telemetry_status(&state.config.data_dir, now_ms, allowed);
     let mut adapters = BTreeMap::new();
     let mut queue_depth = 0;
     let mut active_workers = 0;
@@ -318,6 +927,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
         .filter(|entry| allowed(&entry.repo_id))
         .map(|entry| repo_status(state, entry, adapters.remove(&entry.repo_id), now_ms))
         .collect();
+    let recent_clients = state.status.recent_clients(allowed);
     let leases: u64 = repos
         .iter()
         .filter_map(|repo| repo["active_leases"].as_u64())
@@ -362,6 +972,8 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
             "latency_count": metrics.commit_duration_ms.count(),
             "latency_sum_ms": metrics.commit_duration_ms.sum_ms(),
         },
+        "telemetry": telemetry,
+        "recent_clients": recent_clients,
         "repos": repos,
     })
 }
@@ -400,544 +1012,282 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/status", get(status))
+        .route("/favicon.svg", get(favicon))
         .route("/", get(dashboard))
         .route("/ui", get(dashboard))
 }
 
-// If the script changes, update its SHA-256 in dashboard's content security policy.
-const DASHBOARD_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SACE status</title>
-<style>
-:root {
-  color-scheme: light dark;
-  --bg: #f3f5fa; --surface: #fff; --fg: #19223a; --muted: #52617b;
-  --line: #dce2ed; --accent: #3657ca; --good: #137849; --warn: #8b4b0a; --bad: #ad253d;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101524; --surface: #181f31; --fg: #ebeffa; --muted: #a3b0ca;
-    --line: #303b53; --accent: #9aaeff; --good: #69d9a0; --warn: #ffbd76; --bad: #ff9aad;
-  }
-}
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-body {
-  margin: 0; background: var(--bg); color: var(--fg);
-  font: 0.94rem/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums;
-}
-main { max-width: 80rem; margin: auto; padding: clamp(1rem, 4vw, 3.5rem); }
-header, .section-head, .repo-top, .toolbar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem;
-}
-header, .section-head, .repo-top { justify-content: space-between; }
-header { padding-bottom: 1.5rem; border-bottom: 1px solid var(--line); }
-h1, h2, h3, p { margin: 0; }
-h1 { font-size: clamp(1.9rem, 4vw, 3rem); letter-spacing: -.055em; line-height: 1.1; }
-h2 { font-size: 1.3rem; letter-spacing: -.025em; }
-h3 { font-size: 1rem; overflow-wrap: anywhere; }
-section { margin-top: 1.7rem; }
-.section-head { margin-bottom: .7rem; }
-.muted, small { color: var(--muted); }
-.grid { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
-.repos { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); }
-.panel {
-  min-width: 0; padding: 1rem 1.15rem; background: var(--surface);
-  border: 1px solid var(--line); border-radius: .85rem;
-}
-.metric { display: block; font-size: 1.65rem; font-weight: 650; line-height: 1.35; letter-spacing: -.04em; }
-.pill {
-  display: inline-flex; align-items: center; gap: .35rem; color: var(--muted);
-  border: 1px solid var(--line); border-radius: 2rem; padding: .12rem .52rem;
-  font-size: .79rem; font-weight: 600;
-}
-.pill::before { content: ""; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
-.pill[data-tone="good"] { color: var(--good); }
-.pill[data-tone="warn"] { color: var(--warn); }
-.pill[data-tone="bad"] { color: var(--bad); }
-button, input, select {
-  font: inherit; background: var(--surface); color: var(--fg); border: 1px solid var(--line);
-  border-radius: .45rem; padding: .38rem .6rem; min-width: 0; max-width: 100%;
-}
-button { cursor: pointer; font-weight: 600; color: var(--accent); }
-button:hover { border-color: var(--accent); }
-input { width: min(25rem, 100%); }
-form { margin: 1rem 0; }
-progress { width: 100%; height: .65rem; margin: .35rem 0; accent-color: var(--accent); }
-.lanes, .adapters { display: flex; flex-wrap: wrap; gap: .45rem .75rem; }
-.lanes { margin-top: .8rem; }
-dl { display: grid; grid-template-columns: auto 1fr; gap: .15rem .75rem; margin: .8rem 0; }
-dt { color: var(--muted); }
-dd { margin: 0; overflow-wrap: anywhere; }
-code { font: .86em ui-monospace, monospace; }
-ol { list-style: none; margin: 0; padding: 0; }
-li + li { border-top: 1px solid var(--line); }
-li { padding: .55rem 0; overflow-wrap: anywhere; }
-.commit-diff > summary { cursor: pointer; color: var(--accent); font-weight: 600; }
-.diff-drawer { min-width: 0; padding: .55rem .75rem; margin: .5rem 0; border-left: 2px solid var(--line); }
-.diff-group + .diff-group { margin-top: .65rem; }
-.diff-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
-.diff-code {
-  max-width: 100%; overflow: auto; padding: .5rem 0; margin: .35rem 0 0;
-  border: 1px solid var(--line); border-radius: .4rem; font: .81rem/1.5 ui-monospace, monospace;
-}
-.diff-code > span { display: block; min-width: max-content; padding: 0 .65rem; }
-.diff-add { color: var(--good); background: color-mix(in srgb, var(--good) 9%, var(--surface)); }
-.diff-delete { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, var(--surface)); }
-.diff-hunk { color: var(--accent); }
-.diff-meta { color: var(--muted); }
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <h1>SACE status</h1>
-    <div class="toolbar">
-      <span id="heartbeat" class="pill" role="status">Connecting</span>
-      <button id="token-button" type="button">Use a token</button>
-    </div>
-  </header>
-  <form id="auth" class="panel" hidden>
-    <label for="token">Bearer token</label>
-    <div class="toolbar">
-      <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-      <button type="submit">Connect</button>
-      <button id="clear-token" type="button" hidden>Clear token</button>
-    </div>
-    <small id="auth-message" role="status">The token is stored for this tab.</small>
-  </form>
-  <div id="details" hidden>
-    <section aria-labelledby="load-heading">
-      <div class="section-head"><h2 id="load-heading">Server load</h2><small id="uptime"></small></div>
-      <div class="grid">
-        <div class="panel"><h3>Process CPU</h3><span id="cpu" class="metric">—</span><small>100% per logical core</small></div>
-        <div class="panel"><h3>Process RAM</h3><span id="ram" class="metric">—</span><small>Resident memory</small></div>
-        <div class="panel"><h3>Compiler</h3><span id="workers" class="metric">—</span><small id="queue"></small></div>
-        <div class="panel"><h3>Transactions</h3><span id="transactions" class="metric">—</span><small id="leases"></small></div>
-        <div class="panel"><h3>Commits / min</h3><span id="throughput" class="metric">—</span><small id="latency">Recent latency —</small></div>
-      </div>
-    </section>
-    <section class="panel" aria-labelledby="budget-heading">
-      <div class="section-head"><h2 id="budget-heading">Memory budget</h2><span id="pressure" class="pill"></span></div>
-      <p id="budget"></p>
-      <progress id="budget-bar" aria-label="Reserved memory versus effective budget"></progress>
-      <div class="lanes" id="lanes"></div>
-    </section>
-    <section aria-labelledby="repos-heading">
-      <div class="section-head"><h2 id="repos-heading">Repositories</h2><small id="repo-count"></small></div>
-      <div id="repos" class="grid repos"></div>
-    </section>
-    <section class="panel" aria-labelledby="activity-heading">
-      <div class="section-head">
-        <h2 id="activity-heading">Live activity</h2>
-        <div class="toolbar">
-          <label for="activity-repo">Repository</label>
-          <select id="activity-repo"></select>
-        </div>
-      </div>
-      <p id="activity-status" class="muted" role="status"></p>
-      <ol id="activity"></ol>
-    </section>
-  </div>
-</main>
-<script>
-"use strict";
-const find = id => document.getElementById(id);
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-const formatted = value => value == null ? "—" : number.format(value);
-const shortId = value => value ? value.slice(0, 12) : "—";
-const sessionKey = "sace.status.bearer";
-const activityRepo = find("activity-repo");
-let token = "";
-try { token = sessionStorage.getItem(sessionKey) || ""; } catch {}
-let pollTimer;
-let pollController;
-let streamController;
-let streamedRepo;
-let previous;
-let lastEventId;
-
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-
-function setText(id, text) { find(id).textContent = text; }
-
-function bytes(value) {
-  if (value == null) return "—";
-  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index++;
-  }
-  return formatted(value) + " " + units[index];
-}
-
-function badge(id, label, tone) {
-  const node = find(id);
-  node.textContent = label;
-  node.dataset.tone = tone;
-}
-
-function pill(label, tone) {
-  const node = element("span", label, "pill");
-  node.dataset.tone = tone;
-  return node;
-}
-
-function fields(list, pairs) {
-  for (const [name, value] of pairs) list.append(element("dt", name), element("dd", value));
-}
-
-function repoCard(repo) {
-  const card = element("article", "", "panel");
-  const top = element("div", "", "repo-top");
-  const health = repo.db_health;
-  top.append(element("h3", repo.repo_id), pill(
-    health === "healthy" ? "DB healthy" : "DB " + health,
-    health === "healthy" ? "good" : health === "unavailable" ? "bad" : ""
-  ));
-  const sync = repo.git_sync;
-  const counts = element("dl", "");
-  fields(counts, [
-    ["Symbols", formatted(repo.symbol_count)],
-    ["Containers", formatted(repo.container_count)],
-    ["SQLite / WAL", bytes(repo.db_bytes) + " / " + bytes(repo.wal_bytes)],
-    ["Last commit", shortId(repo.last_commit?.commit_id)],
-    ["Git cursor", shortId(sync.last_synced_git_sha)],
-    ["Ahead / behind", formatted(sync.ahead) + " / " + formatted(sync.behind)]
-  ]);
-  const adapters = element("div", "", "adapters");
-  for (const adapter of repo.adapters) {
-    adapters.append(pill(adapter.language + " · " + adapter.health,
-      adapter.health === "healthy" ? "good" : adapter.health === "respawning" ? "warn" : ""));
-  }
-  const gitLabel = sync.state === "conflict"
-    ? "Git · " + formatted(sync.conflicts) + " conflicts"
-    : "Git · " + sync.state.replaceAll("_", " ");
-  const gitTone = sync.state === "conflict" ? "bad"
-    : ["ahead", "behind", "diverged"].includes(sync.state) ? "warn"
-    : sync.state === "up_to_date" ? "good" : "";
-  card.append(top, counts, pill(gitLabel, gitTone));
-  if (adapters.childElementCount) {
-    const adapterDetails = element("dl", "");
-    const label = element("dt", "Adapters");
-    const value = element("dd", "");
-    value.append(adapters);
-    adapterDetails.append(label, value);
-    card.append(adapterDetails);
-  }
-  return card;
-}
-
-function render(status) {
-  const elapsed = previous && status.sampled_at_ms - previous.sampled_at_ms;
-  const currentCpu = status.process.cpu_micros_total;
-  const previousCpu = previous?.process.cpu_micros_total;
-  const cpu = elapsed > 0 && currentCpu != null && previousCpu != null && currentCpu >= previousCpu
-    ? (currentCpu - previousCpu) / (elapsed * 10) : null;
-  const commits = previous && status.commits.total - previous.commits.total;
-  const latencyCount = previous && status.commits.latency_count - previous.commits.latency_count;
-  const latencySum = previous && status.commits.latency_sum_ms - previous.commits.latency_sum_ms;
-  previous = status;
-  const healthy = status.health === "healthy";
-  badge("heartbeat", healthy ? "Healthy" : "Degraded", healthy ? "good" : "warn");
-  const minutes = Math.floor(status.uptime_seconds / 60);
-  setText("uptime", "Uptime " + Math.floor(minutes / 60) + "h " + minutes % 60 + "m");
-  setText("cpu", cpu == null ? "—" : formatted(cpu) + "%");
-  setText("ram", bytes(status.process.rss_bytes));
-  setText("workers", formatted(status.compiler.active_workers) + " / " + formatted(status.compiler.worker_capacity));
-  setText("queue", formatted(status.compiler.queue_depth) + " waiting");
-  setText("transactions", formatted(status.transactions.active));
-  setText("leases", formatted(status.transactions.leases) + " live leases" + (status.transactions.complete ? "" : " · partial"));
-  setText("throughput", formatted(elapsed > 0 && commits >= 0 ? commits * 60000 / elapsed : null));
-  setText("latency", "Recent avg " + (latencyCount > 0 && latencySum >= 0 ? formatted(latencySum / latencyCount) + " ms" : "—"));
-
-  const memory = status.memory_budget;
-  badge("pressure", memory.pressure, { green: "good", yellow: "warn", red: "bad" }[memory.pressure]);
-  setText("budget", formatted(memory.used_mib) + " / " + formatted(memory.effective_mib) +
-    " MiB reserved · " + formatted(memory.limit_mib) + " MiB limit");
-  find("budget-bar").max = Math.max(1, memory.effective_mib);
-  find("budget-bar").value = memory.used_mib;
-  find("lanes").replaceChildren(...memory.lanes.map(lane => element("small",
-    lane.name.replaceAll("_", " ") + " · " + formatted(lane.admitted) + " admitted · " +
-    formatted(lane.rejected) + " rejected")));
-  setText("repo-count", formatted(status.repos.length) + " registered");
-  find("repos").replaceChildren(...status.repos.map(repoCard));
-  find("details").hidden = false;
-
-  const ids = status.repos.map(repo => repo.repo_id);
-  const current = activityRepo.value;
-  if (Array.from(activityRepo.options).map(option => option.value).join(",") !== ids.join(",")) {
-    activityRepo.replaceChildren(...ids.map(id => new Option(id, id)));
-    if (ids.includes(current)) activityRepo.value = current;
-  }
-  activityRepo.disabled = ids.length === 0;
-  connectActivity();
-}
-
-function headers() {
-  return token ? { Authorization: "Bearer " + token } : {};
-}
-
-function diffGroup(entry) {
-  const group = element("div", "", "diff-group");
-  const heading = element("div", "", "diff-heading");
-  heading.append(element("strong", entry.name || "Imports"), element("code", entry.path || "—", "muted"));
-  if (entry.contract_changed) {
-    const badge = element("span", "[CONTRACT CHANGED]", "pill");
-    badge.dataset.tone = "warn";
-    heading.append(badge);
-  }
-  group.append(heading);
-  if (!entry.diff) return group;
-  const code = element("pre", "", "diff-code");
-  const lines = entry.diff.replace(/\n$/, "").split("\n");
-  for (const [index, line] of lines.entries()) {
-    let style;
-    if (index < 2 || line.startsWith("\\")) style = "diff-meta";
-    else if (line.startsWith("@@")) style = "diff-hunk";
-    else if (line.startsWith("+")) style = "diff-add";
-    else if (line.startsWith("-")) style = "diff-delete";
-    code.append(element("span", line, style));
-  }
-  group.append(code);
-  return group;
-}
-
-async function loadDiff(repo, commit, drawer) {
-  drawer.textContent = "Loading commit diff…";
-  try {
-    const url = "/v1/repos/" + encodeURIComponent(repo) + "/diff?commit=" + encodeURIComponent(commit);
-    const response = await fetch(url, { headers: headers(), cache: "no-store", redirect: "error" });
-    if (!response.ok) throw new Error("Diff unavailable");
-    const { result } = await response.json();
-    drawer.replaceChildren();
-    for (const entry of [...result.symbols, ...result.imports]) drawer.append(diffGroup(entry));
-    if (result.truncated) {
-      drawer.append(element("p", "Diff truncated. Filter by path in the CLI to see more.", "muted"));
-    } else if (!drawer.childElementCount) {
-      drawer.textContent = "No symbol or import changes.";
-    }
-    return true;
-  } catch {
-    drawer.textContent = "Could not load the diff. Close and reopen to retry.";
-    return false;
-  }
-}
-
-function addActivity(text, repo, commit) {
-  const list = find("activity");
-  const row = element("li", "");
-  if (commit) {
-    const details = element("details", "", "commit-diff");
-    const drawer = element("div", "", "diff-drawer");
-    drawer.setAttribute("aria-live", "polite");
-    details.append(element("summary", text), drawer);
-    let loading = false;
-    let loaded = false;
-    details.addEventListener("toggle", async () => {
-      if (!details.open || loading || loaded) return;
-      loading = true;
-      loaded = await loadDiff(repo, commit, drawer);
-      loading = false;
-    });
-    row.append(details);
-  } else {
-    row.textContent = text;
-  }
-  list.prepend(row);
-  if (list.childElementCount > 40) list.lastElementChild.remove();
-}
-
-async function readEvents(response, signal) {
-  let buffer = "";
-  let eventType = "";
-  let eventId = "";
-  let data = [];
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  try {
-    while (!signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done || signal.aborted) return;
-      buffer += value;
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop();
-      for (const line of lines) {
-        if (line === "") {
-          if (data.length) {
-            const event = JSON.parse(data.join("\n"));
-            if (eventType === "overflow") {
-              addActivity("Some earlier events are no longer available.");
-              lastEventId = undefined;
-            } else {
-              if (eventId) lastEventId = eventId;
-              const kind = eventType === "contract_stale" ? "Contract stale" : "Commit";
-              addActivity(kind + " · " + shortId(event.commit_id) + " · " +
-                event.agent_id + " · " + formatted(event.changed_symbols.length) + " symbols",
-                streamedRepo, eventType === "commit" ? event.commit_id : undefined);
-            }
-          }
-          eventType = "";
-          eventId = "";
-          data = [];
-        } else if (line.startsWith("event:")) {
-          eventType = line.slice(6).trimStart();
-        } else if (line.startsWith("id:")) {
-          eventId = line.slice(3).trimStart();
-        } else if (line.startsWith("data:")) {
-          data.push(line.slice(5).replace(/^ /, ""));
-        }
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-}
-
-async function stream(repo, controller) {
-  const signal = controller.signal;
-  try {
-    const requestHeaders = { ...headers(), Accept: "text/event-stream" };
-    if (lastEventId) requestHeaders["Last-Event-ID"] = lastEventId;
-    const response = await fetch("/v1/repos/" + encodeURIComponent(repo) + "/events", {
-      headers: requestHeaders, signal, cache: "no-store", redirect: "error"
-    });
-    if (signal.aborted) return;
-    if (!response.ok || !response.body) throw new Error("Stream unavailable");
-    setText("activity-status", "Listening for activity");
-    await readEvents(response, signal);
-  } catch {
-    // The next successful status poll reconnects with the last delivered event ID.
-  } finally {
-    if (streamController === controller) {
-      streamController = undefined;
-      setText("activity-status", "Reconnecting");
-    }
-  }
-}
-
-function stopActivity() {
-  streamController?.abort();
-  streamController = undefined;
-  streamedRepo = undefined;
-  lastEventId = undefined;
-  find("activity").replaceChildren();
-}
-
-function connectActivity() {
-  const repo = activityRepo.value;
-  if (repo !== streamedRepo) {
-    stopActivity();
-    streamedRepo = repo;
-  }
-  if (!token || !repo) {
-    setText("activity-status", repo ? "Use a Bearer token to stream events." : "No repositories to stream.");
-    return;
-  }
-  if (streamController) return;
-  setText("activity-status", "Connecting to events");
-  streamController = new AbortController();
-  void stream(repo, streamController);
-}
-
-async function poll() {
-  const controller = new AbortController();
-  pollController = controller;
-  const timeout = setTimeout(() => controller.abort(), 10000);
-  try {
-    const response = await fetch("/v1/status", {
-      headers: headers(), signal: controller.signal, cache: "no-store", redirect: "error"
-    });
-    if (pollController !== controller) return;
-    if (response.status === 401) {
-      const message = token ? "That token could not be verified." : "Enter a Bearer token to view status.";
-      setToken("");
-      badge("heartbeat", "Token required", "warn");
-      find("auth").hidden = false;
-      setText("auth-message", message);
-      find("token").focus();
-      return;
-    }
-    if (!response.ok) throw new Error("Status unavailable");
-    const snapshot = await response.json();
-    if (pollController === controller) render(snapshot);
-  } catch {
-    if (pollController === controller) badge("heartbeat", "Status unavailable", "bad");
-  } finally {
-    clearTimeout(timeout);
-    if (pollController === controller) pollTimer = setTimeout(poll, 2000);
-  }
-}
-
-function setToken(value) {
-  token = value;
-  try {
-    if (value) sessionStorage.setItem(sessionKey, value);
-    else sessionStorage.removeItem(sessionKey);
-  } catch {}
-  clearTimeout(pollTimer);
-  pollController?.abort();
-  pollController = undefined;
-  stopActivity();
-  previous = undefined;
-  find("details").hidden = true;
-  find("clear-token").hidden = !value;
-  setText("token-button", value ? "Change token" : "Use a token");
-}
-
-activityRepo.addEventListener("change", connectActivity);
-find("token-button").addEventListener("click", () => {
-  find("auth").hidden = !find("auth").hidden;
-  if (!find("auth").hidden) find("token").focus();
-});
-find("auth").addEventListener("submit", event => {
-  event.preventDefault();
-  const input = find("token");
-  if (!input.value.trim()) return;
-  setToken(input.value.trim());
-  input.value = "";
-  find("auth").hidden = true;
-  setText("auth-message", "The token is stored for this tab.");
-  void poll();
-});
-find("clear-token").addEventListener("click", () => {
-  setToken("");
-  find("auth").hidden = true;
-  void poll();
-});
-find("clear-token").hidden = !token;
-setText("token-button", token ? "Change token" : "Use a token");
-void poll();
-</script>
-</body>
-</html>"#;
+const FAVICON_SVG: &str = include_str!("../../../assets/logo/sace-apollo-favicon-adaptive.svg");
 
 async fn dashboard() -> Response {
-    const CSP: &str = "default-src 'none'; connect-src 'self'; style-src 'unsafe-inline'; \
-        script-src 'sha256-6wAmVP3if2aIe6wzO7xOBU2oLCeE1CnpMA+2httaZHs='; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
     (
         [
-            (header::CONTENT_SECURITY_POLICY, CSP),
+            (header::CONTENT_SECURITY_POLICY, crate::ui_v3::csp_header()),
             (header::CACHE_CONTROL, "no-store"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
-        axum::response::Html(DASHBOARD_HTML),
+        axum::response::Html(crate::ui_v3::rendered_html()),
+    )
+        .into_response()
+}
+
+async fn favicon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        FAVICON_SVG,
     )
         .into_response()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_loopback_bind, sync_state};
+    use super::{
+        FAVICON_SVG, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches, collect_recent_commits,
+        is_loopback_bind, merge_active_agents, summarize_telemetry, sync_state,
+    };
+    use crate::telemetry::MetricEvent;
+    use crate::ui_v3::{csp_header, rendered_html, script_body};
+    use sace_engine::ObjectStore;
+    use sace_model::{Commit, Snapshot};
+    use sace_store_sqlite::SqliteStore;
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn base64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map_or(0, u32::from);
+            let b2 = chunk.get(2).copied().map_or(0, u32::from);
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+            out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+            if chunk.len() > 1 {
+                out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(char::from(TABLE[(triple & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn metric(
+        ts_ms: u64,
+        repo: &str,
+        tool: &str,
+        ok: bool,
+        duration_ms: u64,
+        response_bytes: usize,
+        truncated: bool,
+    ) -> MetricEvent {
+        MetricEvent {
+            ts_ms,
+            repo: repo.to_owned(),
+            session_id: "sess-1".to_owned(),
+            agent_id: "antigravity".to_owned(),
+            tool: tool.to_owned(),
+            ok,
+            duration_ms,
+            request_bytes: 120,
+            response_bytes,
+            truncated,
+            error_code: (!ok).then(|| "conflict".to_owned()),
+            branch: Some("main".to_owned()),
+            staged_symbols: None,
+            test_command: None,
+            test_passed: None,
+        }
+    }
+
+    #[test]
+    fn live_lease_labels_distinguish_workers_sharing_an_owner() {
+        assert_eq!(StatusRuntime::lease_display_agent("shared", &[]), "shared");
+        let mut labels = Vec::new();
+        for label in ["sol-01", "sol_02.dev", "shared", "../other", ""] {
+            let metadata = serde_json::to_vec(&serde_json::json!({
+                "kind": "mcp",
+                "display_sub_agent": label,
+            }))
+            .unwrap();
+            labels.push(StatusRuntime::lease_display_agent("shared", &metadata));
+        }
+        assert_eq!(
+            merge_active_agents(&labels, &[]),
+            ["shared/sol-01", "shared/sol_02.dev", "shared"]
+        );
+        assert!(!StatusRuntime::valid_sub_agent("shared", &"a".repeat(49)));
+    }
+
+    #[test]
+    fn dashboard_csp_matches_inline_script_sha256() {
+        let rendered = rendered_html();
+        assert_eq!(rendered.matches("<script>").count(), 1);
+        let (_, after_start) = rendered
+            .split_once("<script>")
+            .expect("rendered dashboard must contain <script>");
+        let (script, _) = after_start
+            .split_once("</script>")
+            .expect("rendered dashboard must close </script>");
+        assert_eq!(script, script_body());
+        let digest = Sha256::digest(script.as_bytes());
+        let expected = format!("script-src 'sha256-{}'", base64_std(&digest));
+        let csp = csp_header();
+        assert!(
+            csp.contains(&expected),
+            "CSP must contain {expected}, got: {csp}"
+        );
+        assert!(
+            csp.contains("img-src 'self'"),
+            "CSP must permit self-hosted /favicon.svg"
+        );
+    }
+
+    #[test]
+    fn dashboard_template_has_no_raw_hex_colors() {
+        let tokens = include_str!("../../../assets/design-tokens/tokens.css");
+        let (before, after) = rendered_html()
+            .split_once(tokens)
+            .expect("canonical tokens");
+        let template = [before, after].concat();
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        let mut found = Vec::new();
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                let hex_len = end - start;
+                let followed_by_word = end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'-');
+                if matches!(hex_len, 3 | 4 | 6 | 8) && !followed_by_word {
+                    found.push(&template[i..end]);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "Dashboard assets must use canonical --sace-* tokens instead of raw hex literals: {found:?}"
+        );
+    }
+
+    #[test]
+    fn dashboard_renders_canonical_tokens_favicon_and_hash_login() {
+        let rendered = rendered_html();
+        assert!(!rendered.contains("/* __SACE_TOKENS_CSS__ */"));
+        let (style, _) = rendered
+            .split_once("</style>")
+            .expect("dashboard must close </style>");
+        assert!(style.contains(".branches-drawer"));
+        assert!(rendered.contains("--sace-bg-canvas: #171B20"));
+        assert!(rendered.contains("--sace-fg-primary: #F4EBD9"));
+        assert!(rendered.contains("/favicon.svg"));
+        assert!(rendered.contains("URLSearchParams(window.location.hash.slice(1)).get(\"token\")"));
+        assert!(rendered.contains("window.history.replaceState"));
+        assert!(FAVICON_SVG.trim_start().starts_with("<svg"));
+        assert!(FAVICON_SVG.contains("#D86036"));
+    }
+
+    #[test]
+    fn recent_clients_track_machines_per_agent_and_repo_bounded_and_scoped() {
+        let runtime = StatusRuntime::new();
+        runtime.record_client(
+            "codex",
+            "alpha",
+            Some("mac-studio".into()),
+            Some("localhost".into()),
+            10,
+        );
+        runtime.record_client("codex", "alpha", None, Some("10.77.0.40".into()), 30);
+        runtime.record_client("claude", "beta", None, Some("10.77.0.41".into()), 20);
+        assert_eq!(
+            runtime.client_machine("codex", "alpha").as_deref(),
+            Some("mac-studio"),
+            "a declared host survives later calls without the header"
+        );
+        assert_eq!(
+            runtime.client_machine("claude", "beta").as_deref(),
+            Some("10.77.0.41"),
+            "the peer address is the fallback"
+        );
+        assert_eq!(runtime.client_machine("claude", "alpha"), None);
+        let all = runtime.recent_clients(|_| true);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].agent_id, "codex");
+        assert_eq!(all[0].calls, 2);
+        assert_eq!(all[0].last_seen_ms, 30);
+        assert_eq!(all[0].ip.as_deref(), Some("10.77.0.40"));
+        let scoped = runtime.recent_clients(|repo| repo == "beta");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].repo_id, "beta");
+        for i in 0..(MAX_RECENT_CLIENTS as u64 + 5) {
+            runtime.record_client(&format!("agent-{i}"), "alpha", None, None, 100 + i);
+        }
+        let bounded = runtime.recent_clients(|_| true);
+        assert_eq!(bounded.len(), MAX_RECENT_CLIENTS);
+        assert!(
+            bounded.iter().all(|c| c.agent_id != "claude"),
+            "oldest callers are evicted"
+        );
+    }
+
+    #[test]
+    fn dashboard_ships_two_tab_onboarding_machines_and_live_travelers() {
+        for needle in [
+            "id=\"add-tab-git\"",
+            "From Git / GitHub",
+            "Upload Local Folder",
+            "id=\"add-url\"",
+            "id=\"add-git-token\"",
+            "Every 30 seconds",
+            "Off (manual)",
+            "Converts this Git repo into a SACE database on the server.",
+            "Cloning from Git…",
+            "Importing into SACE symbol graph…",
+            "Connected machines &amp; agents",
+            "recent_clients",
+            "agent_hosts",
+            "getPointAtLength",
+            "requestAnimationFrame(frame)",
+            "r: 7.5",
+            "body.auth-locked .topbar",
+            "--lane-0: var(--sace-terracotta-600)",
+        ] {
+            assert!(
+                rendered_html().contains(needle),
+                "dashboard is missing {needle}"
+            );
+        }
+        for gone in [
+            "id=\"add-import\"",
+            "id=\"diff-modal\"",
+            "id=\"tab-observatory\"",
+        ] {
+            assert!(
+                !rendered_html().contains(gone),
+                "dashboard still has {gone}"
+            );
+        }
+    }
 
     #[test]
     fn only_explicit_loopback_ip_binds_allow_anonymous_status() {
@@ -956,5 +1306,175 @@ mod tests {
         assert_eq!(sync_state(Some(0), Some(2), None), "behind");
         assert_eq!(sync_state(Some(1), Some(2), None), "diverged");
         assert_eq!(sync_state(Some(1), Some(2), Some(1)), "conflict");
+    }
+
+    #[test]
+    fn summarize_telemetry_computes_tokens_percentiles_and_repo_scope() {
+        let now_ms = 1_000_000;
+        let events = vec![
+            metric(
+                now_ms - 10_000,
+                "allowed",
+                "search_symbols",
+                true,
+                5,
+                400,
+                false,
+            ),
+            metric(
+                now_ms - 20_000,
+                "allowed",
+                "read_symbols",
+                true,
+                15,
+                1600,
+                true,
+            ),
+            metric(now_ms - 90_000, "allowed", "commit", true, 40, 800, false),
+            metric(now_ms - 500_000, "allowed", "commit", false, 80, 400, false),
+            metric(
+                now_ms - 5_000,
+                "private",
+                "read_symbols",
+                true,
+                999,
+                99999,
+                false,
+            ),
+        ];
+
+        let scoped = summarize_telemetry(&events, now_ms, &|repo| repo == "allowed");
+        assert_eq!(scoped.calls, 4);
+        assert_eq!(scoped.ok, 3);
+        assert_eq!(scoped.failed, 1);
+        assert_eq!(scoped.truncated, 1);
+        assert_eq!(scoped.commits, 1);
+        assert_eq!(scoped.response_bytes, 3200);
+        assert_eq!(scoped.estimated_tokens, 800);
+        assert_eq!(scoped.recent_calls_per_min, 2);
+        assert_eq!(scoped.recent_tokens, (400 + 1600 + 800) / 4);
+        assert!(scoped.p50_ms <= scoped.p95_ms);
+        assert!(scoped.avg_ms > 0.0);
+        assert_eq!(scoped.tools.len(), 3);
+        assert_eq!(scoped.tools[0].tool, "commit");
+        assert_eq!(scoped.tools[0].calls, 2);
+    }
+
+    #[test]
+    fn collect_branches_and_recent_commits_orders_merges_and_refs() {
+        let mut store = SqliteStore::open_in_memory(16).expect("in-memory sqlite");
+        let snap = store
+            .put_snapshot(Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()))
+            .expect("snapshot");
+
+        let root = Commit::new(Vec::new(), snap.clone(), "setup", 0, BTreeSet::new())
+            .with_meta(Some("root".to_owned()), Some(1000));
+        let root_id = store.put_commit(root).expect("root commit");
+
+        let feat = Commit::new(
+            vec![root_id.clone()],
+            snap.clone(),
+            "claude",
+            1,
+            BTreeSet::from(["sym_a".to_owned(), "sym_b".to_owned()]),
+        )
+        .with_meta(Some("feat work".to_owned()), Some(2000));
+        let feat_id = store.put_commit(feat).expect("feat commit");
+
+        let upstream = Commit::new(
+            vec![root_id.clone()],
+            snap.clone(),
+            "git-sync:abc",
+            2,
+            BTreeSet::from(["sym_c".to_owned()]),
+        )
+        .with_meta(Some("upstream".to_owned()), Some(2500));
+        let upstream_id = store.put_commit(upstream).expect("upstream commit");
+
+        let merged = Commit::new(
+            vec![upstream_id.clone(), feat_id.clone()],
+            snap,
+            "antigravity",
+            3,
+            BTreeSet::from(["sym_a".to_owned(), "sym_b".to_owned(), "sym_c".to_owned()]),
+        )
+        .with_meta(Some("merge feat into main".to_owned()), Some(3000));
+        let merged_id = store.put_commit(merged).expect("merge commit");
+
+        store
+            .cas_ref("origin-main", None, upstream_id.clone())
+            .expect("origin-main ref");
+        store
+            .cas_ref("feat/demo", None, feat_id.clone())
+            .expect("feat ref");
+        store
+            .cas_ref("main", None, merged_id.clone())
+            .expect("main ref");
+
+        let refs = store.list_refs();
+        let branches = collect_branches(&refs);
+        assert_eq!(branches.len(), 3);
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].is_default);
+        assert_eq!(branches[1].name, "origin-main");
+        assert!(branches[1].is_tracking);
+        assert_eq!(branches[2].name, "feat/demo");
+        assert!(!branches[2].is_default && !branches[2].is_tracking);
+
+        let recent = collect_recent_commits(&store, &refs);
+        assert_eq!(recent.len(), 4);
+        assert_eq!(recent[0].commit_id, merged_id);
+        assert!(recent[0].is_merge);
+        assert_eq!(recent[0].parents.len(), 2);
+        assert_eq!(recent[0].changed_symbols, 3);
+        assert_eq!(recent[3].commit_id, root_id);
+        assert!(!recent[3].is_merge);
+
+        let merged_agents = merge_active_agents(
+            &["codex".to_owned()],
+            &[
+                "antigravity".to_owned(),
+                "codex".to_owned(),
+                "claude".to_owned(),
+            ],
+        );
+        assert_eq!(merged_agents, vec!["codex", "antigravity", "claude"]);
+    }
+
+    #[test]
+    fn main_tip_older_than_the_recent_window_is_kept_as_the_trunk_anchor() {
+        let mut store = SqliteStore::open_in_memory(16).expect("in-memory sqlite");
+        let snap = store
+            .put_snapshot(Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()))
+            .expect("snapshot");
+        let root = Commit::new(Vec::new(), snap.clone(), "setup", 0, BTreeSet::new())
+            .with_meta(Some("root".to_owned()), Some(1000));
+        let main_id = store.put_commit(root).expect("root commit");
+        store
+            .cas_ref("main", None, main_id.clone())
+            .expect("main ref");
+        let mut parent = main_id.clone();
+        for i in 1..=(super::MAX_RECENT_COMMITS as u64 + 6) {
+            let commit = Commit::new(vec![parent], snap.clone(), "codex", i, BTreeSet::new())
+                .with_meta(Some(format!("feat {i}")), Some(1000 + i * 10));
+            parent = store.put_commit(commit).expect("feature commit");
+        }
+        store.cas_ref("feat/long", None, parent).expect("feat ref");
+        let refs = store.list_refs();
+        let mut recent = collect_recent_commits(&store, &refs);
+        assert_eq!(recent.len(), super::MAX_RECENT_COMMITS);
+        assert!(!recent.iter().any(|c| c.commit_id == main_id));
+        super::append_trunk_anchor(&store, &refs, &mut recent);
+        assert_eq!(recent.len(), super::MAX_RECENT_COMMITS + 1);
+        assert_eq!(
+            recent.last().map(|c| c.commit_id.as_str()),
+            Some(main_id.as_str())
+        );
+        super::append_trunk_anchor(&store, &refs, &mut recent);
+        assert_eq!(
+            recent.len(),
+            super::MAX_RECENT_COMMITS + 1,
+            "the anchor is idempotent"
+        );
     }
 }

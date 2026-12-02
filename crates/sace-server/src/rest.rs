@@ -5,11 +5,12 @@
 
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
+use crate::git_clone::GitToken;
 use crate::promote::{self, PromotionError};
 use crate::registry::{
     AddAdaptersOutcome, AddAdaptersRequest, RegistryError, RepoEntry, RepoHandle,
 };
-use crate::repo_backend::{ImportRunning, ImportState, ImportSummary, ImportTracker};
+use crate::repo_backend::{ImportPhase, ImportRunning, ImportState, ImportSummary, ImportTracker};
 use crate::tx_store::DurableTxMeta;
 use crate::tx_store::TxStoreError;
 use axum::body::Bytes;
@@ -29,6 +30,9 @@ use std::sync::Arc;
 mod deps;
 mod git;
 mod new_project;
+mod resolve;
+mod upload;
+
 pub use git::{GitPullParams, GitPullRequest, GitStatus, GitStatusQuery};
 
 async fn healthz() -> Json<Value> {
@@ -38,6 +42,23 @@ async fn healthz() -> Json<Value> {
 /// Mount REST routes and `/healthz` + `/readyz`.
 pub fn routes() -> Router<AppState> {
     router::<AppState>()
+        .route(
+            "/v1/repos/{repo}/commits/{commit_id}/diff",
+            get(commit_diff),
+        )
+        .route(
+            "/v1/repos/upload",
+            post(upload::upload_repo)
+                .layer(axum::extract::DefaultBodyLimit::max(140 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/repos/{repo}/git/resolve",
+            post(resolve::resolve_git_conflicts),
+        )
+        .route(
+            "/v1/repos/{repo}/branches/diff",
+            get(resolve::branch_diff).delete(delete_diff_branch),
+        )
 }
 
 /// Structured REST failure rendered as `{ "ok": false, "error": { "code", "message" } }`.
@@ -201,6 +222,13 @@ pub struct RegisterRepoRequest {
     /// background; poll `GET /v1/repos/{repo}/import-status`.
     #[serde(default)]
     pub async_import: bool,
+    /// Clone this Git URL (`https://`, LAN `http://`, `ssh://`, `git@host:org/repo` or
+    /// `file:///abs`) into `<data_dir>/checkouts/<repo_id>` and import it (implies `import`;
+    /// mutually exclusive with `repo_root`).
+    pub git_url: Option<String>,
+    /// Access token for a private `https://` `git_url`. Used only as an ephemeral HTTP header
+    /// for the clone: never logged, never written to `.git/config` or `registry.json`.
+    pub git_token: Option<GitToken>,
 }
 
 /// `POST /v1/repos/{repo}/tx` body (an empty body means all defaults).
@@ -285,6 +313,21 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
             StatusCode::NOT_IMPLEMENTED,
             "not_implemented",
             "project creation is not supported by this backend",
+        ))
+    }
+
+    /// Clone `git_url` into `repo_id`'s server-managed checkout and return its canonical path
+    /// (default: unsupported, `501`). Synchronous; the REST layer runs it on the blocking pool.
+    fn clone_git_repo(
+        &self,
+        _repo_id: &str,
+        _git_url: &str,
+        _git_token: Option<&GitToken>,
+    ) -> Result<PathBuf, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "cloning a git_url is not supported by this backend",
         ))
     }
 
@@ -812,12 +855,14 @@ async fn register_repo<B: RestBackend>(
             "auto_sync_secs must be between 1 and 86400",
         ));
     }
-    if request.auto_sync_secs.is_some() && !(request.import || request.async_import) {
+    validate_git_source(&request)?;
+    let imports = request.import || request.async_import || request.git_url.is_some();
+    if request.auto_sync_secs.is_some() && !imports {
         return Err(RestError::bad_request(
             "auto_sync_secs requires a Git import",
         ));
     }
-    if request.import || request.async_import {
+    if imports {
         return start_import(backend, claims.agent_id, request).await;
     }
     let repo = blocking(backend, move |b| {
@@ -842,6 +887,27 @@ async fn register_repo<B: RestBackend>(
         StatusCode::CREATED,
         json!({ "ok": true, "repo": repo }),
     ))
+}
+
+/// `git_url` / `git_token` checks of `POST /v1/repos` (400 on any violation).
+fn validate_git_source(request: &RegisterRepoRequest) -> Result<(), RestError> {
+    let Some(url) = &request.git_url else {
+        if request.git_token.is_some() {
+            return Err(RestError::bad_request("`git_token` requires `git_url`"));
+        }
+        return Ok(());
+    };
+    let kind = crate::git_clone::validate_git_url(url).map_err(RestError::bad_request)?;
+    if request.repo_root.is_some() {
+        return Err(RestError::bad_request(
+            "give either `git_url` (clone on the server) or `repo_root` (existing folder), not both",
+        ));
+    }
+    if let Some(token) = &request.git_token {
+        crate::git_clone::validate_git_token(token.expose(), kind)
+            .map_err(RestError::bad_request)?;
+    }
+    Ok(())
 }
 
 fn import_running(repo_id: &str) -> RestError {
@@ -870,13 +936,18 @@ async fn start_import<B: RestBackend>(
 ) -> RestResult {
     let tracker = backend.import_tracker().ok_or_else(import_unsupported)?;
     let request = blocking(backend.clone(), move |b| {
-        let repo_root = request
-            .repo_root
-            .as_deref()
-            .ok_or_else(|| RestError::bad_request("`import: true` requires `repo_root`"))?;
-        let request = RegisterRepoRequest {
-            repo_root: Some(canonical_repo_root(repo_root)?),
-            ..request
+        // A `git_url` import clones into the server-managed checkout once the ticket is held.
+        let request = if request.git_url.is_some() {
+            request
+        } else {
+            let repo_root = request
+                .repo_root
+                .as_deref()
+                .ok_or_else(|| RestError::bad_request("`import: true` requires `repo_root`"))?;
+            RegisterRepoRequest {
+                repo_root: Some(canonical_repo_root(repo_root)?),
+                ..request
+            }
         };
         ensure_unique_repo_id(b, &request.repo_id)?;
         Ok(request)
@@ -889,7 +960,7 @@ async fn start_import<B: RestBackend>(
     let status_url = format!("/v1/repos/{repo_id}/import-status");
     let background = request.async_import;
     let run = move |b: &B| {
-        let result = b.import_repo(&request, &agent_id);
+        let result = run_import(b, &ticket, request, &agent_id);
         ticket.finish(result.clone().map_err(|e| e.message));
         result
     };
@@ -920,6 +991,30 @@ async fn start_import<B: RestBackend>(
             "status_url": status_url,
         }),
     ))
+}
+
+/// One initial import on the blocking pool: for a `git_url`, clone first (phase `cloning`), then
+/// import the fresh checkout (phase `importing`); a failed import removes that checkout again.
+fn run_import<B: RestBackend>(
+    backend: &B,
+    ticket: &crate::repo_backend::ImportTicket,
+    mut request: RegisterRepoRequest,
+    agent_id: &str,
+) -> Result<ImportSummary, RestError> {
+    let Some(url) = request.git_url.take() else {
+        return backend.import_repo(&request, agent_id);
+    };
+    ticket.set_phase(ImportPhase::Cloning);
+    let token = request.git_token.take();
+    let checkout = backend.clone_git_repo(&request.repo_id, &url, token.as_ref())?;
+    drop(token);
+    ticket.set_phase(ImportPhase::Importing);
+    request.repo_root = Some(checkout.clone());
+    let result = backend.import_repo(&request, agent_id);
+    if result.is_err() {
+        crate::git_clone::discard_checkout(&checkout);
+    }
+    result
 }
 
 /// `GET /v1/repos/{repo}/import-status` (`Read` + ACL): the repo's latest tracked initial
@@ -1107,6 +1202,78 @@ async fn diff<B: RestBackend>(
         "max_bytes": query.max_bytes,
     });
     run_read_tool(backend, claims, repo_id, "diff_refs", params).await
+}
+
+async fn commit_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> RestResult {
+    let Path((repo_id, commit_id)) = path.map_err(|error| path_error(&error))?;
+    let claims = authorize(&state, &headers, Role::Read, Some(&repo_id))?;
+    let diff = blocking(state, move |state| {
+        let params = json!({ "commit_id": commit_id });
+        let mut diff = state.call_tool(&repo_id, &claims, "diff_refs", &params)?;
+        let target = diff["to"]
+            .as_str()
+            .ok_or_else(|| RestError::internal("commit diff did not identify its target"))?;
+        let handle = repo_handle(state, &repo_id)?;
+        let store = handle.store();
+        let commit = store
+            .get_commit(target)
+            .map_err(|error| RestError::internal(format!("cannot read diff target: {error}")))?;
+        let truncated = diff["truncated"].as_bool().unwrap_or_default();
+        let changes = diff["symbols"]
+            .as_array_mut()
+            .ok_or_else(|| RestError::internal("commit diff did not include symbol changes"))?;
+        let visible_ids = changes
+            .iter()
+            .filter_map(|change| change["symbol_id"].as_str().map(str::to_owned));
+        let changed_ids: Vec<_> = if truncated {
+            // The diff bounds patch size. Keep impact totals for the complete commit.
+            commit
+                .written_symbols
+                .iter()
+                .cloned()
+                .chain(visible_ids)
+                .collect()
+        } else {
+            visible_ids.collect()
+        };
+        let (summary, mut impacts) =
+            crate::commit_impact::analyze_commit_impact(store.as_ref(), &commit, &changed_ids);
+        let mut sorted = Vec::with_capacity(changes.len());
+        for mut change in std::mem::take(changes) {
+            let impact = change["symbol_id"]
+                .as_str()
+                .and_then(|id| impacts.remove(id))
+                .unwrap_or_else(|| crate::commit_impact::SymbolImpactMeta {
+                    category: crate::commit_impact::classify_symbol(
+                        change["name"].as_str().unwrap_or_default(),
+                        change["path"].as_str().unwrap_or_default(),
+                        change["contract_changed"].as_bool().unwrap_or_default(),
+                    ),
+                    old_signature: None,
+                    new_signature: None,
+                    callers: Vec::new(),
+                    caller_count: 0,
+                });
+            let category = impact.category;
+            change["category"] = json!(category);
+            change["old_signature"] = json!(impact.old_signature);
+            change["new_signature"] = json!(impact.new_signature);
+            change["callers"] = json!(impact.callers);
+            change["caller_count"] = json!(impact.caller_count);
+            sorted.push((category, change));
+        }
+        sorted.sort_by_key(|(category, _)| *category);
+        changes.extend(sorted.into_iter().map(|(_, change)| change));
+        diff["changes"] = json!(changes);
+        diff["impact_summary"] = json!(summary);
+        Ok(diff)
+    })
+    .await?;
+    Ok(ok_json(StatusCode::OK, diff))
 }
 
 async fn symbol<B: RestBackend>(
@@ -1345,6 +1512,16 @@ async fn delete_branch<B: RestBackend>(
         StatusCode::OK,
     )
     .await
+}
+
+// The static diff route also handles DELETE for the branch named `diff`.
+async fn delete_diff_branch(
+    state: State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> RestResult {
+    let path = path.map(|Path(repo_id)| Path((repo_id, "diff".to_owned())));
+    delete_branch(state, headers, path).await
 }
 
 /// `POST /v1/admin/reload`: admin with a global (`*`) grant only, since it swaps the token set
@@ -1605,6 +1782,29 @@ impl RestBackend for AppState {
         agent_id: &str,
     ) -> Result<crate::project_new::NewProjectSummary, RestError> {
         new_project::create_project_on_state(self, request, agent_id)
+    }
+
+    fn clone_git_repo(
+        &self,
+        repo_id: &str,
+        git_url: &str,
+        git_token: Option<&GitToken>,
+    ) -> Result<PathBuf, RestError> {
+        crate::registry::validate_repo_id(repo_id).map_err(|e| registry_error(&e))?;
+        let dest = crate::git_clone::checkout_dir(&self.registry.config().data_dir, repo_id);
+        crate::git_clone::clone_checkout(
+            git_url,
+            git_token.map(GitToken::expose),
+            &dest,
+            self.clock.as_ref(),
+        )
+        .map_err(|e| match e {
+            crate::git_clone::CloneError::Exists(message) => RestError::conflict(message),
+            crate::git_clone::CloneError::Failed(message) => {
+                RestError::new(StatusCode::BAD_GATEWAY, "git_clone_failed", message)
+            }
+        })?;
+        canonical_repo_root(&dest).inspect_err(|_| crate::git_clone::discard_checkout(&dest))
     }
 
     fn call_tool(

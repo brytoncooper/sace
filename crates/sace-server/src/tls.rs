@@ -190,7 +190,7 @@ async fn serve_loop(
         tokio::select! {
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _peer)) => {
+                Ok((stream, remote)) => {
                     // Nagle only adds latency to small JSON-RPC responses; failure is harmless.
                     let _nodelay = stream.set_nodelay(true);
                     let app = app.clone();
@@ -208,11 +208,11 @@ async fn serve_loop(
                                     .1
                                     .peer_certificates()
                                     .map(|chain| PeerCertificates(chain.iter().map(|c| c.clone().into_owned()).collect()));
-                                serve_connection(tls, app, peer, stop).await;
+                                serve_connection(tls, app, peer, remote, stop).await;
                             });
                         }
                         None => {
-                            conns.spawn(serve_connection(stream, app, None, stop));
+                            conns.spawn(serve_connection(stream, app, None, remote, stop));
                         }
                     }
                 }
@@ -236,6 +236,7 @@ async fn serve_connection<I>(
     io: I,
     app: Router,
     peer: Option<PeerCertificates>,
+    remote: std::net::SocketAddr,
     mut stop: watch::Receiver<bool>,
 ) where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -244,6 +245,9 @@ async fn serve_connection<I>(
         if let Some(peer) = &peer {
             req.extensions_mut().insert(peer.clone());
         }
+        // The TCP peer, for `axum::extract::ConnectInfo<SocketAddr>` (client-host display).
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(remote));
         let mut app = app.clone();
         async move { app.call(req).await }
     });

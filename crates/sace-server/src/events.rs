@@ -30,6 +30,10 @@ pub struct RepoEvent {
     pub agent_id: String,
     pub kind: RepoEventKind,
     pub changed_symbols: Vec<String>,
+    /// Machine the committing agent called from (`X-Sace-Host` or its peer address), when
+    /// known. Display only: it is client-declared and never used for identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// Mount SSE event stream routes.
@@ -80,7 +84,15 @@ impl RepoEvent {
             agent_id: agent_id.into(),
             kind: RepoEventKind::Commit,
             changed_symbols,
+            host: None,
         }
+    }
+
+    /// Attach the originating machine (see [`RepoEvent::host`]).
+    #[must_use]
+    pub fn with_host(mut self, host: Option<String>) -> Self {
+        self.host = host;
+        self
     }
 
     /// A `contract_stale` event for symbols whose contract changed at `commit_id`.

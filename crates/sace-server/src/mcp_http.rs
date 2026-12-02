@@ -1196,8 +1196,16 @@ fn prepare_tool_call<E: McpEnv>(
             ),
         ));
     }
+    // Only the HTTP boundary may forward a display label to the backend.
+    args.remove("display_sub_agent");
+    if tool == "begin_tx"
+        && let Some(sub_agent) = args.get("agent_id").and_then(Value::as_str)
+        && crate::status_ui::StatusRuntime::valid_sub_agent(&ctx.claims.agent_id, sub_agent)
+    {
+        args.insert("display_sub_agent".to_owned(), Value::from(sub_agent));
+    }
     if matches!(tool, "begin_tx" | "apply_edits") {
-        // Never let a client author commits as someone else.
+        // Commit authorship and lease ownership use the authenticated identity.
         args.insert(
             "agent_id".to_string(),
             Value::String(ctx.claims.agent_id.clone()),
@@ -1890,9 +1898,10 @@ impl McpEnv for AppState {
         crate::metrics::ServerMetrics::inc(&self.metrics.commits_total);
         // `self.events` IS the registry's hub, so this single publish reaches
         // `/v1/repos/{repo}/events`, every MCP `GET` stream and `RepoHandle::events()`.
+        let host = self.status.client_machine(agent_id, repo_id);
         self.events.publish(
             repo_id,
-            RepoEvent::commit(commit_id, agent_id, changed_symbols),
+            RepoEvent::commit(commit_id, agent_id, changed_symbols).with_host(host),
         );
         true
     }

@@ -103,7 +103,10 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
     if args.flag("json") {
         println!("{}", json!({ "repo_id": repo, "repo_root": root }));
     } else {
-        println!("SACE is serving {repo} from {}", root.display());
+        println!(
+            "SACE is serving {repo} from {} (run `sace ui` to open the dashboard)",
+            root.display()
+        );
     }
     Ok(())
 }
