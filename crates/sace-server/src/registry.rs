@@ -71,13 +71,13 @@ impl RepoRegistry {
     ) -> Result<Self, RegistryError> {
         fs::create_dir_all(&config.data_dir).map_err(|source| RegistryError::Io {
             path: config.data_dir.clone(),
-            source,
+            source: Arc::new(source),
         })?;
         let registry_path = config.data_dir.join(REGISTRY_FILE);
         let fingerprint =
             FileFingerprint::of(&registry_path).map_err(|source| RegistryError::Io {
                 path: registry_path.clone(),
-                source,
+                source: Arc::new(source),
             })?;
         let entries = load_entries(&config.data_dir)?;
         let mut watch = WatchState::default();
@@ -406,20 +406,41 @@ impl RepoRegistry {
     /// One attempt of [`Self::open_or_get_loaded`].
     fn open_or_get_once(&self, repo_id: &str) -> Result<Arc<RepoHandle>, RegistryError> {
         validate_repo_id(repo_id)?;
-        let entry = {
+        let (entry, pending) = {
             let mut state = self.state();
             let tick = state.next_tick();
             if let Some(open) = state.open.get_mut(repo_id) {
                 open.last_used = tick;
                 return Ok(Arc::clone(&open.handle));
             }
-            state
+            if let Some(pending) = state.in_flight.get(repo_id).cloned() {
+                drop(state);
+                return pending.wait().clone();
+            }
+            let entry = state
                 .entries
                 .get(repo_id)
                 .cloned()
-                .ok_or_else(|| RegistryError::NotFound(repo_id.to_string()))?
+                .ok_or_else(|| RegistryError::NotFound(repo_id.to_string()))?;
+            let pending = Arc::new(PendingOpen::new());
+            state
+                .in_flight
+                .insert(repo_id.to_string(), Arc::clone(&pending));
+            (entry, pending)
         };
-        // Open the SQLite DB without holding the registry lock: other repos never wait on it.
+        let mut flight = OpenFlight {
+            registry: self,
+            repo_id,
+            pending: &pending,
+            outcome: None,
+        };
+        let result = self.open_registered(entry);
+        flight.outcome = Some(result.clone());
+        result
+    }
+
+    /// Open `SQLite` and start the adapter pool with the registry lock released.
+    fn open_registered(&self, entry: RepoEntry) -> Result<Arc<RepoHandle>, RegistryError> {
         let store = open_store(&entry, self.config.store_cache_cap)?;
         let events = self.events.bus(&entry.repo_id);
         let fresh = Arc::new(RepoHandle::open(
@@ -689,7 +710,7 @@ impl RepoRegistry {
             let mut state = self.state();
             let current = FileFingerprint::of(&path).map_err(|source| RegistryError::Io {
                 path: path.clone(),
-                source,
+                source: Arc::new(source),
             })?;
             if !state.watch.check(current.as_ref(), force) {
                 return Ok(None);
@@ -1236,7 +1257,7 @@ pub fn is_builtin_adapter(command: &[String]) -> bool {
 }
 
 /// Every failure the registry can report.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum RegistryError {
     #[error(
         "invalid repo_id `{0}`: expected 1..=128 chars of [A-Za-z0-9._-] not starting with `.`"
@@ -1267,10 +1288,12 @@ pub enum RegistryError {
     #[error("i/o error on `{}`: {source}", path.display())]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        source: Arc<std::io::Error>,
     },
     #[error("invalid registry metadata `{}`: {message}", path.display())]
     Metadata { path: PathBuf, message: String },
+    #[error("opening repo `{0}` was interrupted; retry")]
+    OpenInterrupted(String),
     /// A handle was opened from an adapter set that changed meanwhile (retried internally).
     #[error("repo `{0}` changed its adapter set while opening; retry")]
     Stale(String),
@@ -1702,6 +1725,7 @@ impl OpenRepo {
 struct RegistryState {
     entries: BTreeMap<String, RepoEntry>,
     open: BTreeMap<String, OpenRepo>,
+    in_flight: BTreeMap<String, Arc<PendingOpen>>,
     /// Repo ids reserved by an in-flight import.
     importing: BTreeSet<String>,
     /// Repo ids reserved by an in-flight adapter promotion.
@@ -1774,7 +1798,7 @@ fn open_store(entry: &RepoEntry, cache_cap: usize) -> Result<SqliteStore, Regist
     if let Some(dir) = entry.db_path.parent() {
         fs::create_dir_all(dir).map_err(|source| RegistryError::Io {
             path: dir.to_path_buf(),
-            source,
+            source: Arc::new(source),
         })?;
     }
     SqliteStore::open(&entry.db_path, cache_cap).map_err(|e| RegistryError::Store {
@@ -1947,7 +1971,7 @@ fn spawn_slot_router(
         for dir in [&scratch, &target] {
             fs::create_dir_all(dir).map_err(|source| RegistryError::Io {
                 path: dir.clone(),
-                source,
+                source: Arc::new(source),
             })?;
         }
         env.push((
@@ -2208,7 +2232,12 @@ fn load_entries(data_dir: &Path) -> Result<BTreeMap<String, RepoEntry>, Registry
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(source) => return Err(RegistryError::Io { path, source }),
+        Err(source) => {
+            return Err(RegistryError::Io {
+                path,
+                source: Arc::new(source),
+            });
+        }
     };
     let bad = |message: String| RegistryError::Metadata {
         path: path.clone(),
@@ -2254,13 +2283,16 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RegistryErro
     let tmp = path.with_file_name(tmp_name);
     if let Err(source) = write_synced_private(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
-        return Err(RegistryError::Io { path: tmp, source });
+        return Err(RegistryError::Io {
+            path: tmp,
+            source: Arc::new(source),
+        });
     }
     if let Err(source) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(RegistryError::Io {
             path: path.to_path_buf(),
-            source,
+            source: Arc::new(source),
         });
     }
     if let Some(dir) = path.parent() {
@@ -2296,6 +2328,27 @@ pub(crate) fn fsync_dir(dir: &Path) {
     }
 }
 
+type PendingOpen = std::sync::OnceLock<Result<Arc<RepoHandle>, RegistryError>>;
+
+/// Unpublish the attempt and release every follower, including if the opener unwinds.
+struct OpenFlight<'a> {
+    registry: &'a RepoRegistry,
+    repo_id: &'a str,
+    pending: &'a PendingOpen,
+    outcome: Option<Result<Arc<RepoHandle>, RegistryError>>,
+}
+
+impl Drop for OpenFlight<'_> {
+    fn drop(&mut self) {
+        self.registry.state().in_flight.remove(self.repo_id);
+        let _ = self.pending.set(
+            self.outcome
+                .take()
+                .unwrap_or_else(|| Err(RegistryError::OpenInterrupted(self.repo_id.to_string()))),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2321,6 +2374,49 @@ mod tests {
     fn register(reg: &RepoRegistry, repo_id: &str) {
         reg.register_repo(reg.new_entry(repo_id, None, Vec::new()).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn failed_cold_open_can_be_retried() {
+        let dir = test_dir("cold-open-retry");
+        let reg = registry(&dir, 1);
+        register(&reg, "repo");
+        let db_path = reg.db_path_for("repo").unwrap();
+        fs::create_dir(&db_path).unwrap();
+        assert!(matches!(
+            reg.open_or_get("repo"),
+            Err(RegistryError::Store { .. })
+        ));
+        assert!(!reg.state().in_flight.contains_key("repo"));
+        fs::remove_dir(&db_path).unwrap();
+        assert!(reg.open_or_get("repo").is_ok());
+    }
+
+    #[test]
+    fn aborted_cold_open_releases_followers_and_clears_the_slot() {
+        let dir = test_dir("cold-open-unwind");
+        let reg = registry(&dir, 1);
+        register(&reg, "repo");
+        let pending = Arc::new(PendingOpen::new());
+        reg.state()
+            .in_flight
+            .insert("repo".to_string(), Arc::clone(&pending));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _flight = OpenFlight {
+                registry: &reg,
+                repo_id: "repo",
+                pending: &pending,
+                outcome: None,
+            };
+            std::panic::resume_unwind(Box::new("opener panicked"));
+        }));
+        assert!(unwind.is_err());
+        assert!(matches!(
+            pending.get(),
+            Some(Err(RegistryError::OpenInterrupted(repo))) if repo == "repo"
+        ));
+        assert!(!reg.state().in_flight.contains_key("repo"));
+        assert!(reg.open_or_get("repo").is_ok());
     }
 
     fn event(commit_id: &str) -> RepoEvent {

@@ -720,7 +720,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Authenticate the caller (401), enforce the repo ACL (403), then resolve the repo (404).
-fn authorize<E: McpEnv>(
+async fn authorize<E: McpEnv>(
     env: &E,
     headers: &HeaderMap,
     repo_id: &str,
@@ -750,7 +750,20 @@ fn authorize<E: McpEnv>(
             ),
         )));
     }
-    let Some(backend) = env.repo_backend(repo_id) else {
+    let backend = {
+        let env = env.clone();
+        let repo_id = repo_id.to_string();
+        tokio::task::spawn_blocking(move || env.repo_backend(&repo_id))
+            .await
+            .map_err(|e| {
+                Box::new(http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    rpc_code::INTERNAL_ERROR,
+                    format!("repo open task failed: {e}"),
+                ))
+            })?
+    };
+    let Some(backend) = backend else {
         return Err(Box::new(http_error(
             StatusCode::NOT_FOUND,
             rpc_code::REPO_NOT_FOUND,
@@ -1493,7 +1506,7 @@ async fn post_mcp<E: McpEnv>(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let (claims, backend) = match authorize(&env, &headers, &repo_id) {
+    let (claims, backend) = match authorize(&env, &headers, &repo_id).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -1754,7 +1767,7 @@ async fn get_mcp<E: McpEnv>(
     Path(repo_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (claims, _backend) = match authorize(&env, &headers, &repo_id) {
+    let (claims, _backend) = match authorize(&env, &headers, &repo_id).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -1803,7 +1816,7 @@ async fn delete_mcp<E: McpEnv>(
     Path(repo_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (claims, backend) = match authorize(&env, &headers, &repo_id) {
+    let (claims, backend) = match authorize(&env, &headers, &repo_id).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };

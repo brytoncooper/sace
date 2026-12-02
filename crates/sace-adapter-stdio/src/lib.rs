@@ -10,6 +10,11 @@
 //! Replies are only ever read from the CURRENT generation's pipe (generation fence). Pure,
 //! idempotent AST calls are retried once on the fresh generation; `validate_scoped` never is: it
 //! fails closed with an `Error` diagnostic naming the crash.
+//!
+//! Each child's stdout is drained by a dedicated reader thread into a channel, so a bounded
+//! call (the startup `validation_auxiliary_files` probe, issue #167) can give up after a
+//! deadline: a sidecar that stalls with its stdout open is killed and reaped instead of wedging
+//! repository startup forever.
 
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
@@ -22,10 +27,12 @@ use sace_model::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[derive(Debug, Serialize)]
@@ -51,7 +58,12 @@ struct ProcessPipe {
     child: Child,
     /// `None` once closed: `Drop` closes stdin first so the sidecar sees EOF.
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    /// Reply lines drained from the child's stdout by `reader` (disconnected on EOF), so a
+    /// bounded call can `recv_timeout` instead of blocking forever in `read_line`.
+    replies: Receiver<io::Result<String>>,
+    /// The stdout reader thread: joined on drop, or detached if a grandchild that inherited the
+    /// stdout pipe keeps it open after the child is reaped.
+    reader: Option<JoinHandle<()>>,
     next_id: u64,
     /// Supervisor generation this child was spawned as (its replies are only read while it is
     /// the slot's current generation).
@@ -66,17 +78,68 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 impl Drop for ProcessPipe {
     /// Close stdin first and give the sidecar a short, bounded grace period to see EOF and run its
     /// own cleanup (the TS adapter deletes its `sace-tsgo-*` overlay dir), then fall back to SIGKILL.
+    /// The stdout reader is joined only once it has finished (bounded), never blocking on a pipe a
+    /// grandchild still holds open.
     fn drop(&mut self) {
         drop(self.stdin.take());
+        if !self.exited_within_grace() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.join_reader();
+    }
+}
+
+impl ProcessPipe {
+    /// Poll for the child's exit for at most `EXIT_POLLS` x `EXIT_POLL_INTERVAL`; `true` once it
+    /// has been reaped.
+    fn exited_within_grace(&mut self) -> bool {
         for _ in 0..EXIT_POLLS {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => return true,
                 Ok(None) => std::thread::sleep(EXIT_POLL_INTERVAL),
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        false
+    }
+
+    /// Join the stdout reader if it finishes within the grace period. Otherwise a grandchild still
+    /// holds the stdout pipe open: detach the thread (it exits once that last writer closes the
+    /// pipe, or on its next line since the receiver is gone) rather than hang the caller.
+    fn join_reader(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        for _ in 0..EXIT_POLLS {
+            if reader.is_finished() {
+                let _ = reader.join();
+                return;
+            }
+            std::thread::sleep(EXIT_POLL_INTERVAL);
+        }
+    }
+}
+
+/// Forward every reply line of a child's `stdout` to `tx` until EOF, a read error, or the
+/// receiving [`ProcessPipe`] is gone. EOF is signalled by dropping `tx` (the receiver then sees
+/// `Disconnected`).
+fn pump_stdout(stdout: ChildStdout, tx: &mpsc::Sender<io::Result<String>>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if tx.send(Ok(line)).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        }
     }
 }
 
@@ -128,7 +191,7 @@ struct SpawnConfig {
 }
 
 impl SpawnConfig {
-    /// Start one child as `generation`.
+    /// Start one child as `generation`, with a dedicated thread draining its stdout.
     fn spawn(&self, generation: u64) -> Result<ProcessPipe, String> {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
@@ -149,10 +212,27 @@ impl SpawnConfig {
                 self.program
             ));
         };
+        let (tx, replies) = mpsc::channel();
+        let reader = match std::thread::Builder::new()
+            .name(format!("sace-adapter-stdout-{}", child.id()))
+            .spawn(move || pump_stdout(stdout, &tx))
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed to start the stdout reader of adapter `{}`: {e}",
+                    self.program
+                ));
+            }
+        };
         Ok(ProcessPipe {
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            replies,
+            reader: Some(reader),
             next_id: 1,
             generation,
         })
@@ -169,13 +249,24 @@ struct Supervised {
     crash_streak: u32,
 }
 
-/// Why one round trip failed.
+/// Why one round trip (or supervised call) failed.
 enum CallError {
     /// The sidecar answered `ok: false` (or nothing was written): the pipe is still in sync.
     Adapter(String),
     /// Broken pipe, EOF, read error or a garbled reply: the child is dead or desynchronised and
     /// must be retired (its pipe may still hold a stale reply).
     Crashed(String),
+    /// No reply within a bounded call's deadline: the child is stalled (or its late reply would
+    /// desynchronise the pipe), so it is killed and reaped, never retried on the same call.
+    TimedOut(String),
+}
+
+impl CallError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Adapter(msg) | Self::Crashed(msg) | Self::TimedOut(msg) => msg,
+        }
+    }
 }
 
 /// Last state observed by a stdio supervisor.
@@ -222,6 +313,11 @@ impl StdioHealth {
     }
 }
 
+/// Default deadline of the startup `validation_auxiliary_files` probe (issue #167): long enough
+/// for a cold sidecar to answer, short enough that a stalled one never wedges repository startup.
+/// Override per adapter with [`StdioAdapter::with_probe_timeout`].
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Supervised subprocess JSON-RPC client implementing [`LanguageAdapter`] for any external
 /// sidecar (see the crate docs for the respawn / generation-fence protocol).
 pub struct StdioAdapter {
@@ -235,6 +331,8 @@ pub struct StdioAdapter {
     /// Lock-free mirror of the live child's pid (`0` = no live child).
     child_pid: AtomicU32,
     health: StdioHealth,
+    /// Deadline of the startup `validation_auxiliary_files` probe (issue #167).
+    probe_timeout: Duration,
 }
 
 impl std::fmt::Debug for StdioAdapter {
@@ -291,7 +389,16 @@ impl StdioAdapter {
             generation: AtomicU64::new(0),
             child_pid: AtomicU32::new(pid),
             health: StdioHealth::new(),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
         })
+    }
+
+    /// Bound the startup `validation_auxiliary_files` probe by `timeout` instead of
+    /// [`DEFAULT_PROBE_TIMEOUT`] (issue #167): a sidecar that does not answer in time is killed
+    /// and reaped, and the probe fails open to no auxiliary files.
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
     }
 
     /// Supervisor generation of the slot: `0` for the first child, `+1` per respawn. Never
@@ -364,11 +471,13 @@ impl StdioAdapter {
     /// into the request line (never through an intermediate `serde_json::Value` tree, which
     /// re-allocated every body of a multi-megabyte snapshot) and written with a single
     /// `write_all`. Any failure after bytes may have reached the pipe is [`CallError::Crashed`]:
-    /// the pipe can no longer be trusted to answer the NEXT request with its own reply.
+    /// the pipe can no longer be trusted to answer the NEXT request with its own reply. With a
+    /// `deadline`, a missing reply is [`CallError::TimedOut`] instead of blocking forever.
     fn round_trip<P: Serialize>(
         st: &mut Supervised,
         method: &str,
         params: &P,
+        deadline: Option<Duration>,
     ) -> Result<Value, CallError> {
         let current = st.generation;
         let pipe = st
@@ -399,16 +508,28 @@ impl StdioAdapter {
             .flush()
             .map_err(|e| CallError::Crashed(format!("adapter flush error: {e}")))?;
 
-        let mut resp_line = String::new();
-        let bytes = pipe
-            .stdout
-            .read_line(&mut resp_line)
-            .map_err(|e| CallError::Crashed(format!("adapter read error: {e}")))?;
-        if bytes == 0 {
-            return Err(CallError::Crashed(format!(
-                "adapter EOF while calling `{method}`"
-            )));
-        }
+        let received = match deadline {
+            None => pipe
+                .replies
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            Some(limit) => pipe.replies.recv_timeout(limit),
+        };
+        let resp_line = match received {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => return Err(CallError::Crashed(format!("adapter read error: {e}"))),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(CallError::Crashed(format!(
+                    "adapter EOF while calling `{method}`"
+                )));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(CallError::TimedOut(format!(
+                    "no reply to `{method}` within {:?}",
+                    deadline.unwrap_or_default()
+                )));
+            }
+        };
 
         let resp: RpcResponse = serde_json::from_str(&resp_line).map_err(|e| {
             CallError::Crashed(format!(
@@ -428,26 +549,57 @@ impl StdioAdapter {
     /// the fresh generation; everything else (notably `validate_scoped`) reports the crash so
     /// the caller fails closed, while the slot is already healthy for the next request.
     fn call<P: Serialize>(&self, method: &str, params: P) -> Result<Value, String> {
+        self.supervised_call(method, &params, None)
+            .map_err(CallError::into_message)
+    }
+
+    /// [`Self::call`] with every round trip bounded by `timeout` (issue #167). A sidecar that does
+    /// not answer in time is killed and reaped (see [`Self::retire_stalled`]) and the call fails
+    /// with [`CallError::TimedOut`] WITHOUT a retry, so a stalled worker costs one `timeout`.
+    fn call_with_timeout<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
+        self.supervised_call(method, params, Some(timeout))
+    }
+
+    /// The supervision loop behind [`Self::call`] / [`Self::call_with_timeout`].
+    fn supervised_call<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+        deadline: Option<Duration>,
+    ) -> Result<Value, CallError> {
         let max_retries = u32::from(retry_safe(method));
         let mut st = self.lock_state();
         let mut attempts_left = max_retries;
         loop {
             if st.pipe.is_none() {
                 self.respawn(&mut st).map_err(|e| {
-                    format!(
+                    CallError::Crashed(format!(
                         "adapter `{}` is down (generation {}) and could not be respawned: {e}",
                         self.language, st.generation
-                    )
+                    ))
                 })?;
             }
-            match Self::round_trip(&mut st, method, &params) {
+            match Self::round_trip(&mut st, method, params, deadline) {
                 Ok(val) => {
                     st.crash_streak = 0;
                     return Ok(val);
                 }
                 Err(CallError::Adapter(msg)) => {
                     st.crash_streak = 0;
-                    return Err(msg);
+                    return Err(CallError::Adapter(msg));
+                }
+                Err(CallError::TimedOut(cause)) => {
+                    let dead = st.generation;
+                    self.retire_stalled(&mut st);
+                    return Err(CallError::TimedOut(format!(
+                        "adapter `{}` worker timed out during `{method}` (generation {dead}): {cause}; worker killed and reaped",
+                        self.language
+                    )));
                 }
                 Err(CallError::Crashed(cause)) => {
                     let dead = st.generation;
@@ -460,13 +612,26 @@ impl StdioAdapter {
                         Ok(()) => format!("respawned as generation {}", st.generation),
                         Err(e) => format!("respawn failed: {e}"),
                     };
-                    return Err(format!(
+                    return Err(CallError::Crashed(format!(
                         "adapter `{}` worker crashed during `{method}` (generation {dead}): {cause}; {note}",
                         self.language
-                    ));
+                    )));
                 }
             }
         }
+    }
+
+    /// Kill and reap a child that missed its deadline (no EOF grace period: it is stalled) and
+    /// leave the slot dead and `Unavailable`, so it never wedges or leaks a child. The NEXT call
+    /// respawns it; a stalled probe itself is never retried.
+    fn retire_stalled(&self, st: &mut Supervised) {
+        self.health.set(StdioHealthState::Unavailable);
+        if let Some(mut pipe) = st.pipe.take() {
+            let _ = pipe.child.kill();
+            // `ProcessPipe::drop` reaps the child and joins (or detaches) its stdout reader.
+            drop(pipe);
+        }
+        self.child_pid.store(0, Ordering::Release);
     }
 
     /// Extract a minimal self-contained sub-snapshot covering `seed_containers` plus their
@@ -701,10 +866,26 @@ impl LanguageAdapter for StdioAdapter {
     fn validation_auxiliary_files(&self) -> Vec<String> {
         self.auxiliary_files
             .get_or_init(|| {
-                self.call("validation_auxiliary_files", json!({}))
-                    .ok()
-                    .and_then(|value| serde_json::from_value(value).ok())
-                    .unwrap_or_default()
+                // Bounded (issue #167): this probe runs on repository startup, so a sidecar that
+                // stalls with its stdout open must never wedge it. It fails OPEN to "no auxiliary
+                // files" (as before for any error) and is never retried on this path.
+                match self.call_with_timeout(
+                    "validation_auxiliary_files",
+                    &json!({}),
+                    self.probe_timeout,
+                ) {
+                    Ok(value) => serde_json::from_value(value).unwrap_or_default(),
+                    // Adapters without the probe answer `ok: false`: expected, stay silent.
+                    Err(CallError::Adapter(_)) => Vec::new(),
+                    Err(e) => {
+                        eprintln!(
+                            "sace-adapter-stdio: `{}` validation_auxiliary_files probe failed open (no auxiliary files): {}",
+                            self.language,
+                            e.into_message()
+                        );
+                        Vec::new()
+                    }
+                }
             })
             .clone()
     }
@@ -909,4 +1090,143 @@ struct SnapshotParams<'a> {
     snapshot: &'a Snapshot,
     #[serde(flatten)]
     rest: Value,
+}
+
+/// Issue #167: the startup `validation_auxiliary_files` probe is bounded. Hostile scripted `sh`
+/// sidecars prove a stalled (or crashed) adapter fails the probe open promptly and is killed and
+/// reaped, instead of wedging repository startup in an unbounded `read_line`.
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::{Duration, LanguageAdapter, SoundnessMode, StdioAdapter, StdioHealthState};
+    use serde_json::json;
+
+    /// Probe deadline of the hostile-sidecar tests (production default: 5 s).
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+    /// A probe that must not hang finishes well within this bound.
+    const PROMPT: Duration = Duration::from_secs(1);
+
+    fn sidecar(script: &str) -> StdioAdapter {
+        StdioAdapter::spawn("rust", SoundnessMode::StaticSound, "sh", &["-c", script])
+            .expect("spawn the scripted sidecar")
+            .with_probe_timeout(PROBE_TIMEOUT)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the regression asserts a wall-clock bound on a probe that used to hang"
+    )]
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let start = std::time::Instant::now();
+        let out = f();
+        (out, start.elapsed())
+    }
+
+    /// `kill -0 pid` succeeds while `pid` exists, including as an unreaped zombie.
+    fn pid_exists(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn a_stalled_sidecar_times_out_the_probe_and_is_killed_and_reaped() {
+        // `exec`: the stalled process IS the child, which never answers yet keeps stdout open.
+        let adapter = sidecar("exec sleep 60");
+        let pid = adapter.child_pid().expect("a live child");
+        let (files, elapsed) = timed(|| adapter.validation_auxiliary_files());
+        assert!(files.is_empty(), "{files:?}");
+        assert!(
+            elapsed >= PROBE_TIMEOUT,
+            "returned before the deadline: {elapsed:?}"
+        );
+        assert!(elapsed < PROMPT, "the probe hung for {elapsed:?}");
+        assert_eq!(
+            adapter.child_pid(),
+            None,
+            "the stalled child must be retired"
+        );
+        assert_eq!(adapter.health().status(), StdioHealthState::Unavailable);
+        assert!(
+            !pid_exists(pid),
+            "stalled child {pid} was not killed and reaped"
+        );
+        // The fail-open answer is cached: no second probe (or timeout) on the startup path.
+        let (again, elapsed) = timed(|| adapter.validation_auxiliary_files());
+        assert!(again.is_empty(), "{again:?}");
+        assert!(elapsed < PROBE_TIMEOUT, "re-probed for {elapsed:?}");
+        assert_eq!(
+            adapter.child_pid(),
+            None,
+            "the probe must not respawn the staller"
+        );
+    }
+
+    #[test]
+    fn a_grandchild_holding_stdout_open_never_hangs_the_probe_or_drop() {
+        // The background `sleep` inherits stdout, so the pipe stays open after the child is
+        // reaped: the stdout reader must be detached, never joined unboundedly.
+        let adapter = sidecar("sleep 3 & exec sleep 60");
+        let pid = adapter.child_pid().expect("a live child");
+        let (files, elapsed) = timed(move || {
+            let files = adapter.validation_auxiliary_files();
+            drop(adapter);
+            files
+        });
+        assert!(files.is_empty(), "{files:?}");
+        assert!(elapsed < PROMPT, "probe + drop hung for {elapsed:?}");
+        assert!(
+            !pid_exists(pid),
+            "stalled child {pid} was not killed and reaped"
+        );
+    }
+
+    #[test]
+    fn an_exiting_sidecar_fails_the_probe_open_promptly() {
+        let adapter = sidecar("exit 1");
+        let (files, elapsed) = timed(move || {
+            let files = adapter.validation_auxiliary_files();
+            drop(adapter);
+            files
+        });
+        assert!(files.is_empty(), "{files:?}");
+        assert!(elapsed < PROMPT, "probe + drop hung for {elapsed:?}");
+    }
+
+    #[test]
+    fn a_healthy_sidecar_answers_the_bounded_probe_and_unbounded_calls() {
+        let adapter = sidecar(
+            r#"while IFS= read -r line; do printf '%s\n' '{"id":1,"ok":true,"result":["build.rs"]}'; done"#,
+        );
+        let pid = adapter.child_pid().expect("a live child");
+        assert_eq!(
+            adapter.validation_auxiliary_files(),
+            vec!["build.rs".to_owned()]
+        );
+        let raw = adapter
+            .call_raw("echo", json!({}))
+            .expect("an unbounded call");
+        assert_eq!(raw, json!(["build.rs"]));
+        assert_eq!(adapter.child_pid(), Some(pid));
+        assert_eq!(adapter.generation(), 0);
+        assert_eq!(adapter.health().status(), StdioHealthState::Healthy);
+    }
+
+    #[test]
+    fn a_sidecar_without_the_probe_keeps_its_worker() {
+        let adapter = sidecar(
+            r#"while IFS= read -r line; do printf '%s\n' '{"id":1,"ok":false,"error":"unknown method"}'; done"#,
+        );
+        let pid = adapter.child_pid().expect("a live child");
+        assert!(adapter.validation_auxiliary_files().is_empty());
+        assert_eq!(
+            adapter.child_pid(),
+            Some(pid),
+            "an `ok: false` reply is not a stall"
+        );
+        assert_eq!(adapter.health().status(), StdioHealthState::Healthy);
+    }
 }
