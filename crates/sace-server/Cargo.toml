@@ -62,7 +62,7 @@ rustls-pemfile = "2"
 
 
 [dev-dependencies]
-rcgen = "0.13"
+rcgen = "0.14"
 
 [lints]
 workspace = true

@@ -44,6 +44,7 @@ fn mint_pki() -> TestPki {
         rcgen::KeyUsagePurpose::DigitalSignature,
     ];
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
     let leaf_key = rcgen::KeyPair::generate().unwrap();
     let mut leaf_params =
@@ -53,7 +54,7 @@ fn mint_pki() -> TestPki {
         .distinguished_name
         .push(rcgen::DnType::CommonName, "sace-server e2e");
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
 
     TestPki {
         ca_der: ca_cert.der().clone(),

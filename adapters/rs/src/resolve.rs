@@ -898,7 +898,7 @@ impl CrateIndex {
             unresolved: BTreeSet::new(),
         };
         if let Item::Impl(i) = &item
-            && let Some((_, path, _)) = &i.trait_
+            && let Some((path, _)) = &i.trait_
         {
             v.record_path(path, Ctx::Implements);
         }

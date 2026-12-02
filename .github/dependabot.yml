@@ -20,16 +20,6 @@ updates:
           - "*"
     open-pull-requests-limit: 2
 
-  - package-ecosystem: "cargo"
-    directory: "/adapters/lean"
-    schedule:
-      interval: "monthly"
-    groups:
-      adapter-lean:
-        patterns:
-          - "*"
-    open-pull-requests-limit: 2
-
   - package-ecosystem: "npm"
     directory: "/adapters/ts"
     schedule:
@@ -38,6 +28,24 @@ updates:
       adapter-ts:
         patterns:
           - "*"
+    ignore:
+      # TypeScript 7 (typescript-go) removes the in-process JS Compiler API
+      # needed for AST extraction; see #171 for native Rust oxc + tsgo.
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: "npm"
+    directory: "/adapters/sfc"
+    schedule:
+      interval: "monthly"
+    groups:
+      adapter-sfc:
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
     open-pull-requests-limit: 2
 
   - package-ecosystem: "npm"
@@ -48,6 +56,9 @@ updates:
       adapter-quint:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
     open-pull-requests-limit: 2
 
   - package-ecosystem: "github-actions"
