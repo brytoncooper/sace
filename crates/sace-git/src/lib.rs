@@ -964,15 +964,15 @@ pub struct SyncReport {
 fn commit_rewrite(
     store: &mut dyn ObjectStore,
     target_ref: &str,
-    expected: Option<&Commit>,
+    expected: &Commit,
     head_snap: &Snapshot,
     writes: &BTreeMap<SymbolId, SymbolVersion>,
     containers: &BTreeMap<ContainerId, Container>,
     removed_containers: &BTreeSet<ContainerId>,
     restored: &BTreeMap<SymbolId, ExportProvenance>,
     agent: &str,
+    link_exports: bool,
 ) -> Result<Commit, GitBridgeError> {
-    let next_seq = expected.map_or(1, |c| c.seq + 1);
     let mut base = head_snap.clone();
     for cid in removed_containers {
         base.containers.remove(cid);
@@ -983,10 +983,28 @@ fn commit_rewrite(
     let touched: BTreeSet<ContainerId> = containers.keys().cloned().collect();
     let empty = BTreeMap::new();
     let written: BTreeSet<SymbolId> = writes.keys().cloned().collect();
-    let provisional = apply_overlay(&base, writes, &empty, &touched, next_seq, None);
-    let parents: Vec<CommitId> = expected
-        .map(|c| vec![c.commit_id.clone()])
-        .unwrap_or_default();
+    let mut provisional = apply_overlay(&base, writes, &empty, &touched, expected.seq + 1, None);
+    let landed = if link_exports {
+        landed_export_commits(store, expected, &provisional, restored)?
+    } else {
+        Vec::new()
+    };
+    let mut parents = vec![expected.commit_id.clone()];
+    let mut max_seq = expected.seq;
+    for parent in landed {
+        max_seq = max_seq.max(parent.seq);
+        parents.push(parent.commit_id);
+    }
+    let next_seq = max_seq + 1;
+    if max_seq != expected.seq {
+        for id in &touched {
+            if let Some(container) = provisional.containers.get_mut(id) {
+                container.order_ver = next_seq;
+                container.rehash();
+            }
+        }
+        provisional.compute_id();
+    }
     let provisional_commit = Commit::new(
         parents,
         provisional.snapshot_id.clone(),
@@ -1016,7 +1034,7 @@ fn commit_rewrite(
     Ok(sace_engine::store::commit_snapshot_onto(
         store,
         target_ref,
-        expected.map(|c| (c, head_snap)),
+        Some((expected, head_snap)),
         final_snap,
         provisional_commit,
     )?)
@@ -1345,13 +1363,14 @@ pub fn sync_from_git_with_options(
     let commit = commit_rewrite(
         store,
         target_ref,
-        Some(&expected),
+        &expected,
         &head_snap,
         &writes,
         &containers,
         &removed_containers,
         &restored,
         &agent,
+        to_sha.is_some(),
     )?;
     report.provenance_restored = restored.into_keys().collect();
     report.snapshot_id.clone_from(&commit.snapshot_id);
@@ -1656,4 +1675,103 @@ fn projected_scope_members(
         });
     }
     Some(result)
+}
+
+/// Compare projected records, ignoring version counters and provenance. A dead symbol and
+/// an absent symbol both project as an absence.
+fn export_delta_is_present(base: &Snapshot, exported: &Snapshot, incoming: &Snapshot) -> bool {
+    let same_symbol = |a: Option<&SymbolVersion>, b: Option<&SymbolVersion>| match (
+        a.filter(|sv| sv.alive),
+        b.filter(|sv| sv.alive),
+    ) {
+        (Some(a), Some(b)) => same_record(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    let same_container = |a: Option<&Container>, b: Option<&Container>| match (a, b) {
+        (Some(a), Some(b)) => a.members == b.members && container_meta_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    base.symbols
+        .keys()
+        .chain(exported.symbols.keys())
+        .all(|id| {
+            let version = exported.symbols.get(id);
+            same_symbol(base.symbols.get(id), version)
+                || same_symbol(incoming.symbols.get(id), version)
+        })
+        && base
+            .containers
+            .keys()
+            .chain(exported.containers.keys())
+            .all(|id| {
+                let container = exported.containers.get(id);
+                same_container(base.containers.get(id), container)
+                    || same_container(incoming.containers.get(id), container)
+            })
+}
+
+/// A matching symbol receipt identifies a possible export, including older exports without
+/// branch metadata. Link a commit only if the incoming snapshot covers its full delta from
+/// the fork, so a selected export or a reviewer edit cannot mark missing work as merged.
+fn landed_export_commits(
+    store: &dyn ObjectStore,
+    expected: &Commit,
+    incoming: &Snapshot,
+    restored: &BTreeMap<SymbolId, ExportProvenance>,
+) -> Result<Vec<Commit>, StoreError> {
+    if restored.is_empty() {
+        return Ok(Vec::new());
+    }
+    let existing = store.ancestors(&expected.commit_id)?;
+    let origins: BTreeSet<CommitId> = restored
+        .values()
+        .map(|prov| &prov.last_commit)
+        .filter(|id| !existing.contains(*id))
+        .cloned()
+        .collect();
+    if origins.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates = origins.clone();
+    candidates.extend(store.list_refs().into_values());
+    let mut landed = BTreeMap::new();
+    for id in candidates.difference(&existing) {
+        let ancestry = store.ancestors(id)?;
+        if ancestry.is_disjoint(&origins) {
+            continue;
+        }
+        let tip = store.get_commit(id)?;
+        let base = ancestry
+            .intersection(&existing)
+            .map(|cid| store.get_commit(cid))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max_by(|a, b| (a.seq, &a.commit_id).cmp(&(b.seq, &b.commit_id)));
+        let Some(base) = base else {
+            continue;
+        };
+        let snapshot = |c: &Commit| match store.get_snapshot(&c.snapshot_id) {
+            Ok(snap) => Ok(Some(snap)),
+            Err(StoreError::SnapshotNotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        };
+        let (Some(base), Some(exported)) = (snapshot(&base)?, snapshot(&tip)?) else {
+            continue;
+        };
+        if export_delta_is_present(&base, &exported, incoming) {
+            landed.insert(id.clone(), (tip, ancestry));
+        }
+    }
+    Ok(landed
+        .iter()
+        .filter(|(id, _)| {
+            !landed
+                .iter()
+                .any(|(other, (_, ancestry))| other != *id && ancestry.contains(*id))
+        })
+        .map(|(_, (tip, _))| tip.clone())
+        .collect())
 }

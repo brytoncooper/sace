@@ -313,3 +313,111 @@ fn extraneous_or_malformed_resolutions_fail_closed() {
     );
     assert_eq!(preview["ok"], json!(false), "{preview:#}");
 }
+
+#[test]
+fn branch_merge_tolerates_inherited_dangling_refs_but_rejects_new_ones() {
+    let mut initial = root();
+    initial
+        .symbols
+        .get_mut("s0")
+        .unwrap()
+        .refs
+        .insert(sace_model::DependencyEdge {
+            to: "missing_from_import".into(),
+            kind: sace_model::EdgeKind::Calls,
+        });
+    initial.compute_id();
+    let mut srv = Harness::new();
+    srv.store = MemoryStore::init_with_root(initial, "main").0;
+    let left = srv.fork_and_edit("left", &[("s1", body_with_locals(&["left"]))]);
+    let right = srv.fork_and_edit("right", &[("s2", body_with_locals(&["right"]))]);
+    let merged = srv.ok("merge_branches", json!({ "commits": [left, right] }));
+    let base = srv.main_head();
+    assert_eq!(merged["commit_id"], json!(&base), "{merged:#}");
+    assert!(
+        srv.snapshot_at(&base).symbols["s0"]
+            .resolved_deps()
+            .contains("missing_from_import")
+    );
+
+    let mut srv = Harness::new();
+    let base = srv.main_head();
+    let added_call = MockBody {
+        expected_contracts: BTreeMap::from([("s1".into(), "1.0".into())]),
+        ..MockBody::default()
+    };
+    srv.ok("create_branch", json!({ "name": "caller" }));
+    let mut engine = sace_engine::CommitEngine::new(2);
+    let tx = engine.begin_tx(&mut srv.store, "caller", "caller").unwrap();
+    engine
+        .stage_write(
+            &srv.store,
+            &srv.adapter,
+            tx,
+            make_symbol("s2", "fn2", "value", "c0", "1.0", &added_call, 2, None),
+            std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    engine.commit(&mut srv.store, &srv.adapter, tx).unwrap();
+    let caller = srv.store.get_ref("caller").unwrap();
+    assert!(
+        srv.snapshot_at(&caller).symbols["s2"]
+            .resolved_deps()
+            .contains("s1")
+    );
+    srv.ok("create_branch", json!({ "name": "delete-target" }));
+    let tx = srv.ok("begin_tx", json!({ "ref": "delete-target" }))["tx_id"]
+        .as_u64()
+        .unwrap();
+    srv.ok("delete_symbol", json!({ "tx_id": tx, "symbol_id": "s1" }));
+    let deletion = srv.ok("commit", json!({ "tx_id": tx }));
+    let rejected = srv.refused(
+        "merge_branches",
+        json!({ "commits": [json!(caller), deletion["commit_id"]] }),
+    );
+    assert!(
+        rejected.contains("cross-branch dangling ref to `s1`"),
+        "{rejected}"
+    );
+    assert_eq!(srv.main_head(), base);
+}
+
+#[test]
+fn descendant_merges_into_main_with_foreign_restored_provenance() {
+    let mut srv = Harness::new();
+    let root = srv.main_head();
+    let exported = srv.fork_and_edit("exported", &[("s0", body_with_locals(&["exported"]))]);
+    let mut snapshot = srv.snapshot_at(&exported);
+    assert_eq!(snapshot.symbols["s0"].last_commit, exported);
+    let independent = srv.fork_and_edit("upstream", &[("s1", body_with_locals(&["upstream"]))]);
+    snapshot.symbols.insert(
+        "s1".into(),
+        srv.snapshot_at(&independent).symbols["s1"].clone(),
+    );
+    snapshot.compute_id();
+
+    let imported = sace_model::Commit::new(
+        vec![root.clone()],
+        srv.store.put_snapshot(snapshot).unwrap(),
+        "git-sync",
+        2,
+        ["s0".into(), "s1".into()].into_iter().collect(),
+    );
+    let imported = srv.store.put_commit(imported).unwrap();
+    assert!(!srv.store.ancestors(&imported).unwrap().contains(&exported));
+    srv.store
+        .cas_ref("main", Some(&root), imported.clone())
+        .unwrap();
+
+    let edited = body_with_locals(&["updated"]);
+    let tip = srv.fork_and_edit("descendant", &[("s0", edited.clone())]);
+    let merged = srv.ok("merge_branches", json!({ "commits": [&tip] }));
+    let head = srv.main_head();
+    assert_eq!(merged["commit_id"], json!(&head), "{merged:#}");
+    let parents = srv.store.get_commit(&head).unwrap().parents;
+    assert!(
+        parents.contains(&imported) && parents.contains(&tip),
+        "{parents:?}"
+    );
+    assert_eq!(srv.snapshot_at(&head).symbols["s0"].body, edited);
+}

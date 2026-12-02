@@ -1715,6 +1715,11 @@ fn squash_merge_round_trip(tag: &str, review: Option<(&str, &str)>) -> (Value, V
     let sync = serde_json::to_value(&sync).unwrap();
 
     let origin = store.head_snapshot("origin-main").unwrap().0.commit_id;
+    assert_eq!(
+        store.ancestors(&origin).unwrap().contains(&c1),
+        review.is_none(),
+        "only the unchanged export should be linked into origin-main"
+    );
     let merged = server.handle(
         &mut store,
         &adapter,
@@ -1861,4 +1866,87 @@ fn export_pr_refuses_a_configured_branch_that_is_not_a_plain_ref_name() {
             .to_string();
         assert!(error.contains("invalid branch"), "{branch}: {error}");
     }
+}
+
+#[test]
+fn pull_from_git_links_the_exported_feature_after_a_clean_squash() {
+    let (repo, _, mut store, adapter, _) = init_tracked_repo("pull_exported_feature");
+    let root = store.get_ref("main").unwrap();
+    let mut server = McpServer::new(2, 10);
+    let (_, snapshot) = store.head_snapshot("main").unwrap();
+    let tax = find(&snapshot, "calculateTax");
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "create_branch",
+        json!({ "name": "feature" }),
+    );
+    let tx = call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "begin_tx",
+        json!({ "ref": "feature" }),
+    )["tx_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "replace_in_symbol",
+        json!({ "tx_id": tx, "symbol_id": tax.symbol_id, "old": AGENT_OLD, "new": AGENT_NEW }),
+    );
+    call(
+        &mut server,
+        &mut store,
+        &adapter,
+        "commit",
+        json!({ "tx_id": tx }),
+    );
+    let feature = store.get_ref("feature").unwrap();
+
+    let request = sace_git::pr::ExportPrRequest {
+        target_ref: Some("feature".into()),
+        ..Default::default()
+    };
+    let report = sace_git::pr::export_pr(
+        &mut store,
+        &adapter,
+        &repo,
+        &request,
+        &sace_git::pr::GitTarget::default(),
+    )
+    .unwrap();
+    let [export] = report.slices.as_slice() else {
+        panic!("expected one exported slice: {report:?}");
+    };
+    git(&repo, &["merge", "--squash", "-q", &export.branch]);
+    git(&repo, &["commit", "-qm", "Squashed tax update"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+
+    let pull = sace_git::pull_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &sace_git::PullOptions::default(),
+    )
+    .unwrap();
+    assert!(pull.merged, "{pull:?}");
+    assert!(pull.sync.provenance_restored.contains(&tax.symbol_id));
+    let sync = pull.sync.commit.unwrap();
+    assert_eq!(sync.parents, vec![root, feature.clone()]);
+    let main = store.get_ref("main").unwrap();
+    assert!(store.ancestors(&main).unwrap().contains(&feature));
+    assert_eq!(main, sync.commit_id);
+    let again = sace_git::pull_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        &sace_git::PullOptions::default(),
+    )
+    .unwrap();
+    assert!(again.sync.commit.is_none());
+    assert_eq!(store.get_ref("main").unwrap(), main);
 }

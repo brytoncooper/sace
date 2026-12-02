@@ -146,10 +146,24 @@ module merge {
 
   /// Pure N-way merge of any non-empty set of commits `cids`.
   pure def mergeCommits(dag: CommitId -> Commit, cids: Set[CommitId]): MergeResult = {
-    val perSym = SYMS.mapBy(s => mergeOneSym(dag, cids, s))
+    val parents = if (BUG == "ignore dominance") cids else
+      cids.filter(p => not(cids.exists(q => strictlyBefore(dag, p, q))))
+    val perSym = SYMS.mapBy(s => mergeOneSym(dag, parents, s))
     val structOk = SYMS.forall(s => perSym.get(s).ok)
     val mergedSnap = SYMS.mapBy(s => perSym.get(s).entry)
-    val semOk = BUG == "skip semantic check" or snapshotValid(mergedSnap)
+    val semOk = BUG == "skip semantic check" or parents.size() == 1 or
+      SYMS.filter(x => mergedSnap.get(x).alive).forall(x => and {
+        mergedSnap.get(x).calls.keys().forall(callee =>
+          callValid(mergedSnap, x, callee) or (
+            not(mergedSnap.get(callee).alive) and
+            parents.size() > 0 and parents.forall(p => {
+              val parent = dag.get(p).snap
+              parent.get(x).alive and parent.get(x).calls.keys().contains(callee) and
+                not(parent.get(callee).alive)
+            })
+          )),
+        scopeUnique(mergedSnap, x),
+      })
     {
       ok: structOk and semOk,
       structuralConflict: not(structOk),
@@ -352,6 +366,40 @@ module merge {
     allCids.forall(c =>
       dag.get(c).ancestors.forall(anc =>
         mergeCommits(dag, allCids.union(Set(anc))) == baseRes))
+  }
+  // Imported snapshots can contain foreign provenance and already-dangling edges.
+  pure val importedMergeRules = {
+    val f = { ...gone0, alive: true, name: "f" }
+    val g = { ...gone0, alive: true, name: "g" }
+    val h = { ...gone0, alive: true, name: "h" }
+    val root = Map("f" -> f, "g" -> g, "h" -> h)
+    val restored = root.set("f", { ...f, bodyVer: 1, metaVer: 1, lastCommit: 1 })
+    val tip = root.set("f", { ...f, bodyVer: 3, metaVer: 3, lastCommit: 3 })
+    val imported = Map(
+      0 -> { parents: Set(), ancestors: Set(0), snap: root },
+      1 -> { parents: Set(0), ancestors: Set(0, 1), snap: restored },
+      2 -> { parents: Set(0), ancestors: Set(0, 2), snap: restored },
+      3 -> { parents: Set(2), ancestors: Set(0, 2, 3), snap: tip },
+    )
+    val caller = { ...h, bodyVer: 1, lastCommit: 1, calls: Map("g" -> 0) }
+    val removed = { ...gone0, metaVer: 2, lastCommit: 2 }
+    val baseline = root.set("h", caller).set("g", removed)
+    val inherited = Map(
+      0 -> { parents: Set(), ancestors: Set(0), snap: baseline },
+      1 -> { parents: Set(0), ancestors: Set(0, 1), snap: baseline },
+      2 -> { parents: Set(0), ancestors: Set(0, 2), snap: baseline },
+    )
+    val introduced = Map(
+      0 -> { parents: Set(), ancestors: Set(0), snap: root },
+      1 -> { parents: Set(0), ancestors: Set(0, 1), snap: root.set("h", caller) },
+      2 -> { parents: Set(0), ancestors: Set(0, 2), snap: root.set("g", removed) },
+    )
+    val fastForward = mergeCommits(imported, Set(2, 3))
+    and {
+      fastForward.ok and fastForward.snap == tip,
+      mergeCommits(inherited, Set(1, 2)).ok,
+      mergeCommits(introduced, Set(1, 2)).semanticConflict,
+    }
   }
 
   // ── Observations (reachability) ──────────────────────────────────────────

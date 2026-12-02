@@ -107,6 +107,9 @@ check_merge() {
   tlc $f "bug: skip semantic check    -> unsound branch"       bugSkipSemantic   "allBranchesSound"         violation
   tlc $f "bug: last writer wins       -> silent overwrite"     bugLastWriterWins "noSilentOverwrite"        violation
   tlc $f "bug: ignore dominance       -> false conflict"       bugIgnoreDom      "dominanceNoFalseConflict" violation
+  sim $f "real: imported provenance and inherited dangling refs" real3 "importedMergeRules" 1 1 ok
+  sim $f "bug: ancestor considered despite restored provenance" bugIgnoreDom "importedMergeRules" 1 1 violation
+  sim $f "bug: newly dangling reference accepted" bugSkipSemantic "importedMergeRules" 1 1 violation
   obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"

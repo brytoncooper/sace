@@ -117,15 +117,24 @@ impl MergeEngine {
         Some(out)
     }
 
-    /// Whole-snapshot core checks (`coreValid`, `proofs/SACE/Adapter.lean`): every resolved ref
-    /// of a live symbol points at a live symbol, and no two live symbols share a scope key,
-    /// except a pair that already shares that key in EVERY parent (issue #78, see
-    /// [`inherited_scope_collision`]): the merge did not introduce it, so a baseline collision
-    /// in an untouched file never blocks an unrelated merge.
-    ///
-    /// `O(E + N log N)`: one pass indexes live symbols by `ScopeKey`, a second emits the
-    /// diagnostics in the order of the former all-pairs loop (per symbol in id order: its
-    /// dangling refs, then every other symbol with the same key, in id order).
+    /// A dangling reference is inherited only when every parent already has the exact
+    /// resolved edge from a live caller to a missing or dead target.
+    fn inherited_dangling_ref(
+        parents: &BTreeMap<CommitId, Snapshot>,
+        caller: &SymbolId,
+        target: &SymbolId,
+    ) -> bool {
+        !parents.is_empty()
+            && parents.values().all(|p| {
+                p.symbols
+                    .get(caller)
+                    .is_some_and(|sv| sv.alive && sv.resolved_deps().contains(target))
+                    && p.symbols.get(target).is_none_or(|sv| !sv.alive)
+            })
+    }
+
+    /// Whole-snapshot core checks for dangling resolved references and scope collisions.
+    /// A violation is inherited if every participating parent already had it.
     fn core_diagnostics(
         merged: &Snapshot,
         parents: &BTreeMap<CommitId, Snapshot>,
@@ -138,7 +147,7 @@ impl MergeEngine {
         for (sid, sv) in merged.live_symbols() {
             for dep in sv.resolved_deps() {
                 let dep_alive = merged.symbols.get(&dep).is_some_and(|d| d.alive);
-                if !dep_alive {
+                if !dep_alive && !Self::inherited_dangling_ref(parents, sid, &dep) {
                     diags.push(Diagnostic {
                         symbol_id: sid.clone(),
                         line: 1,
@@ -294,35 +303,56 @@ impl MergeEngine {
         resolutions: &BTreeMap<SymbolId, String>,
     ) -> Result<MergeOutcome, StoreError> {
         let unique_cids: BTreeSet<CommitId> = commit_ids.iter().cloned().collect();
-        assert!(
-            !unique_cids.is_empty(),
-            "merge_commits requires at least 1 commit"
-        );
+        if unique_cids.is_empty() {
+            return Err(StoreError::Backend(
+                "merge_commits requires at least 1 commit".into(),
+            ));
+        }
 
-        // Load snapshots & build ancestry map for all commits and symbol provenance commits.
+        // Compare branch ancestry before symbol provenance. Git can restore a symbol's
+        // provenance from outside its snapshot's ancestry.
+        let mut anc_map: BTreeMap<CommitId, BTreeSet<CommitId>> = unique_cids
+            .iter()
+            .map(|cid| Ok((cid.clone(), store.ancestors(cid)?)))
+            .collect::<Result<_, StoreError>>()?;
+        let maximal_cids: BTreeSet<CommitId> = unique_cids
+            .iter()
+            .filter(|cid| {
+                !unique_cids
+                    .iter()
+                    .any(|other| Self::strictly_before(&anc_map, cid, other))
+            })
+            .cloned()
+            .collect();
+        if maximal_cids.len() == 1
+            && resolutions.is_empty()
+            && let Some(cid) = maximal_cids.first()
+        {
+            let commit = store.get_commit(cid)?;
+            let snapshot = store.get_snapshot(&commit.snapshot_id)?;
+            return Ok(MergeOutcome::Merged(snapshot));
+        }
+
         let mut snaps: BTreeMap<CommitId, Snapshot> = BTreeMap::new();
-        let mut anc_map: BTreeMap<CommitId, BTreeSet<CommitId>> = BTreeMap::new();
         let mut all_syms: BTreeSet<SymbolId> = BTreeSet::new();
         let mut all_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
-
-        for cid in &unique_cids {
+        let relevant_ancestors: BTreeSet<_> = maximal_cids
+            .iter()
+            .flat_map(|cid| &anc_map[cid])
+            .cloned()
+            .collect();
+        for ancestor in relevant_ancestors {
+            if !anc_map.contains_key(&ancestor)
+                && let Ok(ancestry) = store.ancestors(&ancestor)
+            {
+                anc_map.insert(ancestor, ancestry);
+            }
+        }
+        for cid in &maximal_cids {
             let commit = store.get_commit(cid)?;
             let snap = store.get_snapshot(&commit.snapshot_id)?;
-            for sid in snap.symbols.keys() {
-                all_syms.insert(sid.clone());
-            }
-            for ctr_id in snap.containers.keys() {
-                all_ctrs.insert(ctr_id.clone());
-            }
-            let ancs = store.ancestors(cid)?;
-            for a in &ancs {
-                if !anc_map.contains_key(a)
-                    && let Ok(sub_ancs) = store.ancestors(a)
-                {
-                    anc_map.insert(a.clone(), sub_ancs);
-                }
-            }
-            anc_map.insert(cid.clone(), ancs);
+            all_syms.extend(snap.symbols.keys().cloned());
+            all_ctrs.extend(snap.containers.keys().cloned());
             snaps.insert(cid.clone(), snap);
         }
 
@@ -458,7 +488,7 @@ impl MergeEngine {
         // DELETED there (never resurrected), one absent at the base was CREATED; concurrent
         // `external_imports` edits are 3-way merged; any other divergent edit, delete-vs-modify,
         // or live symbol left in a deleted container is a semantic conflict.
-        let base_ctrs = Self::merge_base_containers(store, &anc_map, &unique_cids);
+        let base_ctrs = Self::merge_base_containers(store, &anc_map, &maximal_cids);
         // Live members (symbol-id order) and tombstone presence per container, grouped in one
         // pass so the per-container work below is linear in the symbol count, not `O(C * N)`.
         let mut ctr_live: BTreeMap<&ContainerId, Vec<(&SymbolId, u64)>> = BTreeMap::new();
@@ -906,6 +936,85 @@ mod tests {
             &"b".to_string(),
             &sym("a", "dup", "m1").scope_key()
         ));
+    }
+
+    #[test]
+    fn inherited_dangling_refs_do_not_hide_new_cross_branch_refs() {
+        let mut caller = sym("caller", "caller", "m1");
+        caller.refs.insert(DependencyEdge {
+            to: "missing".into(),
+            kind: EdgeKind::Calls,
+        });
+        caller.refs.insert(DependencyEdge {
+            to: "target".into(),
+            kind: EdgeKind::Calls,
+        });
+        caller.rehash();
+        let target = sym("target", "target", "m1");
+        let left = snap(&[caller.clone(), target]);
+        let right = snap(&[{
+            let mut caller = caller.clone();
+            caller.refs.retain(|dep| dep.to != "target");
+            caller.rehash();
+            caller
+        }]);
+        let merged = snap(&[caller]);
+        let diags = MergeEngine::core_diagnostics(&merged, &parents(vec![left, right]));
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].message, "cross-branch dangling ref to `target`");
+    }
+
+    #[test]
+    fn ancestor_tip_with_restored_provenance_cannot_conflict_with_descendant() {
+        let (mut store, root) = resolution_repo();
+        let exported = branch(
+            &mut store,
+            &root,
+            "export",
+            &[
+                ("f", "fn f() { exported }"),
+                ("g", "fn g() { export only }"),
+            ],
+        );
+        let ancestor = branch(
+            &mut store,
+            &root,
+            &exported,
+            &[("f", "fn f() { exported }")],
+        );
+        let tip = branch(&mut store, &ancestor, "tip", &[("f", "fn f() { updated }")]);
+        let peer = branch(&mut store, &ancestor, "peer", &[("g", "fn g() { peer }")]);
+        // Only the redundant ancestor carries the restored version in the N-way case.
+        let independent = branch(
+            &mut store,
+            &root,
+            "independent",
+            &[("g", "fn g() { independent }")],
+        );
+        let adapter = BodyAdapter::default();
+
+        let expected = store
+            .get_snapshot(&store.get_commit(&tip).unwrap().snapshot_id)
+            .unwrap();
+        let fast_forward =
+            MergeEngine::merge_commits(&store, &adapter, &[ancestor.clone(), tip.clone()]).unwrap();
+        assert_eq!(fast_forward, MergeOutcome::Merged(expected));
+
+        let maximal =
+            MergeEngine::merge_commits(&store, &adapter, &[tip.clone(), independent.clone()])
+                .unwrap();
+        assert!(matches!(maximal, MergeOutcome::Merged(_)), "{maximal:?}");
+        let with_ancestor =
+            MergeEngine::merge_commits(&store, &adapter, &[ancestor, tip.clone(), independent])
+                .unwrap();
+        assert_eq!(with_ancestor, maximal);
+
+        // A maximal peer still carrying the restored version can produce a genuine conflict.
+        let with_peer = MergeEngine::merge_commits(&store, &adapter, &[tip, peer]).unwrap();
+        assert!(
+            matches!(with_peer, MergeOutcome::Conflicts(_)),
+            "{with_peer:?}"
+        );
     }
 
     // ─── Issue #57: manual conflict resolutions ──────────────────────────────────────────

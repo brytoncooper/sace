@@ -381,4 +381,89 @@ theorem mergeN_no_silent_body_overwrite
   · -- Case 2: Orthogonal merge explicitly guarantees unique maximal `bodyVer`!
     rw [hUniqB bv₁ hMax₁, hUniqB bv₂ hMax₂]
 
+/-- Parent selection depends on snapshot ancestry only. The symbol provenance recorded in a
+    snapshot can refer to a commit outside that ancestry after a Git round trip. -/
+def maximalParent (before : CommitId → CommitId → Prop) (parents : CommitId → Prop)
+    (p : CommitId) : Prop :=
+  parents p ∧ ∀ q, parents q → ¬ before p q
+
+theorem ancestor_parent_is_excluded
+    {before : CommitId → CommitId → Prop} {parents : CommitId → Prop}
+    {older newer : CommitId} (hnewer : parents newer) (hbefore : before older newer) :
+    ¬ maximalParent before parents older :=
+  fun hold => hold.2 newer hnewer hbefore
+
+/-- A singleton maximal parent gives exactly that parent's snapshot, regardless of the
+    provenance stored in excluded snapshots. -/
+theorem maximal_parent_is_tip
+    {before : CommitId → CommitId → Prop} {parents : CommitId → Prop} {tip : CommitId}
+    (htip : maximalParent before parents tip)
+    (hdom : ∀ p, parents p → p ≠ tip → before p tip) (p : CommitId) :
+    maximalParent before parents p ↔ p = tip := by
+  constructor
+  · intro hp
+    by_cases heq : p = tip
+    · exact heq
+    · exact False.elim (ancestor_parent_is_excluded htip.1 (hdom p hp.1 heq) hp)
+  · rintro rfl
+    exact htip
+
+/-- Adding an input that is already an ancestor of an input leaves every maximal parent
+    unchanged, including when the added input carries a different symbol version. -/
+theorem maximal_parent_add_ancestor
+    {before : CommitId → CommitId → Prop} {parents : CommitId → Prop}
+    {older newer p : CommitId}
+    (htrans : ∀ a b c, before a b → before b c → before a c)
+    (hnewer : parents newer) (hbefore : before older newer) :
+    maximalParent before (fun q => parents q ∨ q = older) p ↔
+      maximalParent before parents p := by
+  constructor
+  · intro hp
+    refine ⟨?_, fun q hq => hp.2 q (Or.inl hq)⟩
+    rcases hp.1 with hp | rfl
+    · exact hp
+    · exact False.elim (hp.2 newer (Or.inl hnewer) hbefore)
+  · intro hp
+    refine ⟨Or.inl hp.1, ?_⟩
+    intro q hq hpq
+    rcases hq with hq | heq
+    · exact hp.2 q hq hpq
+    · have hpo : before p older := heq ▸ hpq
+      exact hp.2 newer hnewer (htrans p older newer hpo hbefore)
+
+section DanglingRefs
+
+variable {SymId ContainerId Namespace Name Contract Body : Type}
+variable (A : LanguageAdapter SymId ContainerId Namespace Name Contract Body)
+variable (snap : CommitId → Snapshot SymId ContainerId Namespace Name Contract Body)
+
+/-- A resolved reference is dangling when its caller is live and its target is absent or dead.
+    Absence is represented by a dead entry in the total Lean snapshot. -/
+def danglingRef (s : Snapshot SymId ContainerId Namespace Name Contract Body)
+    (caller target : SymId) : Prop :=
+  (s.syms caller).alive = true ∧ A.deps (s.syms caller) target ∧ (s.syms target).alive ≠ true
+
+def inheritedDanglingRef (parents : CommitId → Prop) (caller target : SymId) : Prop :=
+  (∃ p, parents p) ∧ ∀ p, parents p → danglingRef A (snap p) caller target
+
+def newDanglingRef (parents : CommitId → Prop)
+    (merged : Snapshot SymId ContainerId Namespace Name Contract Body) (caller target : SymId) :
+    Prop :=
+  danglingRef A merged caller target ∧ ¬ inheritedDanglingRef A snap parents caller target
+
+theorem inherited_dangling_is_tolerated {parents : CommitId → Prop}
+    {merged : Snapshot SymId ContainerId Namespace Name Contract Body} {caller target : SymId}
+    (h : inheritedDanglingRef A snap parents caller target) :
+    ¬ newDanglingRef A snap parents merged caller target :=
+  fun hnew => hnew.2 h
+
+theorem dangling_with_clean_parent_is_rejected {parents : CommitId → Prop}
+    {merged : Snapshot SymId ContainerId Namespace Name Contract Body} {caller target : SymId}
+    {p : CommitId} (hp : parents p) (hclean : ¬ danglingRef A (snap p) caller target)
+    (hmerged : danglingRef A merged caller target) :
+    newDanglingRef A snap parents merged caller target :=
+  ⟨hmerged, fun h => hclean (h.2 p hp)⟩
+
+end DanglingRefs
+
 end SACE.Merge
