@@ -6,6 +6,7 @@
 pub use tool_profiles::ToolProfile;
 
 pub mod branches;
+pub mod deps;
 pub mod graph_audit;
 mod move_containers;
 
@@ -1400,6 +1401,7 @@ impl McpServer {
             all.push(Self::diff_refs_tool_schema());
             all.push(Self::diff_tx_tool_schema());
             all.push(Self::preview_tx_tool_schema());
+            all.push(deps::install_packages_tool_schema());
         }
         // Prototype branch tools (`branches.rs`).
         if let (Value::Array(all), Value::Array(more)) = (&mut tools, Self::branch_tool_schemas()) {
@@ -2691,6 +2693,8 @@ impl McpServer {
             "list_unresolved" => self.list_unresolved_tool(store, &req.params, ref_name),
 
             "run_tests" => self.run_tests_tool(store, adapter, &req.params),
+
+            "install_packages" => self.deps_tool(store, adapter, &req.session_id, &req.params),
 
             "log_commits" => {
                 let limit = usize_param(

@@ -13,6 +13,7 @@ pub mod in_process;
 pub mod mcp_http;
 pub mod metrics;
 pub mod pressure;
+pub mod project_new;
 pub mod promote;
 pub mod proxy;
 pub mod registry;

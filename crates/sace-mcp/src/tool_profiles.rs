@@ -332,10 +332,11 @@ mod tests {
 
     /// Hard per-profile byte budgets of the `{"tools": [...]}` result (#72). Raising one is a
     /// deliberate, reviewed decision: every byte is paid by every MCP session.
-    /// Wave 1 adds `apply_edits`, `read_neighborhood`, `diff_refs` and `export_pr`.
+    /// Wave 1 adds `apply_edits`, `read_neighborhood`, `diff_refs` and `export_pr`; #160 adds
+    /// `install_packages` (`full` only, ~820 bytes).
     fn byte_budget(profile: ToolProfile) -> usize {
         match profile {
-            ToolProfile::Full => 27_400,
+            ToolProfile::Full => 28_300,
             ToolProfile::Core => 13_000,
             ToolProfile::Graph => 7_700,
         }

@@ -2386,9 +2386,10 @@ mod tests {
         assert!(begin["inputSchema"]["properties"]["lease_ms"].is_object());
         // A profile never changes what a role may call.
         assert_eq!(super::required_role("gc_sweep"), Role::Admin);
-        // Wave 1 adds apply_edits, read_neighborhood, diff_refs and export_pr.
+        // Wave 1 adds apply_edits, read_neighborhood, diff_refs and export_pr; #160 adds
+        // install_packages (full only).
         for (profile, budget) in [
-            (ToolProfile::Full, 27_600),
+            (ToolProfile::Full, 28_500),
             (ToolProfile::Core, 13_150),
             (ToolProfile::Graph, 7_850),
         ] {
