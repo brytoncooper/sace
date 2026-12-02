@@ -28,6 +28,7 @@
 #        ./check.sh server_scheduler_lanes Model 27: 3-lane scheduler & weighted MemoryBudget admission control (bounded RAM, exclusive slots, zero fast-lane HOL, clean idle) (#101)
 #        ./check.sh group_commit_bisect Model 28: pre-commit bisecting group commit (soundness, zero reverts, MVCC serializability, bad-peer isolation) (#102)
 #        ./check.sh rebase_tx_rank_shift Model 29: rebase_tx mid-container rank-shift & body conflict safety (#63)
+#        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
 #   holds      exhaustive TLC invariant check (must be [ok])
@@ -830,7 +831,67 @@ check_adapter_residency() {
   echo
 }
 
+check_traces() {
+  (
+    set -e
+    local scratch model steps
+    local -a quint_cmd
+    if [ -x node_modules/.bin/quint ]; then
+      quint_cmd=(node_modules/.bin/quint)
+    else
+      quint_cmd=(quint)
+    fi
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    for model in commit merge; do
+      steps=8
+      if [ "$model" = commit ]; then steps=14; fi
+      "${quint_cmd[@]}" run "$model.qnt" --main "${model}Conformance" \
+        --init traceInit --step traceNext --backend typescript --seed 1 --max-steps "$steps" \
+        --out-itf="$scratch/$model.json" --verbosity 1
+    done
+    python3 - "$scratch" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+scratch = Path(sys.argv[1])
+for model, count in (("commit", 15), ("merge", 9)):
+    trace = json.loads((scratch / (model + ".json")).read_text(encoding="utf-8"))
+    states = trace["states"]
+    if trace["#meta"]["format"] != "ITF" or len(states) != count:
+        raise SystemExit(f"{model}: expected {count} ITF states; got {len(states)}")
+    for key in ("timestamp", "description"):
+        trace["#meta"].pop(key, None)
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    lines = [
+        "{",
+        '  "#meta": ' + compact(trace["#meta"]) + ",",
+        '  "vars": ' + compact(sorted(trace["vars"])) + ",",
+        '  "states": [',
+    ]
+    for index, state in enumerate(states):
+        lines.append("    {")
+        fields = [f"      {compact(k)}: {compact(v)}" for k, v in sorted(state.items())]
+        lines.append(",\n".join(fields))
+        lines.append("    }," if index + 1 < len(states) else "    }")
+    lines.extend(["  ]", "}", ""])
+    (scratch / (model + "_conformance.itf.json")).write_bytes("\n".join(lines).encode("utf-8"))
+PY
+    mkdir -p traces
+    for model in commit merge; do
+      cp "$scratch/${model}_conformance.itf.json" traces/
+    done
+    cd ..
+    cargo test -p sace-sim --test it quint_conformance
+  )
+}
+
 case "$which" in
+  traces)    check_traces; failed=$? ;;
   gc)        check_gc ;;
   merge)     check_merge ;;
   commit)    check_commit ;;
@@ -862,7 +923,7 @@ case "$which" in
   rebase_tx_rank_shift) check_rebase_tx_rank_shift ;;
   adapter_residency) check_adapter_residency ;;
   all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, merge, commit, warnings or all)"; exit 2 ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

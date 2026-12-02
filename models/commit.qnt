@@ -601,3 +601,71 @@ module bugTrustOldCheck     { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUN
 module bugSkipDerived       { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip derived in phase2").* }
 module bugSkipStructParent  { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip structural parent impact").* }
 module bugBlindReorder      { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "blind phase2 reorder").* }
+
+module commitConformance {
+  import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 4, MAX_RETRIES = 1, BUG = "none").*
+
+  var traceStep: int
+  var traceOp: (str, str, str, str)
+  var traceOutcome: str
+
+  action traceInit = all {
+    init,
+    traceStep' = 0,
+    traceOp' = ("init", "", "", ""),
+    traceOutcome' = "Ok",
+  }
+
+  action record(op: (str, str, str, str), outcome: str): bool = all {
+    traceStep' = traceStep + 1,
+    traceOp' = op,
+    traceOutcome' = outcome,
+  }
+
+  action localEdit(a: str, local: str): bool = all {
+    begin(a, Map("g" -> { ...main.syms.get("g"), locals: Set(local) }), Set()),
+    record(("local", a, "g", local), "Ok"),
+  }
+
+  action checkEdit(a: str): bool = all {
+    check(a),
+    record(("check", a, "", ""), "Ok"),
+  }
+
+  action commitEdit(a: str): bool = all {
+    commit(a),
+    record(("commit", a, "", ""), if (hasWriteConflict(tx.get(a))) "WriteConflict" else "Ok"),
+  }
+
+  // The full model only enables successful rebases. Observe the disabled guard
+  // as a rejected API attempt so the trace can assert that it leaves the tx intact.
+  action rebaseEdit(a: str): bool = {
+    val conflict = hasWriteConflict(tx.get(a))
+    all {
+      if (conflict) all {
+        main' = main, tx' = tx, commitSeq' = commitSeq,
+        lostUpdate' = lostUpdate, badReject' = badReject, rebased' = rebased,
+      } else rebaseTx(a),
+      record(("rebase", a, "", ""), if (conflict) "WriteConflict" else "Ok"),
+    }
+  }
+
+  action traceNext =
+    if (traceStep == 0) localEdit("A", "first")
+    else if (traceStep == 1) all {
+      begin("B", Map("f" -> { ...main.syms.get("f"), name: "x" }), Set()),
+      record(("rename", "B", "f", "x"), "Ok"),
+    }
+    else if (traceStep == 2) checkEdit("B")
+    else if (traceStep == 3) commitEdit("B")
+    else if (traceStep == 4) rebaseEdit("A")
+    else if (traceStep == 5) checkEdit("A")
+    else if (traceStep == 6) commitEdit("A")
+    else if (traceStep == 7) localEdit("A", "left")
+    else if (traceStep == 8) localEdit("B", "right")
+    else if (traceStep == 9) checkEdit("A")
+    else if (traceStep == 10) checkEdit("B")
+    else if (traceStep == 11) commitEdit("A")
+    else if (traceStep == 12) rebaseEdit("B")
+    else all { traceStep == 13, commitEdit("B") }
+}
