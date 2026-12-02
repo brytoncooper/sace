@@ -29,11 +29,11 @@ rust-version = "1.96"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 proptest = "1"
-zstd = "0.13"
+zstd = "0.14"
 sace-model = { path = "crates/sace-model" }
 sace-engine = { path = "crates/sace-engine" }
 sace-store-sqlite = { path = "crates/sace-store-sqlite" }
