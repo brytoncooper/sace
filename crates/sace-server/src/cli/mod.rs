@@ -10,6 +10,8 @@ mod up;
 use options::Options;
 pub(crate) mod git;
 mod project;
+
+mod sgp_cmd;
 mod share;
 mod ui;
 pub use share::serve_shared;
@@ -32,7 +34,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         }
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" => {}
+        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -74,6 +76,8 @@ sace <command> [options]\n\n\
   share [--repo <id>]  Print an invitation for another computer\n\
   join <invite>   Connect this project to a shared repository\n\
   connect [client] Refresh the registered project's MCP config\n\
+  sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
+                  Run an SGP pipeline (uses stdin by default)\n\
   pr              Export a pull request through the daemon\n\
   diff [commit | from..to]  Review committed symbol changes [--repo <id>] [--path-prefix <path>]\n\
   doctor [path] [--json] Detect project adapters and check the daemon\n\
@@ -121,6 +125,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         }
         "new" => new_cmd::run(&home, args).await?,
         "deps" => deps_cmd::run(&home, args).await?,
+        "sgp" => sgp_cmd::run(&home, args).await?,
         "pr" => pr(&home, args).await?,
         "diff" => diff(&home, args).await?,
         "ui" | "dashboard" => {

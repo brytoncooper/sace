@@ -169,10 +169,28 @@ impl Parser<'_> {
                 self.skip_blank();
                 self.expect(b'=')?;
                 self.skip_blank();
-                let value = self.value()?;
-                self.end_of_line()?;
                 let mut full = current.clone();
                 full.extend(path);
+                let value = if matches!(full.as_slice(), [section, _, key]
+                    if section == "codegen" && key == "timeout_ms")
+                {
+                    let start = self.at;
+                    if self.peek() == Some(b'+') {
+                        self.at += 1;
+                    }
+                    while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
+                        self.at += 1;
+                    }
+                    let millis = self.text[start..self.at]
+                        .replace('_', "")
+                        .parse::<u64>()
+                        .map_err(|_| self.error("expected an unsigned decimal timeout_ms"))?;
+                    // Keep this field's decimal digits in the parser's existing scalar format.
+                    Value::String(millis.to_string())
+                } else {
+                    self.value()?
+                };
+                self.end_of_line()?;
                 self.insert(&mut root, &full, value)?;
             }
         }

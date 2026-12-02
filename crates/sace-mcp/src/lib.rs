@@ -103,6 +103,8 @@ pub struct McpServer {
     /// Which tools `tools/list` advertises (`--tool-profile` / `SACE_TOOL_PROFILE`, #72);
     /// `tools/call` accepts every tool regardless.
     tool_profile: ToolProfile,
+    /// Standalone dispatch owns every nested call. Policy-enforcing hosts supply their own dispatcher.
+    standalone_sgp: bool,
     /// Server-wide response budget of the unbounded read tools (`SACE_MCP_MAX_RESPONSE_BYTES`,
     /// default 25k tokens / 100 KB, `None` = off; `response_budget.rs`, #72).
     response_budget: Option<token_budget::TokenBudget>,
@@ -198,7 +200,10 @@ fn slug(text: &str) -> String {
 
 impl McpServer {
     pub fn new(max_retries: u32, max_warnings: usize) -> Self {
-        Self::with_limits(max_retries, max_warnings, 256, 512)
+        Self {
+            standalone_sgp: true,
+            ..Self::with_limits(max_retries, max_warnings, 256, 512)
+        }
     }
 
     pub fn with_limits(
@@ -224,6 +229,7 @@ impl McpServer {
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
             tool_profile: ToolProfile::default(),
+            standalone_sgp: false,
             local_config_path: None,
         }
     }
@@ -1418,7 +1424,7 @@ impl McpServer {
             { "name": "delete_container", "description": "Stage a container (file) deletion: ContainerNotEmpty while live symbols remain, unless cascade_symbols=true (tombstones them; advisory diagnostics for their callers)", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "cascade_symbols": { "type": "boolean" } } } },
             { "name": "update_container_imports", "description": "Edit a container's import / header lines. Prefer add / remove (remove applied first); external_imports replaces the whole list, and [] on a non-empty list needs confirm_clear=true. Revalidates every live member", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "add": { "type": "array", "items": { "type": "string" }, "description": "Kept if already present" }, "remove": { "type": "array", "items": { "type": "string" } }, "external_imports": { "type": "array", "items": { "type": "string" } }, "confirm_clear": { "type": "boolean" } } } },
             { "name": "create_symbol", "description": "Stage a new declaration in a live container (kind / namespace / display_name / visibility default from the adapter; refs + contract extracted; ScopeCollision on a same-scope create). Appended unless before_symbol_id / after_symbol_id (exclusive) names a live sibling, else InvalidPlacement", "inputSchema": { "type": "object", "required": ["tx_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "container_id": { "type": "string" }, "path": { "type": "string", "description": "Alternative to container_id" }, "body": { "type": "string" }, "display_name": { "type": "string" }, "kind": { "type": "string" }, "namespace": { "type": "string" }, "visibility": { "type": "string" }, "symbol_id": { "type": "string" }, "contract_surface": { "type": "string" }, "before_symbol_id": { "type": "string" }, "after_symbol_id": { "type": "string" } } } },
-            { "name": "run_tests", "description": "Run a test command (command + args, no shell) in an isolated scratch workspace projected from YOUR open tx (tx_id) or a ref / commit; repo_root is never mutated, host SACE_* / credential envs scrubbed. projection: auto (default; full <=2048 containers, else delta) | full | delta. timeout_ms 1000..300000 (default 60000; SACE_RUN_TESTS_DEFAULT/MAX_TIMEOUT_MS) kills process group; max_output_bytes 1024..262144 (default 65536)", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Executable, e.g. cargo" }, "suite": { "type": "string", "description": "sace.toml suite" }, "args": { "type": "array", "items": { "type": "string" } }, "tx_id": { "type": "integer" }, "ref": { "type": "string", "description": "Ref / commit when no tx_id (default main)" }, "projection": { "type": "string", "enum": ["auto", "full", "delta"] }, "timeout_ms": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "impacted_only": { "type": "boolean", "description": "With tx_id: run only the tests find_impacted_tests selects (cargo test, pytest, node --test, phpunit, vitest, nx, xcodebuild, gradle filters); falls back to the full command, see impact_note. Default false" } } } }
+            { "name": "run_tests", "description": "Run commands without a shell in one scratch projection. Scrubs credentials. Per-command defaults: 60000 ms, 65536 bytes.", "inputSchema": { "type": "object", "properties": { "command": { "type": "string" }, "commands": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "description": "Ordered [program, ...args]. Exclusive with command, args, suite." }, "fail_fast": { "type": "boolean", "default": true }, "suite": { "type": "string", "description": "sace.toml suite" }, "args": { "type": "array", "items": { "type": "string" } }, "tx_id": { "type": "integer" }, "ref": { "type": "string", "description": "Ref or commit (default main)." }, "projection": { "type": "string", "enum": ["auto", "full", "delta"] }, "timeout_ms": { "type": "integer" }, "max_output_bytes": { "type": "integer" }, "impacted_only": { "type": "boolean", "description": "Filter supported commands to impacted tests with tx_id. See impact_note." } } } }
         ]);
         // Commit-history tools: a second literal (one `json!` this size hits the macro
         // recursion limit).
@@ -1447,11 +1453,23 @@ impl McpServer {
             all.push(read_symbols::read_symbols_tool_schema());
             all.push(read_neighborhood::read_neighborhood_tool_schema());
             all.push(Self::stage_batch_tool_schema());
+            all.push(json!({
+                "name": "run_codegen",
+                "description": "Run a configured generator and stage its outputs.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["tx_id", "name"],
+                    "properties": {
+                        "tx_id": { "type": "integer" },
+                        "name": { "type": "string" }
+                    }
+                }
+            }));
             all.push(Self::apply_edits_schema());
             all.push(Self::pull_from_git_tool_schema());
             all.push(json!({
                 "name": "export_pr",
-                "description": "Export commits as one PR or a stack against the base branch",
+                "description": "Export a PR or stack",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1466,7 +1484,15 @@ impl McpServer {
                         "draft": { "type": "boolean" },
                         "dry_run": { "type": "boolean" },
                         "push": { "type": "boolean" },
-                        "open_pr": { "type": "boolean" }
+                        "open_pr": { "type": "boolean" },
+                        "affected_tests_file": {
+                            "type": "string",
+                            "description": "Repo-relative JSON output"
+                        },
+                        "include_affected_tests_in_body": {
+                            "type": "boolean",
+                            "description": "PR body section (default: auto)"
+                        }
                     }
                 }
             }));
@@ -1484,6 +1510,22 @@ impl McpServer {
         adapter: &dyn LanguageAdapter,
         req: &ToolRequest,
     ) -> ToolResponse {
+        if req.tool == "sgp" {
+            if !self.standalone_sgp {
+                return sgp::host_dispatch_required();
+            }
+            return sgp::run(&req.params, |tool, params| {
+                self.handle(
+                    store,
+                    adapter,
+                    &ToolRequest {
+                        session_id: req.session_id.clone(),
+                        tool: tool.into(),
+                        params,
+                    },
+                )
+            });
+        }
         if req.tool == "stage_batch" {
             return self.stage_batch(store, adapter, req);
         }
@@ -2084,25 +2126,12 @@ impl McpServer {
                 }
             }
 
-            "export_pr" if !req.params.is_object() => {
-                Err("export_pr arguments must be an object".into())
-            }
-            "export_pr" => {
-                serde_json::from_value::<sace_git::pr::ExportPrRequest>(req.params.clone())
-                    .map_err(|e| format!("invalid export_pr arguments: {e}"))
-                    .and_then(|request| {
-                        let root = self
-                            .repo_root()
-                            .ok_or("export_pr requires a configured repo root")?;
-                        // `[bridges.git]` (#142, overlaid by local.toml) names the remote,
-                        // base branch and tracking ref.
-                        let defaults = self.git_bridge_strict(store)?.export_target();
-                        let report =
-                            sace_git::pr::export_pr(store, adapter, root, &request, &defaults)
-                                .map_err(|e| e.to_string())?;
-                        export_pr_reply(&*store, report)
-                    })
-            }
+            "export_pr" => req
+                .params
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "export_pr arguments must be an object".into())
+                .and_then(|params| affected_tests::export_pr_tool(self, store, adapter, params)),
 
             "export_git" => {
                 let out_dir = req
@@ -2778,6 +2807,19 @@ impl McpServer {
 
             "run_tests" => self.run_tests_tool(store, adapter, &req.params),
 
+            "run_codegen" => self
+                .run_codegen(store, adapter, &req.params)
+                .and_then(|report| {
+                    let error = report.error.clone();
+                    let value = to_json(report)?;
+                    if let Some(error) = error {
+                        failure_detail = Some(value);
+                        Err(error)
+                    } else {
+                        Ok(value)
+                    }
+                }),
+
             "install_packages" => self
                 .deps_tool(store, adapter, &req.session_id, &req.params)
                 .map_err(|error| {
@@ -3145,7 +3187,12 @@ fn grep_graph_at(
     Ok(json!({ "groups": groups, "symbols": symbols }))
 }
 
+pub(crate) fn sgp_tool_schema() -> Value {
+    json!({"name":"sgp","description":"Symbol Graph Protocol pipeline. For reads use list(prefix), search(query), grep(pattern), callers(target), read(targets,bodies,scope), neighborhood(targets), diff(from,to). For writes use edit(target,body or old+new), create(scope,path,body), delete(scope,target), rename(target,new_name), imports(target,add,remove), test(command,args or commands), commit(message), abort. Scope defaults to symbol; use container for paths. Raw symbol IDs, path::Name and call-local @sN work as symbol targets. Use $step.field to pass results. Mutations open a tx when needed. Clean drift retries up to 3 times.\nExplore: {\"steps\":[{\"id\":\"hits\",\"op\":\"callers\",\"target\":\"src/lib.rs::build\"},{\"op\":\"read\",\"targets\":\"$hits.symbol_ids\"}]}\nLand: {\"steps\":[{\"op\":\"edit\",\"target\":\"sym_build\",\"old\":\"false\",\"new\":\"true\"},{\"op\":\"test\",\"command\":\"cargo\",\"args\":[\"test\"]},{\"op\":\"commit\"}]}\nConflict: preserve the tx with keep_tx_on_error:true. Inspect with {\"tx\":{\"tx_id\":42,\"keep_tx_on_error\":true},\"steps\":[{\"op\":\"diff\"}]} to inspect staged changes.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string","default":"main"},"tx_id":{"type":"integer","minimum":0},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":["list","search","grep","callers","read","neighborhood","diff","edit","create","delete","rename","imports","test","commit","abort"]}}}}}}})
+}
+
 pub mod apply_edits;
+pub mod sgp;
 
 #[cfg(test)]
 mod agent_instructions_tests {
@@ -3235,3 +3282,8 @@ mod agent_instructions_tests {
         }
     }
 }
+
+mod codegen;
+
+/// Affected-tests metadata for Git PR exports.
+mod affected_tests;

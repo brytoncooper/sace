@@ -379,6 +379,9 @@ pub enum RunTarget {
 /// `run_tests` result (serialized verbatim as the MCP tool result).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestRunReport {
+    /// Ordered results for the commands that ran in a compound request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<CommandRunReport>>,
     pub passed: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
@@ -427,6 +430,20 @@ pub struct TestRunReport {
     /// `impacted_only`: how the run was narrowed, or why it ran in full.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact_note: Option<String>,
+}
+
+/// Result of a single command in a compound test run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandRunReport {
+    pub command: String,
+    pub args: Vec<String>,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
 }
 
 /// RAII scratch directory: removed unconditionally on drop.
@@ -521,12 +538,19 @@ fn wall_clock_now() -> Instant {
 pub struct PreparedTestRun {
     plan: Materialization,
     spec: TestRunSpec,
+    batch: Option<CommandBatch>,
     tx_id: Option<u64>,
     repo_root: Option<PathBuf>,
     impact: ImpactRun,
     /// Stable workspace to delta-sync into instead of a fresh ephemeral scratch dir
     /// ([`PreparedTestRun::with_workspace_slot`]).
     workspace_slot: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct CommandBatch {
+    commands: Vec<(String, Vec<String>)>,
+    fail_fast: bool,
 }
 
 impl PreparedTestRun {
@@ -566,6 +590,7 @@ impl PreparedTestRun {
             &self.spec,
             self.tx_id,
             self.workspace_slot.as_deref(),
+            self.batch.as_ref(),
         )?;
         Ok(self.impact.finish(report))
     }
@@ -620,6 +645,7 @@ pub fn prepare_tests(
     Ok(PreparedTestRun {
         plan,
         spec,
+        batch: None,
         tx_id,
         repo_root: repo_root.map(Path::to_path_buf),
         impact: ImpactRun::default(),
@@ -639,6 +665,59 @@ pub fn run_tests(
     prepare_tests(store, repo_root, target, spec.clone())?.run(adapter)
 }
 
+fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
+    let Some(commands) = params.get("commands") else {
+        return Ok(None);
+    };
+    if ["command", "args", "suite"]
+        .iter()
+        .any(|key| params.get(key).is_some())
+    {
+        return Err(
+            "`run_tests`: `commands` is exclusive with `command`, `args` and `suite`".into(),
+        );
+    }
+    if params.get("record_runtime_edges").and_then(Value::as_bool) == Some(true) {
+        return Err("`run_tests`: `commands` cannot record runtime edges".into());
+    }
+    let commands = commands
+        .as_array()
+        .filter(|commands| (1..=16).contains(&commands.len()))
+        .ok_or("`run_tests`: `commands` must contain 1 to 16 command arrays")?;
+    let commands = commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            let words = command
+                .as_array()
+                .and_then(|words| words.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+            let (program, args) = words
+                .as_deref()
+                .and_then(<[_]>::split_first)
+                .filter(|(program, args)| {
+                    !program.trim().is_empty()
+                        && !program.contains('\0')
+                        && args.iter().all(|arg| !arg.contains('\0'))
+                })
+                .ok_or_else(|| {
+                    format!("`run_tests`: `commands` entry {index} must contain a non-empty program and string arguments without NUL")
+                })?;
+            Ok((
+                (*program).to_string(),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+    let fail_fast = params
+        .get("fail_fast")
+        .map_or(Some(true), Value::as_bool)
+        .ok_or("`run_tests`: `fail_fast` must be a boolean")?;
+    Ok(Some(CommandBatch {
+        commands,
+        fail_fast,
+    }))
+}
+
 impl McpServer {
     /// Phase A of the `run_tests` tool: parse `params`, apply `impacted_only`, resolve the open
     /// tx (`tx_id`) or the committed `ref` / commit id (default `main`) and plan the workspace.
@@ -648,6 +727,7 @@ impl McpServer {
         params: &Value,
     ) -> Result<PreparedTestRun, String> {
         let ref_name = str_param(params, "ref").unwrap_or("main");
+        let batch = parse_command_batch(params)?;
         let mut command = str_param(params, "command").unwrap_or_default().to_string();
         let tx_id = params.get("tx_id").and_then(Value::as_u64);
         let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64);
@@ -673,12 +753,25 @@ impl McpServer {
                 Some(resolved)
             }
         };
+        if let Some(first) = batch.as_ref().and_then(|batch| batch.commands.first()) {
+            (command, args) = first.clone();
+        }
         let mut spec = TestRunSpec::new(command, args, timeout_ms, max_out);
         if let Some(suite) = suite {
             spec.env = suite.env;
             spec.cwd = suite.cwd;
         }
-        let (spec, impact) = self.impacted_run_spec(store, tx_id, impacted_only, spec)?;
+        let (spec, impact) = if batch.is_some() && impacted_only {
+            (
+                spec,
+                ImpactRun {
+                    tests: None,
+                    note: Some("compound test runs execute each command in full".to_string()),
+                },
+            )
+        } else {
+            self.impacted_run_spec(store, tx_id, impacted_only, spec)?
+        };
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
                 tx_id,
@@ -689,7 +782,9 @@ impl McpServer {
                 mode,
             },
         };
-        Ok(prepare_tests(store, self.repo_root(), target, spec)?.with_impact(impact))
+        let mut run = prepare_tests(store, self.repo_root(), target, spec)?.with_impact(impact);
+        run.batch = batch;
+        Ok(run)
     }
 
     /// `run_tests(suite: name)` (#142): the `[tests.<name>]` suite of the `sace.toml` the run
@@ -820,6 +915,7 @@ fn execute(
     spec: &TestRunSpec,
     tx_id: Option<u64>,
     workspace_slot: Option<&Path>,
+    batch: Option<&CommandBatch>,
 ) -> Result<TestRunReport, String> {
     let started = wall_clock_now();
 
@@ -882,21 +978,16 @@ fn execute(
     };
     let materialize_ms = elapsed_ms(started);
 
-    // 3. Run the command (in `spec.cwd` below the workspace root when the suite names one).
-    let run_dir = match &spec.cwd {
-        None => ws.clone(),
-        Some(cwd) => {
-            let dir = ws.join(cwd);
-            if !dir.is_dir() {
-                return Err(format!(
-                    "run_tests: working directory `{cwd}` does not exist in the workspace"
-                ));
-            }
-            dir
+    let run_dir = working_directory(&ws, spec.cwd.as_deref())?;
+    let (outcome, commands) = match batch {
+        Some(batch) => {
+            let (summary, commands) = execute_batch(batch, spec, &run_dir, repo_root)?;
+            (summary, Some(commands))
         }
+        None => (spawn_and_wait(spec, &run_dir, repo_root)?, None),
     };
-    let outcome = spawn_and_wait(spec, &run_dir, repo_root)?;
     let report = TestRunReport {
+        commands,
         passed: !outcome.timed_out && outcome.success,
         exit_code: outcome.exit_code,
         timed_out: outcome.timed_out,
@@ -926,6 +1017,82 @@ fn execute(
     };
     drop(scratch);
     Ok(report)
+}
+
+fn working_directory(workspace: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
+    let Some(cwd) = cwd else {
+        return Ok(workspace.to_path_buf());
+    };
+    let dir = workspace.join(cwd);
+    if !dir.is_dir() {
+        return Err(format!(
+            "run_tests: working directory `{cwd}` does not exist in the workspace"
+        ));
+    }
+    Ok(dir)
+}
+
+fn execute_batch(
+    batch: &CommandBatch,
+    spec: &TestRunSpec,
+    run_dir: &Path,
+    repo_root: Option<&Path>,
+) -> Result<(Outcome, Vec<CommandRunReport>), String> {
+    let mut reports = Vec::with_capacity(batch.commands.len());
+    for (command, args) in &batch.commands {
+        let mut command_spec = spec.clone();
+        command_spec.command.clone_from(command);
+        command_spec.args.clone_from(args);
+        let actual_spec = with_local_quint(command_spec, repo_root);
+        let started = wall_clock_now();
+        let outcome =
+            spawn_and_wait(&actual_spec, run_dir, repo_root).unwrap_or_else(|mut error| {
+                let truncated = error.len() > actual_spec.max_output_bytes;
+                error.truncate(error.floor_char_boundary(actual_spec.max_output_bytes));
+                Outcome {
+                    success: false,
+                    exit_code: None,
+                    timed_out: false,
+                    duration_ms: elapsed_ms(started),
+                    stdout: String::new(),
+                    stderr: error,
+                    truncated,
+                }
+            });
+        let passed = outcome.success && !outcome.timed_out;
+        reports.push(CommandRunReport {
+            command: command.clone(),
+            args: args.clone(),
+            passed,
+            exit_code: outcome.exit_code,
+            timed_out: outcome.timed_out,
+            duration_ms: outcome.duration_ms,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            truncated: outcome.truncated,
+        });
+        if !passed && batch.fail_fast {
+            break;
+        }
+    }
+
+    let summary = reports
+        .iter()
+        .find(|report| !report.passed)
+        .or_else(|| reports.last())
+        .ok_or("run_tests: no commands ran")?;
+    Ok((
+        Outcome {
+            success: summary.passed,
+            exit_code: summary.exit_code,
+            timed_out: reports.iter().any(|report| report.timed_out),
+            duration_ms: reports.iter().map(|report| report.duration_ms).sum(),
+            stdout: summary.stdout.clone(),
+            stderr: summary.stderr.clone(),
+            truncated: reports.iter().any(|report| report.truncated),
+        },
+        reports,
+    ))
 }
 
 /// Nearest ancestor directory of `rel` (relative to `root`) holding a package manifest, or `""`
@@ -3154,6 +3321,77 @@ mod tests {
     use super::{ScratchDir, TestRunSpec, spawn_and_wait};
     use std::process::{Command, Stdio};
     use std::time::Duration;
+
+    fn run_batch(params: &serde_json::Value) -> Result<super::TestRunReport, String> {
+        let (mut store, _) =
+            sace_engine::MemoryStore::init_with_root(sace_model::Snapshot::default(), "main");
+        let server = crate::McpServer::new(0, 0);
+        server
+            .prepare_run_tests(&mut store, params)?
+            .run(&sace_adapter_text::TextAdapter::new())
+    }
+
+    #[test]
+    fn compound_commands_share_the_projected_workspace() {
+        let report = run_batch(&serde_json::json!({
+            "commands": [["sh", "-c", "printf shared > marker"], ["cat", "marker"]],
+        }))
+        .unwrap();
+        assert!(report.passed);
+        assert_eq!(report.exit_code, Some(0));
+        let value = serde_json::to_value(report).unwrap();
+        let commands = value["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1]["stdout"], "shared");
+    }
+
+    #[test]
+    fn compound_commands_stop_on_first_failure_by_default() {
+        let report = run_batch(&serde_json::json!({
+            "commands": [["sh", "-c", "exit 7"], ["echo", "skipped"]],
+        }))
+        .unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(7));
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["commands"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compound_commands_can_continue_after_failure() {
+        let report = run_batch(&serde_json::json!({
+            "commands": [["sh", "-c", "exit 7"], ["echo", "ran"]],
+            "fail_fast": false,
+        }))
+        .unwrap();
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(7));
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["commands"][1]["stdout"], "ran\n");
+    }
+
+    #[test]
+    fn compound_commands_reject_invalid_or_conflicting_input() {
+        use serde_json::json;
+
+        for input in [
+            json!({"commands": []}),
+            json!({"commands": [[]]}),
+            json!({"commands": [[" "]]}),
+            json!({"commands": [["echo", 5]]}),
+            json!({"commands": vec![vec!["echo"]; 17]}),
+            json!({"commands": [["echo"]], "command": "echo"}),
+            json!({"commands": [["echo"]], "suite": "unit"}),
+            json!({"commands": [["echo"]], "args": ["extra"]}),
+            json!({"commands": [["echo"]], "fail_fast": "false"}),
+        ] {
+            let error = run_batch(&input).unwrap_err();
+            assert!(
+                error.contains("`commands`") || error.contains("`fail_fast`"),
+                "{input}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn kill_group_args_use_the_posix_signal_name_and_end_of_options() {

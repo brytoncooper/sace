@@ -653,6 +653,29 @@ pub fn tool_lane(tool: &str, has_tx: bool) -> JobLane {
 /// Cargo detection says so (`is_cargo`, the same test that hands out a Cargo slot), else by
 /// program ([`classify_test_command`]).
 pub fn run_tests_class(args: &Value, is_cargo: bool) -> TestClass {
+    if let Some(commands) = args.get("commands").and_then(Value::as_array) {
+        let floor = if is_cargo {
+            TestClass::Cargo
+        } else {
+            TestClass::Light
+        };
+        return commands
+            .iter()
+            .filter_map(Value::as_array)
+            .filter_map(|words| words.split_first())
+            .filter_map(|(program, words)| {
+                let program = program.as_str()?;
+                let words = words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                Some(classify_test_command(program, &words))
+            })
+            .chain(std::iter::once(floor))
+            .max_by_key(|class| class.weight_mb())
+            .unwrap_or(floor);
+    }
     if is_cargo {
         return TestClass::Cargo;
     }
@@ -1030,6 +1053,8 @@ mod tests {
         assert_eq!(TestClass::Cargo.weight_mb(), 2048);
         assert_eq!(TestClass::Jvm.weight_mb(), 3072);
         assert_eq!(TestClass::Light.weight_mb(), 256);
+        let batch = serde_json::json!({"commands": [["cargo", "test"], ["gradle", "test"]]});
+        assert_eq!(super::run_tests_class(&batch, true), TestClass::Jvm);
     }
 
     #[test]

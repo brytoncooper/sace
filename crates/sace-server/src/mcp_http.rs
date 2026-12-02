@@ -288,7 +288,9 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 /// Agents without `Admin` pull through REST, never by widening the MCP tool.
 pub fn required_role(tool: &str) -> Role {
     match tool {
-        "head"
+        // SGP authorizes each canonical subcall independently.
+        "sgp"
+        | "head"
         | "list_containers"
         | "search_symbols"
         | "grep_graph"
@@ -935,6 +937,7 @@ fn with_session_header(mut resp: Response, session_id: &str) -> Response {
 }
 
 /// Per-request context shared by every message of one `POST`.
+#[derive(Clone)]
 struct CallCtx<E> {
     env: E,
     claims: AgentClaims,
@@ -1252,6 +1255,7 @@ fn prepare_tool_call<E: McpEnv>(
     ctx: &CallCtx<E>,
     id: Value,
     params: &Value,
+    idempotency_key: Option<&str>,
 ) -> Result<PreparedCall, Dispatch> {
     let Some(tool) = params.get("name").and_then(Value::as_str) else {
         return Err(Dispatch::Reply(rpc_error(
@@ -1301,14 +1305,15 @@ fn prepare_tool_call<E: McpEnv>(
         );
     }
     let args = Value::Object(args);
-    let fingerprint = sha256_hex(
-        json!({ "name": tool, "arguments": args })
-            .to_string()
-            .as_bytes(),
-    );
+    let mut fingerprint_input = json!({ "name": tool, "arguments": args });
+    if tool == "sgp" {
+        // A token with fewer permissions cannot replay replies from privileged subcalls.
+        fingerprint_input["role"] = json!(ctx.claims.role);
+    }
+    let fingerprint = sha256_hex(fingerprint_input.to_string().as_bytes());
     // Model 20: an `Idempotency-Key` is scoped to the session that sent it, so another session of
     // the same Bearer agent can never replay (or collide with) this session's replies.
-    let scope = ctx.idempotency_key.as_ref().map(|key| {
+    let scope = idempotency_key.map(|key| {
         (
             ctx.repo_id.clone(),
             ctx.claims.agent_id.clone(),
@@ -1367,7 +1372,12 @@ fn prepare_tool_call<E: McpEnv>(
     }
     // Ownership is checked after the idempotency lookup: a replayed `commit` must return its
     // recorded reply even though the original call already released the tx.
-    if let Some(tx) = args.get("tx_id") {
+    let tx = if tool == "sgp" {
+        args.pointer("/tx/tx_id")
+    } else {
+        args.get("tx_id")
+    };
+    if let Some(tx) = tx {
         let refusal = match tx.as_u64() {
             None => Some(Dispatch::Reply(rpc_error(
                 id.clone(),
@@ -1441,7 +1451,7 @@ fn prepare_measured_call<E: McpEnv>(
                 .unwrap_or_else(|| telemetry::json_bytes(msg)),
         )
     });
-    match prepare_tool_call(ctx, id, params) {
+    match prepare_tool_call(ctx, id, params, ctx.idempotency_key.as_deref()) {
         Ok(mut call) => {
             call.metric = metric;
             Ok(call)
@@ -1501,7 +1511,9 @@ fn finish_tool_call<E: McpEnv>(
     let elapsed_ms = ctx.env.now_ms().saturating_sub(started_ms);
     let response = tool_response(&reply);
     ctx.env.record_tool(&tool, response.as_ref(), elapsed_ms);
-    if let Some(response) = &response {
+    if tool != "sgp"
+        && let Some(response) = &response
+    {
         after_tool_call(ctx, &tool, &args, response);
     }
     record_telemetry(ctx, metric, &reply, response.as_ref());
@@ -1534,19 +1546,81 @@ fn finish_tool_call<E: McpEnv>(
     Dispatch::Reply(reply)
 }
 
+/// Apply the same role, identity, session ownership and completion rules as a direct call.
+fn run_sgp_step<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value) -> sace_mcp::ToolResponse {
+    let params = json!({ "name": tool, "arguments": args });
+    // The outer call holds the idempotency claim for the entire pipeline.
+    let answer = match prepare_tool_call(ctx, Value::Null, &params, None) {
+        Ok(call) => {
+            let reply =
+                ctx.backend
+                    .handle_authenticated_jsonrpc(&ctx.session_id, &call.msg, &ctx.claims);
+            finish_tool_call(ctx, call, reply)
+        }
+        Err(answer) => answer,
+    };
+    let reply = match answer {
+        Dispatch::Reply(reply) | Dispatch::Refused(_, reply) => reply,
+        Dispatch::NoReply => Value::Null,
+    };
+    if let Some(response) = tool_response(&reply).and_then(|body| serde_json::from_value(body).ok())
+    {
+        return response;
+    }
+    let error = &reply["error"];
+    let code = match error["code"].as_i64() {
+        Some(rpc_code::FORBIDDEN) => "forbidden",
+        Some(rpc_code::LEASE_EXPIRED) => "lease_expired",
+        _ => "rpc_error",
+    };
+    sace_mcp::ToolResponse {
+        ok: false,
+        warnings: sace_engine::WarningDelivery::default(),
+        result: json!({
+            "code": code,
+            "error": {
+                "code": error["code"],
+                "message": error["message"].as_str().unwrap_or("tool returned no response"),
+            },
+        }),
+    }
+}
+
+/// Run a prepared call on a blocking worker for both buffered and streamed replies.
+fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> {
+    if msg["params"]["name"] != "sgp" {
+        return ctx
+            .backend
+            .handle_authenticated_jsonrpc(&ctx.session_id, msg, &ctx.claims);
+    }
+    let response = sace_mcp::sgp::run(&msg["params"]["arguments"], |tool, args| {
+        run_sgp_step(ctx, tool, &args)
+    });
+    let id = msg["id"].clone();
+    Some(match serde_json::to_string(&response) {
+        Ok(text) => rpc_result(
+            id,
+            json!({
+                "isError": !response.ok,
+                "content": [{ "type": "text", "text": text }],
+            }),
+        ),
+        Err(error) => rpc_error(id, rpc_code::INTERNAL_ERROR, error.to_string()),
+    })
+}
+
 /// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
 async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
     let call = match prepare_measured_call(ctx, msg) {
         Ok(call) => call,
         Err(answer) => return answer,
     };
-    let reply = run_backend(
-        ctx.backend.clone(),
-        ctx.session_id.clone(),
-        call.msg.clone(),
-        ctx.claims.clone(),
-    )
-    .await;
+    let worker_ctx = ctx.clone();
+    let backend_msg = call.msg.clone();
+    let reply = tokio::task::spawn_blocking(move || execute_tool_call(&worker_ctx, &backend_msg))
+        .await
+        .ok()
+        .flatten();
     finish_tool_call(ctx, call, reply)
 }
 
@@ -1831,13 +1905,10 @@ fn stream_tool_call<E: McpEnv>(
     let interval = ctx.env.progress_interval().max(Duration::from_millis(1));
     let (events, rx) = mpsc::channel::<Event>(STREAM_BUFFER);
     tokio::spawn(async move {
-        let backend = ctx.backend.clone();
-        let session_id = ctx.session_id.clone();
+        let worker_ctx = ctx.clone();
         let backend_msg = call.msg.clone();
-        let claims = ctx.claims.clone();
-        let mut execution = tokio::task::spawn_blocking(move || {
-            backend.handle_authenticated_jsonrpc(&session_id, &backend_msg, &claims)
-        });
+        let mut execution =
+            tokio::task::spawn_blocking(move || execute_tool_call(&worker_ctx, &backend_msg));
         let started = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval_at(started + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2283,6 +2354,10 @@ mod tests {
             (
                 "t-alice".to_string(),
                 claims("alice", Role::Commit, &[REPO]),
+            ),
+            (
+                "t-alice-read".to_string(),
+                claims("alice", Role::Read, &[REPO]),
             ),
             ("t-bob".to_string(), claims("bob", Role::Commit, &["*"])),
             (
@@ -2738,6 +2813,134 @@ mod tests {
             StatusCode::FORBIDDEN,
             "a committed tx is released"
         );
+    }
+
+    #[tokio::test]
+    async fn sgp_uses_the_hosted_role_and_session() {
+        let backend = seeded_mem_backend();
+        backend.state.lock().unwrap().0 = McpServer::with_limits(2, 10, 256, 512);
+        let app = app_with(backend);
+        let alice = initialize(&app, "t-alice").await;
+        let second_alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+        let reader = initialize(&app, "t-reader").await;
+
+        let list = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" });
+        let mut req = request(
+            Method::POST,
+            Some("t-reader"),
+            Some(&reader),
+            &[],
+            Some(&list),
+        );
+        *req.uri_mut() = format!("/v1/repos/{REPO}/mcp?profile=sgp").parse().unwrap();
+        let listed = send(&app, req).await.json();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "sgp");
+
+        let explored = call(
+            &app,
+            "t-reader",
+            &reader,
+            "sgp",
+            json!({ "steps": [{ "op": "read", "target": SYM }] }),
+        )
+        .await;
+        assert_eq!(explored.status, StatusCode::OK, "{}", explored.text);
+        assert_eq!(explored.tool()["ok"], true);
+
+        for step in [
+            json!({ "op": "edit", "target": SYM, "body": "fn greet() { denied() }" }),
+            json!({ "op": "test", "command": "cargo", "args": ["--version"] }),
+        ] {
+            let denied = call(&app, "t-reader", &reader, "sgp", json!({ "steps": [step] }))
+                .await
+                .tool();
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
+            assert_eq!(denied["result"]["tx_alive"], false, "{denied}");
+        }
+
+        let staged = call(
+            &app,
+            "t-alice",
+            &alice,
+            "sgp",
+            json!({ "steps": [{ "op": "edit", "target": SYM, "body": "fn greet() { hello() }" }] }),
+        )
+        .await
+        .tool();
+        assert_eq!(staged["ok"], true, "{staged}");
+        let tx_id = staged["result"]["tx_id"].as_u64().unwrap();
+        for (token, session) in [("t-alice", &second_alice), ("t-bob", &bob)] {
+            let denied = call(
+                &app,
+                token,
+                session,
+                "sgp",
+                json!({ "tx": { "tx_id": tx_id }, "steps": [{ "op": "abort" }] }),
+            )
+            .await;
+            assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text);
+        }
+
+        let commit = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "sgp",
+                "arguments": { "tx": { "tx_id": tx_id }, "steps": [{ "op": "commit" }] },
+            },
+        });
+        let req = request(
+            Method::POST,
+            Some("t-alice"),
+            Some(&alice),
+            &[
+                (header::ACCEPT.as_str(), "text/event-stream"),
+                (IDEMPOTENCY_HEADER, "sgp-commit"),
+            ],
+            Some(&commit),
+        );
+        let streamed = send(&app, req).await;
+        assert_eq!(streamed.status, StatusCode::OK, "{}", streamed.text);
+        let replies = sse_messages(&streamed.text);
+        let committed = super::tool_response(replies.last().unwrap()).unwrap();
+        assert_eq!(committed["ok"], true, "{committed}");
+        let replay = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "sgp-commit")],
+                Some(&commit),
+            ),
+        )
+        .await;
+        assert_eq!(replay.tool(), committed);
+        let reduced_role = send(
+            &app,
+            request(
+                Method::POST,
+                Some("t-alice-read"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "sgp-commit")],
+                Some(&commit),
+            ),
+        )
+        .await;
+        assert_eq!(reduced_role.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let head = call(&app, "t-bob", &bob, "head", json!({})).await.tool();
+        assert_eq!(
+            head["result"]["commit_id"],
+            committed["result"]["steps"][0]["result"]["commit_id"]
+        );
+        assert_eq!(head["result"]["agent_id"], "alice");
+        let closed = call(&app, "t-alice", &alice, "abort", json!({ "tx_id": tx_id })).await;
+        assert_eq!(closed.status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

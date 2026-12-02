@@ -50,6 +50,12 @@ match = ["backend/django/**/test_*.py"] # the test files this suite runs
 env = { DJANGO_ENV = "local_test" }
 requires_local = ["DJANGO_LOCAL_TEST_PG_PORT"]  # each machine provides it; never committed
 
+[codegen.tokens]
+command = "python3"
+args = ["assets/design-tokens/build_tokens.py"]
+allowed_output_paths = ["assets/design-tokens/tokens.*"]
+timeout_ms = 60_000
+
 [sandbox]
 reuse = ["frontend/node_modules"]       # host dirs run_tests relies on (see below)
 
@@ -61,7 +67,8 @@ tracking_ref = "origin-main"
 
 Paths are repo-relative with `/` separators on every OS. Globs use the text adapter's syntax: `*`
 (within a segment), `?`, `**` (any depth); a glob without `/` matches the file name. Only strings,
-booleans, arrays and tables are accepted. Unknown keys are refused with the list of valid ones.
+booleans, arrays and tables are accepted, with an unsigned decimal integer for `codegen.<name>.timeout_ms`.
+Unknown keys are refused with the list of valid ones.
 
 ### What each section does
 
@@ -71,8 +78,21 @@ booleans, arrays and tables are accepted. Unknown keys are refused with the list
 | `[[adapters]] root` / `project` | Passed to that adapter's sidecar as absolute `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`. The TypeScript adapter then reads `compilerOptions` and `paths` from that project (default: the root's `tsconfig.base.json`, then `tsconfig.json`) instead of the nearest tsconfig it finds by walking up, and its type-check overlay stops being rebuilt per directory. Both must name something in the graph, so a commit that removes them is refused. |
 | `[[adapters]] include` / `exclude` | Scope that adapter's imports. For `lang = "text"`, `include` adds patterns to the registered `text=builtin` adapter. |
 | `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. `find_impacted_tests` adds `suites` (impacted test files grouped by `match`, with each suite's command) and `unmatched_tests`. |
+| `[codegen.<name>]` | `run_codegen(tx_id, name)` runs the generator listed in the transaction's committed base and stages captured outputs in the open transaction. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
 | `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. `export_pr` (MCP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
+
+Each generator declares an executable and its argument array. SACE starts it directly with the
+test runner's scrubbed environment and process-group timeout. The default timeout is 60,000 ms,
+and configured values are clamped to 1,000–300,000 ms. Commands run on a private projection of the
+transaction with no host checkout scaffold or machine-local suite values. Use generators that
+can run from the files present in the snapshot.
+
+`allowed_output_paths` is required and must contain at least one scoped repository-relative glob.
+Wildcard-only patterns, absolute paths, and `..` segments are rejected. Only allowed additions and
+edits are imported through the language adapters. A failed process, a file write outside the
+allowlist (including edits to `sace.toml`), a deletion, or a link causes the run to stage nothing.
+The caller commits successful changes with the usual `commit` tool.
 
 An `[[adapters]]` entry for a language the repo has no registered adapter for does nothing;
 `repo config check` and `doctor --runtime` warn about it.

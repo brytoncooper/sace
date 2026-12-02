@@ -289,6 +289,7 @@ fn github_pr(
     slice: &ExportedPr,
     title: &str,
     draft: bool,
+    body_section: Option<&str>,
 ) -> Option<String> {
     let gh = |args: &[&str]| {
         let output = Command::new("gh")
@@ -323,8 +324,20 @@ fn github_pr(
         if base != slice.base_branch {
             gh(&["edit", number, "--base", &slice.base_branch])?;
         }
+        if let Some(section) = body_section {
+            let body = gh(&["view", number, "--json", "body", "--jq", ".body"])?;
+            let updated = append_export_section(&body, section);
+            if updated != body {
+                gh(&["edit", number, "--body", &updated])?;
+            }
+        }
         return Some(url.to_owned());
     }
+    let default_body = "Exported from SACE.";
+    let body = body_section.map_or_else(
+        || default_body.to_owned(),
+        |section| append_export_section(default_body, section),
+    );
     let mut args = vec![
         "create",
         "--base",
@@ -334,7 +347,7 @@ fn github_pr(
         "--title",
         title,
         "--body",
-        "Exported from SACE.",
+        &body,
     ];
     if draft {
         args.push("--draft");
@@ -478,149 +491,10 @@ pub fn export_pr(
     request: &ExportPrRequest,
     git_target: &GitTarget,
 ) -> Result<ExportPrReport, GitBridgeError> {
-    git_target.check(repo)?;
-    let target_ref = request.target_ref.as_deref().unwrap_or("main");
-    if git_target.tracking_ref == target_ref {
-        return Err(GitBridgeError::Invalid(format!(
-            "tracking_ref `{target_ref}` is the ref being exported"
-        )));
-    }
-    let mode = if request.stack { "stack" } else { "pr" };
-    let default_prefix = format!("sace/{mode}/{target_ref}");
-    let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
-    if prefix == "main"
-        || prefix == git_target.branch
-        || prefix.starts_with('-')
-        || !prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-        || !git_ok(repo, &["check-ref-format", &format!("refs/heads/{prefix}")])
-    {
-        return Err(GitBridgeError::Invalid(format!(
-            "invalid PR branch prefix `{prefix}`"
-        )));
-    }
-    if request.groups.is_some() && !request.stack {
-        return Err(GitBridgeError::Invalid("groups require stack".into()));
-    }
-    if request.open_pr && !request.push && !request.dry_run {
-        return Err(GitBridgeError::Invalid("open_pr requires push".into()));
-    }
-    let selection = match (&request.commits, &request.agent) {
-        (Some(ids), None) => Some(PrSelection::Commits(ids)),
-        (None, Some(agent)) => Some(PrSelection::Agent(agent)),
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(GitBridgeError::Invalid(
-                "commits and agent are mutually exclusive".into(),
-            ));
-        }
-    };
-    let target_commit_id = store.get_ref(target_ref)?;
-    let (workspace, work_root, base_git_sha, push_url) = prepare_pr_checkout(repo, git_target)?;
-    let work = workspace.0.join("repo");
-    let local_head = rev_parse_commit(repo, "HEAD")?;
-    let base_commit_id = refresh_pr_base(
-        store,
-        adapter,
-        &work_root,
-        &base_git_sha,
-        &local_head,
-        git_target,
-    )?;
-    let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
-    let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
-    let target = match selection {
-        Some(selection) => select_pr_snapshot(
-            store,
-            &base_commit_id,
-            &target_commit_id,
-            &base,
-            &target,
-            selection,
-        )?,
-        None => target,
-    };
-    let plan = if request.stack {
-        stack_plan(
-            store,
-            adapter,
-            (&base_commit_id, &target_commit_id),
-            &base,
-            &target,
-            request.groups.as_deref(),
-        )?
-    } else {
-        plan_single_pr(adapter, &base, &target)
-    };
-    ensure_plan_valid(&plan)?;
-    let title = request.title.as_deref().unwrap_or(target_ref);
-    let marker = format!("SACE-Export: {target_ref} {prefix}");
-    let slug = github_slug(push_url.trim());
-    let (mut slices, receipts) = write_pr_stack(
-        adapter,
-        &work_root,
-        &base,
-        &plan,
-        (prefix, title, &marker),
-        (request.stack, &git_target.branch),
-        slug,
-    )?;
-    let mut receipts_recorded = 0;
-    let mut pushed = false;
-    if !request.dry_run && !slices.is_empty() {
-        store.record_export_provenance(&receipts)?;
-        receipts_recorded = receipts.len();
-        if request.push {
-            push_pr_stack(&work, &slices, &marker)?;
-            pushed = true;
-        } else {
-            let refspecs: Vec<_> = slices
-                .iter()
-                .map(|slice| format!("refs/heads/{0}:refs/heads/{0}", slice.branch))
-                .collect();
-            let work_path = work.to_string_lossy();
-            let mut args = vec![
-                "fetch",
-                "--atomic",
-                "--no-write-fetch-head",
-                "--no-tags",
-                &work_path,
-            ];
-            args.extend(refspecs.iter().map(String::as_str));
-            git(repo, &args)?;
-        }
-    }
-    for slice in &mut slices {
-        if pushed && request.open_pr {
-            slice.pr_url =
-                slug.and_then(|slug| github_pr(&work, slug, slice, title, request.draft));
-        }
-        if slice.pr_url.is_none() {
-            slice.instructions = Some(if request.dry_run {
-                "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
-            } else if pushed {
-                format!(
-                    "Open a PR from {} into {} on {}.",
-                    slice.branch, slice.base_branch, git_target.remote
-                )
-            } else {
-                format!(
-                    "git push {} {}; then open a PR into {}.",
-                    git_target.remote, slice.branch, slice.base_branch
-                )
-            });
-        }
-    }
-    Ok(ExportPrReport {
-        base_git_sha,
-        base_commit_id,
-        target_commit_id,
-        dry_run: request.dry_run,
-        pushed,
-        receipts_recorded,
-        slices,
+    export_pr_with_metadata(store, adapter, repo, request, git_target, |_, _| {
+        Ok(((), None))
     })
+    .map(|(report, ())| report)
 }
 
 type PrReceipt = (
@@ -727,4 +601,206 @@ fn check_pr_paths(
         }
     }
     Ok(())
+}
+
+/// The fetched Git base and effective SACE snapshot selected for a PR export.
+#[derive(Debug)]
+pub struct PrExportRange<'a> {
+    pub base_commit: &'a str,
+    pub head_commit: &'a str,
+    pub base: &'a Snapshot,
+    pub head: &'a Snapshot,
+}
+
+/// Export a PR and prepare metadata from the exact selected snapshots before publishing.
+pub fn export_pr_with_metadata<T>(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    request: &ExportPrRequest,
+    git_target: &GitTarget,
+    prepare_metadata: impl FnOnce(
+        &dyn ObjectStore,
+        PrExportRange<'_>,
+    ) -> Result<(T, Option<String>), GitBridgeError>,
+) -> Result<(ExportPrReport, T), GitBridgeError> {
+    git_target.check(repo)?;
+    let target_ref = request.target_ref.as_deref().unwrap_or("main");
+    if git_target.tracking_ref == target_ref {
+        return Err(GitBridgeError::Invalid(format!(
+            "tracking_ref `{target_ref}` is the ref being exported"
+        )));
+    }
+    let mode = if request.stack { "stack" } else { "pr" };
+    let default_prefix = format!("sace/{mode}/{target_ref}");
+    let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
+    if prefix == "main"
+        || prefix == git_target.branch
+        || prefix.starts_with('-')
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        || !git_ok(repo, &["check-ref-format", &format!("refs/heads/{prefix}")])
+    {
+        return Err(GitBridgeError::Invalid(format!(
+            "invalid PR branch prefix `{prefix}`"
+        )));
+    }
+    if request.groups.is_some() && !request.stack {
+        return Err(GitBridgeError::Invalid("groups require stack".into()));
+    }
+    if request.open_pr && !request.push && !request.dry_run {
+        return Err(GitBridgeError::Invalid("open_pr requires push".into()));
+    }
+    let selection = match (&request.commits, &request.agent) {
+        (Some(ids), None) => Some(PrSelection::Commits(ids)),
+        (None, Some(agent)) => Some(PrSelection::Agent(agent)),
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(GitBridgeError::Invalid(
+                "commits and agent are mutually exclusive".into(),
+            ));
+        }
+    };
+    let target_commit_id = store.get_ref(target_ref)?;
+    let (workspace, work_root, base_git_sha, push_url) = prepare_pr_checkout(repo, git_target)?;
+    let work = workspace.0.join("repo");
+    let local_head = rev_parse_commit(repo, "HEAD")?;
+    let base_commit_id = refresh_pr_base(
+        store,
+        adapter,
+        &work_root,
+        &base_git_sha,
+        &local_head,
+        git_target,
+    )?;
+    let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
+    let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
+    let target = match selection {
+        Some(selection) => select_pr_snapshot(
+            store,
+            &base_commit_id,
+            &target_commit_id,
+            &base,
+            &target,
+            selection,
+        )?,
+        None => target,
+    };
+    let plan = if request.stack {
+        stack_plan(
+            store,
+            adapter,
+            (&base_commit_id, &target_commit_id),
+            &base,
+            &target,
+            request.groups.as_deref(),
+        )?
+    } else {
+        plan_single_pr(adapter, &base, &target)
+    };
+    ensure_plan_valid(&plan)?;
+    let title = request.title.as_deref().unwrap_or(target_ref);
+    let marker = format!("SACE-Export: {target_ref} {prefix}");
+    let slug = github_slug(push_url.trim());
+    let (mut slices, receipts) = write_pr_stack(
+        adapter,
+        &work_root,
+        &base,
+        &plan,
+        (prefix, title, &marker),
+        (request.stack, &git_target.branch),
+        slug,
+    )?;
+    let (metadata, body_section) = prepare_metadata(
+        store,
+        PrExportRange {
+            base_commit: &base_commit_id,
+            head_commit: &target_commit_id,
+            base: &base,
+            head: &target,
+        },
+    )?;
+    let mut receipts_recorded = 0;
+    let mut pushed = false;
+    if !request.dry_run && !slices.is_empty() {
+        store.record_export_provenance(&receipts)?;
+        receipts_recorded = receipts.len();
+        if request.push {
+            push_pr_stack(&work, &slices, &marker)?;
+            pushed = true;
+        } else {
+            let refspecs: Vec<_> = slices
+                .iter()
+                .map(|slice| format!("refs/heads/{0}:refs/heads/{0}", slice.branch))
+                .collect();
+            let work_path = work.to_string_lossy();
+            let mut args = vec![
+                "fetch",
+                "--atomic",
+                "--no-write-fetch-head",
+                "--no-tags",
+                &work_path,
+            ];
+            args.extend(refspecs.iter().map(String::as_str));
+            git(repo, &args)?;
+        }
+    }
+    for slice in &mut slices {
+        if pushed && request.open_pr {
+            slice.pr_url = slug.and_then(|slug| {
+                github_pr(
+                    &work,
+                    slug,
+                    slice,
+                    title,
+                    request.draft,
+                    body_section.as_deref(),
+                )
+            });
+        }
+        if slice.pr_url.is_none() {
+            slice.instructions = Some(if request.dry_run {
+                "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
+            } else if pushed {
+                format!(
+                    "Open a PR from {} into {} on {}.",
+                    slice.branch, slice.base_branch, git_target.remote
+                )
+            } else {
+                format!(
+                    "git push {} {}; then open a PR into {}.",
+                    git_target.remote, slice.branch, slice.base_branch
+                )
+            });
+        }
+    }
+    Ok((
+        ExportPrReport {
+            base_git_sha,
+            base_commit_id,
+            target_commit_id,
+            dry_run: request.dry_run,
+            pushed,
+            receipts_recorded,
+            slices,
+        },
+        metadata,
+    ))
+}
+
+fn append_export_section(body: &str, section: &str) -> String {
+    const START: &str = "<!-- sace-export-metadata:start -->";
+    const END: &str = "<!-- sace-export-metadata:end -->";
+    let block = format!("{START}\n{section}\n{END}");
+    if let Some((prefix, rest)) = body.split_once(START)
+        && let Some((_, suffix)) = rest.split_once(END)
+    {
+        return format!("{prefix}{block}{suffix}");
+    }
+    if body.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{block}", body.trim_end())
+    }
 }
