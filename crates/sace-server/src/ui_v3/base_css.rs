@@ -368,11 +368,20 @@ body.auth-locked .auth-bar {
   display: flex;
   align-items: end;
   justify-content: end;
+  justify-self: end;
   gap: 3px;
+  width: 81px;
   height: 26px;
+  overflow: hidden;
   color: var(--sace-accent-primary);
 }
+.kpi-value > strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .kpi-bar {
+  flex: none;
   width: 4px;
   height: var(--bar-height);
   max-height: 100%;

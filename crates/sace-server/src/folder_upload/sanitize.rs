@@ -39,6 +39,16 @@ pub(crate) fn validate_rel_path(raw: &str) -> Result<PathBuf, UploadError> {
     Ok(path)
 }
 
+/// Accept only `[A-Za-z0-9_-]{8,64}` chunked-session tokens, so an `upload_id` can never add
+/// path separators, `.` / `..` components or other traversal to a staging directory name.
+pub(crate) fn validate_upload_id(raw: &str) -> Result<(), UploadError> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
+    if (8..=64).contains(&raw.len()) && raw.bytes().all(allowed) {
+        return Ok(());
+    }
+    Err(UploadError::InvalidUploadId(raw.chars().take(80).collect()))
+}
+
 pub(crate) fn validate_and_decode_files(
     entries: &[UploadFileEntry],
 ) -> Result<Vec<ValidatedFile>, UploadError> {
@@ -135,8 +145,39 @@ mod tests {
 
     use super::{
         MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES, UploadError, UploadFileEntry, ValidatedFile,
-        validate_and_decode_files, validate_rel_path,
+        validate_and_decode_files, validate_rel_path, validate_upload_id,
     };
+
+    #[test]
+    fn accepts_well_formed_upload_ids() {
+        let longest = "a".repeat(64);
+        for id in ["abcdEFGH", "0123456789abcdef_-", longest.as_str()] {
+            assert_eq!(validate_upload_id(id), Ok(()), "{id}");
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_and_malformed_upload_ids() {
+        let too_long = "a".repeat(65);
+        for id in [
+            "",
+            "short",
+            too_long.as_str(),
+            "../../etc/passwd",
+            "..%2f..%2fetc",
+            "abcd/efgh",
+            "abcd\\efgh",
+            "abcdefgh.",
+            "abcd efgh",
+            "abcdefg\0h",
+            "abcdéfgh",
+        ] {
+            assert!(
+                matches!(validate_upload_id(id), Err(UploadError::InvalidUploadId(_))),
+                "{id:?}"
+            );
+        }
+    }
 
     fn entry(path: &str, content: &str) -> UploadFileEntry {
         UploadFileEntry {

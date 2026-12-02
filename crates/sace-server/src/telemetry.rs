@@ -373,7 +373,7 @@ impl ToolSamples {
 }
 
 /// Nearest-rank percentile of sorted samples (0 when there are no samples).
-fn percentile(sorted: &[u64], percent: usize) -> u64 {
+pub(crate) fn percentile(sorted: &[u64], percent: usize) -> u64 {
     let rank = sorted.len().saturating_mul(percent).div_ceil(100);
     sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0)
 }
@@ -382,7 +382,7 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
     clippy::cast_precision_loss,
     reason = "scorecard averages are approximate"
 )]
-fn ratio(numerator: usize, denominator: usize) -> f64 {
+pub(crate) fn ratio(numerator: usize, denominator: usize) -> f64 {
     if denominator == 0 {
         0.0
     } else {

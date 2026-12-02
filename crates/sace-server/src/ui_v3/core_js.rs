@@ -5,6 +5,8 @@ const sessionKey = "sace.status.bearer";
 const themeKey = "sace.status.theme";
 const repoKey = "sace.status.repo";
 const tabKey = "sace.status.tab";
+const windowKey = "sace.status.window";
+const TELEMETRY_WINDOWS = ["15m", "1h", "24h", "7d", "all"];
 const svgNs = "http://www.w3.org/2000/svg";
 const numFmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const intFmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
@@ -138,11 +140,17 @@ function normalizeTab(tab) {
   return null;
 }
 
+function normalizeWindow(value) {
+  return TELEMETRY_WINDOWS.includes(value) ? value : null;
+}
+
 const params = new URLSearchParams(window.location.search);
 const savedRepo = preference("localStorage", repoKey);
 let selectedRepo = params.get("repo") || savedRepo || "";
 let activeTab = normalizeTab(params.get("tab"))
   || normalizeTab(preference("localStorage", tabKey)) || "activity";
+let telemetryWindow = normalizeWindow(params.get("window"))
+  || normalizeWindow(preference("localStorage", windowKey)) || "all";
 let restoreRepo = true;
 let latestStatus;
 let previousStatus;
@@ -204,6 +212,24 @@ function updateTabs() {
     }
     show("panel-" + tab, tab === activeTab);
   }
+}
+
+function updateWindowButtons() {
+  for (const option of TELEMETRY_WINDOWS) {
+    byId("tools-window-" + option)?.setAttribute("aria-pressed", String(option === telemetryWindow));
+  }
+}
+
+function setTelemetryWindow(value) {
+  const normalized = normalizeWindow(value);
+  if (!normalized || normalized === telemetryWindow) return;
+  telemetryWindow = normalized;
+  save("localStorage", windowKey, telemetryWindow);
+  history.latency.length = 0;
+  history.tokens.length = 0;
+  updateWindowButtons();
+  render();
+  void poll();
 }
 
 function setTab(tab) {
@@ -373,7 +399,7 @@ function renderKpis(status, repo) {
   const agents = repo?.active_agents || [];
   const leases = repo?.active_leases || 0;
   const latency = telemetry.calls > 0 ? telemetry.p50_ms : null;
-  const rss = status.process?.rss_bytes;
+  const rss = status.server?.total_rss_bytes ?? status.process?.rss_bytes;
   setText("kpi-agents-num", intFmt.format(agents.length));
   setText("kpi-agents-sub", plural(leases, "open transaction"));
   sparkline("kpi-agents-bars", history.tx);
@@ -383,9 +409,8 @@ function renderKpis(status, repo) {
   setText("kpi-latency-num", fmtMs(latency));
   setText("kpi-latency-sub", telemetry.calls > 0 ? "p95 " + fmtMs(telemetry.p95_ms) : "No tool calls yet");
   sparkline("kpi-latency-bars", history.latency);
-  setText("kpi-compute-num", compact(telemetry.estimated_tokens));
-  setText("kpi-compute-badge", cpu == null ? "" : formatted(cpu) + "% CPU");
-  setText("kpi-compute-sub", bytes(rss) + " RSS · " + formatUptime(status.uptime_seconds || 0));
+  setText("kpi-compute-num", compact(telemetry.estimated_tokens ?? 0));
+  setText("kpi-compute-sub", plural(telemetry.calls || 0, "tool call") + " · " + bytes(rss) + " total");
   sparkline("kpi-compute-bars", history.tokens);
 }
 
@@ -541,7 +566,7 @@ async function poll() {
   pollController = controller;
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const response = await fetch("/v1/status", {
+    const response = await fetch("/v1/status?window=" + encodeURIComponent(telemetryWindow), {
       headers: authHeaders(), signal: controller.signal, cache: "no-store", redirect: "error"
     });
     if (pollController !== controller || controller.signal.aborted) return;
@@ -582,6 +607,8 @@ const api = window.__saceV3 = {
   agentColor, branchColor, authHeaders, history, liveEventsByRepo,
   setText, formatted, intFmt, shortId, shortAgent, serverNow, currentRepo,
   focusRepo: setRepo, setRepo, switchTab: setTab, setTab, poll, render, sparkline,
+  setTelemetryWindow, telemetryWindows: TELEMETRY_WINDOWS,
+  get telemetryWindow() { return telemetryWindow; },
   get latestStatus() { return latestStatus; },
   get selectedRepo() { return selectedRepo; },
   get activeTab() { return activeTab; },
@@ -624,6 +651,9 @@ listen("sync-chip", "keydown", event => {
   event.currentTarget.click();
 });
 listen("repo-select", "change", event => setRepo(event.currentTarget.value));
+for (const option of TELEMETRY_WINDOWS) {
+  listen("tools-window-" + option, "click", () => setTelemetryWindow(option));
+}
 window.addEventListener("sace:refresh", () => void poll());
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -639,6 +669,7 @@ document.addEventListener("keydown", event => {
 });
 show("clear-token", !!token);
 updateTabs();
+updateWindowButtons();
 setInterval(updateSyncChip, 1000);
 void poll();
 }
@@ -649,5 +680,20 @@ mod tests {
     #[test]
     fn script_contains_no_hash_characters() {
         assert!(!super::JS.contains('#'));
+    }
+
+    #[test]
+    fn script_polls_windowed_status_and_renders_token_kpi() {
+        for hook in [
+            "/v1/status?window=",
+            "telemetryWindow",
+            "setTelemetryWindow",
+            "\"tools-window-\"",
+            "\"tool call\"",
+        ] {
+            assert!(super::JS.contains(hook), "missing core hook {hook}");
+        }
+        assert!(!super::JS.contains("kpi-compute-badge"));
+        assert!(!super::JS.contains("% CPU"));
     }
 }

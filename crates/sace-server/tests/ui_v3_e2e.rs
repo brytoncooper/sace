@@ -369,8 +369,187 @@ async fn commit_diff_returns_high_signal_impact_and_callers() {
     assert_eq!(changes.len(), 2, "{diff}");
     let helper = &changes[0];
     assert_eq!(helper["symbol_id"], helper_id, "{diff}");
-    assert_eq!(helper["category"], "contract", "{diff}");
+    assert_eq!(helper["category"], "public_api", "{diff}");
     assert_eq!(helper["caller_count"], 1, "{diff}");
     assert_eq!(helper["callers"], json!(["caller_fn"]), "{diff}");
     assert_eq!(changes[1]["category"], "logic", "{diff}");
+    assert!(
+        diff["impact_summary"]["public_api_changed"]
+            .as_u64()
+            .is_some_and(|count| count >= 1),
+        "{diff}"
+    );
+    assert!(diff["refactors"].is_object(), "{diff}");
+
+    // SACE-native body diff: typed rows, never unified-diff `@@` hunk headers.
+    let lines = helper["diff_lines"].as_array().expect("helper diff_lines");
+    assert!(!lines.is_empty(), "{diff}");
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line["text"].as_str().unwrap_or_default().starts_with("@@")),
+        "{diff}"
+    );
+    for kind in ["del", "add"] {
+        assert!(lines.iter().any(|line| line["kind"] == kind), "{diff}");
+    }
+
+    // The caller edited in the same commit is an adapted caller with its own inline diff.
+    let adapted = helper["adapted_callers"]
+        .as_array()
+        .expect("helper adapted_callers");
+    let caller = adapted
+        .iter()
+        .find(|caller| caller["symbol_id"] == caller_id.as_str())
+        .expect("caller_fn is an adapted caller");
+    assert_eq!(caller["name"], "caller_fn", "{diff}");
+    assert!(
+        caller["diff_lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "{diff}"
+    );
+    assert!(helper["unchanged_callers"].is_array(), "{diff}");
+}
+
+#[tokio::test]
+async fn commit_history_dag_view_and_git_log_contracts() {
+    let server = TestServer::new();
+    let reader = server.token("history-reader", Role::Read);
+    let (mut store, helper_id, _caller_id) = seed_rust_repo(&server);
+    server.commit_changes(
+        &mut store,
+        "main",
+        &json!([{
+            "op": "write_symbol",
+            "symbol_id": helper_id,
+            "body": "pub fn helper_fn() -> u32 { 43 }",
+        }]),
+    );
+
+    // The dashboard's first page: the full SACE DAG view with merged-branch detection.
+    let commits_url = "/v1/repos/fixture/commits?limit=100&include_merged=true";
+    let page = get_json(&server, &reader, commits_url).await;
+    let commits = page["commits"].as_array().expect("DAG commits");
+    assert!(commits.len() >= 2, "{page}");
+    assert_eq!(page["total_commits"], json!(commits.len()), "{page}");
+    assert_eq!(page["has_more"], false, "{page}");
+    assert!(page["next_cursor"].is_null(), "{page}");
+    assert!(page["merged_branches"].is_array(), "{page}");
+
+    // `Load older` pages through `next_cursor` without repeating a row.
+    let first_url = "/v1/repos/fixture/commits?limit=1&include_merged=true";
+    let first = get_json(&server, &reader, first_url).await;
+    assert_eq!(first["has_more"], true, "{first}");
+    let cursor = first["next_cursor"].as_str().expect("next_cursor");
+    let second = get_json(&server, &reader, &format!("{first_url}&cursor={cursor}")).await;
+    assert_eq!(second["total_commits"], page["total_commits"], "{second}");
+    assert_ne!(
+        second["commits"][0]["commit_id"], first["commits"][0]["commit_id"],
+        "{second}"
+    );
+
+    // Without a DAG key the legacy `log_commits` reply is preserved.
+    let legacy = get_json(&server, &reader, "/v1/repos/fixture/commits?limit=5").await;
+    assert!(legacy["total_commits"].is_null(), "{legacy}");
+
+    let git = get_json(&server, &reader, "/v1/repos/fixture/git/commits?limit=20").await;
+    assert!(git["has_git"].is_boolean(), "{git}");
+}
+
+/// `GET path` as `token`, asserting `200 OK`, parsed as JSON.
+async fn get_json(server: &TestServer, token: &str, path: &str) -> Value {
+    let response = server.request(Method::GET, path, Some(token), None).await;
+    json_response(response, StatusCode::OK).await
+}
+
+#[tokio::test]
+async fn status_reports_ram_breakdown_and_windowed_telemetry() {
+    let server = TestServer::new();
+    let reader = server.token("status-reader", Role::Read);
+    let status = get_json(&server, &reader, "/v1/status?window=1h").await;
+    let ram = status["server"].as_object().expect("server RAM breakdown");
+    for key in ["server_rss_bytes", "adapters_rss_bytes"] {
+        assert!(ram.contains_key(key), "missing server.{key}: {status}");
+    }
+    assert!(status["server"]["adapter_groups"].is_array(), "{status}");
+    let telemetry = &status["telemetry"];
+    assert_eq!(telemetry["window"], "1h", "{status}");
+    assert!(telemetry["session_count"].is_u64(), "{status}");
+    assert!(telemetry["buckets"].is_array(), "{status}");
+}
+
+#[tokio::test]
+async fn chunked_folder_upload_stages_then_finalizes() {
+    let server = TestServer::new();
+    let admin = server.token("chunk-admin", Role::Admin);
+    let manifest =
+        b"[package]\nname = \"chunk-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let source = b"pub fn answer() -> u32 { 42 }\n";
+    let chunk = |index: u32, final_chunk: bool, path: &str, bytes: &[u8]| {
+        json!({
+            "repo_id": "chunked",
+            "init_git": true,
+            "upload_id": "e2e-chunk-0001",
+            "chunk_index": index,
+            "final_chunk": final_chunk,
+            "files": [{ "path": path, "content_base64": base64(bytes) }],
+        })
+    };
+
+    let staged = server
+        .request(
+            Method::POST,
+            "/v1/repos/upload",
+            Some(&admin),
+            Some(chunk(0, false, "Cargo.toml", manifest)),
+        )
+        .await;
+    let receipt = json_response(staged, StatusCode::ACCEPTED).await;
+    assert_eq!(receipt["upload_id"], "e2e-chunk-0001", "{receipt}");
+    assert_eq!(receipt["chunk_index"], 0, "{receipt}");
+    assert_eq!(receipt["staged_files"], 1, "{receipt}");
+
+    let finished = server
+        .request(
+            Method::POST,
+            "/v1/repos/upload",
+            Some(&admin),
+            Some(chunk(1, true, "src/lib.rs", source)),
+        )
+        .await;
+    let receipt = json_response(finished, StatusCode::ACCEPTED).await;
+    assert_eq!(receipt["repo_id"], "chunked", "{receipt}");
+    assert_eq!(receipt["file_count"], 2, "{receipt}");
+    assert_eq!(receipt["import_started"], true, "{receipt}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let progress = get_json(&server, &admin, "/v1/repos/chunked/import-status").await;
+            match progress["import"]["state"].as_str() {
+                Some("succeeded") => break,
+                Some("running") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                _ => assert_eq!(progress["import"]["state"], "succeeded", "{progress}"),
+            }
+        }
+    })
+    .await
+    .expect("chunked upload import timed out");
+    let root = server
+        .state
+        .registry
+        .get_entry("chunked")
+        .expect("registered chunked repo")
+        .repo_root
+        .expect("chunked repo root");
+    assert_eq!(
+        std::fs::read(root.join("Cargo.toml")).expect("chunked manifest"),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read(root.join("src/lib.rs")).expect("chunked source"),
+        source
+    );
 }
