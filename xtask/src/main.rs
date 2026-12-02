@@ -5,6 +5,7 @@
 //! cargo xtask check-sorry                                # fail on `sorry`/`admit`/`axiom` in proofs/
 //! cargo xtask check-harness                              # fail on unit tests in `test = false` crates
 //! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
+//! cargo xtask check-ui                                   # dashboard bundle fresh + token-only CSS/HTML
 //! ```
 //! The default CI runs the core adapter suites and Lean proofs. Use `--all-adapters` for
 //! experimental adapter suites and `--quint` for the full model suite.
@@ -22,6 +23,16 @@ use std::time::{Duration, Instant};
 /// unproven assumption (the proofs may rely only on Lean core's `propext`/`Quot.sound`/...).
 const FORBIDDEN_LEAN_TOKENS: [&str; 3] = ["sorry", "admit", "axiom"];
 
+/// Dashboard assets under `crates/sace-server/ui/` that must use Apollo `var(--sace-...)` tokens:
+/// no raw `#` (hex colors, fragment hacks) may appear in them.
+const UI_TOKEN_ONLY_FILES: [&str; 5] = [
+    "base.css",
+    "graph.css",
+    "pages.css",
+    "overlays.css",
+    "shell.html",
+];
+
 type Result<T = ()> = std::result::Result<T, String>;
 
 fn main() -> ExitCode {
@@ -38,6 +49,9 @@ fn main() -> ExitCode {
             println!(
                 "check-clippy-config: OK ({n} per-crate clippy.toml files include every root rule)"
             );
+        }),
+        Some("check-ui") => check_ui(&repo_root()).map(|n| {
+            println!("check-ui: OK ({n} token-only UI assets, dist/app.js matches src/*.ts)");
         }),
         Some("-h" | "--help") | None => {
             print_help();
@@ -65,7 +79,8 @@ fn print_help() {
            --all-adapters adds Go, PHP, Swift, SFC, HCL and SQL suites.\n  \
          check-sorry           fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
          check-harness         fail if a `test = false` crate grows #[cfg(test)] code\n  \
-         check-clippy-config   fail if a per-crate clippy.toml drops a root rule"
+         check-clippy-config   fail if a per-crate clippy.toml drops a root rule\n  \
+         check-ui              fail if ui/dist/app.js is stale or ui CSS/HTML has a raw `#`"
     );
 }
 
@@ -184,6 +199,11 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
         println!("\n==> [ts-adapter] skipped (--skip-ts); E2E suites need adapters/ts/dist");
     } else {
         test_node_adapter(ci, "ts-adapter", "adapters/ts")?;
+        // The dashboard build reuses the TypeScript compiler that `npm ci` just installed.
+        let started = timer();
+        let assets = check_ui(&ci.root)?;
+        ci.record("check-ui", started);
+        println!("check-ui: OK ({assets} token-only UI assets, dist/app.js matches src/*.ts)");
     }
     test_node_adapter(ci, "quint-adapter", "adapters/quint")?;
     ci.run("rs-adapter", "adapters/rs", "cargo", &["test", "--locked"])?;
@@ -314,6 +334,53 @@ fn check_clippy_config(root: &Path) -> Result<usize> {
 
 /// Crates that set `test = false` (to skip linking an empty unit-test harness) must not contain
 /// `#[cfg(test)]` code, which `cargo test` would otherwise silently never build or run.
+/// Verifies the embedded dashboard: token-only CSS / shell HTML, then `build.mjs --check`
+/// (strict `tsc` type-check plus a byte-for-byte freshness check of the checked-in bundle).
+fn check_ui(root: &Path) -> Result<usize> {
+    let ui = root.join("crates").join("sace-server").join("ui");
+    let mut findings = Vec::new();
+    for name in UI_TOKEN_ONLY_FILES {
+        let path = ui.join(name);
+        let source = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        findings.extend(
+            hash_lines(&source)
+                .into_iter()
+                .map(|line| format!("crates/sace-server/ui/{name}:{line}")),
+        );
+    }
+    if !findings.is_empty() {
+        return Err(format!(
+            "raw `#` in token-only UI assets (use var(--sace-...) tokens): {}",
+            findings.join(", ")
+        ));
+    }
+    let status = Command::new("node")
+        .arg(ui.join("build.mjs"))
+        .arg("--check")
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to start `node` (Node.js is required for check-ui): {e}"))?;
+    if status.success() {
+        Ok(UI_TOKEN_ONLY_FILES.len())
+    } else {
+        Err(format!(
+            "`node crates/sace-server/ui/build.mjs --check` failed ({status}); \
+             run `node crates/sace-server/ui/build.mjs` and commit dist/app.js"
+        ))
+    }
+}
+
+/// 1-based numbers of the lines that contain a `#`.
+fn hash_lines(source: &str) -> Vec<usize> {
+    source
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains('#'))
+        .map(|(index, _)| index + 1)
+        .collect()
+}
+
 fn check_harness(root: &Path) -> Result<usize> {
     let crates_dir = root.join("crates");
     let entries = fs::read_dir(&crates_dir)
@@ -478,7 +545,7 @@ fn forbidden_tokens(code: &str) -> Vec<(usize, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{forbidden_tokens, strip_lean_comments_and_strings};
+    use super::{forbidden_tokens, hash_lines, strip_lean_comments_and_strings};
 
     fn scan(src: &str) -> Vec<(usize, &'static str)> {
         forbidden_tokens(&strip_lean_comments_and_strings(src))
@@ -496,6 +563,13 @@ mod tests {
         let src = "/-! zero `sorry`, standard axioms -/\n-- sorry\n/- nested /- sorry -/ axiom -/\n\
                    def s := \"sorry\"\ntheorem no_sorry_here : True := trivial\ndef axioms := 1\n";
         assert_eq!(scan(src), vec![]);
+    }
+
+    #[test]
+    fn ui_hash_scan_reports_every_raw_hash_line() {
+        let css = ".a {\n  color: var(--sace-fg-primary);\n}\n.b { color: #fff; }\n.c::after { content: \"#\"; }\n";
+        assert_eq!(hash_lines(css), vec![4, 5]);
+        assert!(hash_lines("<div class=\"x\"></div>\n").is_empty());
     }
 
     #[test]

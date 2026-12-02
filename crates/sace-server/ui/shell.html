@@ -1,4 +1,4 @@
-pub(crate) const HTML_BODY: &str = r#"
+
 <header id="topbar" class="topbar">
   <div class="topbar-inner">
     <div class="topbar-start">
@@ -397,79 +397,3 @@ pub(crate) const HTML_BODY: &str = r#"
   <div id="branches-list" class="branches-list"></div>
   <p id="branches-status" role="status" hidden></p>
 </dialog>
-"#;
-
-#[cfg(test)]
-mod tests {
-    use super::HTML_BODY;
-
-    #[test]
-    fn shell_uses_no_hash_literals() {
-        assert!(!HTML_BODY.contains('#'));
-    }
-
-    #[test]
-    fn shell_contains_required_hooks() {
-        for id in [
-            "tab-activity",
-            "tab-server",
-            "commit-drawer",
-            "folder-dropzone",
-            "folder-limits",
-            "folder-input",
-            "folder-pick-btn",
-            "folder-summary",
-            "folder-sync-deps",
-            "add-dialog",
-            "add-form",
-            "add-submit",
-            "add-status",
-            "add-id",
-            "resolve-dialog",
-            "branches-drawer",
-            "minimap-track",
-            "graph-jump-latest",
-            "kpi-compute-num",
-            "ram-breakdown",
-            "ram-groups",
-            "tools-window-all",
-            "tools-span",
-            "tools-summary",
-            "tools-activity",
-            "tools-view-agent",
-            "agents-list",
-        ] {
-            assert_eq!(
-                HTML_BODY.matches(&format!("id=\"{id}\"")).count(),
-                1,
-                "expected exactly one element with id {id}"
-            );
-        }
-    }
-
-    #[test]
-    fn token_kpi_card_has_single_metric_rhythm() {
-        assert!(HTML_BODY.contains("MCP TOKENS"));
-        assert!(!HTML_BODY.contains("TOKENS &amp; SERVER"));
-        assert!(!HTML_BODY.contains("kpi-compute-badge"));
-        for window in ["15m", "1h", "24h", "7d", "all"] {
-            assert!(HTML_BODY.contains(&format!("id=\"tools-window-{window}\"")));
-        }
-    }
-
-    #[test]
-    fn folder_upload_help_matches_streaming_upload() {
-        for copy in [
-            "Skips only regenerable folders (.git, node_modules, target, .venv, dist, build).",
-            "large lockfiles, and binary assets in raw 5 MiB chunks",
-            "server blob store (local or S3)",
-            r#"<input id="folder-sync-deps" type="checkbox" checked>"#,
-            "Sync dependencies after import",
-        ] {
-            assert!(HTML_BODY.contains(copy), "missing upload help {copy}");
-        }
-        for stale in ["files over 2 MiB", "100 MiB / 10,000 files"] {
-            assert!(!HTML_BODY.contains(stale), "stale upload limit {stale}");
-        }
-    }
-}

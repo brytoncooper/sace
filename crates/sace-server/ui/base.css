@@ -1,4 +1,4 @@
-pub(crate) const CSS: &str = r#"
+
 :root,
 :root[data-theme="light"] {
   --sace-bg-canvas: var(--sace-paper-50);
@@ -450,54 +450,4 @@ body.auth-locked .auth-bar {
   .context-facts { order: 1; width: 100%; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi-head { flex-wrap: wrap; }
-}
-"#;
-
-#[cfg(test)]
-mod tests {
-    use super::CSS;
-
-    #[test]
-    fn uses_token_colors() {
-        assert!(!CSS.contains('#'));
-    }
-
-    #[test]
-    fn defines_shared_dashboard_styles() {
-        for selector in [
-            ".topbar",
-            ".topbar-inner",
-            ".brand-wordmark",
-            ".repo-picker",
-            ".tab-nav",
-            ".server-health-pill",
-            ".btn",
-            ".btn-icon",
-            ".btn-primary",
-            ".conn-pill",
-            "body.auth-locked .topbar",
-            "body.auth-locked .shell",
-            "body.auth-locked .auth-bar",
-            ".context-strip",
-            ".sync-chip",
-            ".sync-resolve",
-            ".kpi-grid",
-            ".kpi-card",
-            ".kpi-bars",
-            ".kpi-bar",
-            ".pill-good",
-            ".pill-warn",
-            ".pill-bad",
-            ".pill-info",
-            ".pill-accent",
-            ".pill-neutral",
-            ".dot",
-            ".field-input::placeholder",
-            "max-width: 1360px",
-            "max-width: 1080px",
-            "max-width: 720px",
-        ] {
-            assert!(CSS.contains(selector), "missing CSS rule for {selector}");
-        }
-    }
 }

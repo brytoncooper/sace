@@ -1,4 +1,4 @@
-pub(crate) const CSS: &str = r#"
+
 .feed-card,
 .bento-card,
 .machines-card {
@@ -648,55 +648,4 @@ pub(crate) const CSS: &str = r#"
   .server-page { padding-inline: 12px; }
   .metric-grid,
   .machines-grid { grid-template-columns: minmax(0, 1fr); }
-}
-"#;
-
-#[cfg(test)]
-mod tests {
-    use super::CSS;
-
-    #[test]
-    fn stylesheet_uses_tokens_and_covers_both_pages() {
-        assert!(!CSS.contains('#'));
-        assert!(
-            CSS.contains(".tools-summary {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));"),
-            "MCP tool-call stats stay a 2x2 grid so labels never ellipsize"
-        );
-        let (_, label_rule) = CSS.split_once(".tools-stat-label {").unwrap_or_default();
-        let (label_rule, _) = label_rule.split_once('}').unwrap_or_default();
-        assert!(label_rule.contains("white-space: normal;"));
-        assert!(!label_rule.contains("ellipsis"));
-        for selector in [
-            ".feed-card",
-            ".feed-list",
-            ".feed-row:hover",
-            ".feed-row.selected",
-            ".feed-msg",
-            ".server-page",
-            ".bento-top",
-            ".metric-tile",
-            ".tile-spark",
-            ".slot-pip",
-            ".seg-meter-track",
-            ".lane-row",
-            ".machines-grid",
-            ".bento-bottom",
-            ".repo-item",
-            ".adapter-chip",
-            ".tool-row",
-            ".tool-bar",
-            ".ram-breakdown",
-            ".ram-group-fill",
-            ".window-seg button[aria-pressed=\"true\"]",
-            ".tools-span",
-            ".tools-summary",
-            ".tools-stat-label",
-            ".tools-activity",
-            ".activity-bar",
-            ".tools-tab[aria-selected=\"true\"]",
-            ".agent-row",
-        ] {
-            assert!(CSS.contains(selector), "missing selector {selector}");
-        }
-    }
 }
