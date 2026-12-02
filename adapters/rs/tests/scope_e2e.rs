@@ -419,3 +419,95 @@ fn staged_manifests_and_new_crate_reuse_a_snapshot_only_mirror() {
     drop(adapter);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A SACE-only file as the router materializes it (#188): one `text` container holding one live
+/// `verbatim_file` symbol. Re-adding a path replaces its text.
+fn add_input(snap: &mut Value, path: &str, text: &str) {
+    let cid = format!("ctr_input_{path}");
+    let sid = format!("{cid}::validation_input");
+    let mut ctr = snap["containers"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    ctr["container_id"] = json!(cid);
+    ctr["path_meta"] = json!(path);
+    ctr["language"] = json!("text");
+    ctr["kind"] = json!("validation_input");
+    ctr["members"] = json!([sid]);
+    ctr["external_imports"] = json!([]);
+    ctr["dep_order"] = json!([]);
+    let mut sv = snap["symbols"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    sv["symbol_id"] = json!(sid);
+    sv["container_id"] = json!(cid);
+    sv["language"] = json!("text");
+    sv["kind"] = json!("verbatim_file");
+    sv["body"] = json!(text);
+    sv["refs"] = json!([]);
+    sv["parent_id"] = Value::Null;
+    sv["alive"] = json!(true);
+    sv["sym_ver"] = json!(1);
+    snap["containers"][&cid] = ctr;
+    snap["symbols"][&sid] = sv;
+}
+
+/// #188: SACE-only `include_str!` / `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), ..))`
+/// targets are reported by `validation_referenced_paths`; once materialized they compile under
+/// direct rustc (cargo capture, then replay) scoped to `-p leaf`; and an edit of the asset alone
+/// reaches the REPLAYED rustc (the replay fingerprint never caches a stale include).
+#[test]
+fn sace_only_include_targets_capture_and_replay_with_direct_rustc() {
+    let root = std::env::temp_dir().join(format!("sace_rs_include_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir: PathBuf = root.join("ws");
+    workspace(&dir);
+    let mut adapter = Adapter::spawn(&root);
+    let mut snap = adapter.call("import_repo", json!({ "repo_root": dir }));
+    let leaf = symbol(&snap, "crates/leaf/src/lib.rs", "leaf");
+    snap["symbols"][&leaf]["body"] = json!(
+        "pub fn leaf() -> u32 {\n    let banner: &str = include_str!(\"../assets/banner.txt\");\n    let info: &[u8; 4] =\n        include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/info.txt\"));\n    mid::mid() + banner.len() as u32 + u32::from(info[0])\n}"
+    );
+    let referenced = adapter.call(
+        "validation_referenced_paths",
+        json!({ "snapshot": snap, "to_check": [leaf] }),
+    );
+    assert_eq!(
+        referenced["paths"],
+        json!([
+            "crates/leaf/assets/banner.txt",
+            "crates/leaf/assets/info.txt"
+        ])
+    );
+
+    add_input(&mut snap, "crates/leaf/assets/banner.txt", "hello\n");
+    add_input(&mut snap, "crates/leaf/assets/info.txt", "abcd");
+    let v = validate(&mut adapter, &snap, &leaf);
+    assert_eq!(v["diagnostics"], json!([]), "{v}");
+    assert_eq!(v["backend"], json!("cargo-capture"), "{v}");
+    assert_eq!(v["packages"], json!(["leaf"]), "{v}");
+    let v = validate(&mut adapter, &snap, &leaf);
+    assert_eq!(v["backend"], json!("rustc-direct"), "{v}");
+    assert_eq!(v["diagnostics"], json!([]), "{v}");
+
+    add_input(&mut snap, "crates/leaf/assets/info.txt", "abcde");
+    let v = validate(&mut adapter, &snap, &leaf);
+    assert_eq!(v["backend"], json!("rustc-direct"), "{v}");
+    assert!(
+        v["diagnostics"].to_string().contains("E0308"),
+        "the replayed rustc reads the edited asset: {v}"
+    );
+    assert!(
+        !dir.join("crates/leaf/assets").exists(),
+        "the assets never touch the checkout"
+    );
+    drop(adapter);
+    let _ = fs::remove_dir_all(&root);
+}

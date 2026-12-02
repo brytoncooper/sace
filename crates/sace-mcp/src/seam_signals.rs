@@ -141,6 +141,33 @@ pub(crate) fn analyze(
     Ok(signals)
 }
 
+/// Most seam signals listed in an `export_pr` reply's advisory `consolidation` field.
+const MAX_EXPORT_SIGNALS: usize = 10;
+
+/// Advisory post-wave summary of the `base_commit_id..target_commit_id` wave for `export_pr`:
+/// `needs_consolidation`, `signal_count` (before this cap, after [`MAX_SIGNALS`]) and at most
+/// [`MAX_EXPORT_SIGNALS`] signals.
+/// `None` when either commit is missing or the analysis fails, so the advisory never blocks an
+/// export and never reports a clean wave it could not check.
+pub(crate) fn export_consolidation(
+    store: &dyn ObjectStore,
+    base_commit_id: &str,
+    target_commit_id: &str,
+) -> Option<serde_json::Value> {
+    let base = store.get_commit(base_commit_id).ok()?;
+    let target = store.get_commit(target_commit_id).ok()?;
+    let (before, after) = crate::diff_refs::diff_snapshots(store, Some(&base), &target).ok()?;
+    let mut signals = collect(store, Some(&base), &target, &before, &after, "").ok()?;
+    let signal_count = signals.len();
+    signals.truncate(MAX_EXPORT_SIGNALS);
+    let seam_signals = serde_json::to_value(&signals).ok()?;
+    Some(serde_json::json!({
+        "needs_consolidation": signal_count > 0,
+        "signal_count": signal_count,
+        "seam_signals": seam_signals,
+    }))
+}
+
 /// The wave's commits: reachable from `target` without passing `base`, breadth-first, at most
 /// [`MAX_WAVE_COMMITS`]. When the walk never reaches `base` (diverged refs) or crosses a merge,
 /// commits that are also in `base`'s own bounded history are dropped.
@@ -1213,6 +1240,125 @@ mod tests {
         let schema = McpServer::diff_refs_tool_schema();
         let flag = &schema["inputSchema"]["properties"]["seam_signals"];
         assert_eq!(flag["type"], "boolean");
+    }
+
+    /// An `export_pr` report over `base..target`; only the commit ids matter to the advisory.
+    fn export_report(base: &str, target: &str) -> sace_git::pr::ExportPrReport {
+        sace_git::pr::ExportPrReport {
+            base_git_sha: "0".repeat(40),
+            base_commit_id: base.to_owned(),
+            target_commit_id: target.to_owned(),
+            dry_run: true,
+            pushed: false,
+            receipts_recorded: 0,
+            slices: Vec::new(),
+        }
+    }
+
+    /// `symbol` with `trim()` edited to `trimEnd()`.
+    fn edited(symbol: &SymbolVersion) -> SymbolVersion {
+        let mut next = symbol.clone();
+        next.body = next.body.replace("trim()", "trimEnd()");
+        next.rehash();
+        next
+    }
+
+    #[test]
+    fn export_pr_reply_attaches_the_consolidation_advisory() {
+        let load = sym("s_load", "loadUser", "users", &long_body("loadUser"));
+        let save = sym("s_save", "saveUser", "users", &long_body("saveUser"));
+        let (mut store, root) =
+            MemoryStore::init_with_root(snapshot(&[load.clone(), save.clone()]), "main");
+        let (load2, save2) = (edited(&load), edited(&save));
+        let first = land(
+            &mut store,
+            &root,
+            "alice",
+            &[load2.clone(), save],
+            &["s_load"],
+        );
+        let second = land(&mut store, &first, "bob", &[load2, save2], &["s_save"]);
+
+        // alice and bob both changed `src/users.ts`: one multi-agent seam.
+        let messy = crate::export_pr_reply(&store, export_report(&root, &second)).expect("reply");
+        let advisory = &messy["consolidation"];
+        assert_eq!(advisory["needs_consolidation"], json!(true), "{messy}");
+        assert_eq!(advisory["signal_count"], json!(1), "{messy}");
+        assert_eq!(
+            advisory["seam_signals"][0]["kind"], "multi_agent_container",
+            "{messy}"
+        );
+        assert_eq!(
+            advisory["seam_signals"][0]["agents"],
+            json!(["alice", "bob"]),
+            "{messy}"
+        );
+        assert_eq!(messy["target_commit_id"], json!(second), "{messy}");
+
+        // alice's commit alone is a clean single-agent wave.
+        let clean = crate::export_pr_reply(&store, export_report(&root, &first)).expect("reply");
+        assert_eq!(
+            clean["consolidation"],
+            json!({ "needs_consolidation": false, "signal_count": 0, "seam_signals": [] }),
+            "{clean}"
+        );
+
+        // Fail-open: an unknown base omits the advisory instead of failing the export or
+        // claiming a clean wave it never checked.
+        let unknown =
+            crate::export_pr_reply(&store, export_report("missing", &second)).expect("reply");
+        assert!(unknown.get("consolidation").is_none(), "{unknown}");
+        assert_eq!(unknown["base_commit_id"], "missing", "{unknown}");
+    }
+
+    #[test]
+    fn export_consolidation_counts_every_signal_but_lists_at_most_ten() {
+        let original: Vec<SymbolVersion> = (0..12)
+            .flat_map(|i| {
+                let file = format!("mod{i}");
+                [
+                    sym(
+                        &format!("s_load{i}"),
+                        &format!("load{i}"),
+                        &file,
+                        &long_body("load"),
+                    ),
+                    sym(
+                        &format!("s_save{i}"),
+                        &format!("save{i}"),
+                        &file,
+                        &long_body("save"),
+                    ),
+                ]
+            })
+            .collect();
+        let (mut store, root) = MemoryStore::init_with_root(snapshot(&original), "main");
+        let loads: Vec<String> = (0..12).map(|i| format!("s_load{i}")).collect();
+        let saves: Vec<String> = (0..12).map(|i| format!("s_save{i}")).collect();
+        let alice_state: Vec<SymbolVersion> = original
+            .iter()
+            .map(|symbol| {
+                if loads.contains(&symbol.symbol_id) {
+                    edited(symbol)
+                } else {
+                    symbol.clone()
+                }
+            })
+            .collect();
+        let all_edited: Vec<SymbolVersion> = original.iter().map(edited).collect();
+        let loads: Vec<&str> = loads.iter().map(String::as_str).collect();
+        let saves: Vec<&str> = saves.iter().map(String::as_str).collect();
+        let first = land(&mut store, &root, "alice", &alice_state, &loads);
+        let second = land(&mut store, &first, "bob", &all_edited, &saves);
+
+        let advisory = super::export_consolidation(&store, &root, &second).expect("advisory");
+        assert_eq!(advisory["needs_consolidation"], json!(true), "{advisory}");
+        assert_eq!(advisory["signal_count"], json!(12), "{advisory}");
+        assert_eq!(
+            advisory["seam_signals"].as_array().map(Vec::len),
+            Some(10),
+            "{advisory}"
+        );
     }
 
     #[test]

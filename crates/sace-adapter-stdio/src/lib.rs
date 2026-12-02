@@ -179,6 +179,7 @@ fn retry_safe(method: &str) -> bool {
             | "import_repo"
             | "import_files"
             | "validation_auxiliary_files"
+            | "validation_referenced_paths"
     )
 }
 
@@ -324,6 +325,9 @@ pub struct StdioAdapter {
     language: String,
     mode: SoundnessMode,
     auxiliary_files: std::sync::OnceLock<Vec<String>>,
+    /// Set once the sidecar answers `validation_referenced_paths` with `ok: false` (a sidecar
+    /// without the method): it is never asked again.
+    referenced_paths_unsupported: std::sync::atomic::AtomicBool,
     config: SpawnConfig,
     state: Mutex<Supervised>,
     /// Lock-free mirror of `Supervised::generation` (readable while a call is in flight).
@@ -380,6 +384,7 @@ impl StdioAdapter {
             language: language.into(),
             mode,
             auxiliary_files: std::sync::OnceLock::new(),
+            referenced_paths_unsupported: std::sync::atomic::AtomicBool::new(false),
             config,
             state: Mutex::new(Supervised {
                 pipe: Some(pipe),
@@ -707,6 +712,45 @@ impl StdioAdapter {
         })
     }
 
+    /// Closure seeds of a validation call: the containers of `to_check`; every container drifted
+    /// from the on-disk import checkout (`sym_ver > 0`, or a newly created empty container),
+    /// which `CommitEngine` already seeded via `disk_drift_seeds`; declared auxiliary files; and
+    /// every container of ANOTHER language: build inputs and the compile-time inputs (e.g.
+    /// `include_str!` targets) the router materialized from `validation_referenced_paths`.
+    ///
+    /// Without them, re-slicing a >64-container snapshot would drop files that have no symbol
+    /// edge from `to_check`, and the sidecar would compile committed code against stale or
+    /// missing on-disk copies.
+    fn validation_seeds(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<ContainerId> {
+        let mut seeds: BTreeSet<ContainerId> = to_check
+            .iter()
+            .filter_map(|sid| overlay_snapshot.symbols.get(sid))
+            .map(|sv| sv.container_id.clone())
+            .collect();
+        for sv in overlay_snapshot.symbols.values() {
+            if sv.sym_ver > 0 {
+                seeds.insert(sv.container_id.clone());
+            }
+        }
+        let auxiliary = self.auxiliary_files.get().map_or(&[][..], Vec::as_slice);
+        for (cid, ctr) in &overlay_snapshot.containers {
+            if ctr.members.is_empty()
+                || ctr.language != self.language
+                || sace_engine::adapter::matches_validation_auxiliary_file(
+                    &ctr.path_meta,
+                    auxiliary,
+                )
+            {
+                seeds.insert(cid.clone());
+            }
+        }
+        seeds
+    }
+
     /// Minimal slice for projecting one container: only that container + 1-hop referenced symbols/containers.
     fn slice_for_project(snapshot: &Snapshot, container_id: &ContainerId) -> Snapshot {
         if snapshot.containers.len() <= 64 {
@@ -895,32 +939,7 @@ impl LanguageAdapter for StdioAdapter {
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
-        let mut seeds: BTreeSet<ContainerId> = to_check
-            .iter()
-            .filter_map(|sid| overlay_snapshot.symbols.get(sid))
-            .map(|sv| sv.container_id.clone())
-            .collect();
-        // Preserve every container drifted from the on-disk import checkout (`sym_ver > 0`, or a
-        // newly created empty container), which `CommitEngine` already seeded via
-        // `disk_drift_seeds`. Without this, re-slicing a >64-container workspace drops
-        // sibling-crate files committed since import that have no direct symbol edge from
-        // `to_check`, causing the adapter to compile committed code against stale on-disk files.
-        for sv in overlay_snapshot.symbols.values() {
-            if sv.sym_ver > 0 {
-                seeds.insert(sv.container_id.clone());
-            }
-        }
-        let auxiliary = self.auxiliary_files.get().map_or(&[][..], Vec::as_slice);
-        for (cid, ctr) in &overlay_snapshot.containers {
-            if ctr.members.is_empty()
-                || sace_engine::adapter::matches_validation_auxiliary_file(
-                    &ctr.path_meta,
-                    auxiliary,
-                )
-            {
-                seeds.insert(cid.clone());
-            }
-        }
+        let seeds = self.validation_seeds(overlay_snapshot, to_check);
         let sliced = Self::slice_closure(overlay_snapshot, &seeds);
         let to_check_vec: Vec<&String> = to_check.iter().collect();
         match self.call(
@@ -946,6 +965,47 @@ impl LanguageAdapter for StdioAdapter {
                 message: format!("validate_scoped failed closed: {msg}"),
                 suggestion: Some("retry: the adapter worker was restarted".into()),
             }]),
+        }
+    }
+
+    /// `validation_referenced_paths {snapshot, to_check}` -> `{paths}`, over the same closure
+    /// slice `validate_scoped` sends. A sidecar without the method (`ok: false`, e.g. `ts` /
+    /// `py` / `php` / `quint`) is remembered and never asked again; a crashed or garbled worker
+    /// fails open to no paths (the validator then reads its checkout and fails closed when a
+    /// referenced file is missing there).
+    fn validation_referenced_paths(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        if self.referenced_paths_unsupported.load(Ordering::Acquire) {
+            return BTreeSet::new();
+        }
+        let seeds = self.validation_seeds(snapshot, to_check);
+        let sliced = Self::slice_closure(snapshot, &seeds);
+        let to_check_vec: Vec<&String> = to_check.iter().collect();
+        let params = SnapshotParams {
+            snapshot: &sliced,
+            rest: json!({ "to_check": to_check_vec }),
+        };
+        match self.supervised_call("validation_referenced_paths", &params, None) {
+            Ok(val) => val
+                .get("paths")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            Err(CallError::Adapter(_)) => {
+                self.referenced_paths_unsupported
+                    .store(true, Ordering::Release);
+                BTreeSet::new()
+            }
+            Err(e) => {
+                eprintln!(
+                    "sace-adapter-stdio: `{}` validation_referenced_paths failed open (no referenced paths): {}",
+                    self.language,
+                    e.into_message()
+                );
+                BTreeSet::new()
+            }
         }
     }
 
@@ -1099,7 +1159,108 @@ struct SnapshotParams<'a> {
 #[cfg(unix)]
 mod tests {
     use super::{Duration, LanguageAdapter, SoundnessMode, StdioAdapter, StdioHealthState};
+    use sace_model::{Container, Contract, Snapshot, SymbolVersion};
     use serde_json::json;
+    use std::collections::BTreeSet;
+
+    /// One single-symbol file `ctr_{i}` / `sym_{i}` (never drifted: `sym_ver = 0`).
+    fn file(snap: &mut Snapshot, i: usize, path: &str, language: &str) {
+        let (cid, sid) = (format!("ctr_{i}"), format!("sym_{i}"));
+        let mut container = Container::new(cid.clone(), language, "module", path, false);
+        container.members = vec![sid.clone()];
+        snap.containers.insert(cid.clone(), container);
+        let mut sv = SymbolVersion {
+            symbol_id: sid.clone(),
+            alive: true,
+            language: language.into(),
+            kind: "function".into(),
+            display_name: sid.clone(),
+            namespace: "value".into(),
+            container_id: cid,
+            parent_id: None,
+            visibility: "pub".into(),
+            body: "x\n".into(),
+            doc: String::new(),
+            contract: Contract::new(language, ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        snap.symbols.insert(sid, sv);
+    }
+
+    #[test]
+    fn validation_slices_keep_every_container_of_another_language() {
+        let adapter = sidecar("exec sleep 60");
+        let mut snap = Snapshot::default();
+        for i in 0..70 {
+            file(&mut snap, i, &format!("src/m{i}.rs"), "rust");
+        }
+        file(&mut snap, 70, "assets/banner.txt", "text");
+        let to_check = BTreeSet::from(["sym_0".to_string()]);
+        let seeds = adapter.validation_seeds(&snap, &to_check);
+        let sliced = StdioAdapter::slice_closure(&snap, &seeds);
+        assert!(
+            sliced.containers.contains_key("ctr_70") && sliced.symbols.contains_key("sym_70"),
+            "a projected compile-time input must survive the closure slice"
+        );
+        assert!(
+            !sliced.containers.contains_key("ctr_1"),
+            "unrelated Rust files are still sliced away"
+        );
+    }
+
+    #[test]
+    fn referenced_paths_are_read_from_the_sidecar_reply() {
+        let adapter = sidecar(
+            r#"while IFS= read -r line; do printf '%s\n' '{"id":1,"ok":true,"result":{"paths":["assets/a.txt"]}}'; done"#,
+        );
+        let paths = adapter.validation_referenced_paths(&Snapshot::default(), &BTreeSet::new());
+        assert_eq!(paths, BTreeSet::from(["assets/a.txt".to_string()]));
+    }
+
+    #[test]
+    fn a_sidecar_without_referenced_paths_is_asked_only_once() {
+        let log = std::env::temp_dir().join(format!(
+            "sace-stdio-referenced-paths-{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let script = format!(
+            r#"while IFS= read -r line; do echo x >> '{}'; printf '%s\n' '{{"id":1,"ok":false,"error":"unknown method: validation_referenced_paths"}}'; done"#,
+            log.display()
+        );
+        let adapter = sidecar(&script);
+        let pid = adapter.child_pid().expect("a live child");
+        for _ in 0..3 {
+            assert!(
+                adapter
+                    .validation_referenced_paths(&Snapshot::default(), &BTreeSet::new())
+                    .is_empty()
+            );
+        }
+        let calls = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(
+            calls, 1,
+            "an unsupported method is cached after one round trip"
+        );
+        assert_eq!(
+            adapter.child_pid(),
+            Some(pid),
+            "`ok: false` keeps the worker"
+        );
+    }
 
     /// Probe deadline of the hostile-sidecar tests (production default: 5 s).
     const PROBE_TIMEOUT: Duration = Duration::from_millis(150);

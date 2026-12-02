@@ -412,6 +412,60 @@ impl RouterAdapter {
         }
     }
 
+    /// `slice` (one validator's view) plus the files of OTHER languages that `adapter` reports
+    /// its `ids` read at compile time ([`LanguageAdapter::validation_referenced_paths`], e.g.
+    /// Rust `include_str!` targets): each live container of `overlay_snapshot` at such a path is
+    /// projected through its OWN route and added as a synthetic `text` input
+    /// ([`crate::adapter::materialize_validation_inputs`]). The adapter is only asked when
+    /// `overlay_snapshot` holds a file the slice lacks, so a single-language snapshot never pays
+    /// for the extra round trip.
+    fn with_validation_inputs<'a>(
+        &self,
+        overlay_snapshot: &Snapshot,
+        adapter: &dyn LanguageAdapter,
+        slice: std::borrow::Cow<'a, Snapshot>,
+        ids: &BTreeSet<SymbolId>,
+    ) -> (std::borrow::Cow<'a, Snapshot>, Vec<Diagnostic>) {
+        let candidates: Vec<ContainerId> = {
+            let present: BTreeSet<&str> = slice
+                .containers
+                .values()
+                .map(|c| c.path_meta.as_str())
+                .collect();
+            let outside: Vec<(&ContainerId, &str)> = overlay_snapshot
+                .containers
+                .iter()
+                .filter(|(_, c)| !present.contains(c.path_meta.as_str()))
+                .map(|(id, c)| (id, c.path_meta.as_str()))
+                .collect();
+            if outside.is_empty() {
+                Vec::new()
+            } else {
+                let referenced: BTreeSet<String> = adapter
+                    .validation_referenced_paths(&slice, ids)
+                    .iter()
+                    .filter_map(|p| crate::adapter::normalize_validation_path(p))
+                    .collect();
+                outside
+                    .into_iter()
+                    .filter(|(_, path)| referenced.contains(*path))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            }
+        };
+        if candidates.is_empty() {
+            return (slice, Vec::new());
+        }
+        let mut slice = slice;
+        let diags = crate::adapter::materialize_validation_inputs(
+            slice.to_mut(),
+            overlay_snapshot,
+            &candidates,
+            &|cid: &ContainerId| self.project_container(overlay_snapshot, cid),
+        );
+        (slice, diags)
+    }
+
     /// Merge per-language snapshots into one polyglot snapshot, rejecting any duplicate
     /// `container_id`, `symbol_id` or container `path_meta`; then link every cross-language
     /// contract and recompute `snapshot_id`.
@@ -589,6 +643,38 @@ impl LanguageAdapter for RouterAdapter {
             .collect()
     }
 
+    /// Union over the routes, each asked with its own validation view and its own symbols.
+    fn validation_referenced_paths(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (lang, route) in &self.routes {
+            let ids: BTreeSet<SymbolId> = to_check
+                .iter()
+                .filter(|id| {
+                    snapshot
+                        .symbols
+                        .get(*id)
+                        .is_some_and(|sv| sv.language == *lang)
+                })
+                .cloned()
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let auxiliary = route.adapter.validation_auxiliary_files();
+            out.extend(
+                route.adapter.validation_referenced_paths(
+                    &validation_view(snapshot, lang, &auxiliary),
+                    &ids,
+                ),
+            );
+        }
+        out
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,
@@ -655,6 +741,12 @@ impl LanguageAdapter for RouterAdapter {
                 continue;
             }
             let slice = validation_view(overlay_snapshot, lang, &auxiliary);
+            let (slice, input_diags) =
+                self.with_validation_inputs(overlay_snapshot, route.adapter.as_ref(), slice, &ids);
+            if !input_diags.is_empty() {
+                diags.extend(input_diags);
+                continue;
+            }
             if let Err(more) = route.adapter.validate_scoped(&slice, &ids) {
                 diags.extend(more);
             }
@@ -1553,5 +1645,210 @@ mod tests {
         let scoped = router.scoped_part("rust", part);
         assert_eq!(scoped.symbols.len(), 1);
         assert!(scoped.symbols.values().all(|sv| sv.refs.is_empty()));
+    }
+
+    /// What [`Includer::validate_scoped`] saw: non-Rust path -> (language, kind, text).
+    type SeenInputs = Arc<std::sync::Mutex<BTreeMap<String, (String, String, String)>>>;
+
+    /// Stand-in Rust validator: each `include:<path>` line is a compile-time input; its
+    /// `validate_scoped` records the non-Rust files of the view it is handed.
+    #[derive(Debug)]
+    struct Includer {
+        seen: SeenInputs,
+    }
+
+    impl LanguageAdapter for Includer {
+        fn language(&self) -> &'static str {
+            "rust"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::StaticSound
+        }
+        fn compute_derived_writes(
+            &self,
+            _: &Snapshot,
+            _: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+            CompatClass::Unknown
+        }
+        fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validation_referenced_paths(
+            &self,
+            snapshot: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> BTreeSet<String> {
+            snapshot
+                .symbols
+                .values()
+                .filter(|sv| sv.language == "rust")
+                .flat_map(|sv| sv.body.lines())
+                .filter_map(|line| line.strip_prefix("include:"))
+                .map(str::to_string)
+                .collect()
+        }
+        fn validate_scoped(
+            &self,
+            overlay_snapshot: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            let mut seen = self.seen.lock().unwrap();
+            for c in overlay_snapshot
+                .containers
+                .values()
+                .filter(|c| c.language != "rust")
+            {
+                let text: String = overlay_snapshot
+                    .symbols
+                    .values()
+                    .filter(|sv| sv.container_id == c.container_id)
+                    .map(|sv| sv.body.as_str())
+                    .collect();
+                seen.insert(
+                    c.path_meta.clone(),
+                    (c.language.clone(), c.kind.clone(), text),
+                );
+            }
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            _: &Snapshot,
+            _: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Err("unused".into())
+        }
+    }
+
+    /// Stand-in CSS adapter whose projection is NOT a plain concatenation of its rule bodies.
+    #[derive(Debug)]
+    struct Css;
+
+    impl LanguageAdapter for Css {
+        fn language(&self) -> &'static str {
+            "css"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::DynamicPartial
+        }
+        fn compute_derived_writes(
+            &self,
+            _: &Snapshot,
+            _: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+            CompatClass::Unknown
+        }
+        fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validate_scoped(
+            &self,
+            _: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            snapshot: &Snapshot,
+            container_id: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            let ctr = snapshot
+                .containers
+                .get(container_id)
+                .ok_or_else(|| "missing container".to_string())?;
+            let mut rules: Vec<&SymbolVersion> = snapshot
+                .symbols
+                .values()
+                .filter(|sv| sv.container_id == *container_id && sv.alive)
+                .collect();
+            rules.sort_by_key(|sv| sv.order_rank);
+            let text = rules
+                .iter()
+                .map(|sv| sv.body.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n/* -- */\n");
+            Ok(ProjectedContainer {
+                files: BTreeMap::from([(ctr.path_meta.clone(), text)]),
+                maps: BTreeMap::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn validate_scoped_projects_referenced_assets_through_their_own_adapter() {
+        let seen = SeenInputs::default();
+        let router = RouterAdapter::new()
+            .with(
+                "rust",
+                Box::new(Includer {
+                    seen: Arc::clone(&seen),
+                }),
+            )
+            .with("css", Box::new(Css));
+        let mut snap = ctr_snapshot(&[
+            ("src/lib.rs", "rust"),
+            ("assets/style.css", "css"),
+            ("assets/unused.css", "css"),
+            ("assets/gone.css", "css"),
+        ]);
+        let mut lib = symbol("sym_lib", "rust", "ctr_0");
+        lib.body =
+            "include:src/../assets/style.css\ninclude:assets/gone.css\ninclude:../../outside.css\n"
+                .into();
+        lib.rehash();
+        let mut first = symbol("sym_a", "css", "ctr_1");
+        first.body = ".a {}\n".into();
+        first.order_rank = 1;
+        first.rehash();
+        let mut second = symbol("sym_b", "css", "ctr_1");
+        second.body = ".b {}\n".into();
+        second.order_rank = 2;
+        second.rehash();
+        let unused = symbol("sym_unused", "css", "ctr_2");
+        let gone = symbol("sym_gone", "css", "ctr_3").deleted();
+        for sv in [lib, first, second, unused, gone] {
+            snap.symbols.insert(sv.symbol_id.clone(), sv);
+        }
+        router
+            .validate_scoped(&snap, &BTreeSet::from(["sym_lib".to_string()]))
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.get("assets/style.css"),
+            Some(&(
+                "text".to_string(),
+                crate::adapter::VALIDATION_INPUT_KIND.to_string(),
+                ".a {}\n/* -- */\n.b {}".to_string()
+            )),
+            "the CSS file reaches the Rust validator as its own adapter projects it: {seen:?}"
+        );
+        assert!(!seen.contains_key("assets/unused.css"), "{seen:?}");
+        assert!(
+            !seen.contains_key("assets/gone.css"),
+            "a deleted file stays absent (the validator fails closed on it): {seen:?}"
+        );
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+
+    #[test]
+    fn validation_paths_never_escape_the_repo_root() {
+        use crate::adapter::normalize_validation_path as norm;
+        assert_eq!(
+            norm("crates/x/src/../assets/a.txt").as_deref(),
+            Some("crates/x/assets/a.txt")
+        );
+        assert_eq!(norm("./a\\b.txt").as_deref(), Some("a/b.txt"));
+        assert_eq!(norm("src/../../outside.txt"), None);
+        assert_eq!(norm("/etc/passwd"), None);
+        assert_eq!(norm("C:/x.txt"), None);
+        assert_eq!(norm(".."), None);
     }
 }
