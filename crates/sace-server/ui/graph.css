@@ -1,4 +1,4 @@
-pub(crate) const CSS: &str = r#"
+
 .activity-split {
   display: grid;
   grid-template-columns: minmax(0, 1.62fr) minmax(380px, 1fr);
@@ -728,57 +728,4 @@ pub(crate) const CSS: &str = r#"
     display: none;
     animation: none;
   }
-}
-"#;
-
-#[cfg(test)]
-mod tests {
-    use super::CSS;
-
-    #[test]
-    fn graph_styles_use_token_colors() {
-        assert!(!CSS.contains('#'));
-    }
-
-    #[test]
-    fn graph_styles_include_workspace_chrome_and_motion_preferences() {
-        for selector in [
-            ".activity-split",
-            ".graph-card",
-            ".card-head",
-            ".scroll-badge",
-            ".seg-toggle",
-            ".graph-viewport",
-            ".graph-rail-head",
-            ".graph-time-axis",
-            ".graph-rail-main",
-            ".graph-main-sticky",
-            ".graph-rail-lanes",
-            ".rail-lane",
-            "[data-scrolled-x=\"true\"] .graph-seam",
-            ".graph-scroll-body",
-            ".dag-edge-glow",
-            ".dag-ripple",
-            ".jump-latest-btn[hidden]",
-            ".graph-footer",
-            ".minimap-track",
-            ".minimap-tick",
-            ".minimap-window",
-            ".graph-history-bar",
-            ".history-merged-toggle[aria-checked=\"true\"]",
-            ".history-count-pill",
-            ".history-load-older",
-            ".dag-git-zone",
-            ".dag-git-bridge",
-            ".dag-merge-outer",
-            ".dag-pill-bg",
-            ".rail-merged-badge",
-            ".feed-badge-merge",
-            ".feed-badge-git",
-            ".feed-load-older",
-            "(prefers-reduced-motion: reduce)",
-        ] {
-            assert!(CSS.contains(selector), "missing graph style: {selector}");
-        }
-    }
 }
