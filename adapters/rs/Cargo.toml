@@ -11,12 +11,12 @@ name = "sace-adapter-rs"
 path = "src/main.rs"
 
 [dependencies]
-syn = { version = "2", features = ["full", "extra-traits", "visit", "parsing", "printing"] }
+syn = { version = "3", features = ["full", "extra-traits", "visit", "parsing", "printing"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Standalone workspace: NOT a member of the repository's root Cargo workspace.
 [workspace]

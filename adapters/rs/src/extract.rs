@@ -158,13 +158,13 @@ pub fn vis_str(v: &Visibility) -> String {
 pub fn impl_name(i: &syn::ItemImpl) -> String {
     let ty = type_name(&i.self_ty);
     match &i.trait_ {
-        Some((bang, path, _)) => {
+        Some((path, _)) => {
             let tr = path
                 .segments
                 .last()
                 .map(|s| s.ident.to_string())
                 .unwrap_or_else(|| "Trait".into());
-            let tr = if bang.is_some() {
+            let tr = if i.modifiers.polarity.is_some() {
                 format!("not_{tr}")
             } else {
                 tr

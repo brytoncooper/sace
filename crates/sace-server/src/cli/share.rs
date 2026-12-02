@@ -6,7 +6,7 @@ use axum::Router;
 use http::uri::Authority;
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
+use sace_model::sha256_hex;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,7 +129,7 @@ fn certificate(home: &Path) -> Result<String> {
         write_private(&cert_path, &certificate)?;
     }
     let certificate = std::fs::read(cert_path)?;
-    Ok(format!("{:x}", Sha256::digest(certificate)))
+    Ok(sha256_hex(&certificate))
 }
 
 fn port() -> Result<u16> {
@@ -192,10 +192,7 @@ pub(super) async fn join(home: &Path, uri: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    let key = format!(
-        "{:x}",
-        Sha256::digest(format!("{}/{}", invite.authority, invite.repo))
-    );
+    let key = sha256_hex(format!("{}/{}", invite.authority, invite.repo).as_bytes());
     let prefix = format!("{key} = ");
     let mut text = String::new();
     for line in old.lines().filter(|line| !line.starts_with(&prefix)) {

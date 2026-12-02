@@ -317,7 +317,7 @@ mod tests {
         ca_cert_pem: String,
         server_cert_pem: String,
         server_key_pem: String,
-        client: CertifiedKey,
+        client: CertifiedKey<KeyPair>,
     }
 
     fn pki() -> Pki {
@@ -325,17 +325,18 @@ mod tests {
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
         let server_key = KeyPair::generate().unwrap();
         let server_cert = CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
-            .signed_by(&server_key, &ca_cert, &ca_key)
+            .signed_by(&server_key, &issuer)
             .unwrap();
 
         let client_key = KeyPair::generate().unwrap();
         let client_cert = CertificateParams::new(vec!["agent-01".to_string()])
             .unwrap()
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &issuer)
             .unwrap();
 
         Pki {
@@ -344,7 +345,7 @@ mod tests {
             server_key_pem: server_key.serialize_pem(),
             client: CertifiedKey {
                 cert: client_cert,
-                key_pair: client_key,
+                signing_key: client_key,
             },
         }
     }
@@ -370,7 +371,7 @@ mod tests {
             .with_root_certificates(roots);
         let config = if client_cert {
             let key =
-                rustls_pemfile::private_key(&mut pki.client.key_pair.serialize_pem().as_bytes())
+                rustls_pemfile::private_key(&mut pki.client.signing_key.serialize_pem().as_bytes())
                     .unwrap()
                     .unwrap();
             builder
