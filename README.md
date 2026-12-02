@@ -1,5 +1,11 @@
 # SACE: Symbol-Addressed Code Engine
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/sace-apollo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo/sace-apollo-light.svg">
+  <img alt="SACE Apollo wordmark" src="./assets/logo/sace-apollo-light.svg" width="360">
+</picture>
+
 SACE (pronounced “sayce”) is a self-hosted, symbol-addressed code database where parallel AI agents can work on different functions and types in the same file. Start with fast Rust feedback from warm, incremental checks of edited symbols and their affected callers.
 
 
