@@ -350,3 +350,269 @@ fn toml_value_parser_reads_escapes_literals_dotted_keys_and_multiline_arrays() {
     assert_eq!(c.tests["e2e"].command, ["bun", "test"]);
     assert_eq!(c.tests["e2e"].env["NODE_ENV"], "test");
 }
+
+#[test]
+fn mcp_policy_checks_structural_edits_batch_rollback_and_commit() {
+    use crate::{McpServer, ToolRequest};
+    use sace_adapter_text::TextAdapter;
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_model::{CallerPolicyScope, Snapshot};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    let mut containers = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    for (path, body, slug) in [
+        (
+            "sace.toml",
+            "[policy]\nprotected_paths = [\"protected/**\"]\n",
+            "config",
+        ),
+        ("src/lib.txt", "library\n", "src"),
+        ("protected/rules.txt", "rules\n", "protected"),
+    ] {
+        let (container, members) = TextAdapter::build_file(path, body, slug);
+        containers.insert(container.container_id.clone(), container);
+        symbols.extend(
+            members
+                .into_iter()
+                .map(|symbol| (symbol.symbol_id.clone(), symbol)),
+        );
+    }
+    let (mut store, root) =
+        MemoryStore::init_with_root(Snapshot::from_maps(symbols, containers), "main");
+    let mut server = McpServer::new(2, 10);
+    let adapter = policy_move_adapter::PlannedMove(TextAdapter::new());
+    let call = |server: &mut McpServer, store: &mut MemoryStore, tool: &str, params: Value| {
+        server.handle(
+            store,
+            &adapter,
+            &ToolRequest {
+                session_id: "caller".into(),
+                tool: tool.to_string(),
+                params,
+            },
+        )
+    };
+    let scope = CallerPolicyScope {
+        agent_id: "test-actor".into(),
+        allow_paths: vec!["**".into()],
+        deny_paths: vec!["protected/**".into()],
+        ..CallerPolicyScope::default()
+    };
+    server.set_caller_policy_scope(scope.clone());
+    let begin = call(&mut server, &mut store, "begin_tx", json!({}));
+    let tx_id = begin.result["tx_id"].as_u64().expect("begin transaction");
+    for (tool, params) in [
+        (
+            "rename_symbol",
+            json!({"tx_id": tx_id, "symbol_id": "sym_txt_protected", "new_name": "other", "update_references": false}),
+        ),
+        (
+            "move_symbol",
+            json!({"tx_id": tx_id, "symbol_id": "sym_txt_src", "container_id": "ctr_txt_protected"}),
+        ),
+        (
+            "move_containers",
+            json!({"tx_id": tx_id, "moves": [{"from_path": "src/lib.txt", "to_path": "protected/lib.txt"}]}),
+        ),
+        (
+            "move_containers",
+            json!({"tx_id": tx_id, "moves": [{"from_path": "src/lib.txt", "to_path": "src/moved.txt"}]}),
+        ),
+    ] {
+        let result = call(&mut server, &mut store, tool, params);
+        assert!(!result.ok, "{tool}: {:?}", result.result);
+        assert_eq!(
+            result.result["policy_violation"]["code"], "path_denied",
+            "{tool}"
+        );
+    }
+    let batch = call(
+        &mut server,
+        &mut store,
+        "stage_batch",
+        json!({"tx_id": tx_id, "ops": [
+            {"op": "write_symbol", "symbol_id": "sym_txt_src", "body": "change\n"},
+            {"op": "delete_symbol", "symbol_id": "sym_txt_protected"},
+        ]}),
+    );
+    assert!(!batch.ok);
+    assert_eq!(
+        batch.result["op_error"]["policy_violation"]["code"],
+        "path_denied"
+    );
+    assert_eq!(
+        server
+            .commit_engine()
+            .active_tx(tx_id)
+            .expect("open tx")
+            .staged_len(),
+        0
+    );
+
+    server.set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+    let staged = call(
+        &mut server,
+        &mut store,
+        "write_symbol",
+        json!({"tx_id": tx_id, "symbol_id": "sym_txt_protected", "body": "changed rules\n"}),
+    );
+    assert!(staged.ok, "{:?}", staged.result);
+    server.set_caller_policy_scope(scope);
+    let commit = call(&mut server, &mut store, "commit", json!({"tx_id": tx_id}));
+    assert!(!commit.ok);
+    assert_eq!(commit.result["policy_violation"]["code"], "path_denied");
+    assert_eq!(commit.result["tx_alive"], true);
+    assert_eq!(store.get_ref("main").expect("head"), root);
+}
+
+#[test]
+fn policy_supports_protected_paths_and_rule_tables() {
+    let config = RepoConfig::parse(
+        r#"
+[policy]
+protected_paths = [".github/workflows/**"]
+deny_delete_symbol_kinds = ["test"]
+deny_test_weakening = true
+[[policy.forbid_import]]
+id = "storage-boundary"
+from = ["core/**"]
+to = ["rusqlite", "zstd"]
+[[policy.forbid_pattern]]
+id = "production-code"
+paths = ["core/**"]
+exclude = ["**/tests/**"]
+patterns = [".unwrap()"]
+"#,
+    )
+    .expect("valid policy");
+    assert_eq!(config.policy.protected_paths, [".github/workflows/**"]);
+    assert_eq!(config.policy.deny_delete_symbol_kinds, ["test"]);
+    assert!(config.policy.deny_test_weakening);
+    assert_eq!(config.policy.forbid_imports[0].id, "storage-boundary");
+    assert_eq!(config.policy.forbid_imports[0].to, ["rusqlite", "zstd"]);
+    assert_eq!(config.policy.forbid_patterns[0].exclude, ["**/tests/**"]);
+    assert_eq!(config.policy.forbid_patterns[0].patterns, [".unwrap()"]);
+}
+
+#[test]
+fn policy_rejects_invalid_paths_empty_rules_and_unknown_fields() {
+    assert_issue(
+        "[policy]\nprotected_paths = [\"src/../other\"]\n",
+        "policy.protected_paths[0]",
+        "segments",
+    );
+    assert_issue(
+        "[[policy.forbid_import]]\nid = \"rule\"\nfrom = []\nto = [\"db\"]\n",
+        "policy.forbid_imports[0].from",
+        "at least one entry",
+    );
+    assert_issue(
+        "[[policy.forbid_pattern]]\nid = \"rule\"\npaths = [\"**\"]\npatterns = [\"\"]\n",
+        "policy.forbid_patterns[0].patterns[0]",
+        "non-empty",
+    );
+    assert_issue(
+        "[policy]\ndeny_weakening_tests = true\n",
+        "policy",
+        "unknown field",
+    );
+}
+
+#[test]
+fn policy_rule_ids_are_unique_across_rule_types() {
+    assert_issue(
+        r#"
+[[policy.forbid_import]]
+id = "duplicate"
+from = ["core/**"]
+to = ["db"]
+[[policy.forbid_pattern]]
+id = "duplicate"
+paths = ["core/**"]
+patterns = ["unsafe "]
+"#,
+        "policy.forbid_patterns[0].id",
+        "unique",
+    );
+}
+
+mod policy_move_adapter {
+    use sace_adapter_text::TextAdapter;
+    use sace_engine::{
+        CompatClass, ContainerMoveRequest, ContainerRename, FileRewrite, LanguageAdapter, MovePlan,
+        SoundnessMode,
+    };
+    use sace_model::{
+        ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId, SymbolVersion,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    pub(super) struct PlannedMove(pub(super) TextAdapter);
+
+    impl LanguageAdapter for PlannedMove {
+        fn language(&self) -> &str {
+            self.0.language()
+        }
+
+        fn soundness_mode(&self) -> SoundnessMode {
+            self.0.soundness_mode()
+        }
+
+        fn compute_derived_writes(
+            &self,
+            snapshot: &Snapshot,
+            writes: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            self.0.compute_derived_writes(snapshot, writes)
+        }
+
+        fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+            self.0.classify_compat(old, new)
+        }
+
+        fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+            self.0.impacted(snapshot, target)
+        }
+
+        fn validate_scoped(
+            &self,
+            snapshot: &Snapshot,
+            to_check: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            self.0.validate_scoped(snapshot, to_check)
+        }
+
+        fn project_container(
+            &self,
+            snapshot: &Snapshot,
+            container_id: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            self.0.project_container(snapshot, container_id)
+        }
+
+        fn plan_move_containers(
+            &self,
+            _snapshot: &Snapshot,
+            moves: &[ContainerMoveRequest],
+        ) -> Result<MovePlan, String> {
+            Ok(MovePlan {
+                container_renames: moves
+                    .iter()
+                    .map(|request| ContainerRename {
+                        from_path: request.from_path.clone(),
+                        to_path: request.to_path.clone(),
+                        ..ContainerRename::default()
+                    })
+                    .collect(),
+                file_rewrites: vec![FileRewrite {
+                    path: "protected/rules.txt".into(),
+                    external_imports: Some(vec!["new dependency".into()]),
+                    ..FileRewrite::default()
+                }],
+                ..MovePlan::default()
+            })
+        }
+    }
+}

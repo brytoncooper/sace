@@ -533,7 +533,14 @@ impl McpRuntime {
         session_key: &str,
         msg: &Value,
     ) -> Counted {
-        self.run_locked_guarded(inner, adapter, session_key, msg, None)
+        self.run_locked_guarded(
+            inner,
+            adapter,
+            session_key,
+            msg,
+            None,
+            sace_model::policy::CallerPolicyScope::unrestricted_admin(),
+        )
     }
 
     fn run_locked_guarded(
@@ -543,6 +550,7 @@ impl McpRuntime {
         session_key: &str,
         msg: &Value,
         guard: Option<(&TxHandle, &sace_mcp::apply_edits::ApplyReadSet)>,
+        scope: sace_model::policy::CallerPolicyScope,
     ) -> Counted {
         let server = &mut inner.server;
         let mut store = self.store_lock();
@@ -559,6 +567,7 @@ impl McpRuntime {
                 return (Some(reply), before, before);
             }
         }
+        server.set_caller_policy_scope(scope);
         let reply = self.with_session_cursor(server, session_key, |server| {
             server.handle_jsonrpc(&mut *store, adapter, session_key, msg)
         });
@@ -900,9 +909,17 @@ struct ToolCall<'a> {
     tool: &'a str,
     args: &'a Value,
     tx_id: Option<u64>,
+    claims: Option<&'a AgentClaims>,
 }
 
 impl<'a> ToolCall<'a> {
+    fn policy_scope(&self) -> sace_model::policy::CallerPolicyScope {
+        self.claims.map_or_else(
+            sace_model::policy::CallerPolicyScope::unrestricted_admin,
+            AgentClaims::policy_scope,
+        )
+    }
+
     fn parse(msg: &'a Value) -> Option<Self> {
         if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
             return None;
@@ -916,6 +933,7 @@ impl<'a> ToolCall<'a> {
             tool,
             args,
             tx_id: args.get("tx_id").and_then(Value::as_u64),
+            claims: None,
         })
     }
 }
@@ -1220,9 +1238,13 @@ impl RepoHandle {
                 ));
             }
         };
-        let counted = self
-            .mcp()
-            .begin_with_id(self.adapter().as_ref(), session_key, msg, reserved);
+        let counted = self.mcp().begin_with_id(
+            self.adapter().as_ref(),
+            session_key,
+            msg,
+            reserved,
+            call.policy_scope(),
+        );
         let reply = self.apply_counts(counted)?;
         let Some(tx_id) = tool_response(&reply)
             .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
@@ -1402,6 +1424,7 @@ impl RepoHandle {
                     session_key,
                     msg,
                     tx.as_ref().zip(reads),
+                    call.policy_scope(),
                 )
             };
             self.apply_counts(counted)
@@ -1456,10 +1479,14 @@ impl RepoHandle {
         };
         let id = call.id.clone();
         let committer = self.mcp().committer();
-        let outcome = match reads {
-            Some(reads) => committer.two_phase_commit_guarded(runtime, tx, &meta, reads),
-            None => committer.two_phase_commit_blocking(runtime, tx, &meta),
-        };
+        let outcome = committer.two_phase_commit_scoped(
+            runtime,
+            tx,
+            &meta,
+            reads,
+            &call.policy_scope(),
+            self.entry().repo_root.as_deref(),
+        );
         Some(match outcome {
             Ok(CommitOutcome::TooLarge { .. }) => {
                 self.mcp().large_repo.store(true, Ordering::Relaxed);
@@ -1509,6 +1536,17 @@ impl RepoHandle {
                     commit_failure(tx_id, &message, false, extra),
                 )
             }
+            Ok(CommitOutcome::Rejected(CommitError::PolicyDenied(violation))) => tool_reply(
+                id,
+                false,
+                no_warnings(),
+                json!({
+                    "error": violation.to_string(),
+                    "policy_violation": violation,
+                    "tx_alive": true,
+                    "tx_id": tx_id,
+                }),
+            ),
             Ok(CommitOutcome::Rejected(e)) => {
                 let mut extra = Map::new();
                 if let CommitError::ValidationFailed(diags) = &e {
@@ -1712,10 +1750,14 @@ impl RepoHandle {
                 .handle_tx_jsonrpc(adapter, session_key, msg, tx_id)
         } else {
             // A call that may stage: its result is persisted before it is acknowledged.
-            self.mcp()
-                .handle_tx_jsonrpc_durable(adapter, session_key, msg, tx_id, &|tx| {
-                    self.persist_staged(tx)
-                })
+            self.mcp().handle_tx_jsonrpc_durable(
+                adapter,
+                session_key,
+                msg,
+                tx_id,
+                call.policy_scope(),
+                &|tx| self.persist_staged(tx),
+            )
         };
         match ran {
             Ok(counted) => self.apply_counts(counted),
@@ -1734,6 +1776,7 @@ impl RepoHandle {
         tool: &str,
         args: &Value,
         tx: TxHandle,
+        scope: sace_model::policy::CallerPolicyScope,
     ) -> (
         ToolResponse,
         BTreeSet<String>,
@@ -1743,6 +1786,7 @@ impl RepoHandle {
         let tx_id = tx.tx_id;
         let mcp = self.mcp();
         let mut reader = mcp.checkout_reader();
+        reader.set_caller_policy_scope(scope);
         reader.adopt_detached_tx(tx);
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
         let (response, reads, observed) = reader.handle_detached_read_with_observations(
@@ -1795,8 +1839,13 @@ impl RepoHandle {
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
         };
         let args = call_arguments(msg);
-        let (response, reads, _, observed) =
-            self.run_on_tx_copy(self.adapter().as_ref(), call.tool, &args, tx);
+        let (response, reads, _, observed) = self.run_on_tx_copy(
+            self.adapter().as_ref(),
+            call.tool,
+            &args,
+            tx,
+            call.policy_scope(),
+        );
         Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed))
     }
 
@@ -1830,8 +1879,13 @@ impl RepoHandle {
         // Fast AST staging lane (issue #100): parse / analysis runs on the repo's dedicated
         // fast adapter, NEVER on a compiler-pool worker, so staging answers in milliseconds
         // even while every compiler worker sits in a slow `validate_scoped`.
-        let (mut response, reads, staged, observed) =
-            self.run_on_tx_copy(self.fast_adapter().as_ref(), call.tool, &args, tx);
+        let (mut response, reads, staged, observed) = self.run_on_tx_copy(
+            self.fast_adapter().as_ref(),
+            call.tool,
+            &args,
+            tx,
+            call.policy_scope(),
+        );
         // Persist BEFORE landing, while the tx is still marked mutating (no other staging call
         // or commit can interleave): an acknowledged stage is always durable.
         if response.ok
@@ -1870,6 +1924,81 @@ impl RepoHandle {
 }
 
 impl RepoHandle {
+    fn dispatch_jsonrpc(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        claims: Option<&AgentClaims>,
+    ) -> Option<Value> {
+        let Some(mut call) = ToolCall::parse(msg) else {
+            return self.raw_jsonrpc(session_key, msg);
+        };
+        call.claims = claims;
+        if call.tool == "apply_edits" {
+            return Some(self.mcp_apply_edits(session_key, &call));
+        }
+        // Lane admission (issue #101, Model 27), held until this call returns: the reservation
+        // is released on success, error, timeout, cancellation and an unwinding panic alike. A
+        // heavy call on a tx renews its lease first, so an agent backing off on a `429` keeps
+        // its tx; a refusal reserves nothing (`OVERLOADED` / HTTP `429` + `Retry-After`).
+        let lane = crate::scheduler::tool_lane(call.tool, call.tx_id.is_some());
+        if lane != crate::scheduler::JobLane::FastAst
+            && let Some(tx_id) = call.tx_id
+            && let Err(refusal) = self.lease_check(&call.id, tx_id)
+        {
+            return Some(refusal);
+        }
+        let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
+        let _permit = match self.mcp().scheduler().admit_lane(lane, class) {
+            Ok(permit) => permit,
+            Err(refused) => {
+                return Some(crate::scheduler::admission_rejected_reply(
+                    call.id.clone(),
+                    call.tx_id,
+                    &refused,
+                ));
+            }
+        };
+        match (call.tool, call.tx_id) {
+            ("begin_tx", _) => self.mcp_begin_tx(session_key, msg, &call),
+            ("abort", Some(tx_id)) => self.mcp_abort(session_key, msg, &call, tx_id),
+            ("commit", Some(tx_id)) => self.mcp_commit(session_key, msg, &call, tx_id),
+            ("run_tests", None) if sace_mcp::runtime_trace::wants_runtime_edges(call.args) => {
+                Some(self.mcp_run_tests_traced(&call))
+            }
+            ("run_tests", _) => Some(self.mcp_run_tests(session_key, &call)),
+            _ if is_pooled_read(&call) => Some(self.mcp_pooled_read(session_key, msg, &call)),
+            ("export_git", _) if call.args.get("tx_id").is_none_or(Value::is_null) => {
+                Some(self.mcp_export_git(session_key, msg, &call))
+            }
+            ("preview_tx", Some(tx_id)) => self.mcp_preview_tx(session_key, msg, &call, tx_id),
+            (tool, Some(tx_id)) => {
+                if let Err(refusal) = self.lease_check(&call.id, tx_id) {
+                    return Some(refusal);
+                }
+                if TX_READ_TOOLS.contains(&tool) {
+                    self.mcp_tx_read(session_key, msg, &call, tx_id)
+                } else if TX_STAGE_TOOLS.contains(&tool) {
+                    self.mcp_tx_stage(session_key, msg, &call, tx_id)
+                } else {
+                    self.locked_tx_call(session_key, msg, &call, tx_id)
+                }
+            }
+            _ => {
+                let mcp = self.mcp();
+                let counted = mcp.run_locked_guarded(
+                    &mut mcp.lock(),
+                    self.adapter().as_ref(),
+                    session_key,
+                    msg,
+                    None,
+                    call.policy_scope(),
+                );
+                self.apply_counts(counted)
+            }
+        }
+    }
+
     /// Compose the same durable begin, off-lock stage/test/commit and abort used by ordinary
     /// tools. Internal calls own their lane permits, so tests never hold a compiler permit.
     fn mcp_apply_edits(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
@@ -1898,7 +2027,7 @@ impl RepoHandle {
             })
         };
         let run = |name: &str, args: Value| {
-            self.handle_jsonrpc(session_key, &message(name, &args))
+            self.dispatch_jsonrpc(session_key, &message(name, &args), call.claims)
                 .unwrap_or_else(|| {
                     rpc_error(
                         call.id.clone(),
@@ -1922,6 +2051,7 @@ impl RepoHandle {
                     tool: "abort",
                     args: &abort_args,
                     tx_id: Some(tx_id),
+                    claims: call.claims,
                 };
                 let _closed =
                     self.mcp_abort(session_key, &message("abort", &abort_args), &abort, tx_id);
@@ -2011,6 +2141,7 @@ impl RepoHandle {
             tool: "commit",
             args: &commit_args,
             tx_id: Some(tx_id),
+            claims: call.claims,
         };
         let result = self
             .mcp_commit_with_reads(
@@ -2061,6 +2192,7 @@ impl RepoHandle {
         let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
         let mcp = self.mcp();
         let mut reader = mcp.checkout_reader();
+        reader.set_caller_policy_scope(call.policy_scope());
         let (mut response, reads, observed) = reader.handle_detached_read_with_observations(
             &mut pooled_reads::PooledReads(store),
             self.adapter().as_ref(),
@@ -2105,61 +2237,36 @@ impl RepoHandle {
 
 impl McpBackend for RepoHandle {
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
-        let Some(call) = ToolCall::parse(msg) else {
-            return self.raw_jsonrpc(session_key, msg);
+        self.dispatch_jsonrpc(session_key, msg, None)
+    }
+
+    fn handle_authenticated_jsonrpc(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        claims: &AgentClaims,
+    ) -> Option<Value> {
+        let reply = self.dispatch_jsonrpc(session_key, msg, Some(claims))?;
+        let Some(response) = tool_response(&reply) else {
+            return Some(reply);
         };
-        if call.tool == "apply_edits" {
-            return Some(self.mcp_apply_edits(session_key, &call));
+        let result = &response["result"];
+        let mut denied = result;
+        while let Some(nested) = denied.get("op_error") {
+            denied = nested;
         }
-        // Lane admission (issue #101, Model 27), held until this call returns: the reservation
-        // is released on success, error, timeout, cancellation and an unwinding panic alike. A
-        // heavy call on a tx renews its lease first, so an agent backing off on a `429` keeps
-        // its tx; a refusal reserves nothing (`OVERLOADED` / HTTP `429` + `Retry-After`).
-        let lane = crate::scheduler::tool_lane(call.tool, call.tx_id.is_some());
-        if lane != crate::scheduler::JobLane::FastAst
-            && let Some(tx_id) = call.tx_id
-            && let Err(refusal) = self.lease_check(&call.id, tx_id)
-        {
-            return Some(refusal);
-        }
-        let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
-        let _permit = match self.mcp().scheduler().admit_lane(lane, class) {
-            Ok(permit) => permit,
-            Err(refused) => {
-                return Some(crate::scheduler::admission_rejected_reply(
-                    call.id.clone(),
-                    call.tx_id,
-                    &refused,
-                ));
-            }
+        let Some(mut details) = denied["policy_violation"].as_object().cloned() else {
+            return Some(reply);
         };
-        match (call.tool, call.tx_id) {
-            ("begin_tx", _) => self.mcp_begin_tx(session_key, msg, &call),
-            ("abort", Some(tx_id)) => self.mcp_abort(session_key, msg, &call, tx_id),
-            ("commit", Some(tx_id)) => self.mcp_commit(session_key, msg, &call, tx_id),
-            ("run_tests", None) if sace_mcp::runtime_trace::wants_runtime_edges(call.args) => {
-                Some(self.mcp_run_tests_traced(&call))
+        for key in ["tx_id", "tx_alive", "op_index"] {
+            if let Some(value) = result.get(key) {
+                details.insert(key.to_owned(), value.clone());
             }
-            ("run_tests", _) => Some(self.mcp_run_tests(session_key, &call)),
-            _ if is_pooled_read(&call) => Some(self.mcp_pooled_read(session_key, msg, &call)),
-            ("export_git", _) if call.args.get("tx_id").is_none_or(Value::is_null) => {
-                Some(self.mcp_export_git(session_key, msg, &call))
-            }
-            ("preview_tx", Some(tx_id)) => self.mcp_preview_tx(session_key, msg, &call, tx_id),
-            (tool, Some(tx_id)) => {
-                if let Err(refusal) = self.lease_check(&call.id, tx_id) {
-                    return Some(refusal);
-                }
-                if TX_READ_TOOLS.contains(&tool) {
-                    self.mcp_tx_read(session_key, msg, &call, tx_id)
-                } else if TX_STAGE_TOOLS.contains(&tool) {
-                    self.mcp_tx_stage(session_key, msg, &call, tx_id)
-                } else {
-                    self.locked_tx_call(session_key, msg, &call, tx_id)
-                }
-            }
-            _ => self.raw_jsonrpc(session_key, msg),
         }
+        let message = denied["error"].as_str().unwrap_or("write denied by policy");
+        let mut refusal = rpc_error(reply["id"].clone(), rpc_code::POLICY_DENIED, message);
+        refusal["error"]["data"] = Value::Object(details);
+        Some(refusal)
     }
 
     fn tx_binding(&self, tx_id: u64) -> Option<TxBinding> {
@@ -3145,10 +3252,11 @@ impl McpRuntime {
         session_key: &str,
         msg: &Value,
         tx_id: u64,
+        scope: sace_model::policy::CallerPolicyScope,
     ) -> Counted {
         let mut inner = self.lock();
         inner.server.reserve_next_tx_id(tx_id);
-        self.run_locked(&mut inner, adapter, session_key, msg)
+        self.run_locked_guarded(&mut inner, adapter, session_key, msg, None, scope)
     }
 
     /// [`Self::handle_tx_jsonrpc`] that, when the call succeeds and `tx_id` is still open,
@@ -3161,6 +3269,7 @@ impl McpRuntime {
         session_key: &str,
         msg: &Value,
         tx_id: u64,
+        scope: sace_model::policy::CallerPolicyScope,
         persist: &dyn Fn(&TxHandle) -> Result<(), String>,
     ) -> Result<Counted, TxBusy> {
         let mut inner = self.lock();
@@ -3168,7 +3277,8 @@ impl McpRuntime {
             return Err(TxBusy);
         }
         let checkpoint = inner.server.commit_engine().active_tx(tx_id).cloned();
-        let (reply, before, after) = self.run_locked(&mut inner, adapter, session_key, msg);
+        let (reply, before, after) =
+            self.run_locked_guarded(&mut inner, adapter, session_key, msg, None, scope);
         if !reply.as_ref().is_some_and(tool_ok) {
             return Ok((reply, before, after));
         }

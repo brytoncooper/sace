@@ -114,6 +114,19 @@ impl RestError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
     }
 
+    fn policy_denied(error: &Value) -> Option<Self> {
+        (error.get("code")?.as_i64()? == crate::mcp_http::rpc_code::POLICY_DENIED).then(|| {
+            let message = error["message"]
+                .as_str()
+                .unwrap_or("write denied by policy");
+            let mut refusal = Self::new(StatusCode::FORBIDDEN, "POLICY_DENIED", message);
+            if let Some(details) = error["data"].as_object() {
+                refusal = refusal.with_detail(details.clone());
+            }
+            refusal
+        })
+    }
+
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
@@ -1939,9 +1952,17 @@ impl RestBackend for AppState {
             "params": { "name": tool, "arguments": arguments },
         });
         let session = format!("rest:{}", claims.agent_id);
-        let reply = crate::mcp_http::McpBackend::handle_jsonrpc(handle.as_ref(), &session, &msg)
-            .ok_or_else(|| RestError::internal(format!("`{tool}` produced no reply")))?;
+        let reply = crate::mcp_http::McpBackend::handle_authenticated_jsonrpc(
+            handle.as_ref(),
+            &session,
+            &msg,
+            claims,
+        )
+        .ok_or_else(|| RestError::internal(format!("`{tool}` produced no reply")))?;
         if let Some(error) = reply.get("error") {
+            if let Some(refusal) = RestError::policy_denied(error) {
+                return Err(refusal);
+            }
             let message = error
                 .get("message")
                 .and_then(Value::as_str)
@@ -2145,9 +2166,12 @@ fn branch_tool_on_runtime(
         "params": { "name": tool, "arguments": params },
     });
     let reply = handle
-        .handle_jsonrpc(&format!("rest:{}", claims.agent_id), &msg)
+        .handle_authenticated_jsonrpc(&format!("rest:{}", claims.agent_id), &msg, claims)
         .ok_or_else(|| RestError::internal(format!("`{tool}` produced no reply")))?;
     if let Some(error) = reply.get("error") {
+        if let Some(refusal) = RestError::policy_denied(error) {
+            return Err(refusal);
+        }
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -2400,6 +2424,9 @@ mod tests {
             agent_id: agent_id.to_string(),
             role,
             repos: repos.iter().map(ToString::to_string).collect(),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         }
     }
 
@@ -3511,6 +3538,9 @@ mod branch_route_tests {
             agent_id: agent_id.to_string(),
             role,
             repos: vec!["alpha".to_string()],
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         }
     }
 
@@ -3778,6 +3808,9 @@ mod import_route_tests {
                 agent_id: agent.to_string(),
                 role,
                 repos: vec!["*".to_string()],
+                allow_paths: Vec::new(),
+                deny_paths: Vec::new(),
+                allow_protected: false,
             };
             let tokens = [
                 ("admin-tok", claims("admin", Role::Admin)),

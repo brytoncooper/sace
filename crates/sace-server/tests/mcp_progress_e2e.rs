@@ -66,6 +66,9 @@ impl McpEnv for Env {
             agent_id: "swarm-agent".to_string(),
             role: Role::Commit,
             repos: vec![REPO.to_string()],
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         })
     }
 

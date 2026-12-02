@@ -76,6 +76,7 @@ impl McpServer {
         adapter: &dyn LanguageAdapter,
         params: &Value,
         force_dry_run: bool,
+        failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
         let tx_id = tx_param(params);
         let dry_run = force_dry_run
@@ -96,7 +97,7 @@ impl McpServer {
             .commit_engine
             .checkpoint_tx(tx_id)
             .map_err(|e| e.to_string())?;
-        let applied = self.apply_move_plan(store, adapter, tx_id, &overlay, &plan);
+        let applied = self.apply_move_plan(store, adapter, tx_id, &overlay, &plan, failure_detail);
         let staged = match applied {
             Ok(staged) => staged,
             Err(e) => {
@@ -131,6 +132,7 @@ impl McpServer {
         tx_id: u64,
         overlay: &Snapshot,
         plan: &MovePlan,
+        failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
         let by_path: BTreeMap<&str, &Container> = overlay
             .containers
@@ -170,7 +172,13 @@ impl McpServer {
             ctr.rehash();
             self.commit_engine
                 .stage_create_container(store, tx_id, ctr)
-                .map_err(|e| format!("create `{}`: {e}", r.to_path))?;
+                .map_err(|e| {
+                    format!(
+                        "create `{}`: {}",
+                        r.to_path,
+                        Self::policy_tool_error(failure_detail, &e)
+                    )
+                })?;
             let bodies: BTreeMap<&str, &str> = r
                 .symbol_rewrites
                 .iter()
@@ -189,14 +197,26 @@ impl McpServer {
                 step_diags.extend(
                     self.commit_engine
                         .stage_write(store, adapter, tx_id, next, touched)
-                        .map_err(|e| format!("move `{}`: {e}", sv.symbol_id))?,
+                        .map_err(|e| {
+                            format!(
+                                "move `{}`: {}",
+                                sv.symbol_id,
+                                Self::policy_tool_error(failure_detail, &e)
+                            )
+                        })?,
                 );
                 members.push(sv.symbol_id.clone());
             }
             step_diags.extend(
                 self.commit_engine
                     .stage_delete_container(store, adapter, tx_id, old.container_id.clone(), false)
-                    .map_err(|e| format!("delete `{}`: {e}", r.from_path))?,
+                    .map_err(|e| {
+                        format!(
+                            "delete `{}`: {}",
+                            r.from_path,
+                            Self::policy_tool_error(failure_detail, &e)
+                        )
+                    })?,
             );
             moved.push(json!({
                 "from_path": r.from_path,
@@ -232,7 +252,13 @@ impl McpServer {
                             ctr.container_id.clone(),
                             imports.clone(),
                         )
-                        .map_err(|e| format!("imports of `{}`: {e}", f.path))?,
+                        .map_err(|e| {
+                            format!(
+                                "imports of `{}`: {}",
+                                f.path,
+                                Self::policy_tool_error(failure_detail, &e)
+                            )
+                        })?,
                 );
                 imports_changed = true;
             }
@@ -265,7 +291,13 @@ impl McpServer {
                 step_diags.extend(
                     self.commit_engine
                         .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                        .map_err(|e| format!("rewrite `{}`: {e}", w.symbol_id))?,
+                        .map_err(|e| {
+                            format!(
+                                "rewrite `{}`: {}",
+                                w.symbol_id,
+                                Self::policy_tool_error(failure_detail, &e)
+                            )
+                        })?,
                 );
                 symbols.push(w.symbol_id.clone());
             }
@@ -285,7 +317,7 @@ impl McpServer {
                 .iter()
                 .filter_map(|m| m["new_container_id"].as_str().map(ToString::to_string)),
         );
-        let reanalysed = self.reanalyse_faces(store, adapter, tx_id, &reanalyse)?;
+        let reanalysed = self.reanalyse_faces(store, adapter, tx_id, &reanalyse, failure_detail)?;
         Ok(json!({
             "reanalysed_symbols": reanalysed,
             "moved_containers": moved,
@@ -305,6 +337,7 @@ impl McpServer {
         adapter: &dyn LanguageAdapter,
         tx_id: u64,
         containers: &[String],
+        failure_detail: &mut Option<Value>,
     ) -> Result<Vec<String>, String> {
         if containers.is_empty() {
             return Ok(Vec::new());
@@ -329,7 +362,13 @@ impl McpServer {
                 next.rehash();
                 self.commit_engine
                     .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                    .map_err(|e| format!("re-stage `{}`: {e}", sv.symbol_id))?;
+                    .map_err(|e| {
+                        format!(
+                            "re-stage `{}`: {}",
+                            sv.symbol_id,
+                            Self::policy_tool_error(failure_detail, &e)
+                        )
+                    })?;
                 out.push(sv.symbol_id.clone());
             }
         }

@@ -30,6 +30,15 @@ pub struct AgentClaims {
     pub role: Role,
     /// Allowed repo IDs (`"*"` permits all repositories).
     pub repos: Vec<String>,
+    /// Repository-relative path globs permitted for writes. Empty permits every path.
+    #[serde(default)]
+    pub allow_paths: Vec<String>,
+    /// Repository-relative path globs denied for writes, even when also allowed.
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+    /// Grants writes to repository-protected paths. Administrators have this grant implicitly.
+    #[serde(default)]
+    pub allow_protected: bool,
 }
 
 /// Token store backed by SHA-256 digests (never stores raw bearer secrets).
@@ -71,8 +80,21 @@ impl TokenStore {
         role: Role,
         repos: Vec<String>,
     ) -> Result<MintedToken, AuthError> {
+        self.mint_scoped_token(agent_id, role, repos, Vec::new(), Vec::new(), false)
+    }
+
+    /// Mint a bearer token with explicit repository-relative write grants.
+    pub fn mint_scoped_token(
+        &self,
+        agent_id: impl Into<String>,
+        role: Role,
+        repos: Vec<String>,
+        allow_paths: Vec<String>,
+        deny_paths: Vec<String>,
+        allow_protected: bool,
+    ) -> Result<MintedToken, AuthError> {
         let agent_id = agent_id.into();
-        validate_grant(&agent_id, &repos)?;
+        validate_grant(&agent_id, &repos, &allow_paths, &deny_paths)?;
         let token = format!("{TOKEN_PREFIX}{}", to_hex(&os_random::<32>()?));
         let sha256 = sha256_hex(&token);
         let mut tokens = self.tokens.write().map_err(|_| AuthError::LockPoisoned)?;
@@ -87,6 +109,9 @@ impl TokenStore {
             agent_id,
             role,
             repos,
+            allow_paths,
+            deny_paths,
+            allow_protected,
             sha256,
             revoked: false,
         };
@@ -327,6 +352,22 @@ impl std::str::FromStr for Role {
 }
 
 impl AgentClaims {
+    /// Translate verified auth claims into the engine's write-policy context.
+    pub(crate) fn policy_scope(&self) -> sace_model::policy::CallerPolicyScope {
+        sace_model::policy::CallerPolicyScope {
+            agent_id: self.agent_id.clone(),
+            is_admin: self.role == Role::Admin,
+            allow_protected: self.can_access_protected(),
+            allow_paths: self.allow_paths.clone(),
+            deny_paths: self.deny_paths.clone(),
+        }
+    }
+
+    /// Whether repository-protected paths are within this caller's grant.
+    pub const fn can_access_protected(&self) -> bool {
+        self.allow_protected || matches!(self.role, Role::Admin)
+    }
+
     /// `true` iff the caller's role is at least `required` AND `repo_id` is in its ACL
     /// (`"*"` grants every repository; otherwise an exact match is required).
     pub fn can_access(&self, repo_id: &str, required: Role) -> bool {
@@ -376,6 +417,15 @@ pub struct TokenRecord {
     pub agent_id: String,
     pub role: Role,
     pub repos: Vec<String>,
+    /// Repository-relative path globs permitted for writes. Empty permits every path.
+    #[serde(default)]
+    pub allow_paths: Vec<String>,
+    /// Repository-relative path globs denied for writes, even when also allowed.
+    #[serde(default)]
+    pub deny_paths: Vec<String>,
+    /// Grants writes to repository-protected paths. Administrators have this grant implicitly.
+    #[serde(default)]
+    pub allow_protected: bool,
     /// Lowercase-hex SHA-256 digest of the raw bearer token.
     pub sha256: String,
     pub revoked: bool,
@@ -388,6 +438,9 @@ impl TokenRecord {
             agent_id: self.agent_id.clone(),
             role: self.role,
             repos: self.repos.clone(),
+            allow_paths: self.allow_paths.clone(),
+            deny_paths: self.deny_paths.clone(),
+            allow_protected: self.allow_protected,
         }
     }
 }
@@ -455,7 +508,12 @@ fn os_random<const N: usize>() -> Result<[u8; N], AuthError> {
 }
 
 /// Reject grants that are empty or carry ambiguous whitespace.
-fn validate_grant(agent_id: &str, repos: &[String]) -> Result<(), AuthError> {
+fn validate_grant(
+    agent_id: &str,
+    repos: &[String],
+    allow_paths: &[String],
+    deny_paths: &[String],
+) -> Result<(), AuthError> {
     if agent_id.is_empty() || agent_id.trim() != agent_id {
         return Err(AuthError::InvalidRequest(format!(
             "agent_id `{agent_id}` must be non-empty without surrounding whitespace"
@@ -474,6 +532,16 @@ fn validate_grant(agent_id: &str, repos: &[String]) -> Result<(), AuthError> {
             "repo id `{bad}` must be non-empty without surrounding whitespace"
         )));
     }
+    for pattern in allow_paths.iter().chain(deny_paths) {
+        if pattern.trim().is_empty()
+            || pattern.contains('\0')
+            || pattern.split(['/', '\\']).any(|part| part == "..")
+        {
+            return Err(AuthError::InvalidRequest(format!(
+                "invalid path glob {pattern:?}: expected a non-empty glob without NUL or '..' components"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -482,8 +550,13 @@ fn validate_record(record: &TokenRecord) -> Result<(), AuthError> {
     if record.token_id.is_empty() {
         return Err(AuthError::Corrupt("record with empty token_id".to_string()));
     }
-    validate_grant(&record.agent_id, &record.repos)
-        .map_err(|err| AuthError::Corrupt(format!("token `{}`: {err}", record.token_id)))?;
+    validate_grant(
+        &record.agent_id,
+        &record.repos,
+        &record.allow_paths,
+        &record.deny_paths,
+    )
+    .map_err(|err| AuthError::Corrupt(format!("token `{}`: {err}", record.token_id)))?;
     let digest_ok = record.sha256.len() == 64
         && record
             .sha256
@@ -720,9 +793,96 @@ mod tests {
                 agent_id: "agent-a".to_string(),
                 role: Role::Commit,
                 repos: repos(&["repo-1"]),
+                allow_paths: Vec::new(),
+                deny_paths: Vec::new(),
+                allow_protected: false,
             }
         );
         assert_eq!(claims, minted.claims);
+    }
+
+    #[test]
+    fn legacy_token_file_defaults_to_unscoped_paths() {
+        let dir = scratch_dir("legacy-grants");
+        let path = dir.join("tokens.json");
+        let token = format!("{TOKEN_PREFIX}{}", "a".repeat(64));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "tokens": [{
+                    "token_id": "tok_legacy",
+                    "agent_id": "legacy",
+                    "role": "commit",
+                    "repos": ["repo-1"],
+                    "sha256": sha256_hex(&token),
+                    "revoked": false
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = TokenStore::load_from_file(&path).unwrap();
+        let claims = store.verify_bearer(&token).unwrap();
+        assert!(claims.allow_paths.is_empty());
+        assert!(claims.deny_paths.is_empty());
+        assert!(!claims.can_access_protected());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_token_round_trips_through_disk_and_verification() {
+        let dir = scratch_dir("path-grants");
+        let path = dir.join("tokens.json");
+        let store = TokenStore::new();
+        let allow = repos(&["crates/foo/**", "crates/bar/**"]);
+        let deny = repos(&[".github/**", "crates/foo/private/**"]);
+        let minted = store
+            .mint_scoped_token(
+                "scoped",
+                Role::Commit,
+                repos(&["repo-1"]),
+                allow.clone(),
+                deny.clone(),
+                true,
+            )
+            .unwrap();
+        store.save_to_file(&path).unwrap();
+        let reloaded = TokenStore::load_from_file(&path).unwrap();
+        let claims = reloaded.verify_bearer(&minted.token).unwrap();
+        assert_eq!(claims.allow_paths, allow);
+        assert_eq!(claims.deny_paths, deny);
+        assert!(claims.can_access_protected());
+        assert_eq!(claims, minted.claims);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_token_rejects_unsafe_globs_in_either_list() {
+        let store = TokenStore::new();
+        for pattern in [
+            "",
+            " ",
+            "bad\0glob",
+            "../**",
+            "crates/../**",
+            "crates\\..\\**",
+        ] {
+            for (allow, deny) in [(repos(&[pattern]), vec![]), (vec![], repos(&[pattern]))] {
+                assert!(matches!(
+                    store.mint_scoped_token(
+                        "scoped",
+                        Role::Commit,
+                        repos(&["repo-1"]),
+                        allow,
+                        deny,
+                        false
+                    ),
+                    Err(AuthError::InvalidRequest(_))
+                ));
+            }
+        }
+        assert_eq!(store.token_count(), 0);
     }
 
     #[test]
@@ -890,6 +1050,9 @@ mod tests {
             agent_id: "a".to_string(),
             role: Role::Commit,
             repos: repos(&["repo-1", "repo-2"]),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         };
         assert!(explicit.can_access("repo-1", Role::Read));
         assert!(explicit.can_access("repo-2", Role::Commit));
@@ -902,6 +1065,9 @@ mod tests {
             agent_id: "w".to_string(),
             role: Role::Read,
             repos: repos(&[ALL_REPOS]),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         };
         assert!(wildcard.can_access("anything", Role::Read));
         assert!(!wildcard.can_access("anything", Role::Commit));
@@ -910,7 +1076,11 @@ mod tests {
             agent_id: "root".to_string(),
             role: Role::Admin,
             repos: repos(&[ALL_REPOS]),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         };
+        assert!(admin.can_access_protected());
         for required in [Role::Read, Role::Commit, Role::Admin] {
             assert!(admin.can_access("repo-9", required));
         }

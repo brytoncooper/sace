@@ -257,6 +257,8 @@ pub enum DepsErrorCode {
     Conflict,
     /// The object store failed.
     Store,
+    /// The caller's write scope or repository policy forbids the change.
+    PolicyDenied,
 }
 
 impl DepsErrorCode {
@@ -273,6 +275,7 @@ impl DepsErrorCode {
             Self::Import => "import",
             Self::Conflict => "conflict",
             Self::Store => "store",
+            Self::PolicyDenied => "POLICY_DENIED",
         }
     }
 }
@@ -284,6 +287,8 @@ impl DepsErrorCode {
 pub struct DepsError {
     pub code: DepsErrorCode,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_violation: Option<Box<sace_model::policy::PolicyViolation>>,
 }
 
 impl DepsError {
@@ -291,6 +296,18 @@ impl DepsError {
         Self {
             code,
             message: message.into(),
+            policy_violation: None,
+        }
+    }
+
+    fn from_policy_error(error: sace_engine::CommitError) -> Self {
+        match error {
+            sace_engine::CommitError::PolicyDenied(violation) => Self {
+                code: DepsErrorCode::PolicyDenied,
+                message: violation.to_string(),
+                policy_violation: Some(violation),
+            },
+            error => Self::new(DepsErrorCode::Store, error.to_string()),
         }
     }
 }
@@ -1171,6 +1188,8 @@ struct UpdatePlan<'a> {
     agent_id: &'a str,
     message: String,
     timestamp_ms: Option<u64>,
+    caller: &'a sace_model::policy::CallerPolicyScope,
+    repo_root: Option<&'a Path>,
 }
 
 /// Re-import `plan.changed` through `adapter`, tombstone what vanished, and land ONE commit on
@@ -1265,6 +1284,13 @@ fn commit_updates(
     if writes.is_empty() && containers.is_empty() && removed.is_empty() {
         return Ok((None, untracked));
     }
+    let delta = RanInstall::policy_checked_delta(store, plan, writes, containers, removed)?;
+    let sace_engine::TxHandle {
+        writes,
+        container_writes: containers,
+        deleted_containers: removed,
+        ..
+    } = delta;
     let next_seq = plan.head.seq + 1;
     let mut base = head_snap.clone();
     for cid in &removed {
@@ -1461,6 +1487,45 @@ impl PreparedInstall {
 }
 
 impl RanInstall {
+    fn policy_checked_delta(
+        store: &dyn ObjectStore,
+        plan: &UpdatePlan<'_>,
+        writes: BTreeMap<SymbolId, SymbolVersion>,
+        containers: BTreeMap<ContainerId, Container>,
+        removed: BTreeSet<ContainerId>,
+    ) -> Result<sace_engine::TxHandle, DepsError> {
+        let head_snap = plan.head_snap;
+        let policy =
+            McpServer::load_repo_policy_at_snapshot(store, &head_snap.snapshot_id, plan.repo_root)
+                .map_err(sace_engine::CommitError::PolicyUnavailable)
+                .map_err(DepsError::from_policy_error)?;
+        let delta = sace_engine::TxHandle {
+            tx_id: 0,
+            agent_id: plan.agent_id.to_owned(),
+            target_ref: plan.branch.to_owned(),
+            base_commit: plan.head.commit_id.clone(),
+            base_snapshot_id: head_snap.snapshot_id.clone(),
+            writes,
+            order_touched: BTreeSet::new(),
+            contract_overrides: BTreeMap::new(),
+            container_writes: containers,
+            deleted_containers: removed,
+            container_bases: BTreeMap::new(),
+            unresolved_ratchet: sace_engine::graph_audit::UnresolvedRatchet::Off,
+        };
+        let derived = BTreeMap::new();
+        sace_engine::CommitEngine::check_commit_policy_with_derived(
+            store,
+            &delta,
+            &head_snap.snapshot_id,
+            &derived,
+            &policy,
+            plan.caller,
+        )
+        .map_err(DepsError::from_policy_error)?;
+        Ok(delta)
+    }
+
     /// Phase 3, the only store write (run it on the repo's writer connection): re-import every
     /// manifest / lockfile the run added, rewrote or removed and commit them onto the branch as
     /// ONE commit. When the branch moved during the run without touching any of those files the
@@ -1473,6 +1538,24 @@ impl RanInstall {
         store: &mut dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         ctx: &DepsContext<'_>,
+    ) -> Result<InstallPackagesResult, DepsError> {
+        self.commit_scoped(
+            store,
+            adapter,
+            ctx,
+            &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
+            None,
+        )
+    }
+
+    /// Commit the actual imported writes under the verified caller's policy and the current head.
+    pub fn commit_scoped(
+        self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        ctx: &DepsContext<'_>,
+        caller: &sace_model::policy::CallerPolicyScope,
+        repo_root: Option<&Path>,
     ) -> Result<InstallPackagesResult, DepsError> {
         let Self {
             prepared,
@@ -1509,6 +1592,8 @@ impl RanInstall {
                     agent_id: ctx.agent_id,
                     message,
                     timestamp_ms: ctx.timestamp_ms,
+                    caller,
+                    repo_root,
                 },
             )?
         };
@@ -1662,7 +1747,7 @@ impl McpServer {
         adapter: &dyn LanguageAdapter,
         session_id: &str,
         params: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, DepsError> {
         let runner = ProcessRunner::from_env();
         let work_dir = default_work_dir(self.repo_root());
         let agent_id = self.author_for(session_id);
@@ -1674,7 +1759,22 @@ impl McpServer {
             uv_available: program_on_path("uv"),
             runner: &runner,
         };
-        install_packages_tool(store, adapter, params, &ctx)
+        let request = parse_install_packages_params(params)?;
+        let result = prepare_install(store, adapter, &request, &ctx)?
+            .run(&ctx)?
+            .commit_scoped(
+                store,
+                adapter,
+                &ctx,
+                self.commit_engine.caller_policy_scope(),
+                self.repo_root(),
+            )?;
+        serde_json::to_value(result).map_err(|error| {
+            DepsError::new(
+                DepsErrorCode::Store,
+                format!("cannot encode install_packages result: {error}"),
+            )
+        })
     }
 }
 

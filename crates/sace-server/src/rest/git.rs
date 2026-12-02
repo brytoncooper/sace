@@ -505,6 +505,9 @@ mod tests {
             agent_id: agent_id.to_string(),
             role,
             repos: vec!["alpha".to_string()],
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         }
     }
 

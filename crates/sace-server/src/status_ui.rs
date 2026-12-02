@@ -2343,6 +2343,9 @@ mod session_agent_tests {
                 agent_id: IDENTITY.to_owned(),
                 role: Role::Commit,
                 repos: vec!["*".to_owned()],
+                allow_paths: Vec::new(),
+                deny_paths: Vec::new(),
+                allow_protected: false,
             })
         }
         fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {

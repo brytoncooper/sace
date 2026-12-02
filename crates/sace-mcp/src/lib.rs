@@ -505,12 +505,14 @@ impl McpServer {
         tx_id: u64,
         sid: &str,
         new_name: &str,
+        failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
         let checkpoint = self
             .commit_engine
             .checkpoint_tx(tx_id)
             .map_err(|e| e.to_string())?;
-        let result = self.rename_refactor_inner(store, adapter, tx_id, sid, new_name);
+        let result =
+            self.rename_refactor_inner(store, adapter, tx_id, sid, new_name, failure_detail);
         if result.is_err() {
             let _ = self.commit_engine.restore_tx(checkpoint);
         }
@@ -524,6 +526,7 @@ impl McpServer {
         tx_id: u64,
         sid: &str,
         new_name: &str,
+        failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
         use sace_engine::rename::{is_identifier, rename_identifier_in_import_line};
         let tx = self
@@ -596,7 +599,7 @@ impl McpServer {
         let mut diags = self
             .commit_engine
             .stage_write(store, adapter, tx_id, renamed, BTreeSet::new())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
 
         // 2. Every caller body (refs + contract re-extracted by stage_write).
         let mut updated_callers = Vec::new();
@@ -625,7 +628,7 @@ impl McpServer {
             diags.extend(
                 self.commit_engine
                     .stage_write(store, adapter, tx_id, next, BTreeSet::new())
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| Self::policy_tool_error(failure_detail, &e))?,
             );
             updated_callers.push(json!({
                 "symbol_id": caller.symbol_id,
@@ -670,7 +673,7 @@ impl McpServer {
                         cid.clone(),
                         imports.clone(),
                     )
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| Self::policy_tool_error(failure_detail, &e))?,
             );
             updated_imports.push(json!({
                 "container_id": cid,
@@ -1487,6 +1490,34 @@ impl McpServer {
         if req.tool == "apply_edits" {
             return self.apply_edits(store, adapter, req);
         }
+        if matches!(
+            req.tool.as_str(),
+            "write_symbol"
+                | "replace_in_symbol"
+                | "rename_symbol"
+                | "move_symbol"
+                | "delete_symbol"
+                | "move_containers"
+                | "create_container"
+                | "delete_container"
+                | "update_container_imports"
+                | "create_symbol"
+                | "rebase_tx"
+                | "commit"
+        ) && let Some(tx) = self.commit_engine.active_tx(tx_param(&req.params))
+        {
+            match Self::load_repo_policy_with_root(store, &tx.target_ref, self.repo_root.as_deref())
+            {
+                Ok(policy) => self.commit_engine.set_policy(policy),
+                Err(error) => {
+                    return ToolResponse {
+                        ok: false,
+                        warnings: WarningDelivery::default(),
+                        result: json!({ "error": error, "tx_id": tx.tx_id, "tx_alive": true }),
+                    };
+                }
+            }
+        }
         let include_refs = req.params.get("include_refs").and_then(Value::as_bool) == Some(true);
         let mut returned_reads: BTreeSet<SymbolId> = BTreeSet::new();
         // Extra structured fields merged into an error `result` (e.g. commit diagnostics).
@@ -1718,7 +1749,7 @@ impl McpServer {
                                     include_refs,
                                 )
                             })
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                     })
             }
 
@@ -1774,7 +1805,7 @@ impl McpServer {
                                     include_refs,
                                 )
                             })
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                     })
             }
 
@@ -1794,7 +1825,14 @@ impl McpServer {
                 if new_name.trim().is_empty() {
                     Err("rename_symbol requires a non-empty `new_name`".into())
                 } else if update_references {
-                    self.rename_refactor(store, adapter, tx_id, &sid, &new_name)
+                    self.rename_refactor(
+                        store,
+                        adapter,
+                        tx_id,
+                        &sid,
+                        &new_name,
+                        &mut failure_detail,
+                    )
                 } else {
                     self.commit_engine
                         .active_tx(tx_id)
@@ -1820,7 +1858,7 @@ impl McpServer {
                                         "advisory_diagnostics": diags,
                                     })
                                 })
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                         })
                 }
             }
@@ -1857,7 +1895,7 @@ impl McpServer {
                         self.commit_engine
                             .stage_write(store, adapter, tx_id, sv, touched)
                             .map(|diags| json!({ "staged": true, "advisory_diagnostics": diags }))
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                     })
             }
 
@@ -1887,7 +1925,7 @@ impl McpServer {
                         self.commit_engine
                             .stage_write(store, adapter, tx_id, sv, touched)
                             .map(|diags| json!({ "staged": true, "advisory_diagnostics": diags }))
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                     })
             }
 
@@ -1895,7 +1933,7 @@ impl McpServer {
                 let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
                 self.commit_engine
                     .rebase_tx(store, adapter, tx_id)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                     .and_then(to_json)
             }
 
@@ -1941,6 +1979,10 @@ impl McpServer {
                                 detail.extend(fields);
                             }
                             // Surface the full structured `symbol_id:line` diagnostics, not just a count.
+                            if let CommitError::PolicyDenied(violation) = &e {
+                                detail.insert("error_code".into(), json!("POLICY_DENIED"));
+                                detail.insert("policy_violation".into(), json!(violation));
+                            }
                             if let CommitError::ValidationFailed(diags) = &e {
                                 detail.insert("diagnostics".into(), json!(diags));
                             }
@@ -2410,9 +2452,16 @@ impl McpServer {
                 }
             }
 
-            "move_containers" => self.move_containers(store, adapter, &req.params, false),
+            "move_containers" => self
+                .check_move_paths(&req.params)
+                .map_err(|error| Self::policy_tool_error(&mut failure_detail, &error))
+                .and_then(|()| {
+                    self.move_containers(store, adapter, &req.params, false, &mut failure_detail)
+                }),
 
-            "plan_move_containers" => self.move_containers(store, adapter, &req.params, true),
+            "plan_move_containers" => {
+                self.move_containers(store, adapter, &req.params, true, &mut failure_detail)
+            }
 
             "create_container" => {
                 let tx_id = tx_param(&req.params);
@@ -2455,7 +2504,7 @@ impl McpServer {
                     self.commit_engine
                         .stage_create_container(store, tx_id, ctr)
                         .map(|()| json!({ "staged": true, "container_id": cid, "path": path }))
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
                 })
             }
 
@@ -2474,7 +2523,7 @@ impl McpServer {
                         let diags = self
                             .commit_engine
                             .stage_delete_container(store, adapter, tx_id, cid.clone(), cascade)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))?;
                         let tombstoned: Vec<&String> = self
                             .commit_engine
                             .active_tx(tx_id)
@@ -2546,7 +2595,7 @@ impl McpServer {
                     let diags = self
                         .commit_engine
                         .stage_update_container_imports(store, adapter, tx_id, cid.clone(), imports.clone())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))?;
                     let restaged: Vec<String> = self
                         .commit_engine
                         .active_tx(tx_id)
@@ -2695,7 +2744,7 @@ impl McpServer {
                                 contract_override,
                                 &placement,
                             )
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))?;
                         let mut out = Self::staged_result(
                             &self.commit_engine,
                             tx_id,
@@ -2729,7 +2778,17 @@ impl McpServer {
 
             "run_tests" => self.run_tests_tool(store, adapter, &req.params),
 
-            "install_packages" => self.deps_tool(store, adapter, &req.session_id, &req.params),
+            "install_packages" => self
+                .deps_tool(store, adapter, &req.session_id, &req.params)
+                .map_err(|error| {
+                    if let Some(violation) = &error.policy_violation {
+                        failure_detail = Some(json!({
+                            "error_code": "POLICY_DENIED",
+                            "policy_violation": violation,
+                        }));
+                    }
+                    error.to_string()
+                }),
 
             "log_commits" => {
                 let limit = usize_param(

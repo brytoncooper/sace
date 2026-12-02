@@ -27,6 +27,10 @@ pub type TxId = u64;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CommitError {
+    #[error("{0}")]
+    PolicyDenied(Box<sace_model::PolicyViolation>),
+    #[error("repository policy unavailable: {0}")]
+    PolicyUnavailable(String),
     #[error("transaction not found: {0}")]
     TxNotFound(TxId),
     #[error("storage error: {0}")]
@@ -867,6 +871,8 @@ pub struct CommitEngine {
     max_retries: u32,
     max_staged_per_tx: usize,
     txs: BTreeMap<TxId, TxHandle>,
+    policy: sace_model::RepoPolicy,
+    caller_policy_scope: sace_model::CallerPolicyScope,
     /// Unresolved-edge ratchet stamped on every new tx (default [`UnresolvedRatchet::Off`]).
     unresolved_ratchet: UnresolvedRatchet,
 }
@@ -887,8 +893,107 @@ impl CommitEngine {
             max_retries,
             max_staged_per_tx,
             txs: BTreeMap::new(),
+            policy: sace_model::RepoPolicy::default(),
+            caller_policy_scope: sace_model::CallerPolicyScope::unrestricted_admin(),
             unresolved_ratchet: UnresolvedRatchet::Off,
         }
+    }
+
+    /// Sets the repository policy for subsequent stages and commits.
+    pub fn set_policy(&mut self, policy: sace_model::RepoPolicy) {
+        self.policy = policy;
+    }
+
+    /// Sets the repository policy before sharing this engine with callers.
+    #[must_use]
+    pub fn with_policy(mut self, policy: sace_model::RepoPolicy) -> Self {
+        self.set_policy(policy);
+        self
+    }
+
+    /// Supplies the authenticated scope for the current write request.
+    pub fn set_caller_policy_scope(&mut self, caller: sace_model::CallerPolicyScope) {
+        self.caller_policy_scope = caller;
+    }
+
+    /// Returns the trusted scope in effect for the current request.
+    #[must_use]
+    pub fn caller_policy_scope(&self) -> &sace_model::CallerPolicyScope {
+        &self.caller_policy_scope
+    }
+
+    /// Checks a known path before planning a structural operation.
+    ///
+    /// # Errors
+    /// Returns a denial if the caller cannot write to the path.
+    pub fn check_path_policy(&self, path: &str) -> Result<(), CommitError> {
+        crate::policy::check_path(&self.policy, &self.caller_policy_scope, path)
+    }
+
+    /// Checks an open transaction using the target ref's current snapshot.
+    ///
+    /// # Errors
+    /// Returns a policy denial or a store error.
+    pub fn check_commit_policy(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        policy: &sace_model::RepoPolicy,
+        caller: &sace_model::CallerPolicyScope,
+    ) -> Result<(), CommitError> {
+        let head = store.get_ref(&tx.target_ref)?;
+        let snapshot_id = store.get_commit(&head)?.snapshot_id;
+        Self::check_commit_policy_with_derived(
+            store,
+            tx,
+            &snapshot_id,
+            &BTreeMap::new(),
+            policy,
+            caller,
+        )
+    }
+
+    /// Checks explicit and derived writes against the snapshot a commit would replace.
+    ///
+    /// # Errors
+    /// Returns a policy denial or a store error.
+    pub fn check_commit_policy_with_derived(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        head_snapshot_id: &str,
+        derived: &BTreeMap<SymbolId, SymbolVersion>,
+        policy: &sace_model::RepoPolicy,
+        caller: &sace_model::CallerPolicyScope,
+    ) -> Result<(), CommitError> {
+        crate::policy::check_tx(store, tx, head_snapshot_id, derived, policy, caller)
+    }
+
+    /// Run an existing staging operation and admit the resulting overlay only if policy allows it.
+    fn stage_with_policy<T>(
+        &mut self,
+        store: &dyn ObjectStore,
+        tx_id: TxId,
+        stage: impl FnOnce(&mut Self) -> Result<T, CommitError>,
+    ) -> Result<T, CommitError> {
+        if !crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
+            return stage(self);
+        }
+        let checkpoint = self.checkpoint_tx(tx_id)?;
+        let result = stage(self).and_then(|value| {
+            let tx = self.tx(tx_id)?;
+            Self::check_commit_policy_with_derived(
+                store,
+                tx,
+                &tx.base_snapshot_id,
+                &BTreeMap::new(),
+                &self.policy,
+                &self.caller_policy_scope,
+            )?;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.restore_tx(checkpoint)?;
+        }
+        result
     }
 
     /// Commit every tx begun from now on under `mode` (see [`check_unresolved_ratchet`]).
@@ -1292,6 +1397,27 @@ impl CommitEngine {
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx_id: TxId,
+        symbol: SymbolVersion,
+        touched_containers: BTreeSet<ContainerId>,
+        contract_override: Option<Contract>,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
+        self.stage_with_policy(store, tx_id, |engine| {
+            engine.stage_write_with_contract_inner(
+                store,
+                adapter,
+                tx_id,
+                symbol,
+                touched_containers,
+                contract_override,
+            )
+        })
+    }
+
+    fn stage_write_with_contract_inner(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
         mut symbol: SymbolVersion,
         touched_containers: BTreeSet<ContainerId>,
         contract_override: Option<Contract>,
@@ -1440,10 +1566,22 @@ impl CommitEngine {
         &mut self,
         store: &dyn ObjectStore,
         tx_id: TxId,
+        container: Container,
+    ) -> Result<(), CommitError> {
+        self.stage_with_policy(store, tx_id, |engine| {
+            engine.stage_create_container_inner(store, tx_id, container)
+        })
+    }
+
+    fn stage_create_container_inner(
+        &mut self,
+        store: &dyn ObjectStore,
+        tx_id: TxId,
         mut container: Container,
     ) -> Result<(), CommitError> {
         let tx = self.tx(tx_id)?;
         validate_container_path(&container.path_meta)?;
+        self.check_path_policy(&container.path_meta)?;
         let cid = container.container_id.clone();
         if cid.trim().is_empty() || cid.contains('\0') {
             return Err(CommitError::InvalidPath(format!(
@@ -1503,10 +1641,30 @@ impl CommitEngine {
         container_id: ContainerId,
         cascade_symbols: bool,
     ) -> Result<Vec<Diagnostic>, CommitError> {
+        self.stage_with_policy(store, tx_id, |engine| {
+            engine.stage_delete_container_inner(
+                store,
+                adapter,
+                tx_id,
+                container_id,
+                cascade_symbols,
+            )
+        })
+    }
+
+    fn stage_delete_container_inner(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        container_id: ContainerId,
+        cascade_symbols: bool,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
         let tx = self.tx(tx_id)?;
-        if Self::staged_container(store, tx, &container_id)?.is_none() {
+        let Some(container) = Self::staged_container(store, tx, &container_id)? else {
             return Err(CommitError::ContainerNotFound(container_id));
-        }
+        };
+        self.check_path_policy(&container.path_meta)?;
         let live = Self::staged_live_members(store, tx, &container_id)?;
         if !live.is_empty() && !cascade_symbols {
             return Err(CommitError::ContainerNotEmpty {
@@ -1617,10 +1775,30 @@ impl CommitEngine {
         container_id: ContainerId,
         external_imports: Vec<String>,
     ) -> Result<Vec<Diagnostic>, CommitError> {
+        self.stage_with_policy(store, tx_id, |engine| {
+            engine.stage_update_container_imports_inner(
+                store,
+                adapter,
+                tx_id,
+                container_id,
+                external_imports,
+            )
+        })
+    }
+
+    fn stage_update_container_imports_inner(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        container_id: ContainerId,
+        external_imports: Vec<String>,
+    ) -> Result<Vec<Diagnostic>, CommitError> {
         let tx = self.tx(tx_id)?;
         let Some(mut next) = Self::staged_container(store, tx, &container_id)? else {
             return Err(CommitError::ContainerNotFound(container_id));
         };
+        self.check_path_policy(&next.path_meta)?;
         if !tx.container_writes.contains_key(&container_id) {
             self.check_stage_limit(tx, 1)?;
         }
@@ -1869,6 +2047,22 @@ impl CommitEngine {
             &tx.order_touched,
             &tx.contract_overrides,
         )?;
+        let derived = adapter.compute_derived_writes(&head_slice, &staged_writes);
+        if crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
+            let mut next = tx.clone();
+            next.writes.clone_from(&staged_writes);
+            if let Err(error) = Self::check_commit_policy_with_derived(
+                store,
+                &next,
+                &head_snap_id,
+                &derived,
+                &self.policy,
+                &self.caller_policy_scope,
+            ) {
+                store.narrow_pin(&pin, tx.base_snapshot_id.clone())?;
+                return Err(error);
+            }
+        }
         if let Some(t) = self.txs.get_mut(&tx_id) {
             t.base_commit.clone_from(&head_cid);
             t.base_snapshot_id.clone_from(&head_snap_id);
@@ -1878,7 +2072,6 @@ impl CommitEngine {
         }
         store.narrow_pin(&pin, head_snap_id.clone())?;
 
-        let derived = adapter.compute_derived_writes(&head_slice, &staged_writes);
         let overlay = Self::overlay(
             &head_slice,
             &staged_writes,
@@ -2343,6 +2536,15 @@ impl CommitEngine {
                 continue;
             }
 
+            Self::check_commit_policy_with_derived(
+                store,
+                &tx,
+                &head_snap.snapshot_id,
+                &checked.derived_writes,
+                &self.policy,
+                &self.caller_policy_scope,
+            )?;
+
             // Commit! Stamp new seq, build new snapshot & commit, CAS ref, release pin.
             let next_seq = head_commit.seq + 1;
             let all_written: BTreeSet<SymbolId> = tx
@@ -2415,7 +2617,15 @@ impl CommitEngine {
             // Phase 1 (O(k) closure slice, outside write lock)
             let checked = phase1_check_delta(store, adapter, &tx, &check_snap_id)?;
             // Phase 2: O(k) atomic validation against current HEAD + O(k) delta commit
-            match phase2_cas_delta(store, adapter, &tx, &checked, meta) {
+            match phase2_cas_delta_with_policy(
+                store,
+                adapter,
+                &tx,
+                &checked,
+                meta,
+                &self.caller_policy_scope,
+                |_, _| Ok(self.policy.clone()),
+            ) {
                 Ok(Phase2DeltaOutcome::Landed { commit, .. }) => {
                     self.txs.remove(&tx_id);
                     store.unpin(&self.pin_key(tx_id));
@@ -2959,219 +3169,15 @@ pub fn phase2_cas_delta(
     checked_delta: &CheckedDeltaTx,
     meta: &CommitMeta,
 ) -> Result<Phase2DeltaOutcome, CommitError> {
-    let checked = &checked_delta.checked;
-    let ops = tx.container_ops();
-    let write_ids: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
-    let base_written = store.get_symbols_in_snapshot(&tx.base_snapshot_id, &write_ids)?;
-
-    let head_cid = store.get_ref(&tx.target_ref)?;
-    let head_commit = store.get_commit(&head_cid)?;
-    let head_snap_id = head_commit.snapshot_id.clone();
-    let fast_forward = head_cid == tx.base_commit;
-
-    let all_written: BTreeSet<SymbolId> = tx
-        .writes
-        .keys()
-        .chain(checked.derived_writes.keys())
-        .cloned()
-        .collect();
-
-    // Guard 1: Write conflict against `tx.base`
-    let head_written = store.get_symbols_in_snapshot(&head_snap_id, &all_written)?;
-    let mut conflicts = Vec::new();
-    for (sym_id, sv) in &tx.writes {
-        let base_ver = base_written.get(sym_id).map_or(0, |s| s.sym_ver);
-        let head_ver = head_written.get(sym_id).map_or(0, |s| s.sym_ver);
-        if base_ver != head_ver {
-            let absent_at_base = !base_written.contains_key(sym_id);
-            if let Some(err) = CommitEngine::concurrent_create(
-                sym_id,
-                sv,
-                absent_at_base,
-                head_written.get(sym_id),
-            ) {
-                return Err(err);
-            }
-            conflicts.push(sym_id.clone());
-        }
-    }
-    if !conflicts.is_empty() {
-        return Err(CommitError::WriteConflict(conflicts));
-    }
-
-    // Guard 2: O(1) indexed scope/namespace collision check at HEAD
-    for sv in tx.writes.values() {
-        if !sv.alive {
-            continue;
-        }
-        let key = sv.scope_key();
-        if let Some(existing) =
-            store.find_scope_collision_in_snapshot(&head_snap_id, &key, &all_written)?
-        {
-            return Err(CommitError::ScopeCollision { key, existing });
-        }
-    }
-
-    // Guard 2b: O(k) indexed container write / path / live-container / non-empty guards
-    container_guards(
+    phase2_cas_delta_with_policy(
+        store,
+        adapter,
         tx,
-        &StoreView {
-            store: &*store,
-            snapshot_id: &tx.base_snapshot_id,
-        },
-        &StoreView {
-            store: &*store,
-            snapshot_id: &head_snap_id,
-        },
-    )?;
-
-    // Guard 3: O(k) staleness check (all Lean 4 guards; vacuous while HEAD is the checked snapshot)
-    if head_snap_id != checked_delta.check_snap_id
-        && delta_is_stale(
-            &*store,
-            adapter,
-            tx,
-            checked_delta,
-            &head_snap_id,
-            &head_written,
-            &all_written,
-        )?
-    {
-        return Ok(Phase2DeltaOutcome::Stale {
-            head_commit: head_cid,
-            head_snapshot_id: head_snap_id,
-        });
-    }
-
-    // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.
-    let next_seq = head_commit.seq + 1;
-    let mut delta_syms: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
-    for (id, sv) in &checked.derived_writes {
-        let mut copy = sv.clone();
-        copy.sym_ver = next_seq;
-        copy.rehash();
-        delta_syms.insert(id.clone(), copy);
-    }
-    for (id, sv) in &tx.writes {
-        let mut copy = sv.clone();
-        copy.sym_ver = next_seq;
-        copy.rehash();
-        delta_syms.insert(id.clone(), copy);
-    }
-
-    // Every container whose record may change: order-touched, container ops, and the old
-    // and new container of every written symbol (members reconciliation).
-    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
-    ctr_ids.extend(ops.writes.keys().cloned());
-    for (id, sv) in &delta_syms {
-        ctr_ids.insert(sv.container_id.clone());
-        if let Some(prev) = head_written.get(id) {
-            ctr_ids.insert(prev.container_id.clone());
-        }
-    }
-    for cid in ops.deleted {
-        ctr_ids.remove(cid);
-    }
-    let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
-    let mut next_ctrs = head_ctrs.clone();
-    apply_container_writes(&mut next_ctrs, ops, &tx.order_touched, next_seq);
-    for cid in &tx.order_touched {
-        if let Some(ctr) = next_ctrs.get_mut(cid) {
-            ctr.order_ver = next_seq;
-            ctr.rehash();
-        }
-    }
-    reconcile_members(&mut next_ctrs, &head_written, delta_syms.values());
-    let delta_ctrs: BTreeMap<ContainerId, Container> = next_ctrs
-        .into_iter()
-        .filter(|(cid, c)| {
-            tx.order_touched.contains(cid)
-                || head_ctrs
-                    .get(cid)
-                    .is_none_or(|h| h.container_hash != c.container_hash)
-        })
-        .collect();
-    let deleted_vec: Vec<&ContainerId> = ops.deleted.iter().collect();
-
-    // Deterministic delta snapshot_id (depends ONLY on parent_snapshot_id + delta hashes;
-    // byte-identical to the pre-authoring encoding when no container is deleted).
-    let delta_snap_id = |sym_roots: &[(&String, &String)], ctr_roots: &[(&String, &String)]| {
-        if deleted_vec.is_empty() {
-            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots))
-        } else {
-            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots, &deleted_vec))
-        }
-    };
-    let sym_roots: Vec<(&String, &String)> = delta_syms
-        .iter()
-        .map(|(id, sv)| (id, &sv.version_hash))
-        .collect();
-    let ctr_roots: Vec<(&String, &String)> = delta_ctrs
-        .iter()
-        .map(|(id, c)| (id, &c.container_hash))
-        .collect();
-    let prov_snap_id = delta_snap_id(&sym_roots, &ctr_roots);
-
-    let prov_commit = Commit::new(
-        vec![head_cid.clone()],
-        prov_snap_id,
-        tx.agent_id.clone(),
-        next_seq,
-        all_written,
+        checked_delta,
+        meta,
+        &sace_model::CallerPolicyScope::unrestricted_admin(),
+        |_, _| Ok(sace_model::RepoPolicy::default()),
     )
-    .with_meta(meta.message.clone(), meta.timestamp_ms);
-
-    // Stamp causal provenance (`body_commit`, `meta_commit`, `last_commit`) on ONLY the `k` symbols
-    for (id, copy) in &mut delta_syms {
-        let prev = head_written.get(id);
-        let body_changed = prev.is_none_or(|p| {
-            p.body_hash != copy.body_hash
-                || p.contract != copy.contract
-                || p.order_rank != copy.order_rank
-        });
-        let meta_changed = prev.is_none_or(|p| {
-            p.display_name != copy.display_name
-                || p.namespace != copy.namespace
-                || p.container_id != copy.container_id
-                || p.parent_id != copy.parent_id
-                || p.alive != copy.alive
-                || p.visibility != copy.visibility
-        });
-        if body_changed {
-            copy.body_commit.clone_from(&prov_commit.commit_id);
-        }
-        if meta_changed {
-            copy.meta_commit.clone_from(&prov_commit.commit_id);
-        }
-        copy.last_commit.clone_from(&prov_commit.commit_id);
-        copy.rehash();
-    }
-
-    let final_sym_roots: Vec<(&String, &String)> = delta_syms
-        .iter()
-        .map(|(id, sv)| (id, &sv.version_hash))
-        .collect();
-    let final_snap_id = delta_snap_id(&final_sym_roots, &ctr_roots);
-
-    let final_commit = Commit {
-        snapshot_id: final_snap_id.clone(),
-        ..prov_commit
-    };
-
-    store.commit_delta_full(DeltaCommit {
-        ref_name: &tx.target_ref,
-        expected_parent_commit: &head_cid,
-        parent_snapshot_id: &head_snap_id,
-        new_snapshot_id: &final_snap_id,
-        commit: &final_commit,
-        delta_symbols: &delta_syms,
-        delta_containers: &delta_ctrs,
-        deleted_containers: ops.deleted,
-    })?;
-    Ok(Phase2DeltaOutcome::Landed {
-        commit: final_commit,
-        fast_forward,
-    })
 }
 
 /// Where `create_symbol` puts a new symbol in its container's projection order.
@@ -3490,4 +3496,242 @@ impl CommitEngine {
             "transaction id {tx_id} is already open"
         )))
     }
+}
+
+/// Lands a split commit with policy read from the same snapshot used for CAS.
+///
+/// # Errors
+/// Returns any commit error, including policy load failures and policy denials.
+pub fn phase2_cas_delta_with_policy(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    tx: &TxHandle,
+    checked_delta: &CheckedDeltaTx,
+    meta: &CommitMeta,
+    caller: &sace_model::CallerPolicyScope,
+    load_policy: impl FnOnce(&dyn ObjectStore, &str) -> Result<sace_model::RepoPolicy, CommitError>,
+) -> Result<Phase2DeltaOutcome, CommitError> {
+    let checked = &checked_delta.checked;
+    let ops = tx.container_ops();
+    let write_ids: BTreeSet<SymbolId> = tx.writes.keys().cloned().collect();
+    let base_written = store.get_symbols_in_snapshot(&tx.base_snapshot_id, &write_ids)?;
+
+    let head_cid = store.get_ref(&tx.target_ref)?;
+    let head_commit = store.get_commit(&head_cid)?;
+    let head_snap_id = head_commit.snapshot_id.clone();
+    let fast_forward = head_cid == tx.base_commit;
+
+    let all_written: BTreeSet<SymbolId> = tx
+        .writes
+        .keys()
+        .chain(checked.derived_writes.keys())
+        .cloned()
+        .collect();
+
+    // Guard 1: Write conflict against `tx.base`
+    let head_written = store.get_symbols_in_snapshot(&head_snap_id, &all_written)?;
+    let mut conflicts = Vec::new();
+    for (sym_id, sv) in &tx.writes {
+        let base_ver = base_written.get(sym_id).map_or(0, |s| s.sym_ver);
+        let head_ver = head_written.get(sym_id).map_or(0, |s| s.sym_ver);
+        if base_ver != head_ver {
+            let absent_at_base = !base_written.contains_key(sym_id);
+            if let Some(err) = CommitEngine::concurrent_create(
+                sym_id,
+                sv,
+                absent_at_base,
+                head_written.get(sym_id),
+            ) {
+                return Err(err);
+            }
+            conflicts.push(sym_id.clone());
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(CommitError::WriteConflict(conflicts));
+    }
+
+    // Guard 2: O(1) indexed scope/namespace collision check at HEAD
+    for sv in tx.writes.values() {
+        if !sv.alive {
+            continue;
+        }
+        let key = sv.scope_key();
+        if let Some(existing) =
+            store.find_scope_collision_in_snapshot(&head_snap_id, &key, &all_written)?
+        {
+            return Err(CommitError::ScopeCollision { key, existing });
+        }
+    }
+
+    // Guard 2b: O(k) indexed container write / path / live-container / non-empty guards
+    container_guards(
+        tx,
+        &StoreView {
+            store: &*store,
+            snapshot_id: &tx.base_snapshot_id,
+        },
+        &StoreView {
+            store: &*store,
+            snapshot_id: &head_snap_id,
+        },
+    )?;
+
+    // Guard 3: O(k) staleness check (all Lean 4 guards; vacuous while HEAD is the checked snapshot)
+    if head_snap_id != checked_delta.check_snap_id
+        && delta_is_stale(
+            &*store,
+            adapter,
+            tx,
+            checked_delta,
+            &head_snap_id,
+            &head_written,
+            &all_written,
+        )?
+    {
+        return Ok(Phase2DeltaOutcome::Stale {
+            head_commit: head_cid,
+            head_snapshot_id: head_snap_id,
+        });
+    }
+
+    let policy = load_policy(store, &head_snap_id)?;
+    CommitEngine::check_commit_policy_with_derived(
+        store,
+        tx,
+        &head_snap_id,
+        &checked.derived_writes,
+        &policy,
+        caller,
+    )?;
+
+    // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.
+    let next_seq = head_commit.seq + 1;
+    let mut delta_syms: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
+    for (id, sv) in &checked.derived_writes {
+        let mut copy = sv.clone();
+        copy.sym_ver = next_seq;
+        copy.rehash();
+        delta_syms.insert(id.clone(), copy);
+    }
+    for (id, sv) in &tx.writes {
+        let mut copy = sv.clone();
+        copy.sym_ver = next_seq;
+        copy.rehash();
+        delta_syms.insert(id.clone(), copy);
+    }
+
+    // Every container whose record may change: order-touched, container ops, and the old
+    // and new container of every written symbol (members reconciliation).
+    let mut ctr_ids: BTreeSet<ContainerId> = tx.order_touched.clone();
+    ctr_ids.extend(ops.writes.keys().cloned());
+    for (id, sv) in &delta_syms {
+        ctr_ids.insert(sv.container_id.clone());
+        if let Some(prev) = head_written.get(id) {
+            ctr_ids.insert(prev.container_id.clone());
+        }
+    }
+    for cid in ops.deleted {
+        ctr_ids.remove(cid);
+    }
+    let head_ctrs = store.get_containers_in_snapshot(&head_snap_id, &ctr_ids)?;
+    let mut next_ctrs = head_ctrs.clone();
+    apply_container_writes(&mut next_ctrs, ops, &tx.order_touched, next_seq);
+    for cid in &tx.order_touched {
+        if let Some(ctr) = next_ctrs.get_mut(cid) {
+            ctr.order_ver = next_seq;
+            ctr.rehash();
+        }
+    }
+    reconcile_members(&mut next_ctrs, &head_written, delta_syms.values());
+    let delta_ctrs: BTreeMap<ContainerId, Container> = next_ctrs
+        .into_iter()
+        .filter(|(cid, c)| {
+            tx.order_touched.contains(cid)
+                || head_ctrs
+                    .get(cid)
+                    .is_none_or(|h| h.container_hash != c.container_hash)
+        })
+        .collect();
+    let deleted_vec: Vec<&ContainerId> = ops.deleted.iter().collect();
+
+    // Deterministic delta snapshot_id (depends ONLY on parent_snapshot_id + delta hashes;
+    // byte-identical to the pre-authoring encoding when no container is deleted).
+    let delta_snap_id = |sym_roots: &[(&String, &String)], ctr_roots: &[(&String, &String)]| {
+        if deleted_vec.is_empty() {
+            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots))
+        } else {
+            sace_model::content_hash(&("delta", &head_snap_id, sym_roots, ctr_roots, &deleted_vec))
+        }
+    };
+    let sym_roots: Vec<(&String, &String)> = delta_syms
+        .iter()
+        .map(|(id, sv)| (id, &sv.version_hash))
+        .collect();
+    let ctr_roots: Vec<(&String, &String)> = delta_ctrs
+        .iter()
+        .map(|(id, c)| (id, &c.container_hash))
+        .collect();
+    let prov_snap_id = delta_snap_id(&sym_roots, &ctr_roots);
+
+    let prov_commit = Commit::new(
+        vec![head_cid.clone()],
+        prov_snap_id,
+        tx.agent_id.clone(),
+        next_seq,
+        all_written,
+    )
+    .with_meta(meta.message.clone(), meta.timestamp_ms);
+
+    // Stamp causal provenance (`body_commit`, `meta_commit`, `last_commit`) on ONLY the `k` symbols
+    for (id, copy) in &mut delta_syms {
+        let prev = head_written.get(id);
+        let body_changed = prev.is_none_or(|p| {
+            p.body_hash != copy.body_hash
+                || p.contract != copy.contract
+                || p.order_rank != copy.order_rank
+        });
+        let meta_changed = prev.is_none_or(|p| {
+            p.display_name != copy.display_name
+                || p.namespace != copy.namespace
+                || p.container_id != copy.container_id
+                || p.parent_id != copy.parent_id
+                || p.alive != copy.alive
+                || p.visibility != copy.visibility
+        });
+        if body_changed {
+            copy.body_commit.clone_from(&prov_commit.commit_id);
+        }
+        if meta_changed {
+            copy.meta_commit.clone_from(&prov_commit.commit_id);
+        }
+        copy.last_commit.clone_from(&prov_commit.commit_id);
+        copy.rehash();
+    }
+
+    let final_sym_roots: Vec<(&String, &String)> = delta_syms
+        .iter()
+        .map(|(id, sv)| (id, &sv.version_hash))
+        .collect();
+    let final_snap_id = delta_snap_id(&final_sym_roots, &ctr_roots);
+
+    let final_commit = Commit {
+        snapshot_id: final_snap_id.clone(),
+        ..prov_commit
+    };
+
+    store.commit_delta_full(DeltaCommit {
+        ref_name: &tx.target_ref,
+        expected_parent_commit: &head_cid,
+        parent_snapshot_id: &head_snap_id,
+        new_snapshot_id: &final_snap_id,
+        commit: &final_commit,
+        delta_symbols: &delta_syms,
+        delta_containers: &delta_ctrs,
+        deleted_containers: ops.deleted,
+    })?;
+    Ok(Phase2DeltaOutcome::Landed {
+        commit: final_commit,
+        fast_forward,
+    })
 }
