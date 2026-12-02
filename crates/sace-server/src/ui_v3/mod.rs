@@ -129,6 +129,30 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_renders_bracketed_apollo_wordmarks() {
+        let html = rendered_html();
+        for class in ["brand-wordmark", "auth-wordmark"] {
+            let (_, svg) = html
+                .split_once(&format!(r#"<svg class="{class}""#))
+                .unwrap_or_else(|| panic!("missing {class} SVG"));
+            let (svg, _) = svg.split_once("</svg>").expect("wordmark SVG end");
+            let (attributes, paths) = svg.split_once('>').expect("wordmark SVG start");
+            assert!(
+                attributes.contains(r#"viewBox="2.05 0 1060 260""#),
+                "wrong Apollo viewBox for {class}"
+            );
+            assert_contains_all(
+                paths,
+                &[
+                    r#"transform="translate(16 5)" d="M124 10"#,
+                    r#"transform="translate(-12 5)" d="M984 10"#,
+                ],
+                class,
+            );
+        }
+    }
+
+    #[test]
     fn csp_allows_only_the_exact_script_hash() {
         let digest = crate::git_clone::base64_std(&Sha256::digest(script_body().as_bytes()));
         let expected = format!("script-src 'sha256-{digest}'");
