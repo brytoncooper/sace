@@ -177,6 +177,10 @@ names refer to the 7-crate split. Until that lands, the workspace still has the 
 
 ## A/B benchmark: git worktrees vs. one `sace-server`
 
+[LLM-agent A/B baseline (2026-12-02)](evals/2026-12-02-ab-eval-baseline.md) records the two-agent run
+across four fixtures, with correctness, cost, and tool telemetry for both tracks.
+It also outlines the single-agent parity target and the axum and Hono benchmark plan.
+
 [`scripts/worktree_vs_sace_bench.py`](../scripts/worktree_vs_sace_bench.py) runs the same
 N-agent workload two ways in a temp dir and prints a side-by-side Markdown table. Each agent
 rewrites its own function in a shared `shared.py`, adds an isolated `agents/agent_<i>.py`, runs

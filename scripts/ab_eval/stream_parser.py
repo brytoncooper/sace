@@ -203,6 +203,8 @@ class StreamMetrics:
     events: int = 0
     ignored_events: int = 0
     malformed_lines: int = 0
+    tool_search_calls: int | None = None
+    first_try_valid_call_rate: float | None = None
 
     @property
     def model(self) -> str:
@@ -476,6 +478,12 @@ class StreamParser:
         m.duration_ms = _add_optional(m.duration_ms, event.get("duration_ms"))
         m.duration_api_ms = _add_optional(m.duration_api_ms, event.get("duration_api_ms"))
         _merge_model_usage(m.model_usage, event.get("modelUsage"))
+        search_calls = event.get("tool_search_calls")
+        if type(search_calls) is int and search_calls >= 0:
+            m.tool_search_calls = search_calls
+        valid_call_rate = _as_number(event.get("first_try_valid_call_rate"))
+        if valid_call_rate is not None and 0 <= valid_call_rate <= 1:
+            m.first_try_valid_call_rate = float(valid_call_rate)
 
     def finish(self) -> StreamMetrics:
         """The metrics of everything fed so far (a fresh copy; the parser keeps going)."""
@@ -566,6 +574,9 @@ def to_agent_telemetry(metrics: StreamMetrics, agent_id: str, track: str, task_i
         reported_cost_usd=metrics.total_cost_usd,
         estimated_cost_usd=estimated,
         result_text=metrics.result_text,
+        tool_search_calls=(metrics.tool_search_calls if metrics.tool_search_calls is not None
+                           else metrics.tool_calls_by_name.get("ToolSearch")),
+        first_try_valid_call_rate=metrics.first_try_valid_call_rate,
     )
 
 
