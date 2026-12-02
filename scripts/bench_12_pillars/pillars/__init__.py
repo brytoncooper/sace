@@ -1,0 +1,52 @@
+"""Registry for the twelve real-project benchmark scenarios."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+from ..models import PillarId, PillarMetrics
+from .core_pillars import (
+    p1_efficiency, p2_caller_discovery, p4_semantic_merge_safety, p5_impacted_tests,
+)
+from .db_pillars import (
+    p8_onboarding_hygiene, p10_policy_guardrails, p11_symbol_provenance,
+    p12_speculative_best_of_n,
+)
+from .swarm_pillars import (
+    p3_coordinated_swarm, p6_multi_wave_drift, p7_fault_isolation, p9_seam_hygiene,
+)
+
+if TYPE_CHECKING:
+    from ..runners import RunContext
+
+@dataclass(frozen=True)
+class PillarSpec:
+    id: PillarId
+    title: str
+    group: str
+    run: Callable[[RunContext], PillarMetrics]
+
+PILLARS = {
+    spec.id: spec for spec in (
+        PillarSpec(PillarId.P1, "Single-agent efficiency", "core", p1_efficiency),
+        PillarSpec(PillarId.P2, "Caller and contract discovery", "core", p2_caller_discovery),
+        PillarSpec(PillarId.P3, "Coordinated swarm and stress ramp", "swarm", p3_coordinated_swarm),
+        PillarSpec(PillarId.P4, "Semantic merge safety", "core", p4_semantic_merge_safety),
+        PillarSpec(PillarId.P5, "Impacted tests", "core", p5_impacted_tests),
+        PillarSpec(PillarId.P6, "Multi-wave drift", "swarm", p6_multi_wave_drift),
+        PillarSpec(PillarId.P7, "Fault isolation", "swarm", p7_fault_isolation),
+        PillarSpec(PillarId.P8, "Onboarding and surgical export", "core", p8_onboarding_hygiene),
+        PillarSpec(PillarId.P9, "Seam hygiene", "swarm", p9_seam_hygiene),
+        PillarSpec(PillarId.P10, "Policy guardrails", "core", p10_policy_guardrails),
+        PillarSpec(PillarId.P11, "Symbol provenance", "core", p11_symbol_provenance),
+        PillarSpec(PillarId.P12, "Speculative best-of-eight", "swarm", p12_speculative_best_of_n),
+    )
+}
+
+REGISTRY = PILLARS
+
+GROUPS = {
+    group: tuple(key for key, spec in PILLARS.items() if group == "all" or spec.group == group)
+    for group in ("core", "swarm", "all")
+}
