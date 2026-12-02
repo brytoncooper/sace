@@ -3699,6 +3699,7 @@ impl AdapterGate {
 struct GatedPython {
     inner: sace_adapter_stdio::StdioAdapter,
     gate: Option<Arc<AdapterGate>>,
+    fixture_moves: bool,
 }
 
 impl GatedPython {
@@ -3714,7 +3715,16 @@ impl GatedPython {
             &[("SACE_REPO_ROOT", root.as_str())],
         )
         .unwrap();
-        Self { inner, gate }
+        Self {
+            inner,
+            gate,
+            fixture_moves: false,
+        }
+    }
+
+    fn with_fixture_moves(mut self) -> Self {
+        self.fixture_moves = true;
+        self
     }
 
     fn hold(&self, method: &'static str) {
@@ -3826,6 +3836,20 @@ impl sace_engine::LanguageAdapter for GatedPython {
         snapshot: &sace_model::Snapshot,
         moves: &[sace_engine::ContainerMoveRequest],
     ) -> Result<sace_engine::MovePlan, String> {
+        if self.fixture_moves {
+            return Ok(sace_engine::MovePlan {
+                container_renames: moves
+                    .iter()
+                    .map(|request| sace_engine::ContainerRename {
+                        from_path: request.from_path.clone(),
+                        to_path: request.to_path.clone(),
+                        external_imports: None,
+                        symbol_rewrites: Vec::new(),
+                    })
+                    .collect(),
+                ..sace_engine::MovePlan::default()
+            });
+        }
         self.inner.plan_move_containers(snapshot, moves)
     }
     fn rename_symbol_body(
@@ -5336,4 +5360,299 @@ async fn status_reports_recent_clients_with_machine_and_peer_ip() {
     let scoped = server.client.get("/v1/status", Some(&outsider)).await;
     assert_eq!(scoped.status, StatusCode::OK);
     assert_eq!(scoped.json()["recent_clients"], json!([]));
+}
+
+#[cfg(test)]
+mod scoped_policy_tests {
+    use super::{
+        GatedPython, McpClient, TestServer, boot_server_with, python_adapters, run_cli, symbol_ids,
+    };
+    use http::{Method, StatusCode};
+    use sace_server::{auth, registry};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    async fn policy_test_server(tag: &str) -> TestServer {
+        let server = boot_server_with(tag, &[], true, |_| {}).await;
+        let root = server.dir.join("policy-src");
+        for (dir, name) in [
+            ("crates/foo", "foo"),
+            ("crates/bar", "bar"),
+            ("guarded", "guard"),
+        ] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join(format!("{name}.py")),
+                format!("def {name}():\n    return 1\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("sace.toml"),
+            "[policy]\nprotected_paths = [\"guarded/**\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "sace-policy-fixture",
+                "version": "1.0.0",
+                "dependencies": { "sace-policy-fixture-package": "0.0.1" },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut adapters = python_adapters();
+        adapters.push(("config".into(), vec!["builtin".into()]));
+        server
+            .state
+            .registry
+            .import_repo_with_adapters("policy", &root, "seed", adapters)
+            .unwrap();
+        server
+    }
+
+    fn enable_fixture_moves(server: &TestServer) {
+        let repo = server.repo("policy");
+        let adapter: Arc<dyn sace_engine::LanguageAdapter> =
+            Arc::new(GatedPython::spawn(&server.dir.join("policy-src"), None).with_fixture_moves());
+        repo.install_routers(
+            registry::LiveRouters {
+                guard: Arc::clone(&adapter),
+                fast: Arc::clone(&adapter),
+                workers: vec![adapter; repo.worker_count()],
+            },
+            repo.adapter_specs(),
+        );
+    }
+
+    async fn assert_mcp_policy_denied(mcp: &McpClient, tool: &str, args: Value, path: &str) {
+        let (response, rpc) = mcp.call_raw(tool, &args, None).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN, "{tool}: {rpc}");
+        assert_eq!(
+            rpc["error"]["code"],
+            sace_server::mcp_http::rpc_code::POLICY_DENIED
+        );
+        let data = &rpc["error"]["data"];
+        assert_eq!(data["path"], path);
+        for field in ["rule_id", "reason", "fix_hint"] {
+            assert!(
+                data[field].as_str().is_some_and(|value| !value.is_empty()),
+                "missing policy detail {field}: {rpc}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scoped_token_cli_and_mcp_write_paths() {
+        let server = policy_test_server("token-path-acls").await;
+        enable_fixture_moves(&server);
+        let data_dir = server.dir.join("data");
+        let args = [
+            "token",
+            "create",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--agent",
+            "scoped",
+            "--role",
+            "commit",
+            "--repo",
+            "policy",
+            "--allow-path",
+            "crates/foo/**",
+            "--allow-path",
+            "docs/**",
+            "--deny-path",
+            "crates/foo/private/**",
+            "--deny-path",
+            ".github/**",
+        ];
+        let output = run_cli(args.into_iter().map(str::to_owned).collect(), None).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let grant: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(grant["allow_paths"], json!(["crates/foo/**", "docs/**"]));
+        assert_eq!(
+            grant["deny_paths"],
+            json!(["crates/foo/private/**", ".github/**"])
+        );
+        assert_eq!(grant["allow_protected"], false);
+
+        let client = server.mcp("policy", grant["token"].as_str().unwrap()).await;
+        let foo = symbol_ids(&client, "crates/foo/foo.py").await["foo"].clone();
+        let bar = symbol_ids(&client, "crates/bar/bar.py").await["bar"].clone();
+        let tx = client.ok("begin_tx", json!({})).await["tx_id"].clone();
+        let foo_edit =
+            json!({"op": "write_symbol", "symbol_id": foo, "body": "def foo():\n    return 2"});
+        let bar_edit =
+            json!({"op": "write_symbol", "symbol_id": bar, "body": "def bar():\n    return 2"});
+        client
+            .ok(
+                "write_symbol",
+                json!({"tx_id": tx, "symbol_id": foo, "body": foo_edit["body"]}),
+            )
+            .await;
+        assert_mcp_policy_denied(
+            &client,
+            "write_symbol",
+            json!({"tx_id": tx, "symbol_id": bar, "body": bar_edit["body"],
+                   "caller_policy_scope": {"is_admin": true, "allow_paths": [], "deny_paths": []}}),
+            "crates/bar/bar.py",
+        )
+        .await;
+        client
+            .ok("stage_batch", json!({"tx_id": tx, "ops": [foo_edit]}))
+            .await;
+        assert_mcp_policy_denied(
+            &client,
+            "stage_batch",
+            json!({"tx_id": tx, "ops": [foo_edit, bar_edit]}),
+            "crates/bar/bar.py",
+        )
+        .await;
+        assert_mcp_policy_denied(
+            &client,
+            "move_containers",
+            json!({"tx_id": tx, "moves": [{"from_path": "crates/foo/foo.py", "to_path": "crates/bar/moved.py"}]}),
+            "crates/bar/moved.py",
+        )
+        .await;
+        assert_mcp_policy_denied(
+            &client,
+            "apply_edits",
+            json!({"ops": [foo_edit, bar_edit]}),
+            "crates/bar/bar.py",
+        )
+        .await;
+        client
+            .ok(
+                "move_containers",
+                json!({"tx_id": tx, "moves": [{"from_path": "crates/foo/foo.py", "to_path": "crates/foo/moved.py"}]}),
+            )
+            .await;
+        client.ok("abort", json!({"tx_id": tx})).await;
+        client.ok("apply_edits", json!({"ops": [foo_edit]})).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scoped_token_checks_denies_protected_grants_and_current_commit_claims() {
+        let server = policy_test_server("protected-path-acls").await;
+        let store = &server.state.auth;
+        let mint = |agent, role, allow: &[&str], deny: &[&str], protected| {
+            store
+                .mint_scoped_token(
+                    agent,
+                    role,
+                    vec!["policy".into()],
+                    allow.iter().map(|path| (*path).to_owned()).collect(),
+                    deny.iter().map(|path| (*path).to_owned()).collect(),
+                    protected,
+                )
+                .unwrap()
+                .token
+        };
+        let guarded_token = mint(
+            "writer",
+            auth::Role::Commit,
+            &["**"],
+            &[".github/**"],
+            false,
+        );
+        let ordinary = server.mcp("policy", &guarded_token).await;
+        let guarded = symbol_ids(&ordinary, "guarded/guard.py").await["guard"].clone();
+        let edit = json!({
+            "op": "write_symbol", "symbol_id": guarded, "body": "def guard():\n    return 2"
+        });
+        assert_mcp_policy_denied(
+            &ordinary,
+            "apply_edits",
+            json!({"ops": [{"op": "create_container", "path": ".github/ci.py", "language": "python"}]}),
+            ".github/ci.py",
+        )
+        .await;
+        assert_mcp_policy_denied(
+            &ordinary,
+            "apply_edits",
+            json!({"ops": [edit]}),
+            "guarded/guard.py",
+        )
+        .await;
+
+        let explicitly_allowed = mint("writer", auth::Role::Commit, &[], &[], true);
+        let mut writer = server.mcp("policy", &explicitly_allowed).await;
+        let tx = writer.ok("begin_tx", json!({})).await["tx_id"].clone();
+        writer
+            .ok("stage_batch", json!({"tx_id": tx, "ops": [edit]}))
+            .await;
+        writer.token = guarded_token;
+        assert_mcp_policy_denied(&writer, "commit", json!({"tx_id": tx}), "guarded/guard.py").await;
+        writer.token = explicitly_allowed;
+        writer.ok("commit", json!({"tx_id": tx})).await;
+
+        let admin_token = mint("admin", auth::Role::Admin, &[], &[], false);
+        let admin = server.mcp("policy", &admin_token).await;
+        admin
+            .ok(
+                "apply_edits",
+                json!({"ops": [{
+                    "op": "write_symbol", "symbol_id": guarded, "body": "def guard():\n    return 3"
+                }]}),
+            )
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scoped_token_enforces_rest_dependency_write_paths() {
+        let server = policy_test_server("rest-path-acls").await;
+        let store = &server.state.auth;
+        let request = json!({
+            "action": "remove",
+            "packages": ["sace-policy-fixture-package"],
+            "manager": "npm",
+        });
+        for (grant, status) in [
+            ("crates/foo/**", StatusCode::FORBIDDEN),
+            ("package*.json", StatusCode::OK),
+        ] {
+            let token = store
+                .mint_scoped_token(
+                    "writer",
+                    auth::Role::Commit,
+                    vec!["policy".into()],
+                    vec![grant.into()],
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+            let response = server
+                .client
+                .request(
+                    Method::POST,
+                    "/v1/repos/policy/deps",
+                    Some(&token.token),
+                    &[],
+                    Some(&request),
+                )
+                .await;
+            let reply = response.json();
+            assert_eq!(response.status, status, "{reply}");
+            if status == StatusCode::FORBIDDEN {
+                assert_eq!(reply["error"]["code"], "POLICY_DENIED");
+                assert!(matches!(
+                    reply["error"]["path"].as_str(),
+                    Some("package.json" | "package-lock.json")
+                ));
+                for field in ["rule_id", "reason", "fix_hint"] {
+                    assert!(reply["error"][field].is_string(), "{reply}");
+                }
+            } else {
+                assert!(reply["result"]["commit_id"].is_string(), "{reply}");
+            }
+        }
+    }
 }

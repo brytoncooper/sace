@@ -121,6 +121,8 @@ pub mod rpc_code {
     pub const TX_BUSY: i64 = -32011;
     /// The repo's compiler pool queue is full: HTTP `429` + `Retry-After`.
     pub const OVERLOADED: i64 = -32029;
+    /// The authenticated caller or repository policy forbids the write.
+    pub const POLICY_DENIED: i64 = -32030;
 }
 
 /// HTTP status a single-message `POST` answers with for a backend JSON-RPC error `code`.
@@ -128,6 +130,7 @@ fn status_for_backend_code(code: i64) -> Option<StatusCode> {
     match code {
         rpc_code::LEASE_EXPIRED => Some(StatusCode::GONE),
         rpc_code::TX_BUSY => Some(StatusCode::CONFLICT),
+        rpc_code::POLICY_DENIED => Some(StatusCode::FORBIDDEN),
         rpc_code::OVERLOADED => Some(StatusCode::TOO_MANY_REQUESTS),
         _ => None,
     }
@@ -139,6 +142,16 @@ fn status_for_backend_code(code: i64) -> Option<StatusCode> {
 pub trait McpBackend: Send + Sync {
     /// Handle one message for warning-cursor session `session_key`; `None` for notifications.
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value>;
+
+    /// Dispatch with caller identity and grants supplied by the authenticated transport.
+    fn handle_authenticated_jsonrpc(
+        &self,
+        session_key: &str,
+        msg: &Value,
+        _claims: &AgentClaims,
+    ) -> Option<Value> {
+        self.handle_jsonrpc(session_key, msg)
+    }
 
     /// The durable `(agent, session)` binding of MCP tx `tx_id` (Model 20 `durableTxs` row),
     /// consulted when the transport's RAM ownership cache misses (e.g. after a restart).
@@ -971,11 +984,14 @@ async fn run_backend(
     backend: Arc<dyn McpBackend>,
     session_id: String,
     msg: Value,
+    claims: AgentClaims,
 ) -> Option<Value> {
-    tokio::task::spawn_blocking(move || backend.handle_jsonrpc(&session_id, &msg))
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        backend.handle_authenticated_jsonrpc(&session_id, &msg, &claims)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The `ToolResponse` (`{ok, warnings, result}`) inside a backend `tools/call` reply.
@@ -1024,7 +1040,13 @@ async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
             "clientInfo": { "name": ctx.claims.agent_id, "version": "sace-server" },
         },
     });
-    let _ = run_backend(ctx.backend.clone(), ctx.session_id.clone(), backend_init).await;
+    let _ = run_backend(
+        ctx.backend.clone(),
+        ctx.session_id.clone(),
+        backend_init,
+        ctx.claims.clone(),
+    )
+    .await;
     rpc_result(
         id,
         json!({
@@ -1522,6 +1544,7 @@ async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
         ctx.backend.clone(),
         ctx.session_id.clone(),
         call.msg.clone(),
+        ctx.claims.clone(),
     )
     .await;
     finish_tool_call(ctx, call, reply)
@@ -1811,8 +1834,10 @@ fn stream_tool_call<E: McpEnv>(
         let backend = ctx.backend.clone();
         let session_id = ctx.session_id.clone();
         let backend_msg = call.msg.clone();
-        let mut execution =
-            tokio::task::spawn_blocking(move || backend.handle_jsonrpc(&session_id, &backend_msg));
+        let claims = ctx.claims.clone();
+        let mut execution = tokio::task::spawn_blocking(move || {
+            backend.handle_authenticated_jsonrpc(&session_id, &backend_msg, &claims)
+        });
         let started = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval_at(started + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1930,7 +1955,7 @@ async fn delete_mcp<E: McpEnv>(
             "method": "tools/call",
             "params": { "name": "abort", "arguments": { "tx_id": tx_id } },
         });
-        let _ = run_backend(backend.clone(), session_id.clone(), abort).await;
+        let _ = run_backend(backend.clone(), session_id.clone(), abort, claims.clone()).await;
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -2229,6 +2254,9 @@ mod tests {
             agent_id: agent.into(),
             role,
             repos: repos.iter().map(ToString::to_string).collect(),
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         }
     }
 

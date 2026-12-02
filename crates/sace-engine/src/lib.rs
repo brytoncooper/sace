@@ -22,13 +22,13 @@ pub use adapter::{
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
     load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
-    reanalyze_tx_delta,
 };
 pub use commit::{
     CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, RebaseReport, TxHandle, TxId,
     apply_overlay, apply_overlay_full, merge_imports, reconcile_members, same_container_meta,
     validate_container_path,
 };
+pub use commit::{phase2_cas_delta_with_policy, reanalyze_tx_delta};
 pub use cross_lang::{
     CanonicalField, CanonicalSchema, CanonicalType, ContractBinding, ContractRole,
 };
@@ -54,6 +54,8 @@ pub mod cross_lang;
 pub mod graph_audit;
 pub mod impact;
 pub mod merge;
+
+pub mod policy;
 pub mod rename;
 pub mod router;
 pub mod search;

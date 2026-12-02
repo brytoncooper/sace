@@ -6,6 +6,9 @@
 //! Uses `BTreeMap` / `BTreeSet` everywhere (never `HashMap` / `HashSet`) so iteration order
 //! and content hashing are 100% deterministic across runs, machines, and DST replays.
 
+pub use policy::{
+    CallerPolicyScope, ForbidImportRule, ForbidPatternRule, PolicyViolation, RepoPolicy,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -476,3 +479,5 @@ pub struct ProjectedContainer {
     pub files: BTreeMap<String, String>,
     pub maps: BTreeMap<String, Vec<SymbolMapEntry>>,
 }
+
+pub mod policy;

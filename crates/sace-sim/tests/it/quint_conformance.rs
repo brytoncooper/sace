@@ -46,6 +46,8 @@ fn commit_error(error: &CommitError) -> &'static str {
         CommitError::SymbolExists(_) => "SymbolExists",
         CommitError::InvalidPlacement(_) => "InvalidPlacement",
         CommitError::EmptyTransaction(_) => "EmptyTransaction",
+        CommitError::PolicyDenied(_) => "PolicyDenied",
+        CommitError::PolicyUnavailable(_) => "PolicyUnavailable",
     }
 }
 

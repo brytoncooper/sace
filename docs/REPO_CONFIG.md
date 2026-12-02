@@ -20,8 +20,8 @@ bridge follows. It is optional: without it, auto-detection works exactly as befo
    open, so fix `sace.toml` in the same transaction and commit again. An import whose `sace.toml`
    is invalid, stale, or not imported by any adapter is refused the same way.
 3. **The snapshot is the source of truth.** SACE reads `sace.toml` from the graph (the head of
-   `main` when a repo opens, or the tx or ref a tool targets), never from the host checkout. The
-   import is the one moment the checkout is read.
+   `main` when a repo opens, or the tx or ref a tool targets). See the policy section below for
+   the server root fallback when a snapshot has no `sace.toml`.
 4. **Repo facts only.** Tokens, passwords, keys, ports, worker or memory limits, and absolute paths
    are refused. A value each machine must provide is named in `requires_local` and set in that
    machine's `local.toml` (see below).
@@ -84,6 +84,48 @@ by hand and check it with `sace-server repo config check <file>`.
 A commit that changes `[repo]` or `[[adapters]]` takes effect for the repo's live adapters the
 next time its handle opens (a server restart) and for the background Git sync on its next run;
 the commit check and the test map read the live snapshot every time.
+
+
+
+## Repository write policy
+
+A repository can use `[policy]` in `sace.toml` to enforce rules on staged writes and commits.
+SACE reads the current target snapshot's configuration. A checkout's root configuration is
+used when the snapshot has no `sace.toml`. The default policy has no repository rules.
+
+~~~toml
+[policy]
+protected_paths = [".github/workflows/**", "deny.toml", "sace.toml"]
+deny_delete_symbol_kinds = ["test"]
+deny_test_weakening = true
+
+[[policy.forbid_import]]
+id = "engine-storage-boundary"
+from = ["crates/sace-engine/**"]
+to = ["rusqlite", "zstd"]
+
+[[policy.forbid_pattern]]
+id = "engine-production-patterns"
+paths = ["crates/sace-engine/src/**"]
+exclude = ["**/tests/**", "**/tests.rs"]
+patterns = [".unwrap()", "todo!()"]
+~~~
+
+- Policy globs match the whole repository-relative path. `*` and `?` stay within a component.
+  A complete `**` component matches zero or more components. Parent traversal is invalid.
+- A token's deny list takes precedence over its allow list, including for administrators.
+  A non-empty allow list must match every changed path. Moving a symbol or container checks
+  the source and destination.
+- Protected paths require an administrator or a token explicitly granted protected-path access.
+  Deleting a protected symbol kind requires both privileges. Kind matching ignores ASCII case.
+  Changing an active policy in `sace.toml` requires administrator access.
+- Test weakening checks existing test edits for newly added skip or expected-failure markers
+  and empty executable bodies.
+- Import rules match forbidden prefixes in container imports and dependency references.
+  Pattern rules match literal text in live staged bodies. Each rule ID must be non-empty and
+  unique within the policy.
+- A denial identifies the rule, path, optional symbol, and a fix hint. A denied commit leaves
+  the transaction open for correction. A denied operation in a staging batch rolls back the batch.
 
 ## Per-machine values: `local.toml`
 

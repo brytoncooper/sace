@@ -654,7 +654,8 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        self.two_phase_commit_mode(tx, meta, false, None).await
+        self.two_phase_commit_mode(tx, meta, false, None, None)
+            .await
     }
 
     /// [`Self::two_phase_commit`] for a caller already on a blocking thread (the MCP backend
@@ -669,19 +670,26 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, None))
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, None, None))
     }
 
-    /// Check MCP observations under the existing Phase 2 writer lock, then let `CommitEngine`'s
-    /// MVCC guards, revalidation and CAS decide whether the staged writes can land.
-    pub(crate) fn two_phase_commit_guarded(
+    /// Evaluate the authenticated caller's policy under the Phase 2 writer lock.
+    pub(crate) fn two_phase_commit_scoped(
         &self,
         runtime: &tokio::runtime::Handle,
         tx: &TxHandle,
         meta: &CommitMeta,
-        reads: &sace_mcp::apply_edits::ApplyReadSet,
+        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
+        caller: &sace_model::policy::CallerPolicyScope,
+        repo_root: Option<&std::path::Path>,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, Some(reads)))
+        runtime.block_on(self.two_phase_commit_mode(
+            tx,
+            meta,
+            true,
+            reads,
+            Some((caller, repo_root)),
+        ))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -713,8 +721,49 @@ impl RepoCommitter {
         base: &Snapshot,
         checked: &Checked,
         meta: &CommitMeta,
+        policy: Option<(
+            &sace_model::policy::CallerPolicyScope,
+            Option<&std::path::Path>,
+        )>,
     ) -> Result<Landing, CommitError> {
         let adapter = self.guard_adapter.as_ref();
+        let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
+            if let Some((caller, repo_root)) = policy {
+                sace_engine::phase2_cas_delta_with_policy(
+                    store,
+                    adapter,
+                    tx,
+                    checked,
+                    meta,
+                    caller,
+                    |store, snapshot_id| {
+                        sace_mcp::McpServer::load_repo_policy_at_snapshot(
+                            store,
+                            snapshot_id,
+                            repo_root,
+                        )
+                        .map_err(CommitError::PolicyUnavailable)
+                    },
+                )
+            } else {
+                phase2_cas_delta(store, adapter, tx, checked, meta)
+            }
+        };
+        if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
+            let head = store.get_ref(&tx.target_ref)?;
+            let snapshot_id = store.get_commit(&head)?.snapshot_id;
+            let repo_policy =
+                sace_mcp::McpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
+                    .map_err(CommitError::PolicyUnavailable)?;
+            CommitEngine::check_commit_policy_with_derived(
+                store,
+                tx,
+                &snapshot_id,
+                &checked.derived_writes,
+                &repo_policy,
+                caller,
+            )?;
+        }
         Ok(match checked {
             Checked::Full(checked) => match phase2_cas(store, adapter, tx, base, checked, meta)? {
                 Phase2Outcome::Landed {
@@ -732,7 +781,7 @@ impl RepoCommitter {
                     next: CheckTarget::Full(Arc::new(head_snapshot)),
                 },
             },
-            Checked::Delta(checked) => match phase2_cas_delta(store, adapter, tx, checked, meta)? {
+            Checked::Delta(checked) => match phase2_delta(store, checked)? {
                 Phase2DeltaOutcome::Landed {
                     commit,
                     fast_forward,
@@ -757,6 +806,10 @@ impl RepoCommitter {
         meta: &CommitMeta,
         inline: bool,
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
+        policy: Option<(
+            &sace_model::policy::CallerPolicyScope,
+            Option<&std::path::Path>,
+        )>,
     ) -> Result<CommitOutcome, CompilerPoolError> {
         if tx.staged_len() == 0 && tx.order_touched.is_empty() {
             return Ok(CommitOutcome::Rejected(CommitError::EmptyTransaction(
@@ -887,7 +940,7 @@ impl RepoCommitter {
                     {
                         return Ok(Landing::ConfigRefused(issues));
                     }
-                    self.phase2(store, &reanalyzed, &base, &checked, meta)
+                    self.phase2(store, &reanalyzed, &base, &checked, meta, policy)
                 })?;
                 match &landed {
                     Err(CommitError::Store(e))

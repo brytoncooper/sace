@@ -83,8 +83,27 @@ pub(crate) fn install_packages_on_runtime(
         .map_err(|e| RestError::from_tool_error(&e.to_string()))?;
     let result = handle
         .mcp()
-        .with_writer_store(|store| ran.commit(store, adapter, &ctx))
-        .map_err(|e| RestError::from_tool_error(&e.to_string()))?;
+        .with_writer_store(|store| {
+            ran.commit_scoped(
+                store,
+                adapter,
+                &ctx,
+                &claims.policy_scope(),
+                handle.entry().repo_root.as_deref(),
+            )
+        })
+        .map_err(|error| {
+            if let Some(violation) = &error.policy_violation {
+                let mut refusal =
+                    RestError::new(StatusCode::FORBIDDEN, "POLICY_DENIED", error.to_string());
+                if let Ok(Value::Object(details)) = serde_json::to_value(violation) {
+                    refusal = refusal.with_detail(details);
+                }
+                refusal
+            } else {
+                RestError::from_tool_error(&error.to_string())
+            }
+        })?;
     serde_json::to_value(result)
         .map_err(|e| RestError::internal(format!("cannot encode install_packages result: {e}")))
 }
@@ -115,6 +134,9 @@ mod tests {
             agent_id: agent_id.to_string(),
             role,
             repos: vec!["alpha".to_string()],
+            allow_paths: Vec::new(),
+            deny_paths: Vec::new(),
+            allow_protected: false,
         }
     }
 

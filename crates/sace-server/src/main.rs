@@ -76,6 +76,7 @@ Commands:
                    (POST /v1/worker/validate, GET /v1/worker/health)
   token        Mint, list, or revoke scoped Bearer tokens
                  token create --data-dir <dir> --agent <id> --role read|commit|admin --repo <id|*>...
+                   [--allow-path <GLOB>]... [--deny-path <GLOB>]... [--allow-protected]
                    read: graph queries; commit (alias agent): + stage, commit, branches,
                    run_tests, PR export, REST git pull; admin: + host-path tools (pull_from_git, export_git,
                    sync_from_git, slice_pr, gc_sweep) and repo / adapter administration
@@ -821,7 +822,22 @@ fn cmd_token(raw: &[String]) -> Result<(), CliError> {
     let Some((sub, rest)) = raw.split_first() else {
         return err("usage: sace-server token <create|list|revoke> ...");
     };
-    let args = Args::parse(rest, &[], &["data-dir", "agent", "role", "repo"])?;
+    let args = if sub == "create" {
+        Args::parse(
+            rest,
+            &["allow-protected"],
+            &[
+                "data-dir",
+                "agent",
+                "role",
+                "repo",
+                "allow-path",
+                "deny-path",
+            ],
+        )?
+    } else {
+        Args::parse(rest, &[], &["data-dir", "agent", "role", "repo"])?
+    };
     let data_dir = args.data_dir();
     let path = data_dir.join(TOKENS_FILE);
     match sub.as_str() {
@@ -842,7 +858,14 @@ fn cmd_token(raw: &[String]) -> Result<(), CliError> {
             }
             std::fs::create_dir_all(&data_dir)?;
             let store = TokenStore::load_from_file(&path)?;
-            let minted = store.mint_token(agent, role, repos)?;
+            let minted = store.mint_scoped_token(
+                agent,
+                role,
+                repos,
+                args.all("allow-path"),
+                args.all("deny-path"),
+                args.flag("allow-protected"),
+            )?;
             store.save_to_file(&path)?;
             eprintln!("{RESTART_NOTE}");
             eprintln!(
@@ -854,6 +877,9 @@ fn cmd_token(raw: &[String]) -> Result<(), CliError> {
                 "agent_id": minted.claims.agent_id,
                 "role": minted.claims.role,
                 "repos": minted.claims.repos,
+                "allow_paths": minted.claims.allow_paths,
+                "deny_paths": minted.claims.deny_paths,
+                "allow_protected": minted.claims.can_access_protected(),
             }))
         }
         "list" => {
@@ -868,6 +894,9 @@ fn cmd_token(raw: &[String]) -> Result<(), CliError> {
                         "agent_id": t.agent_id,
                         "role": t.role,
                         "repos": t.repos,
+                        "allow_paths": t.allow_paths,
+                        "deny_paths": t.deny_paths,
+                        "allow_protected": t.allow_protected || t.role == Role::Admin,
                         "revoked": t.revoked,
                     })
                 })
