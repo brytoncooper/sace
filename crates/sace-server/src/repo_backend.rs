@@ -920,7 +920,8 @@ impl<'a> ToolCall<'a> {
     }
 }
 
-/// `true` when `warnings` is the empty `WarningDelivery` (`shown: []`, `overflow_count: 0`).
+/// `true` when `warnings` is the empty `WarningDelivery` (`shown: []`, `overflow_count: 0`, no
+/// `sibling_additions`).
 fn is_empty_warnings(warnings: &Value) -> bool {
     let shown_empty = warnings
         .get("shown")
@@ -931,7 +932,11 @@ fn is_empty_warnings(warnings: &Value) -> bool {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         == 0;
-    shown_empty && overflow_zero
+    let siblings_empty = warnings
+        .get("sibling_additions")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    shown_empty && overflow_zero && siblings_empty
 }
 
 /// A `tools/call` reply envelope (`ToolResponse` JSON as the single text content item).
@@ -1467,6 +1472,13 @@ impl RepoHandle {
             }) => {
                 // Close the engine tx (drops it, releases its GC pin) through `McpServer`; its
                 // reply carries this session's piggybacked stale-contract warnings.
+                // `sibling_additions` (#184) never report this session's own new symbols.
+                let store: &dyn sace_engine::ObjectStore = self.store().as_ref();
+                self.mcp()
+                    .cursor_slot(session_key)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .note_own_writes(store, &commit.snapshot_id, &commit.written_symbols);
                 let closed = self.engine_abort(session_key, tx_id);
                 let warnings = closed
                     .as_ref()
@@ -4719,6 +4731,142 @@ mod read_pool_tests {
             );
             assert!(g.h.mcp().readers_share_dep_cache());
         }
+    }
+}
+
+/// Issue #184 through the hosted path: pooled (detached) reads track containers in the shared
+/// session cursor, teammates' public additions ride the next reply once, and the session's own
+/// two-phase commits are never reported back to it.
+#[cfg(test)]
+mod sibling_additions_tests {
+    use crate::mcp_http::{McpBackend, tool_response};
+    use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
+    use sace_engine::{Clock, SimClock};
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("sace-sibling-additions-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Repo `r`: `settings.toml` (`[alpha]`, `[beta]`) and `other.toml` (`[gamma]`).
+    fn seeded(name: &str) -> (RepoRegistry, Arc<RepoHandle>, PathBuf) {
+        let root = scratch(&format!("{name}-repo"));
+        std::fs::write(
+            root.join("settings.toml"),
+            "[alpha]\nx = 1\n\n[beta]\ny = 2\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("other.toml"), "[gamma]\nz = 3\n").unwrap();
+        let data = scratch(&format!("{name}-data"));
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let reg = RepoRegistry::open(RegistryConfig::new(&data), clock).unwrap();
+        let builtins = vec![("config".to_string(), vec!["builtin".to_string()])];
+        reg.import_repo_with_adapters("r", &root, "seed", builtins)
+            .unwrap();
+        let handle = reg.open_or_get("r").unwrap();
+        (reg, handle, root)
+    }
+
+    /// The `ToolResponse` of one successful `tools/call` by `session`.
+    fn call(handle: &RepoHandle, session: &str, tool: &str, args: &Value) -> Value {
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": args },
+        });
+        let reply = handle.handle_jsonrpc(session, &msg).unwrap();
+        let resp = tool_response(&reply).unwrap_or_else(|| panic!("{tool}: {reply}"));
+        assert_eq!(resp["ok"], json!(true), "{tool}: {resp}");
+        resp
+    }
+
+    /// `call` from a blocking thread inside the Tokio runtime, as `sace-server` runs MCP calls,
+    /// so `commit` takes the two-phase `RepoCommitter` path.
+    async fn call_pooled(
+        handle: &Arc<RepoHandle>,
+        session: &'static str,
+        tool: &'static str,
+        args: Value,
+    ) -> Value {
+        let handle = Arc::clone(handle);
+        tokio::task::spawn_blocking(move || call(&handle, session, tool, &args))
+            .await
+            .unwrap()
+    }
+
+    /// `session` lands one new `[name]` table in `path` (begin, create, two-phase commit) and
+    /// returns the commit's `ToolResponse`.
+    async fn land(
+        handle: &Arc<RepoHandle>,
+        session: &'static str,
+        path: &'static str,
+        name: &'static str,
+    ) -> Value {
+        let begun = call_pooled(handle, session, "begin_tx", json!({ "agent_id": session })).await;
+        let tx = begun["result"]["tx_id"].as_u64().unwrap();
+        let create = json!({
+            "tx_id": tx, "path": path, "display_name": format!("[{name}]"),
+            "body": format!("[{name}]\nv = 1\n"),
+        });
+        call_pooled(handle, session, "create_symbol", create).await;
+        let committed = call_pooled(handle, session, "commit", json!({ "tx_id": tx })).await;
+        assert!(
+            committed["result"]["two_phase"].is_object(),
+            "the commit must take the two-phase path: {committed}"
+        );
+        committed
+    }
+
+    fn sibling_names(resp: &Value) -> Vec<String> {
+        resp["warnings"]["sibling_additions"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item["name"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pooled_reads_track_containers_and_own_two_phase_commits_stay_silent() {
+        let (_reg, handle, root) = seeded("hosted");
+        let found = call_pooled(&handle, "me", "search_symbols", json!({ "query": "alpha" })).await;
+        let alpha = found["result"]["matches"][0]["symbol_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // A pooled (detached) read of `[alpha]` tracks `settings.toml` for session `me`.
+        let read = call_pooled(&handle, "me", "read_symbol", json!({ "symbol_id": alpha })).await;
+        assert!(sibling_names(&read).is_empty(), "{read}");
+
+        // A teammate adds a public table there and another in the unread `other.toml`.
+        land(&handle, "mate", "settings.toml", "delta").await;
+        land(&handle, "mate", "other.toml", "far").await;
+        let told = call_pooled(&handle, "me", "head", json!({})).await;
+        let names = sibling_names(&told);
+        assert_eq!(names.len(), 1, "{told}");
+        assert!(names[0].contains("delta"), "{told}");
+        assert!(told["warnings"]["note"].is_string(), "{told}");
+        let quiet = call_pooled(&handle, "me", "head", json!({})).await;
+        assert!(quiet.get("warnings").is_none(), "delivered once: {quiet}");
+
+        // `me` lands its own table in the container it read: not reported, on the commit
+        // reply (the two-phase path) or after it.
+        let own = land(&handle, "me", "settings.toml", "epsilon").await;
+        assert!(sibling_names(&own).is_empty(), "{own}");
+        let after = call_pooled(&handle, "me", "head", json!({})).await;
+        assert!(sibling_names(&after).is_empty(), "{after}");
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

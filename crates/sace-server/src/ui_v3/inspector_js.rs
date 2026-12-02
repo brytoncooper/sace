@@ -577,10 +577,37 @@ pub(crate) const JS: &str = r#"
     return { node, body, set, setLabel };
   }
 
+  const CONFIG_KINDS = new Set(["key", "section", "table"]);
+  const KIND_NAMES = new Map([
+    ["fn", "function"], ["function", "function"], ["method", "method"], ["struct", "struct"],
+    ["enum", "enum"], ["trait", "trait"], ["impl", "impl"], ["const", "const"], ["class", "class"],
+    ["interface", "interface"], ["type", "type"], ["mod", "module"], ["module", "module"],
+    ["file", "file"], ["document", "document"],
+  ]);
+
+  // Human-friendly kind badge: config keys read as the thing they are (a CI job, a TOML table,
+  // a YAML/JSON section) instead of the adapter's generic `key`.
+  function humanKindLabel(kind, path) {
+    const value = String(kind || "").toLowerCase();
+    const file = String(path || "");
+    if (CONFIG_KINDS.has(value)) {
+      if (/(^|\/)\.github\/workflows\//.test(file)) return "job";
+      if (/\.toml$/i.test(file)) return "table";
+      return "section";
+    }
+    return KIND_NAMES.get(value) || value.replace(/_/g, " ");
+  }
+
   function kindLabel(entry) {
-    const kind = String(entry.kind || "imports").toLowerCase();
-    if (kind === "function" || kind === "method") return "fn";
-    return kind;
+    if (!entry.kind) return "imports";
+    return humanKindLabel(entry.kind, entry.path) || "imports";
+  }
+
+  // Config, data and prose files are made of sections, not code.
+  function isSectionFile(entry) {
+    const kind = String(entry?.kind || "").toLowerCase();
+    return CONFIG_KINDS.has(kind) || kind === "document"
+      || /\.(ya?ml|toml|json5?|jsonc|ini|cfg|conf|md|mdx|markdown|rst|adoc|txt)$/i.test(String(entry?.path || ""));
   }
 
   function pathFlow(from, to, className = "path-move") {
@@ -847,9 +874,11 @@ pub(crate) const JS: &str = r#"
     let reorder = null;
     let reordered = 0;
     let lastBlock = false;
+    const gapLabel = members.some(isSectionFile)
+      ? "⋯ unchanged sections in file ⋯" : "⋯ unchanged code in file ⋯";
     const place = node => {
       const block = node.classList.contains("sym-card");
-      if (inFile && block && lastBlock) container.append(el("div", "unchanged-divider", "⋯ unchanged symbols in file ⋯"));
+      if (inFile && block && lastBlock) container.append(el("div", "unchanged-divider", gapLabel));
       container.append(node);
       lastBlock = block;
     };
@@ -896,7 +925,7 @@ pub(crate) const JS: &str = r#"
   }
 
   function countsText(symbols, chores) {
-    const parts = [plural(symbols.length, "symbol")];
+    const parts = [plural(symbols.length, "change")];
     const counts = new Map();
     for (const entry of symbols) counts.set(category(entry), (counts.get(category(entry)) || 0) + 1);
     for (const [key] of TAXONOMY) {
@@ -909,6 +938,19 @@ pub(crate) const JS: &str = r#"
   function splitPath(path) {
     const cut = path.lastIndexOf("/");
     return cut < 0 ? ["", path] : [path.slice(0, cut + 1), path.slice(cut + 1)];
+  }
+
+  // Parent directory for the outline rail: no trailing slash, middle-elided only when very long.
+  function dirLabel(dir) {
+    const clean = dir.replace(/\/$/, "");
+    if (!clean) return "repo root";
+    return clean.length > 40 ? clean.slice(0, 14) + "…" + clean.slice(-25) : clean;
+  }
+
+  function fileHeading(base, dir) {
+    const text = el("span", "outline-file-text");
+    text.append(el("strong", "outline-file-name", base), el("span", "outline-file-dir", dirLabel(dir)));
+    return text;
   }
 
   function renderByFile(visible, outline, stage) {
@@ -931,9 +973,10 @@ pub(crate) const JS: &str = r#"
       head.append(title, el("span", "file-counts", countsText(symbols, chores)));
       card.append(head);
       const group = el("div", "outline-group");
+      group.dataset.path = path;
       const label = el("div", "outline-section-label outline-file-label");
       label.title = path;
-      label.append(el("span", "outline-file-dir", dir), el("span", "", base));
+      label.append(fileHeading(base, dir));
       group.append(label);
       if (chores.length) {
         const total = chores.reduce((sum, entry) => {
@@ -950,6 +993,17 @@ pub(crate) const JS: &str = r#"
       }
       const body = el("div", "file-card-body");
       renderMembers(symbols, body, group, true);
+      // Git file diffs carry one synthetic `file` row named after the file: fold the header into
+      // that single row instead of showing the file twice.
+      const solo = members.length === 1 && String(members[0].kind || "").toLowerCase() === "file"
+        && nameOf(members[0]) === base;
+      const soloItem = solo ? group.querySelector(".outline-item") : null;
+      if (soloItem) {
+        label.remove();
+        soloItem.classList.add("outline-file-item");
+        soloItem.title = path;
+        soloItem.querySelector(".outline-name")?.replaceWith(fileHeading(base, dir));
+      }
       if (body.childElementCount) card.append(body);
       stage.append(card);
       outline.append(group);
@@ -1488,7 +1542,11 @@ mod tests {
             "MOVED + EDITED",
             "identical AST bodies",
             "never counted under Logic",
-            "unchanged symbols in file",
+            "unchanged code in file",
+            "unchanged sections in file",
+            "function humanKindLabel(kind, path)",
+            "outline-file-name",
+            "outline-file-item",
         ] {
             assert!(
                 JS.contains(expected),

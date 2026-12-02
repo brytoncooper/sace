@@ -108,8 +108,14 @@ fn append_event(path: &Path, event: &MetricEvent, rotate_bytes: u64) -> io::Resu
 pub(crate) struct MetricEvent {
     pub ts_ms: u64,
     pub repo: String,
+    /// Non-secret [`crate::session_token::session_tag`] of the MCP session (12 hex chars; older
+    /// logs hold the full SHA-256 hex). Empty when absent, so lines that predate the field parse.
+    #[serde(default)]
     pub session_id: String,
     pub agent_id: String,
+    /// Sanitized MCP `clientInfo.name` of the session (e.g. `claude-code`), when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
     pub tool: String,
     pub ok: bool,
     pub duration_ms: u64,
@@ -137,9 +143,10 @@ impl MetricEvent {
         Self {
             ts_ms,
             repo: redact_id(repo),
-            // A stable grouping key without retaining the signed session token.
-            session_id: sace_model::sha256_hex(session.as_bytes()),
+            // A stable, non-secret grouping key: never the signed session token itself.
+            session_id: crate::session_token::session_tag(session),
             agent_id: redact_id(agent),
+            client_name: None,
             tool: tool.to_owned(),
             ok: false,
             duration_ms: 0,
@@ -616,6 +623,7 @@ mod tests {
             repo: "alpha".into(),
             session_id: "session-a".into(),
             agent_id: "agent-a".into(),
+            client_name: None,
             tool: tool.into(),
             ok: true,
             duration_ms,
@@ -803,6 +811,41 @@ mod tests {
             .finish(&json!({}), Some(&response), 51);
         assert_eq!(event.error_code.as_deref(), Some("WriteConflict"));
         assert_eq!(event.staged_symbols, Some(2));
+        // The session is keyed by its non-secret 12-hex tag, never the signed token.
+        assert_eq!(
+            event.session_id,
+            crate::session_token::session_tag("signed-secret")
+        );
+        assert_eq!(event.session_id.len(), 12);
+        assert!(!serde_json::to_string(&event)?.contains("signed-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_lines_without_session_or_client_name_still_parse() -> io::Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sace-telemetry-legacy-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let tmp = TempDir(dir);
+        let path = tmp.0.join("agent-metrics.jsonl");
+        let legacy_no_session = r#"{"ts_ms":1,"repo":"alpha","agent_id":"old","tool":"head","ok":true,"duration_ms":2,"request_bytes":3,"response_bytes":4,"truncated":false,"error_code":null,"branch":null,"staged_symbols":null,"test_command":null,"test_passed":null}"#;
+        let legacy_full_hash = format!(
+            r#"{{"ts_ms":2,"repo":"alpha","session_id":"{}","agent_id":"old","tool":"head","ok":true,"duration_ms":2,"request_bytes":3,"response_bytes":4,"truncated":false,"error_code":null,"branch":null,"staged_symbols":null,"test_command":null,"test_passed":null}}"#,
+            "a".repeat(64)
+        );
+        fs::write(&path, format!("{legacy_no_session}\n{legacy_full_hash}\n"))?;
+        let mut current = event("head", 5);
+        current.client_name = Some("claude-code".into());
+        append_event(&path, &current, u64::MAX)?;
+        let events = read_events(&path)?;
+        assert_eq!(events.len(), 3, "every legacy line still parses");
+        assert_eq!(events[0].session_id, "");
+        assert_eq!(events[0].client_name, None);
+        assert_eq!(events[1].session_id.len(), 64);
+        assert_eq!(events[2].client_name.as_deref(), Some("claude-code"));
+        // An absent client name is omitted, keeping lines byte-compatible with older readers.
+        let bare = serde_json::to_string(&event("head", 1))?;
+        assert!(!bare.contains("client_name"));
         Ok(())
     }
 }

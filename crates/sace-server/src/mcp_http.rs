@@ -189,6 +189,24 @@ pub struct TxBinding {
     pub state: TxBindingState,
 }
 
+/// Activity of one VERIFIED MCP session, handed to [`McpEnv::record_mcp_session`] for live-agent
+/// display. It carries only the non-secret [`crate::session_token::session_tag`], never the
+/// signed `Mcp-Session-Id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpSessionSeen<'a> {
+    pub repo_id: &'a str,
+    /// Bearer-token identity.
+    pub agent_id: &'a str,
+    /// 12-hex SHA-256 prefix of the session id.
+    pub session_tag: &'a str,
+    /// Sanitized `clientInfo.name` from `initialize`, when known.
+    pub client_name: Option<&'a str>,
+    /// Validated `begin_tx` `agent_id` label naming this session; `None` for an ordinary
+    /// request (which counts as one call).
+    pub tx_label: Option<&'a str>,
+    pub now_ms: u64,
+}
+
 /// What the transport needs from the server: Bearer-token verification and repo lookup.
 pub trait McpEnv: Clone + Send + Sync + 'static {
     /// Claims of a valid, unrevoked Bearer token (`None` = 401).
@@ -221,6 +239,10 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 
     /// Record one executed `tools/call` (`response` = its `ToolResponse`, if any) for metrics.
     fn record_tool(&self, _tool: &str, _response: Option<&Value>, _elapsed_ms: u64) {}
+
+    /// A verified MCP session made a request (`tx_label: None`) or named itself through
+    /// `begin_tx` (`tx_label: Some`): display-only live-agent tracking (default: ignored).
+    fn record_mcp_session(&self, _seen: &McpSessionSeen<'_>) {}
 
     /// Optional local workflow log for completed MCP tool calls.
     fn telemetry(&self) -> Option<&TelemetryLogger> {
@@ -370,6 +392,9 @@ struct McpSession {
     agent_id: String,
     repo_id: String,
     notify: broadcast::Sender<Value>,
+    /// Sanitized `clientInfo.name` sent on `initialize` (display only; RAM only, never part of
+    /// the signed token, so a rehydrated session has none).
+    client_name: Option<String>,
 }
 
 /// Recorded state of one `Idempotency-Key`.
@@ -469,10 +494,28 @@ impl SessionTable {
     }
 
     /// Mint a stateless, HMAC-signed session id bound to `agent_id` and `repo_id` and cache it.
-    fn create_session(&self, agent_id: &str, repo_id: &str, now_ms: u64) -> String {
+    fn create_session(
+        &self,
+        agent_id: &str,
+        repo_id: &str,
+        now_ms: u64,
+        client_name: Option<String>,
+    ) -> String {
         let session_id = self.signer.mint(repo_id, agent_id, now_ms);
-        Self::cache_session(&mut self.lock(), &session_id, agent_id, repo_id);
+        let mut t = self.lock();
+        Self::cache_session(&mut t, &session_id, agent_id, repo_id);
+        if let Some(session) = t.sessions.get_mut(&session_id) {
+            session.client_name = client_name;
+        }
         session_id
+    }
+
+    /// The display `clientInfo.name` cached for `session_id`, if any.
+    fn session_client_name(&self, session_id: &str) -> Option<String> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .and_then(|s| s.client_name.clone())
     }
 
     /// Put a verified session in the RAM cache. Sessions evicted to make room (the oldest
@@ -504,6 +547,7 @@ impl SessionTable {
                 agent_id: agent_id.to_string(),
                 repo_id: repo_id.to_string(),
                 notify,
+                client_name: None,
             },
         );
         t.session_order.push_back(session_id.to_string());
@@ -883,6 +927,10 @@ struct CallCtx<E> {
     claims: AgentClaims,
     repo_id: String,
     session_id: String,
+    /// Non-secret [`crate::session_token::session_tag`] of `session_id` (telemetry, `/v1/status`).
+    session_tag: String,
+    /// Sanitized `clientInfo.name` the session sent on `initialize`, when cached.
+    client_name: Option<String>,
     backend: Arc<dyn McpBackend>,
     table: Arc<SessionTable>,
     idempotency_key: Option<String>,
@@ -890,6 +938,21 @@ struct CallCtx<E> {
     single_request_bytes: Option<usize>,
     /// `tools/list` profile of this request (`?profile=`, else [`McpEnv::tool_profile`]).
     tool_profile: ToolProfile,
+}
+
+/// This request's verified session as [`McpEnv::record_mcp_session`] sees it.
+fn session_seen<'a, E: McpEnv>(
+    ctx: &'a CallCtx<E>,
+    tx_label: Option<&'a str>,
+) -> McpSessionSeen<'a> {
+    McpSessionSeen {
+        repo_id: &ctx.repo_id,
+        agent_id: &ctx.claims.agent_id,
+        session_tag: &ctx.session_tag,
+        client_name: ctx.client_name.as_deref(),
+        tx_label,
+        now_ms: ctx.env.now_ms(),
+    }
 }
 
 /// Result of dispatching one inbound JSON-RPC message.
@@ -997,6 +1060,10 @@ fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, respon
                 if let Some(tx_id) = result.get("tx_id").and_then(Value::as_u64) {
                     ctx.table
                         .record_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id, &ctx.session_id);
+                }
+                // `prepare_tool_call` forwards only a validated label.
+                if let Some(label) = args.get("display_sub_agent").and_then(Value::as_str) {
+                    ctx.env.record_mcp_session(&session_seen(ctx, Some(label)));
                 }
             }
             "commit" | "abort" => {
@@ -1340,8 +1407,9 @@ fn prepare_measured_call<E: McpEnv>(
 ) -> Result<PreparedCall, Dispatch> {
     let id = msg.get("id").cloned().unwrap_or(Value::Null);
     let params = &msg["params"];
-    let metric = ctx.env.telemetry().map(|_| {
-        MetricEvent::start(
+    let metric = ctx.env.telemetry().map(|_| MetricEvent {
+        client_name: ctx.client_name.clone(),
+        ..MetricEvent::start(
             ctx.env.now_ms(),
             &ctx.repo_id,
             &ctx.session_id,
@@ -1579,24 +1647,35 @@ async fn post_mcp<E: McpEnv>(
                 "`initialize` must not be part of a JSON-RPC batch",
             );
         }
-        table.create_session(&claims.agent_id, &repo_id, env.now_ms())
+        // Display only: commit authorship always stays the Bearer identity.
+        let client_name = messages
+            .first()
+            .and_then(|m| m.pointer("/params/clientInfo/name"))
+            .and_then(Value::as_str)
+            .and_then(crate::session_token::sanitize_client_name);
+        table.create_session(&claims.agent_id, &repo_id, env.now_ms(), client_name)
     } else {
         match require_session(&table, &headers, &claims, &repo_id) {
             Ok(sid) => sid,
             Err(resp) => return *resp,
         }
     };
+    let session_tag = crate::session_token::session_tag(&session_id);
+    let client_name = table.session_client_name(&session_id);
     let ctx = CallCtx {
         env,
         claims,
         repo_id,
         session_id,
+        session_tag,
+        client_name,
         backend,
         table,
         idempotency_key,
         single_request_bytes: (!batched).then_some(body.len()),
         tool_profile,
     };
+    ctx.env.record_mcp_session(&session_seen(&ctx, None));
     if !batched
         && let Some(single) = messages.first()
         && let Some(mode) = stream_mode(&headers, format, single)
@@ -1925,6 +2004,10 @@ impl McpEnv for AppState {
 
     fn telemetry(&self) -> Option<&TelemetryLogger> {
         self.telemetry.as_deref()
+    }
+
+    fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
+        self.status.record_session_client(seen);
     }
 
     fn record_tool(&self, tool: &str, response: Option<&Value>, elapsed_ms: u64) {
@@ -2483,6 +2566,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_instructions_carry_role_based_optimistic_coordination() {
+        let app = app();
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": PROTOCOL_VERSION, "capabilities": {} },
+        });
+        let reply = send(
+            &app,
+            request(Method::POST, Some("t-alice"), None, &[], Some(&body)),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        let init = reply.json();
+        let instr = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert!(instr.contains("you are agent `alice`"), "{instr}");
+        assert!(
+            instr.ends_with(sace_mcp::SACE_MCP_AGENT_INSTRUCTIONS),
+            "{instr}"
+        );
+        for phrase in [
+            "by role or goal on one shared SACE branch",
+            "do NOT partition work by file or folder",
+            "pre-audit",
+            "Start immediately",
+            "shared interfaces first",
+            "reuse existing symbols on HEAD",
+            "runtime shims",
+            "caller validation",
+            "rebase_tx",
+            "Do NOT create Git worktrees",
+        ] {
+            assert!(instr.contains(phrase), "{phrase}: {instr}");
+        }
+    }
+
+    #[tokio::test]
     async fn auth_failures_are_401_and_403_and_sessions_are_bound() {
         let app = app();
         let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
@@ -2885,7 +3004,7 @@ mod tests {
 
         // Repo and agent binding, straight on the table (wrong repo / wrong agent = foreign).
         let t1 = super::SessionTable::with_signer(signer.clone());
-        let sid = t1.create_session("alice", "repo-a", 0);
+        let sid = t1.create_session("alice", "repo-a", 0, None);
         let t2 = super::SessionTable::with_signer(signer.clone());
         assert_eq!(
             t2.check_session(&sid, "alice", "repo-b"),

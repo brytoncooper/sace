@@ -210,6 +210,9 @@ impl SessionCursor {
     ) -> Result<(), StoreError> {
         if !reads.is_empty() {
             let current = store.get_symbols_in_snapshot(snapshot, reads)?;
+            // The containers read here are watched for public `sibling_additions` (#184).
+            self.warnings
+                .track_read_containers(store, ref_name, snapshot, &current);
             let recorded = self.observations.entry(ref_name.into()).or_default();
             recorded.0.extend(
                 current
@@ -219,6 +222,47 @@ impl SessionCursor {
             );
         }
         Ok(())
+    }
+
+    /// Mark the symbols a successful `commit` `result` wrote as this session's own, so they
+    /// never come back to it as `sibling_additions` (#184).
+    pub(crate) fn note_commit(&mut self, store: &dyn ObjectStore, result: &Value) {
+        let Some(snapshot) = result.get("snapshot_id").and_then(Value::as_str) else {
+            return;
+        };
+        let written: BTreeSet<SymbolId> = result
+            .get("written_symbols")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.note_own_writes(store, snapshot, &written);
+    }
+
+    /// Mark `written` (this session's own commit at `snapshot_id`) as known, so those symbols
+    /// never come back to it as `sibling_additions`. Hosts that commit outside
+    /// [`crate::McpServer::handle`] (e.g. `sace-server`'s two-phase commit) call this directly.
+    pub fn note_own_writes(
+        &mut self,
+        store: &dyn ObjectStore,
+        snapshot_id: &str,
+        written: &BTreeSet<SymbolId>,
+    ) {
+        self.warnings.note_own_writes(store, snapshot_id, written);
+    }
+
+    /// Keep at most `MAX_SIBLING_ADDITIONS` on a reply that merged several per-step deliveries
+    /// (`stage_batch`, `apply_edits`); the rest are unreported and follow on a later call.
+    pub(crate) fn cap_sibling_additions(&mut self, delivery: &mut WarningDelivery) {
+        let cap = sace_engine::warnings::MAX_SIBLING_ADDITIONS;
+        if delivery.sibling_additions.len() > cap {
+            let overflow = delivery.sibling_additions.split_off(cap);
+            self.warnings.unreport_sibling_additions(&overflow);
+        }
     }
 
     pub fn read_set(&self, args: &ApplyEditArgs) -> ApplyReadSet {
@@ -240,7 +284,9 @@ impl SessionCursor {
         self.warnings.on_tool_call_store(store, snapshot, reads)
     }
 
+    /// Fold a detached read's observations (and the containers it read) into this session.
     pub fn merge_observations(&mut self, other: Self) {
+        self.warnings.merge_sibling_tracking(&other.warnings);
         for (ref_name, reads) in other.observations {
             self.observations
                 .entry(ref_name)
@@ -402,6 +448,8 @@ impl McpServer {
             crate::stage_batch::merge_warnings(&mut committed.warnings, report.warnings);
             committed.result["test"] = report.result;
         }
+        self.session_cursor(&req.session_id)
+            .cap_sibling_additions(&mut committed.warnings);
         if committed.ok {
             committed.result["op_count"] = staged.result["op_count"].clone();
             committed.result["advisory_diagnostics"] =
@@ -435,5 +483,298 @@ impl McpServer {
             }
         }
         failure
+    }
+}
+
+#[cfg(test)]
+mod sibling_additions_tests {
+    //! Issue #184: passive, container-scoped, signature-only `sibling_additions` ride the
+    //! stale-contract warning channel of every tool call, and cost nothing when empty.
+
+    use crate::{McpServer, ToolRequest, ToolResponse};
+    use sace_engine::warnings::SIBLING_ADDITIONS_NOTE;
+    use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
+    use sace_model::{
+        Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+        SymbolVersion,
+    };
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// Accept-everything adapter: warning delivery, not validation, is under test.
+    #[derive(Debug)]
+    struct OpenAdapter;
+
+    impl LanguageAdapter for OpenAdapter {
+        fn language(&self) -> &'static str {
+            "mock"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::StaticSound
+        }
+        fn compute_derived_writes(
+            &self,
+            _snapshot: &Snapshot,
+            _writes: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+            if old.contract_hash == new.contract_hash {
+                CompatClass::Identical
+            } else {
+                CompatClass::Compatible
+            }
+        }
+        fn impacted(&self, _snapshot: &Snapshot, _target: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validate_scoped(
+            &self,
+            _snapshot: &Snapshot,
+            _to_check: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            _snapshot: &Snapshot,
+            _container_id: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Err("projection not needed".into())
+        }
+    }
+
+    fn symbol(id: &str, container: &str, name: &str, order_rank: u64) -> SymbolVersion {
+        let mut sv = SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "mock".into(),
+            kind: "function".into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: container.into(),
+            parent_id: None,
+            visibility: "exported".into(),
+            body: format!("fn {name}() {{}}"),
+            doc: String::new(),
+            contract: Contract::new("mock", format!("fn {name}()")),
+            refs: BTreeSet::new(),
+            order_rank,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    }
+
+    fn container(id: &str, path: &str, members: &[&str]) -> Container {
+        let mut ctr = Container::new(id, "mock", "module", path, false);
+        ctr.members = members.iter().map(|m| (*m).to_string()).collect();
+        ctr.rehash();
+        ctr
+    }
+
+    /// `main` holds `ctr_demo` (`sym_a`, `sym_b`) and `ctr_other` (`sym_o`).
+    fn harness() -> (McpServer, MemoryStore) {
+        let snap = Snapshot::from_maps(
+            BTreeMap::from([
+                ("sym_a".into(), symbol("sym_a", "ctr_demo", "a", 0)),
+                ("sym_b".into(), symbol("sym_b", "ctr_demo", "b", 1)),
+                ("sym_o".into(), symbol("sym_o", "ctr_other", "o", 0)),
+            ]),
+            BTreeMap::from([
+                (
+                    "ctr_demo".into(),
+                    container("ctr_demo", "src/demo.mock", &["sym_a", "sym_b"]),
+                ),
+                (
+                    "ctr_other".into(),
+                    container("ctr_other", "src/other.mock", &["sym_o"]),
+                ),
+            ]),
+        );
+        let (store, _root) = MemoryStore::init_with_root(snap, "main");
+        (McpServer::new(2, 10), store)
+    }
+
+    fn call(
+        server: &mut McpServer,
+        store: &mut MemoryStore,
+        session: &str,
+        tool: &str,
+        params: Value,
+    ) -> ToolResponse {
+        let req = ToolRequest {
+            session_id: session.into(),
+            tool: tool.into(),
+            params,
+        };
+        let resp = server.handle(store, &OpenAdapter, &req);
+        assert!(resp.ok, "{tool}: {}", resp.result);
+        resp
+    }
+
+    /// `session` stages `ops` in its own tx on `ref_name`, then commits them.
+    fn land(
+        server: &mut McpServer,
+        store: &mut MemoryStore,
+        session: &str,
+        ref_name: &str,
+        ops: &Value,
+    ) {
+        let begin = call(
+            server,
+            store,
+            session,
+            "begin_tx",
+            json!({ "ref": ref_name }),
+        );
+        let tx = begin.result["tx_id"].as_u64().expect("tx_id");
+        call(
+            server,
+            store,
+            session,
+            "stage_batch",
+            json!({ "tx_id": tx, "ops": ops }),
+        );
+        call(server, store, session, "commit", json!({ "tx_id": tx }));
+    }
+
+    /// A `create_symbol` op whose body holds a marker that must never reach the reply.
+    fn create(container: &str, id: &str, name: &str, visibility: &str) -> Value {
+        json!({
+            "op": "create_symbol",
+            "container_id": container,
+            "symbol_id": id,
+            "display_name": name,
+            "kind": "function",
+            "visibility": visibility,
+            "contract_surface": format!("fn {name}()"),
+            "body": format!("fn {name}() {{ let body_marker = 1; }}"),
+        })
+    }
+
+    /// Session `me` reads the outline of `ctr_demo`.
+    fn read_demo(server: &mut McpServer, store: &mut MemoryStore) {
+        let params = json!({ "container_id": "ctr_demo" });
+        call(server, store, "me", "read_container", params);
+    }
+
+    fn sibling_ids(resp: &ToolResponse) -> Vec<&str> {
+        resp.warnings
+            .sibling_additions
+            .iter()
+            .map(|addition| addition.symbol_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn clean_replies_carry_no_sibling_additions() {
+        let (mut server, mut store) = harness();
+        read_demo(&mut server, &mut store);
+        let again = call(
+            &mut server,
+            &mut store,
+            "me",
+            "read_symbol",
+            json!({ "symbol_id": "sym_a" }),
+        );
+        assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+        let wire = serde_json::to_value(&again).expect("json");
+        assert!(wire.get("warnings").is_none(), "zero extra tokens: {wire}");
+    }
+
+    #[test]
+    fn a_teammate_public_addition_piggybacks_once_signature_only() {
+        let (mut server, mut store) = harness();
+        read_demo(&mut server, &mut store);
+        let ops = json!([
+            create("ctr_demo", "sym_new", "fresh", "exported"),
+            create("ctr_demo", "sym_hidden", "hidden", "private"),
+            create("ctr_other", "sym_far", "far", "exported"),
+        ]);
+        land(&mut server, &mut store, "mate", "main", &ops);
+
+        let told = call(&mut server, &mut store, "me", "head", json!({}));
+        assert_eq!(sibling_ids(&told), vec!["sym_new"], "{:?}", told.warnings);
+        let addition = &told.warnings.sibling_additions[0];
+        assert_eq!(addition.signature, "fn fresh()");
+        assert_eq!(addition.path, "src/demo.mock");
+        assert_eq!(addition.container_id, "ctr_demo");
+        assert_eq!(told.warnings.note.as_deref(), Some(SIBLING_ADDITIONS_NOTE));
+        let wire = serde_json::to_value(&told).expect("json");
+        let entry = &wire["warnings"]["sibling_additions"][0];
+        assert_eq!(entry["symbol_id"], json!("sym_new"), "{wire}");
+        assert!(entry.get("body").is_none(), "{wire}");
+        assert!(!wire.to_string().contains("body_marker"), "{wire}");
+
+        let quiet = call(&mut server, &mut store, "me", "head", json!({}));
+        assert!(
+            quiet.warnings.is_empty(),
+            "delivered once: {:?}",
+            quiet.warnings
+        );
+        assert!(quiet.warnings.note.is_none());
+    }
+
+    #[test]
+    fn the_session_s_own_commits_are_not_reported_back() {
+        let (mut server, mut store) = harness();
+        read_demo(&mut server, &mut store);
+        let begin = call(&mut server, &mut store, "me", "begin_tx", json!({}));
+        let tx = begin.result["tx_id"].as_u64().expect("tx_id");
+        let ops = json!([create("ctr_demo", "sym_mine", "mine", "exported")]);
+        let batch = json!({ "tx_id": tx, "ops": ops });
+        call(&mut server, &mut store, "me", "stage_batch", batch);
+        // The commit reply itself is the first call to see the new HEAD.
+        let params = json!({ "tx_id": tx });
+        let commit = call(&mut server, &mut store, "me", "commit", params);
+        assert!(
+            commit.warnings.sibling_additions.is_empty(),
+            "{:?}",
+            commit.warnings
+        );
+        let next = call(&mut server, &mut store, "me", "head", json!({}));
+        assert!(
+            next.warnings.sibling_additions.is_empty(),
+            "{:?}",
+            next.warnings
+        );
+    }
+
+    #[test]
+    fn tx_scoped_reads_watch_the_branch_the_tx_targets() {
+        let (mut server, mut store) = harness();
+        let branch = json!({ "name": "feat", "from_ref": "main" });
+        call(&mut server, &mut store, "me", "create_branch", branch);
+        let params = json!({ "ref": "feat" });
+        let begin = call(&mut server, &mut store, "me", "begin_tx", params);
+        let tx = begin.result["tx_id"].as_u64().expect("tx_id");
+        let read = json!({ "symbol_id": "sym_a", "tx_id": tx });
+        call(&mut server, &mut store, "me", "read_symbol", read);
+
+        // Landing on `main` leaves `feat` untouched: nothing to report.
+        let ops = json!([create("ctr_demo", "sym_main_only", "main_only", "exported")]);
+        land(&mut server, &mut store, "mate", "main", &ops);
+        let read = json!({ "symbol_id": "sym_b", "tx_id": tx });
+        let quiet = call(&mut server, &mut store, "me", "read_symbol", read);
+        assert!(
+            quiet.warnings.sibling_additions.is_empty(),
+            "{:?}",
+            quiet.warnings
+        );
+
+        // A teammate landing on `feat` is reported on the next tx-scoped call.
+        let ops = json!([create("ctr_demo", "sym_feat", "on_feat", "exported")]);
+        land(&mut server, &mut store, "mate", "feat", &ops);
+        let read = json!({ "symbol_id": "sym_b", "tx_id": tx });
+        let told = call(&mut server, &mut store, "me", "read_symbol", read);
+        assert_eq!(sibling_ids(&told), vec!["sym_feat"], "{:?}", told.warnings);
     }
 }
