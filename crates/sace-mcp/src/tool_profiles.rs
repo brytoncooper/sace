@@ -58,26 +58,29 @@ pub const GRAPH_PROFILE_TOOLS: &[&str] = &[
 /// Which tools `tools/list` advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ToolProfile {
-    /// Every tool.
+    /// Every standalone tool.
     Full,
     /// [`CORE_PROFILE_TOOLS`] only (the default).
     #[default]
     Core,
     /// [`GRAPH_PROFILE_TOOLS`] only (graph-native coding).
     Graph,
+    /// The Symbol Graph Protocol pipeline only.
+    Sgp,
 }
 
 impl ToolProfile {
     /// Every profile, in declaration order.
-    pub const ALL: [Self; 3] = [Self::Full, Self::Core, Self::Graph];
+    pub const ALL: [Self; 4] = [Self::Full, Self::Core, Self::Graph, Self::Sgp];
 
-    /// Stable lowercase name (`full`, `core`, `graph`), the inverse of [`FromStr`].
+    /// Stable lowercase name (`full`, `core`, `graph`, `sgp`), the inverse of [`FromStr`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Core => "core",
             Self::Graph => "graph",
+            Self::Sgp => "sgp",
         }
     }
 
@@ -88,6 +91,7 @@ impl ToolProfile {
             Self::Full => None,
             Self::Core => Some(CORE_PROFILE_TOOLS),
             Self::Graph => Some(GRAPH_PROFILE_TOOLS),
+            Self::Sgp => Some(&["sgp"]),
         }
     }
 
@@ -103,7 +107,7 @@ impl ToolProfile {
     ///
     /// # Errors
     ///
-    /// [`ParseToolProfileError`] when the chosen value is not `full`, `core` or `graph`
+    /// [`ParseToolProfileError`] when the chosen value is not `full`, `core`, `graph` or `sgp`
     /// (fail loudly rather than silently advertising a different tool set).
     pub fn resolve(
         explicit: Option<&str>,
@@ -131,7 +135,7 @@ impl fmt::Display for ParseToolProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown tool profile `{}` (expected one of: full, core, graph)",
+            "unknown tool profile `{}` (expected one of: full, core, graph, sgp)",
             self.0
         )
     }
@@ -173,6 +177,9 @@ impl crate::McpServer {
     /// [`Self::tool_schemas`] narrowed to `profile` (the identity for [`ToolProfile::Full`]).
     #[must_use]
     pub fn tool_schemas_for(profile: ToolProfile) -> Value {
+        if profile == ToolProfile::Sgp {
+            return serde_json::json!([crate::sgp_tool_schema()]);
+        }
         match Self::tool_schemas() {
             Value::Array(tools) => Value::Array(filter_tools(tools, profile)),
             other => other,
@@ -339,6 +346,7 @@ mod tests {
             ToolProfile::Full => 28_300,
             ToolProfile::Core => 13_000,
             ToolProfile::Graph => 7_700,
+            ToolProfile::Sgp => 2_000,
         }
     }
 

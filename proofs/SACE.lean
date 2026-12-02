@@ -29,3 +29,4 @@ import SACE.GroupCommitBisect
 import SACE.RebaseTxRankShift
 import SACE.AdapterResidency
 import SACE.PolicyGate
+import SACE.SgpPipeline

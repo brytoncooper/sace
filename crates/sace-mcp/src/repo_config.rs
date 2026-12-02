@@ -249,51 +249,7 @@ impl RepoConfig {
     }
 
     fn from_root(root: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssue>) -> Self {
-        let mut config = Self::default();
-        let mut top = Fields::new(String::new(), root);
-        if let Some(repo) = top.table("repo", issues) {
-            let mut f = Fields::new("repo".into(), repo);
-            if f.take("eol").is_some() {
-                issues.push(ConfigIssue::new(
-                    "repo.eol",
-                    "a line-ending policy is not supported yet (tracked in #61); remove the key",
-                ));
-            }
-            config.repo.exclude = f.globs("exclude", issues);
-            f.finish(&["exclude"], issues);
-        }
-        if let Some(list) = top.take("adapters") {
-            config.adapters = adapter_sections(list, issues);
-        }
-        if let Some(tests) = top.table("tests", issues) {
-            for (name, suite) in tests {
-                let key = format!("tests.{name}");
-                check_suite_name(&key, &name, issues);
-                let Value::Table(suite) = suite else {
-                    issues.push(ConfigIssue::new(&key, "must be a table"));
-                    continue;
-                };
-                config
-                    .tests
-                    .insert(name, test_suite(Fields::new(key, suite), issues));
-            }
-        }
-        if let Some(sandbox) = top.table("sandbox", issues) {
-            let mut f = Fields::new("sandbox".into(), sandbox);
-            config.sandbox.reuse = f.paths("reuse", issues);
-            f.finish(&["reuse"], issues);
-        }
-        if let Some(bridges) = top.table("bridges", issues) {
-            config.git = bridges_section(bridges, issues);
-        }
-        if let Some(value) = top.take("policy") {
-            config.policy = policy_parser::parse_policy(value, issues);
-        }
-        top.finish(
-            &["repo", "adapters", "tests", "sandbox", "bridges", "policy"],
-            issues,
-        );
-        config
+        parse_repo_config(root, issues).repo
     }
 
     /// Paths this config names that `paths` (every container path of a snapshot) does not hold:
@@ -1302,5 +1258,158 @@ mod policy_tools {
             }
             Ok(())
         }
+    }
+}
+
+/// One committed codegen entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CodegenSpec {
+    pub command: String,
+    pub args: Vec<String>,
+    pub allowed_output_paths: Vec<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Validated repository settings and their allowlisted generators.
+#[derive(Debug, Default)]
+pub struct ParsedRepoConfig {
+    pub repo: RepoConfig,
+    pub codegen: BTreeMap<String, CodegenSpec>,
+}
+
+impl ParsedRepoConfig {
+    /// Parse and validate all repository settings, retaining the codegen entries.
+    pub fn parse(text: &str) -> Result<Self, Vec<ConfigIssue>> {
+        let root = parse_root(text)?;
+        let mut issues = Vec::new();
+        let config = parse_repo_config(root, &mut issues);
+        if issues.is_empty() {
+            Ok(config)
+        } else {
+            Err(issues)
+        }
+    }
+}
+
+fn codegen_spec(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> CodegenSpec {
+    let command = f.string("command", issues).unwrap_or_default();
+    let program = command.strip_prefix("./").unwrap_or(&command);
+    if program.trim().is_empty()
+        || program.trim() != program
+        || normalize_rel_path(program).is_err()
+    {
+        issues.push(ConfigIssue::new(
+            f.key("command"),
+            "must name a non-empty executable on PATH or a safe repo-relative path",
+        ));
+    }
+    let args = f
+        .take("args")
+        .map_or_else(Vec::new, |v| strings(&f.key("args"), v, issues));
+    for (i, arg) in args.iter().enumerate() {
+        let problem = if arg.contains('\0') {
+            Some("argument contains a NUL")
+        } else {
+            secret_value(arg)
+        };
+        if let Some(problem) = problem {
+            issues.push(ConfigIssue::new(format!("{}[{i}]", f.key("args")), problem));
+        }
+    }
+    let allowed_output_paths = f.globs("allowed_output_paths", issues);
+    if allowed_output_paths.is_empty()
+        || allowed_output_paths.iter().any(|glob| {
+            let glob = glob.trim();
+            let glob = glob.strip_prefix("./").unwrap_or(glob);
+            normalize_rel_path(glob).is_err()
+                || !glob.bytes().any(|b| !matches!(b, b'/' | b'*' | b'?'))
+        })
+    {
+        issues.push(ConfigIssue::new(
+            f.key("allowed_output_paths"),
+            "must contain non-empty repo-relative patterns scoped to particular output paths",
+        ));
+    }
+    let timeout_ms = f
+        .string("timeout_ms", issues)
+        .and_then(|millis| millis.parse::<u64>().ok())
+        .map(|millis| millis.clamp(1_000, 300_000));
+    f.finish(
+        &["command", "args", "allowed_output_paths", "timeout_ms"],
+        issues,
+    );
+    CodegenSpec {
+        command,
+        args,
+        allowed_output_paths,
+        timeout_ms,
+    }
+}
+
+fn parse_repo_config(
+    root: BTreeMap<String, Value>,
+    issues: &mut Vec<ConfigIssue>,
+) -> ParsedRepoConfig {
+    let mut config = RepoConfig::default();
+    let mut generators = BTreeMap::new();
+    let mut top = Fields::new(String::new(), root);
+    if let Some(repo) = top.table("repo", issues) {
+        let mut f = Fields::new("repo".into(), repo);
+        if f.take("eol").is_some() {
+            issues.push(ConfigIssue::new(
+                "repo.eol",
+                "a line-ending policy is not supported yet (tracked in #61); remove the key",
+            ));
+        }
+        config.repo.exclude = f.globs("exclude", issues);
+        f.finish(&["exclude"], issues);
+    }
+    if let Some(list) = top.take("adapters") {
+        config.adapters = adapter_sections(list, issues);
+    }
+    if let Some(tests) = top.table("tests", issues) {
+        for (name, suite) in tests {
+            let key = format!("tests.{name}");
+            check_suite_name(&key, &name, issues);
+            let Value::Table(suite) = suite else {
+                issues.push(ConfigIssue::new(&key, "must be a table"));
+                continue;
+            };
+            config
+                .tests
+                .insert(name, test_suite(Fields::new(key, suite), issues));
+        }
+    }
+    if let Some(codegen) = top.table("codegen", issues) {
+        for (name, generator) in codegen {
+            let key = format!("codegen.{name}");
+            check_suite_name(&key, &name, issues);
+            let Value::Table(generator) = generator else {
+                issues.push(ConfigIssue::new(&key, "must be a table"));
+                continue;
+            };
+            generators.insert(name, codegen_spec(Fields::new(key, generator), issues));
+        }
+    }
+    if let Some(sandbox) = top.table("sandbox", issues) {
+        let mut f = Fields::new("sandbox".into(), sandbox);
+        config.sandbox.reuse = f.paths("reuse", issues);
+        f.finish(&["reuse"], issues);
+    }
+    if let Some(bridges) = top.table("bridges", issues) {
+        config.git = bridges_section(bridges, issues);
+    }
+    if let Some(value) = top.take("policy") {
+        config.policy = policy_parser::parse_policy(value, issues);
+    }
+    top.finish(
+        &[
+            "repo", "adapters", "tests", "codegen", "sandbox", "bridges", "policy",
+        ],
+        issues,
+    );
+    ParsedRepoConfig {
+        repo: config,
+        codegen: generators,
     }
 }

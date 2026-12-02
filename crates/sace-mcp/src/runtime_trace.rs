@@ -389,6 +389,9 @@ impl McpServer {
     ) -> Result<TracedRun, String> {
         /// Longest `observed_by` provenance string kept.
         const MAX_OBSERVED_BY: usize = 200;
+        if params.get("commands").is_some() {
+            return Err("`run_tests`: `commands` cannot record runtime edges".into());
+        }
         if params.get("tx_id").is_some_and(|t| !t.is_null()) {
             return Err("`record_runtime_edges` needs a committed `ref` (no `tx_id`): runtime edges are attached to committed symbols".into());
         }

@@ -254,10 +254,21 @@ fn is_cargo_run(args: &Value) -> bool {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str);
-    std::iter::once(command).chain(words).any(|arg| {
-        arg.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
-            .any(is_cargo_program)
-    })
+    let compound_words = args
+        .get("commands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str);
+    std::iter::once(command)
+        .chain(words)
+        .chain(compound_words)
+        .any(|arg| {
+            arg.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
+                .any(is_cargo_program)
+        })
 }
 
 /// The durable lease backing one open MCP transaction.
@@ -5143,6 +5154,7 @@ mod test_slot_tests {
             run("/bin/sh", &["-c", "(cargo build)|tail"]),
             run("env", &["RUSTFLAGS=-Dwarnings", "cargo", "test"]),
             run("sh", &["-c", "X=$(cargo metadata)"]),
+            json!({ "commands": [["pytest"], ["cargo", "test"]] }),
         ] {
             assert!(is_cargo_run(&cargo), "{cargo}");
         }

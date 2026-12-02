@@ -28,7 +28,9 @@
 #        ./check.sh server_scheduler_lanes Model 27: 3-lane scheduler & weighted MemoryBudget admission control (bounded RAM, exclusive slots, zero fast-lane HOL, clean idle) (#101)
 #        ./check.sh group_commit_bisect Model 28: pre-commit bisecting group commit (soundness, zero reverts, MVCC serializability, bad-peer isolation) (#102)
 #        ./check.sh rebase_tx_rank_shift Model 29: rebase_tx mid-container rank-shift & body conflict safety (#63)
+#        ./check.sh adapter_residency Model 30: lazy adapter residency and single-flight repository open (#173)
 #        ./check.sh policy_gate Model 31: repository policy at commit and after rebase (#202)
+#        ./check.sh sgp_pipeline Model 32: SGP pipeline isolation, cleanup, and bounded rebase (#201)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
@@ -898,6 +900,16 @@ check_policy_gate() {
   echo
 }
 
+check_sgp_pipeline() {
+  local f=sgp_pipeline.qnt
+  echo "#### Model 32: SGP pipeline isolation, cleanup, and bounded rebase ($f)"
+  tlc $f "real: all four SGP invariants (exhaustive)" sgp_real "allInvariants" ok
+  tlc $f "bug: skip implicit error abort -> leaked tx" sgp_bug_leak_on_error "NoLeakedImplicitTx" violation
+  tlc $f "reachable: conflict on a staged symbol" sgp_real "not(obsConflict)" violation
+  tlc $f "reachable: retry budget exhausted after peer commits" sgp_real "not(obsRetryExhausted)" violation
+  echo
+}
+
 case "$which" in
   traces)    check_traces; failed=$? ;;
   gc)        check_gc ;;
@@ -931,8 +943,9 @@ case "$which" in
   rebase_tx_rank_shift) check_rebase_tx_rank_shift ;;
   adapter_residency) check_adapter_residency ;;
   policy_gate) check_policy_gate ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, merge, commit, warnings, traces or all)"; exit 2 ;;
+  sgp_pipeline) check_sgp_pipeline ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
