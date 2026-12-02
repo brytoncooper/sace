@@ -183,6 +183,26 @@ impl StatusRuntime {
             .and_then(|seen| seen.machine().map(str::to_owned))
     }
 
+    /// Clients that called `repo_id` within [`LIVE_AGENT_WINDOW_MS`] of `now_ms`, most recent
+    /// first (`git-sync:*` excluded).
+    fn live_clients(&self, repo_id: &str, now_ms: u64) -> Vec<String> {
+        let mut live: Vec<(u64, String)> = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|seen| {
+                seen.repo_id == repo_id
+                    && !seen.agent_id.is_empty()
+                    && !is_git_sync_agent(&seen.agent_id)
+                    && now_ms.saturating_sub(seen.last_seen_ms) <= LIVE_AGENT_WINDOW_MS
+            })
+            .map(|seen| (seen.last_seen_ms, seen.agent_id.clone()))
+            .collect();
+        live.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        live.into_iter().map(|(_, agent)| agent).collect()
+    }
+
     /// Remembered callers of repos `allowed` lets the viewer see, most recent first.
     fn recent_clients<F>(&self, allowed: F) -> Vec<ClientSeen>
     where
@@ -484,7 +504,7 @@ fn graph_status(
     let mut seen_agents = BTreeSet::new();
     let recent_agents: Vec<String> = recent_commits
         .iter()
-        .filter(|commit| !commit.agent_id.is_empty())
+        .filter(|commit| !commit.agent_id.is_empty() && !is_git_sync_agent(&commit.agent_id))
         .filter(|commit| seen_agents.insert(commit.agent_id.clone()))
         .map(|commit| commit.agent_id.clone())
         .collect();
@@ -990,7 +1010,8 @@ fn repo_status(
     let recent_agents = graph
         .as_ref()
         .map_or(&[][..], |value| value.recent_agents.as_slice());
-    let active_agents = merge_active_agents(&lease_agents, recent_agents);
+    let live_clients = state.status.live_clients(&entry.repo_id, now_ms);
+    let active_agents = merge_active_agents(&lease_agents, &live_clients);
     let agent_hosts: BTreeMap<&str, String> = active_agents
         .iter()
         .filter_map(|agent| {
@@ -1015,17 +1036,37 @@ fn repo_status(
         "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
         "merges_count": graph.as_ref().map_or(0, |value| value.merges_count),
         "active_agents": active_agents,
+        "recent_agents": recent_agents,
         "lease_agents": lease_agents,
         "agent_hosts": agent_hosts,
     })
 }
 
-fn merge_active_agents(lease_agents: &[String], recent_agents: &[String]) -> Vec<String> {
+/// How recently an MCP client must have called a repo to count as an active agent.
+const LIVE_AGENT_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+/// `git-sync:<sha>` commits are Git imports, never an agent at work.
+fn is_git_sync_agent(agent: &str) -> bool {
+    agent.starts_with("git-sync:")
+}
+
+/// Agents working right now: open-lease holders plus MCP clients seen within
+/// [`LIVE_AGENT_WINDOW_MS`]. Historical committers and `git-sync:*` imports never count.
+fn merge_active_agents(lease_agents: &[String], live_clients: &[String]) -> Vec<String> {
+    let countable = |agent: &str| !agent.is_empty() && !is_git_sync_agent(agent);
     let mut seen = BTreeSet::new();
     let mut active = Vec::new();
-    for agent in lease_agents.iter().chain(recent_agents.iter()) {
-        if !agent.is_empty() && seen.insert(agent.as_str()) {
+    for agent in lease_agents {
+        if countable(agent) && seen.insert(agent.as_str()) {
             active.push(agent.clone());
+        }
+    }
+    for client in live_clients {
+        // A lease labelled `client/sub` already represents this identity.
+        let prefix = format!("{client}/");
+        let covered = lease_agents.iter().any(|agent| agent.starts_with(&prefix));
+        if countable(client) && !covered && seen.insert(client.as_str()) {
+            active.push(client.clone());
         }
     }
     active
@@ -1291,8 +1332,9 @@ async fn favicon() -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        FAVICON_SVG, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches, collect_recent_commits,
-        is_loopback_bind, merge_active_agents, summarize_telemetry, sync_state,
+        FAVICON_SVG, LIVE_AGENT_WINDOW_MS, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches,
+        collect_recent_commits, is_loopback_bind, merge_active_agents, summarize_telemetry,
+        sync_state,
     };
     use crate::telemetry::MetricEvent;
     use crate::ui_v3::{csp_header, rendered_html, script_body};
@@ -1847,14 +1889,50 @@ mod tests {
         assert!(!recent[3].is_merge);
 
         let merged_agents = merge_active_agents(
-            &["codex".to_owned()],
+            &["codex".to_owned(), "git-sync:abc".to_owned()],
             &[
                 "antigravity".to_owned(),
                 "codex".to_owned(),
-                "claude".to_owned(),
+                "git-sync:def".to_owned(),
             ],
         );
-        assert_eq!(merged_agents, vec!["codex", "antigravity", "claude"]);
+        assert_eq!(merged_agents, vec!["codex", "antigravity"]);
+    }
+
+    #[test]
+    fn active_agents_are_only_open_leases_and_recently_seen_clients() {
+        let now_ms = 10 * LIVE_AGENT_WINDOW_MS;
+        let runtime = StatusRuntime::new();
+        // Live within the window (the boundary itself still counts).
+        runtime.record_client("codex", "alpha", None, None, now_ms - 1_000);
+        runtime.record_client("claude", "alpha", None, None, now_ms - LIVE_AGENT_WINDOW_MS);
+        // Stale: one millisecond past the window.
+        runtime.record_client(
+            "gemini",
+            "alpha",
+            None,
+            None,
+            now_ms - LIVE_AGENT_WINDOW_MS - 1,
+        );
+        // Git imports and other repos never count.
+        runtime.record_client("git-sync:abc123", "alpha", None, None, now_ms);
+        runtime.record_client("spy", "beta", None, None, now_ms);
+        // The `shared` token is already represented by its `shared/sol-01` lease.
+        runtime.record_client("shared", "alpha", None, None, now_ms - 2_000);
+        let live = runtime.live_clients("alpha", now_ms);
+        assert_eq!(live, ["codex", "shared", "claude"]);
+
+        let leases = ["shared/sol-01".to_owned(), "git-sync:abc123".to_owned()];
+        assert_eq!(
+            merge_active_agents(&leases, &live),
+            ["shared/sol-01", "codex", "claude"]
+        );
+
+        // An idle server: old committers and git-sync imports are history, not activity.
+        let idle = StatusRuntime::new();
+        idle.record_client("codex", "alpha", None, None, 0);
+        assert!(idle.live_clients("alpha", now_ms).is_empty());
+        assert!(merge_active_agents(&[], &idle.live_clients("alpha", now_ms)).is_empty());
     }
 
     #[test]

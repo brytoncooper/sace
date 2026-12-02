@@ -17,6 +17,7 @@ pub(crate) const JS: &str = r#"
   const MAX_SIDE_LANES = 6;
   const PILL_H = 14;
   const RECENT_MS = 24 * 60 * 60 * 1000;
+  const FOLLOW_SLACK_PX = 24;
   const SOURCES = [["combined", "Combined"], ["sace", "SACE only"], ["git", "Git log"]];
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   const pending = new Map();
@@ -26,6 +27,11 @@ pub(crate) const JS: &str = r#"
   let showMerged = true;
   let historyVersion = 0;
   let anchorRight = false;
+  // followLatest keeps the viewport pinned to the newest (rightmost) commits until the user scrolls away.
+  let followLatest = true;
+  // Scroll events before this timestamp come from our own scrolls and must not pause following.
+  let programmaticScrollUntil = 0;
+  let pinFrame = 0;
   let currentRepo;
   let currentLayout;
   let currentSignature;
@@ -924,6 +930,66 @@ pub(crate) const JS: &str = r#"
     }));
   }
 
+  function maxScrollLeft(body) {
+    return Math.max(0, body.scrollWidth - body.clientWidth);
+  }
+
+  function distanceFromRight(body) {
+    return Math.max(0, maxScrollLeft(body) - body.scrollLeft);
+  }
+
+  function guardProgrammaticScroll(durationMs) {
+    programmaticScrollUntil = Math.max(programmaticScrollUntil, performance.now() + durationMs);
+  }
+
+  function pinToLatest(smooth = false) {
+    const body = byId("graph-scroll-body");
+    if (!body) return;
+    followLatest = true;
+    const target = maxScrollLeft(body);
+    if (smooth && !motion.matches && Math.abs(target - body.scrollLeft) > 1) {
+      guardProgrammaticScroll(1000);
+      body.scrollTo({ left: target, behavior: "smooth" });
+    } else {
+      guardProgrammaticScroll(150);
+      body.scrollLeft = target;
+    }
+    syncScroll();
+  }
+
+  // Re-pin after the browser finishes layout so the first paint lands on the newest commits.
+  function schedulePinToLatest() {
+    if (pinFrame) return;
+    pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      if (followLatest) pinToLatest();
+    });
+  }
+
+  function onBodyScroll() {
+    const body = byId("graph-scroll-body");
+    if (distanceFromRight(body) <= FOLLOW_SLACK_PX) followLatest = true;
+    else if (performance.now() >= programmaticScrollUntil) followLatest = false;
+    syncScroll();
+  }
+
+  function onBodyScrollEnd() {
+    programmaticScrollUntil = 0;
+    onBodyScroll();
+  }
+
+  // Direct user input (wheel, drag, keys, minimap) always wins over a programmatic scroll in flight.
+  function noteUserScrollIntent() {
+    programmaticScrollUntil = 0;
+  }
+
+  function applyUserScroll() {
+    const body = byId("graph-scroll-body");
+    noteUserScrollIntent();
+    followLatest = distanceFromRight(body) <= FOLLOW_SLACK_PX;
+    syncScroll();
+  }
+
   function syncScroll() {
     const body = byId("graph-scroll-body");
     const rail = byId("graph-rail-lanes");
@@ -934,10 +1000,11 @@ pub(crate) const JS: &str = r#"
       strip.style.width = body.clientWidth + "px";
       strip.scrollLeft = body.scrollLeft;
     }
-    byId("graph-viewport").dataset.scrolledX = String(body.scrollLeft > 8);
-    const remaining = body.scrollWidth - body.clientWidth - body.scrollLeft;
+    const viewport = byId("graph-viewport");
+    viewport.dataset.scrolledX = String(body.scrollLeft > 8);
+    viewport.dataset.atLatest = String(followLatest);
     const jump = byId("graph-jump-latest");
-    jump.hidden = remaining < 48;
+    jump.hidden = followLatest || distanceFromRight(body) <= FOLLOW_SLACK_PX;
     const left = body.scrollWidth ? Math.round(100 * body.scrollLeft / body.scrollWidth) : 0;
     const right = body.scrollWidth ? Math.min(100, Math.round(100 * (body.scrollLeft + body.clientWidth) / body.scrollWidth)) : 100;
     const badge = byId("graph-scroll-badge");
@@ -960,6 +1027,7 @@ pub(crate) const JS: &str = r#"
   function setSource(name) {
     if (source === name || !SOURCES.some(([key]) => key === name)) return;
     source = name;
+    followLatest = true;
     if (currentRepo) ensureHistory(currentRepo);
     rerender();
   }
@@ -1169,10 +1237,12 @@ pub(crate) const JS: &str = r#"
     buildFooterPager();
     watchFeed();
     const body = byId("graph-scroll-body");
-    body.addEventListener("scroll", syncScroll, { passive: true });
-    byId("graph-jump-latest").addEventListener("click", () => {
-      body.scrollTo({ left: body.scrollWidth, behavior: motion.matches ? "instant" : "smooth" });
-    });
+    body.addEventListener("scroll", onBodyScroll, { passive: true });
+    body.addEventListener("scrollend", onBodyScrollEnd, { passive: true });
+    for (const type of ["wheel", "pointerdown", "touchstart", "keydown"]) {
+      body.addEventListener(type, noteUserScrollIntent, { passive: true });
+    }
+    byId("graph-jump-latest").addEventListener("click", () => pinToLatest(true));
     for (const name of ["active", "all"]) {
       byId("graph-mode-" + name).addEventListener("click", () => {
         if (mode === name) return;
@@ -1188,7 +1258,7 @@ pub(crate) const JS: &str = r#"
         if (!bounds.width) return;
         const fraction = (event.clientX - bounds.left) / bounds.width;
         body.scrollLeft = fraction * body.scrollWidth - body.clientWidth / 2;
-        syncScroll();
+        applyUserScroll();
       };
       track.addEventListener("pointerdown", event => {
         if (event.button !== 0) return;
@@ -1205,6 +1275,7 @@ pub(crate) const JS: &str = r#"
         if (!Object.hasOwn(offsets, event.key)) return;
         event.preventDefault();
         body.scrollLeft = offsets[event.key];
+        applyUserScroll();
       });
       track.tabIndex = 0;
       track.setAttribute("aria-label", "Scrub commit history");
@@ -1218,9 +1289,9 @@ pub(crate) const JS: &str = r#"
     wireControls();
     wrapFeed();
     const sameRepo = currentRepo && currentRepo.repo_id === repo.repo_id;
-    const atLatest = !sameRepo || body.scrollWidth - body.clientWidth - body.scrollLeft < 48;
+    if (!sameRepo) followLatest = true;
     const rightGap = body.scrollWidth - body.scrollLeft;
-    const keepRight = anchorRight && sameRepo && !atLatest;
+    const keepRight = anchorRight && sameRepo && !followLatest;
     anchorRight = false;
     currentRepo = repo;
     ensureHistory(repo);
@@ -1248,9 +1319,16 @@ pub(crate) const JS: &str = r#"
     const empty = byId("dag-empty");
     if (empty) empty.hidden = Boolean(layout.nodes.length);
     drawGraph();
-    if (keepRight) body.scrollLeft = body.scrollWidth - rightGap;
-    else if (atLatest) body.scrollLeft = body.scrollWidth;
     if (!sameRepo) body.scrollTop = 0;
+    if (followLatest) {
+      pinToLatest();
+      schedulePinToLatest();
+      return;
+    }
+    if (keepRight) {
+      guardProgrammaticScroll(150);
+      body.scrollLeft = body.scrollWidth - rightGap;
+    }
     syncScroll();
   }
 
@@ -1286,7 +1364,10 @@ pub(crate) const JS: &str = r#"
     events.add(event.commit_id);
     if (events.size > 128) events.delete(events.values().next().value);
     // The poll provides the authoritative parent list, including every parent of a merge.
-    if (currentLayout && repoId === currentRepo?.repo_id) playVisibleEvents();
+    if (currentLayout && repoId === currentRepo?.repo_id) {
+      playVisibleEvents();
+      if (followLatest) schedulePinToLatest();
+    }
   }
 
   api.renderGraph = renderGraph;

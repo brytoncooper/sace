@@ -484,8 +484,8 @@ pub(crate) const CSS: &str = r#"
 }
 .tools-summary {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
   padding: 0 12px 10px;
 }
 .tools-stat {
@@ -499,9 +499,9 @@ pub(crate) const CSS: &str = r#"
 }
 .tools-stat-label {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
   color: var(--sace-fg-muted);
   font-size: var(--sace-text-xs);
   font-weight: 700;
@@ -641,7 +641,6 @@ pub(crate) const CSS: &str = r#"
   .bento-bottom { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 720px) {
-  .tools-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .agent-row { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(44px, .7fr)); }
   .agent-row > :nth-child(n + 5) { display: none; }
 }
@@ -659,6 +658,14 @@ mod tests {
     #[test]
     fn stylesheet_uses_tokens_and_covers_both_pages() {
         assert!(!CSS.contains('#'));
+        assert!(
+            CSS.contains(".tools-summary {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));"),
+            "MCP tool-call stats stay a 2x2 grid so labels never ellipsize"
+        );
+        let (_, label_rule) = CSS.split_once(".tools-stat-label {").unwrap_or_default();
+        let (label_rule, _) = label_rule.split_once('}').unwrap_or_default();
+        assert!(label_rule.contains("white-space: normal;"));
+        assert!(!label_rule.contains("ellipsis"));
         for selector in [
             ".feed-card",
             ".feed-list",

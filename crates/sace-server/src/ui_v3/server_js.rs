@@ -441,8 +441,9 @@ pub(crate) const JS: &str = r#"
     return (WINDOW_LABELS[selected] ?? "Window") + " · " + format.format(since) + "–" + format.format(until);
   }
 
-  function stat(label, value) {
+  function stat(label, value, hint) {
     const node = element("div", "tools-stat");
+    if (hint) node.title = hint;
     node.append(element("span", "tools-stat-label", label), element("strong", "tools-stat-value mono", value));
     return node;
   }
@@ -457,8 +458,10 @@ pub(crate) const JS: &str = r#"
       : sessions > 0 ? tokens / sessions : null;
     const whole = value => Number.isFinite(value) ? number.format(value) : "—";
     find("tools-summary")?.replaceChildren(
-      stat("Sessions", whole(sessions)),
-      stat("Agents", whole(telemetry.agent_count)),
+      stat("Sessions", whole(sessions), "Distinct agent runs (segmented by 15m idle gaps)"),
+      stat("Identities", whole(telemetry.agent_count),
+        "Distinct token identities / machines seen in this window; multiple agents sharing a token "
+        + "count as one identity — see Sessions for agent runs"),
       stat("Avg calls / session", Number.isFinite(avgCalls) ? avgCalls.toFixed(1) : "—"),
       stat("Avg tokens / session", compactNumber(avgTokens))
     );
@@ -503,7 +506,7 @@ pub(crate) const JS: &str = r#"
     const sorted = [...(Array.isArray(agents) ? agents : [])]
       .sort((left, right) => (right.calls ?? 0) - (left.calls ?? 0));
     const head = element("div", "agent-row agent-head");
-    for (const label of ["Agent", "Calls", "Sessions", "Avg / session", "Est. tokens", "p50", "Last seen"]) {
+    for (const label of ["Identity", "Calls", "Sessions", "Avg / session", "Est. tokens", "p50", "Last seen"]) {
       head.append(element("span", "", label));
     }
     const rows = sorted.map(agent => {
@@ -530,7 +533,7 @@ pub(crate) const JS: &str = r#"
       );
       return row;
     });
-    setRows("agents-list", rows.length ? [head, ...rows] : [], "No agent activity in this window.");
+    setRows("agents-list", rows.length ? [head, ...rows] : [], "No identity activity in this window.");
   }
 
   function applyToolsView() {
@@ -595,6 +598,9 @@ pub(crate) const JS: &str = r#"
   }
 
   window.__saceV3.renderServer = renderServer;
+  // Telemetry groups by token identity, not by individual agent run.
+  setText("tools-view-agent", "By identity");
+  find("tools-view-agent")?.setAttribute("title", "Calls grouped by token identity / machine");
   find("repo-add")?.addEventListener("click", () => window.__saceV3.openAddDialog());
   for (const view of ["tool", "agent"]) {
     const button = find("tools-view-" + view);
@@ -662,8 +668,15 @@ mod tests {
             "buckets",
             "agents-list",
             "tools-view-",
+            "stat(\"Identities\"",
+            "Distinct agent runs (segmented by 15m idle gaps)",
+            "By identity",
         ] {
             assert!(JS.contains(hook), "missing Server page hook: {hook}");
         }
+        assert!(
+            !JS.contains("stat(\"Agents\""),
+            "token identities must not be labelled as agents"
+        );
     }
 }
