@@ -108,9 +108,10 @@ pub(crate) const CSS: &str = r#"
   isolation: isolate;
   flex: 1;
   min-height: 0;
+  --graph-rail-width: 232px;
   overflow: hidden;
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: var(--graph-rail-width) minmax(0, 1fr);
   grid-template-rows: 28px 64px minmax(0, 1fr);
   background: var(--sace-graph-bg, var(--sace-bg-inset));
 }
@@ -260,17 +261,18 @@ pub(crate) const CSS: &str = r#"
   white-space: nowrap;
 }
 
+/* The seam starts exactly at the pinned rail's outer edge so it never covers rail text. */
 .graph-seam {
   position: absolute;
-  left: 208px;
+  left: var(--graph-rail-width);
   top: 0;
   bottom: 0;
   z-index: 2;
-  width: 18px;
+  width: 10px;
   pointer-events: none;
   opacity: 0;
   transition: opacity 150ms ease;
-  background: linear-gradient(to right, color-mix(in srgb, var(--sace-brand-slate) 28%, transparent), transparent);
+  background: linear-gradient(to right, color-mix(in srgb, var(--sace-slate-950) 12%, transparent), transparent);
 }
 
 [data-scrolled-x="true"] .graph-seam {

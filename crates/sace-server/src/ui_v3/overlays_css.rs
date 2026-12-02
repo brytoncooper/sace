@@ -3,7 +3,7 @@ pub(crate) const CSS: &str = r#"
 .commit-drawer-wrap {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 60;
 }
 .commit-backdrop,
 .branches-backdrop {
@@ -16,9 +16,9 @@ dialog:not([open]) { display: none !important; }
 .commit-drawer,
 .branches-drawer {
   position: fixed;
-  top: var(--topbar-height);
+  top: 0;
   right: 0;
-  height: calc(100dvh - var(--topbar-height));
+  height: 100dvh;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -28,7 +28,7 @@ dialog:not([open]) { display: none !important; }
   box-shadow: -12px 0 32px color-mix(in srgb, var(--sace-slate-950) 18%, transparent);
 }
 .commit-drawer {
-  width: min(1240px, calc(100vw - 72px));
+  width: min(1360px, calc(100vw - 48px));
 }
 
 /* Category palette: every tinted element reads its hue from --cat */
@@ -177,7 +177,7 @@ dialog:not([open]) { display: none !important; }
 }
 .drawer-body {
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: clamp(320px, 28vw, 400px) minmax(0, 1fr);
   flex: 1;
   min-height: 0;
 }
@@ -192,27 +192,26 @@ dialog:not([open]) { display: none !important; }
 }
 .outline-filters {
   flex: none;
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--sace-border-subtle);
 }
-.outline-filters button {
-  min-width: 0;
+.outline-filters button,
+.outline-filters button.filter-chip {
+  flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 4px 2px;
+  padding: 4px 8px;
   font-size: var(--sace-text-xs);
   white-space: nowrap;
   text-align: center;
 }
 .outline-filters .chip-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .outline-filters .chip-count {
   flex: none;
@@ -232,7 +231,9 @@ dialog:not([open]) { display: none !important; }
   overflow-y: auto;
 }
 .outline-group + .outline-group {
-  margin-top: var(--sace-space-1);
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--sace-border-subtle);
 }
 .outline-section-label,
 .sym-impact-label {
@@ -249,17 +250,37 @@ dialog:not([open]) { display: none !important; }
   color: color-mix(in srgb, var(--cat) 75%, var(--sace-fg-primary));
 }
 .outline-file-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  padding: var(--sace-space-1) var(--sace-space-2);
   color: var(--sace-fg-primary);
   font-family: var(--sace-font-mono);
   letter-spacing: 0;
   text-transform: none;
 }
+.outline-file-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.outline-file-name {
+  color: var(--sace-fg-primary);
+  font: 700 var(--sace-text-sm)/1.35 var(--sace-font-mono);
+  overflow-wrap: anywhere;
+}
 .outline-file-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--sace-fg-muted);
-  font-weight: 400;
+  font: 400 11px/1.4 var(--sace-font-mono);
+}
+.outline-item.outline-file-item {
+  align-items: flex-start;
+  padding-block: 6px;
+}
+.outline-file-item .outline-dot {
+  margin-top: 6px;
 }
 .outline-item {
   width: 100%;
@@ -1035,7 +1056,7 @@ dialog:not([open]) { display: none !important; }
   background: var(--sace-accent-primary-surface);
 }
 .branches-drawer {
-  z-index: 41;
+  z-index: 61;
   width: min(560px, 100vw);
   max-height: none;
   margin: 0;
@@ -1214,7 +1235,7 @@ dialog:not([open]) { display: none !important; }
   display: none;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 820px) {
   .commit-drawer {
     width: 100vw;
   }
@@ -1223,10 +1244,13 @@ dialog:not([open]) { display: none !important; }
     grid-template-rows: auto minmax(0, 1fr);
   }
   .outline-rail {
-    max-height: min(28dvh, 220px);
+    max-height: min(32dvh, 260px);
     border-right: 0;
     border-bottom: 1px solid var(--sace-border-subtle);
   }
+}
+
+@media (max-width: 760px) {
   .diff-stage {
     padding: var(--sace-space-3);
   }

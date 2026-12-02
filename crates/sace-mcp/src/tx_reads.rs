@@ -513,11 +513,18 @@ impl McpServer {
         };
         let mut response = self.handle(store, adapter, &request);
         // A fresh cursor records exactly the call's returned reads (nothing was stale yet).
-        let observed = self.sessions.remove(DETACHED_READ_SESSION);
+        let mut observed = self.sessions.remove(DETACHED_READ_SESSION);
         let reads = observed
             .as_ref()
             .map(|cursor| cursor.warnings.recorded().keys().cloned().collect())
             .unwrap_or_default();
+        if let Some(cursor) = observed.as_mut() {
+            // The reply's warnings are dropped below: the session cursor this scratch one is
+            // merged into delivers its `sibling_additions` instead (#184).
+            cursor
+                .warnings
+                .unreport_sibling_additions(&response.warnings.sibling_additions);
+        }
         response.warnings = sace_engine::WarningDelivery::default();
         (response, reads, observed)
     }

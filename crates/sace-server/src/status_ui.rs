@@ -46,13 +46,27 @@ const MAX_TELEMETRY_AGENTS: usize = 16;
 const TELEMETRY_BUCKETS: u64 = 16;
 
 /// Distinct `(agent, repo)` callers remembered for `recent_clients` (oldest evicted first).
-const MAX_RECENT_CLIENTS: usize = 64;
+const MAX_RECENT_CLIENTS: usize = 256;
 
 /// The machine one agent last called a repo from (`X-Sace-Host` and / or the TCP peer).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ClientSeen {
+    /// Bearer-token identity (unchanged meaning: several MCP sessions of one token share it).
     agent_id: String,
     repo_id: String,
+    /// Display label of this running agent: `agent_id` for plain REST calls; for a verified MCP
+    /// session `agent_id/<begin_tx label>` (as its lease is labelled), else
+    /// `agent_id/<client name> · <tag6>` or `agent_id/<tag6>`.
+    label: String,
+    /// Non-secret 12-hex session tag (MCP sessions only; never the signed `Mcp-Session-Id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    /// Sanitized MCP `clientInfo.name` of the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_name: Option<String>,
+    /// Validated `begin_tx` `agent_id` label the session named itself with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx_label: Option<String>,
     /// Sanitized `X-Sace-Host` the client declared (display only).
     host: Option<String>,
     /// Peer address (`localhost` for loopback).
@@ -66,6 +80,81 @@ impl ClientSeen {
     fn machine(&self) -> Option<&str> {
         self.host.as_deref().or(self.ip.as_deref())
     }
+
+    /// First six hex characters of the session tag (empty for plain calls).
+    fn short_tag(&self) -> &str {
+        self.session_id
+            .as_deref()
+            .map_or("", |tag| tag.get(..6).unwrap_or(tag))
+    }
+
+    /// Recompute `label` (equal to `lease_display_agent` output for a named tx).
+    fn relabel(&mut self) {
+        if self.session_id.is_none() {
+            self.label.clone_from(&self.agent_id);
+            return;
+        }
+        let short = self.short_tag();
+        self.label = match (self.tx_label.as_deref(), self.client_name.as_deref()) {
+            (Some(label), _) => format!("{}/{label}", self.agent_id),
+            (None, Some(client)) => format!("{}/{client} · {short}", self.agent_id),
+            (None, None) => format!("{}/{short}", self.agent_id),
+        };
+    }
+}
+
+/// `(identity, repo_id, session tag)`; the tag is empty for plain (non-session) calls.
+type ClientKey = (String, String, String);
+
+/// The entry for `key`, created (evicting the stalest beyond [`MAX_RECENT_CLIENTS`]) when new.
+fn client_entry(
+    clients: &mut BTreeMap<ClientKey, ClientSeen>,
+    key: ClientKey,
+    now_ms: u64,
+) -> &mut ClientSeen {
+    if !clients.contains_key(&key) && clients.len() >= MAX_RECENT_CLIENTS {
+        let oldest = clients
+            .iter()
+            .min_by_key(|(_, seen)| seen.last_seen_ms)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            clients.remove(&oldest);
+        }
+    }
+    clients
+        .entry(key)
+        .or_insert_with_key(|(identity, repo_id, _)| ClientSeen {
+            agent_id: identity.clone(),
+            repo_id: repo_id.clone(),
+            label: identity.clone(),
+            session_id: None,
+            client_name: None,
+            tx_label: None,
+            host: None,
+            ip: None,
+            last_seen_ms: now_ms,
+            calls: 0,
+        })
+}
+
+/// Suffix ` · <tag6>` onto session labels that several sessions of one repo share (subagents
+/// naming their `begin_tx` alike stay distinct agents).
+fn disambiguate_labels(clients: &mut [ClientSeen]) {
+    let mut counts = BTreeMap::<(String, String), usize>::new();
+    for seen in clients.iter() {
+        let count = counts
+            .entry((seen.repo_id.clone(), seen.label.clone()))
+            .or_default();
+        *count = count.saturating_add(1);
+    }
+    for seen in clients.iter_mut() {
+        let shared = counts
+            .get(&(seen.repo_id.clone(), seen.label.clone()))
+            .is_some_and(|count| *count > 1);
+        if shared && seen.session_id.is_some() {
+            seen.label = format!("{} · {}", seen.label, seen.short_tag());
+        }
+    }
 }
 
 /// Shared across router clones. Keep only the latest graph summary for each registered repo.
@@ -76,7 +165,7 @@ pub(crate) struct StatusRuntime {
     branch_stats: crate::branch_stats::BranchStatsCache,
     last_pulls: Mutex<BTreeMap<String, u64>>,
     telemetry: Mutex<Option<TelemetryCache>>,
-    clients: Mutex<BTreeMap<(String, String), ClientSeen>>,
+    clients: Mutex<BTreeMap<ClientKey, ClientSeen>>,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -146,24 +235,8 @@ impl StatusRuntime {
         now_ms: u64,
     ) {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (agent_id.to_owned(), repo_id.to_owned());
-        if !clients.contains_key(&key) && clients.len() >= MAX_RECENT_CLIENTS {
-            let oldest = clients
-                .iter()
-                .min_by_key(|(_, seen)| seen.last_seen_ms)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                clients.remove(&oldest);
-            }
-        }
-        let seen = clients.entry(key).or_insert_with(|| ClientSeen {
-            agent_id: agent_id.to_owned(),
-            repo_id: repo_id.to_owned(),
-            host: None,
-            ip: None,
-            last_seen_ms: now_ms,
-            calls: 0,
-        });
+        let key = (agent_id.to_owned(), repo_id.to_owned(), String::new());
+        let seen = client_entry(&mut clients, key, now_ms);
         if host.is_some() {
             seen.host = host;
         }
@@ -174,13 +247,92 @@ impl StatusRuntime {
         seen.calls = seen.calls.saturating_add(1);
     }
 
-    /// The machine `agent_id` last called `repo_id` from, if known.
+    /// Remember one VERIFIED MCP session as its own live agent, so several subagents sharing
+    /// one Bearer token count separately. Its machine is copied from the identity's plain entry,
+    /// which the request middleware refreshed for this very request.
+    pub(crate) fn record_session_client(&self, seen: &crate::mcp_http::McpSessionSeen<'_>) {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let base = (
+            seen.agent_id.to_owned(),
+            seen.repo_id.to_owned(),
+            String::new(),
+        );
+        let machine = clients
+            .get(&base)
+            .map(|plain| (plain.host.clone(), plain.ip.clone()));
+        let key = (
+            seen.agent_id.to_owned(),
+            seen.repo_id.to_owned(),
+            seen.session_tag.to_owned(),
+        );
+        let entry = client_entry(&mut clients, key, seen.now_ms);
+        entry.session_id = Some(seen.session_tag.to_owned());
+        if let Some((host, ip)) = machine {
+            if host.is_some() {
+                entry.host = host;
+            }
+            if ip.is_some() {
+                entry.ip = ip;
+            }
+        }
+        if let Some(name) = seen.client_name {
+            entry.client_name = Some(name.to_owned());
+        }
+        match seen.tx_label {
+            Some(label) => entry.tx_label = Some(label.to_owned()),
+            None => entry.calls = entry.calls.saturating_add(1),
+        }
+        entry.last_seen_ms = entry.last_seen_ms.max(seen.now_ms);
+        entry.relabel();
+    }
+
+    /// The machine `agent_id` (a Bearer identity or a session display label) last called
+    /// `repo_id` from, if known.
     pub(crate) fn client_machine(&self, agent_id: &str, repo_id: &str) -> Option<String> {
         self.clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(agent_id.to_owned(), repo_id.to_owned()))
-            .and_then(|seen| seen.machine().map(str::to_owned))
+            .values()
+            .filter(|seen| {
+                seen.repo_id == repo_id && (seen.agent_id == agent_id || seen.label == agent_id)
+            })
+            .filter_map(|seen| seen.machine().map(|machine| (seen.last_seen_ms, machine)))
+            .max_by_key(|(last_seen_ms, _)| *last_seen_ms)
+            .map(|(_, machine)| machine.to_owned())
+    }
+
+    /// Clients that called `repo_id` within [`LIVE_AGENT_WINDOW_MS`] of `now_ms`, most recent
+    /// first (`git-sync:*` excluded).
+    ///
+    /// Every live MCP session is its own agent; an identity's plain (non-session) entry only
+    /// counts while none of its sessions is live (its MCP traffic is already those sessions).
+    fn live_clients(&self, repo_id: &str, now_ms: u64) -> Vec<String> {
+        let mut live: Vec<ClientSeen> = self
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|seen| {
+                seen.repo_id == repo_id
+                    && !seen.agent_id.is_empty()
+                    && !is_git_sync_agent(&seen.agent_id)
+                    && now_ms.saturating_sub(seen.last_seen_ms) <= LIVE_AGENT_WINDOW_MS
+            })
+            .cloned()
+            .collect();
+        let with_sessions: BTreeSet<String> = live
+            .iter()
+            .filter(|seen| seen.session_id.is_some())
+            .map(|seen| seen.agent_id.clone())
+            .collect();
+        live.retain(|seen| seen.session_id.is_some() || !with_sessions.contains(&seen.agent_id));
+        disambiguate_labels(&mut live);
+        live.sort_by(|a, b| {
+            b.last_seen_ms
+                .cmp(&a.last_seen_ms)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        live.into_iter().map(|seen| seen.label).collect()
     }
 
     /// Remembered callers of repos `allowed` lets the viewer see, most recent first.
@@ -188,14 +340,31 @@ impl StatusRuntime {
     where
         F: Fn(&str) -> bool,
     {
-        let mut clients: Vec<ClientSeen> = self
-            .clients
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let guard = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        // Latest activity of each `(identity, repo)`'s MCP sessions.
+        let mut session_seen = BTreeMap::<(&str, &str), u64>::new();
+        for seen in guard.values().filter(|seen| seen.session_id.is_some()) {
+            let last = session_seen
+                .entry((seen.agent_id.as_str(), seen.repo_id.as_str()))
+                .or_default();
+            *last = (*last).max(seen.last_seen_ms);
+        }
+        // A plain entry whose traffic its sessions already explain is folded into them.
+        let explained = |seen: &ClientSeen| {
+            seen.session_id.is_none()
+                && session_seen
+                    .get(&(seen.agent_id.as_str(), seen.repo_id.as_str()))
+                    .is_some_and(|last| {
+                        last.saturating_add(LIVE_AGENT_WINDOW_MS) >= seen.last_seen_ms
+                    })
+        };
+        let mut clients: Vec<ClientSeen> = guard
             .values()
-            .filter(|seen| allowed(&seen.repo_id))
+            .filter(|seen| allowed(&seen.repo_id) && !explained(seen))
             .cloned()
             .collect();
+        drop(guard);
+        disambiguate_labels(&mut clients);
         clients.sort_by(|a, b| {
             b.last_seen_ms
                 .cmp(&a.last_seen_ms)
@@ -263,7 +432,7 @@ impl StatusRuntime {
         self.clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(_, repo), _| registered(repo));
+            .retain(|(_, repo, _), _| registered(repo));
     }
 
     fn repo_graph(
@@ -402,7 +571,11 @@ struct TelemetryStatus {
     all_time_calls: usize,
     /// Working sessions: per-agent session (or repo) streams split on a 15-minute idle gap.
     session_count: usize,
+    /// Distinct running agent instances: one per `(token, MCP session tag)`, or per token for
+    /// legacy events without a session id (8 subagents sharing one token count as 8).
     agent_count: usize,
+    /// Distinct Bearer-token identities (`agent_id`) behind those instances.
+    identity_count: usize,
     avg_calls_per_session: f64,
     avg_tokens_per_session: usize,
     agents: Vec<TelemetryAgentStatus>,
@@ -484,7 +657,7 @@ fn graph_status(
     let mut seen_agents = BTreeSet::new();
     let recent_agents: Vec<String> = recent_commits
         .iter()
-        .filter(|commit| !commit.agent_id.is_empty())
+        .filter(|commit| !commit.agent_id.is_empty() && !is_git_sync_agent(&commit.agent_id))
         .filter(|commit| seen_agents.insert(commit.agent_id.clone()))
         .map(|commit| commit.agent_id.clone())
         .collect();
@@ -780,7 +953,7 @@ fn record_telemetry_activity(
     status.session_count = sessions
         .values()
         .fold(0_usize, |total, count| total.saturating_add(*count));
-    status.agent_count = sessions.len();
+    (status.agent_count, status.identity_count) = telemetry_instance_counts(events);
     status.avg_calls_per_session = telemetry::ratio(status.calls, status.session_count);
     status.avg_tokens_per_session = status
         .estimated_tokens
@@ -789,6 +962,29 @@ fn record_telemetry_activity(
     status.agents = telemetry_agents(events, &sessions);
     let range = range.or(status.since_ms.zip(status.until_ms));
     (status.bucket_ms, status.buckets) = telemetry_buckets(events, range);
+}
+
+/// The 12-hex session tag of a telemetry `session_id`. Older logs hold the full SHA-256 hex of
+/// the same token, whose prefix IS the tag, so a session spanning the upgrade counts once.
+fn telemetry_session_key(session_id: &str) -> &str {
+    session_id
+        .get(..crate::session_token::SESSION_TAG_LEN)
+        .unwrap_or(session_id)
+}
+
+/// `(agent instances, token identities)`. An instance is a distinct `(agent_id, session tag)`;
+/// legacy events without a session id fall back to one instance per `agent_id`.
+fn telemetry_instance_counts(events: &[MetricEvent]) -> (usize, usize) {
+    let mut instances = BTreeSet::<(&str, &str)>::new();
+    let mut identities = BTreeSet::<&str>::new();
+    for event in events {
+        identities.insert(event.agent_id.as_str());
+        instances.insert((
+            event.agent_id.as_str(),
+            telemetry_session_key(&event.session_id),
+        ));
+    }
+    (instances.len(), identities.len())
 }
 
 /// Working sessions per agent. Each `(agent, session id)` stream, or `(agent, repo)` for
@@ -800,7 +996,7 @@ fn telemetry_sessions(events: &[MetricEvent]) -> BTreeMap<&str, usize> {
     for event in events {
         let has_session = !event.session_id.is_empty();
         let scope = if has_session {
-            event.session_id.as_str()
+            telemetry_session_key(&event.session_id)
         } else {
             event.repo.as_str()
         };
@@ -990,14 +1186,20 @@ fn repo_status(
     let recent_agents = graph
         .as_ref()
         .map_or(&[][..], |value| value.recent_agents.as_slice());
-    let active_agents = merge_active_agents(&lease_agents, recent_agents);
+    let live_clients = state.status.live_clients(&entry.repo_id, now_ms);
+    let active_agents = merge_active_agents(&lease_agents, &live_clients);
+    // Keyed by display label AND by bare Bearer identity (commit `agent_id`s are identities).
     let agent_hosts: BTreeMap<&str, String> = active_agents
         .iter()
+        .flat_map(|agent| {
+            let identity = agent.split_once('/').map_or(agent.as_str(), |(id, _)| id);
+            [agent.as_str(), identity]
+        })
         .filter_map(|agent| {
             state
                 .status
                 .client_machine(agent, &entry.repo_id)
-                .map(|machine| (agent.as_str(), machine))
+                .map(|machine| (agent, machine))
         })
         .collect();
     json!({
@@ -1015,20 +1217,98 @@ fn repo_status(
         "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
         "merges_count": graph.as_ref().map_or(0, |value| value.merges_count),
         "active_agents": active_agents,
+        "recent_agents": recent_agents,
         "lease_agents": lease_agents,
         "agent_hosts": agent_hosts,
     })
 }
 
-fn merge_active_agents(lease_agents: &[String], recent_agents: &[String]) -> Vec<String> {
+/// How recently an MCP client must have called a repo to count as an active agent.
+const LIVE_AGENT_WINDOW_MS: u64 = 5 * 60 * 1000;
+
+/// `git-sync:<sha>` commits are Git imports, never an agent at work.
+fn is_git_sync_agent(agent: &str) -> bool {
+    agent.starts_with("git-sync:")
+}
+
+/// Agents working right now: open-lease holders plus MCP clients seen within
+/// [`LIVE_AGENT_WINDOW_MS`]. Historical committers and `git-sync:*` imports never count.
+fn merge_active_agents(lease_agents: &[String], live_clients: &[String]) -> Vec<String> {
+    let countable = |agent: &str| !agent.is_empty() && !is_git_sync_agent(agent);
     let mut seen = BTreeSet::new();
     let mut active = Vec::new();
-    for agent in lease_agents.iter().chain(recent_agents.iter()) {
-        if !agent.is_empty() && seen.insert(agent.as_str()) {
+    for agent in lease_agents {
+        // An unnamed lease `X` is held by one of `X`'s live MCP sessions (`X/...`), and a named
+        // lease `X/n` shared by several sessions by `X/n · <tag>`: each session is listed
+        // below as its own agent, so counting the lease too would double-count it.
+        let session_prefix = format!("{agent}/");
+        let shared_prefix = format!("{agent} · ");
+        let held_by_live_session = live_clients.iter().any(|client| {
+            client.starts_with(&shared_prefix)
+                || (!agent.contains('/') && client.starts_with(&session_prefix))
+        });
+        if countable(agent) && !held_by_live_session && seen.insert(agent.as_str()) {
             active.push(agent.clone());
         }
     }
+    for client in live_clients {
+        // A lease labelled `client/sub` already represents this identity.
+        let prefix = format!("{client}/");
+        let covered = lease_agents.iter().any(|agent| agent.starts_with(&prefix));
+        if countable(client) && !covered && seen.insert(client.as_str()) {
+            active.push(client.clone());
+        }
+    }
     active
+}
+
+/// One caller machine with the agents (MCP sessions, or plain identities) live on it.
+#[derive(Debug, Default, Serialize)]
+struct MachineStatus {
+    /// Declared `X-Sace-Host`, else the peer address, else `unknown`.
+    machine: String,
+    ips: BTreeSet<String>,
+    /// Display labels of the agents seen within [`LIVE_AGENT_WINDOW_MS`].
+    agents: BTreeSet<String>,
+    /// `agents.len()`: distinct live sessions, not one per Bearer token.
+    agent_count: usize,
+    calls: u64,
+    last_seen_ms: u64,
+}
+
+/// Group `clients` (already viewer-scoped) by machine, most recently active first.
+fn connected_machines(clients: &[ClientSeen], now_ms: u64) -> Vec<MachineStatus> {
+    let mut machines = BTreeMap::<&str, MachineStatus>::new();
+    for seen in clients {
+        let name = seen.machine().unwrap_or("unknown");
+        let machine = machines.entry(name).or_insert_with(|| MachineStatus {
+            machine: name.to_owned(),
+            ..MachineStatus::default()
+        });
+        if let Some(ip) = &seen.ip {
+            machine.ips.insert(ip.clone());
+        }
+        if !is_git_sync_agent(&seen.agent_id)
+            && now_ms.saturating_sub(seen.last_seen_ms) <= LIVE_AGENT_WINDOW_MS
+        {
+            machine.agents.insert(seen.label.clone());
+        }
+        machine.calls = machine.calls.saturating_add(seen.calls);
+        machine.last_seen_ms = machine.last_seen_ms.max(seen.last_seen_ms);
+    }
+    let mut machines: Vec<MachineStatus> = machines
+        .into_values()
+        .map(|mut machine| {
+            machine.agent_count = machine.agents.len();
+            machine
+        })
+        .collect();
+    machines.sort_by(|a, b| {
+        b.last_seen_ms
+            .cmp(&a.last_seen_ms)
+            .then_with(|| a.machine.cmp(&b.machine))
+    });
+    machines
 }
 
 fn adapter_status(
@@ -1149,6 +1429,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         .map(|entry| repo_status(state, entry, adapters.remove(&entry.repo_id), now_ms))
         .collect();
     let recent_clients = state.status.recent_clients(allowed);
+    let connected_machines = connected_machines(&recent_clients, now_ms);
     let leases: u64 = repos
         .iter()
         .filter_map(|repo| repo["active_leases"].as_u64())
@@ -1205,6 +1486,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         },
         "telemetry": telemetry,
         "recent_clients": recent_clients,
+        "connected_machines": connected_machines,
         "repos": repos,
     })
 }
@@ -1291,8 +1573,9 @@ async fn favicon() -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        FAVICON_SVG, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches, collect_recent_commits,
-        is_loopback_bind, merge_active_agents, summarize_telemetry, sync_state,
+        FAVICON_SVG, LIVE_AGENT_WINDOW_MS, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches,
+        collect_recent_commits, is_loopback_bind, merge_active_agents, summarize_telemetry,
+        sync_state,
     };
     use crate::telemetry::MetricEvent;
     use crate::ui_v3::{csp_header, rendered_html, script_body};
@@ -1341,6 +1624,7 @@ mod tests {
             repo: repo.to_owned(),
             session_id: "sess-1".to_owned(),
             agent_id: "antigravity".to_owned(),
+            client_name: None,
             tool: tool.to_owned(),
             ok,
             duration_ms,
@@ -1607,6 +1891,63 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_counts_agent_instances_per_session_under_one_token() {
+        let now_ms = 10 * 3_600_000;
+        let mut events = Vec::new();
+        for (index, session) in (0_u64..).zip([
+            "a1b2c3d4e5f6",
+            "0123456789ab",
+            "ffeeddccbbaa",
+            "5a5a5a5a5a5a",
+        ]) {
+            for call in 0..3_u64 {
+                events.push(MetricEvent {
+                    agent_id: "mac-t3".to_owned(),
+                    session_id: session.to_owned(),
+                    client_name: Some("claude-code".to_owned()),
+                    ..metric(
+                        now_ms - 60_000 + call + index,
+                        "r",
+                        "read_symbols",
+                        true,
+                        1,
+                        10,
+                        false,
+                    )
+                });
+            }
+        }
+        let status = summarize_telemetry(&events, now_ms, Some("1h"), &|_| true);
+        assert_eq!(status.agent_count, 4, "four subagents on one token");
+        assert_eq!(status.identity_count, 1);
+        assert_eq!(status.session_count, 4);
+        assert_eq!(
+            status.agents.len(),
+            1,
+            "per-agent rollup stays per identity"
+        );
+
+        // Legacy lines (no session id) still count: one instance per identity.
+        let legacy: Vec<MetricEvent> = ["codex", "codex", "gemini"]
+            .into_iter()
+            .map(|agent| MetricEvent {
+                agent_id: agent.to_owned(),
+                session_id: String::new(),
+                ..metric(now_ms - 1_000, "r", "head", true, 1, 10, false)
+            })
+            .collect();
+        let status = summarize_telemetry(&legacy, now_ms, None, &|_| true);
+        assert_eq!((status.agent_count, status.identity_count), (2, 2));
+        let mut mixed = events;
+        mixed.extend(legacy);
+        let status = summarize_telemetry(&mixed, now_ms, None, &|_| true);
+        assert_eq!((status.agent_count, status.identity_count), (6, 3));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["agent_count"], 6);
+        assert_eq!(json["identity_count"], 3);
+    }
+
+    #[test]
     fn telemetry_windows_segment_sessions_and_bucket_activity() {
         let minute = 60_000;
         let day = 86_400_000;
@@ -1708,7 +2049,10 @@ mod tests {
 
         let all = summarize_telemetry(&events, now_ms, Some("all"), &allowed);
         assert_eq!(all.window, "all");
-        assert_eq!((all.calls, all.session_count, all.agent_count), (7, 5, 3));
+        // claude's `s0` and `s1` are two agent instances of one identity.
+        assert_eq!((all.calls, all.session_count, all.agent_count), (7, 5, 4));
+        assert_eq!(all.identity_count, 3);
+        assert_eq!(hour.identity_count, 2);
         assert_eq!(all.agents[0].agent, "claude");
         assert_eq!(all.agents[0].sessions, 3, "s0 plus two s1 bursts");
         // `all` buckets span the first through the last matching call.
@@ -1847,14 +2191,50 @@ mod tests {
         assert!(!recent[3].is_merge);
 
         let merged_agents = merge_active_agents(
-            &["codex".to_owned()],
+            &["codex".to_owned(), "git-sync:abc".to_owned()],
             &[
                 "antigravity".to_owned(),
                 "codex".to_owned(),
-                "claude".to_owned(),
+                "git-sync:def".to_owned(),
             ],
         );
-        assert_eq!(merged_agents, vec!["codex", "antigravity", "claude"]);
+        assert_eq!(merged_agents, vec!["codex", "antigravity"]);
+    }
+
+    #[test]
+    fn active_agents_are_only_open_leases_and_recently_seen_clients() {
+        let now_ms = 10 * LIVE_AGENT_WINDOW_MS;
+        let runtime = StatusRuntime::new();
+        // Live within the window (the boundary itself still counts).
+        runtime.record_client("codex", "alpha", None, None, now_ms - 1_000);
+        runtime.record_client("claude", "alpha", None, None, now_ms - LIVE_AGENT_WINDOW_MS);
+        // Stale: one millisecond past the window.
+        runtime.record_client(
+            "gemini",
+            "alpha",
+            None,
+            None,
+            now_ms - LIVE_AGENT_WINDOW_MS - 1,
+        );
+        // Git imports and other repos never count.
+        runtime.record_client("git-sync:abc123", "alpha", None, None, now_ms);
+        runtime.record_client("spy", "beta", None, None, now_ms);
+        // The `shared` token is already represented by its `shared/sol-01` lease.
+        runtime.record_client("shared", "alpha", None, None, now_ms - 2_000);
+        let live = runtime.live_clients("alpha", now_ms);
+        assert_eq!(live, ["codex", "shared", "claude"]);
+
+        let leases = ["shared/sol-01".to_owned(), "git-sync:abc123".to_owned()];
+        assert_eq!(
+            merge_active_agents(&leases, &live),
+            ["shared/sol-01", "codex", "claude"]
+        );
+
+        // An idle server: old committers and git-sync imports are history, not activity.
+        let idle = StatusRuntime::new();
+        idle.record_client("codex", "alpha", None, None, 0);
+        assert!(idle.live_clients("alpha", now_ms).is_empty());
+        assert!(merge_active_agents(&[], &idle.live_clients("alpha", now_ms)).is_empty());
     }
 
     #[test]
@@ -1891,6 +2271,288 @@ mod tests {
             recent.len(),
             super::MAX_RECENT_COMMITS + 1,
             "the anchor is idempotent"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_agent_tests {
+    use super::{
+        LIVE_AGENT_WINDOW_MS, StatusRuntime, connected_machines, merge_active_agents,
+        summarize_telemetry,
+    };
+    use crate::auth::{AgentClaims, Role};
+    use crate::mcp_http::{McpBackend, McpEnv, McpSessionSeen, SESSION_HEADER, router};
+    use crate::session_token::session_tag;
+    use crate::telemetry::MetricEvent;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tower::ServiceExt;
+
+    const REPO: &str = "demo";
+    const TOKEN: &str = "t-mac";
+    const IDENTITY: &str = "mac-t3";
+
+    /// Answers every request with a successful, `begin_tx`-shaped tool response.
+    struct StubBackend;
+
+    impl McpBackend for StubBackend {
+        fn handle_jsonrpc(&self, _session_key: &str, msg: &Value) -> Option<Value> {
+            let id = msg.get("id")?.clone();
+            let body = json!({ "ok": true, "result": { "tx_id": 41 } });
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "content": [{ "type": "text", "text": body.to_string() }] },
+            }))
+        }
+    }
+
+    /// One Bearer token (`mac-t3`) whose verified sessions land in a real [`StatusRuntime`].
+    #[derive(Clone)]
+    struct RecordingEnv {
+        status: Arc<StatusRuntime>,
+        clock: Arc<AtomicU64>,
+    }
+
+    impl McpEnv for RecordingEnv {
+        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
+            (bearer_token == TOKEN).then(|| AgentClaims {
+                agent_id: IDENTITY.to_owned(),
+                role: Role::Commit,
+                repos: vec!["*".to_owned()],
+            })
+        }
+        fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
+            let backend: Arc<dyn McpBackend> = Arc::new(StubBackend);
+            (repo_id == REPO).then_some(backend)
+        }
+        fn now_ms(&self) -> u64 {
+            self.clock.load(Ordering::Relaxed)
+        }
+        fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
+            self.status.record_session_client(seen);
+        }
+    }
+
+    /// `POST /v1/repos/demo/mcp` as the request middleware sees it: the bare token identity is
+    /// recorded (with its machine) BEFORE the MCP handler runs.
+    async fn post(
+        app: &Router,
+        status: &StatusRuntime,
+        now_ms: u64,
+        session: Option<&str>,
+        body: &Value,
+    ) -> Option<String> {
+        status.record_client(
+            IDENTITY,
+            REPO,
+            Some("mac-studio".into()),
+            Some("localhost".into()),
+            now_ms,
+        );
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/repos/{REPO}/mcp"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+        if let Some(session) = session {
+            req = req.header(SESSION_HEADER, session);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.headers()
+            .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    }
+
+    fn tool_call(tool: &str, args: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": tool, "arguments": args },
+        })
+    }
+
+    #[tokio::test]
+    async fn three_mcp_sessions_on_one_token_are_three_live_agents_on_one_machine() {
+        let status = Arc::new(StatusRuntime::new());
+        let clock = Arc::new(AtomicU64::new(10 * LIVE_AGENT_WINDOW_MS));
+        let app = router::<RecordingEnv>().with_state(RecordingEnv {
+            status: status.clone(),
+            clock: clock.clone(),
+        });
+        let now = || clock.load(Ordering::Relaxed);
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": { "name": "  claude-code ", "version": "1" } },
+        });
+        let mut sessions = Vec::new();
+        for _ in 0..3 {
+            let session = post(&app, &status, now(), None, &initialize).await;
+            sessions.push(session.expect("initialize assigns Mcp-Session-Id"));
+        }
+        // Session 0 names its tx, session 1 opens an unnamed one, session 2 only reads.
+        let named = tool_call(
+            "begin_tx",
+            &json!({ "ref": "main", "agent_id": "worker-a" }),
+        );
+        post(&app, &status, now(), Some(&sessions[0]), &named).await;
+        let unnamed = tool_call("begin_tx", &json!({ "ref": "main" }));
+        post(&app, &status, now(), Some(&sessions[1]), &unnamed).await;
+        let read = tool_call("read_symbol", &json!({ "symbol_id": "sym_x" }));
+        post(&app, &status, now(), Some(&sessions[2]), &read).await;
+
+        let live = status.live_clients(REPO, now());
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert!(live.contains(&"mac-t3/worker-a".to_owned()), "{live:?}");
+        let short = &session_tag(&sessions[2])[..6];
+        assert!(
+            live.contains(&format!("mac-t3/claude-code · {short}")),
+            "{live:?}"
+        );
+        // Open leases as `lease_display_agent` labels them: one named, one unnamed.
+        let leases = ["mac-t3/worker-a".to_owned(), IDENTITY.to_owned()];
+        let active = merge_active_agents(&leases, &live);
+        assert_eq!(active.len(), 3, "{active:?}");
+
+        let recent = status.recent_clients(|_| true);
+        assert_eq!(
+            recent.len(),
+            3,
+            "the bare identity row folds into its sessions"
+        );
+        assert!(
+            recent.iter().all(|row| row.agent_id == IDENTITY),
+            "`agent_id` keeps meaning the Bearer identity"
+        );
+        let machines = connected_machines(&recent, now());
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].machine, "mac-studio");
+        assert_eq!(machines[0].agent_count, 3);
+        assert_eq!(
+            status.client_machine(IDENTITY, REPO).as_deref(),
+            Some("mac-studio")
+        );
+
+        // Only the 12-hex tag is ever exposed, never the signed `Mcp-Session-Id`.
+        let exposed = json!({
+            "recent_clients": recent,
+            "connected_machines": machines,
+            "active_agents": active,
+        })
+        .to_string();
+        for raw in &sessions {
+            assert!(!exposed.contains(raw.as_str()));
+            assert!(exposed.contains(&format!("\"session_id\":\"{}\"", session_tag(raw))));
+        }
+
+        // Every lease closed and more than five idle minutes later: nobody is active.
+        clock.fetch_add(LIVE_AGENT_WINDOW_MS + 1, Ordering::Relaxed);
+        let live = status.live_clients(REPO, now());
+        assert!(live.is_empty(), "{live:?}");
+        assert!(merge_active_agents(&[], &live).is_empty());
+        let machines = connected_machines(&status.recent_clients(|_| true), now());
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].agent_count, 0);
+    }
+
+    #[test]
+    fn eight_sessions_sharing_a_token_count_as_eight_agents() {
+        let status = StatusRuntime::new();
+        let now_ms = 10 * LIVE_AGENT_WINDOW_MS;
+        status.record_client(IDENTITY, REPO, Some("mac".into()), None, now_ms);
+        let tags: Vec<String> = (0..8)
+            .map(|i| session_tag(&format!("s1.raw-{i}")))
+            .collect();
+        for tag in &tags {
+            status.record_session_client(&McpSessionSeen {
+                repo_id: REPO,
+                agent_id: IDENTITY,
+                session_tag: tag,
+                client_name: Some("claude-code"),
+                tx_label: None,
+                now_ms,
+            });
+        }
+        let live = status.live_clients(REPO, now_ms);
+        assert_eq!(live.len(), 8, "{live:?}");
+        assert_eq!(merge_active_agents(&[IDENTITY.to_owned()], &live).len(), 8);
+        let machines = connected_machines(&status.recent_clients(|_| true), now_ms);
+        assert_eq!((machines.len(), machines[0].agent_count), (1, 8));
+        // Three name their tx alike: still three agents, and their shared lease is no fourth.
+        for tag in &tags[..3] {
+            status.record_session_client(&McpSessionSeen {
+                repo_id: REPO,
+                agent_id: IDENTITY,
+                session_tag: tag,
+                client_name: None,
+                tx_label: Some("worker"),
+                now_ms,
+            });
+        }
+        let live = status.live_clients(REPO, now_ms);
+        assert_eq!(live.len(), 8, "{live:?}");
+        let named = live
+            .iter()
+            .filter(|label| label.starts_with("mac-t3/worker · "))
+            .count();
+        assert_eq!(named, 3, "{live:?}");
+        let leases = ["mac-t3/worker".to_owned(), IDENTITY.to_owned()];
+        assert_eq!(merge_active_agents(&leases, &live).len(), 8);
+        let machines = connected_machines(&status.recent_clients(|_| true), now_ms);
+        assert_eq!(machines[0].agent_count, 8);
+        // Plain REST traffic from another token with no sessions still counts once.
+        status.record_client("codex", REPO, None, Some("10.0.0.9".into()), now_ms);
+        assert_eq!(status.live_clients(REPO, now_ms).len(), 9);
+    }
+
+    #[test]
+    fn a_session_spanning_the_telemetry_upgrade_counts_once() {
+        let raw = "s1.raw-upgrade";
+        let legacy = sace_model::sha256_hex(raw.as_bytes());
+        let tag = session_tag(raw);
+        assert!(
+            legacy.starts_with(&tag),
+            "the tag is the legacy hash's prefix"
+        );
+        let event = |ts_ms: u64, session_id: String| MetricEvent {
+            ts_ms,
+            repo: REPO.to_owned(),
+            session_id,
+            agent_id: IDENTITY.to_owned(),
+            client_name: None,
+            tool: "head".to_owned(),
+            ok: true,
+            duration_ms: 1,
+            request_bytes: 1,
+            response_bytes: 1,
+            truncated: false,
+            error_code: None,
+            branch: None,
+            staged_symbols: None,
+            test_command: None,
+            test_passed: None,
+        };
+        let events = [event(1_000, legacy), event(2_000, tag)];
+        let status = summarize_telemetry(&events, 3_000, None, &|_| true);
+        assert_eq!(
+            (
+                status.agent_count,
+                status.identity_count,
+                status.session_count
+            ),
+            (1, 1, 1)
         );
     }
 }

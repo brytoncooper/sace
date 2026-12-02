@@ -12,6 +12,8 @@ struct DiffOptions {
     to: Option<String>,
     path_prefix: Option<String>,
     max_bytes: Option<usize>,
+    #[serde(default)]
+    seam_signals: bool,
 }
 
 /// Use the delta candidate set when the store can bound it. Historical or unrelated
@@ -177,12 +179,13 @@ impl McpServer {
     pub(crate) fn diff_refs_tool_schema() -> Value {
         json!({
             "name": "diff_refs",
-            "description": "Diff symbols and imports between refs or commits. Omits rank-only changes.",
+            "description": "Diff symbols/imports between refs or commits; omits rank-only changes.",
             "inputSchema": { "type": "object", "properties": {
-                "commit_id": { "type": "string", "description": "Diff against first parent" },
-                "from": { "type": "string", "description": "Base ref/commit (default origin-main)" },
-                "to": { "type": "string", "description": "Target ref/commit (default main)" },
-                "path_prefix": { "type": "string", "description": "Container path prefix" }
+                "commit_id": { "type": "string", "description": "Diff vs first parent" },
+                "from": { "type": "string", "description": "Base (default origin-main)" },
+                "to": { "type": "string", "description": "Target (default main)" },
+                "path_prefix": { "type": "string", "description": "Path prefix" },
+                "seam_signals": { "type": "boolean" }
             } }
         })
     }
@@ -216,7 +219,29 @@ impl McpServer {
             .as_deref()
             .unwrap_or_default()
             .trim_start_matches("./");
-        let mut remaining = options.max_bytes.unwrap_or(100_000).min(1 << 20);
+        // Computed from the full diff, before `max_bytes` trims the listed symbols.
+        let signals = if options.seam_signals {
+            let signals = crate::seam_signals::collect(
+                store,
+                base.as_ref(),
+                &target,
+                &before,
+                &after,
+                prefix,
+            )?;
+            Some(serde_json::to_value(&signals).map_err(|err| err.to_string())?)
+        } else {
+            None
+        };
+        // Signals are kept whole: the listed symbols and imports share what they leave.
+        let reserved = signals
+            .as_ref()
+            .map_or(0, |signals| signals.to_string().len());
+        let mut remaining = options
+            .max_bytes
+            .unwrap_or(100_000)
+            .min(1 << 20)
+            .saturating_sub(reserved);
         let mut truncated = false;
         let mut retain = |entry: &Value| {
             let bytes = entry.to_string().len().saturating_add(1);
@@ -246,12 +271,21 @@ impl McpServer {
             .take_while(retain)
             .collect();
 
-        Ok(json!({
+        let mut response = json!({
             "from": base.map(|commit| commit.commit_id),
             "to": target.commit_id,
             "symbols": symbols,
             "imports": imports,
             "truncated": truncated,
-        }))
+        });
+        if let (Some(signals), Some(object)) = (signals, response.as_object_mut()) {
+            let needs_consolidation = signals.as_array().is_some_and(|list| !list.is_empty());
+            object.insert(
+                "needs_consolidation".into(),
+                Value::Bool(needs_consolidation),
+            );
+            object.insert("seam_signals".into(), signals);
+        }
+        Ok(response)
     }
 }

@@ -15,6 +15,8 @@ mod read_symbols;
 pub mod repo_config;
 mod response_budget;
 pub mod runtime_trace;
+
+mod seam_signals;
 pub mod stage_batch;
 pub mod test_runner;
 pub mod token_budget;
@@ -43,7 +45,7 @@ pub struct ToolRequest {
 }
 
 fn warning_delivery_is_empty(w: &WarningDelivery) -> bool {
-    w.shown.is_empty() && w.overflow_count == 0
+    w.is_empty()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2739,6 +2741,11 @@ impl McpServer {
                     .observe(store, observed_ref, snapshot, &returned_reads)
                     .map_err(|error| error.to_string())?;
             }
+            if req.tool == "commit" {
+                // `sibling_additions` (#184) never reports the session's own new symbols.
+                self.session_cursor(&req.session_id)
+                    .note_commit(store, &value);
+            }
             Ok(value)
         });
 
@@ -2852,10 +2859,13 @@ Start with SACE MCP tools search_symbols or grep_graph. Use read_symbols to batc
 read_neighborhood for dependency and caller contracts. When apply_edits is available, pass the \
 edits and an optional test command with impacted_only=true to test the staged change before the \
 commit. For a multi-step change use begin_tx, stage_batch, run_tests with tx_id and \
-impacted_only=true, then commit. Work on the requested SACE branch, rebase_tx if needed, and \
-commit small compiling slices. Use SACE branches and symbol-level MVCC for parallel changes. \
-Keep all code reads, edits, and tests in SACE. Export to Git when opening a PR. Do NOT create Git worktrees or duplicate \
-checkouts.";
+impacted_only=true, then commit. Work on the requested SACE branch. Assign parallel agents by \
+role or goal on one shared SACE branch; do NOT partition work by file or folder or pre-audit \
+specs to prevent collisions. Start immediately and commit small compiling slices often (shared \
+interfaces first); reuse existing symbols on HEAD instead of adding parallel wrappers or runtime \
+shims, and let symbol-level MVCC, caller validation, and rebase_tx surface any rare overlap \
+early. Keep all code reads, edits, and tests in SACE. Export to Git when opening a PR. Do NOT \
+create Git worktrees or duplicate checkouts.";
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
 /// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
@@ -3039,3 +3049,68 @@ fn grep_graph_at(
 }
 
 pub mod apply_edits;
+
+#[cfg(test)]
+mod agent_instructions_tests {
+    //! Issue #183: `initialize` keeps the graph-first workflow and replaces the Git-era
+    //! file-partitioning / pre-locking reflex with role-based optimistic coordination.
+    use super::{McpServer, SACE_MCP_AGENT_INSTRUCTIONS};
+    use sace_engine::{MemoryStore, RouterAdapter};
+    use sace_model::Snapshot;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// Core graph-first workflow guidance that must survive every rewrite.
+    const WORKFLOW_PHRASES: [&str; 13] = [
+        "search_symbols or grep_graph",
+        "read_symbols",
+        "read_neighborhood",
+        "apply_edits",
+        "impacted_only=true",
+        "begin_tx, stage_batch, run_tests with tx_id",
+        "then commit",
+        "rebase_tx",
+        "symbol-level MVCC",
+        "small compiling slices",
+        "Keep all code reads, edits, and tests in SACE",
+        "Export to Git when opening a PR",
+        "Do NOT create Git worktrees",
+    ];
+
+    /// Role-based optimistic coordination guidance (#183).
+    const COORDINATION_PHRASES: [&str; 8] = [
+        "by role or goal on one shared SACE branch",
+        "do NOT partition work by file or folder",
+        "pre-audit",
+        "Start immediately",
+        "shared interfaces first",
+        "reuse existing symbols on HEAD",
+        "runtime shims",
+        "caller validation",
+    ];
+
+    #[test]
+    fn instructions_keep_workflow_and_add_role_based_optimistic_coordination() {
+        for phrase in WORKFLOW_PHRASES.into_iter().chain(COORDINATION_PHRASES) {
+            assert!(
+                SACE_MCP_AGENT_INSTRUCTIONS.contains(phrase),
+                "{phrase}: {SACE_MCP_AGENT_INSTRUCTIONS}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdio_initialize_returns_the_coordination_guidance() {
+        let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let reply = McpServer::new(2, 10)
+            .handle_jsonrpc(&mut store, &RouterAdapter::new(), "s", &msg)
+            .expect("initialize replies");
+        let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
+        assert_eq!(instructions, SACE_MCP_AGENT_INSTRUCTIONS, "{reply}");
+        for phrase in COORDINATION_PHRASES {
+            assert!(instructions.contains(phrase), "{phrase}: {reply}");
+        }
+    }
+}

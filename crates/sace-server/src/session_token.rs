@@ -77,6 +77,41 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Hex characters in a [`session_tag`].
+pub const SESSION_TAG_LEN: usize = 12;
+
+/// A stable, NON-secret tag for one MCP session: the first [`SESSION_TAG_LEN`] lowercase hex
+/// characters of `SHA-256(raw_session_id)`. Telemetry and `/v1/status` identify a running agent
+/// by this tag; the raw signed `Mcp-Session-Id` (a bearer credential for the session) is never
+/// logged or exposed.
+pub fn session_tag(raw_session_id: &str) -> String {
+    let digest = Sha256::digest(raw_session_id.as_bytes());
+    let mut tag = hex_encode(&digest);
+    tag.truncate(SESSION_TAG_LEN);
+    tag
+}
+
+/// Longest accepted MCP `clientInfo.name` (display only).
+pub const MAX_CLIENT_NAME_LEN: usize = 48;
+
+/// A display-safe MCP `clientInfo.name` (e.g. `claude-code`): trimmed, restricted to ASCII
+/// letters, digits and `-_.@/:+ `, capped at [`MAX_CLIENT_NAME_LEN`] characters. `None` when
+/// nothing displayable remains or the name looks like a credential.
+pub fn sanitize_client_name(raw: &str) -> Option<String> {
+    if raw.contains(crate::auth::TOKEN_PREFIX) {
+        return None;
+    }
+    let mut name: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_.@/:+ ".contains(*c))
+        .take(MAX_CLIENT_NAME_LEN.saturating_mul(4))
+        .collect();
+    name = name.trim().to_owned();
+    name.truncate(MAX_CLIENT_NAME_LEN);
+    let name = name.trim_end().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -390,8 +425,9 @@ fn decode_payload(mut rest: &[u8]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_KEY_FILE, SessionKey, SessionKeyError, SessionSigner, TokenError, constant_time_eq,
-        hex_decode, hex_encode, hmac_sha256,
+        MAX_CLIENT_NAME_LEN, SESSION_KEY_FILE, SESSION_TAG_LEN, SessionKey, SessionKeyError,
+        SessionSigner, TokenError, constant_time_eq, hex_decode, hex_encode, hmac_sha256,
+        sanitize_client_name, session_tag,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -427,6 +463,52 @@ mod tests {
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn session_tags_are_short_stable_non_secret_sha256_prefixes() {
+        let signer = SessionSigner::new(SessionKey::from_bytes([3; 32]));
+        let a = signer.mint("repo", "mac-t3", 1);
+        let b = signer.mint("repo", "mac-t3", 1);
+        let tag = session_tag(&a);
+        assert_eq!(tag.len(), SESSION_TAG_LEN);
+        assert!(
+            tag.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+        assert_eq!(tag, session_tag(&a), "stable");
+        assert_ne!(
+            tag,
+            session_tag(&b),
+            "distinct sessions of one token get distinct tags"
+        );
+        // SHA-256("abc") = ba7816bf8f01...
+        assert_eq!(session_tag("abc"), "ba7816bf8f01");
+    }
+
+    #[test]
+    fn client_names_are_sanitized_for_display() {
+        assert_eq!(
+            sanitize_client_name("  claude-code ").as_deref(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            sanitize_client_name("Codex CLI").as_deref(),
+            Some("Codex CLI")
+        );
+        assert_eq!(
+            sanitize_client_name("evil<script>\n").as_deref(),
+            Some("evilscript")
+        );
+        assert_eq!(sanitize_client_name("   "), None);
+        assert_eq!(sanitize_client_name("\u{1F600}"), None);
+        let long = "x".repeat(200);
+        assert_eq!(
+            sanitize_client_name(&long).map(|name| name.len()),
+            Some(MAX_CLIENT_NAME_LEN)
+        );
+        let token_like = format!("{}abc", crate::auth::TOKEN_PREFIX);
+        assert_eq!(sanitize_client_name(&token_like), None);
     }
 
     #[test]

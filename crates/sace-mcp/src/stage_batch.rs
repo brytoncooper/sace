@@ -141,6 +141,8 @@ impl McpServer {
             );
             merge_warnings(&mut warnings, tail);
         }
+        self.session_cursor(&req.session_id)
+            .cap_sibling_additions(&mut warnings);
         ToolResponse {
             ok,
             warnings,
@@ -271,7 +273,8 @@ impl McpServer {
     }
 }
 
-/// Fold the stale-contract warnings one per-op call delivered into the batch's reply.
+/// Fold the stale-contract warnings (and `sibling_additions`) one per-op call delivered into the
+/// batch's reply.
 pub(crate) fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) {
     for item in more.shown {
         if !into.shown.contains(&item) {
@@ -279,6 +282,7 @@ pub(crate) fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) 
         }
     }
     into.overflow_count = into.overflow_count.max(more.overflow_count);
+    into.add_sibling_additions(more.sibling_additions);
 }
 
 #[cfg(test)]
