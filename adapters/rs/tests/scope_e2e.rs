@@ -511,3 +511,69 @@ fn sace_only_include_targets_capture_and_replay_with_direct_rustc() {
     drop(adapter);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn typed_method_receivers_respect_local_shadowing() {
+    let root = std::env::temp_dir().join(format!("sace_rs_receivers_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    write(&repo, "Cargo.toml", &package("method_receivers", ""));
+    let path = "src/lib.rs";
+    write(
+        &repo,
+        path,
+        concat!(
+            "struct Foo;\n",
+            "struct Other;\n",
+            "impl Foo { fn method(&self) {} }\n",
+            "impl Other { fn method(&self) {} }\n",
+            "fn argument(value: &Foo) { value.method(); }\n",
+            "fn typed_local() { let value: &Other = &Other; value.method(); }\n",
+            "fn shadowed(value: &Foo) { let value: &Other = &Other; value.method(); }\n",
+            "fn restored(value: &Foo) { { let value: &Other = &Other; value.method(); } value.method(); }\n",
+            "fn untyped(value: &Foo) { let value = &Other; value.method(); }\n",
+            "fn matched(value: &Foo) { if let Some(value) = Some(&Other) { value.method(); } }\n",
+            "trait HasMethod { fn method(&self); }\n",
+            "fn generic<Foo: HasMethod>(value: &Foo) { value.method(); }\n",
+        ),
+    );
+
+    let mut adapter = Adapter::spawn(&root);
+    let snapshot = adapter.call("import_repo", json!({ "repo_root": repo }));
+    let symbols = snapshot["symbols"].as_object().unwrap();
+    let method = |parent: &str| {
+        let parent_id = symbol(&snapshot, path, parent);
+        symbols
+            .iter()
+            .find(|(_, method)| {
+                method["parent_id"] == parent_id && method["display_name"] == "method"
+            })
+            .map(|(id, _)| id.as_str())
+            .unwrap()
+    };
+    let foo = method("impl_Foo");
+    let other = method("impl_Other");
+    for (name, expected) in [
+        ("argument", vec![foo]),
+        ("typed_local", vec![other]),
+        ("shadowed", vec![other]),
+        ("restored", vec![foo, other]),
+        ("untyped", vec![]),
+        ("matched", vec![]),
+        ("generic", vec![]),
+    ] {
+        let id = symbol(&snapshot, path, name);
+        let refs = symbols[&id]["refs"].as_array().unwrap();
+        let mut calls: Vec<_> = refs
+            .iter()
+            .filter(|edge| edge["kind"] == "Calls")
+            .map(|edge| edge["to"].as_str().unwrap())
+            .collect();
+        calls.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(calls, expected, "caller {name}: {refs:?}");
+    }
+    drop(adapter);
+    fs::remove_dir_all(&root).unwrap();
+}

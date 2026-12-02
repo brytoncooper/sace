@@ -68,6 +68,8 @@ struct ProcessPipe {
     /// Supervisor generation this child was spawned as (its replies are only read while it is
     /// the slot's current generation).
     generation: u64,
+    /// End of the last round trip, or child start if no request has finished yet.
+    last_used: std::time::Instant,
 }
 
 /// Grace period for a sidecar to exit on stdin EOF: `EXIT_POLLS` x `EXIT_POLL_INTERVAL` (150 ms).
@@ -91,6 +93,15 @@ impl Drop for ProcessPipe {
 }
 
 impl ProcessPipe {
+    // Idle time is local to the operating-system child and never enters graph state.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sidecar idle time uses a process-local monotonic clock"
+    )]
+    fn now() -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
     /// Poll for the child's exit for at most `EXIT_POLLS` x `EXIT_POLL_INTERVAL`; `true` once it
     /// has been reaped.
     fn exited_within_grace(&mut self) -> bool {
@@ -236,16 +247,18 @@ impl SpawnConfig {
             reader: Some(reader),
             next_id: 1,
             generation,
+            last_used: ProcessPipe::now(),
         })
     }
 }
 
 /// Supervisor state of one sidecar slot (guarded by the adapter's mutex).
 struct Supervised {
-    /// The live child, `None` while the slot is dead (reaped, respawn pending or failed).
+    /// The live child, if the slot has started and has not been reaped or retired.
     pipe: Option<ProcessPipe>,
-    /// Generation of the current (or last) child: `0` at spawn, `+1` per respawn, never lower.
+    /// Generation of the current (or last) child. The first child is generation zero.
     generation: u64,
+    started: bool,
     /// Consecutive crashes without a healthy round trip in between (drives the backoff).
     crash_streak: u32,
 }
@@ -274,6 +287,7 @@ impl CallError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum StdioHealthState {
+    Sleeping,
     Healthy,
     Respawning,
     Unavailable,
@@ -282,6 +296,7 @@ pub enum StdioHealthState {
 impl StdioHealthState {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Sleeping => "sleeping",
             Self::Healthy => "healthy",
             Self::Respawning => "respawning",
             Self::Unavailable => "unavailable",
@@ -296,7 +311,7 @@ pub struct StdioHealth(std::sync::Arc<std::sync::atomic::AtomicU8>);
 impl StdioHealth {
     fn new() -> Self {
         Self(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            StdioHealthState::Healthy as u8,
+            StdioHealthState::Sleeping as u8,
         )))
     }
 
@@ -307,6 +322,7 @@ impl StdioHealth {
     /// Read health without locking or sending an RPC to a busy worker.
     pub fn status(&self) -> StdioHealthState {
         match self.0.load(Ordering::Acquire) {
+            value if value == StdioHealthState::Sleeping as u8 => StdioHealthState::Sleeping,
             value if value == StdioHealthState::Healthy as u8 => StdioHealthState::Healthy,
             value if value == StdioHealthState::Respawning as u8 => StdioHealthState::Respawning,
             _ => StdioHealthState::Unavailable,
@@ -324,7 +340,8 @@ pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct StdioAdapter {
     language: String,
     mode: SoundnessMode,
-    auxiliary_files: std::sync::OnceLock<Vec<String>>,
+    auxiliary_files: std::sync::Arc<std::sync::OnceLock<Vec<String>>>,
+    declared_auxiliary_files: Vec<String>,
     /// Set once the sidecar answers `validation_referenced_paths` with `ok: false` (a sidecar
     /// without the method): it is never asked again.
     referenced_paths_unsupported: std::sync::atomic::AtomicBool,
@@ -334,6 +351,8 @@ pub struct StdioAdapter {
     generation: AtomicU64,
     /// Lock-free mirror of the live child's pid (`0` = no live child).
     child_pid: AtomicU32,
+    /// Last use in process-local monotonic milliseconds, plus one (`0` = never started).
+    last_used_ms: AtomicU64,
     health: StdioHealth,
     /// Deadline of the startup `validation_auxiliary_files` probe (issue #167).
     probe_timeout: Duration,
@@ -370,6 +389,30 @@ impl StdioAdapter {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> Result<Self, String> {
+        let mut adapter = Self::lazy_with_env(language, mode, program, args, envs);
+        let pipe = adapter.config.spawn(0)?;
+        let pid = pipe.child.id();
+        adapter.state = Mutex::new(Supervised {
+            pipe: Some(pipe),
+            generation: 0,
+            started: true,
+            crash_streak: 0,
+        });
+        adapter.child_pid.store(pid, Ordering::Release);
+        adapter.record_use();
+        adapter.health.set(StdioHealthState::Healthy);
+        Ok(adapter)
+    }
+
+    /// Configure a sidecar without spawning it. The slot mutex serializes the first RPC and
+    /// any later wake-up, so callers of a cold slot share one child.
+    pub fn lazy_with_env(
+        language: impl Into<String>,
+        mode: SoundnessMode,
+        program: &str,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Self {
         let config = SpawnConfig {
             program: program.to_owned(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
@@ -378,24 +421,58 @@ impl StdioAdapter {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         };
-        let pipe = config.spawn(0)?;
-        let pid = pipe.child.id();
-        Ok(Self {
+        Self {
             language: language.into(),
             mode,
-            auxiliary_files: std::sync::OnceLock::new(),
+            auxiliary_files: std::sync::Arc::default(),
+            declared_auxiliary_files: Vec::new(),
             referenced_paths_unsupported: std::sync::atomic::AtomicBool::new(false),
             config,
             state: Mutex::new(Supervised {
-                pipe: Some(pipe),
+                pipe: None,
                 generation: 0,
+                started: false,
                 crash_streak: 0,
             }),
             generation: AtomicU64::new(0),
-            child_pid: AtomicU32::new(pid),
+            child_pid: AtomicU32::new(0),
+            last_used_ms: AtomicU64::new(0),
             health: StdioHealth::new(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
-        })
+        }
+    }
+
+    /// Reap an idle child using the same EOF grace period as normal shutdown. A busy slot
+    /// is skipped. The next caller waits for reaping to finish before it can start a child.
+    pub fn reap_idle(&self, ttl: Duration) -> bool {
+        if ttl.is_zero() {
+            return false;
+        }
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        if state
+            .pipe
+            .as_ref()
+            .is_none_or(|pipe| pipe.last_used.elapsed() < ttl)
+        {
+            return false;
+        }
+        drop(state.pipe.take());
+        self.child_pid.store(0, Ordering::Release);
+        self.health.set(StdioHealthState::Sleeping);
+        true
+    }
+
+    /// Supply known inputs for a standard sidecar before its first RPC. Other slots for
+    /// the same command can reuse the first slot's negotiated input list.
+    #[must_use]
+    pub fn with_auxiliary_discovery(mut self, declared: &[&str], first: Option<&Self>) -> Self {
+        self.declared_auxiliary_files = declared.iter().map(ToString::to_string).collect();
+        if let Some(first) = first {
+            self.auxiliary_files = first.auxiliary_files.clone();
+        }
+        self
     }
 
     /// Bound the startup `validation_auxiliary_files` probe by `timeout` instead of
@@ -416,6 +493,19 @@ impl StdioAdapter {
     pub fn child_pid(&self) -> Option<u32> {
         let pid = self.child_pid.load(Ordering::Acquire);
         (pid != 0).then_some(pid)
+    }
+
+    /// Last use in process-local monotonic milliseconds, without taking the slot lock.
+    pub fn last_used_ms(&self) -> Option<u64> {
+        self.last_used_ms.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    fn record_use(&self) {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let elapsed = START.get_or_init(ProcessPipe::now).elapsed().as_millis();
+        let millis = u64::try_from(elapsed).unwrap_or(u64::MAX);
+        self.last_used_ms
+            .store(millis.saturating_add(1), Ordering::Release);
     }
 
     /// Health observed by the supervisor, without running a probe.
@@ -455,13 +545,15 @@ impl StdioAdapter {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            let generation = st.generation.saturating_add(1);
+            let generation = st.generation.saturating_add(u64::from(st.started));
             match self.config.spawn(generation) {
                 Ok(pipe) => {
                     self.child_pid.store(pipe.child.id(), Ordering::Release);
                     st.pipe = Some(pipe);
                     st.generation = generation;
+                    st.started = true;
                     self.generation.store(generation, Ordering::Release);
+                    self.record_use();
                     self.health.set(StdioHealthState::Healthy);
                     return Ok(());
                 }
@@ -589,7 +681,12 @@ impl StdioAdapter {
                     ))
                 })?;
             }
-            match Self::round_trip(&mut st, method, params, deadline) {
+            let reply = Self::round_trip(&mut st, method, params, deadline);
+            if let Some(pipe) = &mut st.pipe {
+                pipe.last_used = ProcessPipe::now();
+                self.record_use();
+            }
+            match reply {
                 Ok(val) => {
                     st.crash_streak = 0;
                     return Ok(val);
@@ -907,27 +1004,34 @@ impl LanguageAdapter for StdioAdapter {
             .unwrap_or_default()
     }
 
+    fn known_validation_auxiliary_files(&self) -> Vec<String> {
+        self.auxiliary_files
+            .get()
+            .unwrap_or(&self.declared_auxiliary_files)
+            .clone()
+    }
+
     fn validation_auxiliary_files(&self) -> Vec<String> {
         self.auxiliary_files
             .get_or_init(|| {
-                // Bounded (issue #167): this probe runs on repository startup, so a sidecar that
-                // stalls with its stdout open must never wedge it. It fails OPEN to "no auxiliary
-                // files" (as before for any error) and is never retried on this path.
+                // A stalled sidecar cannot hold up validation-input discovery indefinitely.
+                // Keep the declared inputs if discovery is unavailable.
                 match self.call_with_timeout(
                     "validation_auxiliary_files",
                     &json!({}),
                     self.probe_timeout,
                 ) {
-                    Ok(value) => serde_json::from_value(value).unwrap_or_default(),
+                    Ok(value) => serde_json::from_value(value)
+                        .unwrap_or_else(|_| self.declared_auxiliary_files.clone()),
                     // Adapters without the probe answer `ok: false`: expected, stay silent.
-                    Err(CallError::Adapter(_)) => Vec::new(),
+                    Err(CallError::Adapter(_)) => self.declared_auxiliary_files.clone(),
                     Err(e) => {
                         eprintln!(
-                            "sace-adapter-stdio: `{}` validation_auxiliary_files probe failed open (no auxiliary files): {}",
+                            "sace-adapter-stdio: `{}` validation_auxiliary_files probe failed, using declared inputs: {}",
                             self.language,
                             e.into_message()
                         );
-                        Vec::new()
+                        self.declared_auxiliary_files.clone()
                     }
                 }
             })
@@ -1291,6 +1395,74 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    fn lazy_sidecar() -> StdioAdapter {
+        StdioAdapter::lazy_with_env(
+            "python",
+            SoundnessMode::DynamicPartial,
+            "sh",
+            &[
+                "-c",
+                r#"while IFS= read -r line; do printf '{"id":1,"ok":true,"result":%s}\n' "$$"; done"#,
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn concurrent_calls_share_one_cold_child() {
+        let adapter = lazy_sidecar();
+        assert_eq!(adapter.health().status(), StdioHealthState::Sleeping);
+        assert_eq!(adapter.child_pid(), None);
+        assert_eq!(adapter.last_used_ms(), None);
+
+        let ready = std::sync::Barrier::new(8);
+        let replies = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ready.wait();
+                        adapter.call_raw("echo", json!({}))
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let pid = adapter.child_pid().unwrap();
+        assert!(replies.iter().all(|reply| reply == &json!(pid)));
+        assert_eq!(adapter.generation(), 0);
+        assert_eq!(adapter.health().status(), StdioHealthState::Healthy);
+        assert!(adapter.last_used_ms().is_some());
+    }
+
+    #[test]
+    fn idle_reap_skips_busy_slots_and_allows_the_next_call_to_restart() {
+        let adapter = lazy_sidecar();
+        let ttl = Duration::from_secs(1);
+        assert!(!adapter.reap_idle(ttl));
+        adapter.call_raw("echo", json!({})).unwrap();
+        let old_pid = adapter.child_pid().unwrap();
+        {
+            let mut state = adapter.lock_state();
+            state.pipe.as_mut().unwrap().last_used -= ttl;
+            assert!(!adapter.reap_idle(ttl), "busy slots must be skipped");
+        }
+        assert!(!adapter.reap_idle(Duration::ZERO));
+        assert_eq!(adapter.child_pid(), Some(old_pid));
+
+        assert!(adapter.reap_idle(ttl));
+        assert_eq!(adapter.child_pid(), None);
+        assert_eq!(adapter.health().status(), StdioHealthState::Sleeping);
+        assert!(!pid_exists(old_pid), "idle child was not reaped");
+
+        let reply = adapter.call_raw("echo", json!({})).unwrap();
+        assert_eq!(reply, json!(adapter.child_pid().unwrap()));
+        assert_eq!(adapter.generation(), 1);
+        assert_eq!(adapter.health().status(), StdioHealthState::Healthy);
     }
 
     #[test]

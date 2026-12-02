@@ -783,7 +783,6 @@ impl RepoRegistry {
                 root.as_deref(),
                 handle.adapter_cache_dir(),
                 handle.worker_count(),
-                false,
                 handle.layout(),
             ) {
                 Ok((routers, workers)) => {
@@ -925,7 +924,6 @@ impl RepoRegistry {
             root.as_deref(),
             handle.adapter_cache_dir(),
             handle.worker_count(),
-            true,
             handle.layout(),
         )
         .map_err(spawn_failed)?;
@@ -1312,6 +1310,8 @@ pub struct RegistryConfig {
     pub store_cache_cap: usize,
     pub default_lease_ms: u64,
     pub compiler: CompilerPoolConfig,
+    /// Idle sidecar lifetime in seconds. Zero disables idle reaping.
+    pub adapter_idle_secs: u64,
     /// Replay ring size of each repo's [`EventBus`].
     pub event_ring_capacity: usize,
     /// Live broadcast depth of each repo's [`EventBus`].
@@ -1358,6 +1358,9 @@ pub struct RegistryConfig {
     pub pin_adapters: bool,
 }
 
+/// Default idle sidecar lifetime in seconds.
+pub const DEFAULT_ADAPTER_IDLE_SECS: u64 = 600;
+
 /// Default [`RegistryConfig::two_phase_max_symbols`]: unlimited (the two-phase commit is `O(k)`
 /// on `SqliteStore`; `0` still disables it).
 pub const DEFAULT_TWO_PHASE_MAX_SYMBOLS: usize = usize::MAX;
@@ -1370,6 +1373,7 @@ impl RegistryConfig {
             store_cache_cap: 32,
             default_lease_ms: 15 * 60 * 1000,
             compiler: CompilerPoolConfig::default(),
+            adapter_idle_secs: DEFAULT_ADAPTER_IDLE_SECS,
             event_ring_capacity: RING_CAPACITY,
             event_broadcast_capacity: BROADCAST_CAPACITY,
             default_adapters: Vec::new(),
@@ -1402,11 +1406,25 @@ pub struct ImportOutcome {
     pub commit_id: String,
 }
 
-type AdapterWorkers = BTreeMap<String, Vec<sace_adapter_stdio::StdioHealth>>;
+type AdapterWorkers = BTreeMap<String, Vec<Arc<StdioAdapter>>>;
 
 struct LiveAdapterStatus {
     specs: Vec<AdapterSpec>,
     workers: AdapterWorkers,
+}
+
+/// Direct stdio sidecar residency for one registered language.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdapterResidency {
+    pub language: String,
+    /// `active`, `sleeping`, `builtin`, or `unavailable`.
+    pub state: &'static str,
+    pub live_pids: usize,
+    /// Last use in milliseconds from the process-local monotonic epoch.
+    pub last_used_ms: Option<u64>,
+    pub idle_ttl_secs: u64,
+    /// Resident bytes of the sidecars themselves, excluding their compiler descendants.
+    pub rss_bytes: u64,
 }
 
 pub struct RepoHandle {
@@ -1427,6 +1445,7 @@ pub struct RepoHandle {
     adapter_cache: Option<PathBuf>,
     /// The adapter set the slots route to right now (== the persisted entry's, once settled).
     live_adapters: Mutex<LiveAdapterStatus>,
+    adapter_idle_secs: u64,
     /// The `sace.toml` adapter layout (#142) read from `main` when the handle opened; respawned
     /// routers (hot swap, `add-adapter`) reuse it.
     layout: RepoLayout,
@@ -1452,7 +1471,7 @@ impl std::fmt::Debug for RepoHandle {
 }
 
 impl RepoHandle {
-    /// Spawn the repo's adapter sidecars (one guard + one per pool worker) and wire its runtime.
+    /// Configure the repo's lazy adapter slots and wire its runtime.
     fn open(
         entry: RepoEntry,
         store: SqliteStore,
@@ -1470,7 +1489,6 @@ impl RepoHandle {
             root,
             adapter_cache.as_deref(),
             config.compiler.max_workers.max(1),
-            false,
             &layout,
         )?;
         let guard_slot = Arc::new(AdapterSlot::new(routers.guard));
@@ -1537,6 +1555,7 @@ impl RepoHandle {
                 specs: adapters,
                 workers: health_workers,
             }),
+            adapter_idle_secs: config.adapter_idle_secs,
             layout,
             tx_store: Arc::new(tx_store),
             compiler_pool: Arc::new(compiler_pool),
@@ -1589,23 +1608,73 @@ impl RepoHandle {
             .iter()
             .map(|(language, command)| {
                 let observed = live.workers.get(language).and_then(|workers| {
-                    workers
-                        .iter()
-                        .map(sace_adapter_stdio::StdioHealth::status)
-                        .max()
+                    workers.iter().map(|worker| worker.health().status()).max()
                 });
-                let health = if let Some(observed) = observed {
-                    observed.name()
-                } else if command.first().is_some_and(|program| {
-                    program == BUILTIN_ADAPTER || program.starts_with("builtin:")
-                }) {
-                    "healthy"
-                } else {
-                    "unknown"
+                let health = match observed {
+                    Some(sace_adapter_stdio::StdioHealthState::Sleeping) => "healthy",
+                    Some(observed) => observed.name(),
+                    None if is_builtin_adapter(command) => "healthy",
+                    None => "unknown",
                 };
                 (language.clone(), health)
             })
             .collect()
+    }
+
+    /// Snapshot of the current sidecar processes, without opening a repo or starting any worker.
+    pub fn adapter_residency(&self) -> Vec<AdapterResidency> {
+        let (specs, workers) = {
+            let live = self
+                .live_adapters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (live.specs.clone(), live.workers.clone())
+        };
+        specs
+            .into_iter()
+            .map(|(language, command)| {
+                let slots = workers.get(&language).into_iter().flatten();
+                let pids: Vec<u32> = slots.clone().filter_map(|slot| slot.child_pid()).collect();
+                let state = if !pids.is_empty() {
+                    "active"
+                } else if is_builtin_adapter(&command) {
+                    "builtin"
+                } else if slots.clone().any(|slot| {
+                    slot.health().status() == sace_adapter_stdio::StdioHealthState::Unavailable
+                }) {
+                    "unavailable"
+                } else {
+                    "sleeping"
+                };
+                AdapterResidency {
+                    language,
+                    state,
+                    live_pids: pids.len(),
+                    last_used_ms: slots.filter_map(|slot| slot.last_used_ms()).max(),
+                    idle_ttl_secs: self.adapter_idle_secs,
+                    rss_bytes: crate::metrics::adapter_rss_bytes(&pids),
+                }
+            })
+            .collect()
+    }
+
+    /// Reap idle stdio processes. Busy slots are skipped, including during cold startup.
+    pub fn reap_idle_adapters(&self) -> usize {
+        if self.adapter_idle_secs == 0 {
+            return 0;
+        }
+        let workers = self
+            .live_adapters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workers
+            .clone();
+        let ttl = std::time::Duration::from_secs(self.adapter_idle_secs);
+        workers
+            .values()
+            .flatten()
+            .filter(|slot| slot.reap_idle(ttl))
+            .count()
     }
 
     /// Compiler-pool workers (each owns one adapter router).
@@ -1900,7 +1969,7 @@ pub fn registration_adapters(
 }
 
 /// The routers of one repo handle: the commit guard, the dedicated fast AST staging lane and one
-/// per compiler-pool worker. Each is its own sidecar set (stdio sidecars never share a pipe).
+/// per compiler-pool worker. Lightweight adapters share the guard slot across compiler workers.
 pub struct LiveRouters {
     pub guard: Arc<dyn LanguageAdapter>,
     /// Fast AST staging lane (issue #100): `stage_batch` / `write_symbol` / `create_symbol`
@@ -1958,8 +2027,7 @@ fn spawn_slot_router(
     repo_root: Option<&Path>,
     cache_root: Option<&Path>,
     slot: &str,
-    probe: bool,
-    health: &mut AdapterWorkers,
+    workers: &mut AdapterWorkers,
     layout: &RepoLayout,
 ) -> Result<Arc<dyn LanguageAdapter>, RegistryError> {
     let has_sidecar = adapters
@@ -1986,15 +2054,14 @@ fn spawn_slot_router(
     Ok(Arc::from(spawn_adapters_with_env(
         adapters,
         repo_root,
-        probe,
+        false,
         &env,
-        Some(health),
+        Some((slot, workers)),
         layout,
     )?))
 }
 
-/// Spawn a guard router, the fast AST staging router and `workers` worker routers for
-/// `adapters` (`probe`: health-check every stdio sidecar, see [`spawn_adapters_checked`]). With
+/// Configure lazy guard, fast AST and compiler worker routers for `adapters`. With
 /// `cache_root` ([`adapter_cache_root`]) every slot gets its own scratch / target dirs
 /// ([`adapter_slot_dirs`]: `guard`, `fast`, `w0`, `w1`, ...).
 fn spawn_live_routers(
@@ -2002,21 +2069,11 @@ fn spawn_live_routers(
     repo_root: Option<&Path>,
     cache_root: Option<&Path>,
     workers: usize,
-    probe: bool,
     layout: &RepoLayout,
 ) -> Result<(LiveRouters, AdapterWorkers), RegistryError> {
     let mut health = AdapterWorkers::new();
-    let mut spawn = |slot: &str| {
-        spawn_slot_router(
-            adapters,
-            repo_root,
-            cache_root,
-            slot,
-            probe,
-            &mut health,
-            layout,
-        )
-    };
+    let mut spawn =
+        |slot: &str| spawn_slot_router(adapters, repo_root, cache_root, slot, &mut health, layout);
     let guard = spawn(GUARD_SLOT)?;
     let fast = spawn(FAST_SLOT)?;
     let workers = (0..workers.max(1))
@@ -2067,7 +2124,7 @@ fn spawn_adapters_with_env(
     repo_root: Option<&Path>,
     probe: bool,
     extra_env: &[(String, String)],
-    mut health: Option<&mut AdapterWorkers>,
+    mut live_slot: Option<(&str, &mut AdapterWorkers)>,
     layout: &RepoLayout,
 ) -> Result<Box<dyn LanguageAdapter>, RegistryError> {
     let mut owned_env: Vec<(String, String)> = Vec::with_capacity(extra_env.len() + 1);
@@ -2118,6 +2175,21 @@ fn spawn_adapters_with_env(
         }
         if program == "builtin" && args.is_empty() {
             match language.as_str() {
+                sace_adapter_ts::LANGUAGE => {
+                    let mut adapter = repo_root
+                        .map_or_else(sace_adapter_ts::TsAdapter::default, |root| {
+                            sace_adapter_ts::TsAdapter::with_repo_root(root.to_path_buf())
+                        });
+                    if let Some(project) = layout
+                        .config()
+                        .and_then(|config| config.adapter(language))
+                        .and_then(|configured| configured.project.as_deref())
+                    {
+                        adapter = adapter.with_layout_project(PathBuf::from(project));
+                    }
+                    router.register(language.clone(), Box::new(adapter));
+                    continue;
+                }
                 "markdown" => {
                     enable_markdown = true;
                     continue;
@@ -2157,9 +2229,20 @@ fn spawn_adapters_with_env(
                     );
                     continue;
                 }
+                sace_adapter_sfc::LANGUAGE => {
+                    register_sfc(&mut router, adapters, repo_root);
+                    continue;
+                }
+                "python" => {
+                    router.register(
+                        language.clone(),
+                        Box::new(sace_adapter_py::PyAdapter::new()),
+                    );
+                    continue;
+                }
                 _ => {
                     return Err(RegistryError::Adapter(format!(
-                        "adapter `{language}` does not have a builtin implementation (supported: markdown, css, html, config, sql, text, hcl)"
+                        "adapter {language} does not have a builtin implementation (supported: markdown, css, html, config, sql, text, hcl, sfc, python, typescript)"
                     )));
                 }
             }
@@ -2176,6 +2259,48 @@ fn spawn_adapters_with_env(
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
+        if let Some((slot, workers)) = &mut live_slot {
+            let slots = workers.entry(language.clone()).or_default();
+            let child = if *slot != GUARD_SLOT
+                && *slot != FAST_SLOT
+                && matches!(
+                    language.as_str(),
+                    "python"
+                        | "javascript"
+                        | "quint"
+                        | "sfc"
+                        | "vue"
+                        | "svelte"
+                        | "astro"
+                        | "php"
+                        | "ruby"
+                )
+                && let Some(guard) = slots.first()
+            {
+                Arc::clone(guard)
+            } else {
+                let declared: &[&str] = if language == "rust" {
+                    &[
+                        "Cargo.toml",
+                        "Cargo.lock",
+                        "rust-toolchain",
+                        "rust-toolchain.toml",
+                        ".cargo/config",
+                        ".cargo/config.toml",
+                    ]
+                } else {
+                    &[]
+                };
+                let child = Arc::new(
+                    StdioAdapter::lazy_with_env(language.clone(), mode, program, &arg_refs, &envs)
+                        .with_auxiliary_discovery(declared, slots.first().map(Arc::as_ref)),
+                );
+                slots.push(Arc::clone(&child));
+                child
+            };
+            router.register_shared_with_mode(language.clone(), child, mode);
+            continue;
+        }
         let child = StdioAdapter::spawn_with_env(language.clone(), mode, program, &arg_refs, &envs)
             .map_err(|e| {
                 RegistryError::Adapter(format!("failed to spawn `{language}` adapter: {e}"))
@@ -2197,12 +2322,6 @@ fn spawn_adapters_with_env(
                     "`{language}` adapter answered its startup probe without `compat`: {reply}"
                 )));
             }
-        }
-        if let Some(workers) = health.as_deref_mut() {
-            workers
-                .entry(language.clone())
-                .or_default()
-                .push(child.health());
         }
         router.register_with_mode(language.clone(), Box::new(child), mode);
     }
@@ -2347,6 +2466,72 @@ impl Drop for OpenFlight<'_> {
                 .unwrap_or_else(|| Err(RegistryError::OpenInterrupted(self.repo_id.to_string()))),
         );
     }
+}
+
+#[cfg(test)]
+mod sfc_registry_tests {
+    use super::{register_sfc, spawn_adapters};
+    use sace_engine::RouterAdapter;
+
+    #[test]
+    fn builtin_sfc_claims_all_three_framework_extensions() {
+        let adapter = spawn_adapters(&[("sfc".into(), vec!["builtin".into()])], None)
+            .expect("SFC is a built-in adapter");
+        for (path, language) in [
+            ("App.vue", "vue"),
+            ("App.svelte", "svelte"),
+            ("App.astro", "astro"),
+        ] {
+            assert_eq!(adapter.language_for_path(path).as_deref(), Some(language));
+        }
+    }
+
+    #[test]
+    fn explicit_dialect_route_wins_over_sfc_builtin() {
+        let mut router =
+            RouterAdapter::new().with("vue", Box::new(sace_adapter_html::HtmlAdapter::new()));
+        let configured = [("vue".into(), vec!["external-vue-adapter".into()])];
+        register_sfc(&mut router, &configured, None);
+        assert_eq!(
+            router
+                .adapter_for("vue")
+                .map(sace_engine::LanguageAdapter::language),
+            Some("html")
+        );
+        assert_eq!(
+            router
+                .adapter_for("svelte")
+                .map(sace_engine::LanguageAdapter::language),
+            Some("svelte"),
+        );
+    }
+}
+
+#[test]
+fn typescript_builtin_routes_ts_and_js_in_process_and_keeps_explicit_stdio() {
+    let builtin = parse_adapter_specs(&["typescript=builtin"]).unwrap();
+    let native = spawn_adapters_checked(&builtin, None, true).unwrap();
+    for path in [
+        "src/index.ts",
+        "src/app.tsx",
+        "src/script.mjs",
+        "src/helper.cjs",
+    ] {
+        assert_eq!(
+            native.language_for_path(path).as_deref(),
+            Some("typescript")
+        );
+    }
+    assert!(
+        native
+            .validation_auxiliary_files()
+            .iter()
+            .any(|file| file == "tsconfig.*.json")
+    );
+    let missing =
+        parse_adapter_specs(&["typescript=sace-test-missing-typescript-stdio-command"]).unwrap();
+    let error = spawn_adapters_checked(&missing, None, true).err().unwrap();
+    assert!(error.to_string().contains("failed to spawn"));
 }
 
 #[cfg(test)]
@@ -3118,7 +3303,7 @@ mod tests {
             let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
             let snap = store.get_snapshot(&commit.snapshot_id).unwrap();
             let (routers, _) =
-                spawn_live_routers(&combined, None, None, 1, true, &RepoLayout::default()).unwrap();
+                spawn_live_routers(&combined, None, None, 1, &RepoLayout::default()).unwrap();
             let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
             let scratch = ScratchDir::create("live").unwrap();
             let plan = promote::plan_promotion(
@@ -3306,5 +3491,42 @@ mod tests {
         );
         drop(router);
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn register_sfc(router: &mut RouterAdapter, configured: &[AdapterSpec], repo_root: Option<&Path>) {
+    use sace_adapter_sfc::{SfcAdapter, SfcDialect};
+
+    for dialect in [SfcDialect::Vue, SfcDialect::Svelte, SfcDialect::Astro] {
+        let language = dialect.language();
+        if configured.iter().any(|(explicit, _)| explicit == language) {
+            continue;
+        }
+        let mut adapter = SfcAdapter::new().with_dialect(dialect);
+        if let Some(root) = repo_root {
+            adapter = adapter.with_repo_root(root.to_path_buf());
+        }
+        router.register(language, Box::new(adapter));
+    }
+}
+
+#[cfg(test)]
+mod python_route_tests {
+    use super::{RegistryError, parse_adapter_specs, probe_adapters};
+
+    #[test]
+    fn python_builtin_routes_in_process() -> Result<(), RegistryError> {
+        let adapters = parse_adapter_specs(&["python=builtin"])?;
+        probe_adapters(&adapters, None)
+    }
+
+    #[test]
+    fn explicit_python_stdio_command_takes_precedence() -> Result<(), RegistryError> {
+        let adapters = parse_adapter_specs(&["python=sace-test-nonexistent-python-sidecar"])?;
+        let result = probe_adapters(&adapters, None);
+        assert!(
+            matches!(result, Err(RegistryError::Adapter(message)) if message.contains("failed to spawn"))
+        );
+        Ok(())
     }
 }

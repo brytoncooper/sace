@@ -32,15 +32,23 @@ Keep each adapter entry current when updating an upstream compiler or parser.
 
 `cargo xtask ci` runs the core suites.
 
+Native TypeScript validation finds `tsgo` or `tsc` on the server's `PATH`. Set `SACE_TS_OXLINT=1` to run `oxlint` as part of validation.
+
+The server's Python route uses the in-process Ruff syntax gate and starts a checker only during validation. It tries `ty`, then `pyrefly`, then `SACE_PY_CHECKER` if set or `pyright` and `mypy` on `PATH`. The configured value is a program name or executable path. A custom name uses the Pyright JSON interface. With no checker installed, validation runs the syntax gate. Type checkers receive the projected Python files and tracked `pyproject.toml`, `ty.toml`, `pyrightconfig.json`, `mypy.ini`, and `setup.cfg`. Executable checker configuration, such as mypy plugins and Pyrefly script commands, is rejected. An explicit `python=<program>,<args>` registration selects the stdio adapter.
+
 | Adapter | Location | Upstream Compiler / Parser | What can trigger an update | Primary Regression Suite |
-| TypeScript / JavaScript | `adapters/ts` | `typescript` Compiler API (`tsgo` / `tsc`) | New TS syntax/declaration forms, `tsconfig.json` resolution flags (`rootDirs`, `moduleResolution`) | `npm --prefix adapters/ts test` + `sace-sim` (`ts_adapter`, `overloads`) |
+|---|---|---|---|---|
+| TypeScript / JavaScript (`--adapter typescript=builtin`) | `crates/sace-adapter-ts` | Oxc parser, semantic analysis and resolver, with ephemeral `tsgo` (`tsc` fallback) and opt-in `oxlint` (`SACE_TS_OXLINT=1`) | TS syntax, module resolution or compiler diagnostic format changes | `cargo test -p sace-adapter-ts` + `sace-server` registry tests |
+| TypeScript / JavaScript (stdio override) | `adapters/ts` | `typescript` Compiler API (`tsgo` / `tsc`) | TS syntax, declaration forms and module resolution flags | `npm --prefix adapters/ts test` + `sace-sim` (`ts_adapter`, `overloads`) |
 | Rust | `adapters/rs` | `syn`, `cargo`, `rustc`, optional `rust-analyzer` | New Rust editions/syntax, Cargo JSON message schema changes, proc-macro/workspace changes | `cargo test --manifest-path adapters/rs/Cargo.toml` + `rs_adapter_e2e` |
-| Python | `adapters/py` | Python stdlib `ast`, optional `pyright` | New Python AST nodes across minor releases, Pyright CLI/JSON output changes | `python3 -I -B adapters/py/test_sace_adapter_py.py` + `py_adapter_e2e` |
+| Python (`python=builtin`) | `crates/sace-adapter-py` | Ruff Python parser, ephemeral `ty`, `pyrefly`, or the configured fallback | New Python syntax, Ruff AST or checker diagnostic formats | `cargo test -p sace-adapter-py` |
+| Python stdio override | `adapters/py` | Python stdlib `ast` | New Python AST nodes across minor releases | `python3 -I -B adapters/py/test_sace_adapter_py.py` + `py_adapter_e2e` |
 | Quint (`.qnt`) | `adapters/quint` ([README](../adapters/quint/README.md)) | `@informalsystems/quint` (in-process parser, name resolution, type / effect / mode checker; `quint typecheck` CLI fallback) | New Quint declaration / expression syntax, `@informalsystems/quint` library API or `QNT` error-code changes, `quint typecheck` / `quint test` CLI output changes | `npm --prefix adapters/quint test` + `sace-sim` (`quint_adapter`) |
 | Lean 4 (`.lean`) | `adapters/lean` | `lean` / Lake from the project's `lean-toolchain` | Lean command syntax or Lake target and diagnostic changes | `cargo test --manifest-path adapters/lean/Cargo.toml` |
 | Markdown | `crates/sace-adapter-md` | Pure-Rust std parser | Rarely (CommonMark / GFM heading & link rules) | `cargo test -p sace-adapter-md` |
 | HTML / SVG / Templates | `crates/sace-adapter-html` | Pure-Rust std parser | Rarely (HTML5 + Angular/Blade template syntax) | `cargo test -p sace-adapter-html` |
 | CSS / SCSS / Sass / Less | `crates/sace-adapter-css` | Pure-Rust std parser | New CSS at-rules / nesting syntax | `cargo test -p sace-adapter-css` |
+| Vue / Svelte / Astro (`--adapter sfc=builtin`) | `crates/sace-adapter-sfc` | SACE HTML and CSS parsers, Oxc, optional framework CLIs | Framework component syntax and checker diagnostic formats | `cargo test -p sace-adapter-sfc` |
 | Config (JSON/TOML/YAML/Env/CI) | `crates/sace-adapter-config` | Pure-Rust std parser | GitHub Actions / Compose / `.env.example` schema additions | `cargo test -p sace-adapter-config` |
 | Generic Text / Passthrough (`.txt`, `.tmpl`, `.gotmpl`, `.nix`, `.nsi`, `.ini`, `.cfg`, `.csv`, ... or `SACE_TEXT_EXTENSIONS` globs; `--adapter text=builtin[:<pattern>,...]`) | `crates/sace-adapter-text` | None: lossless whole-file bytes (UTF-8 / NUL / 8 MiB guards, std-only glob matcher) | Rarely (new default extensions; registered as the router's fallback, so a configured specific adapter always keeps its files) | `cargo test -p sace-adapter-text` + `text_containers_e2e` |
 

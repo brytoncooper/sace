@@ -1122,7 +1122,7 @@ fn sync_state(
 fn repo_status(
     state: &AppState,
     entry: &RepoEntry,
-    live_adapters: Option<Vec<(String, &'static str)>>,
+    live_adapters: Option<Vec<Value>>,
     now_ms: u64,
 ) -> Value {
     let (db_bytes, db_missing) = match std::fs::metadata(&entry.db_path) {
@@ -1211,7 +1211,7 @@ fn repo_status(
         "container_count": graph.as_ref().map(|value| value.container_count),
         "last_commit": graph.as_ref().and_then(|value| value.last_commit.as_ref()),
         "active_leases": leases,
-        "adapters": adapter_status(state, entry, live_adapters),
+        "adapters": live_adapters.unwrap_or_else(|| adapter_status(state, entry, None)),
         "git_sync": git_sync,
         "branches": graph.as_ref().map_or(&[][..], |value| value.branches.as_slice()),
         "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
@@ -1314,22 +1314,37 @@ fn connected_machines(clients: &[ClientSeen], now_ms: u64) -> Vec<MachineStatus>
 fn adapter_status(
     state: &AppState,
     entry: &RepoEntry,
-    live_adapters: Option<Vec<(String, &'static str)>>,
+    handle: Option<&crate::registry::RepoHandle>,
 ) -> Vec<Value> {
-    let adapters = live_adapters.unwrap_or_else(|| {
-        let specs = if entry.adapters.is_empty() {
-            &state.registry.config().default_adapters
-        } else {
-            &entry.adapters
-        };
-        specs
-            .iter()
-            .map(|(language, _)| (language.clone(), "idle"))
-            .collect()
-    });
+    let residency = handle.map_or_else(Vec::new, crate::registry::RepoHandle::adapter_residency);
+    let adapters = handle.map_or_else(
+        || {
+            let specs = if entry.adapters.is_empty() {
+                &state.registry.config().default_adapters
+            } else {
+                &entry.adapters
+            };
+            specs
+                .iter()
+                .map(|(language, _)| (language.clone(), "idle"))
+                .collect()
+        },
+        crate::registry::RepoHandle::adapter_health,
+    );
     adapters
         .into_iter()
-        .map(|(language, health)| json!({ "language": language, "health": health }))
+        .map(|(language, health)| {
+            let resident = residency.iter().find(|adapter| adapter.language == language);
+            json!({
+                "language": language,
+                "health": health,
+                "residency": resident.map_or("sleeping", |adapter| adapter.state),
+                "live_pids": resident.map_or(0, |adapter| adapter.live_pids),
+                "last_used_ms": resident.and_then(|adapter| adapter.last_used_ms),
+                "idle_ttl_secs": resident.map_or(state.registry.config().adapter_idle_secs, |adapter| adapter.idle_ttl_secs),
+                "rss_bytes": resident.map_or(0, |adapter| adapter.rss_bytes),
+            })
+        })
         .collect()
 }
 
@@ -1417,7 +1432,10 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         if !allowed(handle.repo_id()) {
             continue;
         }
-        adapters.insert(handle.repo_id().to_owned(), handle.adapter_health());
+        adapters.insert(
+            handle.repo_id().to_owned(),
+            adapter_status(state, &handle.entry(), Some(&handle)),
+        );
         let pool = handle.compiler_pool();
         queue_depth += pool.queued();
         active_workers += pool.max_workers().saturating_sub(pool.idle_workers());

@@ -469,6 +469,29 @@ fn every_router_slot_gets_a_private_scratch_and_target_dir() {
     assert_eq!(handle.adapter_cache_dir(), Some(root.as_path()));
     let mut slots = vec![GUARD_SLOT.to_owned(), FAST_SLOT.to_owned()];
     slots.extend((0..COMPILER_WORKERS).map(worker_slot));
+    for slot in &slots {
+        let (scratch, _) = sace_server::registry::adapter_slot_dirs(&root, slot);
+        assert!(!scratch.join("slot-env").exists(), "open started {slot}");
+    }
+
+    let old = Contract::new("rust", "old");
+    let new = Contract::new("rust", "new");
+    let _ = handle.adapter().classify_compat(&old, &new);
+    let _ = handle.fast_adapter().classify_compat(&old, &new);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut leases = Vec::new();
+    for _ in 0..COMPILER_WORKERS {
+        let acquire = std::pin::pin!(handle.compiler_pool().acquire());
+        let std::task::Poll::Ready(Ok(mut lease)) = acquire.poll(&mut context) else {
+            panic!("an unused compiler slot should be immediately available");
+        };
+        lease
+            .run_inline(|adapter| adapter.classify_compat(&old, &new))
+            .unwrap();
+        leases.push(lease);
+    }
+    drop(leases);
+
     let mut scratches = BTreeSet::new();
     let mut targets = BTreeSet::new();
     for slot in &slots {

@@ -192,54 +192,11 @@ fn rust_adapter_bin() -> PathBuf {
 }
 
 fn seed_rust_repo(server: &TestServer) -> (SqliteStore, String, String) {
-    let root = server.scratch.0.join("fixture");
-    std::fs::create_dir_all(root.join("src")).expect("create Rust fixture source directory");
-    std::fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .expect("write Rust fixture manifest");
-    std::fs::write(
-        root.join("src/lib.rs"),
+    seed_rust_repo_with_source(
+        server,
         "pub fn caller_fn() -> u64 { u64::from(helper_fn()) }\n\
          pub fn helper_fn() -> u32 { 42 }\n",
     )
-    .expect("write Rust fixture source");
-    let imported = server
-        .state
-        .registry
-        .import_repo_with_adapters(
-            "fixture",
-            &root,
-            "seed",
-            vec![(
-                "rust".to_owned(),
-                vec![
-                    rust_adapter_bin()
-                        .to_str()
-                        .expect("Rust adapter path")
-                        .to_owned(),
-                ],
-            )],
-        )
-        .expect("import Rust fixture");
-    let store = SqliteStore::open(imported.entry.db_path, 32).expect("open fixture store");
-    let commit = store
-        .get_commit(&imported.commit_id)
-        .expect("read fixture commit");
-    let snapshot = store
-        .get_snapshot(&commit.snapshot_id)
-        .expect("read fixture snapshot");
-    let symbol_id = |name| {
-        snapshot
-            .symbols
-            .values()
-            .find(|symbol| symbol.display_name == name)
-            .expect("find fixture function")
-            .symbol_id
-            .clone()
-    };
-    (store, symbol_id("helper_fn"), symbol_id("caller_fn"))
 }
 
 #[tokio::test]
@@ -587,4 +544,119 @@ async fn chunked_folder_upload_stages_then_finalizes() {
         std::fs::read(root.join("src/lib.rs")).expect("chunked source"),
         source
     );
+}
+
+fn seed_rust_repo_with_source(server: &TestServer, source: &str) -> (SqliteStore, String, String) {
+    let root = server.scratch.0.join("fixture");
+    std::fs::create_dir_all(root.join("src")).expect("create Rust fixture source directory");
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Rust fixture manifest");
+    std::fs::write(root.join("src/lib.rs"), source).expect("write Rust fixture source");
+    let imported = server
+        .state
+        .registry
+        .import_repo_with_adapters(
+            "fixture",
+            &root,
+            "seed",
+            vec![(
+                "rust".to_owned(),
+                vec![
+                    rust_adapter_bin()
+                        .to_str()
+                        .expect("Rust adapter path")
+                        .to_owned(),
+                ],
+            )],
+        )
+        .expect("import Rust fixture");
+    let store = SqliteStore::open(imported.entry.db_path, 32).expect("open fixture store");
+    let commit = store
+        .get_commit(&imported.commit_id)
+        .expect("read fixture commit");
+    let snapshot = store
+        .get_snapshot(&commit.snapshot_id)
+        .expect("read fixture snapshot");
+    let symbol_id = |name| {
+        snapshot
+            .symbols
+            .values()
+            .find(|symbol| symbol.display_name == name)
+            .expect("find fixture function")
+            .symbol_id
+            .clone()
+    };
+    (store, symbol_id("helper_fn"), symbol_id("caller_fn"))
+}
+
+#[tokio::test]
+async fn commit_diff_classifies_graph_native_rust_impl_scope_move() {
+    let server = TestServer::new();
+    let reader = server.token("scope-reader", Role::Read);
+    let source = concat!(
+        "pub struct Foo;\n\n",
+        "impl Foo {\n",
+        "    pub fn existing() -> u32 { 1 }\n",
+        "}\n\n",
+        "pub fn helper_fn() -> u32 { 42 }\n\n",
+        "pub fn caller_fn() -> u32 { helper_fn() }\n",
+    );
+    let (mut store, helper_id, caller_id) = seed_rust_repo_with_source(&server, source);
+    let (_, base) = store.head_snapshot("main").expect("read scope move base");
+    let parent = base
+        .live_symbols()
+        .map(|(_, symbol)| symbol)
+        .find(|symbol| symbol.display_name == "impl_Foo")
+        .expect("find impl Foo");
+    let mut helper = base.symbols[&helper_id].clone();
+    assert_eq!(helper.parent_id, None);
+    helper.parent_id = Some(parent.symbol_id.clone());
+    let mut caller = base.symbols[&caller_id].clone();
+    caller.body = caller.body.replace("helper_fn()", "Foo::helper_fn()");
+
+    let repo = server
+        .state
+        .registry
+        .open_or_get("fixture")
+        .expect("open Rust fixture");
+    let adapter = repo.adapter();
+    let mut engine = sace_engine::CommitEngine::new(2);
+    let tx = engine
+        .begin_tx(&mut store, "scope-mover", "main")
+        .expect("begin scope move");
+    engine
+        .stage_write(&store, adapter.as_ref(), tx, helper, BTreeSet::new())
+        .expect("stage the formerly free function under the impl");
+    let diagnostics = engine
+        .stage_write(&store, adapter.as_ref(), tx, caller, BTreeSet::new())
+        .expect("stage the adapted caller");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let commit = engine
+        .commit(&mut store, adapter.as_ref(), tx)
+        .expect("commit scope move");
+
+    let diff = get_json(
+        &server,
+        &reader,
+        &format!("/v1/repos/fixture/commits/{}/diff", commit.commit_id),
+    )
+    .await;
+    let scopes = diff["refactors"]["scope_moves"]
+        .as_array()
+        .expect("scope move list");
+    assert_eq!(scopes.len(), 1, "{diff}");
+    assert_eq!(scopes[0]["symbol_id"], helper_id);
+    assert!(scopes[0]["old_parent"].is_null());
+    assert_eq!(scopes[0]["new_parent"], parent.symbol_id);
+    let helper = diff["changes"]
+        .as_array()
+        .expect("commit diff changes")
+        .iter()
+        .find(|row| row["symbol_id"] == helper_id)
+        .expect("scope move row");
+    assert_eq!(helper["move_info"]["kind"], "scope_moved");
+    assert_eq!(helper["adapted_callers"][0]["symbol_id"], caller_id);
 }

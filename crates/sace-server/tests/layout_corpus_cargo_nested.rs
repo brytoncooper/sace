@@ -10,7 +10,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const APP: &str = "nested/app/src/lib.rs";
-const ORIGINAL: &str = "// Preserve this header.\n\npub fn estimate() -> u32 {\n    shared::base() + 1\n}\n\npub fn untouched() -> u32 {\n    estimate() + shared::base()\n}\n";
+const ORIGINAL: &str = concat!(
+    "// Preserve this header.\n\n",
+    "pub fn estimate() -> u32 {\n    shared::base() + 1\n}\n\n",
+    "pub fn untouched() -> u32 {\n    estimate() + shared::base()\n}\n\n",
+    "pub struct Calculator;\n\n",
+    "impl Calculator { // Keep this comment.\n\n",
+    "    #[cfg(not(any()))]\n",
+    "    pub fn adjusted(&self) -> u32 {\n",
+    "        shared::base() + 10\n",
+    "    } // Keep the method's trailing comment.\n\n",
+    "    pub fn base(&self) -> u32 { shared::base() }\n",
+    "}\n",
+);
 
 struct Scratch(PathBuf);
 
@@ -116,16 +128,7 @@ fn stage(server: &mut McpServer, repo: &RepoHandle, symbol: &str, old: &str, new
 
 #[test]
 fn nested_cargo_path_dependency_round_trip() {
-    let adapter = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../adapters/rs/target/debug")
-        .join(format!("sace-adapter-rs{}", std::env::consts::EXE_SUFFIX));
-    if !adapter.is_file() {
-        eprintln!(
-            "Skipping nested Cargo corpus test: build {}",
-            adapter.display()
-        );
-        return;
-    }
+    let adapter = rust_adapter_bin();
     let scratch = std::env::temp_dir().join(format!("sace-layout-cargo-{}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let scratch = Scratch(scratch);
@@ -165,7 +168,38 @@ fn nested_cargo_path_dependency_round_trip() {
         "shared::base() + 1",
         "shared::base() + 2",
     );
-    let committed = ok(&mut server, &repo, "commit", json!({"tx_id": tx}));
+    ok(&mut server, &repo, "commit", json!({"tx_id": tx}));
+
+    let method = ok(
+        &mut server,
+        &repo,
+        "search_symbols",
+        json!({"query": "adjusted"}),
+    );
+    let method = method["matches"][0]["symbol_id"].as_str().unwrap();
+    let parent = ok(
+        &mut server,
+        &repo,
+        "search_symbols",
+        json!({"query": "impl_Calculator"}),
+    );
+    let parent = parent["matches"][0]["symbol_id"].as_str().unwrap();
+    let child = ok(
+        &mut server,
+        &repo,
+        "read_symbol",
+        json!({"symbol_id": method}),
+    );
+    assert_eq!(child["symbol"]["parent_id"], parent);
+    let method_tx = stage(
+        &mut server,
+        &repo,
+        method,
+        "shared::base() + 10",
+        "shared::base() + 20",
+    );
+    let committed = ok(&mut server, &repo, "commit", json!({"tx_id": method_tx}));
+
     let tx = stage(
         &mut server,
         &repo,
@@ -186,12 +220,11 @@ fn nested_cargo_path_dependency_round_trip() {
     );
     assert!(git(&root, &["status", "--porcelain", "--untracked-files=all"]).is_empty());
 
-    // Ask Git for the exact expected patch using a one-line edit to the original fixture.
-    write(
-        &root,
-        APP,
-        &ORIGINAL.replace("shared::base() + 1", "shared::base() + 2"),
-    );
+    // Ask Git for the exact expected patch from the two edits.
+    let expected_source = ORIGINAL
+        .replace("shared::base() + 1\n", "shared::base() + 2\n")
+        .replace("shared::base() + 10", "shared::base() + 20");
+    write(&root, APP, &expected_source);
     let diff_args = [
         "diff",
         "--no-ext-diff",
@@ -214,7 +247,29 @@ fn nested_cargo_path_dependency_round_trip() {
     assert_eq!(export["spliced"], json!([APP]));
     assert_eq!(git(&root, &diff_args), expected);
     assert_eq!(
+        fs::read(root.join(APP)).unwrap(),
+        expected_source.as_bytes()
+    );
+    assert_eq!(
         git(&root, &["status", "--porcelain", "--untracked-files=all"]),
         format!(" M {APP}\n").into_bytes()
     );
+}
+
+fn rust_adapter_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("SACE_RS_ADAPTER_BIN") {
+        return PathBuf::from(bin);
+    }
+    let adapter_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/rs");
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["build", "--quiet", "--locked"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .current_dir(&adapter_dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "Rust fixture adapter build failed");
+    adapter_dir
+        .join("target/debug")
+        .join(format!("sace-adapter-rs{}", std::env::consts::EXE_SUFFIX))
 }

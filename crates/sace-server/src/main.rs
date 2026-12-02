@@ -41,6 +41,8 @@ Commands:
                  --bind <addr:port> (127.0.0.1:8443)  --data-dir <dir> (./sace-data)
                  --cert <pem> --key <pem> [--client-ca <pem>] | --insecure-http
                  [--lease-ms <ms>] [--workers <n> (cores/2 clamped to 4..=16)]
+                 [--adapter-idle-secs <secs> ($SACE_ADAPTER_IDLE_SECS, default 600, 0=off)]
+                   Reap unused stdio language adapters after this many seconds
                  [--two-phase-max-symbols <n> (unlimited, 0=off)]
                  [--tx-warn-threshold <n> (20, 0=off): soft advisory once a tx stages >= n items]
                  [--memory-budget-mb <MiB> (min(70% RAM, 80% cgroup memory.max))]: Compile /
@@ -322,6 +324,17 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
     let lease_ms: u64 = args.parsed("lease-ms", defaults.default_lease_ms)?;
     let workers: usize = args.parsed("workers", defaults.compiler_workers_per_repo)?;
     let test_slots: usize = args.parsed("test-slots", defaults.test_slots_per_repo)?;
+    let adapter_idle_secs = if args.opt("adapter-idle-secs").is_some() {
+        args.parsed("adapter-idle-secs", defaults.adapter_idle_secs)?
+    } else {
+        match std::env::var("SACE_ADAPTER_IDLE_SECS") {
+            Ok(raw) => raw.parse().map_err(|_| {
+                CliError("SACE_ADAPTER_IDLE_SECS must be a non-negative integer".to_owned())
+            })?,
+            Err(std::env::VarError::NotPresent) => defaults.adapter_idle_secs,
+            Err(error) => return err(format!("cannot read SACE_ADAPTER_IDLE_SECS: {error}")),
+        }
+    };
     let memory_budget_mb = match args.opt("memory-budget-mb") {
         None => None,
         Some(raw) => match raw.trim().parse::<u64>() {
@@ -380,6 +393,7 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
         data_dir,
         default_lease_ms: lease_ms,
         compiler_workers_per_repo: workers,
+        adapter_idle_secs,
         two_phase_max_symbols: args
             .parsed("two-phase-max-symbols", defaults.two_phase_max_symbols)?,
         tx_warn_threshold: args.parsed("tx-warn-threshold", defaults.tx_warn_threshold)?,
@@ -560,6 +574,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         "client-ca",
         "lease-ms",
         "workers",
+        "adapter-idle-secs",
         "two-phase-max-symbols",
         "tx-warn-threshold",
         "test-slots",
@@ -1559,6 +1574,7 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     let mut registry_config = RegistryConfig::new(&config.data_dir);
     registry_config.default_lease_ms = config.default_lease_ms;
     registry_config.compiler.max_workers = config.compiler_workers_per_repo;
+    registry_config.adapter_idle_secs = config.adapter_idle_secs;
     registry_config.compiler.max_queue_depth = config.max_compile_queue;
     registry_config.two_phase_max_symbols = config.two_phase_max_symbols;
     registry_config.tx_warn_threshold = config.tx_warn_threshold;

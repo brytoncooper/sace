@@ -102,14 +102,33 @@ fn impl_members(surface: &str) -> BTreeSet<String> {
         .collect()
 }
 
+fn associated_metadata(body: &str) -> (Option<extract::ItemInfo>, String, String) {
+    let Ok(item) = extract::parse_impl_member(body) else {
+        return (None, extract::collapse(body), String::new());
+    };
+    let Some((info, attrs)) = extract::impl_member_info(&item) else {
+        return (None, extract::collapse(body), String::new());
+    };
+    (
+        Some(info),
+        extract::impl_member_surface(body, &item),
+        extract::doc_of(attrs),
+    )
+}
+
 /// Accept a partial `symbol` object (e.g. just `body` + `container_id` for a new symbol), filling
 /// every missing `SymbolVersion` field from the body itself.
 fn partial_symbol(v: &Value) -> Result<SymbolVersion, String> {
     let obj = v.as_object().ok_or("`symbol` must be an object")?;
     let body = obj.get("body").and_then(Value::as_str).unwrap_or_default();
-    let info = parse_single_item(body)
-        .ok()
-        .and_then(|it| item_info(&it, 0));
+    let (info, surface, doc) = if obj.get("parent_id").and_then(Value::as_str).is_some() {
+        associated_metadata(body)
+    } else {
+        let info = parse_single_item(body)
+            .ok()
+            .and_then(|it| item_info(&it, 0));
+        (info, surface_for(body), extract::doc_for(body))
+    };
     let mut full = json!({
         "symbol_id": "__new_symbol__",
         "alive": true,
@@ -121,8 +140,8 @@ fn partial_symbol(v: &Value) -> Result<SymbolVersion, String> {
         "parent_id": null,
         "visibility": info.as_ref().map(|i| i.visibility.clone()).unwrap_or_else(|| "private".into()),
         "body": body,
-        "doc": extract::doc_for(body),
-        "contract": Contract::new(import::LANGUAGE, &surface_for(body)),
+        "doc": doc,
+        "contract": Contract::new(import::LANGUAGE, &surface),
         "refs": [],
         "order_rank": 0,
         "body_hash": "",
@@ -173,6 +192,7 @@ fn resolve_and_extract(state: &mut CheckState, params: &Value) -> Result<Value, 
             .values()
             .filter(|s| {
                 s.alive
+                    && s.parent_id.is_none()
                     && resolve::base_name(&s.display_name) == name
                     && s.symbol_id != symbol.symbol_id
             })
@@ -186,12 +206,18 @@ fn resolve_and_extract(state: &mut CheckState, params: &Value) -> Result<Value, 
         .iter()
         .filter(|n| candidates.contains_key(*n))
         .collect();
+    let (surface, doc) = if symbol.parent_id.is_some() {
+        let (_, surface, doc) = associated_metadata(&symbol.body);
+        (surface, doc)
+    } else {
+        (surface_for(&symbol.body), extract::doc_for(&symbol.body))
+    };
     Ok(json!({
         "refs": refs,
         "unresolved": unresolved,
         "candidates": candidates,
-        "contract": Contract::new(import::LANGUAGE, &surface_for(&symbol.body)),
-        "doc": extract::doc_for(&symbol.body),
+        "contract": Contract::new(import::LANGUAGE, &surface),
+        "doc": doc,
     }))
 }
 

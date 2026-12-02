@@ -1,0 +1,174 @@
+mod parity {
+    //! Exercise the public native adapter contract against a real compiler when installed.
+    use sace_adapter_config::ConfigAdapter;
+    use sace_adapter_ts::TsAdapter;
+    use sace_engine::{LanguageAdapter, RouterAdapter};
+    use sace_model::{Snapshot, SymbolId};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    #[derive(Debug)]
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn checked_symbol(snapshot: &Snapshot, name: &str) -> SymbolId {
+        snapshot
+            .live_symbols()
+            .find(|(_, symbol)| symbol.display_name == name)
+            .map(|(id, _)| id.clone())
+            .unwrap()
+    }
+
+    fn available_checker() -> Option<&'static str> {
+        ["tsgo", "tsc"].into_iter().find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    #[test]
+    fn native_diagnostics_match_compiler_and_ignore_unchecked_siblings() {
+        let Some(compiler) = available_checker() else {
+            eprintln!("skipping real compiler parity: neither tsgo nor tsc is installed");
+            return;
+        };
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-parity-{}", std::process::id())));
+        fs::create_dir(&fixture.0).unwrap();
+        let source = concat!(
+            "export function checked(): number {\n",
+            "    return '🦀';\n",
+            "}\n",
+            "export function unchecked(): number {\n",
+            "    return 'ignored';\n",
+            "}\n",
+        );
+        fs::write(fixture.0.join("fixture.ts"), source).unwrap();
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        let snapshot = adapter
+            .import_files(&fixture.0.to_string_lossy(), &["fixture.ts".to_owned()])
+            .unwrap();
+        let checked = checked_symbol(&snapshot, "checked");
+        let unchecked = checked_symbol(&snapshot, "unchecked");
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let projected = &diagnostics[0];
+        assert_eq!(projected.symbol_id, checked);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == unchecked)
+        );
+        let direct = Command::new(compiler)
+            .current_dir(&fixture.0)
+            .args(["--noEmit", "--pretty", "false", "fixture.ts"])
+            .output()
+            .unwrap();
+        assert!(!direct.status.success());
+        let stdout = String::from_utf8(direct.stdout).unwrap();
+        let stderr = String::from_utf8(direct.stderr).unwrap();
+        let raw = format!("{stdout}{stderr}");
+        assert!(
+            raw.contains(&format!("fixture.ts({},", projected.line)),
+            "{raw}"
+        );
+        assert!(projected.message.contains("TS2322"), "{diagnostics:?}");
+        assert!(raw.contains("TS2322"), "{raw}");
+        assert_eq!(projected.line, 2);
+    }
+
+    #[test]
+    fn malformed_projected_ts_is_rejected_before_checker_spawn() {
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-hostile-{}", std::process::id())));
+        fs::create_dir(&fixture.0).unwrap();
+        fs::write(
+            fixture.0.join("hostile.ts"),
+            "export function damaged(): number {\n    return 42;\n}\n",
+        )
+        .unwrap();
+        let adapter = TsAdapter::default();
+        let mut snapshot = adapter
+            .import_files(&fixture.0.to_string_lossy(), &["hostile.ts".to_owned()])
+            .unwrap();
+        let id = checked_symbol(&snapshot, "damaged");
+        snapshot.symbols.get_mut(&id).unwrap().body =
+            "export function damaged(): number {\n    return \u{0};\n}\n".to_owned();
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([id.clone()]))
+            .unwrap_err();
+        assert_eq!(diagnostics[0].symbol_id, id);
+        assert_eq!(diagnostics[0].line, 2);
+        assert!(
+            diagnostics[0].message.starts_with("TypeScript syntax:"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn staged_tsconfig_variant_takes_precedence_over_the_checkout() {
+        if available_checker().is_none() {
+            eprintln!("skipping real compiler config overlay: neither tsgo nor tsc is installed");
+            return;
+        }
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-config-{}", std::process::id())));
+        fs::create_dir(&fixture.0).unwrap();
+        fs::write(
+            fixture.0.join("fixture.ts"),
+            "import { value } from '@project/dep';\nexport const checked: number = value;\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("dep.ts"), "export const value = 42;\n").unwrap();
+        fs::write(
+            fixture.0.join("tsconfig.json"),
+            r#"{"extends":"./tsconfig.paths.json"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("tsconfig.paths.json"),
+            r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"@project/dep":["./dep.ts"]}}}"#,
+        ).unwrap();
+        let adapter = RouterAdapter::new()
+            .with(
+                "typescript",
+                Box::new(TsAdapter::with_repo_root(fixture.0.clone())),
+            )
+            .with("config", Box::new(ConfigAdapter::new()));
+        let snapshot = adapter
+            .import_files(
+                &fixture.0.to_string_lossy(),
+                &[
+                    "fixture.ts",
+                    "dep.ts",
+                    "tsconfig.json",
+                    "tsconfig.paths.json",
+                ]
+                .map(str::to_owned),
+            )
+            .unwrap();
+        fs::write(
+            fixture.0.join("tsconfig.paths.json"),
+            r#"{"compilerOptions":{"paths":{"@project/dep":["./missing.ts"]}}}"#,
+        )
+        .unwrap();
+        let checked = checked_symbol(&snapshot, "checked");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked]))
+            .unwrap();
+    }
+}

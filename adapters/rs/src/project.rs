@@ -18,6 +18,110 @@ pub fn project(snap: &Snapshot, container_id: &str) -> Result<Projection, String
     project_with(snap, container_id, &snap.container_symbols(container_id))
 }
 
+/// Header of an internal impl layout comment. Projection removes it and its slots.
+pub const IMPL_LAYOUT_PREFIX: &str = "/*sace-rs-impl-layout:";
+
+fn append_mapped(
+    text: &mut String,
+    map: &mut Vec<SymbolMapEntry>,
+    source: &str,
+    symbol_id: Option<&str>,
+    line_offset: u32,
+) {
+    if source.is_empty() {
+        return;
+    }
+    let start_byte = text.len();
+    text.push_str(source);
+    map.push(SymbolMapEntry {
+        start_byte,
+        end_byte: text.len(),
+        line_offset,
+        symbol_id: symbol_id.map(String::from),
+    });
+}
+
+fn project_impl(
+    parent: &SymbolVersion,
+    children: &[&SymbolVersion],
+    text: &mut String,
+    map: &mut Vec<SymbolMapEntry>,
+) {
+    let layout = parent
+        .body
+        .strip_prefix(IMPL_LAYOUT_PREFIX)
+        .and_then(|body| body.split_once("*/"))
+        .and_then(|(key, body)| {
+            let key = key.parse::<u64>().ok()?;
+            let marker = format!("/*sace-rs-impl-slot-{key}:");
+            body.contains(&marker).then_some((marker, body))
+        });
+    let (marker, mut rest) = layout.map_or_else(
+        || (String::new(), parent.body.as_str()),
+        |(marker, body)| (marker, body),
+    );
+    let parent_id = Some(parent.symbol_id.as_str());
+    let positions: BTreeMap<&str, usize> = children
+        .iter()
+        .enumerate()
+        .map(|(i, child)| (child.symbol_id.as_str(), i))
+        .collect();
+    let mut next = 0;
+    let mut parent_line = 1;
+    while !marker.is_empty() {
+        let Some((gap, slot)) = rest.split_once(&marker) else {
+            break;
+        };
+        let Some((id, tail)) = slot.split_once("*/") else {
+            break;
+        };
+        append_mapped(text, map, gap, parent_id, parent_line);
+        parent_line += gap.bytes().filter(|&b| b == b'\n').count() as u32;
+        if let Some(&position) = positions.get(id)
+            && position >= next
+        {
+            for child in &children[next..=position] {
+                append_mapped(text, map, &child.body, Some(&child.symbol_id), 1);
+                if child.symbol_id != id {
+                    append_mapped(text, map, "\n    ", parent_id, parent_line);
+                }
+            }
+            next = position + 1;
+        }
+        rest = tail;
+    }
+    if next < children.len()
+        && let Ok(syn::Item::Impl(imp)) = crate::extract::parse_single_item(&parent.body)
+        && let Some(close) = imp
+            .brace_token
+            .span
+            .close()
+            .byte_range()
+            .start
+            .checked_sub(parent.body.len() - rest.len())
+    {
+        let line_start = rest[..close].rfind('\n').map_or(0, |i| i + 1);
+        let insert = if line_start > 0 && rest[line_start..close].trim().is_empty() {
+            line_start
+        } else {
+            close
+        };
+        let (before, after) = rest.split_at(insert);
+        append_mapped(text, map, before, parent_id, parent_line);
+        parent_line += before.bytes().filter(|&b| b == b'\n').count() as u32;
+        if !text.ends_with('\n') {
+            append_mapped(text, map, "\n", parent_id, parent_line);
+        }
+        for child in &children[next..] {
+            append_mapped(text, map, "    ", parent_id, parent_line);
+            append_mapped(text, map, &child.body, Some(&child.symbol_id), 1);
+            append_mapped(text, map, "\n", parent_id, parent_line);
+        }
+        rest = after;
+    }
+    append_mapped(text, map, rest, parent_id, parent_line);
+}
+
 /// [`project`] with the container's live symbols already grouped (see
 /// [`Snapshot::symbols_by_container`]), so projecting every container stays `O(S log S)`.
 pub fn project_with(
@@ -29,34 +133,42 @@ pub fn project_with(
         .containers
         .get(container_id)
         .ok_or_else(|| format!("container not found: {container_id}"))?;
-    let elements = layout(&ctr.external_imports, syms);
+    let mut roots = Vec::new();
+    let mut children: BTreeMap<&str, Vec<&SymbolVersion>> = BTreeMap::new();
+    for &symbol in syms {
+        if let Some(parent) = &symbol.parent_id {
+            children.entry(parent).or_default().push(symbol);
+        } else {
+            roots.push(symbol);
+        }
+    }
+    let elements = layout(&ctr.external_imports, &roots);
     let mut text = String::new();
     let mut map = Vec::with_capacity(elements.len());
     for (i, el) in elements.iter().enumerate() {
-        let sep = elements.get(i + 1).map_or("\n", |next| separator(el, next));
-        let start = text.len();
-        let symbol_id = match el {
+        let sep = elements
+            .get(i + 1)
+            .map_or("\n", |next| separator(el, next, &children));
+        match el {
+            Element::Symbol(sv) if sv.kind == "impl" => {
+                let members = children.get(sv.symbol_id.as_str()).map(Vec::as_slice);
+                project_impl(sv, members.unwrap_or_default(), &mut text, &mut map);
+            }
             Element::Symbol(sv) => {
-                text.push_str(&sv.body);
-                Some(sv.symbol_id.clone())
+                append_mapped(&mut text, &mut map, &sv.body, Some(&sv.symbol_id), 1);
             }
-            Element::Inner(t) => {
-                text.push_str(t);
-                None
+            Element::Inner(source) => {
+                append_mapped(&mut text, &mut map, source, None, 0);
             }
-            Element::Import(t) => {
-                let (_, source) = split_import_gap(t);
-                text.push_str(source);
-                None
+            Element::Import(source) => {
+                let (_, source) = split_import_gap(source);
+                append_mapped(&mut text, &mut map, source, None, 0);
             }
-        };
+        }
         text.push_str(sep);
-        map.push(SymbolMapEntry {
-            start_byte: start,
-            end_byte: text.len(),
-            line_offset: u32::from(symbol_id.is_some()),
-            symbol_id,
-        });
+        if let Some(entry) = map.last_mut() {
+            entry.end_byte = text.len();
+        }
     }
     Ok(Projection {
         path: ctr.path_meta.clone(),
@@ -77,24 +189,59 @@ pub fn project_container(
     Ok(ProjectedContainer { files, maps })
 }
 
-/// Map a 1-based line of a projected file to `(symbol_id or container_id, line within it)`.
-pub fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
-    let line_of = |byte: usize| {
-        1 + p.text.as_bytes()[..byte.min(p.text.len())]
+/// Map an exact projected byte to a symbol and a 1-based line within its body.
+pub fn locate_byte(p: &Projection, container_id: &str, line: u32, byte: usize) -> (String, u32) {
+    if let Some(entry) = p
+        .map
+        .iter()
+        .find(|entry| (entry.start_byte..entry.end_byte).contains(&byte))
+        && let Some(id) = &entry.symbol_id
+    {
+        let offset = p.text.as_bytes()[entry.start_byte..byte]
             .iter()
-            .filter(|b| **b == b'\n')
-            .count() as u32
-    };
-    for e in &p.map {
-        let (s, t) = (line_of(e.start_byte), line_of(e.end_byte));
-        if line >= s && line < t.max(s + 1) {
-            return match &e.symbol_id {
-                Some(sid) => (sid.clone(), line - s + 1),
-                None => (container_id.to_string(), line),
-            };
-        }
+            .filter(|&&b| b == b'\n')
+            .count() as u32;
+        return (id.clone(), entry.line_offset + offset);
     }
     (container_id.to_string(), line.max(1))
+}
+
+/// Locate an LSP position, with 1-based lines and 0-based UTF-16 offsets.
+pub fn locate_utf16(p: &Projection, container_id: &str, line: u32, column: usize) -> (String, u32) {
+    let Some(start) = line_start(&p.text, line) else {
+        return (container_id.to_string(), line.max(1));
+    };
+    let mut utf16 = 0;
+    for (index, character) in p.text[start..].char_indices() {
+        if character == '\n' {
+            break;
+        }
+        if utf16 == column {
+            return locate_byte(p, container_id, line, start + index);
+        }
+        utf16 += character.len_utf16();
+    }
+    locate(p, container_id, line)
+}
+
+fn line_start(text: &str, line: u32) -> Option<usize> {
+    if line <= 1 {
+        Some(0)
+    } else {
+        text.match_indices('\n')
+            .nth(line as usize - 2)
+            .map(|(newline, _)| newline + 1)
+    }
+}
+
+/// Map a 1-based line of a projected file to the item at its first non-indentation byte.
+pub fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
+    let Some(start) = line_start(&p.text, line) else {
+        return (container_id.to_string(), line.max(1));
+    };
+    let source = &p.text[start..];
+    let indent = source.len() - source.trim_start_matches([' ', '\t']).len();
+    locate_byte(p, container_id, line, start + indent)
 }
 
 /// `order_rank` layout of an imported Rust item: bits `0..32` are the item index; bits
@@ -154,14 +301,26 @@ enum Element<'a> {
 /// attributes (`#![..]`) and follows the inner-attribute block.
 /// Consecutive single-line items of one kind (`mod a;` / `mod b;`, `const`s, type aliases,
 /// macro calls) are tight. Everything else is separated by one blank line.
-fn separator<'a>(a: &Element<'_>, b: &Element<'a>) -> &'a str {
+fn separator<'a>(
+    a: &Element<'_>,
+    b: &Element<'a>,
+    children: &BTreeMap<&str, Vec<&SymbolVersion>>,
+) -> &'a str {
+    let multiline = |sv: &SymbolVersion| {
+        sv.body.contains('\n')
+            || children.get(sv.symbol_id.as_str()).is_some_and(|members| {
+                members.iter().any(|member| {
+                    member.body.contains('\n') || !sv.body.contains(&member.symbol_id)
+                })
+            })
+    };
     let tight = match (a, b) {
         (Element::Inner(x), Element::Inner(y)) => !is_inner_doc(x) || is_inner_doc(y),
         (Element::Import(_), Element::Import(entry)) => {
             return split_import_gap(entry).0.unwrap_or("\n");
         }
         (Element::Symbol(x), Element::Symbol(y)) => {
-            x.kind == y.kind && !x.body.contains('\n') && !y.body.contains('\n')
+            x.kind == y.kind && !multiline(x) && !multiline(y)
         }
         _ => false,
     };
@@ -324,6 +483,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn impl_members_round_trip_with_exact_maps() {
+        let source = concat!(
+            "struct Foo;\n\n",
+            "#[allow(dead_code)]\n",
+            "impl Foo { // header\n",
+            "\t#![allow(unused)]\n",
+            "\t/// The first method.\n",
+            "\t#[cfg(any())]\n",
+            "\tfn first(&self) {} // keep\n",
+            "\n",
+            "    // interstitial\n",
+            "    const FLAG: bool = true;\n",
+            "    rust_macro! {}\n",
+            "}\n\n",
+            "impl Trait for Foo { type Item = u8; }\n",
+        );
+        let snap = import(source);
+        let parent = sym(&snap, "impl_Foo");
+        let method = snap
+            .symbols
+            .values()
+            .find(|sv| {
+                sv.parent_id.as_deref() == Some(&parent.symbol_id) && sv.display_name == "first"
+            })
+            .expect("method is a child of the impl");
+        assert_eq!(method.doc, "The first method.");
+        assert_eq!(method.contract.surface, "#[cfg(any())] fn first(&self);");
+        assert_eq!(text(&snap), source);
+        assert_eq!(import(&text(&snap)).snapshot_id, snap.snapshot_id);
+        assert_eq!(
+            snap.symbols
+                .values()
+                .filter(|sv| sv.parent_id.is_some())
+                .count(),
+            4
+        );
+        let projected = project(&snap, "ctr_src_lib").unwrap();
+        assert_eq!(
+            locate(&projected, "ctr_src_lib", 8),
+            (method.symbol_id.clone(), 3)
+        );
+        let mapped = projected
+            .map
+            .iter()
+            .find(|e| e.symbol_id.as_deref() == Some(&method.symbol_id))
+            .unwrap();
+        assert_eq!(
+            &projected.text[mapped.start_byte..mapped.end_byte],
+            method.body
+        );
+    }
+
+    #[test]
+    fn projects_edited_moved_and_added_impl_members() {
+        let source = concat!(
+            "impl Foo { fn first() {\n    work();\n} fn second() {} }\n",
+            "\n",
+            "impl Bar {}\n",
+        );
+        let mut snap = import(source);
+        assert_eq!(text(&snap), source);
+
+        let first = sym(&snap, "first").symbol_id.clone();
+        let bar = sym(&snap, "impl_Bar").symbol_id.clone();
+        let edited = snap.symbols.get_mut(&first).unwrap();
+        edited.body = "fn changed() { /* edited */ }".into();
+        edited.display_name = "changed".into();
+        let projected = text(&snap);
+        assert!(projected.contains("impl Foo { fn changed() { /* edited */ } fn second() {} }"));
+
+        snap.symbols.get_mut(&first).unwrap().parent_id = Some(bar);
+        let projected = text(&snap);
+        assert!(projected.contains("impl Foo {  fn second() {} }"));
+        assert!(projected.contains("impl Bar {\n    fn changed() { /* edited */ }\n}"));
+        assert!(syn::parse_file(&projected).is_ok(), "{projected}");
+
+        snap.symbols.get_mut(&first).unwrap().alive = false;
+        assert_eq!(text(&snap), "impl Foo {  fn second() {} }\nimpl Bar {}\n");
     }
 
     #[test]

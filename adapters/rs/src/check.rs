@@ -258,14 +258,23 @@ fn syntactic_checks(snap: &Snapshot, to_check: &BTreeSet<String>) -> Vec<Diagnos
         if !sv.alive || sv.language != "rust" || sv.kind == "verbatim_file" {
             continue;
         }
-        let item = match parse_single_item(&sv.body) {
-            Ok(it) => it,
+        let details = if sv.parent_id.is_some() {
+            crate::extract::parse_impl_member(&sv.body).map(|item| {
+                let name = crate::extract::impl_member_info(&item).map(|(info, _)| info.name);
+                (name, crate::extract::impl_member_surface(&sv.body, &item))
+            })
+        } else {
+            parse_single_item(&sv.body)
+                .map(|item| (body_display_base(&item), surface_for(&sv.body)))
+        };
+        let (name, surface) = match details {
+            Ok(details) => details,
             Err((line, msg)) => {
                 out.push(diag(sid, line, msg, None));
                 continue;
             }
         };
-        if let Some(name) = body_display_base(&item)
+        if let Some(name) = name
             && name != base_name(&sv.display_name)
         {
             out.push(diag(
@@ -280,7 +289,6 @@ fn syntactic_checks(snap: &Snapshot, to_check: &BTreeSet<String>) -> Vec<Diagnos
                 ),
             ));
         }
-        let surface = surface_for(&sv.body);
         // A contract recorded before boundary lines existed (same native face) is not stale.
         if surface != sv.contract.surface
             && crate::bridges::strip_lines(&surface) != sv.contract.surface
@@ -1657,7 +1665,13 @@ fn rustc_to_diag(
     };
     match (projections.get(&rel), ctr_of_path.get(&rel)) {
         (Some(p), Some(cid)) => {
-            let (sid, l) = locate(p, cid, line);
+            let byte = span["byte_start"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok());
+            let (sid, l) = byte.filter(|&n| n < p.text.len()).map_or_else(
+                || locate(p, cid, line),
+                |n| crate::project::locate_byte(p, cid, line, n),
+            );
             Some(diag(&sid, l, message, suggestion))
         }
         _ => Some(diag(CRATE_SYM, line, message, suggestion)),
@@ -2231,7 +2245,13 @@ fn ra_engine(
             let message = format!("error[{code}]: {msg} (rust-analyzer, {path}:{line})");
             match (ctx.projections.get(&path), ctx.ctr_of_path.get(&path)) {
                 (Some(p), Some(cid)) => {
-                    let (sid, l) = locate(p, cid, line);
+                    let column = item["range"]["start"]["character"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok());
+                    let (sid, l) = column.map_or_else(
+                        || locate(p, cid, line),
+                        |column| crate::project::locate_utf16(p, cid, line, column),
+                    );
                     diags.push(diag(&sid, l, message, None));
                 }
                 _ => diags.push(diag(CRATE_SYM, line, message, None)),
@@ -3157,6 +3177,33 @@ mod tests {
     /// Real toolchain: a lib signature change whose only caller sits in a file reached through
     /// an out-of-line `#[cfg(test)] mod tests;` (no `cfg(test)` marker of its own) is checked
     /// with `--all-targets` and rejected.
+    #[test]
+    fn compiler_diagnostics_select_the_child_when_items_share_a_line() {
+        let (dir, snap, mut state) = real_crate(
+            "impl-diagnostic",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"impl-diagnostic\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub struct Foo;\n\nimpl Foo { pub fn left() {} pub fn right() -> u8 { /* 😀 */ false } }\n",
+                ),
+            ],
+        );
+        let id = sym_id(&snap, "src/lib.rs", "right");
+        let result = validate_scoped(&mut state, &snap, &only(&id), Engine::Cargo);
+        assert!(
+            result.diagnostics.iter().any(|diag| {
+                diag.symbol_id == id && diag.line == 1 && diag.message.contains("E0308")
+            }),
+            "{:?}",
+            result.diagnostics
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn out_of_line_cfg_test_caller_is_type_checked_by_cargo() {
         out_of_line_case("oolt", Engine::Cargo);

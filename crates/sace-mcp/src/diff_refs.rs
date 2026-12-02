@@ -271,14 +271,10 @@ impl McpServer {
             .take_while(retain)
             .collect();
 
-        let mut response = json!({
-            "from": base.map(|commit| commit.commit_id),
-            "to": target.commit_id,
-            "symbols": symbols,
-            "imports": imports,
-            "truncated": truncated,
-        });
-        if let (Some(signals), Some(object)) = (signals, response.as_object_mut()) {
+        let mut object = serde_json::Map::new();
+        object.insert("from".into(), json!(base.map(|commit| commit.commit_id)));
+        object.insert("imports".into(), json!(imports));
+        if let Some(signals) = signals {
             let needs_consolidation = signals.as_array().is_some_and(|list| !list.is_empty());
             object.insert(
                 "needs_consolidation".into(),
@@ -286,6 +282,10 @@ impl McpServer {
             );
             object.insert("seam_signals".into(), signals);
         }
+        object.insert("symbols".into(), json!(symbols));
+        object.insert("to".into(), json!(target.commit_id));
+        object.insert("truncated".into(), json!(truncated));
+        let response = Value::Object(object);
         Ok(response)
     }
 }
