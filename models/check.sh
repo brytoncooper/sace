@@ -807,6 +807,29 @@ check_rebase_tx_rank_shift() {
   echo
 }
 
+
+
+check_adapter_residency() {
+  local f=adapter_residency.qnt
+  if [ ! -f "$f" ]; then
+    if [ "$which" = all ]; then
+      echo "SKIP  adapter residency model (missing $f)"
+    else
+      echo "Missing Quint source: models/$f" >&2
+      failed=1
+    fi
+    return
+  fi
+  echo "#### Model 30: lazy adapter residency and single-flight repository open ($f)"
+  tlc "$f" "real: cap, safe borrow, waiter release, PID ownership" adapter_residency_real \
+    "SlotCapRespected NoUseAfterReap SingleFlightNoDeadlock NoZombieLeak" ok
+  tlc "$f" "real: fair open and retirement complete" adapter_residency_real \
+    "ResidencyProgress" ok temporal
+  tlc "$f" "bug: idle reap retires a borrowed slot" adapter_residency_bug_reap_busy \
+    "NoUseAfterReap" violation
+  echo
+}
+
 case "$which" in
   gc)        check_gc ;;
   merge)     check_merge ;;
@@ -837,8 +860,9 @@ case "$which" in
   server_scheduler_lanes) check_server_scheduler_lanes ;;
   group_commit_bisect) check_group_commit_bisect ;;
   rebase_tx_rank_shift) check_rebase_tx_rank_shift ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, merge, commit, warnings or all)"; exit 2 ;;
+  adapter_residency) check_adapter_residency ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, merge, commit, warnings or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
