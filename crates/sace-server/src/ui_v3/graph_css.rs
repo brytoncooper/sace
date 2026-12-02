@@ -479,8 +479,244 @@ pub(crate) const CSS: &str = r#"
   content: "";
 }
 
+.graph-history-bar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--sace-border-subtle);
+  background: var(--sace-bg-surface);
+}
+
+.graph-history-bar button {
+  padding: 3px 9px;
+  border: 1px solid var(--sace-border-subtle);
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-bg-elevated);
+  color: var(--sace-fg-primary);
+  font: 600 var(--sace-text-xs)/1.3 var(--sace-font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.graph-history-bar .history-source-toggle button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--sace-fg-secondary);
+}
+
+.graph-history-bar .history-source-toggle button:is(:hover, [aria-pressed="true"], .active) {
+  border-color: var(--sace-border-subtle);
+  background: var(--sace-bg-surface);
+  color: var(--sace-fg-primary);
+}
+
+.history-merged-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.history-switch {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 14px;
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-border-strong);
+  transition: background 150ms ease;
+}
+
+.history-switch::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--sace-bg-surface);
+  content: "";
+  transition: transform 150ms ease;
+}
+
+.history-merged-toggle[aria-checked="true"] .history-switch {
+  background: var(--sace-brand-teal);
+}
+
+.history-merged-toggle[aria-checked="true"] .history-switch::after {
+  transform: translateX(10px);
+}
+
+.history-count-pill {
+  margin-inline-start: auto;
+  padding: 3px 8px;
+  border: 1px solid var(--sace-accent-secondary);
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-accent-secondary-surface);
+  color: var(--sace-accent-secondary-text);
+  font: 600 9.5px/1.3 var(--sace-font-mono);
+  white-space: nowrap;
+}
+
+.history-note {
+  color: var(--sace-fg-muted);
+  font: 10px/1.3 var(--sace-font-sans);
+  white-space: nowrap;
+}
+
+.graph-history-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.history-range {
+  white-space: nowrap;
+}
+
+.history-load-older,
+.feed-load-older-btn {
+  padding: 3px 9px;
+  border: 1px solid var(--sace-border-subtle);
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-bg-elevated);
+  color: var(--sace-fg-primary);
+  font: 600 var(--sace-text-xs)/1.3 var(--sace-font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.history-load-older:hover,
+.feed-load-older-btn:hover {
+  border-color: var(--sace-accent-secondary);
+  color: var(--sace-accent-secondary-text);
+}
+
+.history-load-older:disabled,
+.feed-load-older-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.history-load-older[hidden],
+.feed-load-older-btn[hidden],
+.history-note[hidden] {
+  display: none;
+}
+
+.dag-git-zone {
+  fill: color-mix(in srgb, var(--sace-brand-teal) 6%, transparent);
+}
+
+.dag-git-zone-label {
+  fill: var(--sace-accent-secondary-text);
+  font: 700 9px/1 var(--sace-font-mono);
+  letter-spacing: 0.06em;
+}
+
+.dag-git-bridge {
+  fill: none;
+  stroke: var(--sace-brand-teal);
+  stroke-width: 2.4;
+  stroke-dasharray: 6 5;
+  stroke-linecap: round;
+}
+
+.dag-git-bridge-label {
+  fill: var(--sace-brand-teal);
+  font: 700 9px/1 var(--sace-font-mono);
+}
+
+.dag-edge-git {
+  stroke-width: 2.6;
+}
+
+.dag-edge-glow.dag-edge-git {
+  stroke-width: 7;
+}
+
+.dag-edge-merge-main {
+  opacity: 0.95;
+}
+
+.dag-commit-git {
+  fill: var(--sace-graph-bg, var(--sace-bg-inset));
+  stroke-width: 2.4;
+}
+
+.dag-merge-outer {
+  stroke-width: 2.4;
+}
+
+.dag-merge-inner {
+  fill: var(--sace-graph-bg, var(--sace-bg-inset));
+  stroke-width: 2.2;
+}
+
+.dag-pill-bg {
+  fill: var(--sace-bg-elevated);
+  stroke: currentColor;
+  stroke-width: 1;
+}
+
+.dag-pill-text {
+  fill: var(--sace-fg-primary);
+  font: 700 9px/1 var(--sace-font-sans);
+}
+
+.dag-pill-main .dag-pill-bg {
+  fill: color-mix(in srgb, currentColor 14%, var(--sace-bg-elevated));
+}
+
+.rail-merged-badge {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--sace-border-strong);
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-bg-inset);
+  color: var(--sace-fg-secondary);
+  font: 700 9px/1.2 var(--sace-font-sans);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.feed-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--sace-radius-pill);
+  font: 700 9px/1.3 var(--sace-font-sans);
+  white-space: nowrap;
+}
+
+.feed-badge-merge {
+  border: 1px solid var(--sace-accent-primary);
+  background: var(--sace-accent-primary-surface);
+  color: var(--sace-accent-primary-text);
+}
+
+.feed-badge-git {
+  border: 1px solid var(--sace-accent-secondary);
+  background: var(--sace-accent-secondary-surface);
+  color: var(--sace-accent-secondary-text);
+  text-transform: uppercase;
+}
+
+.feed-load-older {
+  display: flex;
+  justify-content: center;
+  padding: 10px 12px 14px;
+  list-style: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .graph-seam {
+  .graph-seam,
+  .history-switch,
+  .history-switch::after {
     transition: none;
   }
 
@@ -526,6 +762,18 @@ mod tests {
             ".minimap-track",
             ".minimap-tick",
             ".minimap-window",
+            ".graph-history-bar",
+            ".history-merged-toggle[aria-checked=\"true\"]",
+            ".history-count-pill",
+            ".history-load-older",
+            ".dag-git-zone",
+            ".dag-git-bridge",
+            ".dag-merge-outer",
+            ".dag-pill-bg",
+            ".rail-merged-badge",
+            ".feed-badge-merge",
+            ".feed-badge-git",
+            ".feed-load-older",
             "(prefers-reduced-motion: reduce)",
         ] {
             assert!(CSS.contains(selector), "missing graph style: {selector}");

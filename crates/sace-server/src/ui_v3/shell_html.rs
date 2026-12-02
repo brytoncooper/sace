@@ -111,8 +111,8 @@ pub(crate) const HTML_BODY: &str = r#"
         <div id="kpi-latency-bars" class="kpi-bars" aria-hidden="true"></div>
       </article>
       <article class="kpi-card">
-        <h2 class="kpi-label">TOKENS &amp; SERVER</h2>
-        <div class="kpi-value"><strong id="kpi-compute-num">—</strong><span id="kpi-compute-badge" class="kpi-badge"></span></div>
+        <h2 class="kpi-label">MCP TOKENS</h2>
+        <div class="kpi-value"><strong id="kpi-compute-num">—</strong></div>
         <p id="kpi-compute-sub" class="kpi-subtitle"></p>
         <div id="kpi-compute-bars" class="kpi-bars" aria-hidden="true"></div>
       </article>
@@ -201,6 +201,10 @@ pub(crate) const HTML_BODY: &str = r#"
             <svg id="tx-spark" class="tile-spark" aria-hidden="true" viewBox="0 0 120 32"></svg>
           </div>
         </div>
+        <details id="ram-breakdown" class="ram-breakdown" hidden>
+          <summary><span>Adapter memory breakdown</span><span class="ram-caret" aria-hidden="true">▾</span><span id="ram-breakdown-total" class="ram-breakdown-total"></span></summary>
+          <ul id="ram-groups" class="ram-groups"></ul>
+        </details>
       </section>
 
       <section class="bento-card" aria-labelledby="budget-title">
@@ -237,12 +241,36 @@ pub(crate) const HTML_BODY: &str = r#"
         <div id="repos-list" class="repos-list"></div>
       </section>
 
-      <section class="bento-card" aria-labelledby="tools-title">
-        <header class="bento-header">
+      <section class="bento-card tools-card" aria-labelledby="tools-title">
+        <header class="bento-header tools-header">
           <h2 id="tools-title">MCP tool calls</h2>
-          <span id="tools-meta"></span>
+          <div id="tools-window" class="window-seg" role="group" aria-label="Telemetry window">
+            <button id="tools-window-15m" type="button" aria-pressed="false">15m</button>
+            <button id="tools-window-1h" type="button" aria-pressed="false">1h</button>
+            <button id="tools-window-24h" type="button" aria-pressed="false">24h</button>
+            <button id="tools-window-7d" type="button" aria-pressed="false">7d</button>
+            <button id="tools-window-all" type="button" aria-pressed="true">All</button>
+          </div>
         </header>
-        <div id="tools-list" class="tools-list"></div>
+        <div class="tools-subhead">
+          <p id="tools-span" class="tools-span"></p>
+          <span id="tools-ratio" class="pill pill-neutral tools-ratio" hidden></span>
+          <span id="tools-meta" class="tools-meta"></span>
+        </div>
+        <div id="tools-summary" class="tools-summary"></div>
+        <div class="tools-activity-wrap">
+          <div class="tools-activity-head">
+            <span class="tools-stat-label">Activity over time</span>
+            <span id="tools-activity-peak" class="tools-span"></span>
+          </div>
+          <div id="tools-activity" class="tools-activity" role="img" aria-label="Tool calls over time"></div>
+        </div>
+        <div class="tools-tabs" role="tablist" aria-label="Group tool calls">
+          <button id="tools-view-tool" class="tools-tab" role="tab" type="button" aria-selected="true" aria-controls="tools-list">By tool</button>
+          <button id="tools-view-agent" class="tools-tab" role="tab" type="button" aria-selected="false" aria-controls="agents-list" tabindex="-1">By agent</button>
+        </div>
+        <div id="tools-list" class="tools-list" role="tabpanel" aria-labelledby="tools-view-tool"></div>
+        <div id="agents-list" class="agents-list" role="tabpanel" aria-labelledby="tools-view-agent" hidden></div>
       </section>
     </div>
   </div>
@@ -316,6 +344,7 @@ pub(crate) const HTML_BODY: &str = r#"
         <button id="folder-pick-btn" class="btn" type="button">Choose folder</button>
       </div>
       <p id="folder-summary" role="status"></p>
+      <p id="folder-limits">Skips .git, node_modules, target, binaries and files over 2 MiB. Browser uploads are capped at 100 MiB / 10,000 files; use the Git URL tab or the sace CLI for larger repositories.</p>
       <details class="server-path-details">
         <summary>Use a path on the server</summary>
         <label for="add-root">Repository path</label>
@@ -385,16 +414,48 @@ mod tests {
             "tab-server",
             "commit-drawer",
             "folder-dropzone",
+            "folder-limits",
             "resolve-dialog",
             "branches-drawer",
             "minimap-track",
             "graph-jump-latest",
+            "kpi-compute-num",
+            "ram-breakdown",
+            "ram-groups",
+            "tools-window-all",
+            "tools-span",
+            "tools-summary",
+            "tools-activity",
+            "tools-view-agent",
+            "agents-list",
         ] {
             assert_eq!(
                 HTML_BODY.matches(&format!("id=\"{id}\"")).count(),
                 1,
                 "expected exactly one element with id {id}"
             );
+        }
+    }
+
+    #[test]
+    fn token_kpi_card_has_single_metric_rhythm() {
+        assert!(HTML_BODY.contains("MCP TOKENS"));
+        assert!(!HTML_BODY.contains("TOKENS &amp; SERVER"));
+        assert!(!HTML_BODY.contains("kpi-compute-badge"));
+        for window in ["15m", "1h", "24h", "7d", "all"] {
+            assert!(HTML_BODY.contains(&format!("id=\"tools-window-{window}\"")));
+        }
+    }
+
+    #[test]
+    fn folder_upload_help_matches_chunked_limits() {
+        assert!(!HTML_BODY.contains("5 MiB"));
+        for copy in [
+            "Skips .git, node_modules, target, binaries and files over 2 MiB.",
+            "100 MiB / 10,000 files",
+            "Git URL tab or the sace CLI",
+        ] {
+            assert!(HTML_BODY.contains(copy), "missing upload help {copy}");
         }
     }
 }

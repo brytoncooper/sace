@@ -13,6 +13,19 @@ pub(crate) const JS: &str = r#"
     ["test", "Isolated test runs", "budget-seg-test"]
   ];
   const expandedRepos = new Set();
+  const WINDOW_LABELS = {
+    "15m": "Last 15 minutes",
+    "1h": "Last 1 hour",
+    "24h": "Last 24 hours",
+    "7d": "Last 7 days"
+  };
+  const WINDOW_MS = { "15m": 900000, "1h": 3600000, "24h": 86400000, "7d": 604800000 };
+  const DAY_MS = 86400000;
+  const dateTime = new Intl.DateTimeFormat(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  });
+  const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  let toolsView = "tool";
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -39,6 +52,21 @@ pub(crate) const JS: &str = r#"
 
   function mib(value) {
     return value == null ? "—" : decimal.format(value) + " MiB";
+  }
+
+  function humanBytes(value) {
+    if (!Number.isFinite(value)) return "—";
+    const mebibytes = value / 1048576;
+    return mebibytes >= 1024 ? (mebibytes / 1024).toFixed(2) + " GiB"
+      : number.format(Math.round(mebibytes)) + " MiB";
+  }
+
+  function compactNumber(value) {
+    if (!Number.isFinite(value)) return "—";
+    if (value >= 1e6) return decimal.format(value / 1e6) + "M";
+    if (value >= 1e5) return number.format(Math.round(value / 1e3)) + "k";
+    if (value >= 1e3) return decimal.format(value / 1e3) + "k";
+    return number.format(Math.round(value));
   }
 
   function relativeTime(now, timestamp, recent = "just now") {
@@ -109,10 +137,11 @@ pub(crate) const JS: &str = r#"
     const minutes = Math.floor((status.uptime_seconds ?? 0) / 60);
     setText("rt-uptime", "up " + Math.floor(minutes / 60) + "h " + (minutes % 60) + "m");
     setText("rt-cpu", Number.isFinite(cpu) ? decimal.format(cpu) + "%" : "—");
-    setText("rt-cpu-sub", "Process CPU");
-    const bytes = status.process?.rss_bytes;
+    setText("rt-cpu-sub", "Process tree CPU (100% = 1 core)");
+    const server = status.server ?? {};
+    const bytes = server.total_rss_bytes ?? status.process?.rss_bytes;
     setText("rt-ram", mib(bytes == null ? null : bytes / 1048576));
-    setText("rt-ram-sub", "Resident memory");
+    renderRamSplit(server, bytes);
     setText("rt-workers", number.format(active) + " / " + number.format(capacity));
     setText("rt-workers-sub", number.format(queued) + " queued");
     setText("rt-tx", tx.active == null ? "—" : number.format(tx.active));
@@ -134,6 +163,75 @@ pub(crate) const JS: &str = r#"
         return pip;
       }));
     }
+  }
+
+  function groupBytes(group) {
+    if (Number.isFinite(group?.rss_bytes)) return group.rss_bytes;
+    if (Number.isFinite(group?.rss_mib)) return group.rss_mib * 1048576;
+    return 0;
+  }
+
+  function groupProcs(group) {
+    const procs = group?.count ?? group?.procs ?? group?.process_count;
+    return Number.isFinite(procs) ? procs : null;
+  }
+
+  function groupLabel(group) {
+    return group?.name ?? group?.label ?? group?.command ?? "adapter";
+  }
+
+  function renderRamSplit(server, total) {
+    const groups = Array.isArray(server.adapter_groups) ? server.adapter_groups : [];
+    const serverBytes = server.server_rss_bytes;
+    const summed = groups.reduce((sum, group) => sum + groupBytes(group), 0);
+    const procs = groups.reduce((sum, group) => sum + (groupProcs(group) ?? 0), 0);
+    let adapters = server.adapters_rss_bytes ?? (groups.length ? summed : null);
+    if (adapters == null && Number.isFinite(serverBytes) && Number.isFinite(total)) {
+      adapters = Math.max(0, total - serverBytes);
+    }
+    const warm = server.adapter_process_count ?? server.warm_adapters ?? (groups.length ? procs : null);
+    const sub = find("rt-ram-sub");
+    if (Number.isFinite(serverBytes)) {
+      let text = humanBytes(serverBytes) + " server";
+      if (Number.isFinite(adapters)) {
+        text += " + " + humanBytes(adapters);
+        if (Number.isFinite(warm)) text += " (" + count(warm, "warm adapter") + ")";
+      }
+      setText("rt-ram-sub", text);
+    } else {
+      setText("rt-ram-sub", "Resident memory");
+    }
+    const sorted = [...groups].sort((left, right) => groupBytes(right) - groupBytes(left));
+    const describe = group => {
+      const procCount = groupProcs(group);
+      return groupLabel(group) + " · " + (procCount == null ? "" : count(procCount, "proc") + " · ")
+        + humanBytes(groupBytes(group));
+    };
+    if (sub) {
+      sub.title = ["Total resident " + humanBytes(total), ...sorted.map(describe)].join("\n");
+    }
+    const details = find("ram-breakdown");
+    if (details) details.hidden = !groups.length;
+    setText("ram-breakdown-total", groups.length && Number.isFinite(adapters) ? humanBytes(adapters) : "");
+    const list = find("ram-groups");
+    if (!list) return;
+    const largest = Math.max(1, ...sorted.map(groupBytes));
+    list.replaceChildren(...sorted.map((group, index) => {
+      const row = element("li", "ram-group-row");
+      row.title = describe(group);
+      const label = element("span", "ram-group-label mono", groupLabel(group));
+      const groupCount = groupProcs(group);
+      const meta = element("span", "ram-group-meta mono",
+        (groupCount == null ? "" : count(groupCount, "proc") + " · ") + humanBytes(groupBytes(group)));
+      const track = element("span", "ram-group-bar");
+      track.setAttribute("aria-hidden", "true");
+      const fill = element("span", "ram-group-fill");
+      fill.style.width = groupBytes(group) * 100 / largest + "%";
+      fill.style.backgroundColor = "var(" + colors[index % colors.length] + ")";
+      track.append(fill);
+      row.append(label, meta, track);
+      return row;
+    }));
   }
 
   function renderBudget(memory) {
@@ -324,10 +422,143 @@ pub(crate) const JS: &str = r#"
     }
   }
 
-  function renderTools(telemetry) {
+  function activeWindow(telemetry) {
+    const known = ["15m", "1h", "24h", "7d", "all"];
+    if (known.includes(telemetry.window)) return telemetry.window;
+    const selected = window.__saceV3.telemetryWindow;
+    return known.includes(selected) ? selected : "all";
+  }
+
+  function trackingSpan(telemetry, selected, now) {
+    if (selected === "all") {
+      return Number.isFinite(telemetry.since_ms)
+        ? "Tracking since " + dateTime.format(telemetry.since_ms) + " (all-time across restarts)"
+        : "Tracking all-time across restarts";
+    }
+    const until = Number.isFinite(telemetry.until_ms) ? telemetry.until_ms : now;
+    const since = Number.isFinite(telemetry.since_ms) ? telemetry.since_ms : until - (WINDOW_MS[selected] ?? 0);
+    const format = until - since >= DAY_MS ? dateTime : clock;
+    return (WINDOW_LABELS[selected] ?? "Window") + " · " + format.format(since) + "–" + format.format(until);
+  }
+
+  function stat(label, value) {
+    const node = element("div", "tools-stat");
+    node.append(element("span", "tools-stat-label", label), element("strong", "tools-stat-value mono", value));
+    return node;
+  }
+
+  function renderSummary(telemetry) {
+    const calls = telemetry.calls ?? 0;
+    const tokens = telemetry.estimated_tokens ?? 0;
+    const sessions = telemetry.session_count;
+    const avgCalls = Number.isFinite(telemetry.avg_calls_per_session) ? telemetry.avg_calls_per_session
+      : sessions > 0 ? calls / sessions : null;
+    const avgTokens = Number.isFinite(telemetry.avg_tokens_per_session) ? telemetry.avg_tokens_per_session
+      : sessions > 0 ? tokens / sessions : null;
+    const whole = value => Number.isFinite(value) ? number.format(value) : "—";
+    find("tools-summary")?.replaceChildren(
+      stat("Sessions", whole(sessions)),
+      stat("Agents", whole(telemetry.agent_count)),
+      stat("Avg calls / session", Number.isFinite(avgCalls) ? avgCalls.toFixed(1) : "—"),
+      stat("Avg tokens / session", compactNumber(avgTokens))
+    );
+    const ratio = find("tools-ratio");
+    if (ratio) {
+      const present = Number.isFinite(telemetry.calls_per_commit);
+      ratio.hidden = !present;
+      ratio.textContent = present ? decimal.format(telemetry.calls_per_commit) + " calls / commit" : "";
+    }
+  }
+
+  function renderActivity(buckets) {
+    const node = find("tools-activity");
+    if (!node) return;
+    const list = Array.isArray(buckets) ? buckets : [];
+    const start = bucket => bucket.ts_ms ?? bucket.start_ms ?? bucket.bucket_ms;
+    if (!list.length) {
+      setText("tools-activity-peak", "");
+      node.setAttribute("aria-label", "No tool calls in this window");
+      node.replaceChildren(element("span", "muted", "No activity in this window."));
+      return;
+    }
+    const peak = Math.max(1, ...list.map(bucket => bucket.calls ?? 0));
+    const first = start(list[0]);
+    const last = start(list.at(-1));
+    const format = Number.isFinite(first) && Number.isFinite(last) && last - first >= DAY_MS ? dateTime : clock;
+    setText("tools-activity-peak", "peak " + count(peak, "call"));
+    node.setAttribute("aria-label", "Tool calls over time, " + list.length + " buckets, peak " + count(peak, "call"));
+    node.replaceChildren(...list.map(bucket => {
+      const calls = bucket.calls ?? 0;
+      const bar = element("span", calls > 0 ? "activity-bar" : "activity-bar empty");
+      bar.style.setProperty("--bar-height", Math.max(calls > 0 ? 8 : 3, Math.round(calls * 100 / peak)) + "%");
+      const at = start(bucket);
+      const tokens = bucket.estimated_tokens ?? bucket.tokens ?? 0;
+      bar.title = (Number.isFinite(at) ? format.format(at) + " · " : "")
+        + count(calls, "call") + " · ~" + compactNumber(tokens) + " est. tokens";
+      return bar;
+    }));
+  }
+
+  function renderAgents(agents, now) {
+    const sorted = [...(Array.isArray(agents) ? agents : [])]
+      .sort((left, right) => (right.calls ?? 0) - (left.calls ?? 0));
+    const head = element("div", "agent-row agent-head");
+    for (const label of ["Agent", "Calls", "Sessions", "Avg / session", "Est. tokens", "p50", "Last seen"]) {
+      head.append(element("span", "", label));
+    }
+    const rows = sorted.map(agent => {
+      const row = element("div", "agent-row");
+      const name = element("span", "agent-name");
+      const indicator = dot("");
+      indicator.classList.add("agent-dot");
+      const paint = window.__saceV3.agentColor?.(agent.agent);
+      if (paint) indicator.style.backgroundColor = paint;
+      const label = element("span", "agent-label mono", agent.agent ?? "unknown");
+      label.title = agent.agent ?? "";
+      name.append(indicator, label);
+      const sessions = agent.sessions ?? 0;
+      const average = Number.isFinite(agent.avg_calls_per_session) ? agent.avg_calls_per_session
+        : sessions > 0 ? (agent.calls ?? 0) / sessions : null;
+      row.append(
+        name,
+        element("span", "mono", number.format(agent.calls ?? 0)),
+        element("span", "mono", number.format(sessions)),
+        element("span", "mono", Number.isFinite(average) ? average.toFixed(1) : "—"),
+        element("span", "mono", compactNumber(agent.estimated_tokens ?? 0)),
+        element("span", "mono", agent.p50_ms == null ? "—" : decimal.format(agent.p50_ms) + " ms"),
+        element("span", "agent-seen", relativeTime(now, agent.last_seen_ms, "live now"))
+      );
+      return row;
+    });
+    setRows("agents-list", rows.length ? [head, ...rows] : [], "No agent activity in this window.");
+  }
+
+  function applyToolsView() {
+    for (const [view, listId] of [["tool", "tools-list"], ["agent", "agents-list"]]) {
+      const button = find("tools-view-" + view);
+      if (button) {
+        button.setAttribute("aria-selected", String(view === toolsView));
+        button.tabIndex = view === toolsView ? 0 : -1;
+      }
+      const list = find(listId);
+      if (list) list.hidden = view !== toolsView;
+    }
+  }
+
+  function setToolsView(view) {
+    toolsView = view === "agent" ? "agent" : "tool";
+    applyToolsView();
+  }
+
+  function renderTools(telemetry, now) {
     find("tools-list")?.classList.add("tool-list");
     setText("tools-meta", count(telemetry.calls ?? 0, "call")
       + " · " + number.format(telemetry.estimated_tokens ?? 0) + " est. tokens");
+    setText("tools-span", trackingSpan(telemetry, activeWindow(telemetry), now));
+    renderSummary(telemetry);
+    renderActivity(telemetry.buckets);
+    renderAgents(telemetry.agents, now);
+    applyToolsView();
     const tools = [...(telemetry.tools ?? [])].sort((left, right) => right.calls - left.calls);
     const mostCalls = Math.max(1, ...tools.map(tool => tool.calls ?? 0));
     setRows("tools-list", tools.map((tool, index) => {
@@ -346,7 +577,7 @@ pub(crate) const JS: &str = r#"
         element("span", "tool-tokens mono", number.format(tool.estimated_tokens ?? 0) + " tokens")
       );
       return row;
-    }), "No MCP tool calls recorded.");
+    }), "No MCP tool calls in this window.");
   }
 
   function renderServer(status, cpu) {
@@ -360,11 +591,23 @@ pub(crate) const JS: &str = r#"
     renderBudget(snapshot.memory_budget ?? {});
     renderMachines(snapshot.recent_clients ?? [], now);
     renderRepos(snapshot.repos ?? [], now);
-    renderTools(snapshot.telemetry ?? {});
+    renderTools(snapshot.telemetry ?? {}, now);
   }
 
   window.__saceV3.renderServer = renderServer;
   find("repo-add")?.addEventListener("click", () => window.__saceV3.openAddDialog());
+  for (const view of ["tool", "agent"]) {
+    const button = find("tools-view-" + view);
+    button?.addEventListener("click", () => setToolsView(view));
+    button?.addEventListener("keydown", event => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const next = view === "tool" ? "agent" : "tool";
+      setToolsView(next);
+      find("tools-view-" + next)?.focus();
+    });
+  }
+  applyToolsView();
 })();
 "#;
 
@@ -396,6 +639,29 @@ mod tests {
             "tools-list",
             "tools-meta",
             "window.__saceV3.renderServer = renderServer",
+            "Process tree CPU (100% = 1 core)",
+            "server_rss_bytes",
+            "adapters_rss_bytes",
+            "adapter_process_count",
+            "adapter_groups",
+            "ram-breakdown",
+            "ram-groups",
+            "warm adapter",
+            "Resident memory",
+            "tools-span",
+            "all-time across restarts",
+            "since_ms",
+            "until_ms",
+            "session_count",
+            "agent_count",
+            "avg_calls_per_session",
+            "avg_tokens_per_session",
+            "calls_per_commit",
+            "tools-summary",
+            "tools-activity",
+            "buckets",
+            "agents-list",
+            "tools-view-",
         ] {
             assert!(JS.contains(hook), "missing Server page hook: {hook}");
         }

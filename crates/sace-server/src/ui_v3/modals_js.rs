@@ -20,11 +20,11 @@ pub(crate) const JS: &str = r#"
     if (tone) node.dataset.tone = tone;
   }
 
-  async function request(path, method = "GET", payload) {
+  async function request(path, method = "GET", payload, signal) {
     const headers = { ...app.authHeaders() };
     if (payload) headers["Content-Type"] = "application/json";
     const response = await fetch(path, {
-      method, headers, body: payload && JSON.stringify(payload), cache: "no-store", redirect: "error"
+      method, headers, body: payload && JSON.stringify(payload), cache: "no-store", redirect: "error", signal
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -35,15 +35,63 @@ pub(crate) const JS: &str = r#"
     return data;
   }
 
+  // Pre-flight filter: decided from path + size metadata only, before any file bytes are read.
   const skippedParts = new Set([
-    "node_modules", "target", ".git", ".venv", "venv", "dist", "build", ".next",
-    ".nuxt", "__pycache__", ".DS_Store", "coverage"
+    ".git", "node_modules", "target", "dist", "build", "out", ".next", ".nuxt", ".turbo", ".venv",
+    "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache", ".cache", "vendor", "Pods",
+    "DerivedData", ".gradle", ".terraform", ".cargo", ".idea", ".vscode", "coverage", ".sace",
+    ".DS_Store"
+  ]);
+  const skippedExtensions = new Set([
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "mp4", "mov", "avi", "mp3", "wav", "zip", "tar",
+    "gz", "tgz", "zst", "7z", "rar", "pdf", "dmg", "pkg", "iso", "exe", "dll", "so", "dylib", "a",
+    "o", "rlib", "rmeta", "wasm", "pyc", "class", "jar", "sqlite", "db", "parquet", "bin", "pack",
+    "idx"
   ]);
   const mib = 1024 * 1024;
+  const maxFileBytes = 2 * mib;
+  // Hard browser ceiling: beyond this the Git URL tab or the CLI is the safe path.
+  const maxUploadBytes = 100 * mib;
+  const maxUploadFiles = 10000;
+  // Each request carries at most this much, so JS memory stays bounded (~15 MiB) per batch.
+  const batchMaxFiles = 40;
+  const batchMaxBytes = 2.5 * mib;
+  const nextTick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+  function formatCount(count) {
+    return count.toLocaleString("en-US");
+  }
+
+  function formatBytes(bytes) {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    return (unit ? value.toFixed(1) : String(value)) + " " + units[unit];
+  }
+
+  function plural(count, noun) {
+    return formatCount(count) + " " + noun + (count === 1 ? "" : "s");
+  }
+
+  function skipReason(path, size) {
+    const parts = path.split("/");
+    if (parts.some(part => skippedParts.has(part))) return "generated";
+    const name = parts[parts.length - 1].toLowerCase();
+    const dot = name.lastIndexOf(".");
+    if (dot >= 0 && skippedExtensions.has(name.slice(dot + 1))) return "binary";
+    return size > maxFileBytes ? "large" : "";
+  }
 
   function addFile(folder, file, path) {
-    if (!path || file.size > 5 * mib || path.split("/").some(part => skippedParts.has(part))) {
+    const reason = path ? skipReason(path, file.size) : "generated";
+    if (reason) {
       folder.skipped += 1;
+      folder.skippedBytes += file.size;
+      if (reason === "large") folder.large += 1;
       return;
     }
     folder.files.push({ file, path });
@@ -52,7 +100,8 @@ pub(crate) const JS: &str = r#"
 
   async function readEntry(folder, entry, prefix = "") {
     if (skippedParts.has(entry.name)) {
-      folder.skipped += 1;
+      if (entry.isDirectory) folder.skippedDirs += 1;
+      else folder.skipped += 1;
       return;
     }
     const path = prefix + entry.name;
@@ -81,6 +130,51 @@ pub(crate) const JS: &str = r#"
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(file);
     });
+  }
+
+  function newUploadId() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  function planBatches(files) {
+    const batches = [];
+    let current = [];
+    let bytes = 0;
+    for (const entry of files) {
+      if (current.length && (current.length >= batchMaxFiles || bytes + entry.file.size > batchMaxBytes)) {
+        batches.push(current);
+        current = [];
+        bytes = 0;
+      }
+      current.push(entry);
+      bytes += entry.file.size;
+    }
+    if (current.length) batches.push(current);
+    return batches;
+  }
+
+  async function copyText(text, host) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      Object.assign(area.style, { position: "fixed", opacity: "0", pointerEvents: "none" });
+      host.append(area);
+      area.select();
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      }
+      area.remove();
+      return copied;
+    }
   }
 
   async function importFinished(repoId, progress) {
@@ -120,6 +214,31 @@ pub(crate) const JS: &str = r#"
     let busy = false;
     let scanning = false;
     let selection = 0;
+    let activeUpload;
+
+    const preflight = element("div", "", "preflight-card");
+    preflight.setAttribute("role", "status");
+    Object.assign(preflight.style, {
+      display: "none", gap: "6px", marginTop: "10px", padding: "10px 12px", borderRadius: "8px",
+      border: "1px solid var(--sace-border-subtle)", fontSize: "13px"
+    });
+    summary.after(preflight);
+    const progressBox = element("div", "", "upload-progress");
+    progressBox.setAttribute("role", "status");
+    progressBox.setAttribute("aria-live", "polite");
+    Object.assign(progressBox.style, { display: "none", gap: "6px", marginTop: "10px" });
+    const progressBar = document.createElement("progress");
+    progressBar.max = 1;
+    progressBar.value = 0;
+    Object.assign(progressBar.style, { width: "100%", accentColor: "var(--sace-accent-primary)" });
+    const progressText = element("p", "", "upload-progress-text mono");
+    progressText.style.margin = "0";
+    const cancelUpload = element("button", "Cancel upload", "btn btn-quiet");
+    cancelUpload.type = "button";
+    cancelUpload.style.justifySelf = "start";
+    progressBox.append(progressBar, progressText, cancelUpload);
+    if (banner) banner.before(progressBox);
+    else preflight.after(progressBox);
 
     function suggestName() {
       if (customName) return;
@@ -148,7 +267,7 @@ pub(crate) const JS: &str = r#"
     }
 
     function updateSubmit() {
-      submit.disabled = busy || (mode === "folder" && scanning);
+      submit.disabled = busy || (mode === "folder" && (scanning || !!folder?.blocked));
     }
 
     function setProgress(message) {
@@ -159,18 +278,143 @@ pub(crate) const JS: &str = r#"
       setMessage(banner, message, "bad");
     }
 
+    function line(text, className) {
+      const node = element("p", text, className);
+      node.style.margin = "0";
+      return node;
+    }
+
+    function ceilingPanel(next) {
+      const panel = element("div", "", "preflight-warning");
+      panel.setAttribute("role", "alert");
+      Object.assign(panel.style, {
+        display: "grid", gap: "8px", marginTop: "4px", padding: "10px 12px", borderRadius: "8px",
+        background: "var(--sace-status-warning-surface)", color: "var(--sace-status-warning)",
+        borderInlineStart: "3px solid var(--sace-status-warning)"
+      });
+      const reason = line("Even after auto-skipping, this folder still has " + plural(next.files.length, "source file")
+        + " (" + formatBytes(next.bytes) + "). Browser uploads are capped at " + formatCount(maxUploadFiles)
+        + " files / " + formatBytes(maxUploadBytes) + " so the tab never runs out of memory. Use one of these instead:");
+      const gitButton = element("button", "Clone from Git URL", "btn btn-primary");
+      gitButton.type = "button";
+      gitButton.style.justifySelf = "start";
+      gitButton.addEventListener("click", () => {
+        if (busy) return;
+        setMode("git");
+        updateSubmit();
+        byId("add-url")?.focus();
+      });
+      const command = "sace up /path/to/" + (next.name || "repo");
+      const code = element("code", command, "mono");
+      Object.assign(code.style, {
+        padding: "4px 8px", borderRadius: "6px", border: "1px solid var(--sace-border-subtle)",
+        userSelect: "all", overflowWrap: "anywhere"
+      });
+      const copy = element("button", "Copy command", "btn btn-quiet");
+      copy.type = "button";
+      copy.addEventListener("click", async () => {
+        const copied = await copyText(command, dialog);
+        copy.textContent = copied ? "Copied!" : "Copy failed — select the command";
+        setTimeout(() => { copy.textContent = "Copy command"; }, 2000);
+      });
+      const cli = element("div", "", "preflight-cli");
+      Object.assign(cli.style, { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" });
+      cli.append(code, copy);
+      panel.append(element("strong", "Too large for a browser upload"), reason, gitButton, cli);
+      return panel;
+    }
+
+    function renderPreflight(next) {
+      preflight.replaceChildren();
+      if (!next) {
+        preflight.style.display = "none";
+        return;
+      }
+      next.blocked = next.files.length > maxUploadFiles || next.bytes > maxUploadBytes;
+      const ready = line("Ready to upload: " + plural(next.files.length, "source file")
+        + " (" + formatBytes(next.bytes) + ")", "preflight-ready");
+      ready.style.fontWeight = "600";
+      let skippedText = "Auto-skipped (build/deps/git/binary): " + plural(next.skipped, "file")
+        + " (" + formatBytes(next.skippedBytes) + ")";
+      if (next.skippedDirs) skippedText += " + " + plural(next.skippedDirs, "folder");
+      preflight.append(ready, line(skippedText, "preflight-skipped muted"));
+      if (next.large) {
+        preflight.append(line("Includes " + plural(next.large, "file") + " over 2 MiB.", "muted"));
+      }
+      if (next.blocked) preflight.append(ceilingPanel(next));
+      preflight.style.display = "grid";
+    }
+
     function chooseFolder(next) {
       folder = next;
       summary.classList.add("tone-good");
-      const count = next.files.length;
-      setMessage(summary, next.name + " · " + count + (count === 1 ? " file" : " files")
-        + " (" + (next.bytes / mib).toFixed(2) + " MiB) · " + next.skipped + " skipped", "good");
+      setMessage(summary, next.name, "good");
+      renderPreflight(next);
       if (banner) setMessage(banner, "");
       suggestName();
+      updateSubmit();
     }
 
     function emptyFolder(name) {
-      return { name, files: [], bytes: 0, skipped: 0 };
+      return { name, files: [], bytes: 0, skipped: 0, skippedBytes: 0, skippedDirs: 0, large: 0, blocked: false };
+    }
+
+    function showProgress(visible) {
+      progressBox.style.display = visible ? "grid" : "none";
+      cancelUpload.disabled = false;
+    }
+
+    function renderProgress(batch, batches, files, totalFiles, bytes, totalBytes) {
+      progressBar.max = Math.max(totalBytes, 1);
+      progressBar.value = bytes;
+      progressText.textContent = "Uploading batch " + batch + " / " + batches + " · " + formatCount(files)
+        + " / " + formatCount(totalFiles) + " files · " + (bytes / mib).toFixed(1) + " / "
+        + (totalBytes / mib).toFixed(1) + " MiB";
+    }
+
+    // Reads and base64-encodes one small batch at a time, so only one batch is ever in memory.
+    async function uploadFolder(upload, repoId, interval) {
+      const batches = planBatches(upload.files);
+      const uploadId = newUploadId();
+      const controller = new AbortController();
+      activeUpload = controller;
+      let sentFiles = 0;
+      let sentBytes = 0;
+      let finished = false;
+      showProgress(true);
+      try {
+        for (let index = 0; index < batches.length; index += 1) {
+          const batch = batches[index];
+          const last = index === batches.length - 1;
+          renderProgress(index + 1, batches.length, sentFiles, upload.files.length, sentBytes, upload.bytes);
+          const files = [];
+          for (const { path, file } of batch) {
+            if (controller.signal.aborted) throw new Error("Upload cancelled.");
+            files.push({ path, content_base64: await encodeFile(file) });
+          }
+          const payload = {
+            repo_id: repoId, files, upload_id: uploadId, chunk_index: index, final_chunk: last, init_git: true
+          };
+          if (last && interval > 0) payload.auto_sync_interval_seconds = interval;
+          if (last) cancelUpload.disabled = true;
+          await request("/v1/repos/upload", "POST", payload, controller.signal);
+          finished = last;
+          sentFiles += batch.length;
+          sentBytes += batch.reduce((sum, entry) => sum + entry.file.size, 0);
+          renderProgress(index + 1, batches.length, sentFiles, upload.files.length, sentBytes, upload.bytes);
+          await nextTick();
+        }
+      } catch (error) {
+        if (!finished) {
+          const cancel = { repo_id: repoId, files: [], upload_id: uploadId, cancel: true };
+          void request("/v1/repos/upload", "POST", cancel).catch(() => {});
+        }
+        if (controller.signal.aborted) throw new Error("Upload cancelled. Partial files were discarded on the server.");
+        throw error;
+      } finally {
+        activeUpload = undefined;
+        showProgress(false);
+      }
     }
 
     function openAddDialog() {
@@ -182,6 +426,8 @@ pub(crate) const JS: &str = r#"
         scanning = false;
         customName = false;
         if (summary) setMessage(summary, "");
+        renderPreflight(undefined);
+        showProgress(false);
         setProgress("");
         setMode("git");
         updateSubmit();
@@ -209,6 +455,9 @@ pub(crate) const JS: &str = r#"
       if (fromGit && (!gitUrl || /\s/.test(gitUrl))) return showError("Enter a Git clone URL.");
       if (!fromGit && !upload && !root) return showError("Choose a folder or enter a server path.");
       if (upload && !upload.files.length) return showError("The selected folder has no eligible files.");
+      if (upload?.blocked) {
+        return showError("This folder is too large for a browser upload. Clone it from a Git URL or use the sace CLI.");
+      }
       if (sync && (!Number.isInteger(interval) || interval < 0 || interval > 86400)) {
         return showError("Enter a sync interval from 1 to 86400 seconds, or choose manual sync.");
       }
@@ -217,15 +466,7 @@ pub(crate) const JS: &str = r#"
       if (banner) setMessage(banner, "");
       try {
         if (upload) {
-          setProgress("Preparing folder upload…");
-          const files = [];
-          for (const { path, file } of upload.files) {
-            files.push({ path, content_base64: await encodeFile(file) });
-          }
-          setProgress("Uploading folder…");
-          const payload = { repo_id: repoId, files, init_git: true };
-          if (interval > 0) payload.auto_sync_interval_seconds = interval;
-          await request("/v1/repos/upload", "POST", payload);
+          await uploadFolder(upload, repoId, interval);
           setProgress("Importing into SACE symbol graph…");
         } else {
           const payload = { repo_id: repoId, import: true, async_import: true };
@@ -255,6 +496,12 @@ pub(crate) const JS: &str = r#"
     }
 
     app.openAddDialog = openAddDialog;
+    cancelUpload.addEventListener("click", () => {
+      if (!activeUpload) return;
+      activeUpload.abort();
+      cancelUpload.disabled = true;
+      progressText.textContent = "Cancelling upload…";
+    });
     for (const tab of tabs) {
       on("add-tab-" + tab, "click", event => {
         event.preventDefault();
@@ -290,11 +537,11 @@ pub(crate) const JS: &str = r#"
       selection += 1;
       scanning = false;
       const next = emptyFolder(input.files[0].webkitRelativePath.split("/")[0] || "folder");
+      // Metadata only (path + size): no file bytes are read until the user submits.
       for (const file of input.files) {
         addFile(next, file, file.webkitRelativePath.split("/").slice(1).join("/") || file.name);
       }
       chooseFolder(next);
-      updateSubmit();
     });
     on("folder-dropzone", "dragover", event => {
       event.preventDefault();
@@ -583,6 +830,55 @@ mod tests {
             "/branches/",
         ] {
             assert!(JS.contains(endpoint), "missing endpoint {endpoint}");
+        }
+    }
+
+    #[test]
+    fn preflight_filter_skips_heavy_paths_before_reading_bytes() {
+        for needle in [
+            "\"node_modules\"",
+            "\"DerivedData\"",
+            "\".terraform\"",
+            "\".sace\"",
+            "\"parquet\"",
+            "\"rmeta\"",
+            "const maxFileBytes = 2 * mib;",
+            "Ready to upload: ",
+            "Auto-skipped (build/deps/git/binary): ",
+        ] {
+            assert!(JS.contains(needle), "missing pre-flight rule {needle}");
+        }
+        assert!(!JS.contains("arrayBuffer"));
+    }
+
+    #[test]
+    fn oversized_folders_fall_back_to_git_or_cli() {
+        for needle in [
+            "const maxUploadBytes = 100 * mib;",
+            "const maxUploadFiles = 10000;",
+            "Clone from Git URL",
+            "sace up /path/to/",
+            "Copy command",
+        ] {
+            assert!(JS.contains(needle), "missing browser ceiling {needle}");
+        }
+    }
+
+    #[test]
+    fn folder_upload_streams_small_cancellable_batches() {
+        for needle in [
+            "const batchMaxFiles = 40;",
+            "const batchMaxBytes = 2.5 * mib;",
+            "upload_id: uploadId",
+            "chunk_index: index",
+            "final_chunk: last",
+            "cancel: true",
+            "new AbortController()",
+            "await nextTick()",
+            "Cancel upload",
+            "Uploading batch ",
+        ] {
+            assert!(JS.contains(needle), "missing chunked upload step {needle}");
         }
     }
 }

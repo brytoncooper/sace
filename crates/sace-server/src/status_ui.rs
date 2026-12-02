@@ -25,7 +25,25 @@ const TARGET_REF: &str = "main";
 const RECENT_TOKEN_WINDOW_MS: u64 = 300_000;
 const RECENT_VELOCITY_WINDOW_MS: u64 = 60_000;
 const MAX_TELEMETRY_TOOLS: usize = 8;
-const MAX_RECENT_COMMITS: usize = 24;
+const MAX_RECENT_COMMITS: usize = 100;
+
+/// `?window=` telemetry spans for `GET /v1/status`; `all` (no cutoff) is the default.
+const TELEMETRY_WINDOWS: [(&str, Option<u64>); 5] = [
+    ("15m", Some(900_000)),
+    ("1h", Some(3_600_000)),
+    ("24h", Some(86_400_000)),
+    ("7d", Some(604_800_000)),
+    ("all", None),
+];
+
+/// Idle time after which one agent's next call starts a new telemetry session.
+const SESSION_IDLE_GAP_MS: u64 = 900_000;
+
+/// Per-agent telemetry rows reported (busiest first).
+const MAX_TELEMETRY_AGENTS: usize = 16;
+
+/// Equal-width time buckets in the telemetry activity histogram.
+const TELEMETRY_BUCKETS: u64 = 16;
 
 /// Distinct `(agent, repo)` callers remembered for `recent_clients` (oldest evicted first).
 const MAX_RECENT_CLIENTS: usize = 64;
@@ -277,7 +295,13 @@ impl StatusRuntime {
         Ok(graph)
     }
 
-    fn telemetry_status<F>(&self, data_dir: &Path, now_ms: u64, allowed: F) -> TelemetryStatus
+    fn telemetry_status<F>(
+        &self,
+        data_dir: &Path,
+        now_ms: u64,
+        window: Option<&str>,
+        allowed: F,
+    ) -> TelemetryStatus
     where
         F: Fn(&str) -> bool,
     {
@@ -306,7 +330,7 @@ impl StatusRuntime {
         let events = cache_guard
             .as_ref()
             .map_or(&[][..], |cache| cache.events.as_slice());
-        summarize_telemetry(events, now_ms, &allowed)
+        summarize_telemetry(events, now_ms, window, &allowed)
     }
 }
 
@@ -368,6 +392,43 @@ struct TelemetryStatus {
     recent_calls_per_min: usize,
     recent_tokens: usize,
     tools: Vec<TelemetryToolStatus>,
+    /// Selected `?window=`: `15m`, `1h`, `24h`, `7d` or `all`; every field above is scoped to it.
+    window: &'static str,
+    /// Earliest / latest matching call in the window.
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    /// Earliest call and call count across the whole (repo-scoped) telemetry log.
+    all_time_since_ms: Option<u64>,
+    all_time_calls: usize,
+    /// Working sessions: per-agent session (or repo) streams split on a 15-minute idle gap.
+    session_count: usize,
+    agent_count: usize,
+    avg_calls_per_session: f64,
+    avg_tokens_per_session: usize,
+    agents: Vec<TelemetryAgentStatus>,
+    /// Width of each `buckets` entry in milliseconds (`0` when there are no buckets).
+    bucket_ms: u64,
+    buckets: Vec<TelemetryBucket>,
+}
+
+/// One agent's activity inside the selected telemetry window.
+#[derive(Clone, Serialize)]
+struct TelemetryAgentStatus {
+    agent: String,
+    calls: usize,
+    sessions: usize,
+    avg_calls_per_session: f64,
+    estimated_tokens: usize,
+    p50_ms: u64,
+    last_seen_ms: u64,
+}
+
+/// Calls and estimated response tokens starting at `ts_ms` (one histogram bucket).
+#[derive(Clone, Serialize)]
+struct TelemetryBucket {
+    ts_ms: u64,
+    calls: usize,
+    estimated_tokens: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -602,15 +663,21 @@ fn collect_branches(refs: &BTreeMap<String, String>) -> Vec<BranchStatus> {
 fn summarize_telemetry(
     events: &[MetricEvent],
     now_ms: u64,
+    window: Option<&str>,
     allowed: &dyn Fn(&str) -> bool,
 ) -> TelemetryStatus {
+    let (window, window_ms) = telemetry_window(window);
+    let cutoff = window_ms.map(|span| now_ms.saturating_sub(span));
+    let in_scope = |event: &MetricEvent| allowed(&event.repo);
+    let in_window =
+        |event: &MetricEvent| in_scope(event) && cutoff.is_none_or(|cutoff| event.ts_ms >= cutoff);
     let scoped: Vec<MetricEvent>;
-    let matching: &[MetricEvent] = if events.iter().all(|event| allowed(&event.repo)) {
+    let matching: &[MetricEvent] = if events.iter().all(in_window) {
         events
     } else {
         scoped = events
             .iter()
-            .filter(|event| allowed(&event.repo))
+            .filter(|event| in_window(event))
             .cloned()
             .collect();
         &scoped
@@ -656,7 +723,7 @@ fn summarize_telemetry(
             .then_with(|| left.tool.cmp(&right.tool))
     });
     tools.truncate(MAX_TELEMETRY_TOOLS);
-    TelemetryStatus {
+    let mut status = TelemetryStatus {
         calls: report.total_calls,
         ok: report.ok_calls,
         failed: report.failed_calls,
@@ -672,7 +739,161 @@ fn summarize_telemetry(
         recent_calls_per_min,
         recent_tokens: recent_bytes_5m / 4,
         tools,
+        window,
+        all_time_calls: events.iter().filter(|event| in_scope(event)).count(),
+        all_time_since_ms: events
+            .iter()
+            .filter(|event| in_scope(event))
+            .map(|event| event.ts_ms)
+            .min(),
+        ..TelemetryStatus::default()
+    };
+    let range = window_ms.map(|span| (now_ms.saturating_sub(span), now_ms));
+    record_telemetry_activity(&mut status, matching, range);
+    status
+}
+
+/// Parse `?window=` (`15m`, `1h`, `24h`, `7d`, `all`; trimmed, case-insensitive) into its
+/// canonical name and span. Anything else falls back to `all` so callers never break.
+fn telemetry_window(raw: Option<&str>) -> (&'static str, Option<u64>) {
+    raw.map(str::trim)
+        .and_then(|raw| {
+            TELEMETRY_WINDOWS
+                .iter()
+                .find(|(name, _)| raw.eq_ignore_ascii_case(name))
+        })
+        .copied()
+        .unwrap_or(("all", None))
+}
+
+/// Fill the window-scoped activity fields: observed span, idle-gap sessions, per-agent
+/// rollups and the call / token histogram. `range` is the fixed window (`None` = `all`,
+/// which spans the first through the last matching event).
+fn record_telemetry_activity(
+    status: &mut TelemetryStatus,
+    events: &[MetricEvent],
+    range: Option<(u64, u64)>,
+) {
+    status.since_ms = events.iter().map(|event| event.ts_ms).min();
+    status.until_ms = events.iter().map(|event| event.ts_ms).max();
+    let sessions = telemetry_sessions(events);
+    status.session_count = sessions
+        .values()
+        .fold(0_usize, |total, count| total.saturating_add(*count));
+    status.agent_count = sessions.len();
+    status.avg_calls_per_session = telemetry::ratio(status.calls, status.session_count);
+    status.avg_tokens_per_session = status
+        .estimated_tokens
+        .checked_div(status.session_count)
+        .unwrap_or(0);
+    status.agents = telemetry_agents(events, &sessions);
+    let range = range.or(status.since_ms.zip(status.until_ms));
+    (status.bucket_ms, status.buckets) = telemetry_buckets(events, range);
+}
+
+/// Working sessions per agent. Each `(agent, session id)` stream, or `(agent, repo)` for
+/// events without a session id, splits wherever it idles longer than
+/// [`SESSION_IDLE_GAP_MS`], so one long-lived MCP connection reused across days still
+/// counts as separate working sessions.
+fn telemetry_sessions(events: &[MetricEvent]) -> BTreeMap<&str, usize> {
+    let mut streams = BTreeMap::<(&str, bool, &str), Vec<u64>>::new();
+    for event in events {
+        let has_session = !event.session_id.is_empty();
+        let scope = if has_session {
+            event.session_id.as_str()
+        } else {
+            event.repo.as_str()
+        };
+        streams
+            .entry((event.agent_id.as_str(), has_session, scope))
+            .or_default()
+            .push(event.ts_ms);
     }
+    let mut sessions = BTreeMap::<&str, usize>::new();
+    for ((agent, _, _), mut stamps) in streams {
+        stamps.sort_unstable();
+        let splits = stamps
+            .windows(2)
+            .filter(|pair| pair[1].saturating_sub(pair[0]) > SESSION_IDLE_GAP_MS)
+            .count();
+        let count = sessions.entry(agent).or_default();
+        *count = count.saturating_add(splits.saturating_add(1));
+    }
+    sessions
+}
+
+/// Per-agent rollups, busiest first, capped at [`MAX_TELEMETRY_AGENTS`].
+fn telemetry_agents(
+    events: &[MetricEvent],
+    sessions: &BTreeMap<&str, usize>,
+) -> Vec<TelemetryAgentStatus> {
+    let mut samples = BTreeMap::<&str, (Vec<u64>, usize, u64)>::new();
+    for event in events {
+        let (durations, bytes, last_seen_ms) = samples.entry(event.agent_id.as_str()).or_default();
+        durations.push(event.duration_ms);
+        *bytes = bytes.saturating_add(event.response_bytes);
+        *last_seen_ms = (*last_seen_ms).max(event.ts_ms);
+    }
+    let mut agents: Vec<TelemetryAgentStatus> = samples
+        .into_iter()
+        .map(|(agent, (mut durations, bytes, last_seen_ms))| {
+            durations.sort_unstable();
+            let calls = durations.len();
+            let agent_sessions = sessions.get(agent).copied().unwrap_or(0);
+            TelemetryAgentStatus {
+                agent: agent.to_owned(),
+                calls,
+                sessions: agent_sessions,
+                avg_calls_per_session: telemetry::ratio(calls, agent_sessions),
+                estimated_tokens: bytes / 4,
+                p50_ms: telemetry::percentile(&durations, 50),
+                last_seen_ms,
+            }
+        })
+        .collect();
+    agents.sort_by(|left, right| {
+        right
+            .calls
+            .cmp(&left.calls)
+            .then_with(|| right.last_seen_ms.cmp(&left.last_seen_ms))
+            .then_with(|| left.agent.cmp(&right.agent))
+    });
+    agents.truncate(MAX_TELEMETRY_AGENTS);
+    agents
+}
+
+/// [`TELEMETRY_BUCKETS`] equal-width call / token buckets tiling the inclusive `range`,
+/// with the bucket width in ms. No buckets without a range (no events under `all`).
+fn telemetry_buckets(
+    events: &[MetricEvent],
+    range: Option<(u64, u64)>,
+) -> (u64, Vec<TelemetryBucket>) {
+    let Some((start, end)) = range else {
+        return (0, Vec::new());
+    };
+    let span = end.saturating_sub(start).saturating_add(1);
+    let width = span.div_ceil(TELEMETRY_BUCKETS).max(1);
+    let mut buckets: Vec<TelemetryBucket> = (0..TELEMETRY_BUCKETS)
+        .map(|index| TelemetryBucket {
+            ts_ms: start.saturating_add(index.saturating_mul(width)),
+            calls: 0,
+            estimated_tokens: 0,
+        })
+        .collect();
+    let mut bytes = vec![0_usize; buckets.len()];
+    let last = buckets.len().saturating_sub(1);
+    for event in events {
+        let offset = event.ts_ms.saturating_sub(start) / width;
+        let index = usize::try_from(offset).map_or(last, |index| index.min(last));
+        if let (Some(bucket), Some(total)) = (buckets.get_mut(index), bytes.get_mut(index)) {
+            bucket.calls = bucket.calls.saturating_add(1);
+            *total = total.saturating_add(event.response_bytes);
+        }
+    }
+    for (bucket, total) in buckets.iter_mut().zip(bytes) {
+        bucket.estimated_tokens = total / 4;
+    }
+    (width, buckets)
 }
 
 #[expect(
@@ -897,7 +1118,7 @@ fn git_sync_status(
     })
 }
 
-fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
+fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Option<&str>) -> Value {
     let now_ms = state.clock.now_ms();
     let metrics = &state.metrics;
     metrics.refresh_process_sample(now_ms);
@@ -907,7 +1128,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
     let allowed = |id: &str| claims.is_none_or(|agent| agent.can_access(id, Role::Read));
     let telemetry = state
         .status
-        .telemetry_status(&state.config.data_dir, now_ms, allowed);
+        .telemetry_status(&state.config.data_dir, now_ms, window, allowed);
     let mut adapters = BTreeMap::new();
     let mut queue_depth = 0;
     let mut active_workers = 0;
@@ -945,6 +1166,15 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
             })
         })
         .collect();
+    // `rss_bytes` is the whole process tree: the server itself plus its adapter descendants.
+    let sampled = rss > 0;
+    let server = json!({
+        "rss_bytes": sampled.then_some(rss),
+        "server_rss_bytes": sampled.then(|| metrics.server_rss_bytes_gauge.load(Ordering::Relaxed)),
+        "adapters_rss_bytes": sampled.then(|| metrics.adapters_rss_bytes_gauge.load(Ordering::Relaxed)),
+        "adapter_process_count": sampled.then(|| metrics.adapter_process_count_gauge.load(Ordering::Relaxed)),
+        "adapter_groups": metrics.adapter_groups(),
+    });
     json!({
         "ok": true,
         "health": if degraded { "degraded" } else { "healthy" },
@@ -954,6 +1184,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>) -> Value {
             "rss_bytes": (rss > 0).then_some(rss),
             "cpu_micros_total": (rss > 0).then(|| metrics.process_cpu_micros_total.load(Ordering::Relaxed)),
         },
+        "server": server,
         "memory_budget": {
             "used_mib": memory.used_mb,
             "effective_mib": memory.effective_budget_mb,
@@ -984,7 +1215,21 @@ fn is_loopback_bind(address: &str) -> bool {
         .is_ok_and(|address| address.ip().is_loopback())
 }
 
-async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// `GET /v1/status` query: `?window=15m|1h|24h|7d|all` scopes the telemetry summary.
+#[derive(Debug, Default, serde::Deserialize)]
+struct StatusQuery {
+    window: Option<String>,
+}
+
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<StatusQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    // `?window=` only scopes telemetry: a malformed query falls back to `all`, never a 400.
+    let window = query
+        .ok()
+        .and_then(|axum::extract::Query(query)| query.window);
     let requires_token =
         !is_loopback_bind(&state.config.bind_addr) || headers.contains_key(header::AUTHORIZATION);
     let claims = if requires_token {
@@ -995,9 +1240,8 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let mut response = match claims {
         Err(error) => error.into_response(),
         Ok(claims) => {
-            match tokio::task::spawn_blocking(move || status_snapshot(&state, claims.as_ref()))
-                .await
-            {
+            let collect = move || status_snapshot(&state, claims.as_ref(), window.as_deref());
+            match tokio::task::spawn_blocking(collect).await {
                 Ok(snapshot) => Json(snapshot).into_response(),
                 Err(_) => RestError::internal("status collection failed").into_response(),
             }
@@ -1343,7 +1587,9 @@ mod tests {
             ),
         ];
 
-        let scoped = summarize_telemetry(&events, now_ms, &|repo| repo == "allowed");
+        let scoped = summarize_telemetry(&events, now_ms, None, &|repo| repo == "allowed");
+        assert_eq!(scoped.window, "all");
+        assert_eq!(scoped.all_time_calls, 4);
         assert_eq!(scoped.calls, 4);
         assert_eq!(scoped.ok, 3);
         assert_eq!(scoped.failed, 1);
@@ -1358,6 +1604,176 @@ mod tests {
         assert_eq!(scoped.tools.len(), 3);
         assert_eq!(scoped.tools[0].tool, "commit");
         assert_eq!(scoped.tools[0].calls, 2);
+    }
+
+    #[test]
+    fn telemetry_windows_segment_sessions_and_bucket_activity() {
+        let minute = 60_000;
+        let day = 86_400_000;
+        let now_ms = 30 * day;
+        let at = |ago: u64, agent: &str, session: &str, bytes: usize, ms: u64| MetricEvent {
+            agent_id: agent.to_owned(),
+            session_id: session.to_owned(),
+            ..metric(
+                now_ms - ago,
+                "allowed",
+                "read_symbols",
+                true,
+                ms,
+                bytes,
+                false,
+            )
+        };
+        let events = vec![
+            // One claude connection with two bursts 43 minutes apart: two sessions.
+            at(50 * minute, "claude", "s1", 400, 10),
+            at(48 * minute, "claude", "s1", 400, 20),
+            at(5 * minute, "claude", "s1", 800, 30),
+            // No session id: codex is segmented per (agent, repo) by the idle gap.
+            at(10 * minute, "codex", "", 4_000, 5),
+            at(9 * minute, "codex", "", 4_000, 7),
+            // Inside `7d` / `all` only.
+            at(3 * day, "gemini", "s9", 1_200, 50),
+            // Inside `all` only.
+            at(20 * day, "claude", "s0", 400, 1),
+            // A repo the viewer cannot read never leaks into any window or all-time total.
+            MetricEvent {
+                repo: "private".to_owned(),
+                ..at(minute, "spy", "x", 99_999, 1)
+            },
+        ];
+        let allowed = |repo: &str| repo == "allowed";
+        let close = |left: f64, right: f64| (left - right).abs() < 1e-9;
+
+        let hour = summarize_telemetry(&events, now_ms, Some("1h"), &allowed);
+        assert_eq!(hour.window, "1h");
+        assert_eq!(hour.calls, 5);
+        assert_eq!(hour.all_time_calls, 7);
+        assert_eq!(hour.all_time_since_ms, Some(now_ms - 20 * day));
+        assert_eq!(hour.since_ms, Some(now_ms - 50 * minute));
+        assert_eq!(hour.until_ms, Some(now_ms - 5 * minute));
+        assert_eq!(hour.agent_count, 2);
+        assert_eq!(hour.session_count, 3, "claude 2 + codex 1");
+        assert!(close(hour.avg_calls_per_session, 5.0 / 3.0));
+        assert_eq!(hour.estimated_tokens, 9_600 / 4);
+        assert_eq!(hour.avg_tokens_per_session, 2_400 / 3);
+        assert_eq!(hour.agents.len(), 2);
+        let claude = &hour.agents[0];
+        assert_eq!(claude.agent, "claude");
+        assert_eq!(claude.calls, 3);
+        assert_eq!(claude.sessions, 2);
+        assert!(close(claude.avg_calls_per_session, 1.5));
+        assert_eq!(claude.estimated_tokens, 1_600 / 4);
+        assert_eq!(claude.p50_ms, 20);
+        assert_eq!(claude.last_seen_ms, now_ms - 5 * minute);
+        let codex = &hour.agents[1];
+        assert_eq!(
+            (codex.agent.as_str(), codex.calls, codex.sessions),
+            ("codex", 2, 1)
+        );
+        // Sixteen buckets tile the whole hour ending now and hold every call in it.
+        assert_eq!(hour.buckets.len(), 16);
+        assert_eq!(hour.buckets[0].ts_ms, now_ms - 60 * minute);
+        assert_eq!(hour.bucket_ms, (60 * minute + 1).div_ceil(16));
+        assert!(
+            hour.buckets
+                .windows(2)
+                .all(|pair| pair[1].ts_ms - pair[0].ts_ms == hour.bucket_ms)
+        );
+        assert_eq!(hour.buckets.iter().map(|b| b.calls).sum::<usize>(), 5);
+        assert_eq!(
+            hour.buckets
+                .iter()
+                .map(|b| b.estimated_tokens)
+                .sum::<usize>(),
+            2_400
+        );
+
+        let quarter = summarize_telemetry(&events, now_ms, Some("15m"), &allowed);
+        assert_eq!(quarter.window, "15m");
+        assert_eq!(
+            (quarter.calls, quarter.session_count, quarter.agent_count),
+            (3, 2, 2)
+        );
+
+        let day_window = summarize_telemetry(&events, now_ms, Some(" 24H "), &allowed);
+        assert_eq!(day_window.window, "24h", "trimmed and case-insensitive");
+        assert_eq!(day_window.calls, 5);
+
+        let week = summarize_telemetry(&events, now_ms, Some("7d"), &allowed);
+        assert_eq!(
+            (week.calls, week.session_count, week.agent_count),
+            (6, 4, 3)
+        );
+
+        let all = summarize_telemetry(&events, now_ms, Some("all"), &allowed);
+        assert_eq!(all.window, "all");
+        assert_eq!((all.calls, all.session_count, all.agent_count), (7, 5, 3));
+        assert_eq!(all.agents[0].agent, "claude");
+        assert_eq!(all.agents[0].sessions, 3, "s0 plus two s1 bursts");
+        // `all` buckets span the first through the last matching call.
+        assert_eq!(all.buckets.len(), 16);
+        assert_eq!(all.buckets[0].ts_ms, now_ms - 20 * day);
+        assert_eq!(all.buckets.iter().map(|b| b.calls).sum::<usize>(), 7);
+        assert_eq!(
+            all.buckets[15].calls, 5,
+            "the last hour lands in the final bucket"
+        );
+
+        for bogus in [Some("bogus"), Some(""), Some("30m"), None] {
+            let fallback = summarize_telemetry(&events, now_ms, bogus, &allowed);
+            assert_eq!((fallback.window, fallback.calls), ("all", 7), "{bogus:?}");
+        }
+
+        // Exactly 15 idle minutes continue a session; one more millisecond splits it.
+        let gap = vec![
+            at(40 * minute, "a", "s", 4, 1),
+            at(25 * minute, "a", "s", 4, 1),
+            at(10 * minute - 1, "a", "s", 4, 1),
+        ];
+        assert_eq!(
+            summarize_telemetry(&gap, now_ms, None, &|_| true).session_count,
+            2
+        );
+
+        // No activity: `all` has no span to tile, fixed windows report empty buckets.
+        let empty = summarize_telemetry(&[], now_ms, None, &allowed);
+        assert!(empty.buckets.is_empty());
+        assert_eq!(
+            (empty.session_count, empty.agent_count, empty.bucket_ms),
+            (0, 0, 0)
+        );
+        assert!(close(empty.avg_calls_per_session, 0.0));
+        assert_eq!(empty.avg_tokens_per_session, 0);
+        let empty_hour = summarize_telemetry(&[], now_ms, Some("1h"), &allowed);
+        assert_eq!(empty_hour.buckets.len(), 16);
+        assert!(empty_hour.buckets.iter().all(|bucket| bucket.calls == 0));
+    }
+
+    #[test]
+    fn recent_commit_window_is_one_hundred_and_flags_merges() {
+        assert_eq!(super::MAX_RECENT_COMMITS, 100);
+        let mut store = SqliteStore::open_in_memory(16).expect("in-memory sqlite");
+        let snap = store
+            .put_snapshot(Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()))
+            .expect("snapshot");
+        let root = Commit::new(Vec::new(), snap.clone(), "setup", 0, BTreeSet::new());
+        let root_id = store.put_commit(root).expect("root");
+        let mut tip = root_id.clone();
+        for i in 1..=120_u64 {
+            let commit = Commit::new(vec![tip], snap.clone(), "codex", i, BTreeSet::new());
+            tip = store.put_commit(commit).expect("commit");
+        }
+        let side = Commit::new(vec![root_id], snap.clone(), "claude", 121, BTreeSet::new());
+        let side_id = store.put_commit(side).expect("side");
+        let merge = Commit::new(vec![tip, side_id], snap, "codex", 122, BTreeSet::new());
+        let merge_id = store.put_commit(merge).expect("merge");
+        store.cas_ref("main", None, merge_id.clone()).expect("main");
+        let recent = collect_recent_commits(&store, &store.list_refs());
+        assert_eq!(recent.len(), 100);
+        assert_eq!(recent[0].commit_id, merge_id);
+        assert!(recent[0].is_merge);
+        assert_eq!(recent.iter().filter(|commit| commit.is_merge).count(), 1);
     }
 
     #[test]

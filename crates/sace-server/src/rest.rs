@@ -1152,7 +1152,9 @@ async fn list_unresolved<B: RestBackend>(
     run_read_tool(backend, claims, repo_id, "list_unresolved", params).await
 }
 
-async fn commits<B: RestBackend>(
+/// Legacy `GET /v1/repos/{repo}/commits` (`log_commits` forwarding); the v4 full-DAG view
+/// ([`crate::history_api::repo_commits`]) delegates here when no v4 query key is present.
+pub(crate) async fn commits<B: RestBackend>(
     State(backend): State<B>,
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
@@ -1222,54 +1224,62 @@ async fn commit_diff(
         let commit = store
             .get_commit(target)
             .map_err(|error| RestError::internal(format!("cannot read diff target: {error}")))?;
-        let truncated = diff["truncated"].as_bool().unwrap_or_default();
         let changes = diff["symbols"]
             .as_array_mut()
             .ok_or_else(|| RestError::internal("commit diff did not include symbol changes"))?;
-        let visible_ids = changes
+        // Analyze every written symbol, not only the visible rows: `diff_refs` bounds its patch
+        // size and omits metadata-only changes (moves, renames, scope moves, reorders).
+        let changed_ids: Vec<String> = changes
             .iter()
-            .filter_map(|change| change["symbol_id"].as_str().map(str::to_owned));
-        let changed_ids: Vec<_> = if truncated {
-            // The diff bounds patch size. Keep impact totals for the complete commit.
-            commit
-                .written_symbols
-                .iter()
-                .cloned()
-                .chain(visible_ids)
-                .collect()
-        } else {
-            visible_ids.collect()
-        };
-        let (summary, mut impacts) =
+            .filter_map(|change| change["symbol_id"].as_str().map(str::to_owned))
+            .chain(commit.written_symbols.iter().cloned())
+            .collect();
+        let mut impact =
             crate::commit_impact::analyze_commit_impact(store.as_ref(), &commit, &changed_ids);
+        let merge = |mut row: Value, meta: crate::commit_impact::SymbolImpactMeta| {
+            let category = meta.category;
+            if let (Some(fields), Value::Object(extra)) = (row.as_object_mut(), json!(meta)) {
+                fields.extend(extra);
+            }
+            (category, row)
+        };
         let mut sorted = Vec::with_capacity(changes.len());
-        for mut change in std::mem::take(changes) {
-            let impact = change["symbol_id"]
+        for change in std::mem::take(changes) {
+            let meta = change["symbol_id"]
                 .as_str()
-                .and_then(|id| impacts.remove(id))
-                .unwrap_or_else(|| crate::commit_impact::SymbolImpactMeta {
-                    category: crate::commit_impact::classify_symbol(
+                .and_then(|id| impact.symbols.remove(id))
+                .unwrap_or_else(|| {
+                    crate::commit_impact::SymbolImpactMeta::fallback(
                         change["name"].as_str().unwrap_or_default(),
+                        change["kind"].as_str().unwrap_or_default(),
                         change["path"].as_str().unwrap_or_default(),
+                        change["status"].as_str().unwrap_or_default(),
                         change["contract_changed"].as_bool().unwrap_or_default(),
-                    ),
-                    old_signature: None,
-                    new_signature: None,
-                    callers: Vec::new(),
-                    caller_count: 0,
+                    )
                 });
-            let category = impact.category;
-            change["category"] = json!(category);
-            change["old_signature"] = json!(impact.old_signature);
-            change["new_signature"] = json!(impact.new_signature);
-            change["callers"] = json!(impact.callers);
-            change["caller_count"] = json!(impact.caller_count);
-            sorted.push((category, change));
+            sorted.push(merge(change, meta));
+        }
+        // Metadata-only changes (no body or contract edit) that `diff_refs` left out.
+        for (symbol_id, mut meta) in std::mem::take(&mut impact.symbols) {
+            let Some(entry) = meta.entry.take() else {
+                continue;
+            };
+            let row = json!({
+                "symbol_id": symbol_id,
+                "name": entry.name,
+                "kind": entry.kind,
+                "path": entry.path,
+                "status": "modified",
+                "contract_changed": false,
+                "diff": "",
+            });
+            sorted.push(merge(row, meta));
         }
         sorted.sort_by_key(|(category, _)| *category);
         changes.extend(sorted.into_iter().map(|(_, change)| change));
         diff["changes"] = json!(changes);
-        diff["impact_summary"] = json!(summary);
+        diff["impact_summary"] = json!(impact.summary);
+        diff["refactors"] = json!(impact.refactors);
         Ok(diff)
     })
     .await?;
@@ -1644,7 +1654,10 @@ pub fn router<B: RestBackend>() -> Router<B> {
         .route("/v1/repos/{repo}/graph_health", get(graph_health::<B>))
         .route("/v1/repos/{repo}/unresolved", get(list_unresolved::<B>))
         .route("/v1/repos/{repo}/diff", get(diff::<B>))
-        .route("/v1/repos/{repo}/commits", get(commits::<B>))
+        .route(
+            "/v1/repos/{repo}/commits",
+            get(crate::history_api::repo_commits::<B>),
+        )
         .route(
             "/v1/repos/{repo}/commits/{commit_id}",
             get(commit_info::<B>),
@@ -1677,6 +1690,14 @@ pub fn router<B: RestBackend>() -> Router<B> {
         .route("/v1/repos/{repo}/git/pull", post(git::git_pull::<B>))
         .route("/v1/repos/{repo}/git/pr", post(git::git_pr::<B>))
         .route("/v1/repos/{repo}/deps", post(deps::manage_deps::<B>))
+        .route(
+            "/v1/repos/{repo}/git/commits",
+            get(crate::history_api::repo_git_commits::<B>),
+        )
+        .route(
+            "/v1/repos/{repo}/git/commits/{sha}/diff",
+            get(crate::history_api::repo_git_commit_diff::<B>),
+        )
         .route("/v1/admin/reload", post(admin_reload::<B>))
 }
 
