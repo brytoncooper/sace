@@ -53,7 +53,7 @@ requires_local = ["DJANGO_LOCAL_TEST_PG_PORT"]  # each machine provides it; neve
 [sandbox]
 reuse = ["frontend/node_modules"]       # host dirs run_tests relies on (see below)
 
-[bridges.git]                           # defaults for git pull / git status
+[bridges.git]                           # defaults for git pull / git status / export_pr
 remote = "origin"
 branch = "master"
 tracking_ref = "origin-main"
@@ -72,7 +72,7 @@ booleans, arrays and tables are accepted. Unknown keys are refused with the list
 | `[[adapters]] include` / `exclude` | Scope that adapter's imports. For `lang = "text"`, `include` adds patterns to the registered `text=builtin` adapter. |
 | `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. `find_impacted_tests` adds `suites` (impacted test files grouped by `match`, with each suite's command) and `unmatched_tests`. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
-| `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. |
+| `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. `export_pr` (MCP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
 
 An `[[adapters]]` entry for a language the repo has no registered adapter for does nothing;
 `repo config check` and `doctor --runtime` warn about it.

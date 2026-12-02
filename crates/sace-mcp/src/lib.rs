@@ -269,6 +269,22 @@ impl McpServer {
         }
     }
 
+    /// [`Self::git_bridge_defaults`], but an invalid or unreadable `sace.toml` / `local.toml` is
+    /// an error: an export must never fall back to the built-in branch and push there.
+    pub fn git_bridge_strict(
+        &self,
+        store: &dyn ObjectStore,
+    ) -> Result<repo_config::GitBridge, String> {
+        let committed = repo_config::snapshot::load_at_ref(store, "main")
+            .map_err(|e| e.to_string())?
+            .map(|c| c.git)
+            .unwrap_or_default();
+        Ok(match self.local_config()? {
+            Some(local) => committed.overlaid(&local.git),
+            None => committed,
+        })
+    }
+
     /// The `sace.toml` commit check (#142) of open tx `tx_id` against the head of its target ref.
     /// `Ok(false)` when the tx is not open (the commit itself reports that).
     pub fn check_repo_config_commit(
@@ -1432,7 +1448,7 @@ impl McpServer {
             all.push(Self::pull_from_git_tool_schema());
             all.push(json!({
                 "name": "export_pr",
-                "description": "Export commits as one PR or a stack against origin/main",
+                "description": "Export commits as one PR or a stack against the base branch",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2036,8 +2052,12 @@ impl McpServer {
                         let root = self
                             .repo_root()
                             .ok_or("export_pr requires a configured repo root")?;
-                        let report = sace_git::pr::export_pr(store, adapter, root, &request)
-                            .map_err(|e| e.to_string())?;
+                        // `[bridges.git]` (#142, overlaid by local.toml) names the remote,
+                        // base branch and tracking ref.
+                        let defaults = self.git_bridge_strict(store)?.export_target();
+                        let report =
+                            sace_git::pr::export_pr(store, adapter, root, &request, &defaults)
+                                .map_err(|e| e.to_string())?;
                         export_pr_reply(&*store, report)
                     })
             }

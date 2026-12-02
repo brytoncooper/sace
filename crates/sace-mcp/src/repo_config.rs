@@ -171,6 +171,18 @@ pub struct GitBridge {
 }
 
 impl GitBridge {
+    /// The `export_pr` target: each set field, else the built-in `origin` / `main` /
+    /// `origin-main`.
+    #[must_use]
+    pub fn export_target(&self) -> sace_git::pr::GitTarget {
+        let builtin = sace_git::pr::GitTarget::default();
+        sace_git::pr::GitTarget {
+            remote: self.remote.clone().unwrap_or(builtin.remote),
+            branch: self.branch.clone().unwrap_or(builtin.branch),
+            tracking_ref: self.tracking_ref.clone().unwrap_or(builtin.tracking_ref),
+        }
+    }
+
     /// `self`, with each field `local` sets replaced.
     #[must_use]
     pub fn overlaid(&self, local: &Self) -> Self {
