@@ -36,7 +36,7 @@ jobs:
       models: ${{ steps.filter.outputs.models }}
       quint_models: ${{ steps.filter.outputs.quint_models }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: filter
@@ -103,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -126,7 +126,7 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install mold linker
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - name: Install pinned toolchain
@@ -138,7 +138,7 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Build nextest archive
         run: cargo nextest archive --workspace --locked --archive-file /tmp/tests.tar.zst
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rust-nextest-archive
           path: /tmp/tests.tar.zst
@@ -155,17 +155,17 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: rust-nextest-archive
           path: /tmp
       - uses: taiki-e/install-action@nextest
       # The E2E suites spawn adapters/{ts,sfc,quint}/dist/index.js; pre-building avoids
       # cross-process npm ci races under cargo-nextest.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -184,7 +184,7 @@ jobs:
         run: npm ci --no-audit --no-fund && npm run build
       - name: Cache Quint rust-evaluator for quint_adapter_e2e
         id: quint-eval-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.quint
           key: quint-eval-v1-${{ runner.os }}-${{ hashFiles('adapters/quint/package-lock.json') }}
@@ -232,8 +232,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -246,7 +246,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -265,8 +265,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Python adapter unit tests
@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.2"
@@ -292,7 +292,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -309,14 +309,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache elan toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.elan
           key: elan-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain') }}
       - name: Cache .lake build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: proofs/.lake
           key: lake-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
@@ -354,19 +354,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: models/package-lock.json
       - name: Cache Quint backends (TLC + rust-evaluator)
         id: quint-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.quint
           key: quint-v3-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
@@ -405,19 +405,19 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # `quint verify --backend tlc` runs TLC on the JVM.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: models/package-lock.json
       - name: Restore Quint backends (TLC + rust-evaluator)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/.quint
           key: quint-v3-${{ runner.os }}-${{ hashFiles('models/package-lock.json') }}
