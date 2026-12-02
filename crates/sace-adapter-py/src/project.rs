@@ -42,6 +42,16 @@ impl Projection {
         });
     }
 
+    fn line_boundary(&mut self, next: &str) {
+        if !self.text.is_empty()
+            && !self.text.ends_with('\n')
+            && !next.is_empty()
+            && !next.starts_with(['\n', '\r'])
+        {
+            self.push("\n", None, 0);
+        }
+    }
+
     fn symbol(
         &mut self,
         symbol: &SymbolVersion,
@@ -92,6 +102,7 @@ impl Projection {
                 continue;
             }
             let line_offset = line_of(body, cursor);
+            cursor = start + METHOD_MARKER.len() + length;
             if let Some(child) = children.get(id) {
                 if !emitted.insert(id) {
                     return Err(format!(
@@ -105,11 +116,18 @@ impl Projection {
                     line_offset,
                 );
                 self.push(&child.body, Some(id), 1);
+                // The native slice can begin with an inline comment after the method.
+                let next = body
+                    .get(cursor..)
+                    .unwrap_or_default()
+                    .trim_start_matches([' ', '\t', '\x0c']);
+                if !next.starts_with('#') {
+                    self.line_boundary(next);
+                }
             } else {
                 self.push(prefix, Some(&symbol.symbol_id), line_offset);
                 self.push("pass", Some(&symbol.symbol_id), line_of(body, start));
             }
-            cursor = start + METHOD_MARKER.len() + length;
         }
         self.push(
             body.get(cursor..).unwrap_or_default(),
@@ -155,6 +173,7 @@ pub(crate) fn project_container(
         .ok_or_else(|| format!("Python container not found: {container_id}"))?;
     let mut projected = Projection::default();
     for header in &container.external_imports {
+        projected.line_boundary(header);
         projected.push(header, None, 0);
     }
     let ordered = members(snapshot, container);
@@ -168,6 +187,16 @@ pub(crate) fn project_container(
         .into_iter()
         .filter(|symbol| symbol.parent_id.is_none())
     {
+        // A BOM and semicolon-delimited native statements can share a source line.
+        let text = &projected.text;
+        let inline = text == "\u{feff}"
+            || (text.trim_end_matches([' ', '\t', '\x0c']).ends_with(';')
+                && symbol
+                    .source_line
+                    .is_some_and(|line| line == line_of(text, text.len())));
+        if !inline && !text.ends_with('\r') {
+            projected.line_boundary(&symbol.body);
+        }
         if symbol.kind == "class" {
             let children = children
                 .remove(symbol.symbol_id.as_str())
