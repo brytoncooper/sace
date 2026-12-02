@@ -125,7 +125,16 @@ fn projected_method_edits_replace_only_child_bytes() {
     let edited = adapter
         .project_container(&snapshot, &container)
         .expect("projection");
-    assert_eq!(edited.files["value.py"], source.replace("42", "83"));
+    let expected = source.replace("42", "83");
+    assert_eq!(edited.files["value.py"], expected);
+
+    let class_id = symbol(&snapshot, "value.py", "Value").symbol_id.clone();
+    let class = snapshot.symbols.get_mut(&class_id).expect("class");
+    class.body = class.body.replace("\n    tag", "    tag");
+    let edited = adapter
+        .project_container(&snapshot, &container)
+        .expect("projection");
+    assert_eq!(edited.files["value.py"], expected);
 }
 
 #[test]
@@ -398,4 +407,85 @@ fn rename_updates_explicit_global_assignments() {
         "def set_value():\n    global new\n    new = new + 1\n    del new\n",
     );
     assert_eq!(count, 4);
+}
+
+#[test]
+fn projection_separates_legacy_imports_and_declarations() {
+    let source = concat!(
+        "import dataclasses\n",
+        "from dataclasses import dataclass\n",
+        "def first(): return dataclasses.MISSING;\n",
+        "def second(): return dataclass",
+    );
+    let mut snapshot = fixture(&[("legacy.py", source)]);
+    let container_id = symbol(&snapshot, "legacy.py", "first").container_id.clone();
+    let container = snapshot
+        .containers
+        .get_mut(&container_id)
+        .expect("container");
+    container.external_imports = vec![
+        "import dataclasses".into(),
+        "from dataclasses import dataclass".into(),
+    ];
+    container.rehash();
+    for symbol in snapshot.symbols.values_mut() {
+        symbol.body = symbol.body.trim_end_matches('\n').into();
+        symbol.rehash();
+    }
+    let adapter = PyAdapter::new();
+    let projected = adapter
+        .project_container(&snapshot, &container_id)
+        .expect("projection");
+    assert_eq!(projected.files["legacy.py"], source);
+    adapter
+        .validate_scoped(&snapshot, &snapshot.symbols.keys().cloned().collect())
+        .expect("projected legacy module validates");
+}
+
+#[test]
+fn projection_appends_authored_symbol_to_imported_module() {
+    let mut snapshot = fixture(&[("authored.py", "def first(): return 1")]);
+    let mut authored = symbol(&snapshot, "authored.py", "first").renamed("second");
+    authored.symbol_id = "sym_authored".into();
+    authored.body = "def second(): return first()".into();
+    authored.source_line = None;
+    authored.order_rank += 1;
+    authored.rehash();
+    let container_id = authored.container_id.clone();
+    let container = snapshot
+        .containers
+        .get_mut(&container_id)
+        .expect("container");
+    container.members.push(authored.symbol_id.clone());
+    container.rehash();
+    snapshot
+        .symbols
+        .insert(authored.symbol_id.clone(), authored);
+    let adapter = PyAdapter::new();
+    let projected = adapter
+        .project_container(&snapshot, &container_id)
+        .expect("projection");
+    assert_eq!(
+        projected.files["authored.py"],
+        "def first(): return 1\ndef second(): return first()"
+    );
+    adapter
+        .validate_scoped(&snapshot, &snapshot.symbols.keys().cloned().collect())
+        .expect("projected module with an authored symbol validates");
+}
+
+#[test]
+fn projection_is_byte_exact_with_or_without_final_newline() {
+    for ending in ["", "\r\n"] {
+        let source = format!(
+            "\u{feff}import sys; import os; FIRST = 1; SECOND = 2\r\n\
+             class Record:\r\n    def read(self): return SECOND  # keep{ending}"
+        );
+        let snapshot = fixture(&[("record.py", &source)]);
+        let record = symbol(&snapshot, "record.py", "Record");
+        let projected = PyAdapter::new()
+            .project_container(&snapshot, &record.container_id)
+            .expect("projection");
+        assert_eq!(projected.files["record.py"], source);
+    }
 }
