@@ -274,7 +274,13 @@ async fn ui_v3_serves_activity_server_layout_sticky_graph_and_strict_csp() {
             format!("'sha256-{}'", base64(&Sha256::digest(script.as_bytes())))
         })
         .collect();
-    assert!(!rendered.is_empty(), "dashboard has an inline script");
+    assert_eq!(html.matches("<script>").count(), 1);
+    let (_, script) = html
+        .split_once("<script>")
+        .expect("inline dashboard script");
+    let (script, _) = script.split_once("</script>").expect("close inline script");
+    assert_eq!(script, include_str!("../ui/dist/app.js"));
+    assert!(html.contains(include_str!("../ui/graph.css")));
     assert_eq!(
         configured, rendered,
         "script-src must contain only exact script hashes"
@@ -308,6 +314,13 @@ async fn ui_v3_serves_activity_server_layout_sticky_graph_and_strict_csp() {
         "Server",
         "graph-rail-lanes",
         "graph-main-sticky",
+        "graph-main-svg",
+        "origin-main",
+        "rail-lane-git",
+        "rail-sync-badge",
+        "dag-rail-git",
+        "dag-commit-git",
+        "ahead of Git",
         "minimap-track",
         "graph-jump-latest",
         "commit-drawer",
@@ -417,7 +430,11 @@ async fn commit_history_dag_view_and_git_log_contracts() {
     let server = TestServer::new();
     let reader = server.token("history-reader", Role::Read);
     let (mut store, helper_id, _caller_id) = seed_rust_repo(&server);
-    server.commit_changes(
+    let tracking = store.get_ref("main").expect("fixture main");
+    store
+        .cas_ref("origin-main", None, tracking.clone())
+        .expect("seed the Git tracking ref");
+    let main = server.commit_changes(
         &mut store,
         "main",
         &json!([{
@@ -436,6 +453,24 @@ async fn commit_history_dag_view_and_git_log_contracts() {
     assert_eq!(page["has_more"], false, "{page}");
     assert!(page["next_cursor"].is_null(), "{page}");
     assert!(page["merged_branches"].is_array(), "{page}");
+
+    let refs = page["refs"].as_array().expect("graph refs");
+    assert!(refs.contains(&json!({ "name": "origin-main", "commit_id": tracking })));
+    assert!(refs.contains(&json!({ "name": "main", "commit_id": main })));
+
+    let status = get_json(&server, &reader, "/v1/status").await;
+    let fixture = status["repos"]
+        .as_array()
+        .expect("status repositories")
+        .iter()
+        .find(|repo| repo["repo_id"] == "fixture")
+        .expect("status includes fixture");
+    assert_eq!(
+        fixture["git_sync"]["tracking_ref"], "origin-main",
+        "{fixture}"
+    );
+    assert_eq!(fixture["git_sync"]["ahead"], 1, "{fixture}");
+    assert_eq!(fixture["git_sync"]["behind"], 0, "{fixture}");
 
     // `Load older` pages through `next_cursor` without repeating a row.
     let first_url = "/v1/repos/fixture/commits?limit=1&include_merged=true";

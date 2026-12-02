@@ -106,31 +106,90 @@ function setMessage(node: HTMLElement, message: string, tone?: MessageTone): voi
 }
 
 function httpError(response: Response, data: ErrorReply | null): HttpError {
-  return new HttpError(data?.error?.message || "Server returned HTTP " + response.status + ".", response.status);
+  const fallback = response.status === 429
+    ? "Too many requests. Try again later."
+    : "Server returned HTTP " + response.status + ".";
+  return new HttpError(data?.error?.message || fallback, response.status);
 }
 
 async function readJson<T>(response: Response): Promise<T | null> {
   return await response.json().catch(() => null) as T | null;
 }
 
-async function request<T>(path: string, method = "GET", payload?: object, signal?: AbortSignal): Promise<T> {
+type ModalRetryNotice = (delayMs: number | null) => void;
+
+function modalRetryDelay(header: string | null, retries: number): number {
+  const value = header?.trim() ?? "";
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (/^[A-Za-z]{3}/.test(value)) {
+    const retryAt = Date.parse(value);
+    if (Number.isFinite(retryAt)) return Math.max(0, retryAt - Date.now());
+  }
+  return 1000 * 2 ** retries;
+}
+
+function waitForModalRetry(delayMs: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, delayMs);
+    function abort(): void {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function modalRetryMessage(delayMs: number): string {
+  const seconds = Math.ceil(delayMs / 1000);
+  return seconds > 0
+    ? "Server is busy. Retrying in " + seconds + "s…"
+    : "Server is busy. Retrying…";
+}
+
+async function fetchModal(path: string, init: RequestInit, onRetry?: ModalRetryNotice): Promise<Response> {
+  const maxRetries = 3;
+  const maxWaitMs = 15_000;
+  for (let retries = 0; ; retries += 1) {
+    const response = await fetch(path, init);
+    if (response.status !== 429 || retries === maxRetries) return response;
+
+    const delayMs = modalRetryDelay(response.headers.get("Retry-After"), retries);
+    // Leave longer server-directed waits to the user instead of retrying before the deadline.
+    if (delayMs > maxWaitMs) return response;
+    void response.body?.cancel().catch(() => {});
+    onRetry?.(delayMs);
+    try {
+      await waitForModalRetry(delayMs, init.signal);
+    } finally {
+      onRetry?.(null);
+    }
+  }
+}
+
+async function request<T>(
+  path: string, method = "GET", payload?: object, signal?: AbortSignal, onRetry?: ModalRetryNotice,
+): Promise<T> {
   const headers: Record<string, string> = { ...authHeaders() };
   if (payload) headers["Content-Type"] = "application/json";
-  const response = await fetch(path, {
+  const response = await fetchModal(path, {
     method, headers, body: payload && JSON.stringify(payload), cache: "no-store", redirect: "error", signal: signal ?? null
-  });
+  }, onRetry);
   const data = await readJson<T & ErrorReply>(response);
   if (!response.ok) throw httpError(response, data);
   return data ?? ({} as T);
 }
 
 // Sends one raw binary slice: no base64, no JSON wrapper, only the bytes of this chunk in memory.
-async function putChunk(path: string, body: Blob, signal: AbortSignal): Promise<void> {
-  const response = await fetch(path, {
+async function putChunk(path: string, body: Blob, signal: AbortSignal, onRetry: ModalRetryNotice): Promise<void> {
+  const response = await fetchModal(path, {
     method: "PUT",
     headers: { ...authHeaders(), "Content-Type": "application/octet-stream" },
     body, cache: "no-store", redirect: "error", signal
-  });
+  }, onRetry);
   if (!response.ok) throw httpError(response, await readJson<ErrorReply>(response));
 }
 
@@ -301,7 +360,10 @@ async function importFinished(repoId: string, progress: (message: string) => voi
   const deadline = Date.now() + 30 * 60 * 1000;
   while (Date.now() < deadline) {
     try {
-      const data = await request<ImportStatusReply>(repoPath(repoId) + "/import-status");
+      const data = await request<ImportStatusReply>(
+        repoPath(repoId) + "/import-status", "GET", undefined, undefined,
+        delayMs => progress(delayMs === null ? "Checking import status…" : modalRetryMessage(delayMs)),
+      );
       const status = data.import;
       if (status?.state === "succeeded") return;
       if (status?.state === "failed") throw new Error(status.error || "The import failed.");
@@ -586,6 +648,11 @@ function initAdd(): void {
     };
     let uploadId: string | undefined;
     let completing = false;
+    let waitingRequests = 0;
+    const reportUploadRetry: ModalRetryNotice = delayMs => {
+      waitingRequests += delayMs === null ? -1 : 1;
+      setProgress(waitingRequests > 0 ? "Server is busy. Waiting to retry upload requests…" : "");
+    };
     const stats: UploadStats = {
       files: 0, totalFiles: upload.files.length, bytes: 0, totalBytes: upload.bytes, started: performance.now()
     };
@@ -604,7 +671,7 @@ function initAdd(): void {
         auto_sync_interval_seconds: interval > 0 ? interval : null,
         init_git: true,
         sync_deps: syncDepsOn
-      }, signal);
+      }, signal, reportUploadRetry);
       uploadId = session.upload_id || session.id;
       if (!uploadId) throw new Error("The server did not open an upload session.");
       const chunkSize = Math.max(1, Number(session.chunk_size_bytes) || defaultChunkBytes);
@@ -620,7 +687,7 @@ function initAdd(): void {
           const end = Math.min(offset + chunkSize, total);
           const isFinal = end >= total;
           await putChunk(base + "/files?path=" + encodeURIComponent(path) + "&offset=" + offset
-            + "&total=" + total + "&final=" + isFinal, file.slice(offset, end), signal);
+            + "&total=" + total + "&final=" + isFinal, file.slice(offset, end), signal, reportUploadRetry);
           stats.bytes += end - offset;
           offset = end;
           progress(false);
@@ -650,7 +717,7 @@ function initAdd(): void {
       completing = true;
       cancelUpload.disabled = true;
       progressText.textContent = "Finalizing upload…";
-      await request(base + "/complete", "POST", {});
+      await request(base + "/complete", "POST", {}, undefined, reportUploadRetry);
     } catch (error) {
       if (uploadId && !completing) {
         void request("/v1/repos/uploads/" + encodeURIComponent(uploadId), "DELETE").catch(() => {});
@@ -725,8 +792,11 @@ function initAdd(): void {
         } else {
           payload.repo_root = root;
         }
-        setProgress(fromGit ? "Cloning from Git…" : "Importing into SACE symbol graph…");
-        await request("/v1/repos", "POST", payload);
+        const progressMessage = fromGit ? "Cloning from Git…" : "Importing into SACE symbol graph…";
+        setProgress(progressMessage);
+        await request("/v1/repos", "POST", payload, undefined, delayMs => {
+          setProgress(delayMs === null ? progressMessage : modalRetryMessage(delayMs));
+        });
         if (tokenInput) tokenInput.value = "";
       }
       await importFinished(repoId, setProgress);
@@ -881,7 +951,10 @@ function initResolve(): void {
     submit.disabled = true;
     setMessage(message, "Resolving Git sync…", "info");
     try {
-      const result = await request<ResolveReply>(repoPath(repoId) + "/git/resolve", "POST", { strategy });
+      const result = await request<ResolveReply>(
+        repoPath(repoId) + "/git/resolve", "POST", { strategy }, undefined,
+        delayMs => setMessage(message, delayMs === null ? "Resolving Git sync…" : modalRetryMessage(delayMs), "info"),
+      );
       setMessage(message, "Resolved! Saved backup as " + result.backup_ref, "good");
     } catch (error) {
       setMessage(message, errorMessage(error), "bad");
@@ -934,7 +1007,10 @@ function initBranches(): void {
     for (const name of targets) {
       const encoded = name.split("/").map(encodeURIComponent).join("/");
       try {
-        await request(repoPath(repoId) + "/branches/" + encoded, "DELETE");
+        await request(
+          repoPath(repoId) + "/branches/" + encoded, "DELETE", undefined, undefined,
+          delayMs => setMessage(notice, delayMs === null ? "Deleting branches…" : modalRetryMessage(delayMs), "info"),
+        );
         branches = branches.filter(branch => branch.name !== name);
         checked.delete(name);
         deleted += 1;
