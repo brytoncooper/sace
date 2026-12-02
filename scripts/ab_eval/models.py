@@ -27,7 +27,7 @@ ALL_TRACKS = (TRACK_WORKTREE, TRACK_SACE)
 RUNNERS = ("claude", "mock")
 
 
-SACE_TOOL_PROFILES = ("core", "full", "minimal")
+SACE_TOOL_PROFILES = ("core", "full", "minimal", "sgp")
 
 
 # (metric key of TrackResult.summary(), lower_is_better) compared between tracks, in report order.
@@ -131,6 +131,7 @@ class EvalConfig:
     # Per-agent timeout override; None uses each TaskSpec.timeout_s.
     timeout_s: float | None = None
     keep: bool = False
+    worktree_resolver: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return _fields_dict(self)
@@ -218,6 +219,8 @@ class AgentTelemetry:
     reported_cost_usd: float | None = None
     estimated_cost_usd: float | None = None
     result_text: str = ""
+    tool_search_calls: int | None = None
+    first_try_valid_call_rate: float | None = None
 
     @property
     def total_tool_calls(self) -> int:
@@ -239,6 +242,9 @@ class AgentTelemetry:
         out = _fields_dict(self)
         out.update(total_tool_calls=self.total_tool_calls, total_tokens=self.total_tokens,
                    cost_usd=self.cost_usd)
+        for key in ("tool_search_calls", "first_try_valid_call_rate"):
+            if out[key] is None:
+                del out[key]
         return out
 
     @classmethod
@@ -286,6 +292,7 @@ class TrackResult:
     retries: int = 0
     error: str | None = None
     notes: list[str] = field(default_factory=list)
+    wasted_turns: int = 0
 
     @property
     def tasks_total(self) -> int:
@@ -335,6 +342,7 @@ class TrackResult:
             "commits": self.commits,
             "conflicts": self.conflicts,
             "retries": self.retries,
+            "wasted_turns": self.wasted_turns,
             "peak_rss_mb": self.peak("rss_mb"),
             "peak_cpu_pct": self.peak("cpu_pct"),
             "peak_mem_pressure_pct": self.peak("mem_pressure_pct"),

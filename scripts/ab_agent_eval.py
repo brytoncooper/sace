@@ -177,6 +177,9 @@ def run_track(comp: SimpleNamespace, track: str, tasks: list[TaskSpec], config: 
             result.commits += int(stats.get("commits", 0))
             result.conflicts += int(stats.get("conflicts", 0))
             result.retries += int(stats.get("retries", 0))
+            result.wasted_turns += int(stats.get("wasted_turns", 0))
+            result.agents.extend(workspace.extra.get("resolver_agents", []))
+            result.notes.extend(workspace.extra.get("notes", []))
             result.task_results[task.task_id] = bool(
                 comp.fixtures.verify_task(workspace, task, config))
         except Exception as e:  # noqa: BLE001 - recorded on the track, the run continues
@@ -214,6 +217,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="comma-separated task ids (default: all; see --list-tasks)")
     parser.add_argument("--tracks", default=",".join(ALL_TRACKS),
                         help=f"comma-separated subset of {','.join(ALL_TRACKS)} (default both)")
+    parser.add_argument("--worktree-resolver", action=argparse.BooleanOptionalAction, default=True,
+                        help="run a Claude session on worktree merge conflicts (ignored by mock)")
     parser.add_argument("--sace-tool-profile", choices=SACE_TOOL_PROFILES, default="core",
                         help="which SACE MCP tools the sace-track agents may call")
     parser.add_argument("--sace-url", default=os.environ.get("SACE_URL"),
@@ -261,7 +266,8 @@ def config_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) 
         tasks=split_csv(args.tasks) or None, tracks=tracks,
         sace_tool_profile=args.sace_tool_profile, sace_url=args.sace_url,
         sace_token_file=token_file, out_dir=Path(args.out_dir), claude_bin=args.claude_bin,
-        sample_interval_s=args.sample_interval, timeout_s=args.timeout_s, keep=args.keep)
+        sample_interval_s=args.sample_interval, timeout_s=args.timeout_s, keep=args.keep,
+        worktree_resolver=args.worktree_resolver)
 
 
 def main(argv: list[str] | None = None) -> int:

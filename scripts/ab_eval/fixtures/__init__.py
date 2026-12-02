@@ -294,12 +294,13 @@ def mock_stats(workspace: models.TrackWorkspace, task: models.TaskSpec,
     return {"commits": config.agents, "conflicts": conflicts, "retries": conflicts}
 
 
-def merge_worktrees(workspace: models.TrackWorkspace) -> dict[str, int]:
-    """Integrate every agent branch into `main` in agent order. Uncommitted work is committed
-    by the harness first; a conflicting merge is aborted and counted, its branch left out."""
+def merge_worktrees(workspace: models.TrackWorkspace, task: models.TaskSpec,
+                    config: models.EvalConfig) -> dict[str, int]:
+    """Commit agent leftovers and integrate the branches into `main` in agent order."""
     git, repo = runners.GIT, workspace.root
     notes = workspace.extra.setdefault("notes", [])
-    commits = conflicts = 0
+    resolvers = workspace.extra.setdefault("resolver_agents", [])
+    commits = conflicts = retries = wasted_turns = 0
     for i, worktree in enumerate(workspace.agent_dirs):
         branch = f"agent-{i}"
         if runners._sh(git + ["status", "--porcelain"], cwd=worktree, check=False).stdout.strip():
@@ -315,11 +316,33 @@ def merge_worktrees(workspace: models.TrackWorkspace) -> dict[str, int]:
                             cwd=repo, check=False)
         if merge.returncode != 0:
             conflicts += 1
-            runners._sh(git + ["merge", "--abort"], cwd=repo, check=False)
-            notes.append(f"{branch}: merge conflict, merge aborted (branch not integrated)")
-            continue
+            if not (repo / ".git" / "MERGE_HEAD").exists():
+                raise runners.EvalError(f"{branch}: merge failed: {merge.stderr}")
+            if not config.worktree_resolver:
+                runners._sh(git + ["merge", "--abort"], cwd=repo)
+                notes.append(f"{branch}: merge conflict, resolver disabled")
+                continue
+            extra = ["--strict-mcp-config", "--mcp-config", str(workspace.mcp_config_path),
+                     "--allowedTools", ",".join(runners.WORKTREE_TOOLS)]
+            log_dir = Path(workspace.extra.get("log_dir") or repo.parent / "logs")
+            agent_id = f"resolver-{i}"
+            tel, resolved = runners.WorktreeRunner.resolve_merge(
+                config, task, repo, branch, agent_id, extra, log_dir / f"{agent_id}.jsonl", notes)
+            resolvers.append(tel)
+            retries += 1
+            wasted_turns += tel.num_turns
+            if not resolved:
+                continue
+            merged = runners._sh(git + ["merge-base", "--is-ancestor", branch, "HEAD"],
+                                 cwd=repo, check=False)
+            if merged.returncode != 0:
+                notes.append(f"{branch}: branch left out after the resolver")
+                tel.success, tel.is_error = False, True
+                tel.error = tel.error or notes[-1]
+                continue
         commits += 1
-    return {"commits": commits, "conflicts": conflicts, "retries": 0}
+    return {"commits": commits, "conflicts": conflicts, "retries": retries,
+            "wasted_turns": wasted_turns}
 
 
 def count_sace_commits(workspace: models.TrackWorkspace) -> dict[str, int]:
@@ -341,7 +364,7 @@ def finalize_track(workspace: models.TrackWorkspace, task: models.TaskSpec,
     if config.runner == "mock":
         return mock_stats(workspace, task, config)
     if workspace.track == models.TRACK_WORKTREE:
-        return merge_worktrees(workspace)
+        return merge_worktrees(workspace, task, config)
     return count_sace_commits(workspace)
 
 

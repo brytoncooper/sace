@@ -70,7 +70,9 @@ SACE_PROFILE_TOOLS: dict[str, tuple[str, ...] | None] = {
              "read_symbol", "read_container", "list_containers", "grep_graph", "callers",
              "write_symbol", "create_symbol", "create_container", "delete_symbol",
              "replace_in_symbol", "update_container_imports", "stage_batch", "preview_tx",
-             "diff_tx", "find_impacted_tests", "run_tests", "move_containers", "rename_symbol"),
+             "diff_tx", "find_impacted_tests", "run_tests", "move_containers", "rename_symbol",
+             "apply_edits", "read_symbols", "read_neighborhood", "diff_refs", "export_pr"),
+    "sgp": ("sgp",),
     "full": None,
 }
 
@@ -258,6 +260,12 @@ def parse_stream_json(lines: list[str], *, agent_id: str, track: str, task_id: s
         tel.num_turns = len(seen)
         tel.success = False
         tel.error = "no `result` event (session crashed, timed out or was killed)"
+    search_calls = final.get("tool_search_calls") if final is not None else None
+    tel.tool_search_calls = (search_calls if type(search_calls) is int and search_calls >= 0
+                             else tel.tool_calls.get("ToolSearch"))
+    rate = final.get("first_try_valid_call_rate") if final is not None else None
+    if type(rate) in (int, float) and 0 <= rate <= 1:
+        tel.first_try_valid_call_rate = float(rate)
     tel.input_tokens = usage["input_tokens"]
     tel.output_tokens = usage["output_tokens"]
     tel.cache_read_input_tokens = usage["cache_read_input_tokens"]
@@ -474,16 +482,17 @@ class WorktreeRunner:
             merge = _sh(GIT + ["merge", "--no-edit", "-m", f"merge {branch}", branch], cwd=repo, check=False)
             if merge.returncode != 0:
                 result.conflicts += 1
-                result.retries += 1
-                prompt = (f"`git merge {branch}` into `main` stopped with conflicts in this "
-                          "repository. Resolve every conflict keeping BOTH sides' changes, run "
-                          f"`{shlex.join(task.check_command)}`, then `git add` the files and "
-                          "`git commit --no-edit` to conclude the merge. Do not abort the merge.")
-                tel, _ = agent_session(config, task, self.track, f"resolver-{i}", prompt, repo,
-                                       extra, logs / f"resolver-{i}.jsonl")
-                result.agents.append(tel)
-                stats["wasted_turns"] += tel.num_turns
-                self._finish_merge(repo, branch, errors)
+                if config.worktree_resolver:
+                    result.retries += 1
+                    tel, resolved = self.resolve_merge(config, task, repo, branch, f"resolver-{i}", extra,
+                                                       logs / f"resolver-{i}.jsonl", errors)
+                    result.agents.append(tel)
+                    stats["wasted_turns"] += tel.num_turns
+                    result.wasted_turns += tel.num_turns
+                    if not resolved:
+                        continue
+                else:
+                    _sh(GIT + ["merge", "--abort"], cwd=repo)
             merged = _sh(GIT + ["merge-base", "--is-ancestor", branch, "HEAD"], cwd=repo, check=False)
             if merged.returncode == 0:
                 result.commits += 1
@@ -500,17 +509,48 @@ class WorktreeRunner:
         result.notes += [f"{task.task_id}: {e}" for e in errors]
 
     @staticmethod
-    def _finish_merge(repo: Path, branch: str, errors: list[str]) -> None:
-        """Conclude a merge the resolver left open, or abort it when markers remain."""
+    def resolve_merge(config: models.EvalConfig, task: models.TaskSpec, repo: Path, branch: str,
+                      agent_id: str, extra: list[str], log_path: Path,
+                      notes: list[str]) -> tuple[models.AgentTelemetry, bool]:
+        """Run the worktree resolver, check its edits, then conclude the pending merge."""
         if not (repo / ".git" / "MERGE_HEAD").exists():
-            return
-        markers = _sh(GIT + ["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>) "], cwd=repo, check=False)
-        if markers.returncode == 0:
-            _sh(GIT + ["merge", "--abort"], cwd=repo, check=False)
-            errors.append(f"{branch}: conflict markers left after the resolver; merge aborted")
-            return
-        _sh(GIT + ["add", "-A"], cwd=repo)
-        _sh(GIT + ["commit", "-q", "--no-edit"], cwd=repo, check=False)
+            raise EvalError(f"{branch}: merge failed without a pending conflict")
+        conflicts = _sh(GIT + ["diff", "--name-only", "--diff-filter=U", "-z"], cwd=repo)
+        paths = [path for path in conflicts.stdout.split("\0") if path]
+        check = shlex.join(part.replace("{agents}", str(config.agents)) for part in task.check_command)
+        check_step = f" Run `{check}`." if check else ""
+        prompt = (f"`git merge {branch}` into `main` stopped with conflicts. Resolve the "
+                  "conflicted files, preserving both agents' changes where possible. "
+                  f"Stage the resolutions.{check_step} Leave the merge pending for the harness "
+                  "to check and commit. Do not abort, commit, or switch branches.")
+        try:
+            tel, _ = agent_session(config, task, models.TRACK_WORKTREE, agent_id, prompt, repo,
+                                   extra, log_path)
+        except (EvalError, OSError) as error:
+            tel = models.AgentTelemetry(
+                agent_id, models.TRACK_WORKTREE, task.task_id, model=config.model,
+                fast_mode=config.fast_mode, success=False, is_error=True, error=str(error))
+
+        pending = (repo / ".git" / "MERGE_HEAD").exists()
+        if paths:
+            scope = [] if pending else ["HEAD"]
+            markers = _sh(GIT + ["--literal-pathspecs", "grep", "-l", "-E",
+                                 "^(<{7,}|[|]{7,}|>{7,}) ", *scope, "--", *paths],
+                          cwd=repo, check=False)
+            if markers.returncode == 0:
+                if pending:
+                    _sh(GIT + ["merge", "--abort"], cwd=repo)
+                notes.append(f"{branch}: conflict markers left after the resolver")
+                tel.success, tel.is_error = False, True
+                tel.error = tel.error or notes[-1]
+                return tel, False
+            if markers.returncode != 1:
+                raise EvalError(f"{branch}: could not check for conflict markers: {markers.stderr}")
+        if pending:
+            if paths:
+                _sh(GIT + ["--literal-pathspecs", "add", "-A", "--", *paths], cwd=repo)
+            _sh(GIT + ["commit", "-q", "--no-edit"], cwd=repo)
+        return tel, True
 
 
 def mock_stream(rng: random.Random, track: str, agent_id: str, model: str) -> list[str]:
@@ -603,8 +643,31 @@ class SaceRunner:
             raise EvalError(f"unknown SACE tool profile {tool_profile!r}; "
                             f"choose from {', '.join(SACE_PROFILE_TOOLS)}")
         self.tool_profile, self.server_bin, self.build, self.workers = tool_profile, server_bin, build, workers
-        extra = [a for a in os.environ.get("SACE_AB_ADAPTERS", "").split(";") if a.strip()]
-        self.adapters = adapters or [f"python=python3,-B,{PY_ADAPTER}"] + extra
+        self._configured_adapters = list(adapters or [])
+        self._adapter_overrides = os.environ.get("SACE_AB_ADAPTERS", "").split(";")
+        self.adapters = self._adapters_for(server_bin)
+
+    def _adapters_for(self, server_bin: str | None) -> list[str]:
+        import shutil
+
+        specs = list(self._configured_adapters)
+        if not specs:
+            specs = ["python=builtin", "typescript=builtin", "sfc=builtin",
+                     "config=builtin", "markdown=builtin"]
+            server = server_bin or shutil.which("sace-server")
+            rust = None
+            if server:
+                sibling = Path(server).resolve().with_name("sace-adapter-rs")
+                rust = shutil.which(str(sibling))
+            rust = rust or shutil.which("sace-adapter-rs")
+            if rust:
+                specs.append(f"rust={Path(rust).resolve()}")
+        by_language = {}
+        for spec in (*specs, *self._adapter_overrides):
+            if spec.strip():
+                language, sep, command = spec.strip().partition("=")
+                by_language[language.strip()] = f"{language.strip()}{sep}{command.strip()}"
+        return list(by_language.values())
 
     def allowed_tools(self) -> str:
         tools = SACE_PROFILE_TOOLS[self.tool_profile]
@@ -627,6 +690,11 @@ class SaceRunner:
 
     def preamble(self, task: models.TaskSpec, i: int, agents: int, ref: str) -> str:
         cmd = task.check_command or ["<the project's test command>"]
+        if self.tool_profile == "sgp":
+            return (f"You are agent {i} of {agents}. Reach the shared repository only through "
+                    f"the `sgp` MCP tool, on ref `{ref}`. Find the relevant code, stage your "
+                    f"edits, test them with `{shlex.join(cmd)}`, and commit. Rebase and "
+                    "retry if a concurrent commit blocks yours.\n\nTask:\n")
         return (f"You are agent {i} of {agents} working in parallel on the same repository. The "
                 "code is NOT on local disk: it lives in a shared SACE symbol graph that you reach "
                 "only through the `sace` MCP tools. Work in one transaction: `begin_tx` with "
@@ -652,7 +720,7 @@ class SaceRunner:
             tokens.append(json.loads(out.stdout)["token"])
         register = [server_bin, "repo", "register", "--data-dir", str(data), "--id", REPO_ID,
                     "--root", str(repo), "--import", "--agent", "ab-eval-import"]
-        for adapter in self.adapters:
+        for adapter in self._adapters_for(server_bin):
             register += ["--adapter", adapter]
         _sh(register, cwd=work)
         with (work / "server.log").open("wb") as log:

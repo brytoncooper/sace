@@ -84,6 +84,137 @@ class ListTasksCliTest(unittest.TestCase):
             self.assertEqual(len(row), 2, row)
             self.assertTrue(row[1].strip(), f"task {row[0]} has no title")
 
+    def test_sace_adapter_defaults_and_overrides(self) -> None:
+        from unittest.mock import patch
+
+        from ab_eval.runners import SaceRunner
+
+        defaults = ["python=builtin", "typescript=builtin", "sfc=builtin",
+                    "config=builtin", "markdown=builtin"]
+        with patch.dict(os.environ, {"PATH": ""}, clear=True):
+            self.assertEqual(SaceRunner().adapters, defaults)
+        with patch.dict(os.environ, {
+            "PATH": "", "SACE_AB_ADAPTERS": "python=old; go=go-adapter ; python=new"
+        }, clear=True):
+            self.assertEqual(SaceRunner().adapters, ["python=new", *defaults[1:], "go=go-adapter"])
+
+    def test_sace_profiles(self) -> None:
+        from ab_eval.models import SACE_TOOL_PROFILES
+        from ab_eval.runners import SaceRunner
+
+        self.assertIn("sgp", SACE_TOOL_PROFILES)
+        self.assertEqual(SaceRunner(tool_profile="sgp").allowed_tools(), "mcp__sace__sgp")
+        core = SaceRunner().allowed_tools().split(",")
+        for tool in ("apply_edits", "read_symbols", "read_neighborhood", "diff_refs", "export_pr"):
+            self.assertIn(f"mcp__sace__{tool}", core)
+
+    def test_worktree_resolver_flag_and_finalize_wiring(self) -> None:
+        from unittest.mock import patch
+
+        import ab_agent_eval
+        from ab_eval import fixtures, models
+
+        parser = ab_agent_eval.build_parser()
+        workspace = models.TrackWorkspace("worktree", "task1_same_file", Path("."))
+        task = fixtures.load_tasks(["task1"])[0]
+        with patch.dict(os.environ, {}, clear=True):
+            for runner, flag, expected in (("claude", None, True),
+                                           ("claude", "--worktree-resolver", True),
+                                           ("claude", "--no-worktree-resolver", False),
+                                           ("mock", "--worktree-resolver", True)):
+                with self.subTest(runner=runner, flag=flag):
+                    args = ["--runner", runner] + ([flag] if flag else [])
+                    config = ab_agent_eval.config_from_args(parser.parse_args(args), parser)
+                    self.assertEqual(config.worktree_resolver, expected)
+                    with patch.object(fixtures, "merge_worktrees") as merge:
+                        fixtures.finalize_track(workspace, task, config)
+                    if runner == "mock":
+                        merge.assert_not_called()
+                    else:
+                        merge.assert_called_once_with(workspace, task, config)
+
+    def test_rust_adapter_prefers_server_sibling(self) -> None:
+        from unittest.mock import patch
+
+        from ab_eval.runners import SaceRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            sibling = root / "sace-adapter-rs"
+            fallback = bin_dir / sibling.name
+            for path in (sibling, fallback):
+                path.touch()
+                path.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(bin_dir)}, clear=True):
+                server = str(root / "sace-server")
+                self.assertIn(f"rust={sibling.resolve()}", SaceRunner(server_bin=server).adapters)
+                self.assertIn(f"rust={fallback.resolve()}", SaceRunner().adapters)
+
+    def test_worktree_conflict_resolution_and_telemetry(self) -> None:
+        from unittest.mock import patch
+
+        from ab_eval import fixtures, models, runners
+
+        task = fixtures.load_tasks(["task1"])[0]
+        for enabled, resolves in ((True, True), (True, False), (False, False)):
+            with self.subTest(enabled=enabled, resolves=resolves), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                git = runners.GIT
+                runners._sh(git + ["init", "-q", "-b", "main"], cwd=repo)
+                shared = repo / "shared.txt"
+                shared.write_text("base\n", encoding="utf-8")
+                runners._sh(git + ["add", "shared.txt"], cwd=repo)
+                runners._sh(git + ["commit", "-qm", "base"], cwd=repo)
+                runners._sh(git + ["switch", "-qc", "agent-0"], cwd=repo)
+                shared.write_text("agent change\n", encoding="utf-8")
+                runners._sh(git + ["commit", "-qam", "agent change"], cwd=repo)
+                runners._sh(git + ["switch", "-q", "main"], cwd=repo)
+                shared.write_text("main change\n", encoding="utf-8")
+                runners._sh(git + ["commit", "-qam", "main change"], cwd=repo)
+
+                mcp_config = repo.parent / "no-mcp.json"
+                workspace = models.TrackWorkspace("worktree", task.task_id, repo,
+                                                  agent_dirs=[repo], mcp_config_path=mcp_config)
+                config = models.EvalConfig(runner="claude", worktree_resolver=enabled)
+                telemetry = models.AgentTelemetry("resolver-0", "worktree", task.task_id,
+                                                  success=True, num_turns=3)
+
+                def resolve(*args):
+                    self.assertEqual(args[5], repo)
+                    self.assertIn(str(mcp_config), args[6])
+                    self.assertIn("<<<<<<<", shared.read_text(encoding="utf-8"))
+                    if resolves:
+                        shared.write_text("main change\nagent change\n", encoding="utf-8")
+                    return telemetry, {}
+
+                with patch.object(runners, "agent_session", side_effect=resolve) as session:
+                    stats = fixtures.finalize_track(workspace, task, config)
+                self.assertEqual(session.call_count, int(enabled))
+                self.assertEqual(stats, {"commits": int(resolves), "conflicts": 1,
+                                         "retries": int(enabled), "wasted_turns": 3 * enabled})
+                self.assertEqual(workspace.extra["resolver_agents"], [telemetry] if enabled else [])
+                self.assertFalse((repo / ".git" / "MERGE_HEAD").exists())
+                expected = "main change\nagent change\n" if resolves else "main change\n"
+                self.assertEqual(shared.read_text(encoding="utf-8"), expected)
+
+    def test_optional_tool_telemetry_preserves_schema_v1(self) -> None:
+        events = [
+            {"type": "assistant", "message": {"id": "a", "content": [
+                {"type": "tool_use", "id": "tool-1", "name": "ToolSearch"},
+            ]}},
+            {"type": "result", "subtype": "success", "first_try_valid_call_rate": 0.75},
+        ]
+        args = {"agent_id": "a", "track": "sace", "task_id": "task1_same_file"}
+        telemetry = parse_stream([json.dumps(event) for event in events], **args).to_dict()
+        self.assertEqual(telemetry["tool_search_calls"], 1)
+        self.assertEqual(telemetry["first_try_valid_call_rate"], 0.75)
+        self.assertEqual(AgentTelemetry.from_dict(telemetry).to_dict(), telemetry)
+        legacy = AgentTelemetry(**args).to_dict()
+        self.assertNotIn("tool_search_calls", legacy)
+        self.assertNotIn("first_try_valid_call_rate", legacy)
+
 
 
 class MockRunEndToEndTest(unittest.TestCase):
