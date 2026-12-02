@@ -144,6 +144,21 @@ fn to_json<T: Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| format!("response serialization failed: {e}"))
 }
 
+/// The `export_pr` reply: `report` plus the advisory `consolidation` summary of its
+/// `base..target` wave (omitted when it cannot be computed, so it never blocks an export).
+fn export_pr_reply(
+    store: &dyn ObjectStore,
+    report: sace_git::pr::ExportPrReport,
+) -> Result<Value, String> {
+    let consolidation =
+        seam_signals::export_consolidation(store, &report.base_commit_id, &report.target_commit_id);
+    let mut reply = to_json(report)?;
+    if let (Some(consolidation), Some(object)) = (consolidation, reply.as_object_mut()) {
+        object.insert("consolidation".into(), consolidation);
+    }
+    Ok(reply)
+}
+
 /// Saturating `u64` (JSON integer) to `usize` conversion for caller-supplied limits.
 fn usize_param(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
@@ -2023,7 +2038,7 @@ impl McpServer {
                             .ok_or("export_pr requires a configured repo root")?;
                         let report = sace_git::pr::export_pr(store, adapter, root, &request)
                             .map_err(|e| e.to_string())?;
-                        to_json(report)
+                        export_pr_reply(&*store, report)
                     })
             }
 
@@ -2864,7 +2879,10 @@ role or goal on one shared SACE branch; do NOT partition work by file or folder 
 specs to prevent collisions. Start immediately and commit small compiling slices often (shared \
 interfaces first); reuse existing symbols on HEAD instead of adding parallel wrappers or runtime \
 shims, and let symbol-level MVCC, caller validation, and rebase_tx surface any rare overlap \
-early. Keep all code reads, edits, and tests in SACE. Export to Git when opening a PR. Do NOT \
+early. Keep all code reads, edits, and tests in SACE. After a parallel wave and before \
+export_pr, run diff_refs(from, to, seam_signals: true); if needs_consolidation is false skip \
+cleanup, otherwise run one focused Consolidator pass touching ONLY the flagged symbols and their \
+callers with apply_edits(..., impacted_only: true). Export to Git when opening a PR. Do NOT \
 create Git worktrees or duplicate checkouts.";
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
@@ -3088,6 +3106,30 @@ mod agent_instructions_tests {
         "runtime shims",
         "caller validation",
     ];
+
+    /// Post-wave Consolidator gate: `diff_refs(seam_signals: true)` -> `needs_consolidation`.
+    const CONSOLIDATION_PHRASES: [&str; 6] = [
+        "After a parallel wave and before export_pr",
+        "diff_refs(from, to, seam_signals: true)",
+        "if needs_consolidation is false skip cleanup",
+        "one focused Consolidator pass",
+        "ONLY the flagged symbols and their callers",
+        "apply_edits(..., impacted_only: true)",
+    ];
+
+    #[test]
+    fn instructions_gate_the_post_wave_consolidator_on_needs_consolidation() {
+        for phrase in CONSOLIDATION_PHRASES {
+            assert!(
+                SACE_MCP_AGENT_INSTRUCTIONS.contains(phrase),
+                "{phrase}: {SACE_MCP_AGENT_INSTRUCTIONS}"
+            );
+        }
+        // The gate runs before the Git export it guards.
+        let gate = SACE_MCP_AGENT_INSTRUCTIONS.find(CONSOLIDATION_PHRASES[0]);
+        let export = SACE_MCP_AGENT_INSTRUCTIONS.find("Export to Git when opening a PR");
+        assert!(gate.zip(export).is_some_and(|(gate, export)| gate < export));
+    }
 
     #[test]
     fn instructions_keep_workflow_and_add_role_based_optimistic_coordination() {

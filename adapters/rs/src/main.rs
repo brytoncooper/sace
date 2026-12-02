@@ -223,6 +223,11 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
             ".cargo/config",
             ".cargo/config.toml",
         ])),
+        "validation_referenced_paths" => {
+            let snap: Snapshot = decode(params, "snapshot")?;
+            let root = check::pick_root(state, &snap);
+            Ok(json!({ "paths": includes::referenced_paths(&snap, root.as_deref()) }))
+        }
         "validate_scoped" => {
             let snap: Snapshot = decode(params, "snapshot")?;
             let to_check: BTreeSet<String> = decode(params, "to_check")?;
@@ -366,3 +371,5 @@ fn main() {
         }
     }
 }
+
+mod includes;

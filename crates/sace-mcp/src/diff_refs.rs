@@ -18,7 +18,7 @@ struct DiffOptions {
 
 /// Use the delta candidate set when the store can bound it. Historical or unrelated
 /// snapshots can require a full comparison.
-fn diff_snapshots(
+pub(crate) fn diff_snapshots(
     store: &dyn ObjectStore,
     base: Option<&Commit>,
     target: &Commit,

@@ -126,6 +126,21 @@ pub trait LanguageAdapter: Send + Sync {
         Vec::new()
     }
 
+    /// Repo-relative paths of files in OTHER languages that the symbols under validation (and
+    /// the rest of `snapshot` the validator compiles with them) read at compile time, e.g. Rust
+    /// `include_str!` / `include_bytes!` / `include!` targets. The polyglot router projects each
+    /// such SACE-tracked file through ITS OWN adapter and hands it to [`Self::validate_scoped`]
+    /// as a synthetic `text` container ([`materialize_validation_inputs`]), so an asset created
+    /// or edited only in SACE validates before it is exported. Over-reporting is harmless; the
+    /// default reports nothing.
+    fn validation_referenced_paths(
+        &self,
+        _snapshot: &Snapshot,
+        _to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
     /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
     /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
     /// type, shadowing, structural, derived-contract, or container-ordering rules.
@@ -407,4 +422,132 @@ pub fn matches_validation_auxiliary_file(path: &str, files: &[String]) -> bool {
                 .strip_suffix(file)
                 .is_some_and(|prefix| prefix.ends_with('/'))
     })
+}
+
+/// Container `kind` of a synthetic validation input (see [`materialize_validation_inputs`]).
+pub const VALIDATION_INPUT_KIND: &str = "validation_input";
+
+/// Normalize a repo-relative path a validator reported
+/// ([`LanguageAdapter::validation_referenced_paths`]): `\` becomes `/`, empty and `.` components
+/// are dropped and `..` pops one component. `None` for an absolute path or one that escapes the
+/// repository root, so a validator can never pull a file from outside the repo into its view.
+pub fn normalize_validation_path(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Materialize the `candidates` containers of `source` into `view` as compile-time validation
+/// inputs. Each is projected through `project` (its OWN adapter, so a multi-symbol CSS / HTML /
+/// JSON / Markdown container becomes its exact file text) and replaces whatever `view` held
+/// under that container id with ONE synthetic `text` container (kind [`VALIDATION_INPUT_KIND`])
+/// holding ONE live `verbatim_file` symbol whose body is the projected text (`sym_ver = 1`, so
+/// closure slicing keeps it). A candidate that already is such an input is copied as is.
+///
+/// A candidate without a live symbol (a deleted file) is left out: the validator then reads its
+/// own checkout and fails closed when the file is missing there too. A candidate that cannot be
+/// projected yields a diagnostic instead, since validating against a stale on-disk copy would
+/// be unsound.
+pub fn materialize_validation_inputs(
+    view: &mut Snapshot,
+    source: &Snapshot,
+    candidates: &[ContainerId],
+    project: &dyn Fn(&ContainerId) -> Result<ProjectedContainer, String>,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for cid in candidates {
+        let Some(ctr) = source.containers.get(cid) else {
+            continue;
+        };
+        let members: Vec<&SymbolVersion> = source
+            .symbols
+            .values()
+            .filter(|sv| sv.container_id == *cid)
+            .collect();
+        if ctr.kind == VALIDATION_INPUT_KIND {
+            view.containers.insert(cid.clone(), ctr.clone());
+            view.symbols.extend(
+                members
+                    .into_iter()
+                    .map(|sv| (sv.symbol_id.clone(), sv.clone())),
+            );
+            continue;
+        }
+        let Some(live) = members.iter().find(|sv| sv.alive) else {
+            continue;
+        };
+        let text = project(cid).and_then(|projected| {
+            let mut files = projected.files;
+            match files.remove(&ctr.path_meta) {
+                Some(text) => Ok(text),
+                None if files.len() == 1 => files.into_values().next().ok_or_else(String::new),
+                None => Err(format!("its projection has no file `{}`", ctr.path_meta)),
+            }
+        });
+        let text = match text {
+            Ok(text) => text,
+            Err(e) => {
+                diags.push(Diagnostic {
+                    symbol_id: live.symbol_id.clone(),
+                    line: 1,
+                    message: format!(
+                        "`{}` ({}) is read by the validator at compile time but could not be projected: {e} (fail-closed)",
+                        ctr.path_meta, ctr.language
+                    ),
+                    suggestion: None,
+                });
+                continue;
+            }
+        };
+        let sid = format!("{cid}::validation_input");
+        view.symbols.retain(|_, sv| sv.container_id != *cid);
+        let mut container = sace_model::Container::new(
+            cid.clone(),
+            "text",
+            VALIDATION_INPUT_KIND,
+            ctr.path_meta.clone(),
+            false,
+        );
+        container.members = vec![sid.clone()];
+        container.rehash();
+        let mut sv = SymbolVersion {
+            symbol_id: sid.clone(),
+            alive: true,
+            language: "text".into(),
+            kind: "verbatim_file".into(),
+            display_name: ctr.path_meta.clone(),
+            namespace: "value".into(),
+            container_id: cid.clone(),
+            parent_id: None,
+            visibility: "private".into(),
+            body: text,
+            doc: String::new(),
+            contract: Contract::new("text", ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 1,
+            source_line: None,
+        };
+        sv.rehash();
+        view.containers.insert(cid.clone(), container);
+        view.symbols.insert(sid, sv);
+    }
+    diags
 }

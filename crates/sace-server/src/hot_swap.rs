@@ -101,6 +101,15 @@ impl LanguageAdapter for AdapterSlot {
         self.current().validation_auxiliary_files()
     }
 
+    fn validation_referenced_paths(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        self.current()
+            .validation_referenced_paths(snapshot, to_check)
+    }
+
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,

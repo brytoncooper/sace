@@ -2058,6 +2058,18 @@ fn ra_engine(
     ctx: &Ctx<'_>,
     v: &mut Validation,
 ) -> Result<Vec<Diagnostic>, RaError> {
+    // rust-analyzer's base mirror is synced without the snapshot's non-Rust files: a projected
+    // compile-time input (an `include_str!` target, #188) would be read at its on-disk version,
+    // or be missing, so its verdict could never be trusted.
+    if ctx
+        .projections
+        .keys()
+        .any(|p| !p.ends_with(".rs") && !PackageScope::is_build_config(p))
+    {
+        return Err(RaError::Unsuitable(
+            "the snapshot projects compile-time inputs (include targets); rustc checks them".into(),
+        ));
+    }
     let snapshot_backed = state.snapshot_mirrors.contains_key(&ctx.root);
     if snapshot_backed && !ctx.deleted.is_empty() {
         return Err(RaError::Unsuitable(
@@ -2332,9 +2344,17 @@ fn validate_inner(
     if !out.is_empty() {
         return out;
     }
+    // Non-Rust files the snapshot carries: build configuration, and the compile-time inputs
+    // (`include_str!` / `include_bytes!` / `include!` targets) the router materialized as `text`
+    // containers (#188). Both are written into the mirror, but only build configuration decides
+    // `--workspace` vs `-p` (`PackageScope::is_build_config`), so an asset never widens the
+    // check. A file without a live symbol stays out: a deleted asset fails closed.
     for c in snap.containers.values() {
         let path = compiler_path(&c.path_meta);
-        if matches!(c.language.as_str(), "config" | "text") && PackageScope::is_build_config(&path)
+        let input = by_container.contains_key(c.container_id.as_str())
+            && crate::includes::is_safe_relative(&path);
+        if matches!(c.language.as_str(), "config" | "text")
+            && (PackageScope::is_build_config(&path) || input)
         {
             let text = by_container
                 .get(c.container_id.as_str())
@@ -3648,6 +3668,95 @@ mod scope_tests {
         let mut state = CheckState::default();
         state.note_root(dir);
         state
+    }
+
+    /// A SACE-only file as the router materializes it (#188): one `text` container holding one
+    /// live `verbatim_file` symbol. Re-adding a path replaces its text.
+    fn add_input(snap: &mut Snapshot, path: &str, text: &str) {
+        let cid = format!("ctr_input_{path}");
+        let sid = format!("{cid}::validation_input");
+        let mut ctr = snap.containers.values().next().unwrap().clone();
+        ctr.container_id = cid.clone();
+        ctr.path_meta = path.into();
+        ctr.language = "text".into();
+        ctr.kind = "validation_input".into();
+        ctr.members = vec![sid.clone()];
+        ctr.external_imports.clear();
+        ctr.dep_order.clear();
+        ctr.rehash();
+        let mut sv = snap.symbols.values().next().unwrap().clone();
+        sv.symbol_id = sid.clone();
+        sv.container_id = cid.clone();
+        sv.language = "text".into();
+        sv.kind = "verbatim_file".into();
+        sv.body = text.into();
+        sv.refs.clear();
+        sv.parent_id = None;
+        sv.alive = true;
+        sv.sym_ver = 1;
+        sv.rehash();
+        snap.containers.insert(cid, ctr);
+        snap.symbols.insert(sid, sv);
+    }
+
+    /// Real toolchain (#188): `include_str!` and `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),
+    /// ..))` targets that exist ONLY in the snapshot validate under Cargo; an edit of the asset is
+    /// what rustc sees; a missing asset fails closed; and an asset never widens `-p leaf` to
+    /// `--workspace`.
+    #[test]
+    fn sace_only_include_targets_are_materialized_and_keep_package_scoping() {
+        if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let dir = workspace("include");
+        let mut snap = import::import_repo(&dir).unwrap();
+        let mut state = state_for(&dir);
+        let leaf = sym(&snap, "crates/leaf/src/lib.rs", "leaf");
+        let to_check = edit(
+            &mut snap,
+            &leaf,
+            "pub fn leaf() -> u32 {\n    let banner: &str = include_str!(\"../assets/banner.txt\");\n    let info: &[u8; 4] =\n        include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/info.txt\"));\n    mid::mid() + banner.len() as u32 + u32::from(info[0])\n}",
+        );
+        assert_eq!(
+            crate::includes::referenced_paths(&snap, Some(&dir)),
+            set(&[
+                "crates/leaf/assets/banner.txt",
+                "crates/leaf/assets/info.txt"
+            ])
+        );
+        assert!(!dir.join("crates/leaf/assets").exists(), "SACE-only assets");
+
+        let v = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(
+            !v.diagnostics.is_empty(),
+            "an include target missing everywhere fails closed"
+        );
+
+        add_input(&mut snap, "crates/leaf/assets/banner.txt", "hello\n");
+        add_input(&mut snap, "crates/leaf/assets/info.txt", "abcd");
+        let v = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
+        assert_eq!(
+            v.packages,
+            Some(vec!["leaf".to_string()]),
+            "an asset never widens the check: {:?}",
+            v.to_json()
+        );
+
+        // The edited asset is what rustc reads: 5 bytes no longer fit `&[u8; 4]`. (Direct-rustc
+        // capture / replay is covered by `tests/scope_e2e.rs`, where the binary is its own
+        // `RUSTC_WRAPPER`.)
+        add_input(&mut snap, "crates/leaf/assets/info.txt", "abcde");
+        let v = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(
+            v.diagnostics.iter().any(|d| d.message.contains("E0308")),
+            "the edited asset must be checked: {:?}",
+            v.diagnostics
+        );
+        add_input(&mut snap, "crates/leaf/assets/info.txt", "wxyz");
+        let v = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

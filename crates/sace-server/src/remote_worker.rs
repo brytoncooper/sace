@@ -418,6 +418,13 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         self.local.impacted(snapshot, target)
     }
+    fn validation_referenced_paths(
+        &self,
+        snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<String> {
+        self.local.validation_referenced_paths(snapshot, to_check)
+    }
     fn validate_scoped(
         &self,
         overlay_snapshot: &Snapshot,
