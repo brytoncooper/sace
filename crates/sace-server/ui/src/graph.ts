@@ -139,7 +139,10 @@ interface Layout {
   height: number;
   lanes: Lane[];
   mainAncestors: Set<string>;
+  mainLane: Lane;
+  mainAhead: number | null;
   nodes: GraphNode[];
+  pinnedHeight: number;
   now: number;
   points: Map<string, GraphNode>;
   stubX: number;
@@ -615,16 +618,45 @@ function firstParent(commits: ReadonlyMap<string, CommitEntry>, id: string): str
   return commits.get(id)?.parents?.[0];
 }
 
+function mainAheadOfGit(
+  repo: RepoStatus, commits: ReadonlyMap<string, CommitEntry>, mainHead: string | undefined,
+  trackingHead: string | undefined, mainAncestors: ReadonlySet<string>,
+): number | null {
+  const reported = repo.git_sync?.ahead;
+  if (reported != null) return reported;
+  if (!mainHead || !trackingHead) return null;
+  if (mainHead === trackingHead) return 0;
+  const trackingAncestors = ancestry(commits, trackingHead, false);
+  let ahead = 0;
+  for (const id of trackingAncestors) if (!commits.has(id)) return null;
+  for (const id of mainAncestors) {
+    if (!commits.has(id)) return null;
+    if (!trackingAncestors.has(id)) ahead++;
+  }
+  return ahead;
+}
+
 function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   const { gitMode, sace, git } = historyCommits(repo);
   const history = gitMode ? git : sace;
   const commits = new Map(history.map(commit => [commit.commit_id, commit]));
-  const zoneCommits = gitMode ? [] : git.filter(commit => !commits.has(commit.commit_id));
   const { branches, mainName } = gitMode ? gitBranches(repo, history) : { branches: saceBranches(repo), mainName: "main" };
   const fallbackHead = gitMode ? history[0]?.commit_id : repo.last_commit?.commit_id;
   const main: GraphBranch = branches.find(branch => branch.name === mainName)
-    || (fallbackHead ? { name: mainName, commit_id: fallbackHead } : { name: mainName });
-  const others = branches.filter(branch => branch !== main && branch.name !== main.name);
+    || { name: mainName, ...(fallbackHead ? { commit_id: fallbackHead } : {}), git: gitMode };
+  const pinGit = source === "combined";
+  const tracking = branches.find(branch => branch.name === (repo.git_sync?.tracking_ref || "origin-main"))
+    || branches.find(branch => isGitTracking(branch, repo));
+  const others = branches.filter(branch => branch.name !== main.name && !(pinGit && isGitTracking(branch, repo)));
+  const gitRefs = historyFor(repo.repo_id).git.branches;
+  const originSha = gitRefs.get("origin/main") || gitRefs.get("origin-main") || repo.git_sync?.last_synced_git_sha;
+  const gitCommits = new Map(git.map(commit => [commit.commit_id, commit]));
+  const originHistory = ancestry(gitCommits, originSha ?? undefined, false);
+  const zoneCommits = pinGit ? git.filter(commit => originHistory.has(commit.commit_id) && !commits.has(commit.commit_id)) : [];
+  const gitLane: Lane | null = pinGit ? {
+    branch: { name: "origin-main", git: true, ...(originSha ? { commit_id: originSha } : {}) },
+    color: "var(--sace-accent-secondary)", merged: false, mergedInto: null, y: 0
+  } : null;
   const now = serverNow();
   const mainAncestors = ancestry(commits, main.commit_id, false);
   const mainLine = ancestry(commits, main.commit_id, true);
@@ -635,9 +667,8 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
     const timestamp = branch.last_commit_ms ?? commits.get(branch.commit_id ?? "")?.timestamp_ms;
     return timestamp ? now - timestamp <= RECENT_MS : commits.has(branch.commit_id ?? "");
   });
-  const forceGit = zoneCommits.length > 0;
   let visible = gitMode || graphMode === "all" ? others.slice() : others.filter(branch => active.includes(branch)
-    || (showMerged && isMerged(branch)) || (forceGit && isGitTracking(branch, repo)));
+    || (showMerged && isMerged(branch)));
   if (!showMerged) visible = visible.filter(branch => !isMerged(branch));
   const newestVisible = new Map<string, number>();
   for (const branch of visible) {
@@ -686,8 +717,8 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
       id = firstParent(commits, id);
     }
   };
-  for (const branch of others) {
-    if (visible.includes(branch)) continue;
+  for (const branch of branches) {
+    if (branch.name === main.name || visible.includes(branch)) continue;
     hideChain(branch.commit_id);
   }
 
@@ -718,24 +749,27 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
     }
   }
 
-  const tracking = gitMode ? [] : named.slice(1).filter(lane => isGitTracking(lane.branch, repo));
-  const lanes = [mainLane, ...named.slice(1).filter(lane => !tracking.includes(lane)), ...side, ...tracking];
+  const trackingLanes = gitMode ? [] : named.slice(1).filter(lane => isGitTracking(lane.branch, repo));
+  const pinned = gitLane ? [gitLane, mainLane] : [mainLane];
+  const pinnedHeight = pinned.length * PINNED_H;
+  const lanes = [...pinned, ...named.slice(1).filter(lane => !trackingLanes.includes(lane)), ...side, ...trackingLanes];
   lanes.forEach((lane, index) => {
-    lane.y = index === 0 ? PINNED_H / 2 : PINNED_H + LANE_H * (index - 0.5);
+    lane.y = index < pinned.length
+      ? PINNED_H * (index + 0.5)
+      : pinnedHeight + LANE_H * (index - pinned.length + 0.5);
   });
 
   // Ensure parents appear to the left even if commit clocks disagree.
   const shown = topoOrder(history).filter(commit => !hidden.has(commit.commit_id));
   const zoneShown = topoOrder(zoneCommits);
-  const gitLane = tracking[0] || mainLane;
   const lastGitX = START_X + Math.max(0, zoneShown.length - 1) * GIT_STEP_X;
   const bridgeX = zoneShown.length ? lastGitX + BRIDGE_GAP : 0;
   const startX = zoneShown.length ? bridgeX + BRIDGE_GAP + 12 : START_X;
   const columns = Math.max(1, shown.length - 1);
   const step = Math.max(STEP_X, (viewportWidth - startX - END_PAD) / columns);
-  const zoneNodes = zoneShown.map((commit, index): GraphNode => ({
+  const zoneNodes = gitLane ? zoneShown.map((commit, index): GraphNode => ({
     commit, lane: gitLane, x: START_X + index * GIT_STEP_X, git: true
-  }));
+  })) : [];
   const saceNodes = shown.map((commit, index): GraphNode => ({
     commit,
     lane: owners.get(commit.commit_id) || mainLane,
@@ -746,11 +780,9 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   const points = new Map(nodes.map(node => [node.commit.commit_id, node]));
 
   let zone: GitZone | null = null;
-  if (zoneNodes.length) {
-    const syncSha = String(repo.git_sync?.last_synced_git_sha || "");
-    const syncNode = (syncSha && zoneNodes.find(node =>
-      node.commit.commit_id.startsWith(syncSha) || syncSha.startsWith(node.commit.commit_id)))
-      || zoneNodes[zoneNodes.length - 1];
+  if (gitLane && zoneNodes.length) {
+    const syncSha = repo.git_sync?.last_synced_git_sha;
+    const syncNode = syncSha ? zoneNodes.find(node => node.commit.commit_id === syncSha) : undefined;
     const mainNodes = saceNodes.filter(node => node.lane === mainLane);
     const saceNode = mainNodes.find(node => /sync/i.test(node.commit.agent_id || ""))
       || mainNodes[0] || saceNodes[0] || null;
@@ -761,10 +793,13 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
     activeCount: active.length + 1,
     allCount: others.length + 1,
     gitMode,
-    height: Math.max(1, lanes.length - 1) * LANE_H,
+    height: Math.max(1, lanes.length - pinned.length) * LANE_H,
     lanes,
     mainAncestors,
+    mainLane,
+    mainAhead: gitMode ? null : mainAheadOfGit(repo, commits, main.commit_id, tracking?.commit_id, mainAncestors),
     nodes,
+    pinnedHeight,
     now,
     points,
     stubX: zone ? bridgeX : 0,
@@ -780,22 +815,31 @@ function isGitTracking(branch: GraphBranch | undefined, repo: RepoStatus | undef
 }
 
 function renderRails(layout: Layout): void {
-  const mainName = layout.lanes[0]?.branch.name ?? "main";
+  const pinnedCount = layout.pinnedHeight / PINNED_H;
+  byId("graph-viewport")?.style.setProperty("--graph-pinned-height", layout.pinnedHeight + "px");
   const rows = layout.lanes.map(({ branch, color, merged, mergedInto }, index) => {
-    const interactive = index > 0 && !branch.synthetic && !layout.gitMode;
-    const row = html(interactive ? "button" : "div", "rail-lane");
-    row.style.height = (index === 0 ? PINNED_H : LANE_H) + "px";
+    const pinned = index < pinnedCount;
+    const interactive = !pinned && !branch.synthetic && !layout.gitMode;
+    const gitLane = Boolean(branch.git);
+    const isGit = gitLane || isGitTracking(branch, graphRepo);
+    const row = html(interactive ? "button" : "div", gitLane ? "rail-lane rail-lane-git" : "rail-lane");
+    row.style.height = (pinned ? PINNED_H : LANE_H) + "px";
     row.style.setProperty("--lane-color", color);
-    const isGit = layout.gitMode || isGitTracking(branch, graphRepo);
     const nameWrap = html("span", "rail-name");
     nameWrap.append(html("span", "rail-name-text", branch.name));
     if (isGit) nameWrap.append(html("span", "rail-git-badge", "Git"));
     if (merged) nameWrap.append(html("span", "rail-merged-badge", "Merged"));
     row.append(nameWrap);
-    let subtitle = layout.gitMode ? "Git default branch"
-      : "tracks " + (graphRepo?.git_sync?.tracking_ref || "origin-main");
-    if (index === 0) {
-      row.append(html("span", "rail-stat", "pinned"));
+    let subtitle: string;
+    if (pinned && gitLane) {
+      subtitle = layout.gitMode ? "Git default branch" : "Remote history";
+    } else if (pinned) {
+      const { mainAhead } = layout;
+      subtitle = "tracks " + (graphRepo?.git_sync?.tracking_ref || "origin-main");
+      if (mainAhead != null) {
+        const badge = mainAhead > 0 ? "+" + fmtCount(mainAhead) + " ahead of Git" : "in sync with Git";
+        row.append(html("span", "rail-stat rail-sync-badge", badge));
+      }
     } else {
       if (row instanceof HTMLButtonElement) {
         row.type = "button";
@@ -805,7 +849,7 @@ function renderRails(layout: Layout): void {
       const added = branch.symbols_added || 0;
       const modified = branch.symbols_modified || 0;
       if (merged) {
-        subtitle = "merged → " + (mergedInto || mainName);
+        subtitle = "merged → " + (mergedInto || layout.mainLane.branch.name);
         row.append(html("span", "rail-stat", "merged"));
       } else if (layout.gitMode) {
         subtitle = "Git branch";
@@ -823,9 +867,8 @@ function renderRails(layout: Layout): void {
     row.append(html("span", "rail-subtitle", subtitle));
     return row;
   });
-  const [pinned, ...lanes] = rows;
-  if (pinned) byId("graph-rail-main")?.replaceChildren(pinned);
-  byId("graph-rail-lanes")?.replaceChildren(...lanes);
+  byId("graph-rail-main")?.replaceChildren(...rows.slice(0, pinnedCount));
+  byId("graph-rail-lanes")?.replaceChildren(...rows.slice(pinnedCount));
 }
 
 function renderAxis(layout: Layout): Tick[] {
@@ -897,8 +940,8 @@ function mergeInfo(node: GraphNode, layout: Layout): MergeInfo | null {
   if (parents.length < 2 && !node.commit.is_merge) return null;
   const total = Math.max(2, parents.length);
   if (node.git && !layout.gitMode) return { kind: "plain", total };
-  const mainLane = layout.lanes[0];
-  if (mainLane && node.lane === mainLane) {
+  const { mainLane } = layout;
+  if (node.lane === mainLane) {
     return { kind: "main", total, label: "Merged → " + mainLane.branch.name };
   }
   const other = parents[1] === undefined ? undefined : layout.points.get(parents[1]);
@@ -920,13 +963,15 @@ function commitMarker(node: GraphNode, y: number, tips: readonly Lane[], merge: 
       svg("circle", { r: 10, class: "dag-tip-ring", fill: "none", stroke: "currentColor" })
     );
   }
-  if (merge) {
+  if (node.git) {
+    const style = { class: "dag-commit dag-commit-git", stroke: "currentColor" };
+    marker.append(merge ? svg("polygon", { ...style, points: "0,-8 8,0 0,8 -8,0" })
+      : svg("rect", { ...style, x: -5, y: -5, width: 10, height: 10 }));
+  } else if (merge) {
     marker.append(
       svg("circle", { r: 8.5, class: "dag-merge dag-merge-outer", stroke: "currentColor" }),
       svg("circle", { r: 4, class: "dag-merge-inner", stroke: "currentColor" })
     );
-  } else if (node.git) {
-    marker.append(svg("circle", { r: 4.5, class: "dag-commit dag-commit-git", stroke: "currentColor" }));
   } else {
     marker.append(svg("circle", { r: 5.5, class: "dag-commit", fill: "currentColor" }));
   }
@@ -1002,7 +1047,7 @@ function renderGitZone(layout: Layout, offset: number, height: number, pinned: b
   if (!from) return;
   const bx = zone.bridgeX;
   const gy = from.lane.y - offset;
-  const my = (to?.lane || layout.lanes[0] || from.lane).y - offset;
+  const my = (to?.lane || layout.mainLane).y - offset;
   const tx = to ? to.x : bx + BRIDGE_GAP;
   let d;
   if (Math.abs(gy - my) < 1) {
@@ -1027,8 +1072,8 @@ function renderCanvas(
   canvas: SVGSVGElement | null, layout: Layout, ticks: readonly Tick[], pinned: boolean, animations: ReadonlySet<string>,
 ): void {
   if (!canvas) return;
-  const offset = pinned ? 0 : PINNED_H;
-  const height = pinned ? PINNED_H : layout.height;
+  const offset = pinned ? 0 : layout.pinnedHeight;
+  const height = pinned ? layout.pinnedHeight : layout.height;
   canvas.setAttribute("width", String(layout.width));
   canvas.setAttribute("height", String(height));
   canvas.setAttribute("viewBox", "0 0 " + layout.width + " " + height);
@@ -1040,14 +1085,14 @@ function renderCanvas(
   const markers = svg("g", {});
   const labels = svg("g", { "aria-hidden": "true" });
   const effects = svg("g", { "pointer-events": "none", "aria-hidden": "true" });
-  const mainLane = layout.lanes[0];
-  if (!mainLane) return;
+  const { mainLane } = layout;
 
   renderGitZone(layout, offset, height, pinned, grid, edges);
   for (const lane of layout.lanes) {
     const y = lane.y - offset;
     if (y < 0 || y > height) continue;
-    grid.append(svg("line", { x1: 0, x2: layout.width, y1: y, y2: y, class: "dag-rail" }));
+    const railClass = lane.branch.git ? "dag-rail dag-rail-git" : "dag-rail";
+    grid.append(svg("line", { x1: 0, x2: layout.width, y1: y, y2: y, class: railClass }));
   }
   for (const { x } of ticks) {
     grid.append(svg("line", { x1: x, x2: x, y1: 0, y2: height, class: "dag-rail dag-gridline" }));
@@ -1067,7 +1112,7 @@ function renderCanvas(
     for (const [index, parentId] of (commit.parents || []).entries()) {
       const parent = layout.points.get(parentId);
       if (!parent && index > 0) continue;
-      const fromLane = parent?.lane || mainLane;
+      const fromLane = parent?.lane || (node.git ? lane : mainLane);
       const fromY = fromLane.y - offset;
       if ((Math.max(y, fromY) < 0) || (Math.min(y, fromY) > height)) continue;
       const fromX = parent?.x ?? (node.git && !layout.gitMode ? 0 : layout.stubX);
@@ -1100,20 +1145,22 @@ function renderCanvas(
     if (!tipId || tip?.lane === lane) continue;
     const y = lane.y - offset;
     if (y < 0 || y > height) continue;
-    const commit: CommitEntry = tip?.commit ?? { commit_id: tipId, git: layout.gitMode, sha: tipId };
+    const git = Boolean(lane.branch.git);
+    const commit: CommitEntry = tip?.git === git ? tip.commit
+      : { commit_id: tipId, ...(git ? { git: true, sha: tipId } : {}) };
     if (!tip && lane.branch.last_commit_ms !== undefined) commit.timestamp_ms = lane.branch.last_commit_ms;
-    const x = tip?.x ?? (layout.width - END_PAD / 2);
+    const x = tip?.x ?? (git && !layout.gitMode ? layout.zone?.bridgeX ?? START_X : layout.width - END_PAD / 2);
     if (tip) {
       const fromY = tip.lane.y - offset;
       const d = "M " + x + " " + fromY + " C " + (x - 20) + " " + fromY
         + " " + (x - 20) + " " + y + " " + x + " " + y;
       edges.append(svg("path", { d, class: "dag-edge dag-edge-stub", fill: "none",
         stroke: lane.color, "stroke-dasharray": "5 6", "stroke-width": 2 }));
-    } else {
+    } else if (!git || layout.gitMode) {
       edges.append(svg("line", { x1: layout.stubX, x2: layout.width, y1: y, y2: y,
         class: "dag-edge dag-edge-stub", stroke: lane.color, "stroke-dasharray": "5 6" }));
     }
-    markers.append(commitMarker({ commit, lane, x, git: layout.gitMode }, y, [lane], null));
+    markers.append(commitMarker({ commit, lane, x, git }, y, [lane], null));
   }
   canvas.replaceChildren(grid, edges, markers, labels, effects);
 }
@@ -1503,7 +1550,8 @@ export function renderGraph(repo: RepoStatus | undefined): void {
   ensureHistory(repo);
   refreshHistoryUi();
   const signature = JSON.stringify([repo.repo_id, repo.branches, repo.recent_commits, repo.merged_branches,
-    repo.git_sync?.last_synced_git_sha, repo.last_commit?.commit_id, body.clientWidth, graphMode, source,
+    repo.git_sync?.tracking_ref, repo.git_sync?.ahead, repo.git_sync?.last_synced_git_sha,
+    repo.last_commit?.commit_id, body.clientWidth, graphMode, source,
     showMerged, historyVersion, Math.floor(Date.now() / 60000)]);
   if (signature === currentSignature) {
     playVisibleEvents();

@@ -849,4 +849,25 @@ mod tests {
             "folder picker step",
         );
     }
+    #[test]
+    fn dashboard_bundle_includes_git_and_sace_pinned_rows() {
+        assert_contains_all(
+            APP_JS,
+            &[
+                "graph-rail-main",
+                "graph-rail-lanes",
+                "graph-main-svg",
+                "origin-main",
+                "rail-lane-git",
+                "rail-sync-badge",
+                "dag-rail-git",
+                "dag-commit-git",
+                "ahead of Git",
+                "in sync with Git",
+                "Retry-After",
+            ],
+            "pinned graph and 429 retry marker",
+        );
+        assert!(rendered_html().contains(GRAPH_CSS));
+    }
 }

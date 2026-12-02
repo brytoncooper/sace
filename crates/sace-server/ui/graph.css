@@ -112,7 +112,7 @@
   overflow: hidden;
   display: grid;
   grid-template-columns: var(--graph-rail-width) minmax(0, 1fr);
-  grid-template-rows: 28px 64px minmax(0, 1fr);
+  grid-template-rows: 28px var(--graph-pinned-height, 64px) minmax(0, 1fr);
   background: var(--sace-graph-bg, var(--sace-bg-inset));
 }
 
@@ -211,6 +211,15 @@
   content: "";
 }
 
+
+
+.rail-lane-git::before {
+  width: 0;
+  border-left: 3px dashed var(--lane-color);
+  border-radius: 0;
+  background: transparent;
+}
+
 .rail-lane:is(:hover, :focus-visible, [aria-current="true"]) {
   background: var(--sace-bg-elevated);
 }
@@ -261,6 +270,16 @@
   white-space: nowrap;
 }
 
+
+
+.rail-lane .rail-sync-badge {
+  padding: 3px 6px;
+  border: 1px solid var(--sace-border-strong);
+  border-radius: var(--sace-radius-pill);
+  background: var(--sace-bg-surface);
+  color: var(--sace-fg-primary);
+}
+
 /* The seam starts exactly at the pinned rail's outer edge so it never covers rail text. */
 .graph-seam {
   position: absolute;
@@ -305,6 +324,14 @@
 .dag-rail {
   stroke: var(--sace-border-strong);
   opacity: 0.3;
+}
+
+
+
+.dag-rail-git {
+  stroke: var(--sace-accent-secondary);
+  stroke-dasharray: 5 4;
+  opacity: 0.55;
 }
 
 .dag-edge-glow,
@@ -635,6 +662,7 @@
 
 .dag-edge-git {
   stroke-width: 2.6;
+  stroke-dasharray: 5 4;
 }
 
 .dag-edge-glow.dag-edge-git {
@@ -647,6 +675,7 @@
 
 .dag-commit-git {
   fill: var(--sace-graph-bg, var(--sace-bg-inset));
+  stroke: currentColor;
   stroke-width: 2.4;
 }
 
