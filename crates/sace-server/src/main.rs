@@ -126,7 +126,8 @@ Commands:
                          [--pid <running server pid> (from <dir>/serve.json)]
                          [--stop-timeout-ms <ms> (20000)] [--start-timeout-ms <ms> (60000)]
                          [--min-role read|commit|admin] [--test-command <program> [--test-arg <arg>]...
-                         | --no-run-tests] [--stop-stale-proxies] [--force] [--json]
+                         | --no-run-tests] [--run-tests-timeout-ms <ms> (300000)]
+                         [--stop-stale-proxies] [--force] [--json]
                    stop -> back up DBs -> swap binary (rename, then copy) -> restart -> smoke test
                    (doctor checks) -> report stale proxies; restores the old binary and data if the
                    new server fails to start or the smoke test fails; exits 1 unless upgraded";
@@ -1209,6 +1210,7 @@ const UPGRADE_OPTS: &[&str] = &[
     "test-command",
     "test-arg",
     "timeout-ms",
+    "run-tests-timeout-ms",
 ];
 
 /// `upgrade --from <binary>` (issue #140); see [`sace_server::upgrade`].

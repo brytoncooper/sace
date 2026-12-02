@@ -265,3 +265,41 @@ async fn unreachable_server_or_revoked_token_fails_fast() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_tests_timeout_flag_is_accepted_and_rejects_zero() {
+    let server = boot("run-tests-timeout").await;
+    let token = server.token(auth::Role::Commit);
+
+    // Explicit positive --run-tests-timeout-ms passes through cleanly.
+    let (code, report) = doctor(&server.url, &token, &["--run-tests-timeout-ms", "60000"]).await;
+    assert_eq!(code, 0, "{report:#}");
+    assert_eq!(status_of(&report, "run_tests"), "ok", "{report:#}");
+
+    // Zero is rejected at CLI validation before any network call.
+    let url = server.url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_sace-server"))
+            .args([
+                "doctor",
+                "--runtime",
+                "--repo",
+                "live",
+                "--url",
+                &url,
+                "--run-tests-timeout-ms",
+                "0",
+            ])
+            .env("SACE_TOKEN", token)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--run-tests-timeout-ms must be greater than zero"),
+        "{stderr}"
+    );
+}
