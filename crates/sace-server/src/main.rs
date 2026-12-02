@@ -57,6 +57,17 @@ Commands:
                  [--remote-workers <http://host:port,...> (--worker-token <tok> | $SACE_WORKER_TOKEN)
                    [--worker-generation <n> (1)] [--remote-worker-timeout-ms <ms> (300000)]]:
                    run every Phase 1 validation on stateless remote workers (fail-closed)
+                 [--blob-store local|s3 (local, $SACE_BLOB_STORE)]: content-addressed store for
+                   large / binary uploads, checked at startup (unreachable = startup fails)
+                   local: [--blob-dir <dir> (<data-dir>/blobs, $SACE_BLOB_DIR)]
+                   s3:    --s3-endpoint <url> ($SACE_S3_ENDPOINT, e.g. http://127.0.0.1:9100 for RustFS)
+                          --s3-access-key <key> ($SACE_S3_ACCESS_KEY)
+                          --s3-secret-key <secret> ($SACE_S3_SECRET_KEY, never logged; prefer the env)
+                          [--s3-bucket <name> (sace-blobs, $SACE_S3_BUCKET)]
+                          [--s3-region <region> (us-east-1, $SACE_S3_REGION)]
+                          [--s3-public-endpoint <url> ($SACE_S3_PUBLIC_ENDPOINT)]
+                          [--s3-prefix <prefix> ($SACE_S3_PREFIX)]
+                          [--s3-create-bucket ($SACE_S3_CREATE_BUCKET=1|true)]
                serve --worker-mode --adapter <spec>... (--worker-token <tok> | $SACE_WORKER_TOKEN)
                  [--root <path>] [--bind <addr:port> (127.0.0.1:8444)] [--worker-generation <n> (1)]
                  [--cert <pem> --key <pem>]: stateless remote compiler worker
@@ -362,9 +373,11 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             Duration::from_millis(timeout_ms),
         )?))
     };
+    let data_dir = args.data_dir();
+    let blob_store = blob_store_config(args, &data_dir, &|var| std::env::var(var).ok())?;
     Ok(ServerConfig {
         bind_addr: args.opt("bind").unwrap_or(&defaults.bind_addr).to_string(),
-        data_dir: args.data_dir(),
+        data_dir,
         default_lease_ms: lease_ms,
         compiler_workers_per_repo: workers,
         two_phase_max_symbols: args
@@ -377,6 +390,7 @@ fn serve_config(args: &Args) -> Result<ServerConfig, CliError> {
             .parsed("group-commit-window-ms", defaults.group_commit_window_ms)?,
         group_commit_max_batch,
         remote_workers,
+        blob_store: Some(blob_store),
         ..defaults
     })
 }
@@ -396,34 +410,177 @@ fn worker_token_arg(args: &Args) -> Result<String, CliError> {
     Ok(token)
 }
 
+/// Actionable startup error for a blob store that cannot be built or is not ready.
+fn blob_store_not_ready(
+    config: &sace_server::blob_store::BlobStoreConfig,
+    error: &sace_server::blob_store::BlobError,
+) -> CliError {
+    use sace_server::blob_store::BlobStoreConfig;
+    let hint = match config {
+        BlobStoreConfig::Local { .. } => {
+            "check that the directory is writable or pass --blob-dir <dir>"
+        }
+        BlobStoreConfig::S3(_) => {
+            "check that the endpoint is reachable (is RustFS / MinIO running?), the access / secret \
+             key are valid and the bucket exists (or pass --s3-create-bucket)"
+        }
+    };
+    CliError(format!(
+        "blob store {} is not ready: {error}; {hint}",
+        describe_blob_store(config)
+    ))
+}
+
+/// One-line, credential-free description of a blob store for startup logs and errors.
+fn describe_blob_store(config: &sace_server::blob_store::BlobStoreConfig) -> String {
+    use sace_server::blob_store::BlobStoreConfig;
+    match config {
+        BlobStoreConfig::Local { root } => format!("local (dir {})", root.display()),
+        BlobStoreConfig::S3(s3) => {
+            let prefix = if s3.prefix.is_empty() {
+                String::new()
+            } else {
+                format!(", prefix {}", s3.prefix)
+            };
+            format!(
+                "s3 (endpoint {}, bucket {}, region {}{prefix}{})",
+                s3.endpoint,
+                s3.bucket,
+                s3.region,
+                if s3.create_bucket {
+                    ", create-bucket"
+                } else {
+                    ""
+                },
+            )
+        }
+    }
+}
+
+/// `serve`'s blob store (#177): each `--blob-store` / `--blob-dir` / `--s3-*` flag wins over its
+/// `$SACE_*` variable, which wins over the default. `env` is injected so tests never touch the
+/// process environment. `--blob-store s3` without an endpoint, access key or secret key is
+/// refused; the error names the missing flags, never a secret value.
+fn blob_store_config(
+    args: &Args,
+    data_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<sace_server::blob_store::BlobStoreConfig, CliError> {
+    use sace_server::blob_store::{BlobStoreConfig, S3Config};
+    let value = |flag: &str, var: &str| -> Option<String> {
+        let given = args.opt(flag).map(str::to_string).or_else(|| env(var))?;
+        let trimmed = given.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let kind = value("blob-store", "SACE_BLOB_STORE").unwrap_or_else(|| "local".to_string());
+    match kind.to_ascii_lowercase().as_str() {
+        "local" => Ok(BlobStoreConfig::Local {
+            root: value("blob-dir", "SACE_BLOB_DIR")
+                .map_or_else(|| data_dir.join("blobs"), PathBuf::from),
+        }),
+        "s3" => {
+            let endpoint = value("s3-endpoint", "SACE_S3_ENDPOINT");
+            let access_key = value("s3-access-key", "SACE_S3_ACCESS_KEY");
+            let secret_key = value("s3-secret-key", "SACE_S3_SECRET_KEY");
+            let missing: Vec<&str> = [
+                (
+                    endpoint.is_none(),
+                    "--s3-endpoint <url> ($SACE_S3_ENDPOINT)",
+                ),
+                (
+                    access_key.is_none(),
+                    "--s3-access-key <key> ($SACE_S3_ACCESS_KEY)",
+                ),
+                (
+                    secret_key.is_none(),
+                    "--s3-secret-key <secret> ($SACE_S3_SECRET_KEY)",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(absent, hint)| absent.then_some(hint))
+            .collect();
+            let (Some(endpoint), Some(access_key), Some(secret_key)) =
+                (endpoint, access_key, secret_key)
+            else {
+                return err(format!("--blob-store s3 needs {}", missing.join(", ")));
+            };
+            let env_create = match env("SACE_S3_CREATE_BUCKET") {
+                None => false,
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "" | "0" | "false" | "no" | "off" => false,
+                    "1" | "true" | "yes" | "on" => true,
+                    _ => {
+                        return err(format!(
+                            "$SACE_S3_CREATE_BUCKET must be 1|true or 0|false, got `{raw}`"
+                        ));
+                    }
+                },
+            };
+            Ok(BlobStoreConfig::S3(S3Config {
+                endpoint,
+                public_endpoint: value("s3-public-endpoint", "SACE_S3_PUBLIC_ENDPOINT"),
+                bucket: value("s3-bucket", "SACE_S3_BUCKET")
+                    .unwrap_or_else(|| "sace-blobs".to_string()),
+                region: value("s3-region", "SACE_S3_REGION")
+                    .unwrap_or_else(|| "us-east-1".to_string()),
+                access_key,
+                secret_key,
+                create_bucket: args.flag("s3-create-bucket") || env_create,
+                prefix: value("s3-prefix", "SACE_S3_PREFIX").unwrap_or_default(),
+            }))
+        }
+        other => err(format!(
+            "--blob-store / $SACE_BLOB_STORE must be `local` or `s3`, got `{other}`"
+        )),
+    }
+}
+
+/// `serve`'s value options for the content-addressed blob store (#177); `--s3-create-bucket` is
+/// its only boolean flag.
+const BLOB_STORE_OPTS: &[&str] = &[
+    "blob-store",
+    "blob-dir",
+    "s3-endpoint",
+    "s3-public-endpoint",
+    "s3-bucket",
+    "s3-region",
+    "s3-access-key",
+    "s3-secret-key",
+    "s3-prefix",
+];
+
 async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     // Before anything slow: a launcher that exits meanwhile would reparent this process.
     let supervisor = sace_server::service::supervisor();
+    let value_opts: Vec<&str> = [
+        "bind",
+        "data-dir",
+        "cert",
+        "key",
+        "client-ca",
+        "lease-ms",
+        "workers",
+        "two-phase-max-symbols",
+        "tx-warn-threshold",
+        "test-slots",
+        "tool-profile",
+        "memory-budget-mb",
+        "group-commit-window-ms",
+        "group-commit-max-batch",
+        "remote-workers",
+        "remote-worker-timeout-ms",
+        "worker-token",
+        "worker-generation",
+        "adapter",
+        "root",
+    ]
+    .into_iter()
+    .chain(BLOB_STORE_OPTS.iter().copied())
+    .collect();
     let args = Args::parse(
         raw,
-        &["insecure-http", "worker-mode"],
-        &[
-            "bind",
-            "data-dir",
-            "cert",
-            "key",
-            "client-ca",
-            "lease-ms",
-            "workers",
-            "two-phase-max-symbols",
-            "tx-warn-threshold",
-            "test-slots",
-            "tool-profile",
-            "memory-budget-mb",
-            "group-commit-window-ms",
-            "group-commit-max-batch",
-            "remote-workers",
-            "remote-worker-timeout-ms",
-            "worker-token",
-            "worker-generation",
-            "adapter",
-            "root",
-        ],
+        &["insecure-http", "worker-mode", "s3-create-bucket"],
+        &value_opts,
     )?;
     args.no_positional("serve")?;
     let tls = tls_from_args(&args)?;
@@ -442,6 +599,21 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
             eprintln!("sace-server: warning: {warning}");
         }
     }
+    // Fail fast (#177): an unreachable S3 endpoint or unwritable blob dir stops startup here,
+    // before the port is bound, instead of failing the first upload. Never logs the secret key.
+    let blob_config = config.blob_store.clone().unwrap_or_else(|| {
+        sace_server::blob_store::BlobStoreConfig::default_local(&config.data_dir)
+    });
+    let blobs = sace_server::blob_store::AnyBlobStore::from_config(&blob_config)
+        .map_err(|e| blob_store_not_ready(&blob_config, &e))?;
+    blobs
+        .ensure_ready()
+        .await
+        .map_err(|e| blob_store_not_ready(&blob_config, &e))?;
+    eprintln!(
+        "sace-server: blob store {}",
+        describe_blob_store(&blob_config)
+    );
     let state = AppState::new(
         config.clone(),
         Arc::new(auth),
@@ -450,7 +622,8 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     )
     // MCP sessions are stateless HMAC tokens under `{data-dir}/session.key`: they survive this
     // process. A corrupt key file fails startup instead of being regenerated.
-    .with_session_key_dir(&config.data_dir)?;
+    .with_session_key_dir(&config.data_dir)?
+    .with_blob_store(Arc::new(blobs));
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&config.bind_addr).await?;
@@ -1960,6 +2133,242 @@ mod git_cli_tests {
         assert!(Args::parse(&raw(&["--no-fetch=1"]), &["no-fetch"], GIT_PULL_OPTS).is_err());
         assert!(Args::parse(&raw(&["--no-fetch"]), &[], GIT_STATUS_OPTS).is_err());
         assert!(Args::parse(&raw(&["--url"]), &[], GIT_STATUS_OPTS).is_err());
+    }
+}
+
+#[cfg(test)]
+mod blob_store_cli_tests {
+    use super::{
+        Args, BLOB_STORE_OPTS, blob_store_config, blob_store_not_ready, describe_blob_store,
+    };
+    use sace_server::blob_store::{BlobError, BlobStoreConfig, S3Config};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    const SECRET: &str = "sup3r-s3cr3t-value";
+
+    fn resolve(raw: &[&str], env: &[(&str, &str)]) -> Result<BlobStoreConfig, String> {
+        let raw: Vec<String> = raw.iter().map(ToString::to_string).collect();
+        let args = Args::parse(&raw, &["s3-create-bucket"], BLOB_STORE_OPTS).unwrap();
+        let env: BTreeMap<String, String> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        blob_store_config(&args, Path::new("/data"), &|var| env.get(var).cloned())
+            .map_err(|e| e.to_string())
+    }
+
+    fn s3(raw: &[&str], env: &[(&str, &str)]) -> S3Config {
+        match resolve(raw, env).unwrap() {
+            BlobStoreConfig::S3(cfg) => Some(cfg),
+            BlobStoreConfig::Local { .. } => None,
+        }
+        .unwrap()
+    }
+
+    fn local(raw: &[&str], env: &[(&str, &str)]) -> PathBuf {
+        match resolve(raw, env).unwrap() {
+            BlobStoreConfig::Local { root } => Some(root),
+            BlobStoreConfig::S3(_) => None,
+        }
+        .unwrap()
+    }
+
+    const S3_FLAGS: &[&str] = &[
+        "--blob-store",
+        "s3",
+        "--s3-endpoint",
+        "http://127.0.0.1:9100",
+        "--s3-access-key",
+        "rustfsadmin",
+        "--s3-secret-key",
+        SECRET,
+    ];
+
+    #[test]
+    fn defaults_to_local_disk_under_the_data_dir() {
+        assert_eq!(
+            resolve(&[], &[]).unwrap(),
+            BlobStoreConfig::Local {
+                root: PathBuf::from("/data/blobs")
+            }
+        );
+        assert_eq!(
+            resolve(&[], &[("SACE_BLOB_STORE", "  ")]).unwrap(),
+            BlobStoreConfig::default_local(Path::new("/data"))
+        );
+    }
+
+    #[test]
+    fn blob_dir_flag_wins_over_env_which_wins_over_default() {
+        assert_eq!(
+            local(&[], &[("SACE_BLOB_DIR", "/env/blobs")]),
+            PathBuf::from("/env/blobs")
+        );
+        assert_eq!(
+            local(
+                &["--blob-dir", "/flag/blobs"],
+                &[("SACE_BLOB_DIR", "/env/blobs")]
+            ),
+            PathBuf::from("/flag/blobs")
+        );
+        assert_eq!(
+            local(&["--blob-store=LOCAL"], &[("SACE_BLOB_STORE", "s3")]),
+            PathBuf::from("/data/blobs")
+        );
+    }
+
+    #[test]
+    fn s3_flags_fill_the_config_with_documented_defaults() {
+        let cfg = s3(S3_FLAGS, &[]);
+        assert_eq!(cfg.endpoint, "http://127.0.0.1:9100");
+        assert_eq!(cfg.access_key, "rustfsadmin");
+        assert_eq!(cfg.secret_key, SECRET);
+        assert_eq!(cfg.bucket, "sace-blobs");
+        assert_eq!(cfg.region, "us-east-1");
+        assert_eq!(cfg.prefix, "");
+        assert_eq!(cfg.public_endpoint, None);
+        assert!(!cfg.create_bucket);
+
+        let mut raw = S3_FLAGS.to_vec();
+        raw.extend([
+            "--s3-bucket",
+            "assets",
+            "--s3-region",
+            "eu-west-1",
+            "--s3-prefix",
+            "team-a",
+            "--s3-public-endpoint",
+            "https://cdn.example.test",
+            "--s3-create-bucket",
+        ]);
+        let cfg = s3(&raw, &[]);
+        assert_eq!(cfg.bucket, "assets");
+        assert_eq!(cfg.region, "eu-west-1");
+        assert_eq!(cfg.prefix, "team-a");
+        assert_eq!(
+            cfg.public_endpoint.as_deref(),
+            Some("https://cdn.example.test")
+        );
+        assert!(cfg.create_bucket);
+    }
+
+    #[test]
+    fn s3_env_vars_back_every_flag_and_flags_win() {
+        let env = [
+            ("SACE_BLOB_STORE", "S3"),
+            ("SACE_S3_ENDPOINT", "http://env:9000"),
+            ("SACE_S3_PUBLIC_ENDPOINT", "http://public:9000"),
+            ("SACE_S3_BUCKET", "env-bucket"),
+            ("SACE_S3_REGION", "ap-south-1"),
+            ("SACE_S3_ACCESS_KEY", "env-access"),
+            ("SACE_S3_SECRET_KEY", "env-secret\n"),
+            ("SACE_S3_PREFIX", "env-prefix"),
+            ("SACE_S3_CREATE_BUCKET", "1"),
+        ];
+        let cfg = s3(&[], &env);
+        assert_eq!(cfg.endpoint, "http://env:9000");
+        assert_eq!(cfg.public_endpoint.as_deref(), Some("http://public:9000"));
+        assert_eq!(cfg.bucket, "env-bucket");
+        assert_eq!(cfg.region, "ap-south-1");
+        assert_eq!(cfg.access_key, "env-access");
+        assert_eq!(cfg.secret_key, "env-secret");
+        assert_eq!(cfg.prefix, "env-prefix");
+        assert!(cfg.create_bucket);
+
+        let cfg = s3(S3_FLAGS, &env);
+        assert_eq!(cfg.endpoint, "http://127.0.0.1:9100");
+        assert_eq!(cfg.access_key, "rustfsadmin");
+        assert_eq!(cfg.secret_key, SECRET);
+        assert_eq!(cfg.bucket, "env-bucket");
+
+        for (raw, want) in [
+            ("true", true),
+            ("TRUE", true),
+            ("0", false),
+            ("false", false),
+        ] {
+            let cfg = s3(S3_FLAGS, &[("SACE_S3_CREATE_BUCKET", raw)]);
+            assert_eq!(cfg.create_bucket, want, "{raw}");
+        }
+        let bad = resolve(S3_FLAGS, &[("SACE_S3_CREATE_BUCKET", "maybe")]).unwrap_err();
+        assert!(bad.contains("SACE_S3_CREATE_BUCKET"), "{bad}");
+    }
+
+    #[test]
+    fn s3_without_endpoint_or_credentials_is_refused_by_name() {
+        let none = resolve(&["--blob-store", "s3"], &[]).unwrap_err();
+        for flag in ["--s3-endpoint", "--s3-access-key", "--s3-secret-key"] {
+            assert!(none.contains(flag), "{none}");
+        }
+        let no_secret = resolve(
+            &[
+                "--blob-store",
+                "s3",
+                "--s3-endpoint",
+                "http://127.0.0.1:9100",
+                "--s3-access-key",
+                "rustfsadmin",
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(no_secret.contains("--s3-secret-key"), "{no_secret}");
+        assert!(!no_secret.contains("--s3-endpoint"), "{no_secret}");
+        assert!(!no_secret.contains("--s3-access-key"), "{no_secret}");
+        let no_endpoint = resolve(
+            &[
+                "--blob-store",
+                "s3",
+                "--s3-access-key",
+                "rustfsadmin",
+                "--s3-secret-key",
+                SECRET,
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(no_endpoint.contains("--s3-endpoint"), "{no_endpoint}");
+        assert!(!no_endpoint.contains(SECRET), "{no_endpoint}");
+    }
+
+    #[test]
+    fn unknown_backend_is_refused() {
+        let e = resolve(&["--blob-store", "gcs"], &[]).unwrap_err();
+        assert!(e.contains("`local` or `s3`"), "{e}");
+        assert!(resolve(&[], &[("SACE_BLOB_STORE", "ftp")]).is_err());
+    }
+
+    #[test]
+    fn startup_log_and_errors_never_leak_the_secret_key() {
+        let mut raw = S3_FLAGS.to_vec();
+        raw.extend(["--s3-prefix", "team-a", "--s3-create-bucket"]);
+        let cfg = resolve(&raw, &[]).unwrap();
+        let line = describe_blob_store(&cfg);
+        assert_eq!(
+            line,
+            "s3 (endpoint http://127.0.0.1:9100, bucket sace-blobs, region us-east-1, prefix team-a, create-bucket)"
+        );
+        let error = blob_store_not_ready(
+            &cfg,
+            &BlobError::S3 {
+                status: 403,
+                message: "InvalidAccessKeyId".into(),
+            },
+        )
+        .to_string();
+        assert!(error.contains("--s3-create-bucket"), "{error}");
+        assert!(error.contains("HTTP 403"), "{error}");
+        for text in [line, error, format!("{cfg:?}")] {
+            assert!(!text.contains(SECRET), "secret leaked: {text}");
+        }
+        let local = BlobStoreConfig::default_local(Path::new("/data"));
+        assert_eq!(describe_blob_store(&local), "local (dir /data/blobs)");
+        assert!(
+            blob_store_not_ready(&local, &BlobError::Io("denied".into()))
+                .to_string()
+                .contains("--blob-dir")
+        );
     }
 }
 

@@ -20,6 +20,12 @@ pub(crate) const JS: &str = r#"
     if (tone) node.dataset.tone = tone;
   }
 
+  function httpError(response, data) {
+    const error = new Error(data?.error?.message || "Server returned HTTP " + response.status + ".");
+    error.status = response.status;
+    return error;
+  }
+
   async function request(path, method = "GET", payload, signal) {
     const headers = { ...app.authHeaders() };
     if (payload) headers["Content-Type"] = "application/json";
@@ -27,36 +33,43 @@ pub(crate) const JS: &str = r#"
       method, headers, body: payload && JSON.stringify(payload), cache: "no-store", redirect: "error", signal
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const error = new Error(data.error?.message || "Server returned HTTP " + response.status + ".");
-      error.status = response.status;
-      throw error;
-    }
+    if (!response.ok) throw httpError(response, data);
     return data;
   }
 
-  // Pre-flight filter: decided from path + size metadata only, before any file bytes are read.
+  // Sends one raw binary slice: no base64, no JSON wrapper, only the bytes of this chunk in memory.
+  async function putChunk(path, body, signal) {
+    const response = await fetch(path, {
+      method: "PUT",
+      headers: { ...app.authHeaders(), "Content-Type": "application/octet-stream" },
+      body, cache: "no-store", redirect: "error", signal
+    });
+    if (!response.ok) throw httpError(response, await response.json().catch(() => ({})));
+  }
+
+  // Pre-flight filter: only regenerable, VCS and dependency folders are skipped, decided from
+  // path metadata before any file bytes are read. Every real repository file is uploaded.
   const skippedParts = new Set([
     ".git", "node_modules", "target", "dist", "build", "out", ".next", ".nuxt", ".turbo", ".venv",
     "venv", "env", "__pycache__", ".pytest_cache", ".mypy_cache", ".cache", "vendor", "Pods",
     "DerivedData", ".gradle", ".terraform", ".cargo", ".idea", ".vscode", "coverage", ".sace",
     ".DS_Store"
   ]);
-  const skippedExtensions = new Set([
-    "png", "jpg", "jpeg", "gif", "webp", "ico", "mp4", "mov", "avi", "mp3", "wav", "zip", "tar",
-    "gz", "tgz", "zst", "7z", "rar", "pdf", "dmg", "pkg", "iso", "exe", "dll", "so", "dylib", "a",
-    "o", "rlib", "rmeta", "wasm", "pyc", "class", "jar", "sqlite", "db", "parquet", "bin", "pack",
-    "idx"
+  // A folder containing any of these gets "Sync dependencies after import" checked.
+  const manifestNames = new Set([
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "Cargo.toml",
+    "Cargo.lock", "pyproject.toml", "poetry.lock", "uv.lock", "requirements.txt", "composer.json",
+    "composer.lock", "go.mod", "Gemfile"
   ]);
   const mib = 1024 * 1024;
-  const maxFileBytes = 2 * mib;
-  // Hard browser ceiling: beyond this the Git URL tab or the CLI is the safe path.
-  const maxUploadBytes = 100 * mib;
-  const maxUploadFiles = 10000;
-  // Each request carries at most this much, so JS memory stays bounded (~15 MiB) per batch.
-  const batchMaxFiles = 40;
-  const batchMaxBytes = 2.5 * mib;
-  const nextTick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const gib = 1024 * mib;
+  // Safety guard matching the server streaming limit; beyond it use the Git URL tab or the CLI.
+  const maxUploadBytes = 10 * gib;
+  const maxUploadFiles = 200000;
+  // Used when the server does not announce its chunk size.
+  const defaultChunkBytes = 5 * mib;
+  // Files streamed in parallel; each file sends its chunks sequentially.
+  const fileConcurrency = 4;
 
   function formatCount(count) {
     return count.toLocaleString("en-US");
@@ -77,25 +90,39 @@ pub(crate) const JS: &str = r#"
     return formatCount(count) + " " + noun + (count === 1 ? "" : "s");
   }
 
-  function skipReason(path, size) {
-    const parts = path.split("/");
-    if (parts.some(part => skippedParts.has(part))) return "generated";
-    const name = parts[parts.length - 1].toLowerCase();
-    const dot = name.lastIndexOf(".");
-    if (dot >= 0 && skippedExtensions.has(name.slice(dot + 1))) return "binary";
-    return size > maxFileBytes ? "large" : "";
+  function formatChunk(bytes) {
+    return Number.isInteger(bytes / mib) ? bytes / mib + " MiB" : formatBytes(bytes);
+  }
+
+  function isSkippedPath(path) {
+    return path.split("/").some(part => skippedParts.has(part));
   }
 
   function addFile(folder, file, path) {
-    const reason = path ? skipReason(path, file.size) : "generated";
-    if (reason) {
+    if (!path || isSkippedPath(path)) {
       folder.skipped += 1;
       folder.skippedBytes += file.size;
-      if (reason === "large") folder.large += 1;
       return;
     }
     folder.files.push({ file, path });
     folder.bytes += file.size;
+    if (manifestNames.has(path.slice(path.lastIndexOf("/") + 1))) folder.manifests += 1;
+  }
+
+  // Walks a File System Access directory handle, pruning skipped folders before descending,
+  // so a multi-gigabyte node_modules or target folder is never enumerated.
+  async function readHandle(folder, handle, prefix, isCurrent) {
+    for await (const child of handle.values()) {
+      if (!isCurrent()) return;
+      if (skippedParts.has(child.name)) {
+        if (child.kind === "directory") folder.skippedDirs += 1;
+        else folder.skipped += 1;
+        continue;
+      }
+      const path = prefix + child.name;
+      if (child.kind === "file") addFile(folder, await child.getFile(), path);
+      else if (child.kind === "directory") await readHandle(folder, child, path + "/", isCurrent);
+    }
   }
 
   async function readEntry(folder, entry, prefix = "") {
@@ -123,36 +150,21 @@ pub(crate) const JS: &str = r#"
       .replace(/^[.-]+|-+$/g, "").slice(0, 64);
   }
 
-  function encodeFile(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    });
-  }
-
-  function newUploadId() {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-  }
-
-  function planBatches(files) {
-    const batches = [];
-    let current = [];
-    let bytes = 0;
-    for (const entry of files) {
-      if (current.length && (current.length >= batchMaxFiles || bytes + entry.file.size > batchMaxBytes)) {
-        batches.push(current);
-        current = [];
-        bytes = 0;
-      }
-      current.push(entry);
-      bytes += entry.file.size;
+  // Best-effort description of where uploaded bytes land; empty when the endpoint is unavailable.
+  async function blobStatusText() {
+    try {
+      const data = await request("/v1/blobs/status");
+      const status = data.blobs || data.blob_store || data.store || data;
+      const chunk = Number(status.chunk_size_bytes || data.chunk_size_bytes) || defaultChunkBytes;
+      const backend = String(status.backend || status.kind || status.type || "").toLowerCase();
+      const bucket = status.bucket || status.s3_bucket;
+      const size = " in " + formatChunk(chunk) + " chunks";
+      if (bucket) return "Streaming to S3 bucket \"" + bucket + "\"" + size;
+      if (backend === "s3") return "Streaming to S3" + size;
+      return "Streaming to local blob store" + size;
+    } catch {
+      return "";
     }
-    if (current.length) batches.push(current);
-    return batches;
   }
 
   async function copyText(text, host) {
@@ -202,6 +214,15 @@ pub(crate) const JS: &str = r#"
     const input = byId("folder-input");
     const summary = byId("folder-summary");
     const banner = byId("add-status");
+    const syncDeps = byId("folder-sync-deps");
+    const syncDepsRow = syncDeps?.closest("label");
+    if (syncDepsRow) {
+      Object.assign(syncDepsRow.style, {
+        display: "flex", gap: "8px", alignItems: "flex-start", marginTop: "10px", fontSize: "13px",
+        cursor: "pointer"
+      });
+      syncDeps.style.marginTop = "2px";
+    }
     summary.classList.add("folder-summary", "count-pill");
     summary.style.backgroundColor = "var(--sace-status-success-surface)";
     summary.style.color = "var(--sace-status-success)";
@@ -215,6 +236,14 @@ pub(crate) const JS: &str = r#"
     let scanning = false;
     let selection = 0;
     let activeUpload;
+    let blobStatusLoaded = false;
+
+    const storeLine = element("p", "", "blob-store-status muted");
+    storeLine.hidden = true;
+    Object.assign(storeLine.style, { margin: "6px 0 0", fontSize: "12px" });
+    const limits = byId("folder-limits");
+    if (limits) limits.after(storeLine);
+    else summary.before(storeLine);
 
     const preflight = element("div", "", "preflight-card");
     preflight.setAttribute("role", "status");
@@ -263,7 +292,14 @@ pub(crate) const JS: &str = r#"
         }
       }
       if (banner) setMessage(banner, "");
+      if (mode === "folder") refreshBlobStatus();
       suggestName();
+    }
+
+    function refreshBlobStatus() {
+      if (blobStatusLoaded) return;
+      blobStatusLoaded = true;
+      void blobStatusText().then(text => setMessage(storeLine, text, "info"));
     }
 
     function updateSubmit() {
@@ -294,7 +330,7 @@ pub(crate) const JS: &str = r#"
       });
       const reason = line("Even after auto-skipping, this folder still has " + plural(next.files.length, "source file")
         + " (" + formatBytes(next.bytes) + "). Browser uploads are capped at " + formatCount(maxUploadFiles)
-        + " files / " + formatBytes(maxUploadBytes) + " so the tab never runs out of memory. Use one of these instead:");
+        + " files / " + formatBytes(maxUploadBytes) + " per upload. Use one of these instead:");
       const gitButton = element("button", "Clone from Git URL", "btn btn-primary");
       gitButton.type = "button";
       gitButton.style.justifySelf = "start";
@@ -331,15 +367,16 @@ pub(crate) const JS: &str = r#"
         return;
       }
       next.blocked = next.files.length > maxUploadFiles || next.bytes > maxUploadBytes;
-      const ready = line("Ready to upload: " + plural(next.files.length, "source file")
+      const ready = line("Ready to upload: " + plural(next.files.length, "file")
         + " (" + formatBytes(next.bytes) + ")", "preflight-ready");
       ready.style.fontWeight = "600";
-      let skippedText = "Auto-skipped (build/deps/git/binary): " + plural(next.skipped, "file")
+      let skippedText = "Auto-skipped (regenerable/deps/git): " + plural(next.skipped, "file")
         + " (" + formatBytes(next.skippedBytes) + ")";
       if (next.skippedDirs) skippedText += " + " + plural(next.skippedDirs, "folder");
       preflight.append(ready, line(skippedText, "preflight-skipped muted"));
-      if (next.large) {
-        preflight.append(line("Includes " + plural(next.large, "file") + " over 2 MiB.", "muted"));
+      if (next.manifests) {
+        preflight.append(line("Found " + plural(next.manifests, "dependency manifest")
+          + " or lockfile.", "muted"));
       }
       if (next.blocked) preflight.append(ceilingPanel(next));
       preflight.style.display = "grid";
@@ -350,13 +387,60 @@ pub(crate) const JS: &str = r#"
       summary.classList.add("tone-good");
       setMessage(summary, next.name, "good");
       renderPreflight(next);
+      if (syncDeps) syncDeps.checked = next.manifests > 0;
       if (banner) setMessage(banner, "");
       suggestName();
       updateSubmit();
     }
 
     function emptyFolder(name) {
-      return { name, files: [], bytes: 0, skipped: 0, skippedBytes: 0, skippedDirs: 0, large: 0, blocked: false };
+      return {
+        name, files: [], bytes: 0, skipped: 0, skippedBytes: 0, skippedDirs: 0, manifests: 0, blocked: false
+      };
+    }
+
+    // Shared by the directory picker and drag-and-drop: walks one folder, ignoring stale scans.
+    async function scanFolder(name, walk) {
+      const currentSelection = ++selection;
+      const isCurrent = () => selection === currentSelection;
+      const next = emptyFolder(name);
+      scanning = true;
+      updateSubmit();
+      setMessage(summary, "Scanning " + name + "…");
+      try {
+        await walk(next, isCurrent);
+        if (isCurrent()) chooseFolder(next);
+      } catch {
+        if (isCurrent()) {
+          // Never leave the previous folder selected under a failed scan.
+          folder = undefined;
+          renderPreflight(undefined);
+          setMessage(summary, "");
+          showError("The browser could not read the selected folder.");
+        }
+      } finally {
+        if (isCurrent()) {
+          scanning = false;
+          updateSubmit();
+        }
+      }
+    }
+
+    async function pickDirectory() {
+      let handle;
+      try {
+        handle = await window.showDirectoryPicker({ mode: "read" });
+      } catch (error) {
+        if (error?.name === "AbortError") return;
+        if (error?.name === "SecurityError" || error?.name === "TypeError") {
+          input?.click();
+          return;
+        }
+        showError("The browser could not open the folder picker.");
+        return;
+      }
+      if (busy) return;
+      await scanFolder(handle.name, (next, isCurrent) => readHandle(next, handle, "", isCurrent));
     }
 
     function showProgress(visible) {
@@ -364,52 +448,97 @@ pub(crate) const JS: &str = r#"
       cancelUpload.disabled = false;
     }
 
-    function renderProgress(batch, batches, files, totalFiles, bytes, totalBytes) {
-      progressBar.max = Math.max(totalBytes, 1);
-      progressBar.value = bytes;
-      progressText.textContent = "Uploading batch " + batch + " / " + batches + " · " + formatCount(files)
-        + " / " + formatCount(totalFiles) + " files · " + (bytes / mib).toFixed(1) + " / "
-        + (totalBytes / mib).toFixed(1) + " MiB";
+    function renderProgress(stats) {
+      const seconds = Math.max((performance.now() - stats.started) / 1000, 0.001);
+      progressBar.max = Math.max(stats.totalBytes, 1);
+      progressBar.value = stats.bytes;
+      progressText.textContent = formatCount(stats.files) + " / " + formatCount(stats.totalFiles) + " files · "
+        + (stats.bytes / mib).toFixed(1) + " / " + (stats.totalBytes / mib).toFixed(1) + " MiB · "
+        + (stats.bytes / mib / seconds).toFixed(1) + " MiB/s";
     }
 
-    // Reads and base64-encodes one small batch at a time, so only one batch is ever in memory.
-    async function uploadFolder(upload, repoId, interval) {
-      const batches = planBatches(upload.files);
-      const uploadId = newUploadId();
+    // Streams every file as raw binary slices: a session is opened, up to `fileConcurrency` files
+    // stream at once (chunks of one file go in order), then the server assembles and imports.
+    async function uploadFolder(upload, repoId, interval, syncDepsOn) {
       const controller = new AbortController();
-      activeUpload = controller;
-      let sentFiles = 0;
-      let sentBytes = 0;
-      let finished = false;
+      const signal = controller.signal;
+      let cancelled = false;
+      activeUpload = () => {
+        cancelled = true;
+        controller.abort();
+      };
+      let uploadId;
+      let completing = false;
+      const stats = {
+        files: 0, totalFiles: upload.files.length, bytes: 0, totalBytes: upload.bytes, started: performance.now()
+      };
+      let lastRender = 0;
+      const progress = force => {
+        const now = performance.now();
+        if (!force && now - lastRender < 100) return;
+        lastRender = now;
+        renderProgress(stats);
+      };
       showProgress(true);
+      progress(true);
       try {
-        for (let index = 0; index < batches.length; index += 1) {
-          const batch = batches[index];
-          const last = index === batches.length - 1;
-          renderProgress(index + 1, batches.length, sentFiles, upload.files.length, sentBytes, upload.bytes);
-          const files = [];
-          for (const { path, file } of batch) {
-            if (controller.signal.aborted) throw new Error("Upload cancelled.");
-            files.push({ path, content_base64: await encodeFile(file) });
+        const session = await request("/v1/repos/uploads", "POST", {
+          repo_id: repoId,
+          auto_sync_interval_seconds: interval > 0 ? interval : null,
+          init_git: true,
+          sync_deps: syncDepsOn
+        }, signal);
+        uploadId = session.upload_id || session.id;
+        if (!uploadId) throw new Error("The server did not open an upload session.");
+        const chunkSize = Math.max(1, Number(session.chunk_size_bytes) || defaultChunkBytes);
+        const base = "/v1/repos/uploads/" + encodeURIComponent(uploadId);
+
+        async function streamFile(entry) {
+          const { file, path } = entry;
+          const total = file.size;
+          let offset = 0;
+          // do/while so a 0-byte file still sends one empty final chunk.
+          do {
+            if (signal.aborted) throw new Error("Upload cancelled.");
+            const end = Math.min(offset + chunkSize, total);
+            const isFinal = end >= total;
+            await putChunk(base + "/files?path=" + encodeURIComponent(path) + "&offset=" + offset
+              + "&total=" + total + "&final=" + isFinal, file.slice(offset, end), signal);
+            stats.bytes += end - offset;
+            offset = end;
+            progress(false);
+          } while (offset < total);
+          stats.files += 1;
+          progress(false);
+        }
+
+        let nextIndex = 0;
+        async function worker() {
+          try {
+            while (nextIndex < upload.files.length) {
+              const entry = upload.files[nextIndex];
+              nextIndex += 1;
+              await streamFile(entry);
+            }
+          } catch (error) {
+            // Stop sibling streams; the first failure is what Promise.all reports.
+            controller.abort();
+            throw error;
           }
-          const payload = {
-            repo_id: repoId, files, upload_id: uploadId, chunk_index: index, final_chunk: last, init_git: true
-          };
-          if (last && interval > 0) payload.auto_sync_interval_seconds = interval;
-          if (last) cancelUpload.disabled = true;
-          await request("/v1/repos/upload", "POST", payload, controller.signal);
-          finished = last;
-          sentFiles += batch.length;
-          sentBytes += batch.reduce((sum, entry) => sum + entry.file.size, 0);
-          renderProgress(index + 1, batches.length, sentFiles, upload.files.length, sentBytes, upload.bytes);
-          await nextTick();
         }
+        const workers = Math.min(fileConcurrency, upload.files.length);
+        await Promise.all(Array.from({ length: workers }, () => worker()));
+
+        progress(true);
+        completing = true;
+        cancelUpload.disabled = true;
+        progressText.textContent = "Finalizing upload…";
+        await request(base + "/complete", "POST", {});
       } catch (error) {
-        if (!finished) {
-          const cancel = { repo_id: repoId, files: [], upload_id: uploadId, cancel: true };
-          void request("/v1/repos/upload", "POST", cancel).catch(() => {});
+        if (uploadId && !completing) {
+          void request("/v1/repos/uploads/" + encodeURIComponent(uploadId), "DELETE").catch(() => {});
         }
-        if (controller.signal.aborted) throw new Error("Upload cancelled. Partial files were discarded on the server.");
+        if (cancelled) throw new Error("Upload cancelled. Partial files were discarded on the server.");
         throw error;
       } finally {
         activeUpload = undefined;
@@ -429,7 +558,9 @@ pub(crate) const JS: &str = r#"
         renderPreflight(undefined);
         showProgress(false);
         setProgress("");
+        blobStatusLoaded = false;
         setMode("git");
+        refreshBlobStatus();
         updateSubmit();
       }
       dialog.showModal();
@@ -466,7 +597,7 @@ pub(crate) const JS: &str = r#"
       if (banner) setMessage(banner, "");
       try {
         if (upload) {
-          await uploadFolder(upload, repoId, interval);
+          await uploadFolder(upload, repoId, interval, !!syncDeps?.checked);
           setProgress("Importing into SACE symbol graph…");
         } else {
           const payload = { repo_id: repoId, import: true, async_import: true };
@@ -498,7 +629,7 @@ pub(crate) const JS: &str = r#"
     app.openAddDialog = openAddDialog;
     cancelUpload.addEventListener("click", () => {
       if (!activeUpload) return;
-      activeUpload.abort();
+      activeUpload();
       cancelUpload.disabled = true;
       progressText.textContent = "Cancelling upload…";
     });
@@ -530,7 +661,10 @@ pub(crate) const JS: &str = r#"
     if (!form || submit.type !== "submit" || submit.form !== form) on("add-submit", "click", submitAdd);
     on("folder-pick-btn", "click", event => {
       event.preventDefault();
-      if (!busy) input?.click();
+      if (busy) return;
+      // Feature-detect synchronously so non-Chromium browsers open the input within the click.
+      if (typeof window.showDirectoryPicker === "function") void pickDirectory();
+      else input?.click();
     });
     on("folder-input", "change", () => {
       if (busy || !input.files.length) return;
@@ -558,26 +692,14 @@ pub(crate) const JS: &str = r#"
       const entries = Array.from(event.dataTransfer?.items ?? [], item => item.webkitGetAsEntry?.())
         .filter(Boolean);
       if (entries.length !== 1 || !entries[0].isDirectory) return showError("Drop one folder to upload.");
-      const currentSelection = ++selection;
-      const next = emptyFolder(entries[0].name);
-      scanning = true;
-      updateSubmit();
-      try {
+      await scanFolder(entries[0].name, async (next, isCurrent) => {
         const reader = entries[0].createReader();
         for (;;) {
           const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-          if (!batch.length || selection !== currentSelection) break;
+          if (!batch.length || !isCurrent()) break;
           for (const entry of batch) await readEntry(next, entry);
         }
-        if (selection === currentSelection) chooseFolder(next);
-      } catch {
-        if (selection === currentSelection) showError("The browser could not read the dropped folder.");
-      } finally {
-        if (selection === currentSelection) {
-          scanning = false;
-          updateSubmit();
-        }
-      }
+      });
     });
   }
 
@@ -824,7 +946,11 @@ mod tests {
     #[test]
     fn modal_actions_use_repo_endpoints() {
         for endpoint in [
-            "/v1/repos/upload",
+            "\"/v1/repos/uploads\"",
+            "\"/v1/repos/uploads/\" + encodeURIComponent(uploadId)",
+            "\"/files?path=\" + encodeURIComponent(path)",
+            "\"/complete\"",
+            "\"/v1/blobs/status\"",
             "/import-status",
             "/git/resolve",
             "/branches/",
@@ -834,19 +960,28 @@ mod tests {
     }
 
     #[test]
-    fn preflight_filter_skips_heavy_paths_before_reading_bytes() {
+    fn preflight_filter_skips_only_regenerable_paths_before_reading_bytes() {
         for needle in [
             "\"node_modules\"",
             "\"DerivedData\"",
             "\".terraform\"",
             "\".sace\"",
-            "\"parquet\"",
-            "\"rmeta\"",
-            "const maxFileBytes = 2 * mib;",
+            "\".git\"",
+            "\"target\"",
             "Ready to upload: ",
-            "Auto-skipped (build/deps/git/binary): ",
+            "Auto-skipped (regenerable/deps/git): ",
         ] {
             assert!(JS.contains(needle), "missing pre-flight rule {needle}");
+        }
+        // Large lockfiles and binary assets are real repository files and must be uploaded.
+        for removed in [
+            "skippedExtensions",
+            "maxFileBytes",
+            "\"parquet\"",
+            "\"wasm\"",
+            "over 2 MiB",
+        ] {
+            assert!(!JS.contains(removed), "stale skip rule {removed}");
         }
         assert!(!JS.contains("arrayBuffer"));
     }
@@ -854,31 +989,72 @@ mod tests {
     #[test]
     fn oversized_folders_fall_back_to_git_or_cli() {
         for needle in [
-            "const maxUploadBytes = 100 * mib;",
-            "const maxUploadFiles = 10000;",
+            "const maxUploadBytes = 10 * gib;",
+            "const maxUploadFiles = 200000;",
             "Clone from Git URL",
             "sace up /path/to/",
             "Copy command",
         ] {
             assert!(JS.contains(needle), "missing browser ceiling {needle}");
         }
+        assert!(!JS.contains("100 * mib"));
     }
 
     #[test]
-    fn folder_upload_streams_small_cancellable_batches() {
+    fn folder_upload_streams_raw_binary_chunks() {
         for needle in [
-            "const batchMaxFiles = 40;",
-            "const batchMaxBytes = 2.5 * mib;",
-            "upload_id: uploadId",
-            "chunk_index: index",
-            "final_chunk: last",
-            "cancel: true",
+            "const defaultChunkBytes = 5 * mib;",
+            "const fileConcurrency = 4;",
+            "session.chunk_size_bytes",
+            "file.slice(offset, end)",
+            "\"Content-Type\": \"application/octet-stream\"",
+            "\"&offset=\" + offset",
+            "\"&total=\" + total",
+            "\"&final=\" + isFinal",
+            "} while (offset < total);",
+            "sync_deps: syncDepsOn",
+            "init_git: true",
+            "\"DELETE\"",
             "new AbortController()",
-            "await nextTick()",
             "Cancel upload",
-            "Uploading batch ",
+            " MiB/s",
         ] {
-            assert!(JS.contains(needle), "missing chunked upload step {needle}");
+            assert!(
+                JS.contains(needle),
+                "missing streaming upload step {needle}"
+            );
+        }
+        for legacy in [
+            "content_base64",
+            "readAsDataURL",
+            "FileReader",
+            "chunk_index",
+            "\"/v1/repos/upload\"",
+        ] {
+            assert!(
+                !JS.contains(legacy),
+                "legacy base64 upload remains: {legacy}"
+            );
+        }
+    }
+
+    #[test]
+    fn folder_picker_prefers_directory_handles_with_fallbacks() {
+        for needle in [
+            "window.showDirectoryPicker({ mode: \"read\" })",
+            "handle.values()",
+            "\"AbortError\"",
+            "\"SecurityError\"",
+            "\"TypeError\"",
+            "input?.click()",
+            "webkitGetAsEntry",
+            "folder-sync-deps",
+            "\"package.json\"",
+            "\"Cargo.toml\"",
+            "\"pyproject.toml\"",
+            "\"composer.json\"",
+        ] {
+            assert!(JS.contains(needle), "missing folder picker step {needle}");
         }
     }
 }
