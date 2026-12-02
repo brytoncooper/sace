@@ -1181,9 +1181,9 @@ dialog:not([open]) { display: none !important; }
 }
 .auth-wordmark,
 .auth-card .wordmark {
-  color: var(--sace-fg-primary);
-  font-size: var(--sace-text-3xl);
-  font-weight: 700;
+  display: block;
+  width: 100%;
+  height: auto;
 }
 .auth-card form {
   display: grid;
