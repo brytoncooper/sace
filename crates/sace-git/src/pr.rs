@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Options for an isolated Git export against the freshly fetched origin/main.
+/// Options for an isolated Git export against the freshly fetched base branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -34,6 +34,63 @@ pub struct ExportPrRequest {
     pub dry_run: bool,
     pub push: bool,
     pub open_pr: bool,
+}
+
+/// Where a PR export fetches its base and pushes: the repo's `[bridges.git]` (built-in
+/// `origin` / `main` / `origin-main` for fields it leaves out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitTarget {
+    pub remote: String,
+    pub branch: String,
+    pub tracking_ref: String,
+}
+
+impl Default for GitTarget {
+    fn default() -> Self {
+        Self {
+            remote: "origin".into(),
+            branch: "main".into(),
+            tracking_ref: "origin-main".into(),
+        }
+    }
+}
+
+impl GitTarget {
+    /// Refuse a name that is not a plain remote / branch / ref before it reaches a refspec or ref
+    /// lookup: `[bridges.git]` comes from the agent-editable `sace.toml`.
+    fn check(&self, repo: &Path) -> Result<(), GitBridgeError> {
+        let plain = |name: &str| {
+            !name.is_empty()
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        };
+        if !plain(&self.remote) {
+            return Err(GitBridgeError::Invalid(format!(
+                "invalid remote `{}`",
+                self.remote
+            )));
+        }
+        if !plain(&self.branch)
+            || !git_ok(
+                repo,
+                &["check-ref-format", &format!("refs/heads/{}", self.branch)],
+            )
+        {
+            return Err(GitBridgeError::Invalid(format!(
+                "invalid branch `{}`",
+                self.branch
+            )));
+        }
+        if !plain(&self.tracking_ref) || self.tracking_ref == "main" {
+            return Err(GitBridgeError::Invalid(format!(
+                "invalid tracking_ref `{}`",
+                self.tracking_ref
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The commits and compare targets prepared by an export.
@@ -94,8 +151,10 @@ fn refresh_pr_base(
     work_root: &Path,
     git_sha: &str,
     local_head: &str,
+    target: &GitTarget,
 ) -> Result<String, GitBridgeError> {
-    let (from_sha, parent) = match store.get_git_ref_cursor("origin-main")? {
+    let tracking = target.tracking_ref.as_str();
+    let (from_sha, parent) = match store.get_git_ref_cursor(tracking)? {
         Some(cursor) => cursor,
         None => match store.get_git_ref_cursor("main")? {
             Some(cursor) => cursor,
@@ -113,14 +172,15 @@ fn refresh_pr_base(
         work_root,
         &["merge-base", "--is-ancestor", &from_sha, git_sha],
     ) {
-        return Err(GitBridgeError::Invalid(
-            "origin/main no longer descends from the recorded Git base".into(),
-        ));
+        return Err(GitBridgeError::Invalid(format!(
+            "{}/{} no longer descends from the recorded Git base",
+            target.remote, target.branch
+        )));
     }
-    match store.get_ref("origin-main") {
+    match store.get_ref(tracking) {
         Ok(_) => {}
         Err(sace_engine::StoreError::RefNotFound(_)) => {
-            store.cas_ref("origin-main", None, parent)?;
+            store.cas_ref(tracking, None, parent)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -130,16 +190,16 @@ fn refresh_pr_base(
         work_root,
         &from_sha,
         Some(git_sha),
-        "origin-main",
+        tracking,
         None,
         SyncOptions::default(),
     )?;
     let base = match sync.commit {
         Some(commit) => commit.commit_id,
-        None => store.get_ref("origin-main")?,
+        None => store.get_ref(tracking)?,
     };
     store.record_git_sha(git_sha, &base)?;
-    store.record_git_ref_cursor("origin-main", git_sha, &base)?;
+    store.record_git_ref_cursor(tracking, git_sha, &base)?;
     Ok(base)
 }
 
@@ -163,7 +223,7 @@ fn pr_target(
     )? {
         MergeOutcome::Merged(snapshot) => Ok(snapshot),
         MergeOutcome::Conflicts(conflicts) => Err(GitBridgeError::Invalid(format!(
-            "cannot combine PR target with current origin/main: {conflicts:?}"
+            "cannot combine PR target with the current base branch: {conflicts:?}"
         ))),
     }
 }
@@ -318,14 +378,18 @@ fn push_pr_stack(dir: &Path, slices: &[ExportedPr], marker: &str) -> Result<(), 
     remote_git(dir, &args, "push PR branches").map(|_| ())
 }
 
+/// Clone `repo` into a scratch workspace whose `origin` is `repo`'s `target.remote`, checked out
+/// at the fetched `target.branch`. Only a remote `repo` already configures is used, never a URL
+/// or path written into `[bridges.git]`.
 fn prepare_pr_checkout(
     repo: &Path,
+    target: &GitTarget,
 ) -> Result<(PrWorkspace, PathBuf, String, String), GitBridgeError> {
     let top = git(repo, &["rev-parse", "--show-toplevel"])?;
     let subdir = git(repo, &["rev-parse", "--show-prefix"])?;
-    let url = git(repo, &["remote", "get-url", "origin"])?;
+    let url = git(repo, &["remote", "get-url", "--", &target.remote])?;
     let url = url.trim();
-    let push_url = git(repo, &["remote", "get-url", "--push", "origin"])?;
+    let push_url = git(repo, &["remote", "get-url", "--push", "--", &target.remote])?;
     let scratch = scratch_dir("export-pr");
     fs::create_dir(&scratch)?;
     let workspace = PrWorkspace(scratch);
@@ -371,17 +435,18 @@ fn prepare_pr_checkout(
         ],
         "configure origin push URL",
     )?;
+    let base = format!("refs/remotes/origin/{}", target.branch);
     remote_git(
         &work,
         &[
             "fetch",
             "--quiet",
             "origin",
-            "+refs/heads/main:refs/remotes/origin/main",
+            &format!("+refs/heads/{}:{base}", target.branch),
         ],
-        "fetch origin/main",
+        "fetch the base branch",
     )?;
-    let base_git_sha = rev_parse_commit(&work, "refs/remotes/origin/main")?;
+    let base_git_sha = rev_parse_commit(&work, &base)?;
     git(
         &work,
         &[
@@ -402,20 +467,29 @@ fn prepare_pr_checkout(
     Ok((workspace, work_root, base_git_sha, push_url))
 }
 
-/// Fetch and sync origin/main, validate the selected work, and materialize an isolated PR export.
-/// Without push, branches are transferred to the source Git repository without a checkout.
-/// A dry run refreshes the SACE tracking ref but leaves Git refs and receipts untouched.
+/// Fetch and sync `git_target`'s base branch, validate the selected work, and materialize an
+/// isolated PR export. Without push, branches are transferred to the
+/// source Git repository without a checkout. A dry run refreshes the SACE tracking ref but leaves
+/// Git refs and receipts untouched.
 pub fn export_pr(
     store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     repo: &Path,
     request: &ExportPrRequest,
+    git_target: &GitTarget,
 ) -> Result<ExportPrReport, GitBridgeError> {
+    git_target.check(repo)?;
     let target_ref = request.target_ref.as_deref().unwrap_or("main");
+    if git_target.tracking_ref == target_ref {
+        return Err(GitBridgeError::Invalid(format!(
+            "tracking_ref `{target_ref}` is the ref being exported"
+        )));
+    }
     let mode = if request.stack { "stack" } else { "pr" };
     let default_prefix = format!("sace/{mode}/{target_ref}");
     let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
     if prefix == "main"
+        || prefix == git_target.branch
         || prefix.starts_with('-')
         || !prefix
             .bytes()
@@ -443,10 +517,17 @@ pub fn export_pr(
         }
     };
     let target_commit_id = store.get_ref(target_ref)?;
-    let (workspace, work_root, base_git_sha, push_url) = prepare_pr_checkout(repo)?;
+    let (workspace, work_root, base_git_sha, push_url) = prepare_pr_checkout(repo, git_target)?;
     let work = workspace.0.join("repo");
     let local_head = rev_parse_commit(repo, "HEAD")?;
-    let base_commit_id = refresh_pr_base(store, adapter, &work_root, &base_git_sha, &local_head)?;
+    let base_commit_id = refresh_pr_base(
+        store,
+        adapter,
+        &work_root,
+        &base_git_sha,
+        &local_head,
+        git_target,
+    )?;
     let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
     let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
     let target = match selection {
@@ -482,7 +563,7 @@ pub fn export_pr(
         &base,
         &plan,
         (prefix, title, &marker),
-        request.stack,
+        (request.stack, &git_target.branch),
         slug,
     )?;
     let mut receipts_recorded = 0;
@@ -520,13 +601,13 @@ pub fn export_pr(
                 "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
             } else if pushed {
                 format!(
-                    "Open a PR from {} into {} on origin.",
-                    slice.branch, slice.base_branch
+                    "Open a PR from {} into {} on {}.",
+                    slice.branch, slice.base_branch, git_target.remote
                 )
             } else {
                 format!(
-                    "git push origin {}; then open a PR into {}.",
-                    slice.branch, slice.base_branch
+                    "git push {} {}; then open a PR into {}.",
+                    git_target.remote, slice.branch, slice.base_branch
                 )
             });
         }
@@ -554,13 +635,13 @@ fn write_pr_stack(
     base: &Snapshot,
     plan: &SlicePlan,
     (prefix, title, marker): (&str, &str, &str),
-    stack: bool,
+    (stack, base_branch): (bool, &str),
     slug: Option<&str>,
 ) -> Result<(Vec<ExportedPr>, Vec<PrReceipt>), GitBridgeError> {
     let mut slices = Vec::new();
     let mut receipts = Vec::new();
     let mut previous_snapshot = base;
-    let mut base_branch = "main".to_owned();
+    let mut base_branch = base_branch.to_owned();
     for slice in &plan.slices {
         check_pr_paths(work, previous_snapshot, slice)?;
         let branch = if stack {

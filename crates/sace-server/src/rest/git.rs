@@ -443,8 +443,11 @@ pub(super) fn export_pr_on_runtime(
             "repo `{repo_id}` has no registered repo_root for PR export"
         ))
     })?;
+    // `[bridges.git]` (#142, overlaid by local.toml); an invalid local.toml refuses the export
+    // rather than pushing to the built-in branch.
+    let defaults = state.git_defaults(repo_id)?.export_target();
     let report = handle.mcp().with_writer_store(|store| {
-        sace_git::pr::export_pr(store, handle.adapter().as_ref(), root, request)
+        sace_git::pr::export_pr(store, handle.adapter().as_ref(), root, request, &defaults)
     });
     report.map_err(|error| {
         let message = error.to_string();

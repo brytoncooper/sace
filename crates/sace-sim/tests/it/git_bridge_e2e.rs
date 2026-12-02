@@ -1771,3 +1771,94 @@ fn reviewer_edit_on_github_fails_closed_with_symbol_conflict() {
         "expected a SymbolConflict on calculateTax: {merged}"
     );
 }
+
+/// A repo whose only Git branch is `master` on its only remote, `upstream` (bare), with SACE
+/// `origin-master` mirroring it and one local agent commit on SACE `main`.
+fn init_master_repo(tag: &str) -> (PathBuf, PathBuf, SqliteStore, StdioAdapter, String) {
+    let repo = init_repo(tag);
+    git(&repo, &["branch", "-m", "main", "master"]);
+    let origin = fresh_dir(&format!("{tag}_origin"));
+    git(&origin, &["init", "-q", "--bare", "-b", "master"]);
+    git(
+        &repo,
+        &["remote", "add", "upstream", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "upstream", "master"]);
+    git(&repo, &["fetch", "-q", "upstream"]);
+    let adapter = spawn_tsgo(&repo);
+    let mut store = open_store(tag);
+    let root = store
+        .ensure_root(adapter.import_repo(repo.to_str().unwrap()).unwrap(), "main")
+        .unwrap();
+    let g0 = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    store.record_git_sha(&g0, &root).unwrap();
+    store.cas_ref("origin-master", None, root.clone()).unwrap();
+    store
+        .record_git_ref_cursor("origin-master", &g0, &root)
+        .unwrap();
+    agent_commit(&mut store, &adapter, "calculateTax", AGENT_OLD, AGENT_NEW);
+    (repo, origin, store, adapter, g0)
+}
+
+fn master_target() -> sace_git::pr::GitTarget {
+    sace_git::pr::GitTarget {
+        remote: "upstream".into(),
+        branch: "master".into(),
+        tracking_ref: "origin-master".into(),
+    }
+}
+
+#[test]
+fn export_pr_targets_the_configured_base_branch_instead_of_main() {
+    let (repo, origin, mut store, adapter, g0) = init_master_repo("export_pr_master");
+    let request = sace_git::pr::ExportPrRequest {
+        push: true,
+        branch_prefix: Some("agents/tax".into()),
+        ..Default::default()
+    };
+    let report =
+        sace_git::pr::export_pr(&mut store, &adapter, &repo, &request, &master_target()).unwrap();
+
+    assert_eq!(report.base_git_sha, g0, "the base is origin/master");
+    assert!(report.pushed);
+    let [slice] = report.slices.as_slice() else {
+        panic!("expected one PR slice: {:?}", report.slices);
+    };
+    assert_eq!(slice.base_branch, "master");
+    assert_eq!(
+        git(&origin, &["rev-parse", "agents/tax^"]).trim(),
+        g0,
+        "the PR branch is cut from master"
+    );
+    let exported = git(&origin, &["show", "agents/tax:src/billing/tax.ts"]);
+    assert!(exported.contains(AGENT_NEW), "{exported}");
+    let (cursor_sha, _) = store
+        .get_git_ref_cursor("origin-master")
+        .unwrap()
+        .expect("the configured tracking ref keeps its cursor");
+    assert_eq!(cursor_sha, g0);
+    assert!(
+        store.get_git_ref_cursor("origin-main").unwrap().is_none(),
+        "the built-in tracking ref is never touched"
+    );
+}
+
+#[test]
+fn export_pr_refuses_a_configured_branch_that_is_not_a_plain_ref_name() {
+    let (repo, _origin, mut store, adapter, _) = init_master_repo("export_pr_bad_branch");
+    let request = sace_git::pr::ExportPrRequest {
+        dry_run: true,
+        ..Default::default()
+    };
+    // A refspec separator, and a name of plain characters only `check-ref-format` rejects.
+    for branch in ["master:refs/heads/main", "a..b"] {
+        let target = sace_git::pr::GitTarget {
+            branch: branch.into(),
+            ..master_target()
+        };
+        let error = sace_git::pr::export_pr(&mut store, &adapter, &repo, &request, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid branch"), "{branch}: {error}");
+    }
+}
