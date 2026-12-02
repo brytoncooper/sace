@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+mod deps;
 mod git;
+mod new_project;
 pub use git::{GitPullParams, GitPullRequest, GitStatus, GitStatusQuery};
 
 async fn healthz() -> Json<Value> {
@@ -268,6 +270,22 @@ pub trait RestBackend: Clone + Send + Sync + 'static {
         _agent_id: &str,
     ) -> Result<ImportSummary, RestError> {
         Err(import_unsupported())
+    }
+
+    /// Scaffold `request` as a new project and import it as a fresh repo (`POST /v1/repos/new`,
+    /// #160); RBAC, the request and id uniqueness were already checked. Fail closed: a failed
+    /// import registers nothing and removes the project directory. Synchronous; the REST layer
+    /// runs it on the blocking pool. Default: unsupported (`501`).
+    fn create_project(
+        &self,
+        _request: &crate::project_new::NewProjectRequest,
+        _agent_id: &str,
+    ) -> Result<crate::project_new::NewProjectSummary, RestError> {
+        Err(RestError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "project creation is not supported by this backend",
+        ))
     }
 
     /// Run one read-only SACE MCP tool (`head`, `search_symbols`, ...) against `repo_id`.
@@ -1440,6 +1458,7 @@ pub fn router<B: RestBackend>() -> Router<B> {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz::<B>))
         .route("/v1/repos", get(list_repos::<B>).post(register_repo::<B>))
+        .route("/v1/repos/new", post(new_project::create_new_project::<B>))
         .route("/v1/repos/{repo}/head", get(head::<B>))
         .route("/v1/repos/{repo}/import-status", get(import_status::<B>))
         .route("/v1/repos/{repo}/search", get(search::<B>))
@@ -1480,6 +1499,7 @@ pub fn router<B: RestBackend>() -> Router<B> {
         .route("/v1/repos/{repo}/git/status", get(git::git_status::<B>))
         .route("/v1/repos/{repo}/git/pull", post(git::git_pull::<B>))
         .route("/v1/repos/{repo}/git/pr", post(git::git_pr::<B>))
+        .route("/v1/repos/{repo}/deps", post(deps::manage_deps::<B>))
         .route("/v1/admin/reload", post(admin_reload::<B>))
 }
 
@@ -1579,6 +1599,14 @@ impl RestBackend for AppState {
         .map_err(|e| registry_error(&e))
     }
 
+    fn create_project(
+        &self,
+        request: &crate::project_new::NewProjectRequest,
+        agent_id: &str,
+    ) -> Result<crate::project_new::NewProjectSummary, RestError> {
+        new_project::create_project_on_state(self, request, agent_id)
+    }
+
     fn call_tool(
         &self,
         repo_id: &str,
@@ -1594,6 +1622,10 @@ impl RestBackend for AppState {
             ));
         }
         let handle = repo_handle(self, repo_id)?;
+        if tool == deps::INSTALL_PACKAGES_TOOL {
+            // Writes: its commit runs on the runtime's ONE writer connection, not this read one.
+            return deps::install_packages_on_runtime(self, &handle, claims, params);
+        }
         if sace_mcp::branches::BRANCH_TOOLS.contains(&tool) {
             return branch_tool_on_runtime(&handle, claims, tool, params);
         }

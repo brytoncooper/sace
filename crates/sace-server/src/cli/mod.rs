@@ -2,6 +2,8 @@ use std::process::ExitCode;
 mod detection;
 use std::path::PathBuf;
 mod daemon;
+mod deps_cmd;
+mod new_cmd;
 use std::path::Path;
 mod options;
 mod up;
@@ -29,7 +31,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         }
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "mcp" | "service" => {}
+        | "join" | "mcp" | "service" | "new" | "deps" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -64,6 +66,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 const USAGE: &str = "\
 sace <command> [options]\n\n\
   up [path-or-url]  Start the daemon and register a Git checkout or remote\n\
+  new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
+                  [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
+  deps add|remove <pkg>... | deps sync [--dev] [--manager <pm>] [--repo <id>] [--branch <ref>]\n\
+                  [--url <url>] [--token <tok>] [--json]  Manage dependencies as SACE commits\n\
   share [--repo <id>]  Print an invitation for another computer\n\
   join <invite>   Connect this project to a shared repository\n\
   connect [client] Refresh the registered project's MCP config\n\
@@ -110,6 +116,8 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
                 options.positional.first().copied(),
             )?;
         }
+        "new" => new_cmd::run(&home, args).await?,
+        "deps" => deps_cmd::run(&home, args).await?,
         "pr" => pr(&home, args).await?,
         "diff" => diff(&home, args).await?,
         "stats" => stats(&home, args)?,
