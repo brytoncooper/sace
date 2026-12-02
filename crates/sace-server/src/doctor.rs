@@ -837,7 +837,7 @@ fn run_tests_check(
     );
     match reply.and_then(|r| tool_outcome(&r)) {
         Err(e) => Check::fail("run_tests", format!("`{shown}` could not run: {e}")).hint(
-            "check the run_tests sandbox (test slots, disk space) in the server log; a cold              sandbox on a large repo can need a longer --run-tests-timeout-ms",
+            "check the run_tests sandbox (test slots, disk space) in the server log; a cold sandbox on a large repo can need a longer --run-tests-timeout-ms",
         ),
         Ok(result) => {
             let passed = result
@@ -987,22 +987,7 @@ impl ProxyChild {
         params: &Value,
     ) -> Result<Value, String> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        loop {
-            let line = self
-                .lines
-                .recv_timeout(timeout)
-                .map_err(|_| format!("no reply to `{method}` within {timeout:?}"))?;
-            let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            // A refusal the server could not tie to a request (401 / 403 / 404) carries
-            // `"id": null`: it answers this call too.
-            let unattributed_error =
-                reply.get("id").is_none_or(Value::is_null) && reply.get("error").is_some();
-            if reply.get("id") == Some(&json!(id)) || unattributed_error {
-                return Ok(reply);
-            }
-        }
+        recv_reply_within(&self.lines, timeout, id, method)
     }
 
     /// The proxy's stderr after it was stopped, as a `: ...` suffix (empty when silent).
@@ -1025,6 +1010,31 @@ impl Drop for ProxyChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Read lines from the proxy until the JSON-RPC reply for `id` (or an unattributed error)
+/// arrives, waiting up to `timeout` for each line.
+fn recv_reply_within(
+    lines: &mpsc::Receiver<String>,
+    timeout: Duration,
+    id: u64,
+    method: &str,
+) -> Result<Value, String> {
+    loop {
+        let line = lines
+            .recv_timeout(timeout)
+            .map_err(|_| format!("no reply to `{method}` within {timeout:?}"))?;
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // A refusal the server could not tie to a request (401 / 403 / 404) carries
+        // `"id": null`: it answers this call too.
+        let unattributed_error =
+            reply.get("id").is_none_or(Value::is_null) && reply.get("error").is_some();
+        if reply.get("id") == Some(&json!(id)) || unattributed_error {
+            return Ok(reply);
+        }
     }
 }
 
@@ -1230,5 +1240,36 @@ mod tests {
         cmd.args(args);
         let err = run_with_timeout(cmd, Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn recv_reply_within_skips_notifications_and_times_out_when_silent() {
+        // Non-JSON lines and notifications before the matching reply are skipped.
+        let (tx, rx) = mpsc::channel();
+        tx.send("not json".to_string()).unwrap();
+        tx.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress" }).to_string())
+            .unwrap();
+        tx.send(json!({ "jsonrpc": "2.0", "id": 4, "result": { "ok": true } }).to_string())
+            .unwrap();
+        let reply = recv_reply_within(&rx, Duration::from_secs(5), 4, "tools/call").unwrap();
+        assert_eq!(reply["id"], json!(4));
+
+        // An unattributed JSON-RPC error (`id: null`) answers the call immediately.
+        let (tx, rx) = mpsc::channel();
+        tx.send(
+            json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32000, "message": "401" } })
+                .to_string(),
+        )
+        .unwrap();
+        let reply = recv_reply_within(&rx, Duration::from_secs(5), 4, "tools/call").unwrap();
+        assert!(reply.get("error").is_some());
+
+        // Silence past `timeout` fails with the configured deadline in the message.
+        let (_tx, rx) = mpsc::channel::<String>();
+        let err = recv_reply_within(&rx, Duration::from_millis(50), 4, "tools/call").unwrap_err();
+        assert!(
+            err.contains("no reply to `tools/call` within 50ms"),
+            "{err}"
+        );
     }
 }
