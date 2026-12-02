@@ -51,6 +51,24 @@ pub fn routes() -> Router<AppState> {
             post(upload::upload_repo)
                 .layer(axum::extract::DefaultBodyLimit::max(140 * 1024 * 1024)),
         )
+        .route("/v1/repos/uploads", post(upload_stream::create_upload))
+        .route(
+            "/v1/repos/uploads/{upload_id}/files",
+            axum::routing::put(upload_stream::put_file_chunk).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::blob_store::MAX_STREAM_CHUNK_BYTES + 64 * 1024,
+                ),
+            ),
+        )
+        .route(
+            "/v1/repos/uploads/{upload_id}/complete",
+            post(upload_stream::complete_upload),
+        )
+        .route(
+            "/v1/repos/uploads/{upload_id}",
+            axum::routing::delete(upload_stream::abort_upload),
+        )
+        .route("/v1/blobs/status", get(upload_stream::blob_status))
         .route(
             "/v1/repos/{repo}/git/resolve",
             post(resolve::resolve_git_conflicts),
@@ -644,7 +662,8 @@ fn ensure_tx_owner(claims: &AgentClaims, tx: &DurableTxMeta) -> Result<(), RestE
     }
 }
 
-/// `[A-Za-z0-9._-]{1,128}`, not starting with `.` (safe as a directory name).
+/// `[A-Za-z0-9._-]{1,128}`, not starting with `.` (safe as a directory name), and not one of the
+/// reserved upload route names `upload` / `uploads`.
 fn validate_repo_id(repo_id: &str) -> Result<(), RestError> {
     let well_formed = !repo_id.is_empty()
         && repo_id.len() <= MAX_REPO_ID_LEN
@@ -652,13 +671,19 @@ fn validate_repo_id(repo_id: &str) -> Result<(), RestError> {
         && repo_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if well_formed {
-        Ok(())
-    } else {
-        Err(RestError::bad_request(
+    if !well_formed {
+        return Err(RestError::bad_request(
             "repo_id must match [A-Za-z0-9._-]{1,128} and not start with `.`",
-        ))
+        ));
     }
+    // `/v1/repos/upload` and `/v1/repos/uploads/...` are static routes that would shadow a repo's
+    // own `/v1/repos/{repo}/...` routes.
+    if matches!(repo_id, "upload" | "uploads") {
+        return Err(RestError::bad_request(format!(
+            "repo_id `{repo_id}` is reserved for the upload API"
+        )));
+    }
+    Ok(())
 }
 
 /// `limit` defaulted, rejected when zero, clamped to `max`.
@@ -4284,3 +4309,5 @@ mod import_route_tests {
         assert!(state.imports.status("nope").is_none());
     }
 }
+
+mod upload_stream;

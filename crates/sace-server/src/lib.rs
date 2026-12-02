@@ -68,6 +68,9 @@ pub struct ServerConfig {
     pub group_commit_max_batch: usize,
     /// See [`registry::RegistryConfig::remote_workers`] (`serve --remote-workers`).
     pub remote_workers: Option<Arc<remote_worker::RemoteWorkerPool>>,
+    /// Content-addressed blob store for large / binary uploads (`serve --blob-store`, #177).
+    /// `None` = zero-daemon local disk under `{data_dir}/blobs`.
+    pub blob_store: Option<blob_store::BlobStoreConfig>,
 }
 
 impl Default for ServerConfig {
@@ -87,6 +90,7 @@ impl Default for ServerConfig {
             group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
             group_commit_max_batch: group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
             remote_workers: None,
+            blob_store: None,
         }
     }
 }
@@ -159,19 +163,34 @@ pub struct AppState {
     /// [`AppState::with_session_key_dir`] loaded the persisted `{data_dir}/session.key`, which is
     /// what lets MCP sessions survive a server restart.
     pub session_signer: session_token::SessionSigner,
+    /// Content-addressed blob store backing large / binary uploads (#177). [`AppState::new`]
+    /// builds it from [`ServerConfig::blob_store`]; `serve` replaces it with a store it has
+    /// already checked via [`AppState::with_blob_store`].
+    pub blobs: Arc<blob_store::AnyBlobStore>,
 }
 
 impl AppState {
     /// Wire the shared state: the event hub and clock are taken FROM the registry, so the HTTP
     /// layers and every [`registry::RepoHandle`] can never publish into divergent hubs. MCP
     /// session ids are signed with an ephemeral key until [`Self::with_session_key_dir`].
+    ///
+    /// Infallible: the blob store comes from [`ServerConfig::blob_store`], falling back to local
+    /// disk under `{data_dir}/blobs` when it is unset or cannot be built. Callers that must fail
+    /// fast on a bad blob store (like `serve`) build and check it themselves and pass it to
+    /// [`Self::with_blob_store`].
     pub fn new(
         config: ServerConfig,
         auth: Arc<auth::TokenStore>,
         registry: Arc<registry::RepoRegistry>,
         metrics: Arc<metrics::ServerMetrics>,
     ) -> Self {
+        let blobs = config
+            .blob_store
+            .as_ref()
+            .and_then(|cfg| blob_store::AnyBlobStore::from_config(cfg).ok())
+            .unwrap_or_else(|| blob_store::AnyBlobStore::default_local(&config.data_dir));
         Self {
+            blobs: Arc::new(blobs),
             telemetry: telemetry::TelemetryLogger::from_env(&config.data_dir).map(Arc::new),
             config: Arc::new(config),
             events: Arc::clone(registry.event_hub()),
@@ -196,6 +215,13 @@ impl AppState {
     ) -> Result<Self, session_token::SessionKeyError> {
         self.session_signer = session_token::SessionSigner::load_or_create(dir)?;
         Ok(self)
+    }
+
+    /// Replace the blob store (e.g. one `serve` already checked with `ensure_ready`).
+    #[must_use]
+    pub fn with_blob_store(mut self, blobs: Arc<blob_store::AnyBlobStore>) -> Self {
+        self.blobs = blobs;
+        self
     }
 
     /// Admin reload: force re-read `tokens.json` (when the token store is file-backed) and
@@ -244,6 +270,7 @@ impl std::fmt::Debug for AppState {
             .field("registry", &self.registry)
             .field("metrics", &self.metrics)
             .field("events", &self.events)
+            .field("blob_store_kind", &self.blobs.kind())
             .finish_non_exhaustive()
     }
 }
@@ -401,8 +428,12 @@ fn tracked_client_repo<'a>(method: &http::Method, path: &'a str) -> Option<&'a s
     }
     let rest = path.strip_prefix("/v1/repos/")?;
     let (repo_id, tail) = rest.split_once('/')?;
-    (!repo_id.is_empty() && !tail.is_empty() && registry::validate_repo_id(repo_id).is_ok())
-        .then_some(repo_id)
+    // `/v1/repos/uploads/...` is the streaming upload API, not a repo.
+    (!repo_id.is_empty()
+        && repo_id != "uploads"
+        && !tail.is_empty()
+        && registry::validate_repo_id(repo_id).is_ok())
+    .then_some(repo_id)
 }
 
 pub mod hammer;
@@ -412,3 +443,6 @@ pub mod auto_sync;
 
 pub mod cli;
 mod tls_pin;
+
+/// Content-addressed blob store for large / binary uploads (#177): local disk or S3.
+pub mod blob_store;

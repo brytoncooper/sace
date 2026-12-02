@@ -344,7 +344,8 @@ pub(crate) const HTML_BODY: &str = r#"
         <button id="folder-pick-btn" class="btn" type="button">Choose folder</button>
       </div>
       <p id="folder-summary" role="status"></p>
-      <p id="folder-limits">Skips .git, node_modules, target, binaries and files over 2 MiB. Browser uploads are capped at 100 MiB / 10,000 files; use the Git URL tab or the sace CLI for larger repositories.</p>
+      <p id="folder-limits">Skips only regenerable folders (.git, node_modules, target, .venv, dist, build). Streams all source files, large lockfiles, and binary assets in raw 5 MiB chunks to the server blob store (local or S3).</p>
+      <label class="checkbox-row"><input id="folder-sync-deps" type="checkbox" checked><span>Sync dependencies after import (runs package manager so agents can search installed libraries)</span></label>
       <details class="server-path-details">
         <summary>Use a path on the server</summary>
         <label for="add-root">Repository path</label>
@@ -415,6 +416,15 @@ mod tests {
             "commit-drawer",
             "folder-dropzone",
             "folder-limits",
+            "folder-input",
+            "folder-pick-btn",
+            "folder-summary",
+            "folder-sync-deps",
+            "add-dialog",
+            "add-form",
+            "add-submit",
+            "add-status",
+            "add-id",
             "resolve-dialog",
             "branches-drawer",
             "minimap-track",
@@ -448,14 +458,18 @@ mod tests {
     }
 
     #[test]
-    fn folder_upload_help_matches_chunked_limits() {
-        assert!(!HTML_BODY.contains("5 MiB"));
+    fn folder_upload_help_matches_streaming_upload() {
         for copy in [
-            "Skips .git, node_modules, target, binaries and files over 2 MiB.",
-            "100 MiB / 10,000 files",
-            "Git URL tab or the sace CLI",
+            "Skips only regenerable folders (.git, node_modules, target, .venv, dist, build).",
+            "large lockfiles, and binary assets in raw 5 MiB chunks",
+            "server blob store (local or S3)",
+            r#"<input id="folder-sync-deps" type="checkbox" checked>"#,
+            "Sync dependencies after import",
         ] {
             assert!(HTML_BODY.contains(copy), "missing upload help {copy}");
+        }
+        for stale in ["files over 2 MiB", "100 MiB / 10,000 files"] {
+            assert!(!HTML_BODY.contains(stale), "stale upload limit {stale}");
         }
     }
 }

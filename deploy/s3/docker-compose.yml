@@ -1,0 +1,40 @@
+# SACE BlobStore: local / self-hosted S3 backend (Issue #177).
+#
+# RustFS (https://github.com/rustfs/rustfs) is an actively maintained, Apache-2.0,
+# multi-arch (linux/amd64 + linux/arm64) S3-compatible object store. It is the turnkey
+# backend for `sace-server serve --blob-store s3`. MinIO is intentionally NOT used: its
+# open-source Docker images are no longer published.
+#
+#   docker compose -f deploy/s3/docker-compose.yml up -d
+#
+# Both ports bind to 127.0.0.1 only. Set SACE_S3_ACCESS_KEY / SACE_S3_SECRET_KEY to
+# strong values before exposing this anywhere beyond loopback (see deploy/s3/README.md).
+name: sace-s3
+
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    # The image entrypoint rewrites a bare path argument to `/usr/bin/rustfs /data`.
+    command: /data
+    ports:
+      - "127.0.0.1:${SACE_S3_PORT:-9100}:9000" # S3 API
+      - "127.0.0.1:${SACE_S3_CONSOLE_PORT:-9101}:9001" # web console
+    environment:
+      - "RUSTFS_ACCESS_KEY=${SACE_S3_ACCESS_KEY:-saceadmin}"
+      - "RUSTFS_SECRET_KEY=${SACE_S3_SECRET_KEY:-change-me-in-production}"
+      - "RUSTFS_CONSOLE_ENABLE=true"
+      - "RUSTFS_CORS_ALLOWED_ORIGINS=${SACE_S3_CORS_ORIGINS:-http://127.0.0.1:8443,http://localhost:8443}"
+      - "RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS=${SACE_S3_CORS_ORIGINS:-http://127.0.0.1:8443,http://localhost:8443}"
+    volumes:
+      # The container runs as uid/gid 10001; a named volume needs no host chown.
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  rustfs-data:
