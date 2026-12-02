@@ -344,9 +344,11 @@ pub(super) fn pull_on_runtime(
             "repo `{repo_id}` has no registered repo_root to pull Git into"
         ))
     })?;
-    if params.fetch {
-        git_fetch(&repo_root, &params.remote)?;
-    }
+    let fetch = if params.fetch {
+        git_fetch(&repo_root, &params.remote)
+    } else {
+        Ok(())
+    };
     let opts = sace_git::PullOptions {
         remote: &params.remote,
         remote_branch: &params.branch,
@@ -358,10 +360,17 @@ pub(super) fn pull_on_runtime(
         max_cas_retries: PULL_MAX_CAS_RETRIES,
     };
     let adapter = Arc::clone(handle.adapter());
-    let mut report = handle
-        .mcp()
-        .with_writer_store(|store| pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts))
-        .map_err(|e| git_bridge_error(&e))?;
+    let pull = fetch.and_then(|()| {
+        handle
+            .mcp()
+            .with_writer_store(|store| {
+                pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts)
+            })
+            .map_err(|e| git_bridge_error(&e))
+    });
+    let now_ms = sace_engine::Clock::now_ms(&sace_mcp::SystemClock);
+    state.status.record_git_pull(repo_id, now_ms);
+    let mut report = pull?;
     report.fetched = params.fetch;
     if params.target_ref == "main" && params.tracking_ref == crate::registry::TRACKING_REF {
         state.status.record_git_conflicts(

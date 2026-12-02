@@ -66,11 +66,9 @@ impl ServerMetrics {
         gauge.store(value, Ordering::Relaxed);
     }
 
-    /// Re-sample this process's RSS and CPU time, unless the previous sample is less than
-    /// [`PROCESS_SAMPLE_MIN_INTERVAL_MS`] old. Blocking (it may spawn `ps`), so async
-    /// callers run it on a blocking thread. Only `GET /metrics` calls it, so request paths
-    /// never pay for it. A failed sample keeps the last good values (`0` before the first),
-    /// which also keeps the CPU counter monotonic. Returns whether a sample was recorded.
+    /// Refresh process-tree RSS and CPU at most once per sampling interval.
+    /// Status and Prometheus scrapes run this on a blocking thread. A failed
+    /// sample retains the last values. Returns whether a sample was recorded.
     pub fn refresh_process_sample(&self, now_ms: u64) -> bool {
         let stamp = now_ms.saturating_add(1);
         let last = self.process_sampled_at_ms.load(Ordering::Relaxed);
@@ -446,35 +444,111 @@ pub struct ProcessSample {
     pub cpu_micros: u64,
 }
 
-/// Sample this process with no `unsafe` FFI: Linux `/proc/self/status` + `/proc/self/stat`,
-/// else `ps -o rss=,cputime= -p <pid>` (macOS, BSDs). `None` when neither source works.
+/// Sample server and descendant CPU and RSS without unsafe FFI.
 pub fn sample_process() -> Option<ProcessSample> {
     sample_from_procfs().or_else(sample_from_ps)
 }
 
 fn sample_from_procfs() -> Option<ProcessSample> {
+    let root = std::process::id();
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    Some(ProcessSample {
+    // Some Linux kernels omit task children. Fall back to ps in that case.
+    std::fs::metadata(format!("/proc/self/task/{root}/children")).ok()?;
+    let mut sample = ProcessSample {
         rss_bytes: parse_proc_status_rss_bytes(&status)?,
         cpu_micros: parse_proc_stat_cpu_micros(&stat)?,
-    })
+    };
+    let mut seen = std::collections::BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        // A child may be forked by any thread in the process.
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for child in children.split_whitespace().filter_map(|id| id.parse().ok()) {
+                if !seen.insert(child) {
+                    continue;
+                }
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) else {
+                    continue;
+                };
+                if let Some(cpu) = parse_proc_stat_cpu_micros(&stat) {
+                    sample.cpu_micros = sample.cpu_micros.saturating_add(cpu);
+                }
+                if let Some(rss) = std::fs::read_to_string(format!("/proc/{child}/status"))
+                    .ok()
+                    .and_then(|status| parse_proc_status_rss_bytes(&status))
+                {
+                    sample.rss_bytes = sample.rss_bytes.saturating_add(rss);
+                }
+                pending.push(child);
+            }
+        }
+    }
+    Some(sample)
 }
 
 fn sample_from_ps() -> Option<ProcessSample> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "rss=,cputime=", "-p"])
-        .arg(std::process::id().to_string())
-        // The decimal separator of `cputime` is locale dependent.
+    let mut command = std::process::Command::new("ps");
+    command.arg("-A");
+    if cfg!(target_os = "linux") {
+        command.arg("--cumulative");
+    } else if !cfg!(target_os = "macos") {
+        command.arg("-S");
+    }
+    // macOS ps can report live descendants, but its CPU column omits reaped children.
+    let child = command
+        .args(["-o", "pid=,ppid=,rss=,cputime="])
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let sampler_pid = child.id();
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
-    parse_ps_rss_cputime(&String::from_utf8_lossy(&output.stdout))
+    let root = std::process::id();
+    let mut root_sample = None;
+    let mut children: BTreeMap<u32, Vec<(u32, ProcessSample)>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.trim_start().splitn(2, char::is_whitespace);
+        let Some(pid) = parts.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == sampler_pid {
+            continue;
+        }
+        let mut rest = parts.next()?.trim_start().splitn(2, char::is_whitespace);
+        let Some(parent) = rest.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(sample) = rest.next().and_then(parse_ps_rss_cputime) else {
+            continue;
+        };
+        if pid == root {
+            root_sample = Some(sample);
+        } else {
+            children.entry(parent).or_default().push((pid, sample));
+        }
+    }
+    let mut sample = root_sample?;
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        for (child, usage) in children.remove(&pid).into_iter().flatten() {
+            sample.rss_bytes = sample.rss_bytes.saturating_add(usage.rss_bytes);
+            sample.cpu_micros = sample.cpu_micros.saturating_add(usage.cpu_micros);
+            pending.push(child);
+        }
+    }
+    Some(sample)
 }
 
 /// `VmRSS:  1234 kB` from `/proc/self/status`, in bytes. Read instead of `statm` resident
@@ -489,17 +563,15 @@ fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
     }
 }
 
-/// `utime + stime` (fields 14 and 15) of `/proc/self/stat`, in microseconds. Fields are
-/// counted after the LAST `)`, because the `comm` field can contain spaces and parentheses.
+/// CPU ticks for the process and its waited-for children (fields 14 through 17).
+/// Count fields after the last `)` because `comm` may contain parentheses.
 fn parse_proc_stat_cpu_micros(stat: &str) -> Option<u64> {
     let (_, after_comm) = stat.rsplit_once(')')?;
-    // Field 3 (`state`) is the first one after `comm`, so field 14 is 11 further on.
     let mut fields = after_comm.split_whitespace().skip(11);
-    let utime: u64 = fields.next()?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    utime
-        .checked_add(stime)?
-        .checked_mul(1_000_000 / PROC_STAT_TICKS_PER_SEC)
+    let ticks = (0..4).try_fold(0_u64, |total, _| {
+        total.checked_add(fields.next()?.parse().ok()?)
+    })?;
+    ticks.checked_mul(1_000_000 / PROC_STAT_TICKS_PER_SEC)
 }
 
 /// Parse `ps -o rss=,cputime=` output such as `"  13856   0:00.08"`: RSS in KiB, then
@@ -797,9 +869,9 @@ mod tests {
         let status = "Name:\tsace-server\nVmPeak:\t  99999 kB\nVmRSS:\t   20480 kB\nThreads:\t9\n";
         assert_eq!(parse_proc_status_rss_bytes(status), Some(20_480 * 1024));
         assert_eq!(parse_proc_status_rss_bytes("Name:\tx\n"), None);
-        // `comm` may hold spaces and parens; fields 14/15 are counted after the last `)`.
-        let stat = "4242 (sace (srv) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 9 0";
-        assert_eq!(parse_proc_stat_cpu_micros(stat), Some(3_000_000));
+        // Include the CPU time of children that have already exited and been waited for.
+        let stat = "4242 (sace (srv) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 75 25 20 0 9 0";
+        assert_eq!(parse_proc_stat_cpu_micros(stat), Some(4_000_000));
         assert_eq!(parse_proc_stat_cpu_micros("4242 (x) S 1 2"), None);
     }
 

@@ -104,7 +104,7 @@ fn append_event(path: &Path, event: &MetricEvent, rotate_bytes: u64) -> io::Resu
     file.write_all(&line)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct MetricEvent {
     pub ts_ms: u64,
     pub repo: String,

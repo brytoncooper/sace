@@ -85,6 +85,8 @@ pub(crate) fn create_project_on_state(
                 repo_id: request.name.clone(),
                 db_path: None,
                 repo_root: Some(root.clone()),
+                git_url: None,
+                git_token: None,
                 auto_sync_secs: None,
                 adapters: Vec::new(),
                 default_text_fallback: None,

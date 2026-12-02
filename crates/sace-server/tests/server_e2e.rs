@@ -4709,11 +4709,24 @@ async fn status_dashboard_is_embedded_and_reports_registered_repos() {
             page.headers
                 .contains_key(http::header::CONTENT_SECURITY_POLICY)
         );
-        assert!(page.text().contains("SACE status"));
+        assert!(
+            page.text()
+                .contains("<title>SACE — Activity &amp; Server</title>")
+        );
         assert!(page.text().contains("/v1/status"));
+        assert!(page.text().contains("/favicon.svg"));
+        assert!(page.text().contains("--sace-bg-canvas"));
         assert!(page.text().contains("sessionStorage"));
         assert!(!page.text().contains("<script src="));
     }
+
+    let favicon = server.client.get("/favicon.svg", None).await;
+    assert_eq!(favicon.status, StatusCode::OK);
+    assert_eq!(
+        favicon.headers[http::header::CONTENT_TYPE],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert!(favicon.text().trim_start().starts_with("<svg"));
 
     let status = server.client.get("/v1/status", None).await;
     assert_eq!(status.status, StatusCode::OK);
@@ -4744,6 +4757,25 @@ async fn status_dashboard_is_embedded_and_reports_registered_repos() {
     );
     assert!(repo["last_commit"]["commit_id"].is_string());
     assert!(repo["git_sync"]["state"].is_string());
+    assert!(body["telemetry"]["calls"].is_u64());
+    assert!(body["telemetry"]["estimated_tokens"].is_u64());
+    assert!(body["telemetry"]["p50_ms"].is_u64());
+    assert!(body["telemetry"]["p95_ms"].is_u64());
+    assert!(body["telemetry"]["tools"].is_array());
+    let branches = repo["branches"].as_array().unwrap();
+    assert!(
+        branches
+            .iter()
+            .any(|branch| branch["name"] == "main" && branch["is_default"] == true)
+    );
+    let recent = repo["recent_commits"].as_array().unwrap();
+    assert!(!recent.is_empty());
+    assert!(recent[0]["commit_id"].is_string());
+    assert!(recent[0]["parents"].is_array());
+    assert!(recent[0]["changed_symbols"].is_u64());
+    assert!(recent[0]["is_merge"].is_boolean());
+    assert!(repo["merges_count"].is_u64());
+    assert!(repo["active_agents"].is_array());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4844,6 +4876,20 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
     assert_eq!(status["repos"][0]["repo_id"], "allowed");
     assert_eq!(status["repos"][0]["active_leases"], 1);
     assert!(
+        status["repos"][0]["lease_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent == "allowed-writer")
+    );
+    assert!(
+        status["repos"][0]["active_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent == "allowed-writer")
+    );
+    assert!(
         status["repos"][0]["adapters"]
             .as_array()
             .unwrap()
@@ -4861,6 +4907,43 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
     assert_eq!(status["repos"].as_array().unwrap().len(), 2);
     assert_eq!(status["transactions"]["leases"], 2);
     assert_eq!(status["compiler"]["active_workers"], 0);
+
+    let first = McpClient::connect(&client, "allowed", &allowed_writer)
+        .await
+        .unwrap();
+    let second = McpClient::connect(&client, "allowed", &allowed_writer)
+        .await
+        .unwrap();
+    let first_tx = first.ok("begin_tx", json!({ "agent_id": "sol-01" })).await;
+    let second_tx = second.ok("begin_tx", json!({ "agent_id": "sol-02" })).await;
+    assert_eq!(first_tx["agent_id"], "allowed-writer");
+    assert_eq!(second_tx["agent_id"], "allowed-writer");
+
+    let (denied, _) = second
+        .call_raw("abort", &json!({ "tx_id": first_tx["tx_id"] }), None)
+        .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+
+    let status = client.get("/v1/status", Some(&reader)).await.json();
+    let repo = &status["repos"][0];
+    assert_eq!(repo["active_leases"], 3);
+    for field in ["active_agents", "lease_agents"] {
+        let labels = repo[field].as_array().unwrap();
+        assert!(labels.iter().any(|agent| agent == "allowed-writer/sol-01"));
+        assert!(labels.iter().any(|agent| agent == "allowed-writer/sol-02"));
+    }
+
+    first
+        .ok("abort", json!({ "tx_id": first_tx["tx_id"] }))
+        .await;
+    second
+        .ok("abort", json!({ "tx_id": second_tx["tx_id"] }))
+        .await;
+    let status = client.get("/v1/status", Some(&reader)).await.json();
+    assert_eq!(
+        status["repos"][0]["lease_agents"],
+        json!(["allowed-writer"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4965,4 +5048,291 @@ async fn committed_diff_over_https_matches_read_role_mcp() {
         client.get(&path, Some(&outside_token)).await.status,
         StatusCode::FORBIDDEN
     );
+}
+
+/// Poll `GET /v1/repos/{repo}/import-status` until the import leaves `running`.
+async fn wait_for_import(server: &TestServer, token: &str, repo_id: &str) -> Value {
+    let path = format!("/v1/repos/{repo_id}/import-status");
+    for _ in 0..900 {
+        let status = server.client.get(&path, Some(token)).await;
+        if status.status == StatusCode::OK {
+            let import = status.json()["import"].clone();
+            if import["state"] != json!("running") {
+                return import;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("import of {repo_id} never finished");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn post_repos_clones_a_git_url_into_a_managed_checkout_and_rejects_hostile_urls() {
+    let server = boot_server("git-url", &[]).await;
+    let admin = server.token("ops", auth::Role::Admin, &["*"]);
+    let src = server.dir.join("upstream");
+    write_fixture_repo(&src);
+    run_git(&src, &["init", "-q"]);
+    run_git(&src, &["add", "."]);
+    run_git(&src, &["commit", "-q", "-m", "init"]);
+    let bare = server.dir.join("upstream.git");
+    run_git(
+        &server.dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let url = format!("file://{}", bare.display());
+    let checkouts = server.dir.join("data").join("checkouts");
+
+    for (body, why) in [
+        (
+            json!({ "repo_id": "evil", "git_url": "-uhttps://x/o/r" }),
+            "leading `-` option injection",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "--upload-pack=touch /tmp/pwned" }),
+            "--upload-pack injection",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "https://user:pw@github.com/o/r" }),
+            "credentials embedded in the URL",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "https://github.com/o/r\n" }),
+            "newline",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "https://github.com/o/r\r" }),
+            "carriage return",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "ext::sh -c touch% /tmp/pwned" }),
+            "ext:: remote helper",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": "http://8.8.8.8/o/r" }),
+            "plain http to a public host",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": url, "git_token": "ghp_x" }),
+            "token on a non-https URL",
+        ),
+        (
+            json!({ "repo_id": "evil", "git_url": url, "repo_root": src }),
+            "both git_url and repo_root",
+        ),
+        (
+            json!({ "repo_id": "evil", "repo_root": src, "git_token": "ghp_x", "import": true }),
+            "token without git_url",
+        ),
+        (
+            json!({ "repo_id": "../evil", "git_url": url }),
+            "path traversal in repo_id",
+        ),
+    ] {
+        let resp = post_repo(&server, &admin, &body).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{why}: {}",
+            resp.text()
+        );
+    }
+    assert!(!checkouts.exists(), "rejected requests must not touch disk");
+
+    // A Commit token cannot clone onto the server.
+    let committer = server.token("vm", auth::Role::Commit, &["*"]);
+    let denied = post_repo(
+        &server,
+        &committer,
+        &json!({ "repo_id": "cloned", "git_url": url }),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+
+    let accepted = post_repo(
+        &server,
+        &admin,
+        &json!({ "repo_id": "cloned", "git_url": url, "async_import": true, "auto_sync_secs": 30 }),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.text());
+    assert_eq!(
+        accepted.json()["status_url"],
+        json!("/v1/repos/cloned/import-status")
+    );
+    let import = wait_for_import(&server, &admin, "cloned").await;
+    assert_eq!(import["state"], json!("succeeded"), "{import}");
+    assert!(import["symbols"].as_u64().unwrap() > 0, "{import}");
+    assert!(
+        import.get("phase").is_none(),
+        "finished imports carry no phase"
+    );
+
+    let checkout = std::fs::canonicalize(checkouts.join("cloned")).unwrap();
+    assert!(checkout.join("app.py").is_file());
+    let config = std::fs::read_to_string(checkout.join(".git").join("config")).unwrap();
+    assert!(
+        config.contains(&url),
+        "origin must point at the git_url: {config}"
+    );
+    let repos = server.client.get("/v1/repos", Some(&admin)).await.json();
+    let cloned = repos["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo_id"] == "cloned")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        cloned["repo_root"],
+        json!(checkout.to_string_lossy()),
+        "{cloned}"
+    );
+
+    // The name is taken now; a second clone is refused and the checkout is left intact.
+    let duplicate = post_repo(
+        &server,
+        &admin,
+        &json!({ "repo_id": "cloned", "git_url": url }),
+    )
+    .await;
+    assert_eq!(
+        duplicate.status,
+        StatusCode::CONFLICT,
+        "{}",
+        duplicate.text()
+    );
+    assert!(checkout.join("app.py").is_file());
+
+    // A failing clone (no such remote) is reported and leaves no checkout behind.
+    let missing = format!("file://{}", server.dir.join("nope.git").display());
+    let failed = post_repo(
+        &server,
+        &admin,
+        &json!({ "repo_id": "ghost", "git_url": missing }),
+    )
+    .await;
+    assert_eq!(failed.status, StatusCode::BAD_GATEWAY, "{}", failed.text());
+    assert!(!checkouts.join("ghost").exists());
+    let status = server
+        .client
+        .get("/v1/repos/ghost/import-status", Some(&admin))
+        .await;
+    assert_eq!(status.json()["import"]["state"], json!("failed"));
+    let _ = std::fs::remove_dir_all(&server.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_reports_recent_clients_with_machine_and_peer_ip() {
+    let server = boot_server("clients", &["observed"]).await;
+    let laptop = server.token("laptop-agent", auth::Role::Commit, &["observed"]);
+    let vm = server.token("vm-agent", auth::Role::Commit, &["observed"]);
+    let reader = server.token("viewer", auth::Role::Read, &["observed"]);
+    let outsider = server.token("outsider", auth::Role::Read, &["elsewhere"]);
+    let init = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {},
+                    "clientInfo": { "name": "t", "version": "0" } },
+    });
+    let accept = ("accept", "application/json, text/event-stream");
+    let declared = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/observed/mcp",
+            Some(&laptop),
+            &[accept, ("x-sace-host", "mac studio<b>!")],
+            Some(&init),
+        )
+        .await;
+    assert!(declared.status.is_success(), "{}", declared.text());
+    let undeclared = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/observed/mcp",
+            Some(&vm),
+            &[accept],
+            Some(&init),
+        )
+        .await;
+    assert!(undeclared.status.is_success(), "{}", undeclared.text());
+    // Reads and bad tokens are not tracked.
+    let _ = server
+        .client
+        .get("/v1/repos/observed/head", Some(&reader))
+        .await;
+    let _ = server
+        .client
+        .request(
+            Method::POST,
+            "/v1/repos/observed/mcp",
+            Some("sace_not-a-real-token"),
+            &[accept, ("x-sace-host", "intruder")],
+            Some(&init),
+        )
+        .await;
+
+    let body = server.client.get("/v1/status", None).await.json();
+    let clients = body["recent_clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 2, "{clients:?}");
+    let by_agent = |agent: &str| {
+        clients
+            .iter()
+            .find(|c| c["agent_id"] == agent)
+            .unwrap_or_else(|| panic!("{agent} missing from {clients:?}"))
+            .clone()
+    };
+    let mac = by_agent("laptop-agent");
+    assert_eq!(mac["host"], json!("macstudiob"), "host header is sanitized");
+    assert_eq!(mac["ip"], json!("localhost"));
+    assert_eq!(mac["repo_id"], json!("observed"));
+    assert_eq!(mac["calls"], json!(1));
+    assert!(mac["last_seen_ms"].as_u64().unwrap() > 0);
+    let plain = by_agent("vm-agent");
+    assert_eq!(plain["host"], Value::Null);
+    assert_eq!(plain["ip"], json!("localhost"));
+
+    // Live commit events carry the committing agent's machine.
+    let writer = server.mcp("observed", &laptop).await;
+    let ids = symbol_ids(&writer, "app.py").await;
+    let ops = json!([{ "op": "write_symbol", "symbol_id": ids["sym_00"], "body": sym_body(0, 7) }]);
+    let committed = writer.ok("apply_edits", json!({ "ops": ops })).await;
+    let commit_id = committed["commit_id"].clone();
+    let stream = server
+        .client
+        .send(
+            Method::GET,
+            "/v1/repos/observed/events?since_seq=0",
+            Some(&reader),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let events = read_sse_events(stream, 1, Duration::from_secs(5)).await;
+    let event = events
+        .iter()
+        .find(|e| e["commit_id"] == commit_id)
+        .unwrap_or_else(|| panic!("commit {commit_id} not streamed: {events:?}"));
+    assert_eq!(event["host"], json!("macstudiob"), "{event}");
+
+    let after = server.client.get("/v1/status", None).await.json();
+    assert_eq!(
+        after["repos"][0]["agent_hosts"]["laptop-agent"],
+        json!("macstudiob"),
+        "{}",
+        after["repos"][0]
+    );
+
+    // Callers are scoped by the viewer's ACL like repos are.
+    let scoped = server.client.get("/v1/status", Some(&outsider)).await;
+    assert_eq!(scoped.status, StatusCode::OK);
+    assert_eq!(scoped.json()["recent_clients"], json!([]));
 }

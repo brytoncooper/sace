@@ -1259,6 +1259,7 @@ impl RepoHandle {
                 "engine_tx_id": tx_id,
                 "base_commit": tx.base_commit,
                 "target_ref": tx.target_ref,
+                "display_sub_agent": call.args.get("display_sub_agent").and_then(Value::as_str),
             }),
         );
         // Bind the id to (agent, session) with its staged state BEFORE acknowledging it.
@@ -2233,6 +2234,16 @@ pub enum ImportState {
     Failed,
 }
 
+/// What a running import is doing right now (`git_url` imports clone first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportPhase {
+    /// `git clone` of the request's `git_url` into the server-managed checkout.
+    Cloning,
+    /// The language adapters parse the checkout into the symbol graph.
+    Importing,
+}
+
 /// Counts and root commit of a successful initial import.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ImportSummary {
@@ -2247,6 +2258,9 @@ pub struct ImportSummary {
 pub struct ImportStatus {
     pub repo_id: String,
     pub state: ImportState,
+    /// Progress of a running `git_url` import ([`ImportPhase`]); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ImportPhase>,
     pub started_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
@@ -2315,6 +2329,7 @@ impl ImportTracker {
             ImportStatus {
                 repo_id: repo_id.to_string(),
                 state: ImportState::Running,
+                phase: None,
                 started_at_ms: self.clock.now_ms(),
                 finished_at_ms: None,
                 summary: None,
@@ -2340,10 +2355,19 @@ impl ImportTracker {
             .is_some_and(|s| s.state == ImportState::Running)
     }
 
+    fn set_phase(&self, repo_id: &str, phase: ImportPhase) {
+        if let Some(status) = self.statuses().get_mut(repo_id)
+            && status.state == ImportState::Running
+        {
+            status.phase = Some(phase);
+        }
+    }
+
     fn finish(&self, repo_id: &str, outcome: Result<ImportSummary, String>) {
         let now = self.clock.now_ms();
         if let Some(status) = self.statuses().get_mut(repo_id) {
             status.finished_at_ms = Some(now);
+            status.phase = None;
             match outcome {
                 Ok(summary) => {
                     status.state = ImportState::Succeeded;
@@ -2373,6 +2397,11 @@ pub struct ImportTicket {
 impl ImportTicket {
     pub fn repo_id(&self) -> &str {
         &self.repo_id
+    }
+
+    /// Report the running import's current [`ImportPhase`].
+    pub fn set_phase(&self, phase: ImportPhase) {
+        self.tracker.set_phase(&self.repo_id, phase);
     }
 
     /// Record the import outcome (`Err` carries the client-facing failure message).

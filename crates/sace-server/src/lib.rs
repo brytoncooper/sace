@@ -2,11 +2,16 @@
 
 pub mod adapter_pin;
 pub mod auth;
+pub(crate) mod branch_stats;
+pub(crate) mod commit_impact;
 pub mod compiler_pool;
 pub mod delta;
 pub mod doctor;
 pub mod events;
+pub(crate) mod folder_upload;
 pub mod git_client;
+pub mod git_clone;
+pub(crate) mod git_resolve;
 pub mod group_commit;
 pub mod hot_swap;
 pub mod in_process;
@@ -22,15 +27,13 @@ pub mod remote_worker;
 pub mod repo_layout;
 pub mod rest;
 pub mod scheduler;
-
 pub mod service;
 pub mod session_token;
-
 mod status_ui;
-
 pub mod telemetry;
 pub mod tls;
 pub mod tx_store;
+pub(crate) mod ui_v3;
 pub mod upgrade;
 
 use axum::Router;
@@ -343,25 +346,68 @@ async fn count_and_rate_limit(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     metrics::ServerMetrics::inc(&layer.app.metrics.requests_total);
-    if let Some(limiter) = &layer.limiter
-        && let Some(raw) = request
+    let tracked_repo = tracked_client_repo(request.method(), request.uri().path());
+    let claims = if layer.limiter.is_some() || tracked_repo.is_some() {
+        request
             .headers()
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-        && let Some(token) = raw.strip_prefix("Bearer ").map(str::trim)
-        && let Ok(claims) = layer.app.auth.verify_bearer(token)
+            .and_then(|raw| raw.strip_prefix("Bearer ").map(str::trim))
+            .and_then(|token| layer.app.auth.verify_bearer(token).ok())
+    } else {
+        None
+    };
+    if let Some(limiter) = &layer.limiter
+        && let Some(claims) = &claims
         && let Err(retry_after) = limiter.check_allow(&claims.agent_id, layer.clock.now_ms())
     {
         metrics::ServerMetrics::inc(&layer.app.metrics.rate_limited_total);
         return metrics::rate_limit_response(retry_after);
     }
+    if let Some(repo_id) = tracked_repo
+        && let Some(claims) = &claims
+        && claims.can_access(repo_id, auth::Role::Read)
+    {
+        let host = request
+            .headers()
+            .get(git_clone::CLIENT_HOST_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(git_clone::sanitize_host);
+        let ip = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| git_clone::peer_label(info.0.ip()));
+        layer.app.status.record_client(
+            &claims.agent_id,
+            repo_id,
+            host,
+            ip,
+            layer.app.clock.now_ms(),
+        );
+    }
     next.run(request).await
 }
+
+/// The repo of an agent's write-side call (`POST` / `PUT` / `PATCH` / `DELETE` under
+/// `/v1/repos/{repo}/...`, e.g. MCP JSON-RPC, transactions, Git pull) whose caller machine the
+/// status dashboard shows. Reads and the dashboard's own polls and streams are not tracked.
+fn tracked_client_repo<'a>(method: &http::Method, path: &'a str) -> Option<&'a str> {
+    if !matches!(
+        *method,
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) {
+        return None;
+    }
+    let rest = path.strip_prefix("/v1/repos/")?;
+    let (repo_id, tail) = rest.split_once('/')?;
+    (!repo_id.is_empty() && !tail.is_empty() && registry::validate_repo_id(repo_id).is_ok())
+        .then_some(repo_id)
+}
+
 pub mod hammer;
 
 /// Background Git synchronization for registered repositories.
 pub mod auto_sync;
 
 pub mod cli;
-
 mod tls_pin;

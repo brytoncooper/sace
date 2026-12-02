@@ -316,3 +316,75 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
     assert_eq!(report["tools"]["read_symbol"]["failures"], 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn ui_command_mints_read_only_token_and_authenticates_status_only() -> TestResult<()> {
+    use sace_server::proxy::{HttpMcpClient, ProxyConfig};
+    use serde_json::json;
+
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo("alpha")?;
+    fixture.cli(&repo, "owner", &["up"])?;
+
+    let raw = fixture.cli(&repo, "owner", &["ui", "--no-open", "--json"])?;
+    let payload: Value = serde_json::from_str(&raw)?;
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["authenticated"], true);
+    assert_eq!(payload["role"], "read");
+    assert_eq!(payload["opened"], false);
+    assert_eq!(payload["copied"], false);
+    let token = payload["token"]
+        .as_str()
+        .ok_or("sace ui --json must return token")?
+        .to_owned();
+    let expected_prefix = format!("http://{}/ui#token=", fixture.bind);
+    let url = payload["url"].as_str().ok_or("missing url")?;
+    assert!(
+        url.starts_with(&expected_prefix),
+        "expected {expected_prefix}..., got {url}"
+    );
+
+    // Alias `sace dashboard` reuses the exact cached read-only token.
+    let alias_raw = fixture.cli(&repo, "owner", &["dashboard", "--no-open", "--json"])?;
+    let alias_payload: Value = serde_json::from_str(&alias_raw)?;
+    assert_eq!(alias_payload["token"], token);
+    assert_eq!(alias_payload["token_source"], "cached_read_token");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = fixture.root.join("owner/ui-read.token");
+        assert_eq!(fs::metadata(&cache)?.permissions().mode() & 0o777, 0o600);
+    }
+
+    // Minted token is NOT the local admin token.
+    let admin = fs::read_to_string(fixture.root.join("owner/local-admin.token"))?;
+    assert_ne!(token, admin.trim());
+
+    // Live server accepts the minted Role::Read token on GET /v1/status (200 OK).
+    let client = HttpMcpClient::try_from(ProxyConfig {
+        endpoint_url: format!("http://{}/v1/status", fixture.bind),
+        bearer_token: token.clone(),
+        ca_pem: None,
+        max_retries: 0,
+    })?;
+    let (status_code, status_body) = client.request_json("/v1/status", None).await?;
+    assert_eq!(status_code, http::StatusCode::OK);
+    assert_eq!(status_body["ok"], true);
+
+    // Live server rejects the Role::Read token on write/admin endpoints (403 Forbidden).
+    let (tx_code, _) = client
+        .request_json("/v1/repos/alpha/tx", Some(&json!({})))
+        .await?;
+    assert_eq!(tx_code, http::StatusCode::FORBIDDEN);
+
+    let (admin_code, _) = client
+        .request_json(
+            "/v1/repos",
+            Some(&json!({ "repo_id": "denied", "import": false })),
+        )
+        .await?;
+    assert_eq!(admin_code, http::StatusCode::FORBIDDEN);
+
+    Ok(())
+}

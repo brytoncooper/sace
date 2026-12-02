@@ -1,0 +1,376 @@
+//! HTTP integration tests for the v3 dashboard and commit impact.
+
+#![allow(clippy::expect_used)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::response::Response;
+use http_body_util::BodyExt as _;
+use sace_engine::ObjectStore as _;
+use sace_mcp::{McpServer, SystemClock, ToolRequest};
+use sace_server::auth::{ALL_REPOS, Role, TokenStore};
+use sace_server::metrics::ServerMetrics;
+use sace_server::registry::{RegistryConfig, RepoRegistry};
+use sace_server::{AppState, ServerConfig, build_router};
+use sace_store_sqlite::SqliteStore;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt as _;
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("sace-dashboard-v3-{}-{id}", std::process::id()));
+        std::fs::create_dir(&path).expect("create dashboard test directory");
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestServer {
+    router: Router,
+    state: AppState,
+    scratch: ScratchDir,
+}
+
+impl TestServer {
+    fn new() -> Self {
+        let scratch = ScratchDir::new();
+        let data_dir = scratch.0.join("data");
+        let mut registry_config = RegistryConfig::new(data_dir.clone());
+        registry_config.compiler.max_workers = 1;
+        let registry = RepoRegistry::open(registry_config, Arc::new(SystemClock))
+            .expect("open dashboard test registry");
+        let state = AppState::new(
+            ServerConfig {
+                data_dir,
+                ..ServerConfig::default()
+            },
+            Arc::new(TokenStore::new()),
+            Arc::new(registry),
+            Arc::new(ServerMetrics::new()),
+        );
+        Self {
+            router: build_router(state.clone()),
+            state,
+            scratch,
+        }
+    }
+
+    fn token(&self, name: &str, role: Role) -> String {
+        self.state
+            .auth
+            .mint_token(name, role, vec![ALL_REPOS.to_owned()])
+            .expect("mint test token")
+            .token
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let body = if let Some(body) = body {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        };
+        self.router
+            .clone()
+            .oneshot(request.body(body).expect("build dashboard request"))
+            .await
+            .expect("serve dashboard request")
+    }
+
+    fn commit_changes(&self, store: &mut SqliteStore, branch: &str, changes: &Value) -> String {
+        let repo = self
+            .state
+            .registry
+            .open_or_get("fixture")
+            .expect("open fixture repo");
+        let mut mcp = McpServer::new(4, 0);
+        let mut call = |tool: &str, params| {
+            let reply = mcp.handle(
+                store,
+                repo.adapter().as_ref(),
+                &ToolRequest {
+                    session_id: "dashboard-e2e".to_owned(),
+                    tool: tool.to_owned(),
+                    params,
+                },
+            );
+            assert!(reply.ok, "{tool} failed: {}", reply.result);
+            reply.result
+        };
+        let tx_id = call("begin_tx", json!({ "ref": branch }))["tx_id"]
+            .as_u64()
+            .expect("transaction ID");
+        call("stage_batch", json!({ "tx_id": tx_id, "ops": changes }));
+        call(
+            "commit",
+            json!({ "tx_id": tx_id, "message": "Change fixture" }),
+        )["commit_id"]
+            .as_str()
+            .expect("fixture commit ID")
+            .to_owned()
+    }
+}
+
+async fn json_response(response: Response, expected: StatusCode) -> Value {
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect JSON response")
+        .to_bytes();
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).expect("parse dashboard JSON response")
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = usize::from(chunk[0]);
+        let second = chunk.get(1).copied().map_or(0, usize::from);
+        let third = chunk.get(2).copied().map_or(0, usize::from);
+        encoded.push(char::from(ALPHABET[first >> 2]));
+        encoded.push(char::from(ALPHABET[((first & 3) << 4) | (second >> 4)]));
+        encoded.push(if chunk.len() >= 2 {
+            char::from(ALPHABET[((second & 15) << 2) | (third >> 6)])
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() == 3 {
+            char::from(ALPHABET[third & 63])
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn rust_adapter_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("SACE_RS_ADAPTER_BIN") {
+        return PathBuf::from(bin);
+    }
+    let adapter_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/rs");
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["build", "--quiet", "--locked"])
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .current_dir(&adapter_dir)
+        .status()
+        .expect("build Rust fixture adapter");
+    assert!(status.success(), "Rust fixture adapter build failed");
+    adapter_dir
+        .join("target/debug")
+        .join(format!("sace-adapter-rs{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn seed_rust_repo(server: &TestServer) -> (SqliteStore, String, String) {
+    let root = server.scratch.0.join("fixture");
+    std::fs::create_dir_all(root.join("src")).expect("create Rust fixture source directory");
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Rust fixture manifest");
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn caller_fn() -> u64 { u64::from(helper_fn()) }\n\
+         pub fn helper_fn() -> u32 { 42 }\n",
+    )
+    .expect("write Rust fixture source");
+    let imported = server
+        .state
+        .registry
+        .import_repo_with_adapters(
+            "fixture",
+            &root,
+            "seed",
+            vec![(
+                "rust".to_owned(),
+                vec![
+                    rust_adapter_bin()
+                        .to_str()
+                        .expect("Rust adapter path")
+                        .to_owned(),
+                ],
+            )],
+        )
+        .expect("import Rust fixture");
+    let store = SqliteStore::open(imported.entry.db_path, 32).expect("open fixture store");
+    let commit = store
+        .get_commit(&imported.commit_id)
+        .expect("read fixture commit");
+    let snapshot = store
+        .get_snapshot(&commit.snapshot_id)
+        .expect("read fixture snapshot");
+    let symbol_id = |name| {
+        snapshot
+            .symbols
+            .values()
+            .find(|symbol| symbol.display_name == name)
+            .expect("find fixture function")
+            .symbol_id
+            .clone()
+    };
+    (store, symbol_id("helper_fn"), symbol_id("caller_fn"))
+}
+
+#[tokio::test]
+async fn ui_v3_serves_activity_server_layout_sticky_graph_and_strict_csp() {
+    let server = TestServer::new();
+    let response = server.request(Method::GET, "/", None, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY].clone();
+    let script_sources = policy
+        .to_str()
+        .expect("read CSP")
+        .split(';')
+        .find_map(|directive| directive.trim().strip_prefix("script-src "))
+        .expect("script-src directive");
+    let configured: BTreeSet<_> = script_sources
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect HTML")
+        .to_bytes();
+    let html = std::str::from_utf8(&body).expect("dashboard is UTF-8");
+    let rendered: BTreeSet<_> = html
+        .split("<script>")
+        .skip(1)
+        .map(|tail| {
+            let (script, _) = tail.split_once("</script>").expect("close inline script");
+            format!("'sha256-{}'", base64(&Sha256::digest(script.as_bytes())))
+        })
+        .collect();
+    assert!(!rendered.is_empty(), "dashboard has an inline script");
+    assert_eq!(
+        configured, rendered,
+        "script-src must contain only exact script hashes"
+    );
+
+    let tokens_css = include_str!("../../../assets/design-tokens/tokens.css");
+    let (before_tokens, after_tokens) = html.split_once(tokens_css).expect("canonical tokens CSS");
+    for outside_tokens in [before_tokens, after_tokens] {
+        for (offset, _) in outside_tokens.match_indices('#') {
+            let suffix = &outside_tokens[offset + 1..];
+            let digits = suffix.bytes().take_while(u8::is_ascii_hexdigit).count();
+            // Count only standalone hex tokens.
+            let ends_token = suffix
+                .as_bytes()
+                .get(digits)
+                .is_none_or(|next| !next.is_ascii_alphanumeric() && !matches!(next, b'-' | b'_'));
+            assert!(
+                !matches!(digits, 3 | 4 | 6 | 8) || !ends_token,
+                "raw hex color outside tokens CSS: #{}",
+                &suffix[..digits]
+            );
+        }
+    }
+
+    assert!(!html.contains(".feed-live::before"));
+
+    for hook in [
+        "tab-activity",
+        "tab-server",
+        "Activity",
+        "Server",
+        "graph-rail-lanes",
+        "graph-main-sticky",
+        "minimap-track",
+        "graph-jump-latest",
+        "commit-drawer",
+        "drawer-impact-strip",
+        r#"<header class="drawer-head">"#,
+        r#"<div class="drawer-head-top">"#,
+        r#"<div class="drawer-breadcrumb">"#,
+        r#"<div class="drawer-toolbar">"#,
+        r#"<div class="drawer-headline-row">"#,
+        "dialog:not([open]) { display: none !important; }",
+        ".feed-list {\n  list-style: none;\n  margin: 0;",
+        ".repo-trigger {\n  width: 100%;\n  border: 0;\n  background: transparent;",
+        "outline-list",
+        "folder-dropzone",
+        "resolve-dialog",
+        "branches-drawer",
+    ] {
+        assert!(html.contains(hook), "dashboard is missing {hook}");
+    }
+}
+
+#[tokio::test]
+async fn commit_diff_returns_high_signal_impact_and_callers() {
+    let server = TestServer::new();
+    let reader = server.token("impact-reader", Role::Read);
+    let (mut store, helper_id, caller_id) = seed_rust_repo(&server);
+    let commit_id = server.commit_changes(
+        &mut store,
+        "main",
+        &json!([
+            {
+                "op": "write_symbol",
+                "symbol_id": caller_id,
+                "body": "pub fn caller_fn() -> u64 { u64::from(helper_fn()) + 1 }",
+            },
+            {
+                "op": "write_symbol",
+                "symbol_id": helper_id,
+                "body": "pub fn helper_fn() -> u16 { 42 }",
+            },
+        ]),
+    );
+    let response = server
+        .request(
+            Method::GET,
+            &format!("/v1/repos/fixture/commits/{commit_id}/diff"),
+            Some(&reader),
+            None,
+        )
+        .await;
+    let diff = json_response(response, StatusCode::OK).await;
+    assert!(
+        diff["impact_summary"]["contracts_changed"]
+            .as_u64()
+            .is_some_and(|count| count >= 1),
+        "{diff}"
+    );
+    let changes = diff["changes"].as_array().expect("list changed symbols");
+    assert_eq!(changes.len(), 2, "{diff}");
+    let helper = &changes[0];
+    assert_eq!(helper["symbol_id"], helper_id, "{diff}");
+    assert_eq!(helper["category"], "contract", "{diff}");
+    assert_eq!(helper["caller_count"], 1, "{diff}");
+    assert_eq!(helper["callers"], json!(["caller_fn"]), "{diff}");
+    assert_eq!(changes[1]["category"], "logic", "{diff}");
+}

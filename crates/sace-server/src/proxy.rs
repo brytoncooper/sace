@@ -237,6 +237,15 @@ pub struct HttpMcpClient {
     max_retries: u32,
     session_id: Option<String>,
     protocol_version: Option<String>,
+    /// This machine's short host name, sent as `X-Sace-Host` (display only on the server).
+    client_host: Option<&'static str>,
+}
+
+/// This machine's sanitized short host name, resolved once per process.
+fn client_host() -> Option<&'static str> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(crate::git_clone::local_hostname)
+        .as_deref()
 }
 
 impl fmt::Debug for HttpMcpClient {
@@ -248,6 +257,7 @@ impl fmt::Debug for HttpMcpClient {
             .field("max_retries", &self.max_retries)
             .field("session_id", &self.session_id)
             .field("protocol_version", &self.protocol_version)
+            .field("client_host", &self.client_host)
             .finish()
     }
 }
@@ -279,6 +289,7 @@ impl TryFrom<ProxyConfig> for HttpMcpClient {
             max_retries: cfg.max_retries,
             session_id: None,
             protocol_version: None,
+            client_host: client_host(),
         })
     }
 }
@@ -308,6 +319,7 @@ impl HttpMcpClient {
             max_retries: 0,
             session_id: None,
             protocol_version: None,
+            client_host: client_host(),
         })
     }
 
@@ -496,6 +508,9 @@ impl HttpMcpClient {
         }
         if let Some(key) = idempotency_key {
             builder = builder.header(IDEMPOTENCY_KEY, key);
+        }
+        if let Some(host) = self.client_host {
+            builder = builder.header(crate::git_clone::CLIENT_HOST_HEADER, host);
         }
         builder
             .body(Full::new(body))
