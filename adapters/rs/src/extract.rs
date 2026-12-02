@@ -25,6 +25,13 @@ pub struct RawItem {
     pub order_rank: u64,
 }
 
+pub struct ImplMember {
+    pub info: ItemInfo,
+    pub range: std::ops::Range<usize>,
+    pub doc: String,
+    pub surface: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RawFile {
     /// Inner attributes (`#![...]`, `//!`), `use` and `extern crate` items, verbatim.
@@ -367,10 +374,25 @@ fn slice(body: &str, s: usize, e: usize) -> &str {
     &body[s..e]
 }
 
+/// Parse exactly one associated item in its impl context.
+pub fn parse_impl_member(body: &str) -> Result<ImplItem, (u32, String)> {
+    let item: ImplItem = syn::parse_str(body).map_err(|e| {
+        (
+            e.span().start().line.max(1) as u32,
+            format!("syntax error: {e}"),
+        )
+    })?;
+    if impl_member_info(&item).is_none() {
+        return Err((1, "unsupported Rust impl member".into()));
+    }
+    Ok(item)
+}
+
 /// Byte position right after the item's outer attributes (doc comments included).
 fn after_attrs(body: &str, attrs: &[Attribute], node_start: usize) -> usize {
     let end = attrs
         .iter()
+        .filter(|a| matches!(a.style, syn::AttrStyle::Outer))
         .map(|a| span_range(a.span(), 0).1)
         .max()
         .unwrap_or(node_start)
@@ -385,7 +407,7 @@ fn after_attrs(body: &str, attrs: &[Attribute], node_start: usize) -> usize {
 fn attrs_surface(body: &str, attrs: &[Attribute]) -> String {
     attrs
         .iter()
-        .filter(|a| !a.path().is_ident("doc"))
+        .filter(|a| matches!(a.style, syn::AttrStyle::Outer) && !a.path().is_ident("doc"))
         .map(|a| {
             let (s, e) = span_range(a.span(), 0);
             collapse(slice(body, s, e))
@@ -452,8 +474,81 @@ fn impl_item_surface(body: &str, ii: &ImplItem) -> String {
                 collapse(slice(body, st, node_end(ii))),
             )
         }
+        ImplItem::Macro(m) => {
+            let st = after_attrs(body, &m.attrs, node_start(ii));
+            join_surface(
+                attrs_surface(body, &m.attrs),
+                collapse(slice(body, st, node_end(ii))),
+            )
+        }
         other => collapse(slice(body, node_start(other), node_end(other))),
     }
+}
+
+pub fn impl_member_info(item: &ImplItem) -> Option<(ItemInfo, &[Attribute])> {
+    let (kind, namespace, name, visibility, attrs) = match item {
+        ImplItem::Fn(f) => (
+            "function",
+            "value",
+            f.sig.ident.to_string(),
+            vis_str(&f.vis),
+            &f.attrs,
+        ),
+        ImplItem::Const(c) => (
+            "const",
+            "value",
+            c.ident.to_string(),
+            vis_str(&c.vis),
+            &c.attrs,
+        ),
+        ImplItem::Type(t) => (
+            "type_alias",
+            "type",
+            t.ident.to_string(),
+            vis_str(&t.vis),
+            &t.attrs,
+        ),
+        ImplItem::Macro(m) => (
+            "macro_call",
+            "item",
+            m.mac.path.segments.last()?.ident.to_string(),
+            "private".into(),
+            &m.attrs,
+        ),
+        _ => return None,
+    };
+    Some((
+        ItemInfo {
+            kind,
+            namespace,
+            name,
+            visibility,
+        },
+        attrs,
+    ))
+}
+
+/// Associated item byte ranges relative to the stored parent body.
+pub fn extract_impl_members(body: &str) -> Vec<ImplMember> {
+    let Ok(Item::Impl(imp)) = parse_single_item(body) else {
+        return Vec::new();
+    };
+    imp.items
+        .iter()
+        .filter_map(|item| {
+            let (info, attrs) = impl_member_info(item)?;
+            Some(ImplMember {
+                info,
+                range: node_start(item)..node_end(item),
+                doc: doc_of(attrs),
+                surface: impl_member_surface(body, item),
+            })
+        })
+        .collect()
+}
+
+pub fn impl_member_surface(body: &str, item: &ImplItem) -> String {
+    crate::bridges::with_impl_lines(impl_item_surface(body, item), item)
 }
 
 fn item_attrs(item: &Item) -> &[Attribute] {

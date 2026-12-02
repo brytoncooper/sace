@@ -1,0 +1,24 @@
+[package]
+name = "sace-adapter-ts"
+description = "SACE in-process TypeScript and JavaScript language adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sace-adapter-config.workspace = true
+sace-engine.workspace = true
+sace-model.workspace = true
+serde_json.workspace = true
+oxc_allocator = "=0.152.0"
+oxc_ast = "=0.152.0"
+oxc_parser = "=0.152.0"
+oxc_semantic = "=0.152.0"
+oxc_span = "=0.152.0"
+oxc_resolver = "=11.24.3"
+
+[lints]
+workspace = true
+

@@ -1,0 +1,401 @@
+#![allow(clippy::expect_used)]
+
+use crate::{LANGUAGE, PyAdapter, extract, resolve};
+use sace_engine::{CompatClass, LanguageAdapter};
+use sace_model::{DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
+
+fn fixture(files: &[(&str, &str)]) -> Snapshot {
+    let mut snapshot = extract::import_texts(files.iter().copied());
+    resolve::link(None, &mut snapshot);
+    snapshot
+}
+
+fn symbol<'a>(snapshot: &'a Snapshot, path: &str, name: &str) -> &'a SymbolVersion {
+    let container = snapshot
+        .containers
+        .values()
+        .find(|container| container.path_meta == path)
+        .expect("container");
+    snapshot
+        .live_symbols()
+        .map(|(_, symbol)| symbol)
+        .find(|symbol| symbol.container_id == container.container_id && symbol.display_name == name)
+        .expect(name)
+}
+
+#[test]
+fn projection_is_byte_exact_on_modern_python() {
+    let source = concat!(
+        "#!/usr/bin/env python3\r\n",
+        "# coding=utf-8\r\n",
+        "\"\"\"Module doc\"\"\"\r\n",
+        "import sys  # keep\r\n",
+        "\r\n",
+        "# Generic alias\r\n",
+        "type Result[T = int] = tuple[T, str]\r\n",
+        "TOTAL: int = 5; LABEL = 'café'\r\n",
+        "sys.path.insert(0, '.')\r\n",
+        "from helpers import convert\r\n",
+        "\r\n",
+        "@decorate\r\n",
+        "class Box[T]:\r\n",
+        "    \"\"\"Container doc.\"\"\"\r\n",
+        "    field: T\r\n",
+        "    @classmethod\r\n",
+        "    async def create[U](cls, value: U, /) -> T:\r\n",
+        "        \"\"\"Construct a box.\"\"\"\r\n",
+        "        return convert(t\"result {value}\")  # keep\r\n",
+        "    value = 3",
+    );
+    let snapshot = fixture(&[
+        ("script.py", source),
+        ("helpers.py", "def convert(item): return item\n"),
+    ]);
+    let alias = symbol(&snapshot, "script.py", "Result");
+    assert_eq!(alias.kind, "type_alias");
+    assert_eq!(
+        alias.contract.surface,
+        "type Result[T = int] = tuple[T, str]"
+    );
+    let parent = symbol(&snapshot, "script.py", "Box");
+    assert_eq!(parent.doc, "Container doc.");
+    assert!(
+        parent
+            .contract
+            .surface
+            .contains("    @classmethod\n    async def create[U]")
+    );
+    let method = symbol(&snapshot, "script.py", "create");
+    assert_eq!(method.kind, "async_method");
+    assert_eq!(method.doc, "Construct a box.");
+    assert_eq!(method.parent_id.as_ref(), Some(&parent.symbol_id));
+    let projected = PyAdapter::new()
+        .project_container(&snapshot, &parent.container_id)
+        .expect("projection");
+    assert_eq!(projected.files["script.py"], source);
+    let entries = &projected.maps["script.py"];
+    let mapping = entries
+        .iter()
+        .find(|entry| entry.symbol_id.as_deref() == Some(&method.symbol_id))
+        .expect("method map");
+    assert_eq!(&source[mapping.start_byte..mapping.end_byte], method.body);
+    assert!(
+        entries
+            .windows(2)
+            .all(|pair| pair[0].end_byte == pair[1].start_byte)
+    );
+}
+
+#[test]
+fn broken_module_preserves_source_and_recovers_next_declaration() {
+    let source = concat!(
+        "\u{feff}BEFORE = 1\n",
+        "broken = @\n",
+        "def later():\n",
+        "    return BEFORE",
+    );
+    let snapshot = fixture(&[("broken.py", source)]);
+    let later = symbol(&snapshot, "broken.py", "later");
+    assert!(
+        snapshot
+            .live_symbols()
+            .any(|(_, symbol)| symbol.kind == "unparsed")
+    );
+    let projection = PyAdapter::new()
+        .project_container(&snapshot, &later.container_id)
+        .expect("projection");
+    assert_eq!(projection.files["broken.py"], source);
+}
+
+#[test]
+fn projected_method_edits_replace_only_child_bytes() {
+    let source = concat!(
+        "class Value:\n",
+        "    def read(self):\n",
+        "        return 42\n",
+        "    tag = 8\n",
+    );
+    let mut snapshot = fixture(&[("value.py", source)]);
+    let method = symbol(&snapshot, "value.py", "read");
+    let id = method.symbol_id.clone();
+    let container = method.container_id.clone();
+    snapshot.symbols.get_mut(&id).expect("method").body =
+        "    def read(self):\n        return 83".into();
+    let adapter = PyAdapter::new();
+    let edited = adapter
+        .project_container(&snapshot, &container)
+        .expect("projection");
+    assert_eq!(edited.files["value.py"], source.replace("42", "83"));
+}
+
+#[test]
+fn links_calls_types_packages_and_late_imports() {
+    let source = concat!(
+        "import sys\n",
+        "sys.path.extend([])\n",
+        "from .lib import Item as ItemAlias\n",
+        "from . import lib as local\n",
+        "\n",
+        "def example(value: ItemAlias):\n",
+        "    return local.convert(value)\n",
+        "class Box(ItemAlias):\n",
+        "    def read(self):\n",
+        "        return self.convert()\n",
+        "    def convert(self):\n",
+        "        return example(None)\n",
+        "def shadows(local):\n",
+        "    return local.convert(None)\n",
+    );
+    let snapshot = fixture(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/lib.py",
+            "class Item: pass\ndef convert(value): return value\n",
+        ),
+        ("pkg/main.py", source),
+    ]);
+    let example = symbol(&snapshot, "pkg/main.py", "example");
+    let convert = symbol(&snapshot, "pkg/lib.py", "convert");
+    let item = symbol(&snapshot, "pkg/lib.py", "Item");
+    let boxed = symbol(&snapshot, "pkg/main.py", "Box");
+    let read = symbol(&snapshot, "pkg/main.py", "read");
+    let method = symbol(&snapshot, "pkg/main.py", "convert");
+    let adapter = PyAdapter::new();
+    assert!(example.refs.contains(&DependencyEdge {
+        to: convert.symbol_id.clone(),
+        kind: EdgeKind::Calls
+    }));
+    assert!(example.refs.contains(&DependencyEdge {
+        to: item.symbol_id.clone(),
+        kind: EdgeKind::TypeRef
+    }));
+    assert!(boxed.refs.contains(&DependencyEdge {
+        to: item.symbol_id.clone(),
+        kind: EdgeKind::Extends
+    }));
+    assert!(read.refs.contains(&DependencyEdge {
+        to: method.symbol_id.clone(),
+        kind: EdgeKind::Calls
+    }));
+    assert!(symbol(&snapshot, "pkg/main.py", "shadows").refs.is_empty());
+    let late_import = symbol(&snapshot, "pkg/main.py", "__import_2");
+    assert!(example.refs.contains(&DependencyEdge {
+        to: late_import.symbol_id.clone(),
+        kind: EdgeKind::References
+    }));
+    assert!(
+        adapter
+            .impacted(&snapshot, &method.symbol_id)
+            .contains(&read.symbol_id)
+    );
+    assert!(
+        adapter
+            .impacted(&snapshot, &method.symbol_id)
+            .contains(&boxed.symbol_id)
+    );
+    let order = &snapshot.containers[&example.container_id].dep_order;
+    assert_eq!(
+        order.first().map(|entry| entry.side_effect_only),
+        Some(true)
+    );
+    assert!(
+        order
+            .iter()
+            .any(|entry| entry.container_id == convert.container_id)
+    );
+}
+
+#[test]
+fn rename_preserves_locals_arguments_attributes_and_literal_text() {
+    let source = concat!(
+        "def old():\n",
+        "    # old\n",
+        "    first = f'old {old()}'\n",
+        "    def inner(old):\n",
+        "        return old()\n",
+        "    return other.old(old=old()), [old for old in old()]\n",
+    );
+    let adapter = PyAdapter::new();
+    let (renamed, count) = adapter
+        .rename_symbol_body(LANGUAGE, source, "old", "new", true)
+        .expect("rename");
+    let expected = concat!(
+        "def new():\n",
+        "    # old\n",
+        "    first = f'old {new()}'\n",
+        "    def inner(old):\n",
+        "        return old()\n",
+        "    return other.old(old=new()), [old for old in new()]\n",
+    );
+    assert_eq!(renamed, expected);
+    assert_eq!(count, 4);
+    assert!(
+        adapter
+            .rename_symbol_body(
+                LANGUAGE,
+                "def caller(new): return old()\n",
+                "old",
+                "new",
+                false
+            )
+            .is_err()
+    );
+    let (renamed, count) = adapter
+        .rename_symbol_body(
+            LANGUAGE,
+            "from mod import old as kept\n",
+            "old",
+            "new",
+            false,
+        )
+        .expect("import rename");
+    assert_eq!(
+        (renamed.as_str(), count),
+        ("from mod import new as kept\n", 1)
+    );
+}
+
+#[test]
+fn classifies_cursor_visible_python_signature_changes() {
+    let adapter = PyAdapter::new();
+    let contract = |source| {
+        adapter
+            .parse_symbol(source)
+            .expect("parse")
+            .contract
+            .expect("contract")
+    };
+    let previous = contract("async def read[T](x: T, /, *, flag: bool = False) -> T: return x\n");
+    let compatible =
+        contract("async def read[T](x: T, /, extra=1, *, flag: bool = False) -> T: return x\n");
+    let breaking = contract("async def read[T](x: T, /, *, flag: bool) -> T: return x\n");
+    assert_eq!(
+        adapter.classify_compat(&previous, &compatible),
+        CompatClass::Compatible
+    );
+    assert_eq!(
+        adapter.classify_compat(&previous, &breaking),
+        CompatClass::Breaking
+    );
+    assert_eq!(
+        adapter.classify_compat(&previous, &previous),
+        CompatClass::Identical
+    );
+}
+
+#[test]
+fn projection_does_not_treat_string_content_as_an_anchor() {
+    let source = concat!(
+        "class Record:\n",
+        "    text = '''\n",
+        "    pass  # sace:python-method=sym_py_record__Record__read\n",
+        "'''\n",
+        "    def read(self):\n",
+        "        return self.text",
+    );
+    let snapshot = fixture(&[("record.py", source)]);
+    let record = symbol(&snapshot, "record.py", "Record");
+    let projected = PyAdapter::new()
+        .project_container(&snapshot, &record.container_id)
+        .expect("projection");
+    assert_eq!(projected.files["record.py"], source);
+}
+
+#[test]
+fn finds_calls_through_function_local_imports() {
+    let snapshot = fixture(&[
+        ("lib.py", "def read(): return 9\n"),
+        (
+            "user.py",
+            "def run():\n    from lib import read\n    return read()\n",
+        ),
+    ]);
+    let run = symbol(&snapshot, "user.py", "run");
+    let read = symbol(&snapshot, "lib.py", "read");
+    assert!(run.refs.contains(&DependencyEdge {
+        to: read.symbol_id.clone(),
+        kind: EdgeKind::Calls,
+    }));
+    let (edited, count) = PyAdapter::new()
+        .rename_symbol_body(LANGUAGE, &run.body, "read", "fetch", false)
+        .expect("local import rename");
+    assert_eq!(
+        (edited.as_str(), count),
+        (
+            "def run():\n    from lib import fetch\n    return fetch()\n",
+            2
+        )
+    );
+}
+
+#[test]
+fn method_signature_changes_refresh_class_contract() {
+    let snapshot = fixture(&[(
+        "record.py",
+        "class Record:\n    def read(self):\n        return 1\n",
+    )]);
+    let mut changed = symbol(&snapshot, "record.py", "read").clone();
+    let class = symbol(&snapshot, "record.py", "Record");
+    changed.body = "    def read(self, count: int = 1):\n        return count".to_string();
+    let writes = std::collections::BTreeMap::from([(changed.symbol_id.clone(), changed)]);
+    let derived = PyAdapter::new().compute_derived_writes(&snapshot, &writes);
+    assert!(
+        derived[&class.symbol_id]
+            .contract
+            .surface
+            .contains("def read(self, count: int = 1): ...")
+    );
+}
+
+#[test]
+fn extracts_python_boundary_contracts() {
+    let snapshot = fixture(&[(
+        "service.py",
+        concat!(
+            "@api.get('/record/{record_id}')\n",
+            "def find(record_id):\n",
+            "    \"\"\"SELECT * FROM prose_only\"\"\"\n",
+            "    stage = os.environ['APP_STAGE']\n",
+            "    return run_sql('SELECT * FROM records JOIN owners ON owners.id = records.owner')\n",
+        ),
+    )]);
+    let contract = &symbol(&snapshot, "service.py", "find").contract.surface;
+    assert!(contract.contains("provides http:GET:/record/{record_id}"));
+    assert!(contract.contains("consumes env:APP_STAGE"));
+    assert!(contract.contains("consumes sql:table:records"));
+    assert!(contract.contains("consumes sql:table:owners"));
+    assert!(!contract.contains("prose_only"));
+}
+
+#[test]
+fn partial_import_preserves_ids_for_colliding_path_slugs() {
+    let directory = tempfile::tempdir().expect("temporary repository");
+    let root = directory.path();
+    std::fs::create_dir(root.join("a")).expect("nested directory");
+    std::fs::write(root.join("a/b.py"), "VALUE = 1\n").expect("nested module");
+    std::fs::write(root.join("a_b.py"), "VALUE = 2\n").expect("flat module");
+    let root = root.to_str().expect("UTF-8 path");
+    let adapter = PyAdapter::new();
+    let complete = adapter.import_repo(root).expect("complete import");
+    let partial = adapter
+        .import_files(root, &["a_b.py".to_string()])
+        .expect("partial import");
+    assert_eq!(partial.containers.len(), 1);
+    assert_eq!(
+        symbol(&partial, "a_b.py", "VALUE").symbol_id,
+        symbol(&complete, "a_b.py", "VALUE").symbol_id,
+    );
+}
+
+#[test]
+fn rename_updates_explicit_global_assignments() {
+    let source = "def set_value():\n    global old\n    old = old + 1\n    del old\n";
+    let (renamed, count) = PyAdapter::new()
+        .rename_symbol_body(LANGUAGE, source, "old", "new", false)
+        .expect("global rename");
+    assert_eq!(
+        renamed,
+        "def set_value():\n    global new\n    new = new + 1\n    del new\n",
+    );
+    assert_eq!(count, 4);
+}

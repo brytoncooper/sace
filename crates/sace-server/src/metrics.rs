@@ -785,6 +785,39 @@ fn split_ps_field(text: &str) -> Option<(&str, &str)> {
     (end > 0).then(|| text.split_at(end))
 }
 
+/// Resident bytes of the given direct sidecar processes. Vanished processes contribute zero.
+pub(crate) fn adapter_rss_bytes(pids: &[u32]) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        pids.iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
+            .filter_map(|status| parse_proc_status_rss_bytes(&status))
+            .sum()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if pids.is_empty() {
+            return 0;
+        }
+        let ids = pids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &ids])
+            .output()
+            .ok()
+            .map_or(0, |output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .filter_map(|rss| rss.parse::<u64>().ok())
+                    .sum::<u64>()
+                    .saturating_mul(1024)
+            })
+    }
+}
+
 /// `VmRSS:  1234 kB` from `/proc/self/status`, in bytes. Read instead of `statm` resident
 /// pages because std has no safe page-size query, and pages are 16 or 64 KiB on some kernels.
 fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {

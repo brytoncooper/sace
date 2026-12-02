@@ -101,7 +101,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn concurrent_cold_open_starts_one_adapter_pool() {
+fn concurrent_cold_open_reuses_handle_without_starting_adapters() {
     let fixture = Fixture::new();
     let start = Barrier::new(8);
     let handles = thread::scope(|scope| {
@@ -123,9 +123,10 @@ fn concurrent_cold_open_starts_one_adapter_pool() {
             .iter()
             .all(|handle| Arc::ptr_eq(handle, &handles[0]))
     );
-    // A single pool starts one guard, one fast slot, and the one configured worker.
-    let startups = fs::read_to_string(&fixture.startups).unwrap();
-    assert_eq!(startups.lines().count(), 3);
+    assert!(
+        !fixture.startups.exists(),
+        "opening the repo started an adapter"
+    );
 }
 
 async fn initialize(router: Router, repo: &str, token: &str) -> Response<Body> {
@@ -165,14 +166,6 @@ async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
         .collect();
 
     start.wait();
-    for _ in 0..500 {
-        if fixture.startups.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(fixture.startups.exists(), "slow adapter never started");
-
     // The test thread's deadline still runs if all Tokio workers are blocked.
     let (completed, result) = std::sync::mpsc::sync_channel(1);
     let fast = tokio::spawn(async move {
@@ -185,4 +178,8 @@ async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
     }
     fast.await.unwrap();
     assert_eq!(status.unwrap(), StatusCode::OK);
+    assert!(
+        !fixture.startups.exists(),
+        "initializing MCP started an adapter"
+    );
 }

@@ -1,0 +1,25 @@
+[package]
+name = "sace-adapter-sfc"
+description = "SACE native Vue, Svelte and Astro single-file component adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sace-model.workspace = true
+sace-engine.workspace = true
+sace-adapter-html.workspace = true
+sace-adapter-config.workspace = true
+sace-adapter-css.workspace = true
+serde_json.workspace = true
+oxc_allocator = "=0.152.0"
+oxc_ast = "=0.152.0"
+oxc_ast_visit = "=0.152.0"
+oxc_parser = "=0.152.0"
+oxc_semantic = "=0.152.0"
+oxc_span = "=0.152.0"
+
+[lints]
+workspace = true

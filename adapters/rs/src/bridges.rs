@@ -45,6 +45,18 @@ pub fn with_lines(native: String, item: &Item) -> String {
     }
 }
 
+/// Append boundary keys detected inside an associated item.
+pub fn with_impl_lines(native: String, item: &syn::ImplItem) -> String {
+    let mut visitor = Facts::default();
+    visitor.visit_impl_item(item);
+    if visitor.lines.is_empty() {
+        native
+    } else {
+        let lines = visitor.lines.into_iter().collect::<Vec<_>>().join("\n");
+        format!("{native}\n{lines}")
+    }
+}
+
 /// Sorted `provides` / `consumes` lines of `item`.
 pub fn boundary_lines(item: &Item) -> Vec<String> {
     let mut v = Facts::default();

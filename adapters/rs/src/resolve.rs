@@ -112,7 +112,10 @@ fn is_type_kind(kind: &str) -> bool {
 }
 
 pub fn base_name(display: &str) -> &str {
-    display.split('#').next().unwrap_or(display)
+    display
+        .rsplit_once('#')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(display, |(name, _)| name)
 }
 
 /// Module key of a `.rs` file from its repo-relative path. `tests/`, `examples/` and `benches/`
@@ -398,6 +401,10 @@ pub struct CrateIndex {
     mods: BTreeMap<ModKey, ModInfo>,
     ctr_mod: BTreeMap<String, ModKey>,
     impls_of: BTreeMap<String, BTreeSet<String>>,
+    impl_owners: BTreeMap<String, String>,
+    impl_members: BTreeMap<String, BTreeMap<String, Vec<ItemRef>>>,
+    trait_impls: BTreeSet<String>,
+    legacy_impls: BTreeSet<String>,
     /// Crate key -> extern crate name -> the library's root module.
     ext: BTreeMap<String, BTreeMap<String, ModKey>>,
     /// `(module, name, preference)` -> lookup result, for every lookup that hit no cycle cut.
@@ -434,6 +441,10 @@ impl CrateIndex {
             mods: BTreeMap::new(),
             ctr_mod: BTreeMap::new(),
             impls_of: BTreeMap::new(),
+            impl_owners: BTreeMap::new(),
+            impl_members: BTreeMap::new(),
+            trait_impls: BTreeSet::new(),
+            legacy_impls: BTreeSet::new(),
             ext: BTreeMap::new(),
             memo: RefCell::new(BTreeMap::new()),
             #[cfg(test)]
@@ -547,14 +558,22 @@ impl CrateIndex {
             let mut children = BTreeMap::new();
             let mut items: BTreeMap<String, Vec<ItemRef>> = BTreeMap::new();
             for sv in ctr_syms(&c.container_id) {
-                items
-                    .entry(base_name(&sv.display_name).to_string())
-                    .or_default()
-                    .push(ItemRef {
-                        sym: sv.symbol_id.clone(),
-                        kind: sv.kind.clone(),
-                        namespace: sv.namespace.clone(),
-                    });
+                let item = ItemRef {
+                    sym: sv.symbol_id.clone(),
+                    kind: sv.kind.clone(),
+                    namespace: sv.namespace.clone(),
+                };
+                let name = base_name(&sv.display_name).to_string();
+                if let Some(parent) = &sv.parent_id {
+                    idx.impl_members
+                        .entry(parent.clone())
+                        .or_default()
+                        .entry(name)
+                        .or_default()
+                        .push(item);
+                    continue;
+                }
+                items.entry(name).or_default().push(item);
                 if sv.kind == "mod" {
                     let name = base_name(&sv.display_name).to_string();
                     let child = key.child(&name);
@@ -624,6 +643,12 @@ impl CrateIndex {
                 let Ok(Item::Impl(i)) = parse_single_item(&sv.body) else {
                     continue;
                 };
+                if i.trait_.is_some() {
+                    idx.trait_impls.insert(sv.symbol_id.clone());
+                }
+                if !i.items.is_empty() && !idx.impl_members.contains_key(&sv.symbol_id) {
+                    idx.legacy_impls.insert(sv.symbol_id.clone());
+                }
                 if let syn::Type::Path(tp) = &*i.self_ty
                     && tp.qself.is_none()
                 {
@@ -633,6 +658,7 @@ impl CrateIndex {
                         idx.resolve(&key, &segs, TYPE_FIRST, &mut Guard::default())
                         && n == segs.len()
                     {
+                        idx.impl_owners.insert(sv.symbol_id.clone(), it.sym.clone());
                         idx.impls_of
                             .entry(it.sym)
                             .or_default()
@@ -880,29 +906,52 @@ impl CrateIndex {
         out
     }
 
+    fn members_named(&self, parent: &str, name: &str, ctx: Ctx) -> impl Iterator<Item = &ItemRef> {
+        self.impl_members
+            .get(parent)
+            .and_then(|items| items.get(name))
+            .into_iter()
+            .flatten()
+            .filter(move |item| match ctx {
+                Ctx::Call => item.kind == "function",
+                Ctx::Type => item.namespace == "type",
+                Ctx::Value => item.namespace == "value",
+                Ctx::Implements | Ctx::Macro => false,
+            })
+    }
+
     /// Resolved outgoing edges of one symbol body.
     pub fn refs_for(&self, sv: &SymbolVersion) -> (Vec<DependencyEdge>, BTreeSet<String>) {
         let Some(key) = self.ctr_mod.get(&sv.container_id) else {
             return (Vec::new(), BTreeSet::new());
         };
-        let Ok(item) = parse_single_item(&sv.body) else {
-            return (Vec::new(), BTreeSet::new());
-        };
+        let impl_id = sv
+            .parent_id
+            .as_deref()
+            .or_else(|| (sv.kind == "impl").then_some(sv.symbol_id.as_str()));
         let mut v = RefVisitor {
             idx: self,
             module: key.clone(),
             self_sym: sv.symbol_id.clone(),
+            impl_id,
+            receiver_bindings: ReceiverBindings::default(),
             local_uses: BTreeMap::new(),
             local_globs: Vec::new(),
             edges: BTreeSet::new(),
             unresolved: BTreeSet::new(),
         };
-        if let Item::Impl(i) = &item
-            && let Some((path, _)) = &i.trait_
-        {
-            v.record_path(path, Ctx::Implements);
+        if sv.parent_id.is_some() {
+            if let Ok(item) = syn::parse_str::<syn::ImplItem>(&sv.body) {
+                v.visit_impl_item(&item);
+            }
+        } else if let Ok(item) = parse_single_item(&sv.body) {
+            if let Item::Impl(i) = &item
+                && let Some((path, _)) = &i.trait_
+            {
+                v.record_path(path, Ctx::Implements);
+            }
+            v.visit_item(&item);
         }
-        v.visit_item(&item);
         (v.edges.into_iter().collect(), v.unresolved)
     }
 }
@@ -956,6 +1005,8 @@ struct RefVisitor<'a> {
     idx: &'a CrateIndex,
     module: ModKey,
     self_sym: String,
+    impl_id: Option<&'a str>,
+    receiver_bindings: ReceiverBindings,
     local_uses: BTreeMap<String, Vec<String>>,
     /// `use path::*;` inside the body (an inline module's `use super::*;`, a fn-local glob).
     local_globs: Vec<Vec<String>>,
@@ -979,8 +1030,65 @@ impl RefVisitor<'_> {
         self.record_segs(segs, ctx);
     }
 
+    fn record_self_member(&mut self, name: &str, ctx: Ctx) {
+        let Some(parent) = self.impl_id else { return };
+        let preferred: Vec<_> = self.idx.members_named(parent, name, ctx).collect();
+        if preferred.is_empty() {
+            if let Some(owner) = self.idx.impl_owners.get(parent) {
+                self.record_associated(owner, name, ctx);
+            }
+        } else {
+            for item in preferred {
+                self.add(&item.sym, Self::associated_edge(ctx));
+            }
+        }
+    }
+
+    fn associated_edge(ctx: Ctx) -> EdgeKind {
+        match ctx {
+            Ctx::Call => EdgeKind::Calls,
+            Ctx::Type => EdgeKind::TypeRef,
+            _ => EdgeKind::References,
+        }
+    }
+
+    fn record_associated(&mut self, owner: &str, name: &str, ctx: Ctx) {
+        let idx = self.idx;
+        let Some(parents) = idx.impls_of.get(owner) else {
+            return;
+        };
+        let mut inherent = Vec::new();
+        let mut trait_members = Vec::new();
+        for parent in parents {
+            if idx.trait_impls.contains(parent) {
+                trait_members.extend(idx.members_named(parent, name, ctx));
+            } else {
+                inherent.extend(idx.members_named(parent, name, ctx));
+            }
+        }
+        if inherent.is_empty() {
+            for item in trait_members {
+                self.add(&item.sym, Self::associated_edge(ctx));
+            }
+            // Old snapshots still store their methods directly on the impl symbol.
+            for parent in parents.intersection(&idx.legacy_impls) {
+                self.add(parent, Self::associated_edge(ctx));
+            }
+        } else {
+            for item in inherent {
+                self.add(&item.sym, Self::associated_edge(ctx));
+            }
+        }
+    }
+
     fn record_segs(&mut self, mut segs: Vec<String>, ctx: Ctx) {
-        if segs.is_empty() || segs[0] == "Self" {
+        if segs.is_empty() {
+            return;
+        }
+        if segs[0] == "Self" {
+            if let Some(name) = segs.get(1) {
+                self.record_self_member(name, ctx);
+            }
             return;
         }
         if let Some(p) = self.local_uses.get(&segs[0]) {
@@ -1018,27 +1126,9 @@ impl RefVisitor<'_> {
         };
         let Res::Item(it) = res else { return };
         if n < segs.len() {
-            // `Type::assoc` / `Enum::Variant`: the type itself plus every impl block of it.
             if is_type_kind(&it.kind) {
                 self.add(&it.sym, EdgeKind::TypeRef);
-                let impls: Vec<String> = self
-                    .idx
-                    .impls_of
-                    .get(&it.sym)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
-                for imp in impls {
-                    self.add(
-                        &imp,
-                        if ctx == Ctx::Call {
-                            EdgeKind::Calls
-                        } else {
-                            EdgeKind::References
-                        },
-                    );
-                }
+                self.record_associated(&it.sym, &segs[n], ctx);
             }
             return;
         }
@@ -1145,6 +1235,36 @@ impl<'ast> Visit<'ast> for RefVisitor<'_> {
         self.local_globs = globs;
     }
 
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        with_receiver_bindings(self, &function.sig, &function.block, |visitor| {
+            visit::visit_item_fn(visitor, function);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, method: &'ast syn::ImplItemFn) {
+        with_receiver_bindings(self, &method.sig, &method.block, |visitor| {
+            visit::visit_impl_item_fn(visitor, method);
+        });
+    }
+
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        if self.receiver_bindings.scopes.is_empty() {
+            visit::visit_block(self, block);
+            return;
+        }
+        self.receiver_bindings.scopes.push(BTreeMap::new());
+        visit::visit_block(self, block);
+        self.receiver_bindings.scopes.pop();
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        // The initializer sees the previous binding. Even an untyped local shadows it afterward.
+        visit::visit_local(self, local);
+        if let Some((name, ty)) = receiver_binding(&local.pat) {
+            record_receiver_binding(self, name, ty);
+        }
+    }
+
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
         if let syn::Expr::Path(p) = &*c.func
             && p.qself.is_none()
@@ -1157,6 +1277,27 @@ impl<'ast> Visit<'ast> for RefVisitor<'_> {
             return;
         }
         visit::visit_expr_call(self, c);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if let syn::Expr::Path(receiver) = &*call.receiver
+            && let Some(name) = receiver.path.get_ident()
+        {
+            let name = name.to_string();
+            if name == "self" {
+                self.record_self_member(&call.method.to_string(), Ctx::Call);
+            } else if let Some(Some(owner)) = self
+                .receiver_bindings
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&name))
+                .cloned()
+            {
+                self.record_associated(&owner, &call.method.to_string(), Ctx::Call);
+            }
+        }
+        visit::visit_expr_method_call(self, call);
     }
 
     fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
@@ -1332,6 +1473,46 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             })
             .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn resolves_associated_calls_to_method_children() {
+        let path = "src/lib.rs";
+        let snap = files(&[(
+            path.into(),
+            concat!(
+                "struct Foo;\n",
+                "impl Foo { fn first(&self) { Self::second(); self.third(); } }\n",
+                "impl Foo { fn second() {} fn third(&self) {} }\n",
+                "fn second() {}\n",
+                "fn caller() { Foo::first(&Foo); second(); }\n",
+            )
+            .into(),
+        )]);
+        let first = sym(&snap, path, "first");
+        let third = sym(&snap, path, "third");
+        let second = snap
+            .symbols
+            .values()
+            .find(|sv| sv.display_name == "second" && sv.parent_id == third.parent_id)
+            .unwrap();
+        let free = snap
+            .symbols
+            .values()
+            .find(|sv| sv.display_name == "second" && sv.parent_id.is_none())
+            .unwrap();
+        assert_eq!(
+            calls(first),
+            BTreeSet::from([second.symbol_id.clone(), third.symbol_id.clone()])
+        );
+        assert_eq!(
+            calls(sym(&snap, path, "caller")),
+            BTreeSet::from([first.symbol_id.clone(), free.symbol_id.clone()])
+        );
+        assert_eq!(
+            impacted(&snap, &second.symbol_id),
+            BTreeSet::from([first.symbol_id.clone()])
+        );
     }
 
     #[test]
@@ -1829,4 +2010,141 @@ mod workspace_dependency_tests {
                 .contains(&find("missing_dependency").symbol_id)
         );
     }
+}
+
+#[derive(Default)]
+struct ReceiverBindings {
+    scopes: Vec<BTreeMap<String, Option<String>>>,
+    type_parameters: BTreeSet<String>,
+    indirect_names: BTreeSet<String>,
+}
+
+/// Patterns introduced by match arms, closures and other scopes that the resolver does not
+/// model explicitly. An ambiguous name stays unresolved throughout the containing function.
+#[derive(Default)]
+struct IndirectReceiverBindings(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for IndirectReceiverBindings {
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        self.0.insert(pat.ident.to_string());
+        visit::visit_pat_ident(self, pat);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if receiver_binding(&local.pat).is_none() {
+            self.visit_pat(&local.pat);
+        }
+        if let Some(init) = &local.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+    }
+}
+
+fn receiver_binding(pat: &syn::Pat) -> Option<(&syn::Ident, Option<&syn::Type>)> {
+    let (pat, ty) = match pat {
+        syn::Pat::Type(typed) => (typed.pat.as_ref(), Some(typed.ty.as_ref())),
+        _ => (pat, None),
+    };
+    if let syn::Pat::Ident(binding) = pat
+        && binding.subpat.is_none()
+    {
+        Some((&binding.ident, ty))
+    } else {
+        None
+    }
+}
+
+fn declared_receiver_owner(visitor: &RefVisitor<'_>, ty: &syn::Type) -> Option<String> {
+    let path = match ty {
+        syn::Type::Reference(reference) => {
+            return declared_receiver_owner(visitor, &reference.elem);
+        }
+        syn::Type::Paren(paren) => return declared_receiver_owner(visitor, &paren.elem),
+        syn::Type::Group(group) => return declared_receiver_owner(visitor, &group.elem),
+        syn::Type::Path(path) if path.qself.is_none() => &path.path,
+        _ => return None,
+    };
+    if let Some(name) = path.get_ident() {
+        if name == "Self" {
+            return visitor
+                .impl_id
+                .and_then(|parent| visitor.idx.impl_owners.get(parent))
+                .cloned();
+        }
+        if visitor
+            .receiver_bindings
+            .type_parameters
+            .contains(&name.to_string())
+        {
+            return None;
+        }
+    }
+    let mut segments = absolute_prefix(path.leading_colon.is_some());
+    segments.extend(
+        path.segments
+            .iter()
+            .map(|segment| segment.ident.to_string()),
+    );
+    if let Some(alias) = visitor.local_uses.get(segments.first()?) {
+        segments.splice(..1, alias.iter().cloned());
+    }
+    let (Res::Item(item), matched) =
+        visitor
+            .idx
+            .resolve_path(&visitor.module, &segments, TYPE_FIRST)?
+    else {
+        return None;
+    };
+    (matched == segments.len() && is_type_kind(&item.kind)).then_some(item.sym)
+}
+
+fn record_receiver_binding(
+    visitor: &mut RefVisitor<'_>,
+    name: &syn::Ident,
+    ty: Option<&syn::Type>,
+) {
+    let name = name.to_string();
+    if visitor.receiver_bindings.scopes.is_empty()
+        || visitor.receiver_bindings.indirect_names.contains(&name)
+    {
+        return;
+    }
+    let owner = ty.and_then(|ty| declared_receiver_owner(visitor, ty));
+    if let Some(scope) = visitor.receiver_bindings.scopes.last_mut() {
+        scope.insert(name, owner);
+    }
+}
+
+fn with_receiver_bindings(
+    visitor: &mut RefVisitor<'_>,
+    signature: &syn::Signature,
+    body: &syn::Block,
+    walk: impl FnOnce(&mut RefVisitor<'_>),
+) {
+    let mut indirect = IndirectReceiverBindings::default();
+    indirect.visit_block(body);
+    let bindings = ReceiverBindings {
+        scopes: vec![BTreeMap::new()],
+        type_parameters: signature
+            .generics
+            .type_params()
+            .map(|param| param.ident.to_string())
+            .collect(),
+        indirect_names: indirect.0,
+    };
+    let previous = std::mem::replace(&mut visitor.receiver_bindings, bindings);
+    for arg in &signature.inputs {
+        if let syn::FnArg::Typed(arg) = arg
+            && let Some((name, _)) = receiver_binding(&arg.pat)
+        {
+            record_receiver_binding(visitor, name, Some(&arg.ty));
+        }
+    }
+    walk(visitor);
+    visitor.receiver_bindings = previous;
 }

@@ -1,0 +1,27 @@
+[package]
+name = "sace-adapter-py"
+description = "SACE native Python LanguageAdapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+ruff_python_ast = "=0.0.15"
+ruff_python_parser = "=0.0.15"
+ruff_text_size = "=0.0.15"
+sace-adapter-config.workspace = true
+sace-engine.workspace = true
+sace-model.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+
+[lints]
+workspace = true
+[dev-dependencies]
+sace-adapter-stdio.workspace = true

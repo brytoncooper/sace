@@ -107,7 +107,7 @@ const DEFAULT_EXTENSIONS: &[(&str, &str)] = &[
 ];
 
 struct Routed {
-    adapter: Box<dyn LanguageAdapter>,
+    adapter: Arc<dyn LanguageAdapter>,
     mode: SoundnessMode,
 }
 
@@ -194,6 +194,16 @@ impl RouterAdapter {
         &mut self,
         language: impl Into<String>,
         adapter: Box<dyn LanguageAdapter>,
+        mode: SoundnessMode,
+    ) {
+        self.register_shared_with_mode(language, Arc::from(adapter), mode);
+    }
+
+    /// Register a route that can share its adapter with another router.
+    pub fn register_shared_with_mode(
+        &mut self,
+        language: impl Into<String>,
+        adapter: Arc<dyn LanguageAdapter>,
         mode: SoundnessMode,
     ) {
         self.routes
@@ -637,7 +647,7 @@ impl LanguageAdapter for RouterAdapter {
     fn validation_auxiliary_files(&self) -> Vec<String> {
         self.routes
             .values()
-            .flat_map(|route| route.adapter.validation_auxiliary_files())
+            .flat_map(|route| route.adapter.known_validation_auxiliary_files())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -716,8 +726,12 @@ impl LanguageAdapter for RouterAdapter {
                 .insert(sid.clone());
         }
         for (lang, route) in &self.routes {
-            let auxiliary = route.adapter.validation_auxiliary_files();
             let mut ids = groups.remove(lang.as_str()).unwrap_or_default();
+            let auxiliary = if ids.is_empty() {
+                route.adapter.known_validation_auxiliary_files()
+            } else {
+                route.adapter.validation_auxiliary_files()
+            };
             if !auxiliary.is_empty() {
                 ids.extend(
                     to_check

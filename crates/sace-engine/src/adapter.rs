@@ -126,6 +126,12 @@ pub trait LanguageAdapter: Send + Sync {
         Vec::new()
     }
 
+    /// Auxiliary inputs already known without negotiating with a sidecar. Routers use
+    /// this for languages that are not the direct targets of the operation.
+    fn known_validation_auxiliary_files(&self) -> Vec<String> {
+        self.validation_auxiliary_files()
+    }
+
     /// Repo-relative paths of files in OTHER languages that the symbols under validation (and
     /// the rest of `snapshot` the validator compiles with them) read at compile time, e.g. Rust
     /// `include_str!` / `include_bytes!` / `include!` targets. The polyglot router projects each
@@ -414,13 +420,27 @@ pub struct MovePlan {
     pub runtime_persistence_warnings: Vec<RuntimePersistenceWarning>,
 }
 
-/// Match an input file name or a relative path suffix on component boundaries.
+/// Match a repo-relative suffix on component boundaries. A single `*` in the
+/// last component matches any number of characters within that component.
 pub fn matches_validation_auxiliary_file(path: &str, files: &[String]) -> bool {
     files.iter().any(|file| {
-        path == file
-            || path
-                .strip_suffix(file)
-                .is_some_and(|prefix| prefix.ends_with('/'))
+        let Some((prefix, suffix)) = file.split_once('*') else {
+            return path == file
+                || path
+                    .strip_suffix(file)
+                    .is_some_and(|before| before.ends_with('/'));
+        };
+        if suffix.contains(['/', '*']) {
+            return false;
+        }
+        std::iter::once(path)
+            .chain(path.match_indices('/').map(|(index, _)| &path[index + 1..]))
+            .any(|candidate| {
+                candidate
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    .is_some_and(|matched| !matched.contains('/'))
+            })
     })
 }
 

@@ -473,14 +473,28 @@ fn export_changed_containers(
                         })
                         .collect()
                 };
-                splice_container_text(
-                    &base_text,
-                    &to_text(&base_idx),
-                    &to_text(&target_idx),
-                    &projected_header_lines(&base_proj, &path),
-                    &projected_header_lines(&target_proj, &path),
-                )
-                .map(|t| (t, base_text))
+                let base_header = projected_header_lines(&base_proj, &path);
+                let target_header = projected_header_lines(&target_proj, &path);
+                let splice = |before: &[MemberText], after: &[MemberText]| {
+                    splice_container_text(&base_text, before, after, &base_header, &target_header)
+                };
+                splice(&to_text(&base_idx), &to_text(&target_idx))
+                    .or_else(|| {
+                        let before = base_idx.live(&cid);
+                        let after = target_idx.live(&cid);
+                        if !before
+                            .iter()
+                            .chain(after)
+                            .any(|symbol| symbol.parent_id.is_some())
+                        {
+                            return None;
+                        }
+                        splice(
+                            &projected_scope_members(before, &base_proj, &path)?,
+                            &projected_scope_members(after, &target_proj, &path)?,
+                        )
+                    })
+                    .map(|t| (t, base_text))
             }
             None => None,
         };
@@ -1581,3 +1595,65 @@ pub fn advance_worktree(repo: &Path, to: &str) -> WorktreeSync {
 }
 
 pub mod pr;
+
+/// Fold mapped structural children into their enclosing declaration for surgical export.
+/// Only use ranges when an outer symbol's map encloses every child in the same file.
+fn projected_scope_members(
+    members: &[&SymbolVersion],
+    projection: &sace_model::ProjectedContainer,
+    path: &str,
+) -> Option<Vec<MemberText>> {
+    let source = projection.files.get(path)?;
+    let mut ranges = BTreeMap::<&str, (usize, usize)>::new();
+    for entry in projection.maps.get(path)? {
+        if let Some(id) = entry.symbol_id.as_deref() {
+            ranges
+                .entry(id)
+                .and_modify(|range| {
+                    range.0 = range.0.min(entry.start_byte);
+                    range.1 = range.1.max(entry.end_byte);
+                })
+                .or_insert((entry.start_byte, entry.end_byte));
+        }
+    }
+    let roots: BTreeSet<_> = members
+        .iter()
+        .filter(|symbol| symbol.parent_id.is_none())
+        .map(|symbol| symbol.symbol_id.as_str())
+        .collect();
+    let mut parents = BTreeSet::new();
+    for child in members {
+        let Some(parent) = child.parent_id.as_deref() else {
+            continue;
+        };
+        let &(start, end) = ranges.get(child.symbol_id.as_str())?;
+        let &(parent_start, parent_end) = ranges.get(parent)?;
+        if !roots.contains(parent) || start < parent_start || end > parent_end {
+            return None;
+        }
+        parents.insert(parent);
+    }
+
+    let mut result = Vec::new();
+    let mut previous_end = 0;
+    for symbol in members.iter().filter(|symbol| symbol.parent_id.is_none()) {
+        let &(start, end) = ranges.get(symbol.symbol_id.as_str())?;
+        if start < previous_end {
+            return None;
+        }
+        previous_end = end;
+        let body = if parents.contains(symbol.symbol_id.as_str()) {
+            source
+                .get(start..end)?
+                .trim_end_matches(['\r', '\n'])
+                .replace("\r\n", "\n")
+        } else {
+            symbol.body.clone()
+        };
+        result.push(MemberText {
+            symbol_id: symbol.symbol_id.clone(),
+            body,
+        });
+    }
+    Some(result)
+}

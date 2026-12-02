@@ -42,6 +42,7 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
     }
     let mut languages = BTreeSet::new();
     let mut project_roots = BTreeSet::new();
+    let mut enable_python = false;
     let paths = String::from_utf8_lossy(&output.stdout);
     for path in paths.split_terminator('\0').map(Path::new) {
         match path.extension().and_then(|value| value.to_str()) {
@@ -56,9 +57,7 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
                     "sace-adapter-ts.js",
                 ));
             }
-            Some("py" | "pyi") => {
-                languages.insert(("python", "sace-adapter-py", "python3", "sace_adapter_py.py"));
-            }
+            Some("py" | "pyi") => enable_python = true,
             Some("qnt") => {
                 languages.insert((
                     "quint",
@@ -95,6 +94,9 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
+    if enable_python {
+        adapters.push("python=builtin".into());
+    }
     let mut missing_adapters = Vec::new();
     for (language, executable, runtime, script) in languages {
         let command = if let Some(executable) = program(&bin, executable) {

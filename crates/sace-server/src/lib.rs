@@ -48,6 +48,8 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub default_lease_ms: u64,
     pub compiler_workers_per_repo: usize,
+    /// See [`registry::RegistryConfig::adapter_idle_secs`] (`0` disables idle reaping).
+    pub adapter_idle_secs: u64,
     pub max_compile_queue: usize,
     pub rate_limit_per_sec: u32,
     /// See [`registry::RegistryConfig::two_phase_max_symbols`] (`0` disables two-phase commits).
@@ -80,6 +82,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("./sace-data"),
             default_lease_ms: 15 * 60 * 1000,
             compiler_workers_per_repo: default_compiler_workers(),
+            adapter_idle_secs: registry::DEFAULT_ADAPTER_IDLE_SECS,
             max_compile_queue: 256,
             rate_limit_per_sec: 120,
             two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
@@ -323,7 +326,8 @@ pub struct MaintenanceReport {
 
 /// One background maintenance pass, run by `serve` every few seconds: for every currently OPEN
 /// repo handle (closed repos are reaped when next opened; this never opens one), run
-/// [`registry::RepoHandle::reaper_tick`] on the blocking pool — expired durable leases are
+/// adapter idle reaping and [`registry::RepoHandle::reaper_tick`] on the blocking pool.
+/// Expired durable leases are
 /// deleted and unpinned, and the MCP engine tx of every lease whose row is gone is aborted and
 /// unpinned — then refresh `sace_leases_reaped_total`, `sace_active_txs` and
 /// `sace_compiler_queue_depth`. Uses the registry's non-LRU-touching snapshot, so ticks never
@@ -336,7 +340,12 @@ pub async fn maintenance_tick(state: &AppState) -> MaintenanceReport {
         report.compiler_queued = report
             .compiler_queued
             .saturating_add(handle.compiler_pool().queued());
-        match tokio::task::spawn_blocking(move || handle.reaper_tick()).await {
+        match tokio::task::spawn_blocking(move || {
+            handle.reap_idle_adapters();
+            handle.reaper_tick()
+        })
+        .await
+        {
             Ok(Ok(tick)) => {
                 report.leases_reaped += tick.leases_reaped;
                 report.mcp_txs_aborted += tick.mcp_txs_aborted;

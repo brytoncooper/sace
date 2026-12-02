@@ -261,6 +261,74 @@ pub fn import_files(root: &Path, wanted: &[String]) -> Result<Snapshot, String> 
     Ok(snap)
 }
 
+/// Keep inter-item trivia in the parent, with stable ID slots for its children.
+fn impl_children(parent: &mut SymbolVersion, taken: &mut BTreeSet<String>) -> Vec<SymbolVersion> {
+    let extracted = crate::extract::extract_impl_members(&parent.body);
+    if extracted.is_empty() {
+        return Vec::new();
+    }
+    let prefix = crate::project::IMPL_LAYOUT_PREFIX;
+    let mut trivia = Vec::with_capacity(extracted.len() + 1);
+    let mut end = 0;
+    for member in &extracted {
+        trivia.push(&parent.body[end..member.range.start]);
+        end = member.range.end;
+    }
+    trivia.push(&parent.body[end..]);
+    let mut key = 0u64;
+    let marker = loop {
+        let candidate = format!("/*sace-rs-impl-slot-{key}:");
+        if !trivia.iter().any(|gap| gap.contains(&candidate)) {
+            break candidate;
+        }
+        key += 1;
+    };
+    let mut shell = format!("{prefix}{key}*/");
+    let mut previous_end = 0;
+    let mut names = BTreeMap::new();
+    let mut children = Vec::with_capacity(extracted.len());
+    for (index, member) in extracted.into_iter().enumerate() {
+        let info = member.info;
+        let count = names
+            .entry((info.namespace, info.name.clone()))
+            .or_insert(0);
+        let name = if *count == 0 {
+            info.name
+        } else {
+            format!("{}#{}", info.name, count)
+        };
+        *count += 1;
+        let slug = sanitize(&name.replace('#', "_"));
+        let id = unique_id(
+            taken,
+            &[
+                format!("{}__{slug}", parent.symbol_id),
+                format!("{}__{}_{slug}", parent.symbol_id, info.namespace),
+            ],
+            &format!("{}:{}:{name}", parent.symbol_id, info.namespace),
+        );
+        shell.push_str(&parent.body[previous_end..member.range.start]);
+        shell.push_str(&format!("{marker}{id}*/"));
+        previous_end = member.range.end;
+        let mut child = parent.clone();
+        child.symbol_id = id;
+        child.parent_id = Some(parent.symbol_id.clone());
+        child.kind = info.kind.into();
+        child.namespace = info.namespace.into();
+        child.display_name = name;
+        child.visibility = info.visibility;
+        child.body = parent.body[member.range].to_string();
+        child.doc = member.doc;
+        child.contract = Contract::new(LANGUAGE, &member.surface);
+        child.order_rank = index as u64;
+        children.push(child);
+    }
+    shell.push_str(&parent.body[previous_end..]);
+    parent.body = shell;
+    parent.contract = Contract::new(LANGUAGE, &surface_for(&parent.body));
+    children
+}
+
 /// [`build_snapshot`] with the import root, whose `Cargo.toml`s name the library crates that
 /// integration tests, examples, benches and binaries refer to (see `CrateIndex::build_in`).
 pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Snapshot {
@@ -304,7 +372,7 @@ pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Sna
             if it.kind == "macro" {
                 ordering_sensitive = true;
             }
-            let sv = SymbolVersion {
+            let mut sv = SymbolVersion {
                 symbol_id: sid.clone(),
                 alive: true,
                 language: LANGUAGE.into(),
@@ -327,6 +395,12 @@ pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Sna
                 sym_ver: 0,
             };
             members.push(sid.clone());
+            if sv.kind == "impl" {
+                for child in impl_children(&mut sv, &mut taken_sym) {
+                    members.push(child.symbol_id.clone());
+                    symbols.insert(child.symbol_id.clone(), child);
+                }
+            }
             symbols.insert(sid, sv);
         }
         let file_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -364,9 +438,10 @@ pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Sna
         .map(|sv| (sv.symbol_id.clone(), idx.refs_for(sv).0))
         .collect();
     for (sid, edges) in refs {
-        let sv = snap.symbols.get_mut(&sid).unwrap();
-        sv.refs = edges.into_iter().collect();
-        sv.rehash();
+        if let Some(sv) = snap.symbols.get_mut(&sid) {
+            sv.refs = edges.into_iter().collect();
+            sv.rehash();
+        }
     }
     let deps: BTreeMap<String, _> = snap
         .containers
@@ -374,9 +449,10 @@ pub fn build_snapshot_in(files: &[(String, String)], root: Option<&Path>) -> Sna
         .map(|cid| (cid.clone(), idx.dep_order(&snap, cid)))
         .collect();
     for (cid, d) in deps {
-        let c = snap.containers.get_mut(&cid).unwrap();
-        c.dep_order = d;
-        c.rehash();
+        if let Some(c) = snap.containers.get_mut(&cid) {
+            c.dep_order = d;
+            c.rehash();
+        }
     }
     snap.compute_id();
     snap

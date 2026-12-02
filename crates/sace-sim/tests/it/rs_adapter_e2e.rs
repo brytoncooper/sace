@@ -250,8 +250,8 @@ fn contract_of(adapter: &StdioAdapter, body: &str, name: &str) -> Contract {
     contract
 }
 
-/// Project every container of `snap` into `out_dir` and verify the `SymbolMap` byte ranges slice
-/// exactly each symbol body out of the (non-ASCII) UTF-8 file.
+/// Verify the projected UTF-8 file is covered by disjoint byte ranges and every leaf range
+/// contains the exact symbol body. Split impl parents map the trivia on either side of children.
 fn project_all(adapter: &StdioAdapter, snap: &Snapshot, out_dir: &Path) {
     for ctr_id in snap.containers.keys() {
         let proj = adapter.project_container(snap, ctr_id).unwrap();
@@ -260,10 +260,23 @@ fn project_all(adapter: &StdioAdapter, snap: &Snapshot, out_dir: &Path) {
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
             fs::write(&dest, content).unwrap();
             let bytes = content.as_bytes();
+            let mut end = 0;
+            let mut mapped = BTreeMap::<&str, usize>::new();
+            let parents: BTreeSet<&str> = snap
+                .live_symbols()
+                .filter(|(_, symbol)| symbol.container_id == *ctr_id)
+                .filter_map(|(_, symbol)| symbol.parent_id.as_deref())
+                .collect();
             for entry in &proj.maps[rel_path] {
-                let Some(sid) = &entry.symbol_id else {
+                assert_eq!(entry.start_byte, end, "noncontiguous map in {rel_path}");
+                end = entry.end_byte;
+                let Some(sid) = entry.symbol_id.as_deref() else {
                     continue;
                 };
+                *mapped.entry(sid).or_default() += 1;
+                if parents.contains(sid) {
+                    continue;
+                }
                 let body = snap.symbols[sid].body.as_bytes();
                 let chunk = &bytes[entry.start_byte..entry.end_byte];
                 assert_eq!(&chunk[..body.len()], body, "SymbolMap range for {sid}");
@@ -271,6 +284,22 @@ fn project_all(adapter: &StdioAdapter, snap: &Snapshot, out_dir: &Path) {
                     chunk[body.len()..].iter().all(|b| *b == b'\n'),
                     "SymbolMap tail for {sid}"
                 );
+            }
+            assert_eq!(end, bytes.len(), "map does not cover {rel_path}");
+            for (sid, symbol) in snap
+                .live_symbols()
+                .filter(|(_, symbol)| symbol.container_id == *ctr_id)
+            {
+                let ranges = mapped[sid.as_str()];
+                if parents.contains(sid.as_str()) {
+                    assert_eq!(symbol.kind, "impl");
+                    assert!(
+                        ranges > 1,
+                        "impl parent must map around its children: {sid}"
+                    );
+                } else {
+                    assert_eq!(ranges, 1, "expected one range for {sid}");
+                }
             }
         }
     }
@@ -466,6 +495,16 @@ fn rust_import_project_roundtrip_and_live_cargo_check() {
     let impl_money = find_sym(&snap1, "impl_Money");
     let impl_display = find_sym(&snap1, "impl_Display_for_Money");
     let impl_priced = find_sym(&snap1, "impl_Priced_for_Money");
+    let from_cents = find_sym(&snap1, "from_cents");
+    let add = find_sym(&snap1, "add");
+    let fmt = find_sym(&snap1, "fmt");
+    for (child, parent) in [
+        (from_cents, impl_money),
+        (add, impl_money),
+        (fmt, impl_display),
+    ] {
+        assert_eq!(child.parent_id.as_deref(), Some(parent.symbol_id.as_str()));
+    }
     let tax = find_sym(&snap1, "calculate_tax");
     let disc = find_sym(&snap1, "apply_discount");
     let rate = find_sym(&snap1, "DEFAULT_RATE");
@@ -503,8 +542,12 @@ fn rust_import_project_roundtrip_and_live_cargo_check() {
         "#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct Money { pub cents: i64, }"
     );
     assert_eq!(
-        impl_money.contract.surface,
-        "impl Money { pub fn from_cents(cents: i64) -> Self; pub fn add(self, other: Money) -> Money; }"
+        from_cents.contract.surface,
+        "pub fn from_cents(cents: i64) -> Self;"
+    );
+    assert_eq!(
+        add.contract.surface,
+        "pub fn add(self, other: Money) -> Money;"
     );
     assert_eq!(rate.contract.surface, "pub const DEFAULT_RATE: f64;");
     assert!(
@@ -519,8 +562,8 @@ fn rust_import_project_roundtrip_and_live_cargo_check() {
     // Intra-crate refs: calls, type refs, value refs, trait impls, macro uses, re-exports.
     assert!(has_edge(tax, &money.symbol_id, EdgeKind::TypeRef));
     assert!(
-        has_edge(tax, &impl_money.symbol_id, EdgeKind::Calls),
-        "Money::from_cents → impl Money"
+        has_edge(tax, &from_cents.symbol_id, EdgeKind::Calls),
+        "Money::from_cents resolves to the associated function"
     );
     assert!(has_edge(disc, &money.symbol_id, EdgeKind::TypeRef));
     assert!(has_edge(checkout, &tax.symbol_id, EdgeKind::Calls));
@@ -535,11 +578,7 @@ fn rust_import_project_roundtrip_and_live_cargo_check() {
         &cents_macro.symbol_id,
         EdgeKind::References
     ));
-    assert!(has_edge(
-        impl_display,
-        &currency.symbol_id,
-        EdgeKind::References
-    ));
+    assert!(has_edge(fmt, &currency.symbol_id, EdgeKind::References));
     assert!(has_edge(
         impl_priced,
         &priced.symbol_id,
@@ -696,7 +735,6 @@ fn rust_concurrent_same_file_edits_and_breaking_signature_skew_caught_by_rustc()
     let disc_id = find_sym(&root_snap, "apply_discount").symbol_id.clone();
     let checkout_id = find_sym(&root_snap, "checkout_total").symbol_id.clone();
     let money_id = find_sym(&root_snap, "Money").symbol_id.clone();
-    let impl_money_id = find_sym(&root_snap, "impl_Money").symbol_id.clone();
     let tax_ctr = root_snap.symbols[&tax_id].container_id.clone();
 
     // Part A: two agents concurrently edit two DIFFERENT `pub fn`s in the same file `src/tax.rs`.
@@ -938,18 +976,21 @@ fn rust_concurrent_same_file_edits_and_breaking_signature_skew_caught_by_rustc()
         Err(CommitError::ValidationFailed(_))
     ));
 
-    // A face change of `impl Money` (new method) is Compatible; removing one is Breaking.
-    let impl_c = &head.symbols[&impl_money_id].contract;
+    // The adapter still classifies monolithic impl contracts from older snapshots.
+    let impl_c = Contract::new(
+        "rust",
+        "impl Money { pub fn add(self, other: Money) -> Money; }",
+    );
     let grown = Contract::new(
         "rust",
         impl_c.surface.replace(" }", " pub fn zero() -> Self; }"),
     );
     assert_eq!(
-        adapter.classify_compat(impl_c, &grown),
+        adapter.classify_compat(&impl_c, &grown),
         CompatClass::Compatible
     );
     assert_eq!(
-        adapter.classify_compat(&grown, impl_c),
+        adapter.classify_compat(&grown, &impl_c),
         CompatClass::Breaking
     );
 
@@ -1091,10 +1132,20 @@ fn rust_dogfood_sace_on_sace_engine_itself() {
         .iter()
         .map(|c| c["symbol_id"].as_str().unwrap())
         .collect();
+    let engine_impl = find_sym(&snap, "impl_CommitEngine");
+    let overlay_method = snap
+        .live_symbols()
+        .map(|(_, symbol)| symbol)
+        .find(|symbol| {
+            symbol.display_name == "overlay"
+                && symbol.parent_id.as_deref() == Some(engine_impl.symbol_id.as_str())
+        })
+        .expect("CommitEngine::overlay is a child symbol");
     assert!(
-        caller_ids.contains("sym_commit__impl_CommitEngine"),
-        "callers(apply_overlay) must include sym_commit__impl_CommitEngine: {caller_ids:?}"
+        caller_ids.contains(overlay_method.symbol_id.as_str()),
+        "callers(apply_overlay) must include CommitEngine::overlay: {caller_ids:?}"
     );
+    assert!(!caller_ids.contains(engine_impl.symbol_id.as_str()));
     let impl_mem = &snap.symbols["sym_store__impl_ObjectStore_for_MemoryStore"];
     assert!(has_edge(
         impl_mem,
@@ -3235,4 +3286,200 @@ fn rust_commits_validate_a_new_workspace_crate_and_manifests_from_the_graph() {
     drop(mcp);
     drop(router);
     fs::remove_dir_all(tmp).unwrap();
+}
+
+const IMPL_METHODS_RS: &str = concat!(
+    "// Keep this header: €\n\n",
+    "pub struct Foo;\n\n",
+    "#[allow(dead_code)]\n",
+    "impl Foo { // Keep the opening comment.\n",
+    "    #![allow(unused)]\n\n",
+    "    /// Alpha docs.\n",
+    "    pub fn alpha(&self) -> u32 {\n",
+    "        10\n",
+    "    } // Keep the trailing comment.\n\n",
+    "    // Keep this gap and its blank line.\n\n",
+    "\t#[cfg(not(any()))]\n",
+    "\tpub fn beta(&self) -> u32 {\n",
+    "\t    20\n",
+    "\t}\n\n",
+    "    // Keep the closing comment.\n",
+    "}\n\n",
+    "pub fn calls_alpha(foo: &Foo) -> u32 {\n",
+    "    foo.alpha()\n",
+    "}\n\n",
+    "pub fn calls_beta(foo: &Foo) -> u32 {\n",
+    "    foo.beta()\n",
+    "}\n",
+);
+
+fn impl_methods_fixture(tmp: &Path) -> (StdioAdapter, Snapshot) {
+    let repo = tmp.join("repo");
+    write_file(&repo, "Cargo.toml", CARGO_TOML);
+    write_file(&repo, "src/lib.rs", IMPL_METHODS_RS);
+    let adapter = spawn_rs_adapter(&tmp.join("scratch"));
+    let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    (adapter, snapshot)
+}
+
+#[test]
+fn rust_impl_disjoint_method_transactions_rebase_and_preserve_bytes() {
+    let tmp = unique_tmp("impl_mvcc");
+    let (adapter, base) = impl_methods_fixture(&tmp);
+    let parent = find_sym(&base, "impl_Foo");
+    let alpha = find_sym(&base, "alpha");
+    let beta = find_sym(&base, "beta");
+    assert_eq!(alpha.parent_id.as_deref(), Some(parent.symbol_id.as_str()));
+    assert_eq!(beta.parent_id.as_deref(), Some(parent.symbol_id.as_str()));
+    assert!(alpha.order_rank < beta.order_rank);
+    let projection = adapter
+        .project_container(&base, &parent.container_id)
+        .unwrap();
+    assert_eq!(
+        projection.files["src/lib.rs"].as_bytes(),
+        IMPL_METHODS_RS.as_bytes()
+    );
+
+    let mut store = SqliteStore::open_in_memory(2).unwrap();
+    store.ensure_root(base.clone(), "main").unwrap();
+    let mut engine = CommitEngine::new(2);
+    let tx_alpha = engine.begin_tx(&mut store, "alpha-agent", "main").unwrap();
+    let tx_beta = engine.begin_tx(&mut store, "beta-agent", "main").unwrap();
+
+    for (tx, method, old, new) in [(tx_alpha, alpha, "10", "101"), (tx_beta, beta, "20", "202")] {
+        let mut edit = method.clone();
+        assert!(edit.body.contains(old), "method body: {}", edit.body);
+        edit.body = edit.body.replace(old, new);
+        let diagnostics = engine
+            .stage_write(&store, &adapter, tx, edit, BTreeSet::new())
+            .unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    let alpha_commit = engine.commit(&mut store, &adapter, tx_alpha).unwrap();
+    let rebased = engine.rebase_tx(&mut store, &adapter, tx_beta).unwrap();
+    assert_eq!(rebased.new_base_commit, alpha_commit.commit_id);
+    assert!(rebased.conflicting_symbols.is_empty(), "{rebased:?}");
+    assert!(rebased.conflicting_containers.is_empty(), "{rebased:?}");
+    assert!(rebased.advisory_diagnostics.is_empty(), "{rebased:?}");
+    let beta_commit = engine.commit(&mut store, &adapter, tx_beta).unwrap();
+    assert_eq!(beta_commit.parents, vec![alpha_commit.commit_id]);
+
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert_eq!(head.symbols[&parent.symbol_id], *parent);
+    let project = adapter
+        .project_container(&head, &parent.container_id)
+        .unwrap();
+    let expected = IMPL_METHODS_RS.replace("10", "101").replace("20", "202");
+    assert_eq!(project.files["src/lib.rs"].as_bytes(), expected.as_bytes());
+    fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
+fn rust_impl_calls_and_scoped_diagnostics_target_child_methods() {
+    let tmp = unique_tmp("impl_scope");
+    let (adapter, base) = impl_methods_fixture(&tmp);
+    let alpha = find_sym(&base, "alpha");
+    let beta = find_sym(&base, "beta");
+    let alpha_caller = find_sym(&base, "calls_alpha");
+    let beta_caller = find_sym(&base, "calls_beta");
+    assert!(has_edge(alpha_caller, &alpha.symbol_id, EdgeKind::Calls));
+    assert!(has_edge(beta_caller, &beta.symbol_id, EdgeKind::Calls));
+    assert_eq!(
+        adapter.impacted(&base, &alpha.symbol_id),
+        BTreeSet::from([alpha_caller.symbol_id.clone()])
+    );
+    assert_eq!(
+        adapter.impacted(&base, &beta.symbol_id),
+        BTreeSet::from([beta_caller.symbol_id.clone()])
+    );
+
+    let mut store = SqliteStore::open_in_memory(2).unwrap();
+    store.ensure_root(base.clone(), "main").unwrap();
+    let mut engine = CommitEngine::new(2);
+    let tx = engine.begin_tx(&mut store, "scope-agent", "main").unwrap();
+    let mut changed = alpha.clone();
+    changed.body = alpha
+        .body
+        .replace("alpha(&self)", "alpha(&self, value: u32)")
+        .replace("10", "value");
+    engine
+        .stage_write(&store, &adapter, tx, changed, BTreeSet::new())
+        .unwrap();
+    let Err(CommitError::ValidationFailed(diagnostics)) = engine.commit(&mut store, &adapter, tx)
+    else {
+        panic!("a signature change with a stale caller must fail validation");
+    };
+    assert!(!diagnostics.is_empty());
+    assert!(
+        diagnostics.iter().all(|diag| {
+            diag.symbol_id == alpha_caller.symbol_id && diag.message.contains("E0061")
+        }),
+        "{diagnostics:?}"
+    );
+    engine.abort(&mut store, tx).unwrap();
+
+    let broken_body = beta.body.replace("20", "false");
+    let broken = with_body(&base, &beta.symbol_id, &broken_body);
+    let diagnostics = adapter
+        .validate_scoped(&broken, &BTreeSet::from([beta.symbol_id.clone()]))
+        .expect_err("the changed method must fail type checking");
+    let expected_line = u32::try_from(
+        broken_body
+            .lines()
+            .position(|line| line.contains("false"))
+            .unwrap()
+            + 1,
+    )
+    .unwrap();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].symbol_id, beta.symbol_id);
+    assert_eq!(diagnostics[0].line, expected_line);
+    assert!(diagnostics[0].message.contains("E0308"), "{diagnostics:?}");
+    fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
+fn rust_impl_associated_call_rename_preserves_method_identity() {
+    let tmp = unique_tmp("impl_rename");
+    let repo = tmp.join("repo");
+    let source = IMPL_METHODS_RS.replace("foo.alpha()", "Foo::alpha(foo)");
+    write_file(&repo, "Cargo.toml", CARGO_TOML);
+    write_file(&repo, "src/lib.rs", &source);
+    let adapter = spawn_rs_adapter(&tmp.join("scratch"));
+    let base = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let alpha = find_sym(&base, "alpha");
+    let beta = find_sym(&base, "beta");
+    let caller = find_sym(&base, "calls_alpha");
+    assert!(has_edge(caller, &alpha.symbol_id, EdgeKind::Calls));
+
+    let mut store = SqliteStore::open_in_memory(2).unwrap();
+    store.ensure_root(base.clone(), "main").unwrap();
+    let mut mcp = Mcp {
+        server: McpServer::new(2, 10),
+        store,
+        adapter: &adapter,
+    };
+    let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    mcp.ok(
+        "rename_symbol",
+        json!({ "tx_id": tx, "symbol_id": alpha.symbol_id, "new_name": "first" }),
+    );
+    mcp.ok("commit", json!({ "tx_id": tx }));
+    let (_, head) = mcp.store.head_snapshot("main").unwrap();
+    let renamed = &head.symbols[&alpha.symbol_id];
+    assert_eq!(renamed.display_name, "first");
+    assert_eq!(renamed.parent_id, alpha.parent_id);
+    assert_eq!(head.symbols[&beta.symbol_id], *beta);
+    assert!(
+        head.symbols[&caller.symbol_id]
+            .body
+            .contains("Foo::first(foo)")
+    );
+    assert!(has_edge(
+        &head.symbols[&caller.symbol_id],
+        &renamed.symbol_id,
+        EdgeKind::Calls
+    ));
+    fs::remove_dir_all(&tmp).unwrap();
 }

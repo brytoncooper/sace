@@ -30,12 +30,30 @@ fn byte_offset(line_starts: &[usize], src: &str, lc: LineColumn) -> Option<usize
     Some(line_start + col_bytes)
 }
 
-fn collect(stream: TokenStream, in_brace: bool, old: &str, out: &mut Vec<proc_macro2::Span>) {
+#[derive(Default)]
+struct RenameMatches {
+    ordinary: Vec<proc_macro2::Span>,
+    self_members: Vec<proc_macro2::Span>,
+}
+
+fn collect(
+    stream: TokenStream,
+    in_brace: bool,
+    in_method: bool,
+    old: &str,
+    out: &mut RenameMatches,
+) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     for (i, tok) in tokens.iter().enumerate() {
         match tok {
             TokenTree::Group(g) => {
-                collect(g.stream(), g.delimiter() == Delimiter::Brace, old, out);
+                collect(
+                    g.stream(),
+                    g.delimiter() == Delimiter::Brace,
+                    in_method,
+                    old,
+                    out,
+                );
             }
             TokenTree::Ident(id) if id == old => {
                 let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
@@ -50,6 +68,13 @@ fn collect(stream: TokenStream, in_brace: bool, old: &str, out: &mut Vec<proc_ma
                 );
                 // `x.old` field / method — but `a..old` (a range) is a value use.
                 let member = punct(prev, '.') && !punct(prev2, '.');
+                let self_method = in_method
+                    && member
+                    && matches!(prev2, Some(TokenTree::Ident(receiver)) if receiver == "self")
+                    && (matches!(next, Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                        || (punct(next, ':')
+                            && punct(next2, ':')
+                            && punct(tokens.get(i + 3), '<')));
                 // `S { old: 1 }` / `struct S { old: T }` field name (not `old::path`).
                 // `let old: T` / `let mut old: T` is a binding, renamed with its uses.
                 let binding = matches!(
@@ -64,8 +89,16 @@ fn collect(stream: TokenStream, in_brace: bool, old: &str, out: &mut Vec<proc_ma
                         next,
                         Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint
                     );
-                if !lifetime && !member && !field_name {
-                    out.push(id.span());
+                let self_qualified = in_method
+                    && punct(prev, ':')
+                    && punct(prev2, ':')
+                    && i.checked_sub(3).and_then(|n| tokens.get(n)).is_some_and(
+                        |token| matches!(token, TokenTree::Ident(name) if name == "Self"),
+                    );
+                if self_method || self_qualified {
+                    out.self_members.push(id.span());
+                } else if !lifetime && !member && !field_name {
+                    out.ordinary.push(id.span());
                 }
             }
             _ => {}
@@ -73,14 +106,14 @@ fn collect(stream: TokenStream, in_brace: bool, old: &str, out: &mut Vec<proc_ma
     }
 }
 
-/// Rename identifier `old` -> `new` in `body`. `_is_definition` is accepted for protocol parity
-/// with the other adapters: Rust item names and their uses are the same identifier tokens.
+/// Rewrite identifier tokens, including statically recognizable `self` calls in methods.
 pub fn rename_symbol_body(
     body: &str,
     old: &str,
     new: &str,
-    _is_definition: bool,
+    is_definition: bool,
 ) -> Result<Renamed, String> {
+    let old = crate::resolve::base_name(old);
     if old.is_empty() || old == new || !body.contains(old) {
         return Ok(Renamed {
             body: body.to_string(),
@@ -95,8 +128,15 @@ pub fn rename_symbol_body(
     let stream: TokenStream = body
         .parse()
         .map_err(|e| format!("rename_symbol_body: cannot tokenize body: {e}"))?;
-    let mut spans = Vec::new();
-    collect(stream, false, old, &mut spans);
+    let mut matches = RenameMatches::default();
+    let in_method = matches!(syn::parse_str::<syn::ImplItem>(body),
+        Ok(syn::ImplItem::Fn(f)) if f.sig.receiver().is_some());
+    collect(stream, false, in_method, old, &mut matches);
+    // A caller with ordinary occurrences could refer to a free function with the same name.
+    // The context-free rename API provides no target identity to disambiguate those forms.
+    if is_definition || matches.ordinary.is_empty() {
+        matches.ordinary.extend(matches.self_members);
+    }
 
     let mut line_starts = vec![0usize];
     for (i, b) in body.bytes().enumerate() {
@@ -105,7 +145,7 @@ pub fn rename_symbol_body(
         }
     }
     let mut edits: Vec<(usize, usize)> = Vec::new();
-    for span in spans {
+    for span in matches.ordinary {
         let start = byte_offset(&line_starts, body, span.start())
             .ok_or("rename_symbol_body: span outside body")?;
         let end = start + old.len();
@@ -249,6 +289,29 @@ mod tests {
         assert!(r.body.contains("/// calls calc"));
         assert!(r.body.contains("<'calc>"));
         assert!(r.body.contains("S { calc: 1 }"));
+    }
+
+    #[test]
+    fn renames_calls_on_self_inside_a_method() {
+        let body = "fn calc(&self, other: &Other) { self.calc::<u8>(); Self::calc(self); other.calc(); let _ = self.calc; }";
+        let renamed = rename_symbol_body(body, "calc", "compute", true).unwrap();
+        assert_eq!(renamed.replacements, 3);
+        assert_eq!(
+            renamed.body,
+            "fn compute(&self, other: &Other) { self.compute::<u8>(); Self::compute(self); other.calc(); let _ = self.calc; }"
+        );
+
+        let caller = rename("fn caller(&self) { self.calc(); Self::calc(self); }");
+        assert_eq!(
+            caller.body,
+            "fn caller(&self) { self.compute(); Self::compute(self); }"
+        );
+
+        let ordinary = rename("fn caller(&self) { calc(); self.calc(); Self::calc(self); }");
+        assert_eq!(
+            ordinary.body,
+            "fn caller(&self) { compute(); self.calc(); Self::calc(self); }"
+        );
     }
 
     #[test]
