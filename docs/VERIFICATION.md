@@ -28,6 +28,16 @@ Run the full suite with `./models/check.sh all` (**375/375 checks passing across
 | 18 | O(k) VM Delta Bundles & SQLite WAL ReadPool (equivalence, hard-link/path safety, tx-owner ACL, pinned reads, lock order) | `models/delta_and_readpool.qnt` | 41/41 | `dr_real` 210,618 (12s) | 9/9 |
 | 19 | Atomic Live Adapter Promotion (byte-exact gate, fail-closed `422`, journaled crash recovery, MVCC tx safety, Admin + `*`-for-stdio RBAC) | `models/adapter_promotion.qnt` | 28/28 | `pr_real` 56,966 (17s) | 8/8 |
 
+**Quint ↔ Rust conformance.** Run `cargo test -p sace-sim --test it quint_conformance` to
+replay the checked-in ITF fixtures offline. To regenerate them, install the pinned Quint
+toolchain with `npm ci --prefix models`, then run `bash models/check.sh traces` from the
+repository root. The fixed schedules exercise the commit, rebase, and merge engines and
+check the expected outcome and observable state at each step. A rejected commit in the
+Quint model clears its transaction. The replay checks that Rust kept the transaction
+and its staged writes first, then aborts it to match the model. Rust commit IDs are
+mapped to the model's integer sequence in execution order. The suite also round-trips
+observed Rust execution state through the ITF exporter.
+
 ## 2. Lean 4 Unbounded Proofs (`proofs/`)
 
 Build all proofs with `cd proofs && lake build` (~5 seconds, **42 build jobs across 20 `.lean` files, zero `sorry`, zero custom axioms**, Lean 4.36.0 core with no Mathlib and only standard axioms `propext`, `Quot.sound`, and `Classical.choice` where finite-subset cardinalities require it). `cargo xtask check-sorry` enforces zero `sorry`, `admit`, or `axiom` tokens in CI.

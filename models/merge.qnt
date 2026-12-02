@@ -432,3 +432,69 @@ module sim6 {
 module bugSkipSemantic   { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "skip semantic check").* }
 module bugLastWriterWins { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "last writer wins").* }
 module bugIgnoreDom      { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "ignore dominance").* }
+
+module mergeConformance {
+  import merge(BRANCHES = Set("b1", "b2"), MAX_COMMITS = 8, BUG = "none").*
+
+  var traceStep: int
+  var traceOp: (str, str, str, str)
+  var traceOutcome: str
+
+  action traceInit = all {
+    init,
+    traceStep' = 0,
+    traceOp' = ("init", "", "", ""),
+    traceOutcome' = "Ok",
+  }
+
+  action record(op: (str, str, str, str), outcome: str): bool = all {
+    traceStep' = traceStep + 1,
+    traceOp' = op,
+    traceOutcome' = outcome,
+  }
+
+  action localEdit(b: str, local: str): bool = {
+    val snap = dag.get(heads.get(b)).snap
+    val entry = { ...snap.get("g"), locals: Set(local), bodyVer: nextCid, lastCommit: nextCid }
+    all {
+      commitOnBranch(b, snap.set("g", entry)),
+      record(("local", b, "g", local), "Ok"),
+    }
+  }
+
+  action rename(b: str, sym: str, name: str): bool = {
+    val snap = dag.get(heads.get(b)).snap
+    val entry = { ...snap.get(sym), name: name, metaVer: nextCid, lastCommit: nextCid }
+    all {
+      commitOnBranch(b, snap.set(sym, entry)),
+      record(("rename", b, sym, name), "Ok"),
+    }
+  }
+
+  // Only successful merges (or invariant failures) advance the full model.
+  // Observe conflict classes from the same pure merge decision.
+  action attemptMerge: bool = {
+    val result = mergeCommits(dag, Set(heads.get("b1"), heads.get("b2")))
+    all {
+      if (result.ok) nWayMerge("b1")
+      else all {
+        dag' = dag, heads' = heads, nextCid' = nextCid,
+        silentOverwrite' = silentOverwrite, falseConflict' = falseConflict,
+      },
+      record(("merge", "b1", "b2", ""),
+        if (result.ok) "Ok"
+        else if (result.structuralConflict) "SymbolConflict"
+        else "SemanticConflict"),
+    }
+  }
+
+  action traceNext =
+    if (traceStep == 0) localEdit("b1", "left")
+    else if (traceStep == 1) rename("b2", "g", "x")
+    else if (traceStep == 2) attemptMerge
+    else if (traceStep == 3) rename("b2", "f", "x0")
+    else if (traceStep == 4) rename("b1", "g", "x0")
+    else if (traceStep == 5) attemptMerge
+    else if (traceStep == 6) localEdit("b2", "right")
+    else all { traceStep == 7, attemptMerge }
+}
