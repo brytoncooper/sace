@@ -12,6 +12,7 @@ struct TxOptions {
     #[serde(rename = "ref")]
     ref_name: String,
     tx_id: Option<u64>,
+    intent: Option<String>,
     auto_rebase: bool,
     auto_abort_on_error: bool,
     keep_tx_on_error: bool,
@@ -22,6 +23,7 @@ impl Default for TxOptions {
         Self {
             ref_name: "main".into(),
             tx_id: None,
+            intent: None,
             auto_rebase: true,
             auto_abort_on_error: true,
             keep_tx_on_error: false,
@@ -47,7 +49,9 @@ struct Step {
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Op {
+pub(crate) enum Op {
+    Head,
+    Branch,
     List,
     Search,
     Grep,
@@ -66,8 +70,10 @@ enum Op {
 }
 
 impl Op {
-    const NAMES: [&str; 15] = [
+    pub(crate) const NAMES: [&str; 17] = [
         "list",
+        "head",
+        "branch",
         "search",
         "grep",
         "callers",
@@ -99,6 +105,11 @@ impl Op {
 
     fn tool(self, container: bool, args: &Map<String, Value>, in_tx: bool) -> &'static str {
         match self {
+            Self::Head => "head",
+            Self::Branch if args.get("action").and_then(Value::as_str) == Some("create") => {
+                "create_branch"
+            }
+            Self::Branch => "list_branches",
             Self::List => "list_containers",
             Self::Search => "search_symbols",
             Self::Grep => "grep_graph",
@@ -163,6 +174,10 @@ impl Failure {
             .or_else(|| detail.pointer("/error/message").and_then(Value::as_str))
             .unwrap_or("the operation returned an unsuccessful result");
         let (code, hint) = match detail["code"].as_str() {
+            _ if detail.get("hot_symbol").is_some() => (
+                "conflict",
+                "Repeated write conflicts on a hot symbol: inspect detail.hot_symbol.head_diff_preview, land a smaller slice, or split the hot symbol before retrying.",
+            ),
             _ if has_conflicts(&detail) => (
                 "conflict",
                 "Inspect the conflicting symbols or containers in detail before retrying.",
@@ -310,6 +325,7 @@ struct Pipeline<D> {
     dispatch: D,
     tx: TxOptions,
     warnings: WarningDelivery,
+    active_siblings: Option<Value>,
     handles: Handles,
     prior: BTreeMap<String, usize>,
     schemas: Value,
@@ -414,6 +430,14 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<D> {
         };
         let tx_id = self.tx.tx_id;
         let tool = op.tool(container, &args, tx_id.is_some());
+        if op == Op::Branch {
+            match args.remove("action").as_ref().and_then(Value::as_str) {
+                Some("list") => {}
+                Some("create") if args.contains_key("from_ref") => {}
+                Some("create") => return Err(Failure::input("branch create requires from_ref")),
+                _ => return Err(Failure::input("branch action must be list or create")),
+            }
+        }
         if args.contains_key("tx_id") || args.contains_key("ref") {
             return Err(Failure::input("set tx_id and ref under tx, not on a step"));
         }
@@ -493,6 +517,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<D> {
 
     fn commit(&mut self, params: &Value) -> Result<Value, Failure> {
         let mut reply = self.invoke("commit", params.clone());
+        let mut retries = 0;
         if self.tx.auto_rebase {
             for _ in 0..3 {
                 if reply.ok || !clean_base_drift(&reply.result) {
@@ -502,8 +527,14 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<D> {
                 if !rebased.ok || has_conflicts(&rebased.result) {
                     return Err(Failure::from_tool("rebase_tx", rebased.result));
                 }
+                retries += 1;
                 reply = self.invoke("commit", params.clone());
             }
+        }
+        if retries > 0
+            && let Some(result) = reply.result.as_object_mut()
+        {
+            result.insert("auto_rebase_retries".into(), json!(retries));
         }
         check_reply("commit", reply)
     }
@@ -528,6 +559,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<D> {
                     result["cleanup_error"] = reply.result;
                 }
             }
+        }
+        if let Some(siblings) = self.active_siblings {
+            result["active_siblings"] = siblings;
         }
         result["tx_alive"] = json!(self.tx.tx_id.is_some());
         if let Some(id) = self.tx.tx_id {
@@ -703,7 +737,9 @@ fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Resul
     Ok(())
 }
 
-fn has_conflicts(result: &Value) -> bool {
+/// Whether a commit/rebase failure payload carries symbol or container conflicts.
+#[must_use]
+pub fn has_conflicts(result: &Value) -> bool {
     ["conflicting_symbols", "conflicting_containers"]
         .iter()
         .any(|key| {
@@ -713,7 +749,9 @@ fn has_conflicts(result: &Value) -> bool {
         })
 }
 
-fn clean_base_drift(result: &Value) -> bool {
+/// Whether a commit refusal is pure orthogonal base drift that can safely auto-rebase.
+#[must_use]
+pub fn clean_base_drift(result: &Value) -> bool {
     (result["needs_rebase"] == true || result["code"] == "needs_rebase")
         && result["tx_alive"] != false
         && !has_conflicts(result)
@@ -745,6 +783,7 @@ pub fn run(params: &Value, dispatch: impl FnMut(&str, Value) -> ToolResponse) ->
         dispatch,
         tx: TxOptions::default(),
         warnings: WarningDelivery::default(),
+        active_siblings: None,
         handles: Handles::default(),
         prior: BTreeMap::new(),
         schemas: McpServer::tool_schemas(),
@@ -800,7 +839,11 @@ pub fn run(params: &Value, dispatch: impl FnMut(&str, Value) -> ToolResponse) ->
                 ));
             }
             if open_tx {
-                let reply = pipeline.invoke("begin_tx", json!({ "ref": pipeline.tx.ref_name }));
+                let mut begin = json!({ "ref": pipeline.tx.ref_name });
+                if let Some(intent) = &pipeline.tx.intent {
+                    begin["intent"] = json!(intent);
+                }
+                let reply = pipeline.invoke("begin_tx", begin);
                 if !reply.ok {
                     return Err(Failure::from_tool("begin_tx", reply.result));
                 }
@@ -808,6 +851,7 @@ pub fn run(params: &Value, dispatch: impl FnMut(&str, Value) -> ToolResponse) ->
                 if pipeline.tx.tx_id.is_none() {
                     return Err(Failure::from_tool("begin_tx", reply.result));
                 }
+                pipeline.active_siblings = reply.result.get("active_siblings").cloned();
                 open_tx = false;
             }
             let id = step.id.clone();
@@ -961,6 +1005,31 @@ mod tests {
         assert_eq!(list["tools"].as_array().expect("tools").len(), 1);
         assert_eq!(list["tools"][0]["name"], "sgp");
         assert!(list.to_string().len() < 2_000);
+    }
+
+    #[test]
+    fn head_and_branch_operations_reuse_canonical_results() {
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [
+                    {"op": "head"},
+                    {"op": "branch", "action": "create", "name": "feature", "from_ref": "main"},
+                    {"op": "branch", "action": "list"},
+                ],
+            }),
+        ));
+        let head = &result["steps"][0]["result"]["commit_id"];
+        assert!(head.is_string());
+        assert_eq!(&result["steps"][1]["result"]["commit_id"], head);
+        assert_eq!(
+            result["steps"][2]["result"]["branches"][0]["name"],
+            "feature"
+        );
+        assert_eq!(result["tx_alive"], false);
     }
 
     #[test]

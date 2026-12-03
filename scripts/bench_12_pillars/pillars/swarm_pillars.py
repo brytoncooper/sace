@@ -250,12 +250,16 @@ def run_coordinated(ctx):
         result = run_worktree(ctx, prompts, checks[-1])
     else:
         def sace_feature(prompt):
-            return run_agent(
-                ctx, prompt + f" Stage and test in your SACE transaction on {ctx.mcp.ref}; "
-                "use SACE tools exclusively. Commit only after checks pass. "
-                "If the branch advances, use rebase_tx and check again. "
-                "Return a JSON object with the resulting commit_id.",
-            )
+            prompt += f" Land your feature on {ctx.mcp.ref} and return its commit_id in a JSON object."
+            if not ctx.runner.zero_instructions:
+                if ctx.track is TrackKind.SACE_SGP:
+                    prompt += " Use sgp to stage, test and commit the feature."
+                else:
+                    prompt += (
+                        " Stage and test in your SACE transaction. "
+                        "If the branch advances, use rebase_tx and check again."
+                    )
+            return run_agent(ctx, prompt)
 
         with ThreadPoolExecutor(max_workers=ctx.agents) as pool:
             workers = list(pool.map(sace_feature, prompts))
@@ -746,20 +750,27 @@ def measure_sace_seams(ctx, lanes):
     if diff["needs_consolidation"]:
         flagged = sorted({key for signal in diff["seam_signals"] for key in signal["symbol_ids"]})
         containers = sorted({key for signal in diff["seam_signals"] for key in signal["container_paths"]})
-        response = run_agent(
-            ctx, "You are the post-wave Consolidator. Use SACE only. Address the "
+        prompt = (
+            "You are the post-wave Consolidator. Address the "
             f"flagged helpers and dead exports on {ref} while preserving behavior. "
             "Touch only these symbols and their callers, in the flagged containers "
             "or necessary caller containers. Keep the three fixture tests intact. "
-            "Use apply_edits with impacted-only verification. Flagged symbol IDs: "
-            f"{', '.join(flagged)}. Flagged paths: {', '.join(containers)}.",
+            f"Flagged symbol IDs: {', '.join(flagged)}. Flagged paths: {', '.join(containers)}."
         )
+        if not ctx.runner.zero_instructions:
+            tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "apply_edits"
+            prompt += f" Use {tool} with impacted-only verification."
+        response = run_agent(ctx, prompt)
         if not response.ok:
             raise RuntimeError("seam consolidation agent failed")
         result = response.metrics
     after = snapshot_counts()
     for _, check in lanes:
         check_lane(check, ref=ref)
+    result.notes.append(
+        f"Before consolidation, the wave had {len(diff['seam_signals'])} seam signals "
+        f"and needs_consolidation={str(diff['needs_consolidation']).lower()}."
+    )
     result.pass_rate = float(after[0] < before[0] and after[1] < before[1])
     return before, after, result
 

@@ -47,7 +47,8 @@ FIXTURES_DIR = SCRIPTS_DIR / "ab_eval" / "fixtures"
 
 
 
-ALL_TASK_IDS = ("task1_same_file", "task2_refactor", "task3_bughunt", "task4_polyglot_contract")
+ALL_TASK_IDS = ("task1_same_file", "task2_refactor", "task3_bughunt", "task4_polyglot_contract",
+                "task5_shared_interface")
 
 
 
@@ -75,7 +76,7 @@ def describe(proc: subprocess.CompletedProcess) -> str:
 
 
 class ListTasksCliTest(unittest.TestCase):
-    def test_list_tasks_exits_zero_and_lists_all_four_tasks(self) -> None:
+    def test_list_tasks_exits_zero_and_lists_all_registered_tasks(self) -> None:
         proc = run_python([str(CLI), "--list-tasks"], timeout_s=60)
         self.assertEqual(proc.returncode, 0, describe(proc))
         rows = [line.split("\t") for line in proc.stdout.splitlines() if line.strip()]
@@ -215,6 +216,214 @@ class ListTasksCliTest(unittest.TestCase):
         self.assertNotIn("tool_search_calls", legacy)
         self.assertNotIn("first_try_valid_call_rate", legacy)
 
+class SharedInterfaceFixtureTest(unittest.TestCase):
+    def test_fixture_requires_all_independent_handlers_to_be_registered(self) -> None:
+        from ab_eval import fixtures, models, runners
+
+        task, = fixtures.load_tasks(["task5"])
+        self.assertEqual(task.task_id, "task5_shared_interface")
+        self.assertIn("agent index is 3", task.prompt_for(3))
+        handlers = {
+            "label": "normalize_slug(value)",
+            "topic": "'topic:' + normalize_slug(value)",
+            "email": "value.strip().lower()",
+            "preview": "value.strip()[:12]",
+            "word_count": "len(value.split())",
+            "urgent": "value.strip().casefold() == 'high'",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fixture"
+            config = models.EvalConfig(agents=6)
+            runners.write_fixture(task, root, git=False)
+            self.assertTrue(fixtures.fixture_intact(root, task))
+            self.assertFalse(fixtures.TASKS[task.task_id][1](root, config))
+            fields = root / "text_fields.py"
+            with fields.open("a", encoding="utf-8") as stream:
+                stream.write("\n\ndef normalize_slug(value):\n    return '-'.join(value.casefold().split())\n")
+            imports, entries = [], []
+            for name, expression in handlers.items():
+                helper = ", normalize_slug" if name in {"label", "topic"} else ""
+                (root / f"handle_{name}.py").write_text(
+                    f"from text_fields import require_text{helper}\n\n"
+                    f"def handle(payload):\n    value = require_text(payload)\n    return {expression}\n",
+                    encoding="utf-8")
+                imports.append(f"    from handle_{name} import handle as {name}\n")
+                entries.append(f"'{name}': {name}")
+            dispatch = root / "dispatch.py"
+            original = dispatch.read_text(encoding="utf-8")
+            mapping = ", ".join(entries)
+            dispatch.write_text(original.replace('    return {"ping": ping}',
+                                                "".join(imports) + f'    return {{"ping": ping, {mapping}}}'),
+                                encoding="utf-8")
+            self.assertTrue(fixtures.TASKS[task.task_id][1](root, config))
+
+
+class CoordinationScorecardTest(unittest.TestCase):
+    def test_ingests_task_metadata_and_renders_json_and_markdown(self) -> None:
+        from unittest.mock import Mock
+
+        from ab_eval import models, report, runners
+
+        task_id, ref = "task5_shared_interface", "ab-eval/trial"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "agent-metrics.jsonl"
+            def row(ts_ms, tool, session_id="s1", **fields):
+                return json.dumps(dict(ts_ms=ts_ms, tool=tool, session_id=session_id, **fields))
+
+            log.with_suffix(".jsonl.1").write_text("\n".join([
+                row(10, "initialize"),
+                row(12, "initialize", "s2"),
+                row(15, "initialize", "harness", client_name="ab-eval-harness"),
+                row(18, "read_container", branch=ref, sibling_additions_shown=4,
+                    sibling_additions_reused=1),
+            ]) + "\n", encoding="utf-8")
+            log.write_text("\n".join([
+                row(30, "rebase_tx", branch=ref, rebase_outcome="clean"),
+                row(31, "rebase_tx", "s2", branch=ref, rebase_outcome="conflict"),
+                row(40, "sgp", branch=ref, committed=True, written_symbols=3, duration_ms=10,
+                    auto_rebase_retries=1, ok=True, two_phase_path="orthogonal"),
+                row(45, "sgp", "s2", branch=ref, ok=False, error_code="invalid_op"),
+                row(62, "commit", "s2", branch=ref, committed=True, written_symbols=7,
+                    two_phase_path="fast_forward"),
+                row(70, "commit", "harness", branch=ref, client_name="ab-eval-harness",
+                    committed=True, written_symbols=50),
+                row(71, "sgp", "other", branch="ab-eval/other", ok=True,
+                    committed=True, written_symbols=100, auto_rebase_retries=20),
+                '{"ts_ms":',
+            ]), encoding="utf-8")
+            cfg = models.EvalConfig(runner="claude", sace_url="http://example.test",
+                                    sace_metrics_file=log)
+            client = Mock(spec=runners.SaceClient)
+            client.tool.return_value = {"seam_signals": [{"kind": "example"}],
+                                        "needs_consolidation": True}
+            track = models.TrackResult("sace", cfg.model)
+            runners.record_coordination(track, task_id, client, ref, "base", [], root, cfg, 10)
+            client.tool.assert_called_once_with("diff_refs", {
+                "from": "base", "to": ref, "seam_signals": True,
+            })
+            run = models.RunReport("trial", cfg, "now", tracks=[track])
+            json_path, md_path = report.write_outputs(run, root)
+            score = json.loads(json_path.read_text())["tracks"][0]["coordination"][task_id]
+            self.assertEqual(score, {
+                "ttfc_p50_ms": 40,
+                "clean_rebase_rate": 2 / 3,
+                "sibling_reuse_rate": 0.25,
+                "slice_granularity_p50": 3,
+                "seam_signals_count": 1,
+                "needs_consolidation": True,
+                "sgp_auto_rebase_saves": 1,
+                "first_try_valid_call_rate": 0.5,
+                "mvcc_paths": {"fast_forward": 1, "orthogonal": 1},
+            })
+            self.assertEqual(report.load_results(json_path).tracks[0].coordination,
+                             track.coordination)
+            markdown = md_path.read_text()
+            self.assertIn("## Coordination & SGP Scorecard", markdown)
+            self.assertIn(f"| sace | {task_id} | 40 | 66.7% | 25.0% | 3 | 1 | yes | 1 | 50.0% |",
+                          markdown)
+
+    def test_legacy_results_and_seams_only(self) -> None:
+        from ab_eval import models, report, runners
+
+        track = models.TrackResult.from_dict({"track": "sace", "model": "example"})
+        self.assertEqual(track.coordination, {})
+        self.assertNotIn("coordination", track.to_dict())
+        run = models.RunReport("trial", models.EvalConfig(), "now", tracks=[track])
+        self.assertNotIn("Coordination & SGP Scorecard", report.render_markdown(run))
+        score = runners.summarize_coordination(
+            [], {"seam_signals": [], "needs_consolidation": False}, [])
+        self.assertEqual(score.seam_signals_count, 0)
+        self.assertIs(score.needs_consolidation, False)
+        self.assertIsNone(score.ttfc_p50_ms)
+        self.assertIsNone(score.sgp_auto_rebase_saves)
+
+
+class ColdStartTest(unittest.TestCase):
+    def test_cli_flags_preserve_default(self) -> None:
+        from ab_agent_eval import build_parser, config_from_args
+
+        parser = build_parser()
+        for flags, expected in (([], False), (["--with-preamble"], False),
+                                (["--zero-instructions"], True)):
+            with self.subTest(flags=flags):
+                cfg = config_from_args(parser.parse_args(flags), parser)
+                self.assertIs(cfg.zero_instructions, expected)
+
+    def test_sace_prompt_omits_workflow_for_core_and_sgp(self) -> None:
+        from unittest.mock import patch
+
+        from ab_eval import models, runners
+
+        task = models.TaskSpec("example", "Example", "Implement feature {agent_index}.",
+                               check_command=["python3", "check.py", "{agents}"])
+        for profile, tutorial in (("core", "begin_tx"), ("sgp", "the `sgp` MCP tool")):
+            for cold_start in (False, True):
+                with self.subTest(profile=profile, cold_start=cold_start):
+                    config = models.EvalConfig(runner="claude", agents=4, sace_tool_profile=profile,
+                                               zero_instructions=cold_start)
+                    workspace = models.TrackWorkspace("sace", task.task_id, Path("repo"), extra={
+                        "mcp_configs": [Path("mcp.json")], "agent_cwds": [Path("cwd")],
+                        "ref": "trial", "agent_prompts": ["Overridden prompt."],
+                    })
+                    with patch.object(runners, "run_process") as run:
+                        runners.run_agent(config, workspace, task, 0)
+                    argv, cwd, _ = run.call_args.args
+                    prompt = argv[argv.index("-p") + 1]
+                    self.assertEqual(cwd, Path("cwd"))
+                    self.assertIn("--mcp-config", argv)
+                    if cold_start:
+                        self.assertEqual(prompt, "Agent index: 0 (of 4).\nTarget ref: trial.\n"
+                                                 "Check command: python3 check.py 4\n\n"
+                                                 "Overridden prompt.")
+                        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+                        settings = json.loads(argv[argv.index("--settings") + 1])
+                        self.assertFalse(settings["autoMemoryEnabled"])
+                        self.assertIn("**/CLAUDE.md", settings["claudeMdExcludes"])
+                    else:
+                        self.assertIn(tutorial, prompt)
+                        self.assertTrue(prompt.endswith("Overridden prompt."))
+                        self.assertNotIn("--setting-sources", argv)
+
+    def test_repository_and_worktrees_exclude_nested_instruction_files(self) -> None:
+        from ab_eval import fixtures, models
+
+        task = models.TaskSpec("example", "Example", "Implement a feature.", files={
+            "AGENTS.md": "root instructions",
+            "docs/CLAUDE.md": "nested instructions",
+            ".claude/rules/python.md": "user rules",
+            "docs/readme.md": "ordinary content",
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = models.EvalConfig(runner="claude", agents=1, zero_instructions=True)
+            ws = fixtures.prepare_track("worktree", task, cfg, Path(tmp) / "track")
+            for cwd in (ws.root, ws.agent_dir(0)):
+                self.assertFalse(list(cwd.rglob("AGENTS.md")))
+                self.assertFalse(list(cwd.rglob("CLAUDE.md")))
+                self.assertFalse((cwd / ".claude").exists())
+                self.assertEqual((cwd / "docs/readme.md").read_text(), "ordinary content")
+
+    def test_sgp_cold_start_selects_server_discovery_profile(self) -> None:
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+
+        from ab_eval import fixtures, models
+
+        task, = fixtures.load_tasks(["task5"])
+        endpoint = "https://example.test/mcp?profile=core&tag=test"
+        config = models.EvalConfig(runner="claude", agents=1, sace_tool_profile="sgp",
+                                   sace_url=endpoint, zero_instructions=True)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(fixtures.runners, "_read_token", return_value="test-token"),
+              patch.object(fixtures, "sace_client")):
+            workspace = fixtures.prepare_track("sace", task, config, Path(tmp) / "task")
+            self.assertEqual(workspace.sace_url, endpoint)
+            data = json.loads(workspace.extra["mcp_configs"][0].read_text(encoding="utf-8"))
+            agent_url = urlsplit(data["mcpServers"]["sace"]["url"])
+            self.assertEqual(agent_url.path, "/mcp")
+            self.assertEqual(parse_qs(agent_url.query), {"profile": ["sgp"], "tag": ["test"]})
+
+
 
 
 class MockRunEndToEndTest(unittest.TestCase):
@@ -293,7 +502,7 @@ class MockRunEndToEndTest(unittest.TestCase):
                 self.assertEqual(track["task_results"], {t: True for t in ALL_TASK_IDS})
                 self.assertEqual(len(track["agents"]), MOCK_AGENTS * len(ALL_TASK_IDS))
                 summary = track["summary"]
-                self.assertEqual((summary["tasks_passed"], summary["tasks_total"]), (4, 4))
+                self.assertEqual((summary["tasks_passed"], summary["tasks_total"]), (len(ALL_TASK_IDS), len(ALL_TASK_IDS)))
                 self.assertEqual(summary["agents_ok"], summary["agents_total"])
                 self.assertEqual(summary["success_rate"], 1.0)
 

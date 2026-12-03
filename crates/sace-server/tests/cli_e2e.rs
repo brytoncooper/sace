@@ -216,7 +216,7 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
     fixture.cli(&repo, "owner", &["up"])?;
     let token = fs::read_to_string(fixture.root.join("owner/local-admin.token"))?;
     let mut client = HttpMcpClient::new(&ProxyConfig {
-        endpoint_url: format!("http://{}/v1/repos/alpha/mcp", fixture.bind),
+        endpoint_url: format!("http://{}/v1/repos/alpha/mcp?profile=full", fixture.bind),
         bearer_token: token.clone(),
         ca_pem: None,
         max_retries: 0,
@@ -263,7 +263,7 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
     let log = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(log) = fs::read_to_string(&path)
-                && log.lines().count() == 2
+                && log.lines().count() == 3
                 && log.ends_with('\n')
             {
                 break log;
@@ -279,14 +279,18 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?;
-    assert_eq!(events[0]["tool"], "read_container");
-    assert_eq!(events[0]["agent_id"], "sace-local");
-    assert_eq!(events[0]["branch"], "main");
+    assert_eq!(events[0]["tool"], "initialize");
+    assert_eq!(events[0]["tool_profile"], "full");
     assert_eq!(events[0]["ok"], true);
-    assert_eq!(events[1]["tool"], "read_symbol");
-    assert_eq!(events[1]["ok"], false);
     assert_eq!(events[0]["session_id"], events[1]["session_id"]);
-    assert_ne!(events[0]["session_id"], "");
+    assert_eq!(events[1]["tool"], "read_container");
+    assert_eq!(events[1]["agent_id"], "sace-local");
+    assert_eq!(events[1]["branch"], "main");
+    assert_eq!(events[1]["ok"], true);
+    assert_eq!(events[2]["tool"], "read_symbol");
+    assert_eq!(events[2]["ok"], false);
+    assert_eq!(events[1]["session_id"], events[2]["session_id"]);
+    assert_ne!(events[1]["session_id"], "");
     let response_bytes = events
         .iter()
         .map(|event| event["response_bytes"].as_u64().unwrap_or_default())
@@ -309,8 +313,8 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
         ],
     )?;
     let report: Value = serde_json::from_str(&report)?;
-    assert_eq!(report["total_calls"], 2);
-    assert_eq!(report["ok_calls"], 1);
+    assert_eq!(report["total_calls"], 3);
+    assert_eq!(report["ok_calls"], 2);
     assert_eq!(report["failed_calls"], 1);
     assert_eq!(report["total_response_bytes"], response_bytes);
     assert_eq!(report["tools"]["read_symbol"]["failures"], 1);

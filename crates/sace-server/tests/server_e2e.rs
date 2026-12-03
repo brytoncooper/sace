@@ -5656,3 +5656,110 @@ mod scoped_policy_tests {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_transaction_presence_across_mcp_and_sgp() {
+    let server = boot_server("live-tx-presence", &["repo-a"]).await;
+    let alice_token = server.token("presence-alice", auth::Role::Commit, &["repo-a"]);
+    let bob_token = server.token("presence-bob", auth::Role::Commit, &["repo-a"]);
+    let alice = server.mcp("repo-a", &alice_token).await;
+    let bob = server.mcp("repo-a", &bob_token).await;
+    let mut sgp = server.mcp("repo-a", &bob_token).await;
+    sgp.path.push_str("?profile=sgp");
+    let ids = symbol_ids(&alice, "app.py").await;
+    let id = &ids["sym_00"];
+    let opened = alice
+        .ok("begin_tx", json!({ "intent": "Edit app\nlogic" }))
+        .await;
+    assert!(opened.get("active_siblings").is_none(), "{opened}");
+    let a = opened["tx_id"].as_u64().unwrap();
+    let quiet = alice
+        .tool(
+            "stage_batch",
+            json!({ "tx_id": a, "ops": [
+                { "op": "write_symbol", "symbol_id": id, "body": sym_body(0, 1234) }
+            ] }),
+        )
+        .await;
+    assert_eq!(quiet["ok"], true, "{quiet}");
+    assert!(
+        quiet["warnings"].get("in_flight_overlap").is_none(),
+        "{quiet}"
+    );
+
+    let (direct, piped) = tokio::join!(
+        bob.ok("begin_tx", json!({})),
+        sgp.tool(
+            "sgp",
+            json!({ "tx": { "intent": "Check app changes" }, "steps": [
+                { "op": "edit", "target": id, "body": sym_body(0, 5678) }
+            ] }),
+        )
+    );
+    assert_eq!(piped["ok"], true, "{piped}");
+    let p = piped["result"]["tx_id"].as_u64().unwrap();
+    let b = direct["tx_id"].as_u64().unwrap();
+    for siblings in [
+        &direct["active_siblings"],
+        &piped["result"]["active_siblings"],
+    ] {
+        let sibling = &siblings[0];
+        assert_eq!(sibling["intent"], "Edit app logic", "{siblings}");
+        assert_eq!(sibling["session_id"].as_str().unwrap().len(), 12);
+        assert_eq!(sibling["containers"], json!(["app.py"]));
+        assert_eq!(sibling["staged_count"], 1);
+    }
+    let overlap = &piped["warnings"]["in_flight_overlap"][0];
+    assert_eq!(overlap["symbol_id"], *id, "{piped}");
+    assert_eq!(overlap["sibling_intent"], "Edit app logic");
+    assert_eq!(
+        overlap["sibling_session_id"],
+        direct["active_siblings"][0]["session_id"]
+    );
+
+    let batch = bob
+        .tool(
+            "stage_batch",
+            json!({ "tx_id": b, "ops": [
+                { "op": "write_symbol", "symbol_id": id, "body": sym_body(0, 9012) }
+            ] }),
+        )
+        .await;
+    assert_eq!(batch["ok"], true, "{batch}");
+    assert_eq!(
+        batch["warnings"]["in_flight_overlap"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let repeated = bob
+        .tool(
+            "write_symbol",
+            json!({ "tx_id": b, "symbol_id": id, "body": sym_body(0, 9012) }),
+        )
+        .await;
+    assert_eq!(repeated["ok"], true, "{repeated}");
+    assert_eq!(
+        repeated["warnings"]["in_flight_overlap"],
+        batch["warnings"]["in_flight_overlap"]
+    );
+    let rebased = bob.ok("rebase_tx", json!({ "tx_id": b })).await;
+    assert_eq!(rebased["active_siblings"].as_array().unwrap().len(), 2);
+    let reused = sgp
+        .ok(
+            "sgp",
+            json!({ "tx": { "tx_id": p }, "steps": [{ "op": "diff" }] }),
+        )
+        .await;
+    assert_eq!(reused["active_siblings"].as_array().unwrap().len(), 2);
+    bob.ok("abort", json!({ "tx_id": b })).await;
+    alice.ok("commit", json!({ "tx_id": a })).await;
+    let solo = sgp
+        .ok(
+            "sgp",
+            json!({ "tx": { "tx_id": p }, "steps": [{ "op": "abort" }] }),
+        )
+        .await;
+    assert!(solo.get("active_siblings").is_none(), "{solo}");
+}

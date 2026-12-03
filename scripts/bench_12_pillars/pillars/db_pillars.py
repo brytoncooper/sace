@@ -351,11 +351,10 @@ def p12_speculative_best_of_n(ctx):
         names = []
 
         def try_ref(name):
-            response = ctx.runner.run(
-                prompt + f" Use SACE only. Commit the fix to {name}, never to "
-                f"{endpoint.ref}. Abort any unused transactions.",
-                ctx.agent_cwd or work, env=ctx.env, mcp=endpoint,
-            )
+            candidate_prompt = f"{prompt} Commit the fix to {name}, never to {endpoint.ref}."
+            if not ctx.runner.zero_instructions:
+                candidate_prompt += " Use SACE only and abort any unused transactions."
+            response = ctx.runner.run(candidate_prompt, ctx.agent_cwd or work, env=ctx.env, mcp=endpoint)
             commit = sace_call(endpoint, "head", {"ref": name})["commit_id"]
             if not response.ok or commit == seed["commit_id"]:
                 return None, response

@@ -561,6 +561,8 @@ struct TelemetryStatus {
     recent_calls_per_min: usize,
     recent_tokens: usize,
     tools: Vec<TelemetryToolStatus>,
+    #[serde(skip)]
+    coordination: CoordinationStatus,
     /// Selected `?window=`: `15m`, `1h`, `24h`, `7d` or `all`; every field above is scoped to it.
     window: &'static str,
     /// Earliest / latest matching call in the window.
@@ -856,6 +858,7 @@ fn summarize_telemetry(
         &scoped
     };
     let report = telemetry::summarize(matching, StatsFilter::default());
+    let coordination = coordination_status(matching, &report);
     let cutoff_1m = now_ms.saturating_sub(RECENT_VELOCITY_WINDOW_MS);
     let cutoff_5m = now_ms.saturating_sub(RECENT_TOKEN_WINDOW_MS);
     let mut recent_calls_per_min = 0usize;
@@ -912,6 +915,7 @@ fn summarize_telemetry(
         recent_calls_per_min,
         recent_tokens: recent_bytes_5m / 4,
         tools,
+        coordination,
         window,
         all_time_calls: events.iter().filter(|event| in_scope(event)).count(),
         all_time_since_ms: events
@@ -1507,6 +1511,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
             "latency_sum_ms": metrics.commit_duration_ms.sum_ms(),
         },
         "telemetry": telemetry,
+        "coordination": telemetry.coordination,
         "recent_clients": recent_clients,
         "connected_machines": connected_machines,
         "repos": repos,
@@ -1659,6 +1664,7 @@ mod tests {
             staged_symbols: None,
             test_command: None,
             test_passed: None,
+            ..MetricEvent::default()
         }
     }
 
@@ -2569,6 +2575,7 @@ mod session_agent_tests {
             staged_symbols: None,
             test_command: None,
             test_passed: None,
+            ..MetricEvent::default()
         };
         let events = [event(1_000, legacy), event(2_000, tag)];
         let status = summarize_telemetry(&events, 3_000, None, &|_| true);
@@ -2827,4 +2834,54 @@ patterns = ["debug!"]
         Some(&Value::Null)
     );
     Ok(())
+}
+
+#[derive(Clone, Default, Serialize)]
+struct CoordinationStatus {
+    unique_sessions: usize,
+    ttfc_p50_ms: Option<u64>,
+    clean_rebase_rate: Option<f64>,
+    sibling_reuse_rate: Option<f64>,
+    written_symbols_p50: Option<u64>,
+    sgp_calls: usize,
+    sgp_first_try_valid_rate: Option<f64>,
+    auto_rebase_saves: Option<usize>,
+    seam_smell_rate: Option<f64>,
+    in_flight_overlap_warnings: Option<usize>,
+}
+
+fn coordination_status(
+    events: &[MetricEvent],
+    report: &telemetry::StatsReport,
+) -> CoordinationStatus {
+    let score = &report.coordination;
+    let unique_sessions = if score.unique_sessions > 0 {
+        score.unique_sessions
+    } else {
+        events
+            .iter()
+            .filter(|event| !event.session_id.is_empty())
+            .map(|event| telemetry_session_key(&event.session_id))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let rebase_total = score.clean_rebases.saturating_add(score.conflict_aborts);
+    CoordinationStatus {
+        unique_sessions,
+        ttfc_p50_ms: (score.sessions_with_commits > 0).then_some(score.ttfc_p50_ms),
+        clean_rebase_rate: (rebase_total > 0).then_some(score.clean_rebase_rate),
+        sibling_reuse_rate: (score.sibling_additions_shown > 0).then_some(score.sibling_reuse_rate),
+        written_symbols_p50: (score.written_symbols_p50 > 0).then_some(score.written_symbols_p50),
+        sgp_calls: score.sgp_calls,
+        sgp_first_try_valid_rate: (score.sgp_calls > 0).then_some(score.sgp_first_try_valid_rate),
+        auto_rebase_saves: (score.auto_rebase_saves > 0
+            || score.sgp_calls > 0
+            || score.clean_rebases > 0)
+            .then_some(score.auto_rebase_saves),
+        seam_smell_rate: (score.seam_waves_checked > 0).then_some(score.seam_smell_rate),
+        in_flight_overlap_warnings: (score.in_flight_overlap_warnings > 0
+            || score.sessions_with_commits > 0
+            || score.sgp_calls > 0)
+            .then_some(score.in_flight_overlap_warnings),
+    }
 }

@@ -4,8 +4,8 @@
 //! pure checks over the `from..to` symbol diff tell a post-wave Consolidator where parallel agents'
 //! seams may need merging, so a clean wave costs nothing and a messy one gets surgical targets:
 //! containers changed by several agents, overlapping new callables, thin forwarding wrappers and
-//! newly introduced runtime glue. Nothing beyond the diff's snapshots and the walked commits is
-//! loaded; callers are counted with `reverse_callers_in_snapshot` for wrapper candidates only.
+//! newly introduced runtime glue. Callers in the target snapshot are looked up for thin wrappers
+//! and for overlapping names across package boundaries.
 
 use sace_engine::ObjectStore;
 use sace_model::{Commit, EdgeKind, Snapshot, SymbolVersion};
@@ -93,7 +93,7 @@ struct Changed<'a> {
     path: &'a str,
 }
 
-/// [`analyze`] over the `base..target` wave of `store`, counting wrapper callers in `target`.
+/// [`analyze`] over the `base..target` wave of `store`, using callers in `target`.
 pub(crate) fn collect(
     store: &dyn ObjectStore,
     base: Option<&Commit>,
@@ -112,22 +112,23 @@ pub(crate) fn collect(
     analyze(&wave, &mut |symbol_id| {
         store
             .reverse_callers_in_snapshot(&target.snapshot_id, symbol_id)
-            .map(|callers| callers.len())
             .map_err(|err| err.to_string())
     })
 }
 
-/// Every seam signal of `wave`, most severe first, at most [`MAX_SIGNALS`]. `caller_count` says
-/// how many symbols reference a thin-wrapper candidate in the target snapshot.
+/// Every seam signal of `wave`, most severe first, at most [`MAX_SIGNALS`]. `callers` looks up
+/// symbols referencing a candidate in the full target snapshot.
 pub(crate) fn analyze(
     wave: &Wave<'_>,
-    caller_count: &mut dyn FnMut(&str) -> Result<usize, String>,
+    callers: &mut dyn FnMut(&str) -> Result<BTreeSet<String>, String>,
 ) -> Result<Vec<SeamSignal>, String> {
     let changed = changed_symbols(wave);
     let agents = symbol_agents(wave.commits);
     let mut signals = multi_agent_containers(&changed, &agents);
-    signals.extend(overlapping_new_symbols(&changed, &agents));
-    signals.extend(thin_forwarding_wrappers(&changed, &agents, caller_count)?);
+    signals.extend(overlapping_new_symbols(&changed, &agents, callers)?);
+    signals.extend(thin_forwarding_wrappers(&changed, &agents, &mut |id| {
+        callers(id).map(|ids| ids.len())
+    })?);
     signals.extend(runtime_glue_smells(&changed, &agents));
     signals.sort_by(|a, b| {
         (a.kind, &a.container_paths, &a.symbol_ids, &a.summary).cmp(&(
@@ -436,12 +437,86 @@ fn is_callable(kind: &str) -> bool {
     matches!(kind, "fn" | "function" | "method")
 }
 
+/// Package collection and package name, or the first directory for other workspace paths.
+fn package_scope(path: &str) -> (&str, Option<&str>) {
+    let Some((root, rest)) = path.trim_start_matches("./").split_once('/') else {
+        return ("", None);
+    };
+    let package = match root {
+        "crates" | "packages" | "adapters" | "apps" | "services" => {
+            rest.split_once('/').map(|(name, _)| name)
+        }
+        _ => None,
+    };
+    (root, package)
+}
+
+/// Partition each name group by package, then add groups supported by target-snapshot edges.
+fn scoped_overlap_groups<'a>(
+    callables: &[(&Changed<'_>, &SymbolVersion)],
+    groups: &'a BTreeMap<String, BTreeSet<usize>>,
+    callers: &mut dyn FnMut(&str) -> Result<BTreeSet<String>, String>,
+) -> Result<BTreeMap<BTreeSet<usize>, &'a str>, String> {
+    let scopes: Vec<_> = callables
+        .iter()
+        .map(|(symbol, _)| package_scope(symbol.path))
+        .collect();
+    let mut unique = BTreeMap::new();
+    let mut caller_cache = BTreeMap::new();
+    for (key, members) in groups.iter().filter(|(_, members)| members.len() >= 2) {
+        let mut by_scope = BTreeMap::<_, BTreeSet<_>>::new();
+        for &index in members {
+            by_scope.entry(scopes[index]).or_default().insert(index);
+        }
+        let spans_packages = by_scope.len() > 1;
+        for group in by_scope.into_values().filter(|group| group.len() >= 2) {
+            unique.entry(group).or_insert(key.as_str());
+        }
+        if !spans_packages {
+            continue;
+        }
+
+        for &index in members {
+            if let std::collections::btree_map::Entry::Vacant(entry) = caller_cache.entry(index) {
+                entry.insert(callers(callables[index].0.id)?);
+            }
+        }
+        let mut by_caller = BTreeMap::<_, BTreeSet<_>>::new();
+        let by_id: BTreeMap<_, _> = members
+            .iter()
+            .map(|&index| (callables[index].0.id, index))
+            .collect();
+        for &index in members {
+            for caller in &caller_cache[&index] {
+                by_caller.entry(caller).or_default().insert(index);
+            }
+            for edge in &callables[index].1.refs {
+                if edge.kind != EdgeKind::Unresolved
+                    && let Some(&target) = by_id.get(edge.to.as_str())
+                    && scopes[index] != scopes[target]
+                {
+                    unique
+                        .entry(BTreeSet::from([index, target]))
+                        .or_insert(key.as_str());
+                }
+            }
+        }
+        // Each of these groups has one caller in common, even when their scopes differ.
+        for group in by_caller.into_values().filter(|group| group.len() >= 2) {
+            unique.entry(group).or_insert(key.as_str());
+        }
+    }
+    Ok(unique)
+}
+
 /// Signal 2: groups of new callables (tests excluded) sharing an identical normalized name or a
 /// verb plus a non-generic stem token, spread over two or more containers or agents.
+/// Cross-package groups also require a common caller or a direct reference.
 fn overlapping_new_symbols(
     changed: &[Changed<'_>],
     agents: &BTreeMap<&str, BTreeSet<&str>>,
-) -> Vec<SeamSignal> {
+    callers: &mut dyn FnMut(&str) -> Result<BTreeSet<String>, String>,
+) -> Result<Vec<SeamSignal>, String> {
     let callables: Vec<(&Changed<'_>, &SymbolVersion)> = changed
         .iter()
         .filter(|symbol| symbol.change == Change::Created)
@@ -476,22 +551,18 @@ fn overlapping_new_symbols(
         }
     }
     // Each member set once (its first key wins), then only sets not inside a larger one.
-    let mut unique: BTreeMap<BTreeSet<usize>, String> = BTreeMap::new();
-    for (key, members) in groups {
-        if members.len() >= 2 {
-            unique.entry(members).or_insert(key);
-        }
-    }
+    let unique = scoped_overlap_groups(&callables, &groups, callers)?;
+    let larger: Vec<_> = unique.keys().filter(|group| group.len() > 2).collect();
     let mut signals = Vec::new();
     for (members, key) in &unique {
-        let contained = unique
-            .keys()
-            .any(|other| other != members && members.is_subset(other));
+        let contained = larger
+            .iter()
+            .any(|other| other.len() > members.len() && members.is_subset(other));
         if !contained {
             signals.extend(overlap_signal(&callables, members, key, agents));
         }
     }
-    signals
+    Ok(signals)
 }
 
 /// The signal of one overlapping group, when it spans two containers or two agents.
@@ -753,14 +824,15 @@ mod tests {
         )
     }
 
-    /// `symbols` plus one `src/<file>` container per distinct container id (`.ts` unless `file`
-    /// has an extension).
+    /// One container per id. `./` marks workspace-relative fixture paths.
     fn snapshot(symbols: &[SymbolVersion]) -> Snapshot {
         let mut containers: BTreeMap<String, Container> = BTreeMap::new();
         for symbol in symbols {
             let id = symbol.container_id.clone();
             let file = id.trim_start_matches("ctr_");
-            let path = if file.contains('.') {
+            let path = if let Some(path) = file.strip_prefix("./") {
+                path.to_owned()
+            } else if file.contains('.') {
                 format!("src/{file}")
             } else {
                 format!("src/{file}.ts")
@@ -797,7 +869,10 @@ mod tests {
             commits,
             path_prefix: "",
         };
-        analyze(&wave, &mut |_| Ok(callers)).expect("analyze")
+        analyze(&wave, &mut |_| {
+            Ok((0..callers).map(|id| id.to_string()).collect())
+        })
+        .expect("analyze")
     }
 
     fn kinds(signals: &[SeamSignal]) -> Vec<SeamSignalKind> {
@@ -913,6 +988,126 @@ mod tests {
             found[0].summary.contains("verb `open` + stem `commit`"),
             "{}",
             found[0].summary
+        );
+    }
+
+    fn source_type(id: &str, file: &str) -> SymbolVersion {
+        sym(id, "source_type", file, &long_body("source_type"))
+    }
+
+    #[test]
+    fn unrelated_cross_package_helpers_do_not_need_consolidation() {
+        for (left, right) in [
+            (
+                "./crates/sace-adapter-ts/src/lib.rs",
+                "./crates/sace-adapter-sfc/src/lib.rs",
+            ),
+            ("./packages/ui/src/index.ts", "./packages/api/src/index.ts"),
+            ("./adapters/ts/src/index.ts", "./adapters/sfc/src/index.ts"),
+            ("./apps/web/src/index.ts", "./apps/worker/src/index.ts"),
+            (
+                "./services/api/src/index.ts",
+                "./services/auth/src/index.ts",
+            ),
+            ("./frontend/src/index.ts", "./backend/src/index.ts"),
+            (
+                "./crates/shared/src/lib.rs",
+                "./packages/shared/src/index.ts",
+            ),
+        ] {
+            let (mut store, root) = MemoryStore::init_with_root(snapshot(&[]), "main");
+            let helpers = [source_type("left", left), source_type("right", right)];
+            let target = land(&mut store, &root, "alice", &helpers, &["left", "right"]);
+            let mut server = McpServer::new(2, 10);
+            let reply = diff_refs(
+                &mut server,
+                &mut store,
+                json!({ "commit_id": target, "seam_signals": true }),
+            );
+            assert_eq!(reply["seam_signals"], json!([]), "{reply}");
+            assert_eq!(reply["needs_consolidation"], json!(false), "{reply}");
+        }
+    }
+
+    #[test]
+    fn same_crate_helpers_in_different_files_overlap() {
+        let after = [
+            source_type("left", "./crates/adapter/src/lib.rs"),
+            source_type("right", "./crates/adapter/src/helpers.rs"),
+        ];
+        let found = signals(&[], &after, &[commit("alice", &["left", "right"])], 0);
+        assert_eq!(kinds(&found), [SeamSignalKind::OverlappingNewSymbols]);
+        assert_eq!(found[0].symbol_ids, ["left", "right"]);
+    }
+
+    #[test]
+    fn cross_crate_helpers_with_an_unchanged_shared_caller_overlap() {
+        let mut caller = sym("caller", "run", "engine", &long_body("run"));
+        caller
+            .refs
+            .extend(["left", "right"].map(|id| DependencyEdge {
+                to: id.into(),
+                kind: EdgeKind::Calls,
+            }));
+        let (mut store, root) =
+            MemoryStore::init_with_root(snapshot(std::slice::from_ref(&caller)), "main");
+        let after = [
+            caller,
+            source_type("left", "./crates/left/src/lib.rs"),
+            source_type("right", "./crates/right/src/lib.rs"),
+            source_type("unrelated", "./crates/unrelated/src/lib.rs"),
+        ];
+        let target = land(
+            &mut store,
+            &root,
+            "alice",
+            &after,
+            &["left", "right", "unrelated"],
+        );
+        let mut server = McpServer::new(2, 10);
+        let reply = diff_refs(
+            &mut server,
+            &mut store,
+            json!({ "commit_id": target, "seam_signals": true }),
+        );
+        assert_eq!(reply["needs_consolidation"], json!(true), "{reply}");
+        assert_eq!(
+            reply["seam_signals"].as_array().map(Vec::len),
+            Some(1),
+            "{reply}"
+        );
+        assert_eq!(reply["seam_signals"][0]["kind"], "overlapping_new_symbols");
+        assert_eq!(
+            reply["seam_signals"][0]["symbol_ids"],
+            json!(["left", "right"])
+        );
+    }
+
+    #[test]
+    fn cross_crate_helpers_with_a_direct_reference_overlap() {
+        let mut left = source_type("left", "./crates/left/src/lib.rs");
+        left.refs.insert(DependencyEdge {
+            to: "right".into(),
+            kind: EdgeKind::References,
+        });
+        let (mut store, root) = MemoryStore::init_with_root(snapshot(&[]), "main");
+        let after = [left, source_type("right", "./crates/right/src/lib.rs")];
+        let target = land(&mut store, &root, "alice", &after, &["left", "right"]);
+        let mut server = McpServer::new(2, 10);
+        let reply = diff_refs(
+            &mut server,
+            &mut store,
+            json!({ "commit_id": target, "seam_signals": true }),
+        );
+        assert_eq!(
+            reply["seam_signals"].as_array().map(Vec::len),
+            Some(1),
+            "{reply}"
+        );
+        assert_eq!(reply["seam_signals"][0]["kind"], "overlapping_new_symbols");
+        assert_eq!(
+            reply["seam_signals"][0]["symbol_ids"],
+            json!(["left", "right"])
         );
     }
 

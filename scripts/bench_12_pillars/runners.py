@@ -16,12 +16,12 @@ import threading
 import time
 import urllib.request
 from collections import Counter
-from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .models import ClientKind, PillarId, PillarMetrics, RepoKind, TrackKind
+from collections.abc import Iterable, Iterator, Sequence
 
 @dataclass
 class ProcessResult:
@@ -68,6 +68,8 @@ class SaceEndpoint:
     import_peak_rss_mb: float | None = None
     pid: int | None = None
     adapter_idle_secs: int | None = None
+    metrics_path: Path | None = None
+    stats_bin: str | None = None
     _local: threading.local = field(default_factory=threading.local, init=False, compare=False, repr=False)
 
     def _post(self, method: str, params: dict[str, Any], *, notification: bool = False
@@ -147,7 +149,7 @@ class AgentResult:
             raise ValueError("agent observation must be a JSON object")
         return observation
 
-def _json_events(lines: Sequence[str]) -> Iterator[dict[str, Any]]:
+def _json_events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     for line in lines:
         try:
             event = json.loads(line)
@@ -257,6 +259,7 @@ class ClientRunner:
     executable: str | None = None
     model: str | None = None
     codex_rates: tuple[float, float, float] | None = None
+    zero_instructions: bool = False
 
     def run(self, prompt: str, cwd: Path, *, env: dict[str, str] | None = None,
             mcp: SaceEndpoint | None = None, timeout_s: float = 900) -> AgentResult:
@@ -276,7 +279,18 @@ class ClientRunner:
             return invoke(prompt, cwd, proc_env, None, timeout_s)
         proc_env["BENCH_MCP_TOKEN"] = mcp.token
         with tempfile.TemporaryDirectory(prefix="bench-mcp-client-") as temporary:
-            return invoke(prompt, Path(temporary), proc_env, mcp, timeout_s)
+            sandbox = Path(temporary)
+            if self.zero_instructions and self.kind is ClientKind.CODEX:
+                # Keep login credentials available while omitting user settings and rules.
+                codex_home = Path(proc_env.get("CODEX_HOME") or Path.home() / ".codex")
+                isolated_home = sandbox / "codex-home"
+                isolated_home.mkdir(mode=0o700)
+                if (auth := codex_home / "auth.json").is_file():
+                    shutil.copy2(auth, isolated_home / auth.name)
+                proc_env["CODEX_HOME"] = str(isolated_home)
+                sandbox /= "client"
+                sandbox.mkdir()
+            return invoke(prompt, sandbox, proc_env, mcp, timeout_s)
 
     def _claude(self, prompt: str, cwd: Path, env: dict[str, str], mcp: SaceEndpoint | None,
                 timeout_s: float) -> AgentResult:
@@ -287,6 +301,8 @@ class ClientRunner:
                "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
                "--mcp-config", json.dumps({"mcpServers": servers}), "--no-session-persistence"]
         if mcp is not None:
+            if self.zero_instructions:
+                cmd.append("--bare")
             cmd += ["--allowedTools", "mcp__sace,ToolSearch", "--disallowedTools",
                     "Bash,Read,Edit,MultiEdit,Write,Grep,Glob,LS,NotebookEdit,WebFetch,WebSearch,Task,Agent"]
         else:
@@ -302,6 +318,8 @@ class ClientRunner:
         cmd = [self.executable or "codex", "-c", config, "-a", "never"]
         if mcp is not None:
             cmd += ["-c", "features.shell_tool=false"]
+            if self.zero_instructions:
+                cmd += ["-c", "project_doc_max_bytes=0"]
         cmd += ["exec", "--model", self.model or "gpt-6.2-sol", "--json",
                 "--sandbox", "read-only" if mcp else "workspace-write",
                 "--skip-git-repo-check", "--ephemeral"]
@@ -582,7 +600,8 @@ def boot_sace(
         local_bin = workspace.resolve() / "node_modules" / ".bin"
         if local_bin.is_dir():
             proc_env["PATH"] = os.pathsep.join((str(local_bin), proc_env.get("PATH", os.defpath)))
-        proc_env["TMPDIR"] = str(data)
+        metrics_path = data / "agent-metrics.jsonl"
+        proc_env.update(TMPDIR=str(data), SACE_TELEMETRY="1", SACE_TELEMETRY_PATH=str(metrics_path))
         with socket.socket() as bind:
             bind.bind(("127.0.0.1", 0))
             port = bind.getsockname()[1]
@@ -626,7 +645,10 @@ def boot_sace(
                     yield SaceEndpoint(
                         f"{base_url}/v1/repos/benchmark/mcp", token, data_dir=data,
                         import_s=created.wall_s, import_peak_rss_mb=import_sample.summary()["peak_rss_mb"],
-                        pid=proc.pid, adapter_idle_secs=adapter_idle_secs,
+                        pid=proc.pid, adapter_idle_secs=adapter_idle_secs, metrics_path=metrics_path,
+                        stats_bin=shutil.which(str(Path(server).with_name(
+                            "sace.exe" if os.name == "nt" else "sace"
+                        ))),
                     )
                 finally:
                     if proc.poll() is None:
@@ -637,3 +659,144 @@ def boot_sace(
                             proc.kill()
                             proc.wait()
 
+
+
+def strip_instruction_files(workspace: Path) -> None:
+    """Remove agent scaffolding from the disposable SACE import fixture."""
+    for directory, subdirs, filenames in os.walk(workspace):
+        subdirs[:] = [name for name in subdirs if name not in {".git", "node_modules", "target"}]
+        for name in {"AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"}.intersection(filenames):
+            (Path(directory) / name).unlink()
+
+
+def _telemetry_events(path: Path) -> Iterator[dict[str, Any]]:
+    for log in (path.with_name(path.name + ".1"), path):
+        try:
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                yield from _json_events(stream)
+        except OSError:
+            continue
+
+
+def _coordination_from_events(path: Path) -> dict[str, int | float]:
+    """Summarize the metadata available in the current and legacy event formats."""
+    starts: dict[str, int] = {}
+    first_commits: dict[str, int] = {}
+    written: list[int] = []
+    clean = conflicts = saves = shown = reused = valid = calls = 0
+    has_retries = False
+    for event in _telemetry_events(path):
+        tool = event.get("tool")
+        session = event.get("session_id")
+        stamp = event.get("ts_ms")
+        timed = isinstance(session, str) and bool(session) and type(stamp) is int and stamp >= 0
+        if tool == "initialize":
+            if timed:
+                starts[session] = min(starts.get(session, stamp), stamp)
+            continue
+        ok = event.get("ok")
+        if type(ok) is bool:
+            calls += 1
+            valid += ok
+        landed = event.get("committed")
+        if landed is True or (landed is None and ok is True and tool in ("commit", "apply_edits", "merge_branches")):
+            if timed:
+                first_commits[session] = min(first_commits.get(session, stamp), stamp)
+            symbols = event.get("written_symbols", event.get("staged_symbols"))
+            if type(symbols) is int and symbols >= 0:
+                written.append(symbols)
+
+        outcome = event.get("rebase_outcome")
+        clean += outcome == "clean"
+        conflicts += outcome == "conflict" or (
+            outcome is None and ok is False
+            and event.get("error_code") in ("WriteConflict", "StaleRead")
+            and tool in ("rebase_tx", "commit", "apply_edits", "sgp")
+        )
+        retries = event.get("auto_rebase_retries")
+        if type(retries) is int and retries >= 0:
+            has_retries = True
+            if ok is True:
+                saves += retries
+        additions = event.get("sibling_additions_shown")
+        reuse = event.get("sibling_additions_reused")
+        if type(additions) is int and additions >= 0:
+            shown += additions
+        if type(reuse) is int and reuse >= 0:
+            reused += reuse
+
+    ttfc = sorted(stamp - starts[session] for session, stamp in first_commits.items()
+                  if session in starts and stamp >= starts[session])
+    written.sort()
+    score: dict[str, int | float] = {}
+    if ttfc:
+        score["ttfc_p50_ms"] = ttfc[(len(ttfc) - 1) // 2]
+    if written:
+        score["slice_granularity_p50"] = written[(len(written) - 1) // 2]
+    if clean + saves + conflicts:
+        score["clean_rebase_rate"] = (clean + saves) / (clean + saves + conflicts)
+    if shown:
+        score["sibling_reuse_rate"] = reused / shown
+    if has_retries:
+        score["sgp_auto_rebase_saves"] = saves
+    if calls:
+        score["first_try_valid_call_rate"] = valid / calls
+    return score
+
+
+def _coordination_summary(endpoint: SaceEndpoint) -> dict[str, int | float]:
+    path = endpoint.metrics_path
+    if path is None:
+        return {}
+    command = [endpoint.stats_bin or "sace", "stats", "--json", "--file", str(path)]
+    try:
+        result = run_process(command, path.parent, timeout_s=15)
+        summary = json.loads(result.stdout) if result.exit_code == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        summary = None
+    if isinstance(summary, dict):
+        for key in ("coordination_scorecard", "coordination"):
+            if isinstance(summary.get(key), dict):
+                summary = summary[key]
+                break
+        score = {}
+        for key in ("ttfc_p50_ms", "clean_rebase_rate", "sibling_reuse_rate", "slice_granularity_p50",
+                    "sgp_auto_rebase_saves", "first_try_valid_call_rate"):
+            value = summary.get(key)
+            if type(value) in (int, float) and 0 <= value < float("inf"):
+                score[key] = value
+        if score:
+            return score
+    return _coordination_from_events(path)
+
+
+def collect_coordination(endpoint: SaceEndpoint, baseline: str | None, metrics: PillarMetrics) -> None:
+    """Attach telemetry and the final seam verdict before the trial server exits."""
+    for name, value in _coordination_summary(endpoint).items():
+        setattr(metrics, name, value)
+    if baseline is None:
+        return
+    try:
+        reply = endpoint.call("diff_refs", {
+            "from": baseline, "to": endpoint.ref, "seam_signals": True, "max_bytes": 0,
+        })
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return
+    result = reply.get("result") if reply.get("ok") is True else None
+    if isinstance(result, dict):
+        signals = result.get("seam_signals")
+        verdict = result.get("needs_consolidation")
+        if isinstance(signals, list):
+            metrics.seam_signals_count = len(signals)
+        if type(verdict) is bool:
+            metrics.needs_consolidation = verdict
+
+
+def coordination_baseline(endpoint: SaceEndpoint) -> str | None:
+    try:
+        reply = endpoint.call("head", {"ref": endpoint.ref})
+    except (OSError, RuntimeError, ValueError, KeyError):
+        return None
+    result = reply.get("result") if reply.get("ok") is True else None
+    commit = result.get("commit_id") if isinstance(result, dict) else None
+    return commit if isinstance(commit, str) else None

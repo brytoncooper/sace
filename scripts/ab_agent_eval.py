@@ -172,7 +172,14 @@ def run_track(comp: SimpleNamespace, track: str, tasks: list[TaskSpec], config: 
                 list(workspace.disk_paths), interval_s=config.sample_interval_s,
                 metrics_url=workspace.sace_metrics_url)
             sampler.start()
-            result.agents.extend(run_agents(comp, config, workspace, task))
+            agents = run_agents(comp, config, workspace, task)
+            result.agents.extend(agents)
+            if track == "sace" and config.runner != "mock":
+                comp.runners.record_coordination(
+                    result, task.task_id, comp.fixtures.sace_client(workspace),
+                    workspace.extra["ref"], workspace.extra["base_commit"], agents,
+                    Path(workspace.extra["work_dir"]), config,
+                    workspace.extra["telemetry_since_ms"])
             stats = comp.fixtures.finalize_track(workspace, task, config) or {}
             result.commits += int(stats.get("commits", 0))
             result.conflicts += int(stats.get("conflicts", 0))
@@ -221,10 +228,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="run a Claude session on worktree merge conflicts (ignored by mock)")
     parser.add_argument("--sace-tool-profile", choices=SACE_TOOL_PROFILES, default="core",
                         help="which SACE MCP tools the sace-track agents may call")
+    instructions = parser.add_mutually_exclusive_group()
+    instructions.add_argument("--zero-instructions", action="store_true",
+                              help="strip instruction files and skip workflow preambles")
+    instructions.add_argument("--with-preamble", dest="zero_instructions", action="store_false",
+                              help="use workflow preambles and normal Claude settings (default)")
+    parser.set_defaults(zero_instructions=False)
     parser.add_argument("--sace-url", default=os.environ.get("SACE_URL"),
                         help="SACE MCP endpoint for the sace track (env SACE_URL)")
     parser.add_argument("--sace-token-file", default=os.environ.get("SACE_TOKEN_FILE"),
                         help="file holding the SACE bearer token (env SACE_TOKEN_FILE)")
+    parser.add_argument("--sace-metrics-file", type=Path,
+                        help="read a live SACE server's agent-metrics.jsonl")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR),
                         help="reports land in <out-dir>/<run-id>/ (default target/ab-eval)")
     parser.add_argument("--claude-bin", default="claude", help="Claude Code CLI executable")
@@ -267,7 +282,8 @@ def config_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) 
         sace_tool_profile=args.sace_tool_profile, sace_url=args.sace_url,
         sace_token_file=token_file, out_dir=Path(args.out_dir), claude_bin=args.claude_bin,
         sample_interval_s=args.sample_interval, timeout_s=args.timeout_s, keep=args.keep,
-        worktree_resolver=args.worktree_resolver)
+        worktree_resolver=args.worktree_resolver, zero_instructions=args.zero_instructions,
+        sace_metrics_file=args.sace_metrics_file)
 
 
 def main(argv: list[str] | None = None) -> int:

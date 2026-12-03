@@ -181,6 +181,33 @@ def render_task_verdicts(report: models.RunReport) -> list[str]:
     out.append("")
     return out
 
+def render_coordination(report: models.RunReport) -> list[str]:
+    rows = [(track.track, task_id, score) for track in report.tracks
+            for task_id, score in track.coordination.items()]
+    if not rows:
+        return []
+
+    def percent(value: float | None) -> str:
+        return f"{value:.1%}" if value is not None else fmt(None)
+
+    out = ["## Coordination & SGP Scorecard", "",
+           "| Track | Task | TTFC p50 (ms) | Clean rebase | Sibling reuse | "
+           "Slice p50 (symbols) | Seam signals | Needs consolidation | SGP auto-rebase saves | "
+           "First-try valid calls | MVCC paths |",
+           "|---|---|---:|---:|---:|---:|---:|:---:|---:|---:|---|"]
+    for track, task, score in rows:
+        mvcc = ", ".join(f"{key}: {value}" for key, value in sorted(score.mvcc_paths.items()))
+        verdict = {True: "yes", False: "no", None: "n/a"}[score.needs_consolidation]
+        out.append(
+            f"| {track} | {_cell(task)} | {fmt(score.ttfc_p50_ms)} | "
+            f"{percent(score.clean_rebase_rate)} | {percent(score.sibling_reuse_rate)} | "
+            f"{fmt(score.slice_granularity_p50)} | {fmt(score.seam_signals_count)} | "
+            f"{verdict} | {fmt(score.sgp_auto_rebase_saves)} | "
+            f"{percent(score.first_try_valid_call_rate)} | {mvcc or fmt(None)} |")
+    out.append("")
+    return out
+
+
 
 def render_agent_sessions(report: models.RunReport) -> list[str]:
     rows = [(t.track, a) for t in report.tracks for a in t.agents]
@@ -210,12 +237,14 @@ def render_markdown(report: models.RunReport) -> str:
            f"`{report.platform or 'unknown'}`; schema v{report.schema_version}.", "",
            f"Runner `{cfg.runner}`, model `{cfg.model}`{' (fast mode)' if cfg.fast_mode else ''}, "
            f"{cfg.agents} agents per task, tracks {', '.join(cfg.tracks)}, SACE tool profile "
-           f"`{cfg.sace_tool_profile}`, SACE server {server}.", ""]
+           f"`{cfg.sace_tool_profile}`, SACE server {server}, agent instructions "
+           f"`{'zero-instructions' if cfg.zero_instructions else 'with-preamble'}`.", ""]
     if cfg.runner == "mock":
         out += ["> **Warning:** MOCK runner: synthetic, deterministic telemetry that exercises the "
                 "pipeline only. It says nothing about real agents.", ""]
     out += ["## Side by side", ""] + render_comparison(report)
     out += render_task_verdicts(report)
+    out += render_coordination(report)
     out += render_agent_sessions(report)
     noted = [t for t in report.tracks if t.error or t.notes]
     if noted:

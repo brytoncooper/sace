@@ -199,6 +199,7 @@ pub enum TxBindingState {
 pub struct TxBinding {
     pub agent_id: String,
     pub session_id: String,
+    pub ref_name: String,
     pub state: TxBindingState,
 }
 
@@ -226,6 +227,12 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
     fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims>;
     /// The repo's MCP backend (`None` = 404). Called only after the repo ACL check passed.
     fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>>;
+
+    /// Same-branch presence for a transaction already authorized by the transport.
+    fn active_tx_siblings(&self, _repo_id: &str, _tx_id: u64) -> Vec<Value> {
+        Vec::new()
+    }
+
     /// Fan a commit made over MCP out to the repo's event subscribers. `true` = published on a
     /// hub that [`McpEnv::repo_events`] streams (so `GET` listeners get it from there); `false`
     /// (default) = the transport notifies this repo's MCP sessions directly.
@@ -399,6 +406,7 @@ fn query_tool_profile(
 struct TxOwner {
     agent_id: String,
     session_id: String,
+    ref_name: Option<String>,
 }
 
 /// One live MCP session.
@@ -410,6 +418,8 @@ struct McpSession {
     /// Sanitized `clientInfo.name` sent on `initialize` (display only; RAM only, never part of
     /// the signed token, so a rehydrated session has none).
     client_name: Option<String>,
+    /// Observed branch refs. The flag records whether SGP has already received its context.
+    branches: BTreeMap<String, bool>,
 }
 
 /// Recorded state of one `Idempotency-Key`.
@@ -563,6 +573,7 @@ impl SessionTable {
                 repo_id: repo_id.to_string(),
                 notify,
                 client_name: None,
+                branches: BTreeMap::new(),
             },
         );
         t.session_order.push_back(session_id.to_string());
@@ -648,18 +659,30 @@ impl SessionTable {
         }
     }
 
-    fn record_tx(&self, repo_id: &str, tx_id: u64, agent_id: &str, session_id: &str) {
+    fn record_tx(
+        &self,
+        repo_id: &str,
+        tx_id: u64,
+        agent_id: &str,
+        session_id: &str,
+        ref_name: Option<&str>,
+    ) {
         let mut t = self.lock();
         while t.tx_owners.len() >= MAX_TX_OWNERS {
             if t.tx_owners.pop_first().is_none() {
                 break;
             }
         }
+        let key = (repo_id.to_string(), tx_id);
+        let ref_name = ref_name
+            .map(str::to_owned)
+            .or_else(|| t.tx_owners.get(&key)?.ref_name.clone());
         t.tx_owners.insert(
-            (repo_id.to_string(), tx_id),
+            key,
             TxOwner {
                 agent_id: agent_id.to_string(),
                 session_id: session_id.to_string(),
+                ref_name,
             },
         );
     }
@@ -1050,20 +1073,51 @@ async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
         ctx.claims.clone(),
     )
     .await;
+    let config_request = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "tools/call",
+        "params": {
+            "name": "read_container",
+            "arguments": {
+                "path": sace_mcp::repo_config::CONFIG_PATH, "ref": "main", "bodies": true,
+            },
+        },
+    });
+    let config = run_backend(
+        ctx.backend.clone(),
+        ctx.session_id.clone(),
+        config_request,
+        ctx.claims.clone(),
+    )
+    .await
+    .as_ref()
+    .and_then(tool_response)
+    .and_then(|response| {
+        let text = response["result"]["files"][sace_mcp::repo_config::CONFIG_PATH].as_str()?;
+        sace_mcp::repo_config::ParsedRepoConfig::parse(text).ok()
+    });
+    let session_count = ctx
+        .table
+        .lock()
+        .sessions
+        .values()
+        .filter(|session| session.repo_id == ctx.repo_id)
+        .count();
+    let instructions = bootstrap_instructions(
+        ctx.tool_profile,
+        &ctx.repo_id,
+        &ctx.claims,
+        session_count,
+        config.as_ref(),
+    );
     rpc_result(
         id,
         json!({
             "protocolVersion": negotiated,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": format!(
-                "SACE symbol graph for repo `{}`; you are agent `{}` (role {:?}). Commits are \
-                 authored by your Bearer-token identity. {}",
-                ctx.repo_id,
-                ctx.claims.agent_id,
-                ctx.claims.role,
-                sace_mcp::SACE_MCP_AGENT_INSTRUCTIONS,
-            ),
+            "instructions": instructions,
         }),
     )
 }
@@ -1076,15 +1130,27 @@ fn after_tool_call<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value, respon
         && result["tx_alive"].as_bool() == Some(true)
         && let Some(tx_id) = result["tx_id"].as_u64()
     {
-        ctx.table
-            .record_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id, &ctx.session_id);
+        ctx.table.record_tx(
+            &ctx.repo_id,
+            tx_id,
+            &ctx.claims.agent_id,
+            &ctx.session_id,
+            args["ref"]
+                .as_str()
+                .or_else(|| args["tx_id"].is_null().then_some("main")),
+        );
     }
     if ok {
         match tool {
             "begin_tx" => {
                 if let Some(tx_id) = result.get("tx_id").and_then(Value::as_u64) {
-                    ctx.table
-                        .record_tx(&ctx.repo_id, tx_id, &ctx.claims.agent_id, &ctx.session_id);
+                    ctx.table.record_tx(
+                        &ctx.repo_id,
+                        tx_id,
+                        &ctx.claims.agent_id,
+                        &ctx.session_id,
+                        Some(args["ref"].as_str().unwrap_or("main")),
+                    );
                 }
                 // `prepare_tool_call` forwards only a validated label.
                 if let Some(label) = args.get("display_sub_agent").and_then(Value::as_str) {
@@ -1228,7 +1294,8 @@ fn tx_access<E>(ctx: &CallCtx<E>, tx_id: u64) -> TxAccess {
     match ctx.backend.tx_binding(tx_id) {
         Some(b) if b.agent_id == agent && b.session_id == session => match b.state {
             TxBindingState::Open => {
-                ctx.table.record_tx(&ctx.repo_id, tx_id, agent, session);
+                ctx.table
+                    .record_tx(&ctx.repo_id, tx_id, agent, session, Some(&b.ref_name));
                 TxAccess::Owned
             }
             TxBindingState::Expired => TxAccess::Expired,
@@ -1441,6 +1508,7 @@ fn prepare_measured_call<E: McpEnv>(
     let params = &msg["params"];
     let metric = ctx.env.telemetry().map(|_| MetricEvent {
         client_name: ctx.client_name.clone(),
+        tool_profile: Some(ctx.tool_profile.as_str().to_owned()),
         ..MetricEvent::start(
             ctx.env.now_ms(),
             &ctx.repo_id,
@@ -1552,9 +1620,7 @@ fn run_sgp_step<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value) -> sace_m
     // The outer call holds the idempotency claim for the entire pipeline.
     let answer = match prepare_tool_call(ctx, Value::Null, &params, None) {
         Ok(call) => {
-            let reply =
-                ctx.backend
-                    .handle_authenticated_jsonrpc(&ctx.session_id, &call.msg, &ctx.claims);
+            let reply = execute_backend_tool(ctx, &call.msg);
             finish_tool_call(ctx, call, reply)
         }
         Err(answer) => answer,
@@ -1589,13 +1655,33 @@ fn run_sgp_step<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value) -> sace_m
 /// Run a prepared call on a blocking worker for both buffered and streamed replies.
 fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> {
     if msg["params"]["name"] != "sgp" {
-        return ctx
-            .backend
-            .handle_authenticated_jsonrpc(&ctx.session_id, msg, &ctx.claims);
+        return execute_backend_tool(ctx, msg);
     }
-    let response = sace_mcp::sgp::run(&msg["params"]["arguments"], |tool, args| {
-        run_sgp_step(ctx, tool, &args)
+    let args = &msg["params"]["arguments"];
+    let requested_ref = args.pointer("/tx/ref").and_then(Value::as_str);
+    // A tx-only pipeline can commit or abort and release its ownership during execution.
+    let ref_name = match args.pointer("/tx/tx_id").and_then(Value::as_u64) {
+        Some(tx_id) => ctx
+            .table
+            .tx_owner(&ctx.repo_id, tx_id)
+            .and_then(|owner| owner.ref_name)
+            .or_else(|| requested_ref.map(str::to_owned)),
+        None => Some(requested_ref.unwrap_or("main").to_owned()),
+    };
+    // Preparation already checked ownership of any transaction supplied by the caller.
+    let siblings = args["tx"]["tx_id"].as_u64().map_or_else(Vec::new, |tx_id| {
+        ctx.env.active_tx_siblings(&ctx.repo_id, tx_id)
     });
+    let mut response = sace_mcp::sgp::run(args, |tool, args| run_sgp_step(ctx, tool, &args));
+    if !siblings.is_empty() {
+        response.result["active_siblings"] = json!(siblings);
+    }
+    if response.ok
+        && let Some(ref_name) = ref_name
+        && let Some(context) = branch_context(ctx, &ref_name, true)
+    {
+        response.result["branch_context"] = context;
+    }
     let id = msg["id"].clone();
     Some(match serde_json::to_string(&response) {
         Ok(text) => rpc_result(
@@ -1650,7 +1736,31 @@ async fn dispatch<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
         return Dispatch::NoReply;
     };
     match method {
-        "initialize" => Dispatch::Reply(initialize(ctx, id, &msg["params"]).await),
+        "initialize" => {
+            let metric = ctx.env.telemetry().map(|_| MetricEvent {
+                client_name: ctx.client_name.clone(),
+                tool_profile: Some(ctx.tool_profile.as_str().to_owned()),
+                ..MetricEvent::start(
+                    ctx.env.now_ms(),
+                    &ctx.repo_id,
+                    &ctx.session_id,
+                    &ctx.claims.agent_id,
+                    &json!({ "name": "initialize" }),
+                    ctx.single_request_bytes
+                        .unwrap_or_else(|| telemetry::json_bytes(msg)),
+                )
+            });
+            let reply = initialize(ctx, id, &msg["params"]).await;
+            if let Some(mut event) = metric
+                && let Some(logger) = ctx.env.telemetry()
+            {
+                event.ok = true;
+                event.duration_ms = ctx.env.now_ms().saturating_sub(event.ts_ms);
+                event.response_bytes = telemetry::json_bytes(&reply);
+                logger.record(event);
+            }
+            Dispatch::Reply(reply)
+        }
         "ping" => Dispatch::Reply(rpc_result(id, json!({}))),
         "tools/list" => Dispatch::Reply(rpc_result(
             id,
@@ -2062,6 +2172,13 @@ impl McpEnv for AppState {
         Some(handle)
     }
 
+    fn active_tx_siblings(&self, repo_id: &str, tx_id: u64) -> Vec<Value> {
+        self.registry
+            .open_or_get(repo_id)
+            .map(|handle| handle.active_tx_siblings(tx_id))
+            .unwrap_or_default()
+    }
+
     fn publish_commit(
         &self,
         repo_id: &str,
@@ -2071,6 +2188,7 @@ impl McpEnv for AppState {
     ) -> bool {
         // The ONE increment site of `sace_commits_total` (every landed MCP commit / merge).
         crate::metrics::ServerMetrics::inc(&self.metrics.commits_total);
+        // The hub carries landed commits. Live presence is read from the repo runtime.
         // `self.events` IS the registry's hub, so this single publish reaches
         // `/v1/repos/{repo}/events`, every MCP `GET` stream and `RepoHandle::events()`.
         let host = self.status.client_machine(agent_id, repo_id);
@@ -2587,6 +2705,7 @@ mod tests {
             (ToolProfile::Full, 28_500),
             (ToolProfile::Core, 13_150),
             (ToolProfile::Graph, 7_850),
+            (ToolProfile::Sgp, 2_000),
         ] {
             let bytes = json!({ "tools": super::tools_for(Role::Admin, profile) })
                 .to_string()
@@ -2704,6 +2823,146 @@ mod tests {
         }
     }
 
+    #[test]
+    fn coordination_bootstrap_summarizes_committed_configuration() {
+        let parsed = sace_mcp::repo_config::ParsedRepoConfig::parse(
+            r#"
+[bridges.git]
+tracking_ref = "upstream-main"
+
+[tests.unit]
+command = ["cargo", "test"]
+
+[codegen.api]
+command = "scripts/generate"
+args = ["--check"]
+allowed_output_paths = ["src/api.rs"]
+
+[policy]
+protected_paths = ["src/api.rs"]
+"#,
+        )
+        .unwrap();
+        let claims = claims("alice", Role::Commit, &[REPO]);
+        for profile in [sace_mcp::ToolProfile::Core, sace_mcp::ToolProfile::Sgp] {
+            let instructions =
+                super::bootstrap_instructions(profile, REPO, &claims, 7, Some(&parsed));
+            for fact in [
+                "base upstream-main",
+                "7 sessions",
+                "Tests unit",
+                "[codegen] api=scripts/generate",
+                "[policy] set",
+            ] {
+                assert!(instructions.contains(fact), "{fact}: {instructions}");
+            }
+            assert!(instructions.chars().count() <= 1_200, "{instructions}");
+            assert!(
+                sace_mcp::token_budget::estimate_text_tokens(&instructions) < 250,
+                "{instructions}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coordination_initialize_uses_profile_and_live_repo_facts() {
+        let app = app();
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        for (profile, expected, sessions) in [("sgp", "`sgp`", 1), ("core", "search_symbols", 2)] {
+            let mut req = request(Method::POST, Some("t-alice"), None, &[], Some(&body));
+            *req.uri_mut() = format!("/v1/repos/{REPO}/mcp?profile={profile}")
+                .parse()
+                .unwrap();
+            let reply = send(&app, req).await.json();
+            let instructions = reply["result"]["instructions"].as_str().unwrap();
+            assert!(instructions.contains(expected), "{instructions}");
+            assert!(instructions.contains(REPO), "{instructions}");
+            assert!(instructions.contains("origin-main"), "{instructions}");
+            assert!(
+                instructions.contains(&format!("{sessions} sessions")),
+                "{instructions}"
+            );
+            assert!(instructions.chars().count() <= 1_200, "{instructions}");
+            assert!(
+                sace_mcp::token_budget::estimate_text_tokens(instructions) < 250,
+                "{instructions}"
+            );
+            if profile == "sgp" {
+                for tool in ["begin_tx", "stage_batch", "apply_edits", "run_tests"] {
+                    assert!(!instructions.contains(tool), "{instructions}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coordination_branch_context_follows_the_session_and_ref() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+        let created = call(
+            &app,
+            "t-alice",
+            &alice,
+            "create_branch",
+            json!({ "name": "feature", "from_ref": "main" }),
+        )
+        .await
+        .tool();
+        assert_eq!(created["ok"], true, "{created}");
+        let context = &created["result"]["branch_context"];
+        assert_eq!(context["ref"], "feature", "{created}");
+        assert_eq!(context["head_commit"], created["result"]["commit_id"]);
+        assert!(
+            context.get("active_sibling_sessions").is_none(),
+            "{context}"
+        );
+        let recent = context["recent_commits"].as_array().unwrap();
+        assert!((1..=3).contains(&recent.len()), "{context}");
+
+        let begun = call(&app, "t-bob", &bob, "begin_tx", json!({ "ref": "feature" }))
+            .await
+            .tool();
+        let context = &begun["result"]["branch_context"];
+        assert_eq!(context["ref"], "feature", "{begun}");
+        assert_eq!(context["active_sibling_sessions"], 1, "{begun}");
+
+        let tx_id = begun["result"]["tx_id"].as_u64().unwrap();
+        let first = call(
+            &app,
+            "t-bob",
+            &bob,
+            "sgp",
+            json!({ "tx": { "tx_id": tx_id }, "steps": [{ "op": "abort" }] }),
+        )
+        .await
+        .tool();
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["result"]["branch_context"]["ref"], "feature");
+
+        for (branch, expected_context) in [("feature", false), ("main", true)] {
+            let reply = call(
+                &app,
+                "t-bob",
+                &bob,
+                "sgp",
+                json!({ "tx": { "ref": branch }, "steps": [{ "op": "head" }] }),
+            )
+            .await
+            .tool();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let context = reply["result"].get("branch_context");
+            assert_eq!(context.is_some(), expected_context, "{reply}");
+            if let Some(context) = context {
+                assert_eq!(context["ref"], branch);
+                assert!(
+                    context.get("active_sibling_sessions").is_none(),
+                    "{context}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn auth_failures_are_401_and_403_and_sessions_are_bound() {
         let app = app();
@@ -2812,6 +3071,56 @@ mod tests {
             reused.status,
             StatusCode::FORBIDDEN,
             "a committed tx is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn sgp_head_and_branch_require_the_canonical_roles() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let reader = initialize(&app, "t-reader").await;
+        let branch = json!({
+            "op": "branch", "action": "create", "name": "shared", "from_ref": "main",
+        });
+        let denied = call(
+            &app,
+            "t-reader",
+            &reader,
+            "sgp",
+            json!({ "steps": [branch.clone()] }),
+        )
+        .await
+        .tool();
+        assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
+        let created = call(&app, "t-alice", &alice, "sgp", json!({ "steps": [branch] }))
+            .await
+            .tool();
+        assert_eq!(created["ok"], true, "{created}");
+        let discovered = call(
+            &app,
+            "t-reader",
+            &reader,
+            "sgp",
+            json!({
+                "tx": { "ref": "shared" },
+                "steps": [{ "op": "head" }, { "op": "branch", "action": "list" }],
+            }),
+        )
+        .await
+        .tool();
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["result"]["branch_context"]["ref"], "shared");
+        let steps = &discovered["result"]["steps"];
+        assert_eq!(
+            steps[0]["result"]["commit_id"],
+            created["result"]["steps"][0]["result"]["commit_id"]
+        );
+        assert!(
+            steps[1]["result"]["branches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|branch| branch["name"] == "shared")
         );
     }
 
@@ -3890,4 +4199,178 @@ mod host_boundary_role_tests {
         assert_eq!(required_role("run_tests"), Role::Commit);
         assert_eq!(required_role("no_such_tool"), Role::Admin);
     }
+}
+
+fn bootstrap_instructions(
+    profile: ToolProfile,
+    repo_id: &str,
+    claims: &AgentClaims,
+    session_count: usize,
+    config: Option<&sace_mcp::repo_config::ParsedRepoConfig>,
+) -> String {
+    fn compact_fact(text: &str, limit: usize) -> String {
+        let mut fact: String = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if fact.len() > limit {
+            let mut end = limit.saturating_sub('…'.len_utf8());
+            while !fact.is_char_boundary(end) {
+                end -= 1;
+            }
+            fact.truncate(end);
+            if limit >= '…'.len_utf8() {
+                fact.push('…');
+            }
+        }
+        fact
+    }
+
+    let guide = sace_mcp::instructions_for_profile(profile);
+    let base_ref = config
+        .and_then(|config| config.repo.git.tracking_ref.as_deref())
+        .unwrap_or("origin-main");
+    let (repo_limit, agent_limit, base_limit) = match profile {
+        ToolProfile::Sgp => (64, 40, 48),
+        ToolProfile::Core | ToolProfile::Graph | ToolProfile::Full => (24, 20, 24),
+    };
+    let repo = compact_fact(repo_id, repo_limit);
+    let agent = compact_fact(&claims.agent_id, agent_limit);
+    let base = compact_fact(base_ref, base_limit);
+    let mut facts = format!(
+        "{repo} base {base}, you are agent `{agent}` ({:?}). {session_count} sessions.",
+        claims.role
+    );
+    if let Some(config) = config {
+        if config.repo.policy != sace_model::RepoPolicy::default() {
+            facts.push_str(" [policy] set.");
+        }
+        if !config.repo.tests.is_empty() {
+            let suites = config
+                .repo
+                .tests
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            facts.push_str(" Tests ");
+            facts.push_str(&compact_fact(&suites.join(", "), 48));
+            facts.push('.');
+        }
+        if !config.codegen.is_empty() {
+            let commands = config
+                .codegen
+                .iter()
+                .map(|(name, spec)| format!("{name}={}", spec.command))
+                .collect::<Vec<_>>();
+            facts.push_str(" [codegen] ");
+            facts.push_str(&compact_fact(&commands.join(", "), 68));
+            facts.push('.');
+        }
+    }
+    let budget = 249 * sace_mcp::token_budget::DEFAULT_BYTES_PER_TOKEN;
+    let facts = compact_fact(&facts, budget.saturating_sub(guide.len() + 1));
+    format!("{facts} {guide}")
+}
+
+/// Current branch state, with an atomic once-per-session SGP delivery flag.
+fn branch_context<E>(ctx: &CallCtx<E>, ref_name: &str, first_sgp: bool) -> Option<Value> {
+    if first_sgp
+        && ctx
+            .table
+            .lock()
+            .sessions
+            .get(&ctx.session_id)?
+            .branches
+            .get(ref_name)
+            == Some(&true)
+    {
+        return None;
+    }
+    let read = |tool: &str, arguments: Value| {
+        let query = json!({
+            "jsonrpc": "2.0", "id": null, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        let reply =
+            ctx.backend
+                .handle_authenticated_jsonrpc(&ctx.session_id, &query, &ctx.claims)?;
+        tool_response(&reply)
+    };
+    let resolved = read("head", json!({ "ref": ref_name }))?;
+    if resolved.pointer("/result/resolved_from")?.as_str()? != "ref" {
+        return None;
+    }
+    let head = resolved.pointer("/result/commit_id")?.as_str()?;
+    let history = read("log_commits", json!({ "ref": head, "limit": 3 }));
+    let recent: Vec<_> = history
+        .as_ref()
+        .and_then(|history| history.pointer("/result/commits")?.as_array())
+        .into_iter()
+        .flatten()
+        .take(3)
+        .filter_map(|commit| {
+            let id = commit["commit_id"].as_str()?;
+            let message = commit["message"].as_str().unwrap_or_default();
+            let message: String = message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(80)
+                .collect();
+            let mut summary = json!({ "commit_id": id });
+            if !message.is_empty() {
+                summary["message"] = json!(message);
+            }
+            Some(summary)
+        })
+        .collect();
+
+    let siblings = {
+        let mut table = ctx.table.lock();
+        let session = table.sessions.get_mut(&ctx.session_id)?;
+        let delivered = session.branches.entry(ref_name.to_owned()).or_default();
+        if first_sgp && std::mem::replace(delivered, true) {
+            return None;
+        }
+        table
+            .sessions
+            .iter()
+            .filter(|(id, session)| {
+                *id != &ctx.session_id
+                    && session.repo_id == ctx.repo_id
+                    && session.branches.contains_key(ref_name)
+            })
+            .count()
+    };
+    let mut context = json!({ "ref": ref_name, "head_commit": head });
+    if !recent.is_empty() {
+        context["recent_commits"] = json!(recent);
+    }
+    if siblings > 0 {
+        context["active_sibling_sessions"] = json!(siblings);
+    }
+    Some(context)
+}
+
+fn execute_backend_tool<E>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> {
+    let mut reply = ctx
+        .backend
+        .handle_authenticated_jsonrpc(&ctx.session_id, msg, &ctx.claims)?;
+    let args = &msg["params"]["arguments"];
+    let ref_name = match msg["params"]["name"].as_str() {
+        Some("begin_tx") => Some(args["ref"].as_str().unwrap_or("main")),
+        Some("create_branch") => args["name"].as_str(),
+        _ => None,
+    };
+    if let Some(ref_name) = ref_name
+        && let Some(mut response) = tool_response(&reply)
+        && response["ok"] == true
+        && let Some(result) = response.get_mut("result").and_then(Value::as_object_mut)
+        && let Some(context) = branch_context(ctx, ref_name, false)
+    {
+        result.insert("branch_context".into(), context);
+        reply["result"]["content"][0]["text"] = Value::String(response.to_string());
+    }
+    Some(reply)
 }

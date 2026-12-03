@@ -119,6 +119,16 @@ def shortstat(text: str) -> dict[str, int]:
             "deletions": grab(r"(\d+) deletions?\(-\)")}
 
 
+
+
+def fixture_task(task: models.TaskSpec, config: models.EvalConfig) -> models.TaskSpec:
+    """Strip instruction files from every directory before creating the fixture."""
+    if not config.zero_instructions:
+        return task
+    files = {path: body for path, body in task.files.items()
+             if Path(path).name.casefold() not in {"agents.md", "claude.md", "claude.local.md"}
+             and ".claude" not in Path(path).parts}
+    return models.TaskSpec.from_dict(dict(task.to_dict(), files=files))
 def write_fixture(task: models.TaskSpec, dest: Path, git: bool = True) -> str | None:
     """Materialise `task.files` under a fresh `dest`; with `git`, commit it on `main` and return
     the fixture commit SHA (the diff-minimality base)."""
@@ -281,9 +291,23 @@ def parse_stream_json(lines: list[str], *, agent_id: str, track: str, task_id: s
     return tel, {"wasted_turns": wasted, "conflict_signals": conflicts}
 
 
+
+
+def cold_start_prompt(task: models.TaskSpec, i: int, agents: int, ref: str,
+                      *, prompt: str | None = None) -> str:
+    check = [part.replace("{agents}", str(agents)) for part in task.check_command]
+    context = [f"Agent index: {i} (of {agents}).", f"Target ref: {ref}."]
+    if check:
+        context.append(f"Check command: {shlex.join(check)}")
+    return "\n".join(context) + "\n\n" + (task.prompt_for(i) if prompt is None else prompt)
 def build_claude_cmd(config: models.EvalConfig, task: models.TaskSpec, prompt: str,
                      extra_args: list[str]) -> list[str]:
     """Headless Claude Code invocation shared by both tracks (only `extra_args` differ)."""
+    if config.zero_instructions:
+        # Disable local settings and instruction discovery while keeping the configured MCP.
+        settings = {"autoMemoryEnabled": False, "claudeMdExcludes": [
+            "**/AGENTS.md", "**/CLAUDE.md", "**/CLAUDE.local.md", "**/.claude/rules/**"]}
+        extra_args = [*extra_args, "--setting-sources", "", "--settings", json.dumps(settings)]
     return [config.claude_bin, "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", config.model, "--max-turns", str(task.max_turns), *extra_args]
 
@@ -344,6 +368,103 @@ def _read_token(path: Path | None) -> str:
     return token
 
 
+
+
+def summarize_coordination(events: list[dict], diff: dict,
+                           agents: list[models.AgentTelemetry]) -> models.CoordinationSummary:
+    """Summarize captured metadata without imputing missing coordination fields."""
+    def counts(rows, field):
+        return [row[field] for row in rows if type(row.get(field)) is int and row[field] >= 0]
+
+    def p50(samples):
+        return sorted(samples)[(len(samples) - 1) // 2] if samples else None
+
+    def rate(numerator, denominator):
+        return numerator / denominator if denominator else None
+
+    started, first_commit = {}, {}
+    commits = []
+    paths = {}
+    for event in events:
+        tool, session = event.get("tool"), event.get("session_id")
+        timestamp = event["ts_ms"]
+        if session and tool == "initialize":
+            started.setdefault(session, timestamp)
+        committed = event.get("committed")
+        if committed is True or (committed is None and event.get("ok") is True
+                                 and tool in {"commit", "apply_edits", "merge_branches"}):
+            commits.append(event)
+            if session:
+                completed = timestamp + (event.get("duration_ms") or 0)
+                first_commit[session] = min(first_commit.get(session, completed), completed)
+        path = event.get("two_phase_path")
+        if event.get("error_code") == "WriteConflict":
+            path = "write_conflict"
+        if path in ("fast_forward", "orthogonal", "revalidated", "write_conflict"):
+            paths[path] = paths.get(path, 0) + 1
+
+    ttfc = [finished - started[session] for session, finished in first_commit.items()
+            if session in started and finished >= started[session]]
+    writes = counts([
+        {"symbols": event.get("written_symbols", event.get("staged_symbols"))}
+        for event in commits
+    ], "symbols")
+    auto_rebases = sum(counts(commits, "auto_rebase_retries"))
+    clean = auto_rebases + sum(event.get("rebase_outcome") == "clean" for event in events)
+    conflicted = sum(event.get("rebase_outcome") == "conflict" for event in events)
+    shown = sum(counts(events, "sibling_additions_shown"))
+    reused = sum(counts(events, "sibling_additions_reused"))
+    sgp = [event for event in events if event.get("tool") == "sgp"]
+    sgp_saves = counts(sgp, "auto_rebase_retries")
+    invalid_sgp = {"invalid_arguments", "invalid_op", "invalid_ref", "bad_step_reference",
+                   "unknown_handle", "incomplete_target", "target_not_found", "ambiguous_target",
+                   "RPC-32602"}
+    valid_outcomes = []
+    for event in sgp:
+        valid = event.get("first_try_valid")
+        if type(valid) is bool:
+            valid_outcomes.append(valid)
+        elif event.get("error_code") in invalid_sgp:
+            valid_outcomes.append(False)
+        elif event.get("ok") is True or event.get("sgp_steps"):
+            valid_outcomes.append(True)
+    agent_rates = [agent.first_try_valid_call_rate for agent in agents
+                   if agent.first_try_valid_call_rate is not None]
+    valid_rate = (rate(sum(agent_rates), len(agent_rates)) if agent_rates
+                  else rate(sum(valid_outcomes), len(valid_outcomes)))
+    signals = diff.get("seam_signals")
+    consolidation = diff.get("needs_consolidation")
+    return models.CoordinationSummary(
+        ttfc_p50_ms=p50(ttfc),
+        clean_rebase_rate=rate(clean, clean + conflicted),
+        sibling_reuse_rate=rate(reused, shown),
+        slice_granularity_p50=p50(writes),
+        seam_signals_count=len(signals) if isinstance(signals, list) else None,
+        needs_consolidation=consolidation if type(consolidation) is bool else None,
+        sgp_auto_rebase_saves=sum(counts([event for event in commits if event.get("tool") == "sgp"],
+                                        "auto_rebase_retries")) if sgp_saves else None,
+        first_try_valid_call_rate=valid_rate,
+        mvcc_paths=paths,
+    )
+
+
+def read_coordination_events(path: Path, since_ms: int) -> list[dict]:
+    """Read the current JSONL and its rotated predecessor, tolerating partial rows."""
+    events = []
+    for source in (path.with_name(path.name + ".1"), path):
+        try:
+            with source.open("rb") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if (isinstance(event, dict) and type(event.get("ts_ms")) is int
+                            and event["ts_ms"] >= since_ms):
+                        events.append(event)
+        except FileNotFoundError:
+            continue
+    return sorted(events, key=lambda event: event["ts_ms"])
 class SaceClient:
     """Minimal Streamable-HTTP MCP client for harness-side calls (branch setup, verdicts, diff
     export). The agents never use it: they speak MCP through `claude --mcp-config`."""
@@ -401,6 +522,42 @@ class SaceClient:
             raise EvalError(f"{name} failed: {json.dumps(out)[:1500]}")
         return out.get("result") or {}
 
+def record_coordination(result: models.TrackResult, task_id: str, client: SaceClient,
+                        ref: str, base_commit: str | None, agents: list[models.AgentTelemetry],
+                        work: Path, config: models.EvalConfig, since_ms: int) -> None:
+    """Collect the task's seam verdict and available server metadata before teardown."""
+    diff = {}
+    if base_commit:
+        try:
+            diff = client.tool("diff_refs", {"from": base_commit, "to": ref, "seam_signals": True})
+        except EvalError as error:
+            result.notes.append(f"{task_id}: coordination diff unavailable ({error})")
+    events = []
+    if not config.sace_url or config.sace_metrics_file:
+        path = (Path(config.sace_metrics_file).expanduser() if config.sace_url
+                else work / "sace-data" / "agent-metrics.jsonl")
+        try:
+            events = read_coordination_events(path, 0 if config.sace_url else since_ms)
+        except OSError as error:
+            result.notes.append(f"{task_id}: coordination telemetry unavailable ({error})")
+        events = [event for event in events if event.get("client_name") != "ab-eval-harness"
+                  and event.get("agent_id") != "ab-eval-harness"]
+        if config.sace_url:
+            # Shared log: keep unscoped events only for sessions observed on this fresh ref.
+            sessions = {event["session_id"] for event in events
+                        if event.get("branch") == ref and event.get("session_id")}
+            events = [
+                event for event in events
+                if event.get("branch") == ref
+                or (event.get("branch") is None and event.get("session_id") in sessions)
+            ]
+    if not events:
+        result.notes.append(f"{task_id}: no SACE agent telemetry available for coordination")
+    score = summarize_coordination(events, diff, agents)
+    if score != models.CoordinationSummary():
+        result.coordination[task_id] = score
+
+
 
 class WorktreeRunner:
     """Track A (`worktree`, baseline): git worktree per agent + sequential merges (see module
@@ -444,6 +601,7 @@ class WorktreeRunner:
                   extra: list[str], result: models.TrackResult) -> None:
         t_task = time.monotonic()
         repo, wt_root, logs = work / "repo", work / "worktrees", work / "logs"
+        task = fixture_task(task, config)
         base = write_fixture(task, repo)
         wt_root.mkdir(parents=True)
         lock = threading.Lock()
@@ -455,7 +613,9 @@ class WorktreeRunner:
             try:
                 wt = wt_root / agent_id
                 _sh(GIT + ["worktree", "add", "-q", "-b", agent_id, str(wt), "main"], cwd=repo)
-                prompt = self.preamble(task, i, config.agents) + task.prompt_for(i)
+                prompt = (cold_start_prompt(task, i, config.agents, agent_id)
+                          if config.zero_instructions else
+                          self.preamble(task, i, config.agents) + task.prompt_for(i))
                 tel, extras = agent_session(config, task, self.track, agent_id, prompt, wt, extra,
                                             logs / f"{agent_id}.jsonl")
                 dirty = _sh(GIT + ["status", "--porcelain"], cwd=wt).stdout.strip()
@@ -727,7 +887,9 @@ class SaceRunner:
             server = subprocess.Popen(
                 [server_bin, "serve", "--bind", f"127.0.0.1:{port}", "--data-dir", str(data),
                  "--insecure-http", "--workers", str(self.workers)],
-                stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(tmp)))
+                stdout=log, stderr=subprocess.STDOUT,
+                env=dict(os.environ, TMPDIR=str(tmp),
+                         SACE_TELEMETRY_PATH=str((data / "agent-metrics.jsonl").resolve())))
         deadline = time.monotonic() + 60
         while True:
             try:
@@ -744,6 +906,7 @@ class SaceRunner:
     def _run_task(self, config: models.EvalConfig, task: models.TaskSpec, work: Path, bench,
                   result: models.TrackResult, t_track0: float) -> float:
         """Run one task; returns the sampler's own CPU overhead (excluded from cpu_s)."""
+        task = fixture_task(task, config)
         work.mkdir(parents=True, exist_ok=True)
         (work / ".agents").write_text(str(config.agents), encoding="utf-8")
         live = bool(config.sace_url)
@@ -751,6 +914,8 @@ class SaceRunner:
         sampler = bench.Sampler([] if live else [work],
                                 metrics_port=_local_port(config.sace_url) if live else port)
         t_task = time.monotonic()
+        telemetry_since_ms = time.time_ns() // 1_000_000
+        first_agent = len(result.agents)
         sampler.start()
         server = None
         errors: list[str] = []
@@ -764,7 +929,7 @@ class SaceRunner:
             client = SaceClient(endpoint, harness_token)
             ref = "main"
             if live:
-                ref = f"ab-eval/{task.task_id}-{int(time.time())}"
+                ref = f"ab-eval/{task.task_id}-{time.time_ns()}"
                 client.tool("create_branch", {"name": ref, "from_ref": "main"})
             base_commit = client.tool("head", {"ref": ref}).get("commit_id")
             lock = threading.Lock()
@@ -776,13 +941,15 @@ class SaceRunner:
                     cwd.mkdir(parents=True)
                     cfg = work / f"mcp-{agent_id}.json"
                     cfg.write_text(json.dumps({"mcpServers": {"sace": {
-                        "type": "http", "url": endpoint,
+                        "type": "http", "url": sace_agent_endpoint(endpoint, self.tool_profile),
                         "headers": {"Authorization": f"Bearer {tokens[i]}"}}}}), encoding="utf-8")
                     cfg.chmod(0o600)
                     extra = ["--strict-mcp-config", "--mcp-config", str(cfg),
                              "--allowedTools", self.allowed_tools(),
                              "--disallowedTools", ",".join(SACE_DISALLOWED_TOOLS)]
-                    prompt = self.preamble(task, i, config.agents, ref) + task.prompt_for(i)
+                    prompt = (cold_start_prompt(task, i, config.agents, ref)
+                              if config.zero_instructions else
+                              self.preamble(task, i, config.agents, ref) + task.prompt_for(i))
                     tel, extras = agent_session(config, task, self.track, agent_id, prompt, cwd,
                                                 extra, work / "logs" / f"{agent_id}.jsonl")
                     with lock:
@@ -798,6 +965,8 @@ class SaceRunner:
                 t.start()
             for t in threads:
                 t.join()
+            record_coordination(result, task.task_id, client, ref, base_commit,
+                                result.agents[first_agent:], work, config, telemetry_since_ms)
             passed = False
             if task.check_command:
                 check = client.tool("run_tests", {"ref": ref, "command": task.check_command[0],
@@ -919,7 +1088,9 @@ def run_agent(config: models.EvalConfig, workspace: models.TrackWorkspace, task:
         extra = ["--strict-mcp-config", "--mcp-config", str(workspace.mcp_config_path),
                  "--allowedTools", ",".join(WORKTREE_TOOLS)]
         cwd = workspace.agent_dir(agent_index)
-        full_prompt = WorktreeRunner.preamble(task, agent_index, config.agents) + prompt
+        ref = agent_id
+        if not config.zero_instructions:
+            full_prompt = WorktreeRunner.preamble(task, agent_index, config.agents) + prompt
     elif workspace.track == models.TRACK_SACE:
         configs = workspace.extra.get("mcp_configs") or []
         cwds = workspace.extra.get("agent_cwds") or []
@@ -932,11 +1103,25 @@ def run_agent(config: models.EvalConfig, workspace: models.TrackWorkspace, task:
                  "--disallowedTools", ",".join(SACE_DISALLOWED_TOOLS)]
         cwd = Path(cwds[agent_index])
         ref = str(workspace.extra.get("ref") or "main")
-        full_prompt = runner.preamble(task, agent_index, config.agents, ref) + prompt
+        if not config.zero_instructions:
+            full_prompt = runner.preamble(task, agent_index, config.agents, ref) + prompt
     else:
         raise EvalError(f"unknown track {workspace.track!r}; choose from {', '.join(models.ALL_TRACKS)}")
+    if config.zero_instructions:
+        full_prompt = cold_start_prompt(task, agent_index, config.agents, ref, prompt=prompt)
     log_dir = Path(workspace.extra.get("log_dir") or workspace.root.parent / "logs")
     env = dict(os.environ, **workspace.env) if workspace.env else None
     return run_process(build_claude_cmd(config, task, full_prompt, extra), cwd,
                        config.timeout_s or task.timeout_s, env=env,
                        log_path=log_dir / f"{workspace.track}-{task.task_id}-{agent_id}.jsonl")
+
+
+def sace_agent_endpoint(endpoint: str, tool_profile: str) -> str:
+    """Use the one-tool discovery profile for SGP agent sessions."""
+    if tool_profile != "sgp":
+        return endpoint
+    parts = urllib.parse.urlsplit(endpoint)
+    params = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+              if key != "profile"]
+    params.append(("profile", "sgp"))
+    return parts._replace(query=urllib.parse.urlencode(params)).geturl()

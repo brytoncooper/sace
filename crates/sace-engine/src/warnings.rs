@@ -55,16 +55,30 @@ pub struct WarningDelivery {
     /// Omitted from the wire when empty, so a clean reply costs zero extra tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sibling_additions: Vec<SiblingAddition>,
-    /// [`SIBLING_ADDITIONS_NOTE`] exactly when `sibling_additions` is non-empty.
+    /// Public exports from containers created on this branch since the session's last head (#196).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_additions: Vec<SiblingAddition>,
+    /// Staged symbol overlaps with live siblings on the same branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_flight_overlap: Vec<InFlightOverlap>,
+    /// Metadata-only count of previously shown sibling/branch additions reused on this call (#198).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_additions_reused: Option<usize>,
+    /// [`SIBLING_ADDITIONS_NOTE`] when `sibling_additions` or `branch_additions` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
 impl WarningDelivery {
-    /// Nothing to deliver: no stale item, no overflow, no sibling addition.
+    /// Nothing to deliver across any warning category.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.shown.is_empty() && self.overflow_count == 0 && self.sibling_additions.is_empty()
+        self.shown.is_empty()
+            && self.overflow_count == 0
+            && self.sibling_additions.is_empty()
+            && self.branch_additions.is_empty()
+            && self.in_flight_overlap.is_empty()
+            && self.sibling_additions_reused.is_none()
     }
 
     /// Append `additions` (each symbol once) and set the note when any are present.
@@ -78,7 +92,23 @@ impl WarningDelivery {
                 self.sibling_additions.push(addition);
             }
         }
-        if !self.sibling_additions.is_empty() {
+        if !self.sibling_additions.is_empty() || !self.branch_additions.is_empty() {
+            self.note = Some(SIBLING_ADDITIONS_NOTE.to_string());
+        }
+    }
+
+    /// Append `branch_additions` (each symbol once) and set the note when any are present.
+    pub fn add_branch_additions(&mut self, additions: Vec<SiblingAddition>) {
+        for addition in additions {
+            if !self
+                .branch_additions
+                .iter()
+                .any(|known| known.symbol_id == addition.symbol_id)
+            {
+                self.branch_additions.push(addition);
+            }
+        }
+        if !self.sibling_additions.is_empty() || !self.branch_additions.is_empty() {
             self.note = Some(SIBLING_ADDITIONS_NOTE.to_string());
         }
     }
@@ -92,6 +122,14 @@ pub struct WarningCursor {
     recorded: BTreeMap<SymbolId, VersionHash>,
     /// Containers this session read, per ref, for passive `sibling_additions` (#184).
     siblings: SiblingTracker,
+    branch_heads: BTreeMap<String, String>,
+    pending_branch_additions: BTreeMap<(String, SymbolId), SiblingAddition>,
+    reported_branch_additions: BTreeMap<SymbolId, String>,
+    own_writes: BTreeSet<SymbolId>,
+    /// Symbol IDs previously delivered via `sibling_additions` or `branch_additions` (#198).
+    shown_additions: BTreeSet<SymbolId>,
+    /// Subset of `shown_additions` already counted as reused by this session (#198).
+    reused_additions: BTreeSet<SymbolId>,
 }
 
 /// One container a session read on one ref: every symbol id it already knows there.
@@ -147,7 +185,7 @@ impl WarningCursor {
         Self {
             max_shown: max_shown.max(1),
             recorded: BTreeMap::new(),
-            siblings: SiblingTracker::default(),
+            ..Self::default()
         }
     }
 
@@ -217,12 +255,36 @@ impl WarningCursor {
         snapshot_id: &str,
         reads_returned: &BTreeSet<SymbolId>,
     ) -> WarningDelivery {
+        self.on_tool_call_store_for_ref(store, None, snapshot_id, reads_returned)
+    }
+
+    /// Like [`Self::on_tool_call_store`], and when `ref_name` is a branch ref, also piggybacks
+    /// capped `branch_additions` (public exports from newly created containers on that branch,
+    /// #196) and passive metadata-only `sibling_additions_reused` count (#198).
+    pub fn on_tool_call_store_for_ref(
+        &mut self,
+        store: &dyn ObjectStore,
+        ref_name: Option<&str>,
+        snapshot_id: &str,
+        reads_returned: &BTreeSet<SymbolId>,
+    ) -> WarningDelivery {
+        let reused_delta = self.record_symbol_reuse(reads_returned);
         let siblings = self.sibling_additions_store(store);
+        let branch = ref_name
+            .map(|r| self.branch_additions_store(store, r, snapshot_id))
+            .unwrap_or_default();
+        for item in siblings.iter().chain(&branch) {
+            self.shown_additions.insert(item.symbol_id.clone());
+        }
         let mut needed: BTreeSet<SymbolId> = self.recorded.keys().cloned().collect();
         needed.extend(reads_returned.iter().cloned());
         if needed.is_empty() {
             let mut delivery = WarningDelivery::default();
             delivery.add_sibling_additions(siblings);
+            delivery.add_branch_additions(branch);
+            if reused_delta > 0 {
+                delivery.sibling_additions_reused = Some(reused_delta);
+            }
             return delivery;
         }
         let versions = store
@@ -260,10 +322,30 @@ impl WarningCursor {
         let mut delivery = WarningDelivery {
             shown,
             overflow_count,
+            sibling_additions_reused: (reused_delta > 0).then_some(reused_delta),
             ..WarningDelivery::default()
         };
         delivery.add_sibling_additions(siblings);
+        delivery.add_branch_additions(branch);
         delivery
+    }
+
+    /// Count previously shown sibling/branch addition symbol IDs now read or referenced by this
+    /// session (deduplicated per symbol ID; metadata-only for #198 telemetry).
+    pub fn record_symbol_reuse<'a>(
+        &mut self,
+        used: impl IntoIterator<Item = &'a SymbolId>,
+    ) -> usize {
+        if self.shown_additions.is_empty() {
+            return 0;
+        }
+        let mut newly_reused = 0usize;
+        for id in used {
+            if self.shown_additions.contains(id) && self.reused_additions.insert(id.clone()) {
+                newly_reused += 1;
+            }
+        }
+        newly_reused
     }
 
     /// Track the containers of `read` (live symbols a read returned from `snapshot_id` of
@@ -320,6 +402,7 @@ impl WarningCursor {
         snapshot_id: &str,
         written: &BTreeSet<SymbolId>,
     ) {
+        self.own_writes.extend(written.iter().cloned());
         if written.is_empty() || self.siblings.containers.is_empty() {
             return;
         }
@@ -372,6 +455,122 @@ impl WarningCursor {
                 {
                     entry.pending_scan = true;
                 }
+            }
+        }
+    }
+
+    fn format_addition(symbol: SymbolVersion, path: String) -> SiblingAddition {
+        SiblingAddition {
+            signature: one_line_signature(&symbol.contract.surface, &symbol.display_name),
+            symbol_id: symbol.symbol_id,
+            container_id: symbol.container_id,
+            path,
+            name: symbol.display_name,
+            kind: symbol.kind,
+        }
+    }
+
+    /// Deliver public exports from containers absent at this session's previous head on `ref_name`.
+    /// Keep capped entries pending on that ref so they can ride a later reply.
+    pub fn branch_additions_store(
+        &mut self,
+        store: &dyn ObjectStore,
+        ref_name: &str,
+        head: &str,
+    ) -> Vec<SiblingAddition> {
+        if store.get_ref(ref_name).is_err() {
+            return Vec::new();
+        }
+        let previous = self
+            .branch_heads
+            .insert(ref_name.to_string(), head.to_string());
+        if let Some(previous) = previous.filter(|previous| previous != head) {
+            self.collect_branch_additions(store, ref_name, &previous, head);
+        }
+        let mut out = Vec::new();
+        while out.len() < MAX_SIBLING_ADDITIONS {
+            let Some(key) = self
+                .pending_branch_additions
+                .range((ref_name.to_string(), String::new())..)
+                .next()
+                .map(|(key, _)| key.clone())
+                .filter(|(branch, _)| branch == ref_name)
+            else {
+                break;
+            };
+            let Some(addition) = self.pending_branch_additions.remove(&key) else {
+                break;
+            };
+            if self.own_writes.contains(&addition.symbol_id)
+                || self
+                    .reported_branch_additions
+                    .contains_key(&addition.symbol_id)
+            {
+                continue;
+            }
+            if let Ok(Some(symbol)) = store.get_symbol_in_snapshot(head, &addition.symbol_id)
+                && symbol.alive
+                && symbol.container_id == addition.container_id
+                && is_public_visibility(&symbol.visibility)
+            {
+                self.reported_branch_additions
+                    .insert(symbol.symbol_id.clone(), key.0);
+                out.push(Self::format_addition(symbol, addition.path));
+            }
+        }
+        out
+    }
+
+    fn collect_branch_additions(
+        &mut self,
+        store: &dyn ObjectStore,
+        ref_name: &str,
+        previous: &str,
+        head: &str,
+    ) {
+        let containers = match store.changed_containers_between(previous, head) {
+            Ok(Some(changed)) => store.get_containers_in_snapshot(head, &changed),
+            _ => store
+                .list_containers_in_snapshot(head, "")
+                .map(|containers| {
+                    containers
+                        .into_iter()
+                        .map(|c| (c.container_id.clone(), c))
+                        .collect()
+                }),
+        };
+        let Ok(containers) = containers else {
+            return;
+        };
+        let ids = containers.keys().cloned().collect();
+        let Ok(previous_containers) = store.get_containers_in_snapshot(previous, &ids) else {
+            return;
+        };
+        for (id, container) in containers {
+            if previous_containers.contains_key(&id) {
+                continue;
+            }
+            let Ok(members) = store.container_members_in_snapshot(head, &id) else {
+                continue;
+            };
+            for symbol in members
+                .into_iter()
+                .filter(|symbol| symbol.alive && is_public_visibility(&symbol.visibility))
+            {
+                self.pending_branch_additions.insert(
+                    (ref_name.to_string(), symbol.symbol_id.clone()),
+                    Self::format_addition(symbol, container.path_meta.clone()),
+                );
+            }
+        }
+    }
+
+    /// Requeue hints removed from a reply when several tool responses were combined.
+    pub fn unreport_branch_additions(&mut self, additions: Vec<SiblingAddition>) {
+        for addition in additions {
+            if let Some(branch) = self.reported_branch_additions.remove(&addition.symbol_id) {
+                self.pending_branch_additions
+                    .insert((branch, addition.symbol_id.clone()), addition);
             }
         }
     }
@@ -459,14 +658,7 @@ fn scan_container(
             .get_or_insert_with(|| container_path(store, head, container_id))
             .clone();
         entry.known.insert(sv.symbol_id.clone());
-        out.push(SiblingAddition {
-            signature: one_line_signature(&sv.contract.surface, &sv.display_name),
-            symbol_id: sv.symbol_id,
-            container_id: sv.container_id,
-            path,
-            name: sv.display_name,
-            kind: sv.kind,
-        });
+        out.push(WarningCursor::format_addition(sv, path));
     }
     settled
 }
@@ -595,6 +787,19 @@ mod sibling_tests {
                     cid.to_string(),
                     Container::new(cid, "toy", "file", path, false),
                 );
+            }
+            for symbol in self.symbols.values() {
+                containers
+                    .entry(symbol.container_id.clone())
+                    .or_insert_with(|| {
+                        Container::new(
+                            &symbol.container_id,
+                            "toy",
+                            "file",
+                            &symbol.container_id,
+                            false,
+                        )
+                    });
             }
             let snapshot = Snapshot {
                 snapshot_id: format!("snap_{}", self.seq),
@@ -859,6 +1064,92 @@ mod sibling_tests {
     }
 
     #[test]
+    fn branch_additions_are_ref_scoped_public_capped_and_deduplicated() {
+        let mut repo = Repo::with(&[sym("a", READ, "pub")]);
+        repo.commit("feat");
+        let mut cursor = WarningCursor::new(5);
+        for branch in ["main", "feat"] {
+            assert!(
+                cursor
+                    .branch_additions_store(&repo.store, branch, &repo.head(branch))
+                    .is_empty()
+            );
+        }
+
+        let mut fresh: Vec<_> = (0..MAX_SIBLING_ADDITIONS + 2)
+            .map(|i| sym(&format!("new_{i}"), "new", "pub"))
+            .collect();
+        fresh.push(sym("hidden", "new", "private"));
+        fresh.push(sym("own", "new", "pub"));
+        fresh.push(sym("existing_container", OTHER, "pub"));
+        let snapshot = repo.add("main", &fresh);
+        cursor.note_own_writes(&repo.store, &snapshot, &BTreeSet::from(["own".into()]));
+        assert!(
+            cursor
+                .branch_additions_store(&repo.store, "feat", &repo.head("feat"))
+                .is_empty()
+        );
+
+        let first = cursor.branch_additions_store(&repo.store, "main", &snapshot);
+        assert_eq!(first.len(), MAX_SIBLING_ADDITIONS);
+        let second = cursor.branch_additions_store(&repo.store, "main", &snapshot);
+        assert_eq!(second.len(), 2);
+        let unique: BTreeSet<_> = first
+            .iter()
+            .chain(&second)
+            .map(|addition| {
+                assert!(addition.symbol_id.starts_with("new_"));
+                assert_eq!(addition.signature, format!("fn {}()", addition.name));
+                addition.symbol_id.as_str()
+            })
+            .collect();
+        assert_eq!(unique.len(), MAX_SIBLING_ADDITIONS + 2);
+        assert!(
+            cursor
+                .branch_additions_store(&repo.store, "main", &snapshot)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn on_tool_call_for_ref_delivers_branch_additions_and_counts_reuse_once() {
+        let mut repo = Repo::with(&[sym("a", READ, "pub")]);
+        let mut cursor = WarningCursor::new(5);
+        let init_snap = repo.head("main");
+        let first = cursor.on_tool_call_store_for_ref(
+            &repo.store,
+            Some("main"),
+            &init_snap,
+            &BTreeSet::new(),
+        );
+        assert!(first.branch_additions.is_empty());
+        assert_eq!(first.sibling_additions_reused, None);
+
+        let snap = repo.add("main", &[sym("brand_new", "ctr_fresh", "pub")]);
+        let delivered =
+            cursor.on_tool_call_store_for_ref(&repo.store, Some("main"), &snap, &BTreeSet::new());
+        assert_eq!(delivered.branch_additions.len(), 1);
+        assert_eq!(delivered.branch_additions[0].symbol_id, "brand_new");
+        assert_eq!(delivered.sibling_additions_reused, None);
+
+        let reused = cursor.on_tool_call_store_for_ref(
+            &repo.store,
+            Some("main"),
+            &snap,
+            &BTreeSet::from(["brand_new".to_string()]),
+        );
+        assert_eq!(reused.sibling_additions_reused, Some(1));
+
+        let second_read = cursor.on_tool_call_store_for_ref(
+            &repo.store,
+            Some("main"),
+            &snap,
+            &BTreeSet::from(["brand_new".to_string()]),
+        );
+        assert_eq!(second_read.sibling_additions_reused, None);
+    }
+
+    #[test]
     fn signatures_are_one_bounded_line() {
         let long = format!("pub fn \u{e9}{}(\n    x: u8,\n) -> R", "\u{fc}".repeat(200));
         let sig = one_line_signature(&long, "fallback");
@@ -868,4 +1159,13 @@ mod sibling_tests {
         assert_eq!(one_line_signature("  fn  a( )\n", "x"), "fn a( )");
         assert_eq!(one_line_signature(" \n ", "name"), "name");
     }
+}
+
+/// An advisory that another open transaction has staged this symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightOverlap {
+    pub symbol_id: SymbolId,
+    pub sibling_session_id: String,
+    pub sibling_intent: String,
+    pub hint: String,
 }

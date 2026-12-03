@@ -827,8 +827,9 @@ impl McpServer {
         let ref_name = str_param(params, "ref").unwrap_or("main");
         let warnings = Self::head_snapshot_id(store, ref_name)
             .map(|snap_id| {
-                self.session_cursor(session_id).on_tool_call_store(
+                self.session_cursor(session_id).on_tool_call_store_for_ref(
                     store,
+                    ref_name,
                     &snap_id,
                     &BTreeSet::new(),
                 )
