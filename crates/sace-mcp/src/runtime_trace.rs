@@ -448,3 +448,26 @@ impl McpServer {
             .record(store, adapter)
     }
 }
+
+/// [`TracedRun`] seen through its workspace-slot builders (issue #216).
+type SlottedTracedRun = TracedRun;
+
+impl SlottedTracedRun {
+    /// Run in the stable workspace `dir` ([`PreparedTestRun::with_workspace_slot`]).
+    #[must_use]
+    pub fn with_workspace_slot(mut self, dir: &Path) -> Self {
+        self.run = self.run.with_workspace_slot(dir);
+        self
+    }
+
+    /// Run in the warm stable workspace `dir` ([`PreparedTestRun::with_warm_workspace_slot`]).
+    #[must_use]
+    pub fn with_warm_workspace_slot(
+        mut self,
+        dir: &Path,
+        warm: &crate::test_runner::WarmSlot,
+    ) -> Self {
+        self.run = self.run.with_warm_workspace_slot(dir, warm);
+        self
+    }
+}
