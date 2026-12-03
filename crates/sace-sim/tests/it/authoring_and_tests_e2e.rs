@@ -2719,12 +2719,15 @@ fn impact_suite(kind: StoreKind, adapter: &StdioAdapter, repo: &Path) {
     assert!(
         full_out.contains("test_a_adds ... ok") && full_out.contains("test_b_multiplies ... ok")
     );
+    assert_eq!(green["impact_selection"], "narrowed");
+    assert!(full.get("impact_selection").is_none());
     assert!(full.get("impacted_tests").is_none() && full.get("impact_note").is_none());
 
     // Not a recognized test runner: full command, explained.
     let other = mcp.ok("agent", "run_tests", impacted(tx, &["check", "-q"]));
     assert_eq!(other["passed"], true, "{ctx} {other:#}");
     assert!(other.get("impacted_tests").is_none());
+    assert_eq!(other["impact_selection"], "full_run");
     assert!(
         other["impact_note"]
             .as_str()

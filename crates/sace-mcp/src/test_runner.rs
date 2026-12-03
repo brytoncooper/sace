@@ -2820,14 +2820,24 @@ mod affected_runner_tests {
         let p = plan(&[("src/__tests__/a.ts", "node", "test", "a")]);
         let out = run("vitest", &["run"], &p, None);
         assert_full(&out, &["run"], "not a Vitest test file");
-        // Fallback plans and engine runners keep their existing behaviour.
+        // A global configuration edit still requires the original command.
         let mut fb = js_plan();
         fb.fallback_to_full = true;
         fb.fallback_reason = Some("touched `vite.config.ts`".into());
         let out = run("vitest", &["run"], &fb, None);
         assert_full(&out, &["run"], "vite.config.ts");
-        let out = run("node", &["--test"], &js_plan(), None);
-        assert!(out.1.note.unwrap().contains("no impacted `node` tests"));
+    }
+
+    #[test]
+    fn node_derives_filters_from_tests_without_serialized_suggestions() {
+        let p = plan(&[("src/a.test.js", "node", "test", "a")]);
+        let (args, result) = run("node", &["--test"], &p, None);
+        assert_eq!(args, ["--test", "--test-name-pattern", "a"]);
+        assert!(result.tests.is_some());
+
+        let p = plan(&[("src/lib.rs", "cargo", "function", "test_a")]);
+        let out = run("node", &["--test"], &p, None);
+        assert_full(&out, &["--test"], "no impacted `node` tests");
     }
 
     #[test]

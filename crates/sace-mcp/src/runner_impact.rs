@@ -12,6 +12,7 @@ const TEST_PROBE_MARKERS: &[&str] = &[
     "::test]",
     "::test(",
     "def test",
+    "@Test",
     "test(",
     "it(",
     "function test",
@@ -21,42 +22,6 @@ const TEST_PROBE_MARKERS: &[&str] = &[
     "func Benchmark",
     "func Fuzz",
     "func Example",
-];
-
-/// File names whose edit can change what ANY test observes (manifests, build scripts, test
-/// configuration, Nx project graph, Gradle builds, `SwiftPM` / Xcode projects): touching one
-/// forces a full run.
-const FALLBACK_FILE_NAMES: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "build.rs",
-    "rust-toolchain.toml",
-    "composer.json",
-    "composer.lock",
-    "phpunit.xml",
-    "phpunit.xml.dist",
-    "package.json",
-    "package-lock.json",
-    "tsconfig.json",
-    "conftest.py",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "pytest.ini",
-    "tox.ini",
-    "nx.json",
-    "project.json",
-    "build.gradle",
-    "build.gradle.kts",
-    "settings.gradle",
-    "settings.gradle.kts",
-    "gradle.properties",
-    "go.mod",
-    "go.sum",
-    "go.work",
-    "go.work.sum",
-    "Package.swift",
-    "project.pbxproj",
 ];
 
 /// One test symbol reverse-reachable from the seeds.
@@ -168,37 +133,7 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
 /// Whether editing the file at `path` can change what ANY test observes (manifest, build
 /// script, test configuration).
 pub fn is_fallback_path(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    FALLBACK_FILE_NAMES.contains(&file)
-        || crate::runner_port::has_ext(file, &["lock"])
-        || matches!(
-            file,
-            "sace.toml"
-                | "pnpm-lock.yaml"
-                | "pnpm-workspace.yaml"
-                | "turbo.json"
-                | "deno.json"
-                | "deno.jsonc"
-                | "rust-toolchain"
-                | "settings.py"
-                | "bun.lockb"
-                | "npm-shrinkwrap.json"
-                | "gradle-wrapper.properties"
-        )
-        || (file.starts_with("requirements") && crate::runner_port::has_ext(file, &["txt"]))
-        || (file.starts_with("tsconfig.") && crate::runner_port::has_ext(file, &["json"]))
-        || path.ends_with(".cargo/config.toml")
-        || path.ends_with(".cargo/config")
-        || file.starts_with(".env")
-        || file.starts_with(".babelrc")
-        || file.starts_with("babel.config.")
-        || file.starts_with("jest.setup.")
-        || file.starts_with("playwright.config.")
-        || file.starts_with("jest.config.")
-        || file.starts_with("vitest.config.")
-        || file.starts_with("vitest.workspace.")
-        || file.starts_with("vitest.setup.")
-        || file.starts_with("vite.config.")
+    crate::runner_port::is_global_input(path)
 }
 
 /// Ready-to-append runner arguments for `names` (see [`ImpactTestPlan::suggested_filters`]).
@@ -691,7 +626,7 @@ fn is_test_path(path: &str) -> bool {
         || stem.ends_with("_test")
         || stem.ends_with("_spec")
         || stem == "tests"
-        || (ext == "py" && stem.starts_with("test_"))
+        || (ext == "py" && (stem.starts_with("test_") || stem == "tests"))
         || (ext == "swift" && is_swift_test_path(path, stem))
 }
 
@@ -909,6 +844,65 @@ mod tests {
     use sace_engine::MemoryStore;
     use sace_engine::impact::MAX_IMPACT_VISITED;
     use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot};
+
+    #[test]
+    fn suite_globs_include_custom_javascript_files_and_pytest_tests_py() {
+        let root = sym(
+            "root",
+            "src",
+            "python",
+            "function",
+            "load",
+            "def load(): pass",
+            &[],
+        );
+        let python = sym(
+            "py",
+            "pyfile",
+            "python",
+            "function",
+            "test_load",
+            "def test_load(): load()",
+            &["root"],
+        );
+        let js = sym(
+            "custom",
+            "jsfile",
+            "typescript",
+            "expression",
+            "registration",
+            "test('loads metadata', load)",
+            &["root"],
+        );
+        let snap = snapshot(
+            &[
+                ("src", "python", "src/load.py"),
+                ("pyfile", "python", "backend/tests.py"),
+                ("jsfile", "typescript", "frontend/qa/load.ts"),
+            ],
+            vec![root, python, js],
+        );
+        let (store, head) = MemoryStore::init_with_root(snap, "main");
+        let snap = store.get_commit(&head).unwrap().snapshot_id;
+        let scope = SuiteScope {
+            cwd: "frontend".into(),
+            matches: vec!["frontend/qa/**/*.ts".into()],
+            allow_opaque: true,
+        };
+        let plan =
+            find_with_suites(&store, &snap, &ids(&["root"]), &BTreeSet::new(), &[scope]).unwrap();
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        assert_eq!(
+            plan.tests
+                .iter()
+                .map(|t| (t.path.as_str(), t.filters[0].as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("backend/tests.py", "test_load"),
+                ("frontend/qa/load.ts", "loads metadata")
+            ]
+        );
+    }
 
     fn sym(
         id: &str,

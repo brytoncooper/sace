@@ -338,10 +338,9 @@ fn plan(
             };
             if depth == 0 && reason.is_none() {
                 let base = bases.get(id);
-                let macro_def = [Some(sv), base]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| policy.opaque_expansion(v, test.is_some()));
+                let macro_def = [Some(sv), base].into_iter().flatten().any(|v| {
+                    policy.opaque_expansion(v, test.as_ref().is_some_and(|names| !names.is_empty()))
+                });
                 if macro_def {
                     reason = Some(format!(
                         "seed `{}` is a macro (its expansion sites are invisible to the graph)",

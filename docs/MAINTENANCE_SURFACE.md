@@ -80,7 +80,7 @@ Keep Ring 2 changes declarative (`.sace/bridges.toml` or data tables) whenever p
 | SFC component props & templates | `adapters/sfc/src/` (`vue.ts`, `svelte.ts`, `astro.ts`, `check.ts`) | Vue `defineProps` / `defineEmits` / slots, Svelte `$props()` / `{#snippet}`, Astro `Astro.props` / `<slot>`; parent -> child prop checks | `npm --prefix adapters/sfc test` + `sfc_adapter_e2e` |
 | Laravel framework facts | `adapters/php/src/` | `Route::*`, Policy dispatch, `__invoke`, Blade views, PSR-4 moves | `adapters/php/tests/` |
 | Python / Rust framework routes & env | `adapters/py/sace_adapter_py.py`, `adapters/rs/src/bridges.rs` | FastAPI, Flask, Django; Axum, Actix, Rocket; `os.environ` / `std::env::var` | `test_sace_adapter_py.py`, `adapters/rs` tests, `bridges_e2e` |
-| Affected-test narrowing | `crates/sace-mcp/src/test_runner.rs` & `crates/sace-engine/src/impact.rs` | `cargo test`, `pytest`, `node --test`, `phpunit`, `quint test` (`run` definitions), `vitest` (and wrapper scripts), `nx`, `swift test`, `xcodebuild test`, Gradle. `Package.swift` and `project.pbxproj` trigger full runs. | `cargo test -p sace-mcp` + `cargo test -p sace-engine` + `swift_adapter_e2e` |
+| Affected-test narrowing | `crates/sace-mcp/src/runner_port.rs` and `runner_impact.rs` | Cargo, pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest, Nx, Bun, Jest, Deno, Playwright and config-only suite templates. | `cargo nextest run -p sace-mcp -p sace-sim` |
 | Runtime call-edge tracers | `crates/sace-mcp/src/runtime_trace.rs` | Python `sys.setprofile` (neutral file:line -> symbol ingestor) | `graph_audit_e2e` |
 
 

@@ -225,7 +225,7 @@ mod evaluation {
     }
 
     fn is_test(symbol: &SymbolVersion, path: &str) -> bool {
-        symbol.kind.eq_ignore_ascii_case("test")
+        matches!(symbol.kind.to_ascii_lowercase().as_str(), "test" | "run")
             || symbol
                 .display_name
                 .rsplit(['.', ':', '/'])
@@ -236,11 +236,25 @@ mod evaluation {
                         .any(|prefix| name.starts_with(prefix))
                 })
             || [
-                "#[test]", "::test]", "::test(", "#[Test]", "@test", "@Test", "test(", "it(",
-                "run ",
+                "#[test]",
+                "::test]",
+                "::test(",
+                "#[Test]",
+                "Attributes\\Test",
+                "@test",
+                "@Test",
             ]
             .iter()
             .any(|marker| symbol.body.contains(marker))
+            || ["test", "it", "describe", "suite"].iter().any(|name| {
+                let text = symbol
+                    .body
+                    .trim_start()
+                    .trim_start_matches("await ")
+                    .trim_start_matches("void ");
+                text.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('.') || rest.trim_start().starts_with('('))
+            })
             || path
                 .split('/')
                 .any(|part| matches!(part, "test" | "tests" | "__tests__"))

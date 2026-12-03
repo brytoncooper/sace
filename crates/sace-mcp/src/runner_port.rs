@@ -53,13 +53,7 @@ const RUNNERS: &[Runner] = &[
     runner("quint", &["quint"], &["test"], "quint", Selection::Module),
     runner("vitest", &["vitest"], &[], "node", Selection::Vitest),
     runner("nx", &["nx"], &[], "", Selection::Nx),
-    runner(
-        "xcode",
-        &["xcodebuild"],
-        &["test", "test-without-building"],
-        "swift",
-        Selection::Xcode,
-    ),
+    runner("xcode", &["xcodebuild"], &[], "swift", Selection::Xcode),
     runner(
         "gradle",
         &["gradle", "gradlew"],
@@ -108,7 +102,7 @@ impl Runner {
         if self.action.is_empty() {
             return true;
         }
-        if matches!(self.name, "node" | "xcode") {
+        if self.name == "node" {
             return args
                 .iter()
                 .take_while(|arg| *arg != "--")
@@ -119,12 +113,91 @@ impl Runner {
             .is_some_and(|arg| self.action.contains(&arg.as_str()))
     }
 
+    fn global_input(self, path: &str, file: &str) -> bool {
+        match self.name {
+            "cargo" => {
+                matches!(
+                    file,
+                    "Cargo.toml" | "build.rs" | "rust-toolchain" | "rust-toolchain.toml"
+                ) || path == ".cargo/config"
+                    || path == ".cargo/config.toml"
+                    || path.ends_with("/.cargo/config")
+                    || path.ends_with("/.cargo/config.toml")
+            }
+            "pytest" => {
+                matches!(
+                    file,
+                    "conftest.py"
+                        | "pyproject.toml"
+                        | "setup.py"
+                        | "setup.cfg"
+                        | "pytest.ini"
+                        | "tox.ini"
+                        | "settings.py"
+                ) || (file.starts_with("requirements") && has_ext(file, &["txt"]))
+            }
+            "phpunit" => matches!(file, "composer.json" | "phpunit.xml" | "phpunit.xml.dist"),
+            "go" => matches!(file, "go.mod" | "go.sum" | "go.work" | "go.work.sum"),
+            "swift" => matches!(file, "Package.swift" | "Package.resolved"),
+            "xcode" => file == "project.pbxproj",
+            "gradle" => matches!(
+                file,
+                "build.gradle"
+                    | "build.gradle.kts"
+                    | "settings.gradle"
+                    | "settings.gradle.kts"
+                    | "gradle.properties"
+                    | "gradle-wrapper.properties"
+                    | "libs.versions.toml"
+            ),
+            "nx" => matches!(file, "nx.json" | "project.json"),
+            "vitest" => [
+                "vitest.config.",
+                "vitest.workspace.",
+                "vitest.setup.",
+                "vite.config.",
+            ]
+            .iter()
+            .any(|prefix| file.starts_with(prefix)),
+            "jest" => file.starts_with("jest.config.") || file.starts_with("jest.setup."),
+            "playwright" => {
+                file.starts_with("playwright.config.") || file.starts_with("playwright.setup.")
+            }
+            "deno" => matches!(file, "deno.json" | "deno.jsonc"),
+            "bun" => file == "bunfig.toml",
+            _ => false,
+        }
+    }
+
     fn owns(self, test: &ImpactedTest) -> bool {
         self.owner.is_empty()
             || self.owner == test.runner
             || self.name == test.runner
             || (self.selection == Selection::Xcode && has_ext(&test.path, &["m", "mm"]))
     }
+}
+
+/// Shared inputs plus every runner's global inputs. A dependency setup file can affect other
+/// runners in the same tree, so these guards are applied before scoping tests to a suite.
+pub(super) fn is_global_input(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        "sace.toml"
+            | "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "pnpm-workspace.yaml"
+            | "bun.lockb"
+            | "turbo.json"
+            | "tsconfig.json"
+    ) || has_ext(file, &["lock"])
+        || file.starts_with(".env")
+        || file.starts_with(".babelrc")
+        || file.starts_with("babel.config.")
+        || (file.starts_with("tsconfig.") && has_ext(file, &["json"]))
+        || RUNNERS.iter().any(|runner| runner.global_input(path, file))
 }
 
 /// Legacy owner for repositories without an explicit suite.
@@ -410,13 +483,8 @@ pub(super) fn apply_in_suite(
     let result = narrow(&spec, plan, root, suite);
     match result {
         Ok((key, Narrowed { args, names, how })) => {
-            let detail = if key == "quint" {
-                module_file_label(&spec)
-            } else {
-                String::new()
-            };
             let note = format!(
-                "impacted_only: running {} impacted `{key}` {how}{detail} ({} symbols visited)",
+                "impacted_only: running {} impacted `{key}` {how} ({} symbols visited)",
                 names.len(),
                 plan.visited_symbols
             );
@@ -451,6 +519,14 @@ fn narrow(
             .find(|r| r.name == name || r.programs.contains(&name)),
         None => parsed.as_ref().map(|c| c.runner),
     };
+    if let (Some(declared), Some(call)) = (declared, &parsed)
+        && runner.is_some_and(|runner| runner.name != call.runner.name)
+    {
+        return Err(format!(
+            "declared runner `{declared}` does not match parsed runner `{}`",
+            call.runner.name
+        ));
+    }
     let cwd = parsed
         .as_ref()
         .map(|c| c.cwd.clone())
@@ -550,15 +626,6 @@ impl Runner {
     }
 }
 
-fn module_file_label(spec: &TestRunSpec) -> String {
-    tool_call(spec, None)
-        .ok()
-        .flatten()
-        .and_then(|call| module_call(spec, &call))
-        .and_then(|m| m.file)
-        .map_or_else(String::new, |file| format!(" of `{file}`"))
-}
-
 fn name_selection(
     spec: &TestRunSpec,
     call: &ToolCall,
@@ -568,11 +635,11 @@ fn name_selection(
         .iter()
         .flat_map(|t| t.filters.iter().cloned())
         .collect();
-    if tests.iter().any(|t| t.filters.is_empty()) {
-        return Err("cannot derive filters for every impacted test in this suite".into());
-    }
     if names.is_empty() {
         return Ok(None);
+    }
+    if tests.iter().any(|t| t.filters.is_empty()) {
+        return Err("cannot derive filters for every impacted test in this suite".into());
     }
     let runner = call.runner.name;
     if call.script {
@@ -670,7 +737,7 @@ fn name_selection(
     Ok(Some(Narrowed {
         args,
         names: names.into_iter().collect(),
-        how: "test filter(s)",
+        how: "test filter(s)".into(),
     }))
 }
 
@@ -730,17 +797,29 @@ fn file_selection(
 ) -> Result<Option<Narrowed>, String> {
     // File selectors are additive for these runners. An existing positional filter cannot be
     // merged without evaluating the runner's own discovery and pattern rules.
-    let mut given = call.script_args.iter().chain(&spec.args[call.args_at..]);
-    if given.any(|arg| {
-        !matches!(
+    let own = &spec.args[call.args_at..];
+    let given: Vec<_> = call.script_args.iter().chain(own).cloned().collect();
+    let name_flags = match call.runner.name {
+        "bun" => &["-t", "--test-name-pattern"][..],
+        "jest" => &["-t", "--testNamePattern"][..],
+        "playwright" => &["-g", "--grep", "--grep-invert"][..],
+        "deno" => &["--filter"][..],
+        _ => &[][..],
+    };
+    let (mut index, mut own_names) = (0, false);
+    while let Some(arg) = given.get(index) {
+        if let Some((_, used)) = flag_value(&given, index, name_flags) {
+            own_names = true;
+            index += used;
+            continue;
+        }
+        if !matches!(
             arg.as_str(),
             "test" | "--" | "--ci" | "--runInBand" | "--no-watch" | "--silent"
-        )
-    }) {
-        return Err(
-            "the command already has options or file selectors with unknown selection semantics"
-                .into(),
-        );
+        ) {
+            return Err("the command already has options or file selectors with unknown selection semantics".into());
+        }
+        index += 1;
     }
     if !matched
         && tests.iter().any(|t| {
@@ -774,7 +853,7 @@ fn file_selection(
     } else {
         args.extend(names.iter().cloned());
     }
-    if call.runner.name == "bun" && !call.script {
+    if call.runner.name == "bun" && !call.script && !own_names {
         let patterns: BTreeSet<_> = tests
             .iter()
             .flat_map(|t| t.filters.iter())
@@ -790,7 +869,7 @@ fn file_selection(
     Ok(Some(Narrowed {
         args,
         names,
-        how: "test file(s)",
+        how: "test file(s)".into(),
     }))
 }
 
@@ -888,17 +967,17 @@ fn template_selection(
     Ok(Narrowed {
         args,
         names: files,
-        how: "test file(s)",
+        how: "test file(s)".into(),
     })
 }
 
 #[cfg(test)]
-pub(super) fn quint_test_call(spec: &TestRunSpec) -> Option<QuintTestCall> {
+pub(super) fn quint_test_call(spec: &TestRunSpec) -> Option<ModuleCall> {
     let call = tool_call(spec, None).ok().flatten()?;
     module_call(spec, &call)
 }
 
-fn module_call(spec: &TestRunSpec, call: &ToolCall) -> Option<QuintTestCall> {
+fn module_call(spec: &TestRunSpec, call: &ToolCall) -> Option<ModuleCall> {
     let ext = call.runner.local_module_ext?;
     if call.script {
         return None;
@@ -908,7 +987,7 @@ fn module_call(spec: &TestRunSpec, call: &ToolCall) -> Option<QuintTestCall> {
         .iter()
         .find(|arg| !arg.starts_with('-') && has_ext(arg, &[ext]))
         .cloned();
-    Some(QuintTestCall { test_at, file })
+    Some(ModuleCall { test_at, file })
 }
 
 /// The FULL-command outcome of an `impacted_only` run that could not be narrowed.
@@ -919,9 +998,9 @@ pub(super) fn full_run(why: &str) -> ImpactRun {
     }
 }
 
-/// A `quint test` invocation ([`quint_test_call`]).
+/// A runner invocation that accepts one test module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct QuintTestCall {
+pub(super) struct ModuleCall {
     /// Index in `spec.args` of the `test` subcommand (`0` when `quint` is the program itself).
     pub(super) test_at: usize,
     /// The input module: the first `*.qnt` argument after `test` (as written, e.g. `./m.qnt`).
@@ -970,7 +1049,7 @@ fn module_selection(
     Ok(Some(Narrowed {
         args,
         names: names.into_iter().collect(),
-        how: "run(s)",
+        how: format!("run(s) of `{module}`"),
     }))
 }
 
@@ -985,11 +1064,15 @@ fn local_runner_bin(root: &Path, module: &str, tool: &str) -> Option<String> {
     }
     Path::new(module).ancestors().skip(1).find_map(|dir| {
         let bin = dir.join("node_modules").join(".bin").join(tool);
-        if root.join(&bin).is_file() {
-            bin.to_str().map(ToString::to_string)
+        let candidates = if cfg!(windows) {
+            vec![bin.with_extension("cmd"), bin.with_extension("exe")]
         } else {
-            None
-        }
+            vec![bin]
+        };
+        candidates
+            .into_iter()
+            .find(|candidate| root.join(candidate).is_file())
+            .and_then(|candidate| candidate.to_str().map(str::to_owned))
     })
 }
 
@@ -1043,7 +1126,7 @@ pub(super) fn with_local_runner(mut spec: TestRunSpec, repo_root: Option<&Path>)
 struct Narrowed {
     args: Vec<String>,
     names: Vec<String>,
-    how: &'static str,
+    how: String,
 }
 
 /// Whether `path` has one of `exts` (ASCII case-insensitive, without the dot).
@@ -1080,10 +1163,13 @@ struct ToolCall {
 /// File name of executable `path` without `.exe` / `.cmd` / `.bat`.
 pub(super) fn exe_name(path: &str) -> &str {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    [".exe", ".cmd", ".bat"]
-        .iter()
-        .find_map(|ext| file.strip_suffix(ext))
-        .unwrap_or(file)
+    file.rsplit_once('.')
+        .filter(|(_, ext)| {
+            ["exe", "cmd", "bat"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+        .map_or(file, |(base, _)| base)
 }
 
 /// `(value, tokens consumed)` when `args[i]` is one of `names` (`--flag v`, `--flag=v`, `-f v`).
@@ -1236,7 +1322,7 @@ fn vitest_selection(
     Ok(Some(Narrowed {
         args,
         names,
-        how: "test file(s)",
+        how: "test file(s)".into(),
     }))
 }
 
@@ -1372,7 +1458,7 @@ fn nx_selection(
         return Ok(Some(Narrowed {
             args: rebuild(tail),
             names,
-            how,
+            how: how.into(),
         }));
     }
     let split = |s: &str| {
@@ -1413,7 +1499,7 @@ fn nx_selection(
     Ok(Some(Narrowed {
         args,
         names,
-        how: "test file(s)",
+        how: "test file(s)".into(),
     }))
 }
 
@@ -1486,7 +1572,7 @@ fn xcode_selection(spec: &TestRunSpec, plan: &ImpactTestPlan) -> Result<Option<N
     Ok(Some(Narrowed {
         args,
         names: ids.into_iter().collect(),
-        how: "test class(es) / method(s)",
+        how: "test class(es) / method(s)".into(),
     }))
 }
 
@@ -1617,7 +1703,7 @@ fn gradle_selection(
     Ok(Some(Narrowed {
         args,
         names,
-        how: "test class(es)",
+        how: "test class(es)".into(),
     }))
 }
 
@@ -1762,6 +1848,17 @@ mod tests {
         };
         let (narrowed, impact) = apply_in_suite(spec("wrapper", &[]), &plan, None, Some(&suite));
         assert_eq!(narrowed.args, ["./test/math.ts", "--name", r"add \(fast\)"]);
+        assert!(impact.tests.is_some());
+    }
+
+    #[test]
+    fn bun_keeps_an_existing_name_filter_while_narrowing_files() {
+        let plan = ImpactTestPlan {
+            tests: vec![test("src/math.test.ts", "node", "2+2")],
+            ..ImpactTestPlan::default()
+        };
+        let (narrowed, impact) = apply_impact_plan(spec("bun", &["test", "-t", "fast"]), &plan);
+        assert_eq!(narrowed.args, ["test", "-t", "fast", "./src/math.test.ts"]);
         assert!(impact.tests.is_some());
     }
 
