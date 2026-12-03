@@ -5983,3 +5983,31 @@ async fn live_transaction_presence_across_mcp_and_sgp() {
         .await;
     assert!(solo.get("active_siblings").is_none(), "{solo}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_reports_current_compiler_queue_and_workers_without_maintenance() {
+    let server = boot_server_with("compiler-metrics", &["repo-a"], false, |config| {
+        config.compiler.max_queue_depth = 1;
+    })
+    .await;
+    let repo = server.repo("repo-a");
+    let pool = repo.compiler_pool();
+    let held = pool.acquire().await.unwrap();
+    let mut queued = std::pin::pin!(pool.acquire());
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert_eq!(sample(&scrape, "sace_compiler_queue_depth"), 1);
+    assert!(scrape.contains("# TYPE sace_compiler_active_workers gauge\n"));
+    assert_eq!(sample(&scrape, "sace_compiler_active_workers"), 1);
+
+    drop(held);
+    drop(queued.await.unwrap());
+    let scrape = server.client.get("/metrics", None).await.text();
+    assert_eq!(sample(&scrape, "sace_compiler_queue_depth"), 0);
+    assert_eq!(sample(&scrape, "sace_compiler_active_workers"), 0);
+}

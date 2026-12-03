@@ -2218,7 +2218,18 @@ impl CommitEngine {
             }
         }
 
-        // Core unconditional check on written symbols: resolved refs must be alive & scope unique within overlay
+        // Index all live peers once. The checked set may include many dependents.
+        let mut scope_members: BTreeMap<ScopeKey, Vec<&SymbolId>> = BTreeMap::new();
+        if !checked_set.is_empty() {
+            for (sym_id, symbol) in overlay.live_symbols() {
+                scope_members
+                    .entry(symbol.scope_key())
+                    .or_default()
+                    .push(sym_id);
+            }
+        }
+
+        // Check container existence for writes, then references and scope for checked symbols.
         let mut core_diags = Vec::new();
         for (sym_id, sv) in writes {
             if sv.alive && !overlay.containers.contains_key(&sv.container_id) {
@@ -2248,20 +2259,22 @@ impl CommitEngine {
                     }
                 }
                 let key = sv.scope_key();
-                for (other_id, other) in overlay.live_symbols() {
-                    if other_id != sym_id && other.scope_key() == key {
-                        core_diags.push(Diagnostic {
-                            symbol_id: sym_id.clone(),
-                            line: 1,
-                            message: format!(
-                                "scope collision on ({}, {}, {}) with `{other_id}`",
-                                key.container_id, key.namespace, key.display_name
-                            ),
-                            suggestion: Some(
-                                "rename one of the symbols or change namespace".into(),
-                            ),
-                        });
+                let Some(peers) = scope_members.get(&key) else {
+                    continue;
+                };
+                for &other_id in peers {
+                    if other_id == sym_id {
+                        continue;
                     }
+                    core_diags.push(Diagnostic {
+                        symbol_id: sym_id.clone(),
+                        line: 1,
+                        message: format!(
+                            "scope collision on ({}, {}, {}) with `{other_id}`",
+                            key.container_id, key.namespace, key.display_name
+                        ),
+                        suggestion: Some("rename one of the symbols or change namespace".into()),
+                    });
                 }
             }
         }

@@ -329,8 +329,8 @@ pub struct MaintenanceReport {
 /// adapter idle reaping and [`registry::RepoHandle::reaper_tick`] on the blocking pool.
 /// Expired durable leases are
 /// deleted and unpinned, and the MCP engine tx of every lease whose row is gone is aborted and
-/// unpinned — then refresh `sace_leases_reaped_total`, `sace_active_txs` and
-/// `sace_compiler_queue_depth`. Uses the registry's non-LRU-touching snapshot, so ticks never
+/// unpinned — then refresh `sace_leases_reaped_total` and `sace_active_txs`.
+/// Uses the registry's non-LRU-touching snapshot, so ticks never
 /// disturb eviction order. A failing repo is logged and retried next tick.
 pub async fn maintenance_tick(state: &AppState) -> MaintenanceReport {
     let mut report = MaintenanceReport::default();
@@ -359,10 +359,6 @@ pub async fn maintenance_tick(state: &AppState) -> MaintenanceReport {
     state.metrics.leases_reaped_total.fetch_add(
         as_u64(report.leases_reaped),
         std::sync::atomic::Ordering::Relaxed,
-    );
-    metrics::ServerMetrics::set(
-        &state.metrics.compiler_queue_depth_gauge,
-        as_u64(report.compiler_queued),
     );
     metrics::ServerMetrics::set(&state.metrics.active_txs_gauge, as_u64(report.live_leases));
     report
