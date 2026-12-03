@@ -2190,6 +2190,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rusqlite",
+ "sace-adapter-md",
  "sace-adapter-sql",
  "sace-adapter-stdio",
  "sace-adapter-text",

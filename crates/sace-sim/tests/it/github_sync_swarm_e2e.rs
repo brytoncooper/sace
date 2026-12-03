@@ -111,7 +111,10 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_ghswarm_{tag}_{}", crate::unique_suffix()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(&dir).unwrap()
+    let canonical = fs::canonicalize(&dir).unwrap();
+    // Git for Windows treats a verbatim drive path in a remote URL as a host.
+    let text = canonical.to_str().unwrap();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
 }
 
 /// `return x + <i>;` — the pristine statement of `f<i>` (unique in the file: `;` ends it).
@@ -493,7 +496,7 @@ fn export_then_squash_merge(fx: &mut Fixture, review: Option<&str>) -> String {
     assert_eq!(v1.last_commit, c1);
     assert!(
         fx.store
-            .lookup_export_provenance(&x, &v1.version_hash)
+            .lookup_export_provenance(&x, &sace_git::export_content_hash(&v1))
             .unwrap()
             .is_some(),
         "receipt for X@v1"

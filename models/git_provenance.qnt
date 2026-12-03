@@ -4,15 +4,15 @@
 //
 // Scenario:
 //   * Local SACE `main` sits at commit C_EXP. `export_git` writes symbols X, Y with
-//     version hashes h(X)=hx1, h(Y)=hy1 and records an export receipt
-//     (sym, version_hash) -> P_EXP for each exported symbol.
+//     content fingerprints h(X)=hx1, h(Y)=hy1 and records an export receipt
+//     (sym, body and contract fingerprint) -> P_EXP for each exported symbol.
 //   * Before GitHub merges the PR, local agents keep advancing symbols on `main`
 //     (fresh local commits L1 < L2, both descending from C_EXP).
 //   * A human reviewer MAY edit any symbol on GitHub before the merge.
 //   * GitHub merges (squash / rebase / merge commit — the tree is what matters, the
 //     GitHub commit graph is unrelated to SACE's DAG).
 //   * `sync_from_git` re-imports the GitHub tree onto the tracking ref `origin-main`:
-//       - re-imported version_hash == receipt hash  ->  restore receipt provenance P_EXP
+//       - re-imported content fingerprint == receipt hash  ->  restore receipt provenance P_EXP
 //       - otherwise (receipt miss, fail-closed)     ->  mint fresh provenance C_SYNC,
 //         causally incomparable with every local commit after C_EXP.
 //   * `MergeEngine` causally merges `main` ⊔ `origin-main` (per-symbol dominance):
@@ -284,4 +284,35 @@ module git_provenance_bug_direct_sync_clobber {
     BUG_TRUST_UNVERIFIED_RECEIPT = false,
     BUG_DIRECT_SYNC_CLOBBER = true,
   ).*
+}
+
+// Refine the abstract receipt hash above into its two Git-carried fields.
+// Version bookkeeping can change independently on import.
+module git_receipt_content {
+  const IGNORE_CONTRACT: bool
+  type Version = { body: int, contract: int, metadata: int }
+  pure val exported: Version = { body: 0, contract: 0, metadata: 0 }
+  var imported: Version
+
+  action init = imported' = exported
+  action step = {
+    nondet body = Set(0, 1).oneOf()
+    nondet contract = Set(0, 1).oneOf()
+    nondet metadata = Set(0, 1).oneOf()
+    imported' = { body: body, contract: contract, metadata: metadata }
+  }
+
+  val matchesReceipt =
+    imported.body == exported.body and
+      (IGNORE_CONTRACT or imported.contract == exported.contract)
+  val invExactContent =
+    matchesReceipt == (imported.body == exported.body and imported.contract == exported.contract)
+}
+
+module git_receipt_content_real {
+  import git_receipt_content(IGNORE_CONTRACT = false).*
+}
+
+module git_receipt_content_bug_ignore_contract {
+  import git_receipt_content(IGNORE_CONTRACT = true).*
 }

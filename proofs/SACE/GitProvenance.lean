@@ -8,9 +8,13 @@ Protocol:
 * `export_git` records an export receipt `sym ↦ (version_hash, P_exp)`.
 * GitHub merges the PR (squash / rebase / merge commit — only the resulting tree matters).
 * `sync_from_git` re-imports the GitHub tree onto the tracking ref `origin-main`:
-  a symbol whose re-imported `version_hash` equals its receipt hash gets the receipt
+  a symbol whose re-imported body and derived contract match its receipt gets the receipt
   provenance back; any receipt miss mints the fresh sync commit `C_sync` (fail-closed).
 * `MergeEngine` causally merges `main ⊔ origin-main`, per symbol, atomically.
+
+The receipt key is refined by `receipt_matches_exact_content`. The causal theorems
+below use an abstract hash for the case where matching Git content also yields the
+same stored symbol version.
 
 Main theorems:
 1. `unchanged_export_reimport_no_false_conflict` — Case A: unchanged on GitHub and
@@ -51,6 +55,19 @@ theorem before_asymm {d : Dag} (hwf : WellFormed d) {a b : CommitId}
   · rfl
   · simp only [before, Bool.and_eq_true, decide_eq_true_eq] at hba
     exact absurd (hwf.antisym a b h.2 hba.2) h.1
+
+/-- A receipt compares the body and derived contract independently of local metadata. -/
+def receiptMatches {Body Contract Metadata : Type}
+    [DecidableEq Body] [DecidableEq Contract]
+    (exported imported : Body × Contract × Metadata) : Bool :=
+  decide (exported.1 = imported.1 ∧ exported.2.1 = imported.2.1)
+
+theorem receipt_matches_exact_content {Body Contract Metadata : Type}
+    [DecidableEq Body] [DecidableEq Contract]
+    (exported imported : Body × Contract × Metadata) :
+    receiptMatches exported imported = true ↔
+      exported.1 = imported.1 ∧ exported.2.1 = imported.2.1 := by
+  simp [receiptMatches]
 
 /-- A versioned symbol: content-addressed `version_hash` plus causal provenance. -/
 structure Entry (Hash : Type) where

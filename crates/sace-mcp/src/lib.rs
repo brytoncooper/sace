@@ -112,7 +112,7 @@ pub struct McpServer {
     response_budget: Option<token_budget::TokenBudget>,
 }
 
-/// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
+/// One export receipt (#56): `(symbol_id, receipt_hash, provenance)`.
 pub type ExportReceipt = (
     SymbolId,
     sace_model::VersionHash,
@@ -397,6 +397,43 @@ impl McpServer {
                 .map(|sv| sv.symbol_id.clone())
         });
         Some((cid, sid))
+    }
+
+    /// Derive authored metadata using the same container context as the importer.
+    fn imported_creation(
+        adapter: &dyn LanguageAdapter,
+        mut overlay: sace_model::Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Option<SymbolVersion> {
+        let cid = &symbol.container_id;
+        let container = overlay.containers.get_mut(cid)?;
+        let path = container.path_meta.clone();
+        if overlay.symbols.contains_key(&symbol.symbol_id) {
+            return None;
+        }
+        container.members.push(symbol.symbol_id.clone());
+        overlay
+            .symbols
+            .insert(symbol.symbol_id.clone(), symbol.clone());
+        let projected = adapter.project_container(&overlay, cid).ok()?;
+        let scratch = test_runner::ScratchDir::create().ok()?;
+        for (rel, text) in projected.files {
+            sace_engine::validate_container_path(&rel).ok()?;
+            let file = scratch.path().join(rel);
+            fs::create_dir_all(file.parent()?).ok()?;
+            fs::write(file, text).ok()?;
+        }
+        let imported = adapter
+            .import_files(&scratch.path().to_string_lossy(), &[path])
+            .ok()?;
+        let mut matches = imported.symbols.into_values().filter(|candidate| {
+            candidate.language == symbol.language
+                && candidate.body == symbol.body
+                && (candidate.symbol_id == symbol.symbol_id
+                    || !overlay.symbols.contains_key(&candidate.symbol_id))
+        });
+        let candidate = matches.next()?;
+        matches.next().is_none().then_some(candidate)
     }
 
     /// Container `cid` at `tx.base + staged` (`None` when absent or deleted in the tx).
@@ -2751,6 +2788,36 @@ impl McpServer {
                             sym_ver: 0,
                             source_line: None,
                         };
+                        if matches!(&placement, Ok(sace_engine::commit::SymbolPlacement::End))
+                            && let Ok(overlay) = self.commit_engine.tx_overlay_closure(
+                                store, tx_id, &BTreeSet::from([sv.container_id.clone()]),
+                            )
+                            && let Some(imported) = Self::imported_creation(adapter, overlay, &sv)
+                        {
+                            if str_param(&req.params, "symbol_id").is_none() {
+                                sv.symbol_id = imported.symbol_id;
+                            }
+                            if str_param(&req.params, "display_name").is_none() {
+                                sv.display_name = imported.display_name;
+                            }
+                            if str_param(&req.params, "kind").is_none() {
+                                sv.kind = imported.kind;
+                            }
+                            if str_param(&req.params, "namespace").is_none() {
+                                sv.namespace = imported.namespace;
+                            }
+                            if str_param(&req.params, "visibility").is_none() {
+                                sv.visibility = imported.visibility;
+                            }
+                            // Some adapters pack structural data into the rank. Keep the
+                            // provisional rank when the importer would move this declaration.
+                            if imported.order_rank >= sv.order_rank {
+                                sv.order_rank = imported.order_rank;
+                            }
+                            sv.parent_id = imported.parent_id;
+                            sv.doc = imported.doc;
+                            sv.contract = imported.contract;
+                        }
                         sv.rehash();
                         Ok((sv, contract_override))
                     })

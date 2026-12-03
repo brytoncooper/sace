@@ -34,6 +34,7 @@ sace-mcp.workspace = true
 # Live adapter promotion engine (`sace_server::promote`) driven in-process by the DST.
 sace-server.workspace = true
 sace-adapter-sql.workspace = true
+sace-adapter-md.workspace = true
 
 [lints]
 workspace = true

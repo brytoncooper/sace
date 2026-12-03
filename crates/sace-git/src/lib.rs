@@ -464,6 +464,21 @@ fn export_changed_containers(
                 let target_proj = target_idx
                     .project(adapter, &cid)
                     .map_err(GitBridgeError::Adapter)?;
+                // The adapter already reproduces every base byte. Use its target
+                // projection directly so the generic splicer cannot add separators.
+                if base_proj.files.get(&path) == Some(&base_text)
+                    && target_proj.files.len() == 1
+                    && let Some(text) = target_proj.files.get(&path)
+                {
+                    if text == &base_text && out_dir == base_dir {
+                        report.skipped_identical.push(path);
+                    } else {
+                        ledger.write(out_dir, &path, text)?;
+                        report.spliced.push(path.clone());
+                        report.files_written.push(path);
+                    }
+                    continue;
+                }
                 let to_text = |idx: &MemberIndex<'_>| -> Vec<MemberText> {
                     idx.live(&cid)
                         .iter()
@@ -551,8 +566,20 @@ pub fn export_full(
     Ok(written)
 }
 
+/// Fingerprint the exact imported declaration body and its derived contract.
+pub fn export_content_hash(symbol: &SymbolVersion) -> VersionHash {
+    let body = SymbolVersion::compute_body_hash(&symbol.language, &symbol.body);
+    sace_model::sha256_hex(
+        format!(
+            "git-export-content:{body}:{}",
+            symbol.contract.contract_hash
+        )
+        .as_bytes(),
+    )
+}
+
 /// Export receipts (#56) for an export of `snap` that wrote `files_written`: one
-/// `(symbol_id, version_hash, provenance)` per LIVE symbol whose container's file was written.
+/// `(symbol_id, content_hash, provenance)` per LIVE symbol whose container's file was written.
 /// Recorded via [`ObjectStore::record_export_provenance`] so [`sync_from_git`] can recognize the
 /// exact same version coming back from Git (e.g. a GitHub squash / rebase merge of the PR).
 pub fn export_receipts(
@@ -572,7 +599,7 @@ pub fn export_receipts(
         .map(|sv| {
             (
                 sv.symbol_id.clone(),
-                sv.version_hash.clone(),
+                export_content_hash(sv),
                 ExportProvenance::of(sv),
             )
         })
@@ -580,7 +607,7 @@ pub fn export_receipts(
 }
 
 /// Fail-closed provenance restoration for [`sync_from_git`] (#56): every live re-imported write
-/// whose canonical `(symbol_id, version_hash)` EXACTLY matches an export receipt whose
+/// whose exact body and derived contract match an export receipt for that symbol whose
 /// (non-empty) commits all still exist keeps the exported provenance. Anything else (a reviewer's edit on GitHub, a
 /// GC'd commit, no receipt) gets the fresh `git-sync` stamp, so a concurrent local edit still
 /// raises a real `SymbolConflict`.
@@ -593,10 +620,19 @@ fn restorable_provenance(
         if !sv.alive {
             continue;
         }
-        let mut canon = sv.clone();
-        canon.rehash();
-        let Some(prov) = store.lookup_export_provenance(sid, &canon.version_hash)? else {
-            continue;
+        let prov = if let Some(prov) =
+            store.lookup_export_provenance(sid, &export_content_hash(sv))?
+        {
+            prov
+        } else {
+            // Existing databases may only have full-version receipts. Keep recognizing
+            // them under their original, stricter match rule.
+            let mut canonical = sv.clone();
+            canonical.rehash();
+            let Some(prov) = store.lookup_export_provenance(sid, &canonical.version_hash)? else {
+                continue;
+            };
+            prov
         };
         // `last_commit` must name a live commit; body / meta lineages may be empty (a root
         // import never stamps them) but must otherwise exist too (never a GC'd commit).

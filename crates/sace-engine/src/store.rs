@@ -491,7 +491,7 @@ pub trait ObjectStore: Send + Sync {
         Ok(None)
     }
 
-    /// Record export receipts (#56): `(symbol_id, version_hash, provenance)` of every symbol
+    /// Record export receipts (#56): `(symbol_id, receipt_hash, provenance)` of every symbol
     /// version written to Git by an export. Re-recording a key re-points it. Side table only:
     /// snapshots, hashes and refs are untouched. Default: not persisted (no-op), which is
     /// fail-closed (`sync_from_git` then stamps fresh provenance as before).
@@ -502,7 +502,7 @@ pub trait ObjectStore: Send + Sync {
         Ok(())
     }
 
-    /// The export receipt for exactly `(symbol_id, version_hash)`, if one was recorded.
+    /// The export receipt for exactly `(symbol_id, receipt_hash)`, if one was recorded.
     fn lookup_export_provenance(
         &self,
         _symbol_id: &str,
@@ -573,7 +573,7 @@ pub struct MemoryStore {
     git_shas: BTreeMap<String, CommitId>,
     /// Tracking ref -> `(git_sha, commit_id)` cursor (`record_git_ref_cursor`, #55).
     git_ref_cursors: BTreeMap<RefName, (String, CommitId)>,
-    /// Export receipts keyed by `(symbol_id, version_hash)` (#56).
+    /// Export receipts keyed by `(symbol_id, receipt_hash)` (#56).
     export_receipts: BTreeMap<(SymbolId, VersionHash), ExportProvenance>,
 }
 
