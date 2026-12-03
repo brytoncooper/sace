@@ -150,6 +150,8 @@ pub struct TestSuite {
     /// Environment variables each machine must provide (in `local.toml` `[env]`, or the
     /// server's own environment); the values are never committed.
     pub requires_local: Vec<String>,
+    pub runner: Option<String>,
+    pub narrow: Option<NarrowTemplate>,
 }
 
 /// `[sandbox]`.
@@ -218,6 +220,8 @@ pub struct LocalSuite {
     pub cwd: Option<String>,
     #[serde(rename = "match")]
     pub matches: Option<Vec<String>>,
+    pub runner: Option<String>,
+    pub narrow: Option<NarrowTemplate>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -225,6 +229,9 @@ pub struct LocalSuite {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedSuite {
     pub name: String,
+    pub matches: Vec<String>,
+    pub runner: Option<String>,
+    pub narrow: Option<NarrowTemplate>,
     pub command: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
@@ -419,6 +426,11 @@ impl RepoConfig {
         }
         Ok(ResolvedSuite {
             name: name.to_string(),
+            matches: overrides
+                .and_then(|s| s.matches.clone())
+                .unwrap_or(base.matches),
+            runner: overrides.and_then(|s| s.runner.clone()).or(base.runner),
+            narrow: overrides.and_then(|s| s.narrow.clone()).or(base.narrow),
             command,
             cwd,
             env: env.into_iter().collect(),
@@ -483,13 +495,20 @@ impl LocalConfig {
                     .table("env", &mut issues)
                     .map(|t| string_map(&format!("{key}.env"), t, false, &mut issues))
                     .unwrap_or_default();
-                f.finish(&["command", "cwd", "match", "env"], &mut issues);
+                let runner = f.string("runner", &mut issues);
+                let narrow = narrow_template(&mut f, &mut issues);
+                f.finish(
+                    &["command", "cwd", "match", "env", "runner", "narrow"],
+                    &mut issues,
+                );
                 local.tests.insert(
                     name,
                     LocalSuite {
                         command,
                         cwd,
                         matches,
+                        runner,
+                        narrow,
                         env,
                     },
                 );
@@ -722,8 +741,18 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
             ));
         }
     }
+    let runner = f.string("runner", issues);
+    let narrow = narrow_template(&mut f, issues);
     f.finish(
-        &["command", "cwd", "match", "env", "requires_local"],
+        &[
+            "command",
+            "cwd",
+            "match",
+            "env",
+            "requires_local",
+            "runner",
+            "narrow",
+        ],
         issues,
     );
     TestSuite {
@@ -732,7 +761,46 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
         matches,
         env,
         requires_local,
+        runner,
+        narrow,
     }
+}
+
+/// Arguments appended to a suite command when the selected test files are known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NarrowTemplate {
+    pub files: String,
+    pub names: Vec<String>,
+}
+
+fn narrow_template(f: &mut Fields, issues: &mut Vec<ConfigIssue>) -> Option<NarrowTemplate> {
+    let mut fields = Fields::new(format!("{}.narrow", f.prefix), f.table("narrow", issues)?);
+    let files = fields.string("files", issues).unwrap_or_default();
+    if files != "{files}" {
+        issues.push(ConfigIssue::new(
+            format!("{}.files", fields.prefix),
+            "must be `{files}`",
+        ));
+    }
+    let key = format!("{}.names", fields.prefix);
+    let names = fields
+        .take("names")
+        .map(|v| strings(&key, v, issues))
+        .unwrap_or_default();
+    if !names.is_empty()
+        && names
+            .iter()
+            .filter(|s| s.as_str() == "{names_regex}")
+            .count()
+            != 1
+    {
+        issues.push(ConfigIssue::new(
+            key,
+            "must contain one `{names_regex}` argument",
+        ));
+    }
+    fields.finish(&["files", "names"], issues);
+    Some(NarrowTemplate { files, names })
 }
 
 fn bridges_section(bridges: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssue>) -> GitBridge {

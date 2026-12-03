@@ -2790,13 +2790,13 @@ fn runner_spec(cmd: &str, args: &[&str]) -> sace_mcp::test_runner::TestRunSpec {
 }
 
 /// A one-test impact plan for `runner` selecting `names`.
-fn single_test_plan(runner: &str, names: &[&str]) -> sace_engine::ImpactTestPlan {
-    let mut p = sace_engine::ImpactTestPlan {
+fn single_test_plan(runner: &str, names: &[&str]) -> sace_mcp::runner_impact::ImpactTestPlan {
+    let mut p = sace_mcp::runner_impact::ImpactTestPlan {
         visited_symbols: 3,
-        ..sace_engine::ImpactTestPlan::default()
+        ..sace_mcp::runner_impact::ImpactTestPlan::default()
     };
     let names: Vec<String> = names.iter().map(ToString::to_string).collect();
-    p.tests.push(sace_engine::ImpactedTest {
+    p.tests.push(sace_mcp::runner_impact::ImpactedTest {
         symbol_id: "t".into(),
         name: "t".into(),
         kind: "function".into(),
@@ -2810,7 +2810,7 @@ fn single_test_plan(runner: &str, names: &[&str]) -> sace_engine::ImpactTestPlan
     let set = names.into_iter().collect();
     p.suggested_filters.insert(
         runner.to_string(),
-        sace_engine::impact::runner_filter_args(runner, &set),
+        sace_mcp::runner_impact::runner_filter_args(runner, &set),
     );
     p
 }
