@@ -238,6 +238,27 @@ theorem impact_scoped_selection_catches_all (dep : C → C → Prop)
     exact hselected t
       (impact_scoped_test_selection_sound dep home covers passes hcov hrun s s' c hgreen hframe t h)
 
+open Classical in
+/-- Name/module narrowing retains every impacted test the original invocation can run.
+    File scoping requires coverage evidence, otherwise executing the original suite suffices. -/
+theorem suite_scoping_preserves_impact (impacted original inScope : T -> Prop)
+    (fileScoped : Bool) :
+    forall t, impacted t -> original t ->
+      (if fileScoped then
+        if (forall u, impacted u -> original u -> inScope u) then
+          And (impacted t) (inScope t)
+        else original t
+      else And (impacted t) (Or (original t) (inScope t))) := by
+  intro t hi ho
+  cases fileScoped with
+  | false => exact And.intro hi (Or.inl ho)
+  | true =>
+    change if (forall u, impacted u -> original u -> inScope u) then
+      And (impacted t) (inScope t) else original t
+    split
+    next covered => exact And.intro hi (covered t hi ho)
+    next _ => exact ho
+
 end Tests
 
 end SACE.WorkspaceDag

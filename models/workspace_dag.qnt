@@ -293,3 +293,40 @@ module dag_bug_skip_downstream_on_contract_break {
 module dag_bug_tests_edited_only {
   import dag_core(BUG_CYCLE = false, BUG_PURE_IMPORTS_IO = false, BUG_SKIP_DOWNSTREAM = false, BUG_TESTS_EDITED_ONLY = true).*
 }
+
+// A runner's original invocation defines which tests it can run. Cwd and match globs may
+// identify additional candidates, but name/module runners cannot use them to exclude tests.
+// A file-scoped runner may restrict to scope only when it covers the invocation's impact.
+module suite_scope_core {
+  const BUG_DROP_OUTSIDE_SCOPE: bool
+
+  pure val tests = Set("local", "outside")
+  var missed: bool
+
+  action init = missed' = false
+
+  action step = {
+    nondet impacted = tests.powerset().oneOf()
+    nondet original = tests.powerset().oneOf()
+    nondet scope = tests.powerset().oneOf()
+    nondet fileScoped = Set(false, true).oneOf()
+    val required = impacted.intersect(original)
+    val scoped = impacted.intersect(scope)
+    val selected =
+      if (BUG_DROP_OUTSIDE_SCOPE) scoped
+      else if (not(fileScoped)) required.union(scoped)
+      else if (required.subseteq(scoped)) scoped
+      else original
+    missed' = (missed or not(required.subseteq(selected)))
+  }
+
+  val invSuiteScopeSound = not(missed)
+}
+
+module suite_scope_real {
+  import suite_scope_core(BUG_DROP_OUTSIDE_SCOPE = false).*
+}
+
+module suite_scope_bug_drop_outside {
+  import suite_scope_core(BUG_DROP_OUTSIDE_SCOPE = true).*
+}
