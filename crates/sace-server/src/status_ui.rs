@@ -1136,7 +1136,7 @@ fn repo_status(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
     };
-    let (db_health, graph, leases, lease_agents, git_sync) =
+    let (db_health, graph, leases, lease_agents, git_sync, policy) =
         match SqliteStore::open_status_reader(&entry.db_path) {
             Ok(store) => {
                 let graph = state.status.repo_graph(entry, &store);
@@ -1166,7 +1166,8 @@ fn repo_status(
                 } else {
                     "unavailable"
                 };
-                (health, graph.ok(), leases, lease_agents, git_sync)
+                let policy = repo_policy_summary(&store);
+                (health, graph.ok(), leases, lease_agents, git_sync, policy)
             }
             Err(_) if db_missing => (
                 "uninitialized",
@@ -1174,6 +1175,7 @@ fn repo_status(
                 Some(0),
                 Vec::new(),
                 json!({"state": "untracked"}),
+                None,
             ),
             Err(_) => (
                 "unavailable",
@@ -1181,6 +1183,7 @@ fn repo_status(
                 None,
                 Vec::new(),
                 json!({"state": "unavailable"}),
+                None,
             ),
         };
     let recent_agents = graph
@@ -1213,6 +1216,7 @@ fn repo_status(
         "active_leases": leases,
         "adapters": live_adapters.unwrap_or_else(|| adapter_status(state, entry, None)),
         "git_sync": git_sync,
+        "policy": policy,
         "branches": graph.as_ref().map_or(&[][..], |value| value.branches.as_slice()),
         "recent_commits": graph.as_ref().map_or(&[][..], |value| value.recent_commits.as_slice()),
         "merges_count": graph.as_ref().map_or(0, |value| value.merges_count),
@@ -1506,6 +1510,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         "recent_clients": recent_clients,
         "connected_machines": connected_machines,
         "repos": repos,
+        "auth_summary": claims.map(|caller| auth_summary(&state.auth, caller)),
     })
 }
 
@@ -2576,4 +2581,250 @@ mod session_agent_tests {
             (1, 1, 1)
         );
     }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RepoPolicyRule {
+    ForbidImport(sace_model::policy::ForbidImportRule),
+    ForbidPattern(sace_model::policy::ForbidPatternRule),
+}
+
+#[derive(Serialize)]
+struct RepoPolicySummary {
+    has_policy: bool,
+    protected_paths: Vec<String>,
+    deny_delete_symbol_kinds: Vec<String>,
+    deny_test_weakening: bool,
+    rules: Vec<RepoPolicyRule>,
+}
+
+fn repo_policy_summary(store: &SqliteStore) -> Option<RepoPolicySummary> {
+    let policy = sace_mcp::repo_config::snapshot::load_at_ref(store, TARGET_REF)
+        .ok()??
+        .policy;
+    Some(RepoPolicySummary {
+        has_policy: policy != sace_model::RepoPolicy::default(),
+        protected_paths: policy.protected_paths,
+        deny_delete_symbol_kinds: policy.deny_delete_symbol_kinds,
+        deny_test_weakening: policy.deny_test_weakening,
+        rules: policy
+            .forbid_imports
+            .into_iter()
+            .map(RepoPolicyRule::ForbidImport)
+            .chain(
+                policy
+                    .forbid_patterns
+                    .into_iter()
+                    .map(RepoPolicyRule::ForbidPattern),
+            )
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct AuthSummary<'a> {
+    caller_agent_id: &'a str,
+    caller_role: Role,
+    active_tokens_count: usize,
+    tokens: Vec<crate::auth::TokenMetadataSummary>,
+}
+
+fn auth_summary<'a>(auth: &crate::auth::TokenStore, caller: &'a AgentClaims) -> AuthSummary<'a> {
+    let (active_tokens_count, tokens) = if caller.role == Role::Admin {
+        let tokens = auth.list_metadata();
+        (tokens.len(), tokens)
+    } else {
+        (
+            auth.active_token_count(),
+            vec![crate::auth::TokenMetadataSummary::from(caller.clone())],
+        )
+    };
+    AuthSummary {
+        caller_agent_id: &caller.agent_id,
+        caller_role: caller.role,
+        active_tokens_count,
+        tokens,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn status_policy_and_auth_are_scoped_and_secret_free()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::ServerConfig;
+    use crate::auth::{ALL_REPOS, TokenStore};
+    use crate::metrics::ServerMetrics;
+    use crate::registry::{RegistryConfig, RepoRegistry};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use sace_adapter_text::TextAdapter;
+    use sace_mcp::SystemClock;
+    use sace_model::Snapshot;
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    async fn get_status(
+        router: &Router,
+        token: Option<&str>,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let mut request = Request::builder().uri("/v1/status");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = router.clone().oneshot(request.body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await?.to_bytes();
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let data_dir =
+        std::env::temp_dir().join(format!("sace-status-policy-auth-{}", std::process::id()));
+    std::fs::create_dir(&data_dir)?;
+    let scratch = Scratch(data_dir);
+    let registry = RepoRegistry::open(
+        RegistryConfig::new(scratch.0.clone()),
+        Arc::new(SystemClock),
+    )?;
+    let config = r#"
+[policy]
+protected_paths = ["infra/**"]
+deny_delete_symbol_kinds = ["function"]
+deny_test_weakening = true
+
+[[policy.forbid_imports]]
+id = "ui-boundary"
+from = ["ui/**"]
+to = ["server/private"]
+
+[[policy.forbid_patterns]]
+id = "no-debug"
+paths = ["src/**"]
+exclude = ["src/test/**"]
+patterns = ["debug!"]
+"#;
+    for (repo, config) in [
+        ("absent", None),
+        ("invalid", Some("[policy")),
+        ("policy", Some(config)),
+    ] {
+        let entry = registry.new_entry(repo, None, Vec::new())?;
+        let snapshot = match config {
+            None => Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()),
+            Some(config) => {
+                let (container, symbols) =
+                    TextAdapter::build_file("sace.toml", config, "sace_toml");
+                Snapshot::from_maps(
+                    symbols
+                        .into_iter()
+                        .map(|symbol| (symbol.symbol_id.clone(), symbol))
+                        .collect(),
+                    BTreeMap::from([(container.container_id.clone(), container)]),
+                )
+            }
+        };
+        SqliteStore::open(&entry.db_path, 16)?.ensure_root(snapshot, TARGET_REF)?;
+        registry.register_repo(entry)?;
+    }
+
+    let auth = Arc::new(TokenStore::new());
+    let admin = auth.mint_token("admin", Role::Admin, vec![ALL_REPOS.to_owned()])?;
+    let reader = auth.mint_token("shared", Role::Read, vec!["policy".to_owned()])?;
+    let writer = auth.mint_scoped_token(
+        "shared",
+        Role::Commit,
+        vec!["invalid".to_owned()],
+        vec!["src/**".to_owned()],
+        vec!["src/private/**".to_owned()],
+        false,
+    )?;
+    let retired = auth.mint_token("retired", Role::Read, vec![ALL_REPOS.to_owned()])?;
+    auth.revoke_token(&retired.token_id)?;
+    let router = routes().with_state(AppState::new(
+        ServerConfig {
+            bind_addr: "127.0.0.1:8080".to_owned(),
+            data_dir: scratch.0.clone(),
+            ..ServerConfig::default()
+        },
+        Arc::clone(&auth),
+        Arc::new(registry),
+        Arc::new(ServerMetrics::new()),
+    ));
+
+    let admin_status = get_status(&router, Some(&admin.token)).await?;
+    assert_eq!(admin_status["repos"][0]["repo_id"], "absent");
+    assert_eq!(admin_status["repos"][0].get("policy"), Some(&Value::Null));
+    assert_eq!(admin_status["repos"][1]["repo_id"], "invalid");
+    assert_eq!(admin_status["repos"][1].get("policy"), Some(&Value::Null));
+    assert_eq!(admin_status["repos"][2]["repo_id"], "policy");
+    assert_eq!(
+        admin_status["repos"][2]["policy"],
+        json!({
+            "has_policy": true,
+            "protected_paths": ["infra/**"],
+            "deny_delete_symbol_kinds": ["function"],
+            "deny_test_weakening": true,
+            "rules": [
+                {"id": "ui-boundary", "kind": "forbid_import", "from": ["ui/**"], "to": ["server/private"]},
+                {"id": "no-debug", "kind": "forbid_pattern", "paths": ["src/**"], "exclude": ["src/test/**"], "patterns": ["debug!"]},
+            ],
+        })
+    );
+
+    let admin_summary = &admin_status["auth_summary"];
+    assert_eq!(admin_summary["caller_agent_id"], "admin");
+    assert_eq!(admin_summary["caller_role"], "admin");
+    assert_eq!(admin_summary["active_tokens_count"], 3);
+    let mut tokens = admin_summary["tokens"].as_array().unwrap().clone();
+    tokens.sort_by_key(|entry| entry["role"].as_str().unwrap_or_default().to_owned());
+    let reader_metadata = json!({
+        "agent_id": "shared",
+        "role": "read",
+        "repos": ["policy"],
+        "allowed_paths": [],
+        "denied_paths": [],
+    });
+    assert_eq!(
+        tokens,
+        [
+            json!({"agent_id": "admin", "role": "admin", "repos": ["*"], "allowed_paths": [], "denied_paths": []}),
+            json!({"agent_id": "shared", "role": "commit", "repos": ["invalid"], "allowed_paths": ["src/**"], "denied_paths": ["src/private/**"]}),
+            reader_metadata.clone(),
+        ]
+    );
+
+    let serialized = admin_summary.to_string();
+    for minted in [&admin, &reader, &writer, &retired] {
+        assert!(!serialized.contains(&minted.token));
+        assert!(!serialized.contains(&minted.token_id));
+    }
+    for record in auth.list_tokens() {
+        assert!(!serialized.contains(&record.sha256));
+    }
+
+    let reader_status = get_status(&router, Some(&reader.token)).await?;
+    assert_eq!(reader_status["repos"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reader_status["repos"][0]["repo_id"], "policy");
+    assert_eq!(
+        reader_status["auth_summary"],
+        json!({
+            "caller_agent_id": "shared",
+            "caller_role": "read",
+            "active_tokens_count": 3,
+            "tokens": [reader_metadata],
+        })
+    );
+    assert_eq!(
+        get_status(&router, None).await?.get("auth_summary"),
+        Some(&Value::Null)
+    );
+    Ok(())
 }

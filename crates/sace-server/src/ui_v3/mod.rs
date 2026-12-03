@@ -26,7 +26,7 @@ pub(crate) fn rendered_html() -> &'static str {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SACE — Activity &amp; Server</title>
+<title>SACE — Apollo Workbench</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 "#,
@@ -63,6 +63,7 @@ mod tests {
         rendered_html, script_body,
     };
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
 
     fn assert_contains_all(haystack: &str, needles: &[&str], what: &str) {
         for needle in needles {
@@ -99,7 +100,15 @@ mod tests {
             .expect("bundle IIFE prefix");
         let body = body.strip_suffix("})();\n\n").expect("bundle IIFE suffix");
         let mut cursor = 0;
-        for module in ["core", "inspector", "graph", "server", "modals", "main"] {
+        for module in [
+            "core",
+            "inspector",
+            "graph",
+            "server",
+            "workbench",
+            "modals",
+            "main",
+        ] {
             let marker = format!("// ---- {module}.ts\n");
             let offset = body[cursor..]
                 .find(&marker)
@@ -108,6 +117,15 @@ mod tests {
         }
 
         for id in [
+            "apollo-ribbon",
+            "sidebar-repos",
+            "commits-slideover",
+            "tab-graph",
+            "panel-graph",
+            "tab-merge",
+            "panel-merge",
+            "tab-policy",
+            "panel-policy",
             "tab-activity",
             "tab-server",
             "auth-gate",
@@ -400,7 +418,24 @@ mod tests {
 
     #[test]
     fn shell_contains_required_hooks_once() {
+        let mut seen = BTreeSet::new();
+        for id in SHELL_HTML
+            .split(" id=\"")
+            .skip(1)
+            .map(|tail| tail.split('"').next().expect("DOM ID"))
+        {
+            assert!(seen.insert(id), "duplicate DOM ID {id}");
+        }
         for id in [
+            "apollo-ribbon",
+            "sidebar-repos",
+            "commits-slideover",
+            "tab-graph",
+            "panel-graph",
+            "tab-merge",
+            "panel-merge",
+            "tab-policy",
+            "panel-policy",
             "tab-activity",
             "tab-server",
             "commit-drawer",
@@ -435,6 +470,33 @@ mod tests {
                 "expected exactly one element with id {id}"
             );
         }
+    }
+
+    #[test]
+    fn workbench_defaults_to_graph_and_has_explicit_login_controls() {
+        assert_contains_all(
+            SHELL_HTML,
+            &[
+                r#"id="tab-graph" class="tab-btn" role="tab" type="button" aria-selected="true" aria-controls="panel-graph""#,
+                r#"<div id="panel-graph" role="tabpanel" aria-labelledby="tab-graph">"#,
+                r#"role="tabpanel" aria-labelledby="tab-merge" hidden"#,
+                r#"role="tabpanel" aria-labelledby="tab-policy" hidden"#,
+                r#"class="auth-card-title">Login to SACE</h1>"#,
+                r#"<label for="gate-token">Access key</label>"#,
+                r#"aria-controls="auth">Login</button>"#,
+            ],
+            "workbench markup",
+        );
+        assert_contains_all(
+            APP_JS,
+            &[
+                r#"|| "graph";"#,
+                r#"? "Sign out" : "Login""#,
+                "status?.auth_summary",
+                "repo?.policy",
+            ],
+            "workbench behavior",
+        );
     }
 
     #[test]
@@ -500,6 +562,7 @@ mod tests {
                 "hooks.closeInspector = closeInspector",
                 "hooks.onLiveCommit = onLiveCommit",
                 "hooks.openAddDialog = openAddDialog",
+                "hooks.renderWorkbench = renderWorkbench",
                 "startCore()",
             ],
             "main wiring",

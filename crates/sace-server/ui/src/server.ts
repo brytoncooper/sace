@@ -1,4 +1,4 @@
-import { agentColor, byId, getLatestStatus, getTelemetryWindow, hooks, metricHistory, setText } from "./core.js";
+import { agentColor, byId, currentRepo, getLatestStatus, getTelemetryWindow, hooks, metricHistory, setText } from "./core.js";
 import type {
   AdapterGroup, AgentTelemetry, ConnectedMachine, GitSyncStatus, MemoryBudget, RecentClient, RepoStatus, ServerMemory, StatusPayload,
   TelemetryBucket, TelemetrySummary, TelemetryWindow, Tone,
@@ -665,6 +665,7 @@ export function renderServer(status: StatusPayload | undefined, cpu: number | nu
   renderMachines(snapshot.recent_clients ?? [], snapshot.connected_machines, now);
   renderRepos(snapshot.repos ?? [], now);
   renderTools(snapshot.telemetry ?? {}, now);
+  renderServerAdapters(currentRepo());
 }
 
 export function initServer(): void {
@@ -686,3 +687,14 @@ export function initServer(): void {
   applyToolsView();
 }
 
+function renderServerAdapters(repo: RepoStatus | undefined): void {
+  const rows = (repo?.adapters ?? []).map(adapter => {
+    const health = adapter.health || "Unknown";
+    const row = element("div", "server-adapter-row");
+    const pill = element("span", "count-pill adapter-health", health);
+    pill.dataset.tone = health === "healthy" ? "good" : health === "Unknown" ? "" : "warn";
+    row.append(element("span", "mono", adapter.language || "Unknown adapter"), pill);
+    return row;
+  });
+  setRows("server-adapters-list", rows, "No adapters reported.");
+}

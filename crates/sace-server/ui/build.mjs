@@ -20,7 +20,7 @@ const REPO_ROOT = path.resolve(UI_DIR, "..", "..", "..");
 const OUT_FILE = path.join(UI_DIR, "dist", "app.js");
 
 // Topological order: a module may only import from modules listed before it.
-const MODULES = ["types", "core", "inspector", "graph", "server", "modals", "main"];
+const MODULES = ["types", "core", "inspector", "graph", "server", "workbench", "modals", "main"];
 
 const IMPORT_LINE = /^import \{ ([\w, ]+) \} from "\.\/(\w+)\.js";$/;
 

@@ -1388,3 +1388,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// Read-only token grants for display. Contains only authenticated claim metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TokenMetadataSummary {
+    pub agent_id: String,
+    pub role: Role,
+    pub repos: Vec<String>,
+    pub allowed_paths: Vec<String>,
+    pub denied_paths: Vec<String>,
+}
+
+impl From<AgentClaims> for TokenMetadataSummary {
+    fn from(claims: AgentClaims) -> Self {
+        Self {
+            agent_id: claims.agent_id,
+            role: claims.role,
+            repos: claims.repos,
+            allowed_paths: claims.allow_paths,
+            denied_paths: claims.deny_paths,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_token_metadata_contains_only_live_grants() -> Result<(), Box<dyn std::error::Error>> {
+    let store = TokenStore::new();
+    store.mint_scoped_token(
+        "writer",
+        Role::Commit,
+        vec!["repo".to_owned()],
+        vec!["src/**".to_owned()],
+        vec!["src/private/**".to_owned()],
+        false,
+    )?;
+    let revoked = store.mint_token("retired", Role::Read, vec!["repo".to_owned()])?;
+    store.revoke_token(&revoked.token_id)?;
+    assert_eq!(store.active_token_count(), 1);
+    assert_eq!(
+        serde_json::to_value(store.list_metadata())?,
+        serde_json::json!([{
+            "agent_id": "writer",
+            "role": "commit",
+            "repos": ["repo"],
+            "allowed_paths": ["src/**"],
+            "denied_paths": ["src/private/**"],
+        }]),
+    );
+    Ok(())
+}
+
+impl TokenStore {
+    /// Number of active bearer tokens, excluding revoked records.
+    pub fn active_token_count(&self) -> usize {
+        self.tokens.read().map_or(0, |tokens| {
+            tokens.values().filter(|record| !record.revoked).count()
+        })
+    }
+
+    /// Snapshot of active bearer token grants, ordered by token ID.
+    pub fn list_metadata(&self) -> Vec<TokenMetadataSummary> {
+        self.tokens
+            .read()
+            .map(|tokens| {
+                tokens
+                    .values()
+                    .filter(|record| !record.revoked)
+                    .map(|record| TokenMetadataSummary::from(record.claims()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}

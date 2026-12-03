@@ -200,7 +200,7 @@ fn seed_rust_repo(server: &TestServer) -> (SqliteStore, String, String) {
 }
 
 #[tokio::test]
-async fn ui_v3_serves_activity_server_layout_sticky_graph_and_strict_csp() {
+async fn ui_v3_serves_apollo_workbench_with_sticky_graph_and_strict_csp() {
     let server = TestServer::new();
     let response = server.request(Method::GET, "/", None, None).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -265,6 +265,19 @@ async fn ui_v3_serves_activity_server_layout_sticky_graph_and_strict_csp() {
     assert!(!html.contains(".feed-live::before"));
 
     for hook in [
+        r#"id="apollo-ribbon""#,
+        r#"id="sidebar-repos""#,
+        r#"id="commits-slideover""#,
+        r#"aria-selected="true" aria-controls="panel-graph""#,
+        r#"id="panel-graph" role="tabpanel" aria-labelledby="tab-graph">"#,
+        r#"aria-controls="panel-merge""#,
+        r#"role="tabpanel" aria-labelledby="tab-merge" hidden"#,
+        r#"aria-controls="panel-policy""#,
+        r#"role="tabpanel" aria-labelledby="tab-policy" hidden"#,
+        "Login to SACE",
+        r#"<label for="gate-token">Access key</label>"#,
+        r#"aria-controls="auth">Login</button>"#,
+        r#"? "Sign out" : "Login""#,
         "tab-activity",
         "tab-server",
         "Activity",
@@ -428,6 +441,22 @@ async fn commit_history_dag_view_and_git_log_contracts() {
     );
     assert_eq!(fixture["git_sync"]["ahead"], 1, "{fixture}");
     assert_eq!(fixture["git_sync"]["behind"], 0, "{fixture}");
+    assert_eq!(fixture.get("policy"), Some(&Value::Null), "{fixture}");
+    assert_eq!(
+        status["auth_summary"],
+        json!({
+            "caller_agent_id": "history-reader",
+            "caller_role": "read",
+            "active_tokens_count": 1,
+            "tokens": [{
+                "agent_id": "history-reader",
+                "role": "read",
+                "repos": [ALL_REPOS],
+                "allowed_paths": [],
+                "denied_paths": [],
+            }],
+        })
+    );
 
     // `Load older` pages through `next_cursor` without repeating a row.
     let first_url = "/v1/repos/fixture/commits?limit=1&include_merged=true";
