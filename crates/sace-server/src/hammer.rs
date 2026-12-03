@@ -3802,11 +3802,11 @@ mod tests {
             return;
         }
         let dir = scratch_dir();
+        let root = dir.join("src").join("hammer");
+        std::fs::create_dir_all(&root).unwrap();
         if !has_checker && shared_node_modules.is_dir() {
             sace_host::link_any(&shared_node_modules, &dir.join("node_modules")).unwrap();
         }
-        let root = dir.join("src").join("hammer");
-        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("app.ts"),
             "export function seed(): number {\n  return 1;\n}\n",
