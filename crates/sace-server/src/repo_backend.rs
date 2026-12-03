@@ -229,12 +229,14 @@ pub fn slot_target_dir(repo_root: Option<&std::path::Path>, index: usize) -> std
     sace_mcp::test_runner::isolated_cargo_target_dir(repo_root).join(format!("slot-{index}"))
 }
 
-/// `true` when `word` names a program that builds through Cargo's target dir: `cargo` (and its
-/// `cargo-*` subcommand binaries), `rustc`, `rustup`, by file name (any directory, `.exe`).
+/// Recognize Cargo programs by file name, including words inside shell arguments.
 fn is_cargo_program(word: &str) -> bool {
-    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    let file = file.strip_suffix(".exe").unwrap_or(file);
-    matches!(file, "cargo" | "rustc" | "rustup") || file.starts_with("cargo-")
+    word.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
+        .any(|candidate| {
+            let file = candidate.rsplit(['/', '\\']).next().unwrap_or(candidate);
+            let file = file.strip_suffix(".exe").unwrap_or(file);
+            matches!(file, "cargo" | "rustc" | "rustup") || file.starts_with("cargo-")
+        })
 }
 
 /// `true` when a `run_tests` call (its MCP `command` / `args`) is a Cargo / Rust build: the
@@ -265,10 +267,7 @@ fn is_cargo_run(args: &Value) -> bool {
     std::iter::once(command)
         .chain(words)
         .chain(compound_words)
-        .any(|arg| {
-            arg.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
-                .any(is_cargo_program)
-        })
+        .any(is_cargo_program)
 }
 
 /// The durable lease backing one open MCP transaction.
@@ -776,17 +775,23 @@ impl McpRuntime {
         self
     }
 
-    /// Hold a `run_tests` slot for a call with MCP `args` until the guard drops: a Cargo run
-    /// ([`is_cargo_run`]) waits for a free Cargo slot and also gets that slot's private
-    /// `CARGO_TARGET_DIR`; any other run takes a non-Cargo slot (`None`: default target dir), so
-    /// it never queues behind a Cargo build.
-    fn test_slot(&self, args: &Value) -> (TestSlot<'_>, Option<std::path::PathBuf>) {
-        if is_cargo_run(args) {
-            let slot = self.cargo_slots.acquire();
-            let dir = slot_target_dir(self.repo_root.as_deref(), slot.index());
-            (slot, Some(dir))
+    /// Acquire an exclusive warm workspace. Cargo calls also get the slot's private target.
+    fn test_slot(&self, repo_id: &str, is_cargo: bool) -> WarmTestSlot<'_> {
+        let pool = if is_cargo {
+            &self.cargo_slots
         } else {
-            (self.other_slots.acquire(), None)
+            &self.other_slots
+        };
+        let root = self.repo_root.as_deref();
+        let lease = pool.acquire();
+        let index = lease.index();
+        let (pool_id, state) = warm_test_slot_state(pool, index);
+        let workspace_owner = format!("{repo_id}-pool-{pool_id}");
+        WarmTestSlot {
+            _lease: lease,
+            workspace: slot_workspace_dir(root, &workspace_owner, index),
+            state,
+            cargo_target: is_cargo.then(|| slot_target_dir(root, index)),
         }
     }
 
@@ -1755,18 +1760,9 @@ impl RepoHandle {
 }
 
 impl RepoHandle {
-    /// `run_tests`: take a test slot of the repo ([`McpRuntime::test_slot`]: a Cargo run waits
-    /// for one of `test_slots_per_repo` Cargo slots and builds into that slot's own target dir,
-    /// any other run never waits on them; reads, edits and commits take no slot), lease check
-    /// (with `tx_id`), Phase A under the runtime's locks, then Phase B (projection, sandbox
-    /// overlay, the command with its timeout, teardown) holding NO server or store lock.
+    /// Resolve and plan `run_tests` under the runtime's locks, then take a warm workspace slot
+    /// and execute with the server and store locks released.
     fn mcp_run_tests(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
-        let (slot, target_dir) = self.mcp().test_slot(call.args);
-        if let Some(tx_id) = call.tx_id
-            && let Err(refusal) = self.lease_check(&call.id, tx_id)
-        {
-            return refusal;
-        }
         let pending = match self
             .mcp()
             .begin_run_tests(session_key, call.args, call.tx_id)
@@ -1774,19 +1770,17 @@ impl RepoHandle {
             Ok(pending) => pending,
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
-        // A Cargo run builds into its slot's private target dir AND runs in its slot's stable
-        // workspace (issue #93): the same absolute paths every run, delta-synced, so Cargo's
-        // incremental fingerprints survive across `run_tests` calls.
-        let pending = match &target_dir {
-            Some(dir) => {
-                pending
-                    .with_cargo_target_dir(dir)
-                    .with_workspace_slot(&slot_workspace_dir(
-                        self.mcp().repo_root.as_deref(),
-                        self.repo_id(),
-                        slot.index(),
-                    ))
-            }
+        let is_cargo = pending.command_words().any(is_cargo_program);
+        let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
+        if let Some(tx_id) = call.tx_id
+            && let Err(refusal) = self.lease_check(&call.id, tx_id)
+        {
+            return refusal;
+        }
+
+        let pending = pending.with_warm_workspace_slot(&slot.workspace, &slot.state);
+        let pending = match &slot.cargo_target {
+            Some(dir) => pending.with_cargo_target_dir(dir),
             None => pending,
         };
         // Per-job memory caps (issue #101) unless the server's own environment overrides them.
@@ -3259,12 +3253,14 @@ impl RepoHandle {
     /// per-slot Cargo target dirs), the command runs holding NO server or store lock; only
     /// planning and the final edge recording take them.
     fn mcp_run_tests_traced(&self, call: &ToolCall<'_>) -> Value {
-        let (_slot, target_dir) = self.mcp().test_slot(call.args);
+        let is_cargo = is_cargo_run(call.args);
+        let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
         let adapter = self.adapter();
         let result = self
             .mcp()
             .prepare_traced_run(call.args)
-            .map(|run| match &target_dir {
+            .map(|run| run.with_warm_workspace_slot(&slot.workspace, &slot.state))
+            .map(|run| match &slot.cargo_target {
                 Some(dir) => run.with_cargo_target_dir(dir),
                 None => run,
             })
@@ -5207,24 +5203,29 @@ mod test_slot_tests {
     /// Upper bound of every wait below: only ever reached when the code under test is broken.
     const PATIENCE: Duration = Duration::from_secs(90);
 
-    /// A registry with one imported (empty) repo `r` allowing `slots` concurrent Cargo runs.
-    fn slotted_repo(name: &str, slots: usize) -> (RepoRegistry, Arc<RepoHandle>, PathBuf) {
+    fn slot_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
             .join("sace-test-slot-tests")
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A registry with one imported (empty) repo allowing `slots` concurrent Cargo runs.
+    fn slotted_repo(name: &str, slots: usize) -> (RepoRegistry, Arc<RepoHandle>, PathBuf) {
+        let dir = slot_test_dir(name);
         let mut config = RegistryConfig::new(dir.join("data"));
         config.test_slots_per_repo = slots;
         let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
         let reg = RepoRegistry::open(config, clock).unwrap();
         reg.import_snapshot(
-            reg.new_entry("r", None, Vec::new()).unwrap(),
+            reg.new_entry(name, None, Vec::new()).unwrap(),
             "seed",
             Snapshot::default(),
         )
         .unwrap();
-        let handle = reg.open_or_get("r").unwrap();
+        let handle = reg.open_or_get(name).unwrap();
         (reg, handle, dir)
     }
 
@@ -5235,16 +5236,10 @@ mod test_slot_tests {
         let handle = Arc::clone(handle);
         let session = session.to_string();
         std::thread::spawn(move || {
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": "run_tests", "arguments": {
-                    "command": "sh", "args": ["-c", script], "timeout_ms": 120_000,
-                } },
+            let args = json!({
+                "command": "sh", "args": ["-c", script], "timeout_ms": 120_000,
             });
-            let reply = handle.handle_jsonrpc(&session, &msg).unwrap();
-            let _ = tx.send(tool_response(&reply).unwrap());
+            let _ = tx.send(run_tests(&handle, &session, &args));
         });
         rx
     }
@@ -5260,13 +5255,13 @@ mod test_slot_tests {
         panic!("{} never appeared", path.display());
     }
 
-    /// A Cargo-classified script (`cargo` is one of its words; cargo itself never runs): records
-    /// its `CARGO_TARGET_DIR` in `<dir>/started-<tag>`, then holds its slot until `<dir>/release`
-    /// exists (exit 3 after ~60 s instead of hanging).
-    fn held_cargo_script(dir: &Path, tag: &str) -> String {
+    /// Record the target dir, then hold the slot until the test writes a release marker.
+    /// The `: cargo` no-op selects the Cargo pool without starting a build.
+    fn held_script(dir: &Path, tag: &str, cargo: bool) -> String {
         let d = dir.display();
+        let prefix = if cargo { ": cargo; " } else { "" };
         format!(
-            ": cargo; echo \"$CARGO_TARGET_DIR\" > '{d}/started-{tag}'; i=0; \
+            "{prefix}echo \"$CARGO_TARGET_DIR\" > '{d}/started-{tag}'; i=0; \
              while [ ! -f '{d}/release' ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; \
              sleep 0.05; done; echo done-{tag}"
         )
@@ -5378,6 +5373,131 @@ mod test_slot_tests {
         }
     }
 
+    /// Use MCP dispatch so explicit commands and named suites both exercise slot selection.
+    fn run_tests(handle: &RepoHandle, session: &str, args: &Value) -> Value {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "run_tests", "arguments": args },
+        });
+        tool_response(&handle.handle_jsonrpc(session, &message).unwrap()).unwrap()
+    }
+
+    fn warm_workspace(report: &Value) -> PathBuf {
+        assert_passed(report);
+        assert!(report["result"]["workspace_sync"].is_object(), "{report}");
+        let workspace = PathBuf::from(report["result"]["workspace"].as_str().unwrap());
+        assert!(workspace.is_dir(), "workspace removed after run: {report}");
+        workspace
+    }
+
+    #[test]
+    fn bare_commands_and_resolved_suites_reuse_warm_workspaces() {
+        let dir = slot_test_dir("named-warm-workspaces");
+        let root = dir.join("checkout");
+        std::fs::create_dir_all(&root).unwrap();
+
+        #[cfg(not(windows))]
+        let rust_command = ["sh", "-c", r#": cargo; printf '%s' "$CARGO_TARGET_DIR""#].as_slice();
+        #[cfg(windows)]
+        let rust_command =
+            ["cmd.exe", "/D", "/C", "rem cargo & echo %CARGO_TARGET_DIR%"].as_slice();
+        let test_exe = std::env::current_exe().unwrap();
+        #[cfg(not(windows))]
+        let web_command = ["sh", "-c", "true"].as_slice();
+        #[cfg(windows)]
+        let web_command = ["cmd.exe", "/D", "/C", "ver"].as_slice();
+        let config = format!(
+            "[tests.web]\ncommand = {}\n\n[tests.rust]\ncommand = {}\n",
+            json!(web_command),
+            json!(rust_command),
+        );
+        std::fs::write(root.join("sace.toml"), config).unwrap();
+
+        let mut config = RegistryConfig::new(dir.join("suite-data"));
+        config.test_slots_per_repo = 2;
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let registry = RepoRegistry::open(config, clock).unwrap();
+        let repo_id = "warm-suites";
+        let entry = registry
+            .new_entry(
+                repo_id,
+                Some(root.clone()),
+                vec![("config".into(), vec!["builtin".into()])],
+            )
+            .unwrap();
+        registry
+            .import_configured_repo(entry, &root, "seed")
+            .unwrap();
+        let handle = registry.open_or_get(repo_id).unwrap();
+
+        let bare = run_tests(
+            &handle,
+            "bare",
+            &json!({ "command": test_exe, "args": ["--list"] }),
+        );
+        let web = run_tests(&handle, "web", &json!({ "suite": "web" }));
+        let rust = run_tests(&handle, "rust", &json!({ "suite": "rust" }));
+        let rust_again = run_tests(&handle, "rust-again", &json!({ "suite": "rust" }));
+
+        let bare_workspace = warm_workspace(&bare);
+        let rust_workspace = warm_workspace(&rust);
+        assert_eq!(bare_workspace, warm_workspace(&web));
+        assert_eq!(rust_workspace, warm_workspace(&rust_again));
+        assert_eq!(web["result"]["workspace_sync"]["state"], json!("warm"));
+        assert_eq!(
+            rust_again["result"]["workspace_sync"]["state"],
+            json!("warm")
+        );
+        assert_ne!(rust_workspace, bare_workspace);
+        assert_eq!(
+            rust["result"]["stdout"].as_str().unwrap().trim(),
+            slot_target_dir(Some(&root), 0).to_string_lossy(),
+        );
+
+        drop(handle);
+        drop(registry);
+        let _ = std::fs::remove_dir_all(bare_workspace);
+        let _ = std::fs::remove_dir_all(rust_workspace);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_non_cargo_runs_get_distinct_warm_workspaces() {
+        let (_reg, handle, dir) = slotted_repo("non-cargo-overlap", 1);
+        let meet = dir.join("meet");
+        std::fs::create_dir_all(&meet).unwrap();
+        let first = spawn_run(&handle, "first", held_script(&meet, "1", false));
+        let second = spawn_run(&handle, "second", held_script(&meet, "2", false));
+        wait_for(&meet.join("started-1"));
+        wait_for(&meet.join("started-2"));
+        assert_eq!(handle.mcp().cargo_slots.available(), 1);
+        assert_eq!(
+            handle.mcp().other_slots.available(),
+            handle.mcp().other_slots.capacity() - 2,
+        );
+        std::fs::write(meet.join("release"), "").unwrap();
+
+        let first_workspace = warm_workspace(&first.recv_timeout(PATIENCE).unwrap());
+        let second_workspace = warm_workspace(&second.recv_timeout(PATIENCE).unwrap());
+        assert_ne!(first_workspace, second_workspace);
+        let reused = run_tests(
+            &handle,
+            "reuse",
+            &json!({ "command": "sh", "args": ["-c", "true"] }),
+        );
+        let reused_workspace = warm_workspace(&reused);
+        assert!(reused_workspace == first_workspace || reused_workspace == second_workspace);
+        assert_eq!(reused["result"]["workspace_sync"]["state"], json!("warm"));
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(first_workspace);
+        let _ = std::fs::remove_dir_all(second_workspace);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Issue #82: with 2 Cargo slots, two Cargo runs execute AT THE SAME TIME (both scripts are
     /// running before either is released) in distinct per-slot target dirs, and a third waits
     /// until one of them finishes, then reuses that slot's warm dir.
@@ -5387,13 +5507,13 @@ mod test_slot_tests {
         let meet = dir.join("meet");
         std::fs::create_dir_all(&meet).unwrap();
         assert_eq!(h.mcp().cargo_slots.capacity(), 2);
-        let first = spawn_run(&h, "s1", held_cargo_script(&meet, "1"));
-        let second = spawn_run(&h, "s2", held_cargo_script(&meet, "2"));
+        let first = spawn_run(&h, "s1", held_script(&meet, "1", true));
+        let second = spawn_run(&h, "s2", held_script(&meet, "2", true));
         // Rendezvous: both commands are running while neither may finish yet.
         wait_for(&meet.join("started-1"));
         wait_for(&meet.join("started-2"));
         assert_eq!(h.mcp().cargo_slots.available(), 0);
-        let third = spawn_run(&h, "s3", held_cargo_script(&meet, "3"));
+        let third = spawn_run(&h, "s3", held_script(&meet, "3", true));
         assert!(
             third.recv_timeout(Duration::from_millis(300)).is_err(),
             "a third Cargo run finished while both Cargo slots were held"
@@ -5418,7 +5538,7 @@ mod test_slot_tests {
     }
 
     /// Issue #82: while every Cargo slot is held, a non-Cargo `run_tests` still completes at once
-    /// (in the default target dir, no slot dir), whereas a Cargo run waits for a slot.
+    /// (with the default Cargo target dir), whereas a Cargo run waits for a slot.
     #[test]
     fn non_cargo_runs_never_wait_for_busy_cargo_slots() {
         let (_reg, h, dir) = slotted_repo("bypass", 2);
@@ -5693,9 +5813,9 @@ mod import_tests {
     }
 }
 
-/// Stable `run_tests` workspace of Cargo slot `index` of repo `repo_id` (root `repo_root`, issue
+/// Stable `run_tests` workspace of slot `index` of repo `repo_id` (root `repo_root`, issue
 /// #93): [`slot_workspace_dir_in`] the slot's target-dir base ([`slot_target_dir`]), outside
-/// `repo_root`. Every Cargo run holding the slot is delta-synced into this SAME path, so the
+/// `repo_root`. Every run holding the slot is delta-synced into this SAME path, so the
 /// workspace's absolute paths (and with them Cargo's fingerprints of every path dependency) stay
 /// stable and builds stay incremental.
 pub fn slot_workspace_dir(
@@ -6150,5 +6270,53 @@ mod hot_symbol {
             assert!(preview.contains("+fn f() { new(); }"));
             assert!(preview.chars().count() <= MAX_DIFF_PREVIEW_CHARS + 20);
         }
+    }
+}
+
+/// One live test pool's workspace identity and the manifests for slots it has used.
+struct WarmTestPoolState {
+    workspace_id: u64,
+    slots: BTreeMap<usize, sace_mcp::test_runner::WarmSlot>,
+}
+
+/// The served repo handle keeps each pool at a stable address until its drop removes this entry.
+static WARM_TEST_POOL_STATES: Mutex<BTreeMap<usize, WarmTestPoolState>> =
+    Mutex::new(BTreeMap::new());
+
+/// A checked-out workspace and its runner state. Keep the lease across command execution.
+struct WarmTestSlot<'a> {
+    _lease: TestSlot<'a>,
+    workspace: std::path::PathBuf,
+    state: sace_mcp::test_runner::WarmSlot,
+    cargo_target: Option<std::path::PathBuf>,
+}
+
+fn warm_test_slot_state(
+    pool: &TestSlotPool,
+    index: usize,
+) -> (u64, sace_mcp::test_runner::WarmSlot) {
+    static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let mut pools = WARM_TEST_POOL_STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let key = std::ptr::from_ref(pool).addr();
+    let state = pools.entry(key).or_insert_with(|| WarmTestPoolState {
+        workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed),
+        slots: BTreeMap::new(),
+    });
+    (
+        state.workspace_id,
+        state.slots.entry(index).or_default().clone(),
+    )
+}
+
+impl Drop for TestSlotPool {
+    fn drop(&mut self) {
+        let key = std::ptr::from_ref(self).addr();
+        WARM_TEST_POOL_STATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
     }
 }

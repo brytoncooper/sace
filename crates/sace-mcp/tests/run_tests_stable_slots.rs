@@ -583,3 +583,190 @@ fn delta_omits_an_oversized_prebuilt_output_tree_without_linking_it() {
     assert_eq!(run.result["projection_mode"], "delta");
     assert_eq!(tree(&fx.repo), before, "run_tests mutated repo_root");
 }
+
+/// `run_tests { command: sh -c script }` params.
+fn sh(script: &str) -> Value {
+    json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 60_000 })
+}
+
+/// A `run_tests` with `params` in the WARM workspace `slot` (issue #216) that must pass there.
+fn warm_run(
+    fx: &mut Fixture,
+    slot: &Path,
+    warm: &sace_mcp::test_runner::WarmSlot,
+    params: &Value,
+) -> Value {
+    let call = fx
+        .server
+        .begin_run_tests(&mut fx.store, "s", params)
+        .with_warm_workspace_slot(slot, warm);
+    passed(call.finish(&LineAdapter))
+}
+
+/// Issue #216: a warm slot's re-run restores only what the last command changed (one copy, no
+/// relink), drops what it created, and an identical third run writes nothing at all.
+#[test]
+fn warm_reruns_undo_the_last_commands_changes_and_copy_only_those() {
+    let mut fx = Fixture::new("warm-reset");
+    let slot = fx.slot(0);
+    let warm = sace_mcp::test_runner::WarmSlot::default();
+    let repo_before = tree(&fx.repo);
+    let first = warm_run(
+        &mut fx,
+        &slot,
+        &warm,
+        &sh(
+            "set -e; test -L docs; echo mutated > src/notes.txt; echo stray > src/stray.txt; \
+             mkdir -p src/out; echo x > src/out/x.bin; rm src/keep.mock; \
+             echo junk > src/edit.mock",
+        ),
+    );
+    assert_eq!(first["workspace_sync"]["state"], "cold", "{first}");
+    assert!(warm.is_warm(), "a passing run leaves its slot warm");
+
+    let second = warm_run(
+        &mut fx,
+        &slot,
+        &warm,
+        &sh(
+            "set -e; grep -qxF 'untouched non-source sibling' src/notes.txt; \
+             test ! -e src/stray.txt; test ! -e src/out; grep -qxF 'fn keep() {}' src/keep.mock; \
+             grep -qxF 'fn edit() { 1 }' src/edit.mock; test -L docs; echo RESET",
+        ),
+    );
+    assert!(
+        second["stdout"].as_str().unwrap().contains("RESET"),
+        "{second}"
+    );
+    let sync = &second["workspace_sync"];
+    assert_eq!(sync["state"], "warm", "{second}");
+    assert_eq!(
+        second["copied_files"], 1,
+        "only notes.txt is copied again: {second}"
+    );
+    assert_eq!(second["cloned_files"], 0, "{second}");
+    assert_eq!(
+        second["linked_dirs"], 0,
+        "no directory is relinked: {second}"
+    );
+    assert!(sync["reused_links"].as_u64().unwrap() >= 1, "{second}");
+    assert_eq!(
+        sync["written_files"], 3,
+        "notes.txt, keep.mock, edit.mock: {second}"
+    );
+    assert_eq!(sync["removed_entries"], 2, "stray.txt and out/: {second}");
+
+    let third = warm_run(&mut fx, &slot, &warm, &sh("cat src/keep.mock"));
+    let sync = &third["workspace_sync"];
+    assert_eq!(sync["state"], "warm", "{third}");
+    for key in ["copied_files", "cloned_files", "linked_dirs"] {
+        assert_eq!(third[key], 0, "{key}: {third}");
+    }
+    for key in ["written_files", "relinked", "removed_entries"] {
+        assert_eq!(sync[key], 0, "{key}: {third}");
+    }
+    assert_eq!(sync["reused_files"], 1, "notes.txt is kept: {third}");
+    assert_eq!(tree(&fx.repo), repo_before, "run_tests mutated repo_root");
+}
+
+/// Issue #216: runs of an open tx and of its committed base share one warm slot: the tx's deleted
+/// file and edit are visible only to the tx run, and the base run sees `main` again.
+#[test]
+fn a_tx_and_its_base_share_a_warm_slot_without_leaking_into_each_other() {
+    let mut fx = Fixture::new("warm-tx");
+    let slot = fx.slot(0);
+    let warm = sace_mcp::test_runner::WarmSlot::default();
+    let repo_before = tree(&fx.repo);
+    warm_run(&mut fx, &slot, &warm, &sh("test -f src/gone.mock"));
+    let tx = fx.call("begin_tx", json!({})).result["tx_id"]
+        .as_u64()
+        .unwrap();
+    let w = fx.call(
+        "write_symbol",
+        json!({ "tx_id": tx, "symbol_id": "sym_edit", "body": "fn edit() { 3 }" }),
+    );
+    assert!(w.ok, "{}", w.result);
+    let d = fx.call(
+        "delete_container",
+        json!({ "tx_id": tx, "container_id": "ctr_gone", "cascade_symbols": true }),
+    );
+    assert!(d.ok, "{}", d.result);
+    let mut params =
+        sh("set -e; test ! -e src/gone.mock; grep -qxF 'fn edit() { 3 }' src/edit.mock");
+    params["tx_id"] = json!(tx);
+    let in_tx = warm_run(&mut fx, &slot, &warm, &params);
+    assert_eq!(in_tx["workspace_sync"]["state"], "warm", "{in_tx}");
+    assert_eq!(in_tx["linked_dirs"], 0, "{in_tx}");
+
+    let base = warm_run(
+        &mut fx,
+        &slot,
+        &warm,
+        &sh(
+            "set -e; grep -qxF 'fn gone() {}' src/gone.mock; grep -qxF 'fn edit() { 1 }' src/edit.mock",
+        ),
+    );
+    assert_eq!(base["workspace_sync"]["state"], "warm", "{base}");
+    assert_eq!(base["copied_files"], 0, "{base}");
+    assert_eq!(tree(&fx.repo), repo_before, "run_tests mutated repo_root");
+}
+
+/// Issue #216: two warm slots run side by side for two rounds; each round-2 run is warm, stays in
+/// its own directory and never sees the other slot's (or its own previous) marker.
+#[test]
+fn concurrent_warm_slots_stay_isolated_across_rounds() {
+    let mut fx = Fixture::new("warm-concurrent");
+    let (slot0, slot1) = (fx.slot(0), fx.slot(1));
+    let warm0 = sace_mcp::test_runner::WarmSlot::default();
+    let warm1 = sace_mcp::test_runner::WarmSlot::default();
+    let repo_before = tree(&fx.repo);
+    for (round, state) in [(0, "cold"), (1, "warm")] {
+        let sync = fx.base.join(format!("rendezvous-{round}"));
+        fs::create_dir_all(&sync).unwrap();
+        let a = fx
+            .server
+            .begin_run_tests(&mut fx.store, "s", &sh(&rendezvous(&sync, "a", "b")))
+            .with_warm_workspace_slot(&slot0, &warm0);
+        let b = fx
+            .server
+            .begin_run_tests(&mut fx.store, "s", &sh(&rendezvous(&sync, "b", "a")))
+            .with_warm_workspace_slot(&slot1, &warm1);
+        let (ra, rb) = std::thread::scope(|s| {
+            let ta = s.spawn(|| a.finish(&LineAdapter));
+            let tb = s.spawn(|| b.finish(&LineAdapter));
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        let (ra, rb) = (passed(ra), passed(rb));
+        for (report, slot) in [(&ra, &slot0), (&rb, &slot1)] {
+            assert_eq!(report["workspace_sync"]["state"], state, "{report}");
+            assert!(same_path(&workspace_of(report), slot), "{report}");
+        }
+    }
+    assert_eq!(tree(&fx.repo), repo_before, "run_tests mutated repo_root");
+}
+
+/// Issue #216: `RunTestsCall::command_words` names every program and argument a call runs, so
+/// `sace-server` can classify it (a compound run's every entry; nothing for a refused call).
+#[test]
+fn command_words_name_every_program_and_argument_a_call_runs() {
+    let mut fx = Fixture::new("command-words");
+    let mut words = |params: Value| -> Vec<String> {
+        fx.server
+            .begin_run_tests(&mut fx.store, "s", &params)
+            .command_words()
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(
+        words(json!({ "command": "cargo", "args": ["test", "-p", "x"] })),
+        ["cargo", "test", "-p", "x"]
+    );
+    assert_eq!(
+        words(json!({ "commands": [["sh", "-c", "true"], ["cargo", "clippy"]] })),
+        ["sh", "-c", "true", "cargo", "clippy"]
+    );
+    assert!(
+        words(json!({ "command": "" })).is_empty(),
+        "a refused call runs nothing"
+    );
+}

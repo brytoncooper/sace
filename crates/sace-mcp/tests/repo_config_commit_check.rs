@@ -377,3 +377,41 @@ fn find_impacted_tests_groups_impacted_files_by_suite() {
     assert_eq!(plan["suites"]["web"]["tests"], json!([]), "{plan}");
     assert!(plan["suites"]["web"]["command"].is_array(), "{plan}");
 }
+
+/// Issue #216: a named suite resolves to its `sace.toml` command (what `sace-server` classifies
+/// a run by) and runs in a warm workspace slot: cold first, then only its delta.
+#[test]
+fn a_named_suite_exposes_its_command_and_runs_warm_in_a_slot() {
+    let root = repo_with_config();
+    let local_dir = scratch(
+        "local-warm",
+        &[("repo.local.toml", "[env]\nLOCAL_MARK = \"from-local\"\n")],
+    );
+    let slot = local_dir.join("slot");
+    let mut h = Harness::import(&root);
+    h.server
+        .set_local_config_path(local_dir.join("repo.local.toml"));
+    let params = json!({ "suite": "web" });
+    let program = h
+        .server
+        .begin_run_tests(&mut h.store, "agent", &params)
+        .command_words()
+        .next()
+        .map(str::to_string);
+    let expected = if cfg!(windows) { "cmd" } else { "sh" };
+    assert_eq!(program.as_deref(), Some(expected));
+    let warm = sace_mcp::test_runner::WarmSlot::default();
+    for state in ["cold", "warm"] {
+        let resp = h
+            .server
+            .begin_run_tests(&mut h.store, "agent", &params)
+            .with_warm_workspace_slot(&slot, &warm)
+            .finish(&h.adapter);
+        assert!(resp.ok, "{}", resp.result);
+        let report = resp.result;
+        assert_eq!(report["passed"], json!(true), "{report}");
+        assert_eq!(report["workspace_sync"]["state"], state, "{report}");
+        let stdout = report["stdout"].as_str().unwrap();
+        assert!(stdout.contains("from-sace-toml from-local"), "{stdout}");
+    }
+}

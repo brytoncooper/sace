@@ -18,6 +18,7 @@ import SACE.NetworkTxServer
 import SACE.DeltaAndReadPool
 import SACE.DynamicRepoOnboard
 import SACE.TextAndWarmRunner
+import SACE.WarmSandboxPool
 import SACE.MergeResolutions
 import SACE.GitProvenance
 import SACE.AdapterPromotion

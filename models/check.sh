@@ -31,6 +31,7 @@
 #        ./check.sh adapter_residency Model 30: lazy adapter residency and single-flight repository open (#173)
 #        ./check.sh policy_gate Model 31: repository policy at commit and after rebase (#202)
 #        ./check.sh sgp_pipeline Model 32: SGP pipeline isolation, cleanup, and bounded rebase (#201)
+#        ./check.sh warm_sandbox_pool Model 33: shared warm sandbox pool and delta-reset isolation (#216)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
@@ -917,6 +918,18 @@ check_sgp_pipeline() {
   echo
 }
 
+
+
+check_warm_sandbox_pool() {
+  local f=warm_sandbox_pool.qnt
+  echo "#### Model 33: shared warm sandbox pool and delta-reset isolation ($f)"
+  tlc "$f" "real: all four warm sandbox invariants" warm_sandbox_pool_real "invAll" ok
+  tlc "$f" "bug: untracked artifact survives warm reset" warm_sandbox_pool_bug_keep_untracked "invCleanResetBeforeRun" violation
+  tlc "$f" "reachable: concurrent Cargo and non-Cargo runs" warm_sandbox_pool_real "not(obsConcurrentKinds)" violation
+  tlc "$f" "reachable: abort returns a dirty slot with an artifact" warm_sandbox_pool_real "not(obsAbortReturnsDirtyFiles)" violation
+  echo
+}
+
 case "$which" in
   traces)    check_traces; failed=$? ;;
   gc)        check_gc ;;
@@ -951,8 +964,9 @@ case "$which" in
   adapter_residency) check_adapter_residency ;;
   policy_gate) check_policy_gate ;;
   sgp_pipeline) check_sgp_pipeline ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, merge, commit, warnings, traces or all)"; exit 2 ;;
+  warm_sandbox_pool) check_warm_sandbox_pool ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)
