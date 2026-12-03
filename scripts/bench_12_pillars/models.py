@@ -106,6 +106,49 @@ class PillarMetrics:
     policy_bypass_block_rate: float | None = None
     provenance_accuracy: float | None = None
     aborted_agents: int | None = None
+    # Compute stress: trial process tree percentiles and host-wide pressure deltas.
+    p95_cpu_pct: float | None = None
+    p95_rss_mb: float | None = None
+    load_avg_1m_peak: float | None = None
+    swap_delta_mb: float | None = None
+    oom_kills: int | None = None
+    peak_processes: int | None = None
+    psi_cpu_some_ms: float | None = None
+    psi_mem_some_ms: float | None = None
+    psi_mem_full_ms: float | None = None
+    psi_io_some_ms: float | None = None
+    disk_read_mb: float | None = None
+    disk_write_mb: float | None = None
+    # Storage breakdown relative to the starting checkout.
+    baseline_repo_mb: float | None = None
+    peak_disk_delta_mb: float | None = None
+    retained_disk_mb: float | None = None
+    # Phase wall times. wall_s stays the total start-to-finish time.
+    setup_wall_s: float | None = None
+    agent_wall_s: float | None = None
+    integration_wall_s: float | None = None
+    verify_wall_s: float | None = None
+    # Output quality: hidden holdouts, lint, diff shape, and blind A/B judging.
+    holdout_passed: bool | None = None
+    holdout_tests_passed: int | None = None
+    holdout_tests_total: int | None = None
+    lint_warnings: int | None = None
+    changed_files: int | None = None
+    lines_added: int | None = None
+    lines_deleted: int | None = None
+    agent_tests_added: int | None = None
+    # Tier 2 static diff hygiene: newly added helpers duplicated by name or normalized
+    # body, and new public functions or exports never referenced elsewhere in the diff.
+    duplicate_helpers: int | None = None
+    dead_exports: int | None = None
+    quality_score_avg: float | None = None
+    quality_spec_score: float | None = None
+    quality_cohesion_score: float | None = None
+    quality_api_score: float | None = None
+    quality_test_score: float | None = None
+    quality_minimalism_score: float | None = None
+    blind_verdict: str | None = None
+    judge_swap_agreement: float | None = None
     notes: list[str] = field(default_factory=list)
     error: str | None = None
 
@@ -122,6 +165,9 @@ class BenchmarkRow:
     agents: int
     metrics: PillarMetrics
     scope: str = "standard"
+    repeat: int = 1
+    # "zero_instructions" or "with_preamble"; None in reports that predate the field.
+    instruction_mode: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BenchmarkRow:
@@ -133,7 +179,40 @@ class BenchmarkRow:
             agents=data["agents"],
             metrics=PillarMetrics.from_dict(data["metrics"]),
             scope=data.get("scope", "standard"),
+            repeat=data.get("repeat", 1),
+            instruction_mode=data.get("instruction_mode"),
         )
+
+@dataclass
+class RunMetadata:
+    """Host, toolchain, and pinned-revision facts needed to reproduce a run."""
+
+    hostname: str | None = None
+    os: str | None = None
+    kernel: str | None = None
+    cpu_model: str | None = None
+    vcpus: int | None = None
+    ram_gb: float | None = None
+    hardware_profile: str | None = None
+    instance_type: str | None = None
+    sace_sha: str | None = None
+    axum_sha: str | None = None
+    hono_sha: str | None = None
+    rustc_version: str | None = None
+    node_version: str | None = None
+    claude_version: str | None = None
+    codex_version: str | None = None
+    claude_model: str | None = None
+    codex_model: str | None = None
+    preset: str | None = None
+    repeats: int = 1
+    track_order: list[list[str]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RunMetadata:
+        return cls(**{item.name: data[item.name] for item in fields(cls) if item.name in data})
+
+
 
 @dataclass
 class BenchmarkReport:
@@ -141,12 +220,17 @@ class BenchmarkReport:
     synthetic: bool = False
     schema_version: int = 1
     zero_instructions: bool = False
+    metadata: RunMetadata | None = None
+    # One structured sace-hammer scorecard per configured agent count.
+    hammer_results: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "synthetic": self.synthetic,
             "zero_instructions": self.zero_instructions,
+            "metadata": asdict(self.metadata) if self.metadata is not None else None,
+            "hammer_results": [dict(result) for result in self.hammer_results],
             "rows": [
                 {
                     **asdict(row),
@@ -163,9 +247,14 @@ class BenchmarkReport:
     def from_dict(cls, data: dict[str, Any]) -> BenchmarkReport:
         if data.get("schema_version", 1) != 1:
             raise ValueError("unsupported benchmark report schema")
+        # Older v1 files predate metadata, repeats, and the extended metrics.
+        metadata = data.get("metadata")
         return cls(
+            metadata=RunMetadata.from_dict(metadata) if isinstance(metadata, dict) else None,
             rows=[BenchmarkRow.from_dict(row) for row in data["rows"]],
             synthetic=data.get("synthetic", False),
             zero_instructions=data.get("zero_instructions", False),
+            hammer_results=[dict(result) for result in data.get("hammer_results", [])
+                            if isinstance(result, dict)],
         )
 
