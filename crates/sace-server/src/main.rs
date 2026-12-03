@@ -689,6 +689,12 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         state.clone(),
         reaper_stopped.clone(),
     ));
+    let temp_root = std::env::temp_dir();
+    sace_mcp::scratch_gc::enable_gc_sweep_scratch(temp_root.clone());
+    let scratch = sace_server::scratch_maintenance::ScratchMaintenance::from_env(temp_root);
+    let (stop_scratch, scratch_stopped) = watch::channel(false);
+    let scratch_clock = Arc::clone(state.registry.clock());
+    let scratch_task = tokio::spawn(scratch.clone().run(scratch_stopped, scratch_clock));
     let tls_app = app.clone();
     let tls_stop = reaper_stopped.clone();
     let sharing = tokio::spawn(async move {
@@ -697,17 +703,25 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         }
     });
     let reaper = tokio::spawn(reap_leases(state, reaper_stopped));
-    let shutdown = shutdown_or_stop_file(stop_file);
+    let shutdown = async {
+        shutdown_or_stop_file(stop_file).await;
+        stop_scratch.send_replace(true);
+    };
     let result = match server_tls {
         Some(server_tls) => serve_https(listener, server_tls, app, shutdown).await,
         None => serve_http(listener, app, shutdown).await,
     };
+    stop_scratch.send_replace(true);
     stop_reaper.send_replace(true);
     // A panicked reaper must not mask the server result; it has nothing left to flush.
     let _reaper_done = reaper.await;
     let _pressure_done = pressure_loop.await;
     let _sync_done = auto_sync.await;
     let _sharing_done = sharing.await;
+    if let Err(error) = scratch_task.await {
+        eprintln!("sace-server: scratch maintenance task failed: {error}");
+    }
+    scratch.cleanup_on_exit().await;
     sace_server::upgrade::clear_serve_state(&config.data_dir, pid);
     result?;
     eprintln!("sace-server: stopped cleanly");

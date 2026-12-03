@@ -66,6 +66,12 @@ Local loopback HTTP (behind Bearer auth):
 
 For networked / multi-VM deployments, replace `--insecure-http` with `--cert cert.pem --key key.pem` (and optionally `--client-ca ca.pem` for mTLS).
 
+The server sweeps abandoned test targets and scratch directories in the background on startup
+and every 900 seconds. Set `SACE_SCRATCH_SWEEP_SECS=0` to run only the startup sweep, or set a
+positive number of seconds to change the interval. Set `SACE_KEEP_TEST_TARGET_ON_EXIT=1` to
+keep this process's test targets on graceful shutdown. Admins can also run `gc_sweep`
+to sweep abandoned scratch directories on demand and see the report under `scratch`.
+
 ## 3. Connect MCP Clients (Streamable HTTP)
 
 Endpoint: `http://127.0.0.1:8443/v1/repos/myrepo/mcp`

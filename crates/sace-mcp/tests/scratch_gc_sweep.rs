@@ -1,0 +1,83 @@
+//! `gc_sweep` runs the opt-in scratch / Cargo target sweep (#231) over a fake temp root. This
+//! test binary is its own process, so the process-wide opt-in never leaks into other tests.
+
+use sace_adapter_text::TextAdapter;
+use sace_engine::MemoryStore;
+use sace_mcp::scratch_gc::{
+    TARGET_ROOT, enable_gc_sweep_scratch, gc_sweep_scratch_root, remove_dir_all_forced,
+};
+use sace_mcp::tool_profiles::ToolProfile;
+use sace_mcp::{McpServer, ToolRequest, ToolResponse};
+use serde_json::json;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// PID of a child that already exited and was reaped.
+fn exited_child_pid() -> io::Result<u32> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--list")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    Ok(pid)
+}
+
+fn gc_sweep(server: &mut McpServer, store: &mut MemoryStore) -> ToolResponse {
+    let request = ToolRequest {
+        session_id: "ops".into(),
+        tool: "gc_sweep".into(),
+        params: json!({}),
+    };
+    server.handle(store, &TextAdapter::new(), &request)
+}
+
+fn target_with_payload(root: &Path, pid: u32) -> io::Result<PathBuf> {
+    let dir = root
+        .join(TARGET_ROOT)
+        .join(format!("0123456789abcdef-p{pid}"));
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("payload.bin"), b"abcd")?;
+    Ok(dir)
+}
+
+#[test]
+fn gc_sweep_reaps_dead_owner_targets_only_once_opted_in() {
+    let root = std::env::temp_dir().join(format!("sace-scratch-gc-it-{}", std::process::id()));
+    remove_dir_all_forced(&root).unwrap();
+    let dead = target_with_payload(&root, exited_child_pid().unwrap()).unwrap();
+    let own = target_with_payload(&root, std::process::id()).unwrap();
+    let mut server = McpServer::new(2, 10).with_tool_profile(ToolProfile::Full);
+    let mut store = MemoryStore::new();
+
+    // Not opted in: the reply has no `scratch` section and nothing on disk is touched.
+    let off = gc_sweep(&mut server, &mut store);
+    assert!(off.ok, "{}", off.result);
+    assert!(off.result.get("scratch").is_none(), "{}", off.result);
+    assert!(dead.is_dir());
+
+    enable_gc_sweep_scratch(root.clone());
+    assert_eq!(gc_sweep_scratch_root(), Some(root.as_path()));
+    let on = gc_sweep(&mut server, &mut store);
+    assert!(on.ok, "{}", on.result);
+    let scratch = &on.result["scratch"];
+    assert_eq!(
+        scratch["removed"].as_array().map(Vec::len),
+        Some(1),
+        "{scratch}"
+    );
+    assert_eq!(scratch["removed"][0]["kind"], "target_dir");
+    assert_eq!(scratch["removed"][0]["reason"], "dead_owner");
+    assert_eq!(scratch["reclaimed_bytes"], 4);
+    assert!(on.result.get("reclaimed_snapshots").is_some());
+    assert!(!dead.exists(), "the dead owner's target dir is reaped");
+    assert!(
+        own.join("payload.bin").is_file(),
+        "this live process's target dir is kept"
+    );
+
+    remove_dir_all_forced(&root).unwrap();
+}

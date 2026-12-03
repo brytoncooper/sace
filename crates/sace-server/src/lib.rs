@@ -455,3 +455,6 @@ mod tls_pin;
 
 /// Content-addressed blob store for large / binary uploads (#177): local disk or S3.
 pub mod blob_store;
+
+/// Startup, periodic and shutdown cleanup for server scratch directories.
+pub mod scratch_maintenance;
