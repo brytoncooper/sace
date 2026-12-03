@@ -415,10 +415,13 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
         .unwrap();
     let ci = ".github/workflows/ci.yml";
     let changes = BTreeSet::from([(format!("changes@{ci}"), EdgeKind::References)]);
-    let ts_scripts = BTreeSet::from([(
-        "scripts@adapters/ts/package.json".to_string(),
-        EdgeKind::Calls,
-    )]);
+    let ts_adapter_refs = BTreeSet::from([
+        (format!("changes@{ci}"), EdgeKind::References),
+        (
+            "scripts@adapters/ts/package.json".to_string(),
+            EdgeKind::Calls,
+        ),
+    ]);
     assert_eq!(job_refs(&snap, ci, "lean4"), changes);
     assert_eq!(
         job_refs(&snap, ci, "quint-prep"),
@@ -453,14 +456,15 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
     assert_eq!(
         job_refs(&snap, ci, "rust"),
         BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
             (format!("rust-lint@{ci}"), EdgeKind::References),
             (format!("rust-build@{ci}"), EdgeKind::References),
             (format!("rust-test@{ci}"), EdgeKind::References),
         ])
     );
-    assert_eq!(job_refs(&snap, ci, "ts-adapter"), ts_scripts);
+    assert_eq!(job_refs(&snap, ci, "ts-adapter"), ts_adapter_refs);
+    assert!(job_refs(&snap, ci, "changes").is_empty());
     for job in [
-        "changes",
         "rust-lint",
         "rust-build",
         "rs-adapter",
@@ -468,7 +472,7 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
         "php-adapter",
         "fuzz-lib",
     ] {
-        assert!(job_refs(&snap, ci, job).is_empty(), "{job}");
+        assert_eq!(job_refs(&snap, ci, job), changes, "{job}");
     }
     let scripts = snap
         .live_symbols()
