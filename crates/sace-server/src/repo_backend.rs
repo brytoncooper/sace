@@ -489,7 +489,6 @@ impl McpRuntime {
             Arc::clone(guard_adapter),
         )
         .with_max_auto_rebases(MCP_MAX_RETRIES)
-        .with_locked_fallback(true)
         .with_max_symbols(Some(two_phase_max_symbols));
         Ok(Self {
             inner: Mutex::new(McpInner {
@@ -1555,7 +1554,7 @@ impl RepoHandle {
             &meta,
             reads,
             &call.policy_scope(),
-            self.entry().repo_root.as_deref(),
+            &self.entry(),
         );
         Some(match outcome {
             Ok(CommitOutcome::TooLarge { .. }) => {
@@ -4342,7 +4341,7 @@ mod read_pool_tests {
     /// runtime's server lock and writer connection; slow adapter work runs on a compiler-pool
     /// worker; the same tx is staged by one call at a time.
     mod detached_tx {
-        use super::super::{MCP_MAX_IDLE_READERS, TX_READ_TOOLS, TX_STAGE_TOOLS};
+        use super::super::{MCP_MAX_IDLE_READERS, MCP_MAX_RETRIES, TX_READ_TOOLS, TX_STAGE_TOOLS};
         use super::{call_as, ok_response, seed_snapshot};
         use crate::compiler_pool::CompilerPoolConfig;
         use crate::mcp_http::{rpc_code, tool_response};
@@ -4399,6 +4398,11 @@ mod read_pool_tests {
             }
         }
 
+        enum CommitValidation {
+            Paused(mpsc::Sender<()>),
+            Finished(Value),
+        }
+
         /// A slow adapter instance: `analyze_symbol` and `validate_scoped` report
         /// `(instance, method)` on `entered`, then block until the gate opens, holding this
         /// instance's `pipe` (one call at a time, like one stdio sidecar).
@@ -4407,6 +4411,7 @@ mod read_pool_tests {
             gate: Arc<Gate>,
             entered: Mutex<mpsc::Sender<(String, &'static str)>>,
             pipe: Mutex<()>,
+            commit_validation: Option<mpsc::Sender<CommitValidation>>,
         }
 
         impl GatedAdapter {
@@ -4447,10 +4452,25 @@ mod read_pool_tests {
             }
             fn validate_scoped(
                 &self,
-                _overlay: &Snapshot,
-                _to_check: &BTreeSet<SymbolId>,
+                overlay: &Snapshot,
+                to_check: &BTreeSet<SymbolId>,
             ) -> Result<(), Vec<Diagnostic>> {
-                self.hold("validate_scoped");
+                if let Some(events) = &self.commit_validation {
+                    if self.name.starts_with("worker-")
+                        && to_check.contains("beta")
+                        && overlay
+                            .symbols
+                            .get("beta")
+                            .is_some_and(|symbol| symbol.body.contains("hold validation"))
+                    {
+                        let (resume, held) = mpsc::channel();
+                        if events.send(CommitValidation::Paused(resume)).is_ok() {
+                            let _ = held.recv_timeout(PATIENCE);
+                        }
+                    }
+                } else {
+                    self.hold("validate_scoped");
+                }
                 Ok(())
             }
             fn project_container(
@@ -4465,8 +4485,18 @@ mod read_pool_tests {
                 _overlay: &Snapshot,
                 symbol: &SymbolVersion,
             ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
-                self.hold("analyze_symbol");
-                Ok((symbol.refs.clone(), symbol.contract.clone()))
+                let contract = if self.commit_validation.is_some() {
+                    if symbol.symbol_id == "alpha" {
+                        // Editing alpha changes the dependency face checked by beta.
+                        Contract::new("test", symbol.body.clone())
+                    } else {
+                        symbol.contract.clone()
+                    }
+                } else {
+                    self.hold("analyze_symbol");
+                    symbol.contract.clone()
+                };
+                Ok((symbol.refs.clone(), contract))
             }
         }
 
@@ -4490,6 +4520,14 @@ mod read_pool_tests {
 
         impl Gated {
             fn open(name: &str, compiler: CompilerPoolConfig) -> Self {
+                Self::open_with_adapter(name, compiler, None)
+            }
+
+            fn open_with_adapter(
+                name: &str,
+                compiler: CompilerPoolConfig,
+                commit_validation: Option<mpsc::Sender<CommitValidation>>,
+            ) -> Self {
                 let dir = std::env::temp_dir()
                     .join("sace-detached-tx-tests")
                     .join(format!("{name}-{}", std::process::id()));
@@ -4514,6 +4552,7 @@ mod read_pool_tests {
                         gate: Arc::clone(&gate),
                         entered: Mutex::new(sent.clone()),
                         pipe: Mutex::new(()),
+                        commit_validation: commit_validation.clone(),
                     })
                 };
                 let workers = (0..h.worker_count())
@@ -4550,16 +4589,32 @@ mod read_pool_tests {
             }
 
             fn begin(&self, session: &str) -> u64 {
+                self.begin_on(session, "main")
+            }
+
+            fn begin_on(&self, session: &str, target_ref: &str) -> u64 {
                 let begun = ok_response(
                     "begin_tx",
                     &call_as(
                         &self.h,
                         session,
                         "begin_tx",
-                        &json!({ "agent_id": session }),
+                        &json!({ "agent_id": session, "ref": target_ref }),
                     ),
                 );
                 begun["result"]["tx_id"].as_u64().unwrap()
+            }
+
+            fn write(&self, session: &str, tx_id: u64, symbol_id: &str, body: &str) {
+                ok_response(
+                    "write_symbol",
+                    &call_as(
+                        &self.h,
+                        session,
+                        "write_symbol",
+                        &json!({ "tx_id": tx_id, "symbol_id": symbol_id, "body": body }),
+                    ),
+                );
             }
 
             /// Run `tool` on another thread (inside the Tokio runtime's context, like the HTTP
@@ -4884,6 +4939,104 @@ mod read_pool_tests {
                 g.gate.release();
                 let report = ok_response("preview_tx", &preview.recv_timeout(PATIENCE).unwrap());
                 assert_eq!(report["result"]["would_commit"], json!(true), "{report}");
+            });
+        }
+
+        #[test]
+        fn exhausting_commit_retries_does_not_block_an_unrelated_commit() {
+            let (sent, events) = mpsc::channel();
+            let g = Gated::open_with_adapter(
+                "commit-unblocked",
+                CompilerPoolConfig {
+                    max_workers: 2,
+                    ..CompilerPoolConfig::default()
+                },
+                Some(sent.clone()),
+            );
+            let _ctx = g.rt.enter();
+            ok_response(
+                "create_branch",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "create_branch",
+                    &json!({ "name": "side", "from_ref": "main" }),
+                ),
+            );
+            let slow = g.begin("agent-a");
+            let other_ref = g.begin_on("agent-c", "side");
+            g.write(
+                "agent-a",
+                slow,
+                "beta",
+                "fn beta() { alpha(); /* hold validation */ }",
+            );
+            g.write(
+                "agent-c",
+                other_ref,
+                "gamma",
+                "fn gamma() { alpha(); /* side */ }",
+            );
+
+            std::thread::scope(|scope| {
+                let (h, runtime) = (Arc::clone(&g.h), g.rt.handle().clone());
+                scope.spawn(move || {
+                    let _ctx = runtime.enter();
+                    let reply = call_as(&h, "agent-a", "commit", &json!({ "tx_id": slow }));
+                    let _ = sent.send(CommitValidation::Finished(reply));
+                });
+
+                // Move the dependency every time the slow commit validates, through the
+                // initial attempt and all optimistic retries. Each edit lands through MCP.
+                for attempt in 0..=MCP_MAX_RETRIES {
+                    let CommitValidation::Paused(resume) = events.recv_timeout(PATIENCE).unwrap()
+                    else {
+                        panic!("commit stopped before validation attempt {attempt}");
+                    };
+                    let edit = g.begin("agent-b");
+                    g.write(
+                        "agent-b",
+                        edit,
+                        "alpha",
+                        &format!("fn alpha() {{ {attempt} }}"),
+                    );
+                    ok_response(
+                        "commit",
+                        &call_as(&g.h, "agent-b", "commit", &json!({ "tx_id": edit })),
+                    );
+                    drop(resume);
+                }
+
+                // After retry exhaustion the caller may be asked to rebase. If it continues
+                // validating, it must leave the unrelated ref free to commit meanwhile.
+                let (resume, finished) = match events.recv_timeout(PATIENCE).unwrap() {
+                    CommitValidation::Paused(resume) => (Some(resume), None),
+                    CommitValidation::Finished(reply) => (None, Some(reply)),
+                };
+                let other = g.spawn_call(scope, "agent-c", "commit", json!({ "tx_id": other_ref }));
+                let result = other.recv_timeout(Duration::from_secs(5));
+                drop(resume);
+                ok_response(
+                    "commit",
+                    &result.expect("unrelated ref blocked behind exhausted commit retries"),
+                );
+
+                let finished = finished.unwrap_or_else(|| {
+                    let CommitValidation::Finished(reply) = events.recv_timeout(PATIENCE).unwrap()
+                    else {
+                        panic!("the slow commit kept retrying after the final attempt");
+                    };
+                    reply
+                });
+                let response = tool_response(&finished).unwrap();
+                if response["ok"] == json!(false) {
+                    assert_eq!(
+                        response["result"]["needs_rebase"],
+                        json!(true),
+                        "{response}"
+                    );
+                    assert_eq!(response["result"]["tx_alive"], json!(true), "{response}");
+                }
             });
         }
 

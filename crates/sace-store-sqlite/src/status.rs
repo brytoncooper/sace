@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 impl SqliteStore {
-    /// Open an existing database for observability without creating it or running migrations.
+    /// Open a short-lived read-only view of an existing database.
+    /// All reads share one WAL snapshot, without creating the database or applying migrations.
     pub fn open_status_reader(path: &Path) -> Result<Self, StoreError> {
         let conn =
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(backend)?;

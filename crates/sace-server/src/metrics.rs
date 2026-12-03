@@ -234,8 +234,27 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     // Sampling may spawn `ps`, so keep it off the async workers. A failed join only loses
     // this refresh; the last cached process values are still served.
     let _ = tokio::task::spawn_blocking(move || metrics.refresh_process_sample(now_ms)).await;
+    // The reaper can be waiting for a busy repo. Sample only open pools and read the
+    // queue/permit counters directly so a scrape never waits for repo maintenance.
+    let mut queued = 0usize;
+    let mut active = 0usize;
+    for handle in state.registry.open_repo_handles_snapshot() {
+        let pool = handle.compiler_pool();
+        queued = queued.saturating_add(pool.queued());
+        active = active.saturating_add(pool.max_workers().saturating_sub(pool.idle_workers()));
+    }
+    ServerMetrics::set(
+        &state.metrics.compiler_queue_depth_gauge,
+        u64::try_from(queued).unwrap_or(u64::MAX),
+    );
     // Lane scheduler gauges / 429 counters (issue #101) follow the server counters.
     let mut body = state.metrics.render_prometheus();
+    let _ = writeln!(
+        body,
+        "# HELP sace_compiler_active_workers Worker slots leased in the compiler pool.\n\
+         # TYPE sace_compiler_active_workers gauge\n\
+         sace_compiler_active_workers {active}"
+    );
     state
         .registry
         .config()

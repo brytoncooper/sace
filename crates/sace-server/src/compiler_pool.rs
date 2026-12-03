@@ -512,8 +512,9 @@ enum Landing {
 ///
 /// - Phase 1 (parallel, lock-free on the DB): lease a compiler worker, re-extract staged bodies
 ///   and run scoped validation over `base + staged` — holding NO store or commit lock. On a
-///   delta store (`SqliteStore`) only the `O(k)` closure slices are cut (under a short store
-///   lock, [`load_reanalysis_slice_delta`] / [`load_check_slice_delta`]); no full snapshot is
+///   delta store (`SqliteStore`) [`load_reanalysis_slice_delta`] and [`load_check_slice_delta`]
+///   cut `O(k)` closure slices. The MCP runtime uses independent WAL read snapshots for these
+///   reads, leaving its writer available to other transactions. No full snapshot is
 ///   loaded for a tx on a ref with a synced `HEAD` index (e.g. `main`), whatever the repo size.
 /// - Phase 2 (serialized by `commit_lock`, ~1 ms, compiler-free): [`phase2_cas_delta`] (an
 ///   `O(k)` delta commit; [`phase2_cas`] on a full-snapshot store) against the latest `HEAD`. Fast-forward when `HEAD == base`; orthogonal `HEAD` moves land directly;
@@ -681,15 +682,9 @@ impl RepoCommitter {
         meta: &CommitMeta,
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
         caller: &sace_model::policy::CallerPolicyScope,
-        repo_root: Option<&std::path::Path>,
+        entry: &crate::registry::RepoEntry,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(
-            tx,
-            meta,
-            true,
-            reads,
-            Some((caller, repo_root)),
-        ))
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, reads, Some((caller, entry))))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -814,9 +809,23 @@ impl RepoCommitter {
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
-            Option<&std::path::Path>,
+            &crate::registry::RepoEntry,
         )>,
     ) -> Result<CommitOutcome, CompilerPoolError> {
+        /// Run one slice load in a committed WAL view, then close it before compiler validation.
+        fn read_phase1_snapshot<T>(
+            committer: &RepoCommitter,
+            db_path: Option<&std::path::Path>,
+            read: impl FnOnce(&dyn ObjectStore) -> T,
+        ) -> Result<T, CompilerPoolError> {
+            if let Some(path) = db_path {
+                let reader = sace_store_sqlite::SqliteStore::open_status_reader(path)
+                    .map_err(CommitError::from)?;
+                return Ok(read(&reader));
+            }
+            committer.with_store(|store| read(store))
+        }
+
         if tx.staged_len() == 0 && tx.order_touched.is_empty() {
             return Ok(CommitOutcome::Rejected(CommitError::EmptyTransaction(
                 tx.tx_id,
@@ -826,9 +835,11 @@ impl RepoCommitter {
         // closure slice staged bodies are re-extracted against, Phase 1 validates an `O(k)`
         // slice of the checked snapshot and Phase 2 lands an `O(k)` delta commit. Full-snapshot
         // stores (`MemoryStore`) keep the whole base (Phase 2's write-conflict yardstick).
-        let delta = self.with_store(|s| s.supports_delta_commit())?;
+        let db_path = policy.map(|(_, entry)| entry.db_path.as_path());
+        let policy = policy.map(|(caller, entry)| (caller, entry.repo_root.as_deref()));
+        let delta = db_path.is_some() || self.with_store(|s| s.supports_delta_commit())?;
         let (base, mut check) = if delta {
-            let slice = self.with_store(|s| {
+            let slice = read_phase1_snapshot(self, db_path, |s| {
                 load_reanalysis_slice_delta(s, self.guard_adapter.as_ref(), tx)
             })??;
             (
@@ -897,9 +908,8 @@ impl RepoCommitter {
                         .map(Checked::Full)
                 }
                 CheckTarget::Delta(check_snap_id) => {
-                    // Cutting the O(k) slice is store-only (a short store lock, no compiler);
-                    // validating it runs on the worker with no lock held.
-                    let slice = self.with_store(|s| {
+                    // Close the read snapshot before validating the slice on the worker.
+                    let slice = read_phase1_snapshot(self, db_path, |s| {
                         load_check_slice_delta(
                             s,
                             self.guard_adapter.as_ref(),
@@ -1058,6 +1068,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
 
     /// Test adapter: a body line `expects <callee> <surface>` requires `callee`'s contract
     /// surface to equal `<surface>`. Tracks concurrent `validate_scoped` calls; each call holds
@@ -1068,6 +1079,9 @@ mod tests {
         in_flight: AtomicUsize,
         peak: AtomicUsize,
         validations: AtomicUsize,
+        phase1_writer: std::sync::OnceLock<std::sync::Weak<Mutex<dyn ObjectStore>>>,
+        phase1_checks: AtomicUsize,
+        caller_gate: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
     }
 
     impl TestAdapter {
@@ -1115,6 +1129,14 @@ mod tests {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             self.validations.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.caller_gate
+                && to_check.contains("g")
+            {
+                let (resume, wait) = oneshot::channel();
+                if gate.send(resume).is_ok() {
+                    let _ = wait.blocking_recv();
+                }
+            }
             for _ in 0..5_000 {
                 if self.peak.load(Ordering::SeqCst) >= self.hold_until_peak {
                     break;
@@ -1152,6 +1174,18 @@ mod tests {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             if diags.is_empty() { Ok(()) } else { Err(diags) }
         }
+        fn analysis_seed_patterns(&self, _: &SymbolVersion) -> Vec<String> {
+            if let Some(writer) = self.phase1_writer.get() {
+                // Both Phase 1 slice loads evaluate contract peers on the guard adapter.
+                assert!(
+                    writer.upgrade().unwrap().try_lock().is_ok(),
+                    "Phase 1 closure load held the MCP writer mutex"
+                );
+                self.phase1_checks.fetch_add(1, Ordering::Relaxed);
+            }
+            Vec::new()
+        }
+
         fn project_container(
             &self,
             _snapshot: &Snapshot,
@@ -1219,7 +1253,11 @@ mod tests {
     }
 
     /// An open tx on `main`'s current HEAD staging `writes`.
-    fn tx_on_head(store: &Mutex<MemoryStore>, tx_id: u64, writes: Vec<SymbolVersion>) -> TxHandle {
+    fn tx_on_head<S: ObjectStore + ?Sized>(
+        store: &Mutex<S>,
+        tx_id: u64,
+        writes: Vec<SymbolVersion>,
+    ) -> TxHandle {
         let s = store.lock().unwrap();
         let base_commit = s.get_ref("main").unwrap();
         let base_snapshot_id = s.get_commit(&base_commit).unwrap().snapshot_id;
@@ -1258,6 +1296,58 @@ mod tests {
             CompilerPool::with_shared_adapter(config, adapter),
             Arc::clone(adapter),
         )
+    }
+
+    #[tokio::test]
+    async fn mcp_phase1_closure_reads_release_writer() {
+        let dir = std::env::temp_dir().join(format!("sace-phase1-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock: Arc<dyn sace_engine::Clock> = Arc::new(sace_engine::SimClock::new(1));
+        let registry = crate::registry::RepoRegistry::open(
+            crate::registry::RegistryConfig::new(&dir),
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let entry = registry.new_entry("reader", None, Vec::new()).unwrap();
+        let seed = repo(&["c"], vec![sym("f", "c", "old", "fn()", &[])]);
+        let mut sqlite = sace_store_sqlite::SqliteStore::open(&entry.db_path, 1).unwrap();
+        sqlite.ensure_root(head_snapshot(&seed).1, "main").unwrap();
+        drop(sqlite);
+
+        let worker: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
+        let pool = CompilerPool::with_shared_adapter(CompilerPoolConfig::default(), &worker);
+        let probe = Arc::new(TestAdapter::default());
+        let guard: Arc<dyn LanguageAdapter> = probe.clone();
+        let runtime =
+            crate::repo_backend::McpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
+                .unwrap();
+        let committer = runtime.committer();
+        probe
+            .phase1_writer
+            .set(Arc::downgrade(committer.store()))
+            .unwrap();
+        let tx = tx_on_head(
+            committer.store(),
+            1,
+            vec![sym("f", "c", "new", "fn()", &[])],
+        );
+        let handle = tokio::runtime::Handle::current();
+        let outcome = tokio::task::spawn_blocking(move || {
+            runtime.committer().two_phase_commit_scoped(
+                &handle,
+                &tx,
+                &CommitMeta::default(),
+                None,
+                &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
+                &entry,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+        assert_eq!(probe.phase1_checks.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn head_snapshot(store: &Mutex<MemoryStore>) -> (u64, Snapshot) {
@@ -1487,6 +1577,53 @@ mod tests {
         assert_eq!(seq, 1);
         let all: BTreeSet<SymbolId> = head.live_symbols().map(|(id, _)| id.clone()).collect();
         assert!(adapter.validate_scoped(&head, &all).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optimistic_retries_leave_the_commit_lock_free() {
+        let (store, _, _) = sig_vs_caller();
+        let (gate, mut entered) = mpsc::unbounded_channel();
+        let adapter: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter {
+            caller_gate: Some(gate),
+            ..TestAdapter::default()
+        });
+        let committer = Arc::new(committer(&store, &adapter, 2).with_max_auto_rebases(1));
+        let caller = tx_on_head(&store, 1, vec![sym("g", "app", "caller", "fn()", &["f"])]);
+        let slow_commit = {
+            let committer = Arc::clone(&committer);
+            tokio::spawn(async move {
+                committer
+                    .two_phase_commit(&caller, &CommitMeta::default())
+                    .await
+            })
+        };
+        let deadline = Duration::from_secs(10);
+        for (id, surface) in [(2, "fn(i64)"), (3, "fn(i32)")] {
+            let release = tokio::time::timeout(deadline, entered.recv())
+                .await
+                .expect("caller reached the validation gate")
+                .unwrap();
+            let change = tx_on_head(&store, id, vec![sym("f", "lib", surface, surface, &[])]);
+            let outcome = tokio::time::timeout(
+                deadline,
+                committer.two_phase_commit(&change, &CommitMeta::default()),
+            )
+            .await
+            .expect("another commit can land while validation is paused")
+            .unwrap();
+            assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+            release.send(()).unwrap();
+        }
+
+        let outcome = tokio::select! {
+            result = slow_commit => result.unwrap().unwrap(),
+            Some(_release) = entered.recv() => panic!("retry exhaustion started a third validation"),
+            () = tokio::time::sleep(deadline) => panic!("stale commit did not return"),
+        };
+        assert!(matches!(outcome, CommitOutcome::NeedsRebase { .. }));
+        let (seq, head) = head_snapshot(&store);
+        assert_eq!(seq, 2);
+        assert!(!head.symbols.contains_key("g"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
