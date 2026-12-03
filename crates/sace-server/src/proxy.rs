@@ -6,13 +6,18 @@
 //! `Mcp-Session-Id` the server assigns on `initialize` is forwarded on every later request; and
 //! every `tools/call` carries a deterministic `Idempotency-Key` that is reused verbatim on each
 //! retry, so a call retried after a lost reply or an HTTP 429/502/503 executes exactly once.
-//!
+//! # Progress
 //! A `tools/call` the server answers as a `text/event-stream` (it carried
 //! `params._meta.progressToken`, forwarded verbatim) is decoded incrementally: every
 //! `notifications/progress` is written to stdout the moment it arrives, so the local client's
-//! inactivity timer keeps resetting while the server works; the final reply follows. The proxy
-//! sets no total request timeout, so a long call that keeps streaming is never cut off.
-//!
+//! inactivity timer keeps resetting while the server works; the final reply follows.
+//! # Stale-proxy guards
+//! [`proxy_lines_with`] fails fast on a server protocol or minor-version mismatch, answers a
+//! request that gets neither a reply nor progress within its call deadline (default
+//! [`DEFAULT_CALL_TIMEOUT`], longer than the longest `run_tests` run; every progress
+//! notification restarts it) with an error instead of hanging, and transparently re-initializes
+//! after `SESSION_NOT_FOUND` (issue #138).
+//! # Transport
 //! The client is hyper's low-level HTTP/1.1 connection API over `tokio-rustls` with the `ring`
 //! provider (zero `openssl-sys`). `https://` endpoints are verified against the PEM bundle in
 //! [`ProxyConfig::ca_pem`] (this build ships no public root store, so the bundle is required);
@@ -832,14 +837,190 @@ fn request_ids(message: &Value) -> Vec<Value> {
     }
 }
 
+/// Default deadline [`proxy_lines`] gives one request to produce its reply or its next progress
+/// notification: the hard cap on a `run_tests` timeout
+/// ([`sace_mcp::test_runner::HARD_MAX_TIMEOUT_MS`], one hour) plus ten minutes of headroom for
+/// queueing and materialization, so a valid `run_tests` run is never cut short while a wedged
+/// call still fails instead of hanging until the MCP client gives up.
+pub const DEFAULT_CALL_TIMEOUT: Duration =
+    Duration::from_millis(sace_mcp::test_runner::HARD_MAX_TIMEOUT_MS + 600_000);
+
+/// JSON-RPC id of the `initialize` the proxy replays on its own after `SESSION_NOT_FOUND`.
+const REINIT_REQUEST_ID: &str = "sace-proxy-reinitialize";
+
+/// State [`proxy_lines_with`] keeps across the requests of one stdio connection.
+#[derive(Debug)]
+struct ProxySession {
+    /// Per-request deadline for a reply or the next progress notification; `None` waits forever.
+    call_timeout: Option<Duration>,
+    /// `params` of the client's last successful `initialize`, replayed after `SESSION_NOT_FOUND`.
+    init_params: Option<Value>,
+    /// Set once the server failed the version handshake: every later request is refused with it
+    /// (until the client sends a new `initialize`).
+    mismatch: Option<String>,
+}
+
+/// Why [`proxy_lines_with`] could not relay one client request.
+#[derive(Debug, thiserror::Error)]
+enum ForwardError {
+    /// The upstream exchange itself failed.
+    #[error(transparent)]
+    Upstream(#[from] ProxyError),
+    /// The server's SACE protocol or minor version differs from this proxy's build.
+    #[error("{0}")]
+    VersionMismatch(String),
+    /// Neither a reply nor a progress notification arrived within the call deadline.
+    #[error(
+        "no reply or progress from the server within {0:?}; gave up waiting (the call may still finish server-side: resending the same `tools/call` with the same id replays its recorded result; `sace-server proxy --call-timeout-secs` raises the deadline)"
+    )]
+    CallTimeout(Duration),
+    /// Replaying `initialize` after `SESSION_NOT_FOUND` did not yield a new session.
+    #[error("re-initialize after SESSION_NOT_FOUND failed: {0}")]
+    Reinitialize(String),
+}
+
+/// The JSON-RPC error code `sace-server proxy` answers a request that failed with `error`.
+fn error_rpc_code(error: &ForwardError) -> i64 {
+    use crate::mcp_http::rpc_code::{PROXY_CALL_TIMEOUT, PROXY_VERSION_MISMATCH};
+    match error {
+        ForwardError::VersionMismatch(_) => PROXY_VERSION_MISMATCH,
+        ForwardError::CallTimeout(_) => PROXY_CALL_TIMEOUT,
+        ForwardError::Upstream(_) | ForwardError::Reinitialize(_) => UPSTREAM_ERROR_CODE,
+    }
+}
+
+/// Compare the server identity in an `initialize` reply with this build. `Err` carries an
+/// actionable diagnostic when the SACE protocol (`_meta["dev.sace/protocol"]`) or the
+/// `major.minor` of `serverInfo.version` differs. A refusal (no `result`) or a server that is not
+/// `sace-server` passes unchecked; a server too old to report its protocol is judged by version.
+fn check_server_compat(replies: &[Value]) -> Result<(), String> {
+    use crate::mcp_http::{META_SACE_PROTOCOL, SACE_PROTOCOL_VERSION};
+    let Some(result) = replies.iter().find_map(|reply| reply.get("result")) else {
+        return Ok(());
+    };
+    if result.pointer("/serverInfo/name").and_then(Value::as_str) != Some("sace-server") {
+        return Ok(());
+    }
+    let ours = env!("CARGO_PKG_VERSION");
+    let theirs = result
+        .pointer("/serverInfo/version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let protocol = result
+        .get("_meta")
+        .and_then(|meta| meta.get(META_SACE_PROTOCOL))
+        .and_then(Value::as_u64);
+    let protocol_ok = protocol.is_none_or(|protocol| protocol == SACE_PROTOCOL_VERSION);
+    if protocol_ok && major_minor(theirs) == major_minor(ours) {
+        return Ok(());
+    }
+    let protocol = protocol.map_or_else(|| "unreported".to_string(), |p| p.to_string());
+    Err(format!(
+        "sace-server proxy/server version mismatch: this proxy is {ours} (protocol \
+         {SACE_PROTOCOL_VERSION}) but the server is {theirs} (protocol {protocol}); run one \
+         version on both sides: restart your MCP client so it relaunches `sace-server proxy` from \
+         the current binary (`sace-server upgrade --stop-stale-proxies` ends stale proxies), or \
+         upgrade the server"
+    ))
+}
+
+/// `(major, minor)` of a `major.minor.patch` version string; `None` when unparsable.
+fn major_minor(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether `reply` is the server's `SESSION_NOT_FOUND` refusal (`-32002`).
+fn is_session_not_found(reply: &Value) -> bool {
+    reply.pointer("/error/code").and_then(Value::as_i64)
+        == Some(crate::mcp_http::rpc_code::SESSION_NOT_FOUND)
+}
+
+/// Send one client message upstream with the version handshake and `SESSION_NOT_FOUND` recovery
+/// applied (streamed notifications go to `sink`):
+/// - an `initialize` reply is checked by [`check_server_compat`]; a mismatch fails it and every
+///   later request with [`ForwardError::VersionMismatch`], and a match caches its `params`;
+/// - any other request answered with `SESSION_NOT_FOUND` after a successful `initialize` makes
+///   the proxy [`reinitialize`] and retry it once (its `Idempotency-Key` changes with the new
+///   session, as it must).
+async fn relay(
+    client: &mut HttpMcpClient,
+    session: &mut ProxySession,
+    message: &Value,
+    sink: &NotificationSink,
+) -> Result<Vec<Value>, ForwardError> {
+    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        session.mismatch = None;
+        let replies = client.send_with_notifications(message, sink).await?;
+        if let Err(diagnostic) = check_server_compat(&replies) {
+            session.mismatch = Some(diagnostic.clone());
+            return Err(ForwardError::VersionMismatch(diagnostic));
+        }
+        if replies.iter().any(|reply| reply.get("result").is_some()) {
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            session.init_params = Some(params);
+        }
+        return Ok(replies);
+    }
+    if let Some(diagnostic) = &session.mismatch {
+        return Err(ForwardError::VersionMismatch(diagnostic.clone()));
+    }
+    let replies = client.send_with_notifications(message, sink).await?;
+    if session.init_params.is_none() || !replies.iter().any(is_session_not_found) {
+        return Ok(replies);
+    }
+    reinitialize(client, session).await?;
+    Ok(client.send_with_notifications(message, sink).await?)
+}
+
+/// Start a fresh upstream session after `SESSION_NOT_FOUND` (e.g. the server restarted with a
+/// new session key): forget the stale session, replay the client's cached `initialize` params
+/// under a proxy-owned id, re-run the version handshake on the reply, adopt the new
+/// `Mcp-Session-Id`, and send `notifications/initialized`. The replayed `initialize` reply is
+/// not shown to the client.
+async fn reinitialize(
+    client: &mut HttpMcpClient,
+    session: &mut ProxySession,
+) -> Result<(), ForwardError> {
+    let Some(params) = session.init_params.clone() else {
+        return Ok(());
+    };
+    eprintln!(
+        "sace-server proxy: upstream session not found (server restarted or rotated its session key); re-initializing"
+    );
+    client.session_id = None;
+    client.protocol_version = None;
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": REINIT_REQUEST_ID,
+        "method": "initialize",
+        "params": params,
+    });
+    let replies = client.send(&initialize).await?;
+    if let Err(diagnostic) = check_server_compat(&replies) {
+        session.mismatch = Some(diagnostic.clone());
+        return Err(ForwardError::VersionMismatch(diagnostic));
+    }
+    if client.session_id.is_none() || !replies.iter().any(|reply| reply.get("result").is_some()) {
+        let why = replies
+            .iter()
+            .find_map(|reply| reply.get("error"))
+            .map_or_else(|| "no session was assigned".to_string(), Value::to_string);
+        return Err(ForwardError::Reinitialize(why));
+    }
+    client
+        .send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .await?;
+    Ok(())
+}
+
 pub async fn run_stdio_proxy(cfg: ProxyConfig) -> Result<(), ProxyError> {
     run_stdio_client(HttpMcpClient::try_from(cfg)?).await
 }
 
-/// Forward newline-delimited JSON-RPC from `input` through `client`, writing every reply to
-/// `output` as one line. A request that fails upstream is answered with a JSON-RPC error
-/// ([`UPSTREAM_ERROR_CODE`]) instead of ending the proxy; diagnostics go to stderr, never to
-/// `output`. Returns cleanly at EOF.
+/// [`proxy_lines_with`] under the default per-call deadline ([`DEFAULT_CALL_TIMEOUT`]).
 pub async fn proxy_lines<R, W>(
     client: &mut HttpMcpClient,
     input: R,
@@ -849,7 +1030,41 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    proxy_lines_with(client, input, output, Some(DEFAULT_CALL_TIMEOUT)).await
+}
+
+/// Forward newline-delimited JSON-RPC from `input` through `client`, writing every reply to
+/// `output` as one line. A request that fails upstream is answered with a JSON-RPC error
+/// ([`UPSTREAM_ERROR_CODE`], `PROXY_VERSION_MISMATCH` or `PROXY_CALL_TIMEOUT` from
+/// [`crate::mcp_http::rpc_code`]) instead of ending the proxy; diagnostics go to stderr, never to
+/// `output`. Returns cleanly at EOF.
+///
+/// Three guards keep a stale or wedged proxy from hanging its client (issue #138):
+/// - **Handshake:** an `initialize` reply whose `_meta["dev.sace/protocol"]` or
+///   `serverInfo.version` (`major.minor`) differs from this build fails that `initialize`, and
+///   every later request, at once with a diagnostic naming both versions.
+/// - **Call deadline:** a request that gets neither its reply nor a progress notification within
+///   `call_timeout` is answered with a timeout error; every progress notification restarts the
+///   deadline, so a call that keeps streaming is never cut off. `None` waits forever.
+/// - **Re-initialize:** a `SESSION_NOT_FOUND` (`-32002`) reply makes the proxy replay the
+///   client's cached `initialize` params plus `notifications/initialized` once, adopt the new
+///   session id, and retry the call.
+pub async fn proxy_lines_with<R, W>(
+    client: &mut HttpMcpClient,
+    input: R,
+    output: &mut W,
+    call_timeout: Option<Duration>,
+) -> Result<(), ProxyError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut lines = input.lines();
+    let mut session = ProxySession {
+        call_timeout,
+        init_params: None,
+        mismatch: None,
+    };
     while let Some(line) = lines.next_line().await? {
         let line = line.trim();
         if line.is_empty() {
@@ -861,14 +1076,15 @@ where
                 -32700,
                 &format!("parse error: {error}"),
             )],
-            Ok(message) => match forward(client, &message, output).await? {
+            Ok(message) => match forward(client, &mut session, &message, output).await? {
                 Ok(replies) => replies,
                 Err(error) => {
                     let text = format!("sace-server proxy: {error}");
                     eprintln!("{text}");
+                    let code = error_rpc_code(&error);
                     request_ids(&message)
                         .iter()
-                        .map(|id| rpc_error(id, UPSTREAM_ERROR_CODE, &text))
+                        .map(|id| rpc_error(id, code, &text))
                         .collect()
                 }
             },
@@ -881,25 +1097,40 @@ where
     Ok(())
 }
 
-/// Send `message` upstream, writing every streamed notification (`notifications/progress`) to
-/// `output` the moment it arrives; returns the upstream outcome (its replies are not yet
-/// written). The outer `Err` is a local `output` failure.
+/// Send `message` upstream through [`relay`], writing every streamed notification
+/// (`notifications/progress`) to `output` the moment it arrives; returns the upstream outcome
+/// (its replies are not yet written). The session's call timeout bounds the wait for the reply,
+/// restarting at every notification; when it lapses the request is abandoned with
+/// [`ForwardError::CallTimeout`]. The outer `Err` is a local `output` failure.
 async fn forward<W>(
     client: &mut HttpMcpClient,
+    session: &mut ProxySession,
     message: &Value,
     output: &mut W,
-) -> Result<Result<Vec<Value>, ProxyError>, ProxyError>
+) -> Result<Result<Vec<Value>, ForwardError>, ProxyError>
 where
     W: AsyncWrite + Unpin,
 {
+    let call_timeout = session.call_timeout;
     let (sink, mut notifications) = mpsc::unbounded_channel();
     let outcome = {
-        let mut send = std::pin::pin!(client.send_with_notifications(message, &sink));
+        let mut send = std::pin::pin!(relay(client, session, message, &sink));
+        let mut deadline = std::pin::pin!(tokio::time::sleep(call_timeout.unwrap_or_default()));
         loop {
             tokio::select! {
                 biased;
-                Some(note) = notifications.recv() => write_line(output, &note).await?,
+                Some(note) = notifications.recv() => {
+                    write_line(output, &note).await?;
+                    // Progress proves the call is alive: restart its deadline.
+                    let now = tokio::time::Instant::now();
+                    if let Some(at) = call_timeout.and_then(|timeout| now.checked_add(timeout)) {
+                        deadline.as_mut().reset(at);
+                    }
+                }
                 outcome = &mut send => break outcome,
+                () = &mut deadline, if call_timeout.is_some() => {
+                    break Err(ForwardError::CallTimeout(call_timeout.unwrap_or_default()));
+                }
             }
         }
     };
@@ -937,7 +1168,16 @@ pub async fn fetch_and_apply_delta(
         .map_err(|e| ProxyError::Delta(e.to_string()))
 }
 
-pub(crate) async fn run_stdio_client(mut client: HttpMcpClient) -> Result<(), ProxyError> {
+pub(crate) async fn run_stdio_client(client: HttpMcpClient) -> Result<(), ProxyError> {
+    run_stdio_client_with(client, Some(DEFAULT_CALL_TIMEOUT)).await
+}
+
+/// Run `client` as a stdio proxy ([`proxy_lines_with`] over this process's stdin / stdout) with
+/// the per-call deadline `call_timeout` (`None` waits forever).
+pub async fn run_stdio_client_with(
+    mut client: HttpMcpClient,
+    call_timeout: Option<Duration>,
+) -> Result<(), ProxyError> {
     #[cfg(unix)]
     let (input, output) = {
         use std::os::fd::AsFd;
@@ -956,17 +1196,25 @@ pub(crate) async fn run_stdio_client(mut client: HttpMcpClient) -> Result<(), Pr
     };
     let stdin = tokio::fs::File::from_std(std::fs::File::from(input));
     let mut stdout = tokio::fs::File::from_std(std::fs::File::from(output));
-    proxy_lines(&mut client, BufReader::new(stdin), &mut stdout).await
+    proxy_lines_with(
+        &mut client,
+        BufReader::new(stdin),
+        &mut stdout,
+        call_timeout,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Endpoint, HttpMcpClient, IDEMPOTENCY_KEY, MCP_PROTOCOL_VERSION, MCP_SESSION_ID,
-        ProxyConfig, ProxyError, SseDecoder, UPSTREAM_ERROR_CODE, fetch_and_apply_delta,
-        idempotency_key, lower_hex, parse_event_stream, proxy_lines,
+        DEFAULT_CALL_TIMEOUT, Endpoint, HttpMcpClient, IDEMPOTENCY_KEY, MCP_PROTOCOL_VERSION,
+        MCP_SESSION_ID, ProxyConfig, ProxyError, REINIT_REQUEST_ID, SseDecoder,
+        UPSTREAM_ERROR_CODE, check_server_compat, fetch_and_apply_delta, idempotency_key,
+        lower_hex, major_minor, parse_event_stream, proxy_lines, proxy_lines_with,
     };
     use crate::delta::{ApplyDeltaReport, DeltaBundle, DeltaFile};
+    use crate::mcp_http::{META_SACE_PROTOCOL, SACE_PROTOCOL_VERSION, rpc_code};
     use bytes::Bytes;
     use http::{Request, Response};
     use http_body_util::{BodyExt, Full};
@@ -979,6 +1227,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
@@ -1207,7 +1456,7 @@ mod tests {
         let initialize_reply = json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "result": { "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": { "name": "sace-server", "version": "0" } }
+            "result": { "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") } }
         });
         let (port, script) = start(
             Some(pki.acceptor.clone()),
@@ -1657,5 +1906,278 @@ mod tests {
         let other_origin = fetch_and_apply_delta(&cfg, "http://elsewhere:1/v1/x", &dir).await;
         assert!(matches!(other_origin, Err(ProxyError::InvalidUrl { .. })));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn initialize_request(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "t", "version": "0" }
+            }
+        })
+    }
+
+    /// A `sace-server` `initialize` reply for this build (same version and SACE protocol).
+    fn initialize_reply(id: Value) -> Value {
+        let mut reply = json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") },
+                "_meta": { (META_SACE_PROTOCOL): SACE_PROTOCOL_VERSION }
+            }
+        });
+        reply["id"] = id;
+        reply
+    }
+
+    fn initialized() -> Value {
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    }
+
+    fn session_not_found(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": rpc_code::SESSION_NOT_FOUND, "message": "session not found" }
+        })
+    }
+
+    fn input_lines(messages: &[Value]) -> String {
+        let mut input = String::new();
+        for message in messages {
+            input.push_str(&message.to_string());
+            input.push('\n');
+        }
+        input
+    }
+
+    #[test]
+    fn server_compat_requires_the_same_protocol_and_minor_version() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let (major, minor) = major_minor(ours).unwrap();
+        let reply = |version: &str, protocol: Option<u64>| {
+            let mut result = json!({ "serverInfo": { "name": "sace-server", "version": version } });
+            if let Some(protocol) = protocol {
+                result["_meta"] = json!({ (META_SACE_PROTOCOL): protocol });
+            }
+            vec![json!({ "jsonrpc": "2.0", "id": 1, "result": result })]
+        };
+        let same = Some(SACE_PROTOCOL_VERSION);
+        assert!(check_server_compat(&reply(ours, same)).is_ok());
+        let patch = format!("{major}.{minor}.999");
+        assert!(
+            check_server_compat(&reply(&patch, same)).is_ok(),
+            "a patch-level difference is compatible"
+        );
+        assert!(
+            check_server_compat(&reply(ours, None)).is_ok(),
+            "a server too old to report its protocol is judged by version"
+        );
+        let next_minor = format!("{major}.{}.0", minor + 1);
+        let error = check_server_compat(&reply(&next_minor, same)).unwrap_err();
+        assert!(error.contains("version mismatch"), "{error}");
+        assert!(
+            error.contains(ours) && error.contains(&next_minor),
+            "{error}"
+        );
+        assert!(error.contains("restart your MCP client"), "{error}");
+        let next_major = format!("{}.{minor}.0", major + 1);
+        assert!(check_server_compat(&reply(&next_major, same)).is_err());
+        let other_protocol = SACE_PROTOCOL_VERSION + 1;
+        let error = check_server_compat(&reply(ours, Some(other_protocol))).unwrap_err();
+        assert!(
+            error.contains(&format!("protocol {other_protocol}")),
+            "{error}"
+        );
+
+        let refusal =
+            json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32600, "message": "no" } });
+        assert!(
+            check_server_compat(&[refusal]).is_ok(),
+            "refusals are not checked"
+        );
+        let other = json!({ "jsonrpc": "2.0", "id": 1,
+                            "result": { "serverInfo": { "name": "other", "version": "9.9.9" } } });
+        assert!(
+            check_server_compat(&[other]).is_ok(),
+            "other servers are not checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_mismatch_fails_initialize_fast_and_refuses_later_requests() {
+        let mut stale = initialize_reply(json!(1));
+        stale["result"]["serverInfo"]["version"] = json!("999.0.0");
+        let (port, script) = start(
+            None,
+            vec![Reply::json(200, &stale).with_header("mcp-session-id", "sess-1")],
+        )
+        .await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = input_lines(&[initialize_request(1), initialized(), tools_call(2, "a.rs")]);
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            proxy_lines(&mut client, input.as_bytes(), &mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let replies = output_lines(&output);
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        for (reply, id) in replies.iter().zip([1, 2]) {
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], rpc_code::PROXY_VERSION_MISMATCH);
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains("version mismatch"), "{message}");
+            assert!(message.contains("restart your MCP client"), "{message}");
+        }
+        assert_eq!(
+            script.seen().len(),
+            1,
+            "nothing is sent upstream after a mismatched initialize"
+        );
+    }
+
+    #[test]
+    fn the_default_call_deadline_outlasts_the_longest_run_tests() {
+        let longest = Duration::from_millis(sace_mcp::test_runner::HARD_MAX_TIMEOUT_MS);
+        assert!(DEFAULT_CALL_TIMEOUT > longest);
+    }
+
+    #[tokio::test]
+    async fn a_call_with_neither_reply_nor_progress_hits_the_call_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        });
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = input_lines(&[tools_call(5, "a.rs")]);
+        let mut output = Vec::new();
+        let deadline = Some(Duration::from_millis(200));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            proxy_lines_with(&mut client, input.as_bytes(), &mut output, deadline),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        silent.abort();
+
+        let replies = output_lines(&output);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 5);
+        assert_eq!(replies[0]["error"]["code"], rpc_code::PROXY_CALL_TIMEOUT);
+        let message = replies[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("200ms"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn session_not_found_reinitializes_with_the_cached_params_and_retries_once() {
+        let call = tools_call(2, "a.rs");
+        let ok = json!({ "jsonrpc": "2.0", "id": 2, "result": { "content": [] } });
+        let (port, script) = start(
+            None,
+            vec![
+                Reply::json(200, &initialize_reply(json!(1)))
+                    .with_header("mcp-session-id", "sess-old"),
+                Reply::status(202),
+                Reply::json(404, &session_not_found(2)),
+                Reply::json(200, &initialize_reply(json!(REINIT_REQUEST_ID)))
+                    .with_header("mcp-session-id", "sess-new"),
+                Reply::status(202),
+                Reply::json(200, &ok),
+            ],
+        )
+        .await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = input_lines(&[initialize_request(1), initialized(), call.clone()]);
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output_lines(&output),
+            vec![initialize_reply(json!(1)), ok],
+            "the client sees its own initialize reply and the retried call's result only"
+        );
+        assert_eq!(client.session_id(), Some("sess-new"));
+        let seen = script.seen();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(seen[2].header(MCP_SESSION_ID), Some("sess-old"));
+        let replay = seen[3].json();
+        assert_eq!(replay["method"], "initialize");
+        assert_eq!(replay["id"], REINIT_REQUEST_ID);
+        assert_eq!(replay["params"], initialize_request(1)["params"]);
+        assert_eq!(seen[3].header(MCP_SESSION_ID), None);
+        assert_eq!(seen[4].json(), initialized());
+        assert_eq!(seen[4].header(MCP_SESSION_ID), Some("sess-new"));
+        assert_eq!(seen[5].json(), call);
+        assert_eq!(seen[5].header(MCP_SESSION_ID), Some("sess-new"));
+        let old_key = idempotency_key(Some("sess-old"), &call).unwrap();
+        let new_key = idempotency_key(Some("sess-new"), &call).unwrap();
+        assert_ne!(old_key, new_key);
+        assert_eq!(seen[2].header(IDEMPOTENCY_KEY), Some(old_key.as_str()));
+        assert_eq!(seen[5].header(IDEMPOTENCY_KEY), Some(new_key.as_str()));
+    }
+
+    #[tokio::test]
+    async fn session_not_found_is_forwarded_without_a_cached_initialize_or_after_one_retry() {
+        let (port, script) = start(None, vec![Reply::json(404, &session_not_found(2))]).await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = input_lines(&[tools_call(2, "a.rs")]);
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output_lines(&output), vec![session_not_found(2)]);
+        assert_eq!(script.seen().len(), 1, "no initialize to replay");
+
+        let (port, script) = start(
+            None,
+            vec![
+                Reply::json(200, &initialize_reply(json!(1)))
+                    .with_header("mcp-session-id", "sess-a"),
+                Reply::status(202),
+                Reply::json(404, &session_not_found(2)),
+                Reply::json(200, &initialize_reply(json!(REINIT_REQUEST_ID)))
+                    .with_header("mcp-session-id", "sess-b"),
+                Reply::status(202),
+                Reply::json(404, &session_not_found(2)),
+            ],
+        )
+        .await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let input = input_lines(&[initialize_request(1), initialized(), tools_call(2, "a.rs")]);
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            output_lines(&output),
+            vec![initialize_reply(json!(1)), session_not_found(2)]
+        );
+        assert_eq!(
+            script.seen().len(),
+            6,
+            "one re-initialize and one retry, no loop"
+        );
     }
 }
