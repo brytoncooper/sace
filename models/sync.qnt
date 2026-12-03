@@ -467,3 +467,48 @@ module partial_link_bug_skip_child {
 module partial_link_bug_stale_context {
   import partial_link_core(SKIP_CHILD_LINK = false, KEEP_DELETED_TARGETS = true).*
 }
+
+// Partial Git sync may receive a hash collision or an adapter may skip a modified path.
+module sync_ownership_core {
+  const ACCEPT_COLLISION: bool
+  const DROP_SKIPPED: bool
+
+  var owner: str
+  var lostRetainedOwner: bool
+
+  action init = all {
+    owner' = "folder/file",
+    lostRetainedOwner' = false,
+  }
+
+  action step = {
+    nondet incoming = Set("none", "folder/file", "folder_file").oneOf()
+    nondet deleted = Set(true, false).oneOf()
+    val accept = ACCEPT_COLLISION or incoming == "none" or owner == "none" or
+      incoming == owner or deleted
+    val nextOwner =
+      if (not(accept)) owner
+      else if (incoming != "none") incoming
+      else if (deleted or DROP_SKIPPED) "none"
+      else owner
+    all {
+      owner' = nextOwner,
+      lostRetainedOwner' = (lostRetainedOwner or
+        (owner != "none" and not(deleted) and owner != nextOwner)),
+    }
+  }
+
+  val invRetainedOwner = not(lostRetainedOwner)
+}
+
+module sync_ownership_real {
+  import sync_ownership_core(ACCEPT_COLLISION = false, DROP_SKIPPED = false).*
+}
+
+module sync_ownership_bug_accept_collision {
+  import sync_ownership_core(ACCEPT_COLLISION = true, DROP_SKIPPED = false).*
+}
+
+module sync_ownership_bug_drop_skipped {
+  import sync_ownership_core(ACCEPT_COLLISION = false, DROP_SKIPPED = true).*
+}

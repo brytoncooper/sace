@@ -54,17 +54,22 @@ impl<'a> Index<'a> {
             .filter(|container| container.language == LANGUAGE)
             .map(|container| (container.path_meta.as_str(), container))
             .collect();
-        let mut additional_names = Vec::new();
+        let mut module_names = Vec::new();
         for (&path, &container) in &by_path {
             let mut repo_parts: Vec<_> = path.split('/').map(ToOwned::to_owned).collect();
             let Some(file) = repo_parts.pop() else {
                 continue;
             };
-            let name = file.strip_suffix(".py").unwrap_or(&file);
+            let name = file
+                .strip_suffix(".py")
+                .or_else(|| file.strip_suffix(".pyi"))
+                .unwrap_or(&file);
             let mut package_start = repo_parts.len();
             for depth in (1..=repo_parts.len()).rev() {
                 let init = format!("{}/__init__.py", repo_parts[..depth].join("/"));
-                if by_path.contains_key(init.as_str()) {
+                if by_path.contains_key(init.as_str())
+                    || by_path.contains_key(format!("{init}i").as_str())
+                {
                     package_start = depth - 1;
                 } else {
                     break;
@@ -80,12 +85,14 @@ impl<'a> Index<'a> {
                 .packages
                 .insert(container.container_id.as_str(), packages);
             if !primary.is_empty() {
-                index.modules.entry(primary.join(".")).or_insert(container);
+                module_names.push((primary.join("."), container));
             }
             if !repo_parts.is_empty() {
-                additional_names.push((repo_parts.join("."), container));
-                if repo_parts.first().is_some_and(|part| part == "src") && repo_parts.len() > 1 {
-                    additional_names.push((repo_parts[1..].join("."), container));
+                module_names.push((repo_parts.join("."), container));
+                if let Some(src) = repo_parts.iter().rposition(|part| part == "src")
+                    && src + 1 < repo_parts.len()
+                {
+                    module_names.push((repo_parts[src + 1..].join("."), container));
                 }
             }
             for symbol in project::members(snapshot, container) {
@@ -99,8 +106,26 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        for (name, container) in additional_names {
-            index.modules.entry(name).or_insert(container);
+        let mut ambiguous = BTreeSet::new();
+        for (name, container) in module_names {
+            if ambiguous.contains(&name) {
+                continue;
+            }
+            if let Some(existing) = index.modules.get(&name) {
+                let stem = |container: &Container| {
+                    container
+                        .path_meta
+                        .rsplit_once('.')
+                        .map(|(stem, _)| stem.to_owned())
+                };
+                // A source module and its adjacent stub are two views of the same module.
+                if stem(existing) != stem(container) {
+                    index.modules.remove(&name);
+                    ambiguous.insert(name);
+                }
+            } else {
+                index.modules.insert(name, container);
+            }
         }
         for container in by_path.values() {
             let scope = index.module_scope(container, &by_path);
@@ -119,7 +144,10 @@ impl<'a> Index<'a> {
         let parts: Vec<_> = container.path_meta.split('/').collect();
         for depth in 1..parts.len() {
             let init = format!("{}/__init__.py", parts[..depth].join("/"));
-            if let Some(package) = by_path.get(init.as_str()) {
+            if let Some(package) = by_path
+                .get(init.as_str())
+                .or_else(|| by_path.get(format!("{init}i").as_str()))
+            {
                 scope.dependency(id, package, true);
             }
         }

@@ -107,7 +107,10 @@ fn stage_batch_over_stdio_is_atomic_and_tx_warn_threshold_flag_is_advisory_only(
     let tools = c.call("tools/list", &json!({}));
     assert!(tools.to_string().contains("\"stage_batch\""), "{tools}");
 
-    let (alpha, beta) = ("sym_md_guide_md__alpha", "sym_md_guide_md__beta");
+    let hash = sace_model::sha256_hex(b"guide.md");
+    let alpha = format!("sym_md_{hash}__alpha");
+    let beta = format!("sym_md_{hash}__beta");
+    let (alpha, beta) = (alpha.as_str(), beta.as_str());
     let alpha_edit = c.body(alpha).replace("Text alpha.", "Text alpha, batched.");
     let beta_edit = c.body(beta).replace("Text beta.", "Text beta, batched.");
 
@@ -119,7 +122,7 @@ fn stage_batch_over_stdio_is_atomic_and_tx_warn_threshold_flag_is_advisory_only(
         "stage_batch",
         &json!({ "tx_id": tx, "ops": [
             { "op": "write_symbol", "symbol_id": alpha, "body": alpha_edit },
-            { "op": "write_symbol", "symbol_id": "sym_md_guide_md__missing", "body": "## Missing\n" },
+            { "op": "write_symbol", "symbol_id": format!("sym_md_{hash}__missing"), "body": "## Missing\n" },
         ] }),
     );
     assert_eq!(r["ok"], json!(false), "{r}");

@@ -123,9 +123,16 @@ impl FileSystem for GraphFiles {
 
 pub(super) fn module_resolver(
     files: GraphFiles,
+    configured_project: Option<PathBuf>,
 ) -> (ResolverGeneric<GraphFiles>, ResolverGeneric<GraphFiles>) {
+    let discovery = configured_project.map_or(TsconfigDiscovery::Auto, |config_file| {
+        TsconfigDiscovery::Manual(oxc_resolver::TsconfigOptions {
+            config_file,
+            references: oxc_resolver::TsconfigReferences::Auto,
+        })
+    });
     let type_options = ResolveOptions {
-        tsconfig: Some(TsconfigDiscovery::Auto),
+        tsconfig: Some(discovery),
         extensions: [
             ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".json",
         ]

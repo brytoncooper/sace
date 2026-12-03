@@ -252,4 +252,23 @@ theorem partial_link_equals_full_import {File Entry Refs : Type}
   | false => simpa [h] using hStable file h
   | true => simp [hView]
 
+/-- A partial import takes ownership of a container ID when it supplies a replacement.
+    Otherwise only a Git deletion can remove the current owner. -/
+def rewriteOwner {File : Type} (old incoming : Option File) (deleted : File → Bool) : Option File :=
+  match incoming with
+  | some file => some file
+  | none => old.filter (fun file => !deleted file)
+
+/-- A retained Git path keeps ownership through a sync. The collision guard supplies
+    `compatible` for every accepted replacement, even if two paths share a hash. -/
+theorem sync_preserves_retained_owner {File : Type} (file : File) (incoming : Option File)
+    (deleted : File → Bool) (retained : deleted file = false)
+    (compatible : ∀ replacement, incoming = some replacement → replacement = file) :
+    rewriteOwner (some file) incoming deleted = some file := by
+  cases h : incoming with
+  | none => simp [rewriteOwner, retained]
+  | some replacement =>
+      have same := compatible replacement h
+      simp [rewriteOwner, same]
+
 end SACE.Sync

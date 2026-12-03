@@ -150,23 +150,27 @@ fn fixture_import_ids_kinds_contracts_and_fallbacks() {
             .get(id)
             .unwrap_or_else(|| panic!("no {id}: {:?}", snap.symbols.keys()))
     };
-    let scripts = sym("sym_cfg_package_json__scripts");
+    let id = |path: &str, tail: &str| {
+        let hash = sace_model::sha256_hex(path.as_bytes());
+        format!("sym_cfg_{hash}__{tail}")
+    };
+    let scripts = sym(&id("package.json", "scripts"));
     assert_eq!(
         (scripts.kind.as_str(), scripts.namespace.as_str()),
         ("key", "config")
     );
     assert_eq!(scripts.contract.surface, "json scripts: object");
     assert_eq!(
-        sym("sym_cfg_package_json__private").contract.surface,
+        sym(&id("package.json", "private")).contract.surface,
         "json private: bool"
     );
-    let deps = sym("sym_cfg_cargo_toml__dependencies");
+    let deps = sym(&id("Cargo.toml", "dependencies"));
     assert_eq!(deps.display_name, "[dependencies]");
     assert_eq!(deps.body, "[dependencies]\nserde = \"1\"\n\n");
     assert_eq!(deps.contract.surface, "toml dependencies: table");
-    assert_eq!(sym("sym_cfg_cargo_toml__package").doc, "Demo crate");
-    assert_eq!(sym("sym_cfg_tsconfig_json__compileroptions").doc, "strict");
-    assert_eq!(sym("sym_cfg_broken_json__document").kind, "document");
+    assert_eq!(sym(&id("Cargo.toml", "package")).doc, "Demo crate");
+    assert_eq!(sym(&id("tsconfig.json", "compileroptions")).doc, "strict");
+    assert_eq!(sym(&id("broken.json", "document")).kind, "document");
     let empty = snap
         .containers
         .values()
@@ -181,7 +185,7 @@ fn fixture_import_ids_kinds_contracts_and_fallbacks() {
         )
         .unwrap_err();
     assert_eq!(err.len(), 1, "{err:?}");
-    assert_eq!(err[0].symbol_id, "sym_cfg_broken_json__document");
+    assert_eq!(err[0].symbol_id, id("broken.json", "document"));
     assert!(err[0].message.contains("`broken.json` line 1"), "{err:?}");
     let _ = fs::remove_dir_all(dir);
 }

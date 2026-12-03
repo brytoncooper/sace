@@ -3809,20 +3809,27 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
     }
 
     // Zero restart: the SAME MCP session sees symbol-level SQL at once.
-    let found = mcp.ok("search_symbols", json!({ "query": "users" })).await;
-    let users = "sym_sql_db_schema_sql__table_users";
-    assert!(found.to_string().contains(users), "{found}");
-    let callers = mcp.ok("callers", json!({ "symbol_id": users })).await;
-    assert!(
-        callers
-            .to_string()
-            .contains("sym_sql_db_schema_sql__table_orders"),
-        "callers(users) = {callers}"
-    );
     let outline = symbol_ids(&mcp, "db/schema.sql").await;
     assert!(
         outline.contains_key("users") && outline.contains_key("orders"),
         "{outline:?}"
+    );
+    let users = outline["users"].as_str();
+    let orders = outline["orders"].as_str();
+    assert!(
+        users.starts_with("sym_sql_") && users.ends_with("__table_users"),
+        "unexpected SQL symbol id: {users}"
+    );
+    assert!(
+        orders.starts_with("sym_sql_") && orders.ends_with("__table_orders"),
+        "unexpected SQL symbol id: {orders}"
+    );
+    let found = mcp.ok("search_symbols", json!({ "query": "users" })).await;
+    assert!(found.to_string().contains(users), "{found}");
+    let callers = mcp.ok("callers", json!({ "symbol_id": users })).await;
+    assert!(
+        callers.to_string().contains(orders),
+        "callers(users) = {callers}"
     );
 
     // The unrelated tx commits; the tx on the promoted container hits a standard conflict.
@@ -3856,12 +3863,7 @@ async fn live_adapter_promotion_over_https_rbac_rollback_zero_restart_and_persis
     let found = mcp2
         .ok("search_symbols", json!({ "query": "orders" }))
         .await;
-    assert!(
-        found
-            .to_string()
-            .contains("sym_sql_db_schema_sql__table_orders"),
-        "{found}"
-    );
+    assert!(found.to_string().contains(orders), "{found}");
     assert_eq!(
         rebooted.state.registry.get_entry("shop").unwrap().adapters[1],
         ("sql".to_string(), vec!["builtin".to_string()])

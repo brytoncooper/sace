@@ -129,9 +129,7 @@ impl Drop for PrWorkspace {
 
 /// Run a Git command against a remote without exposing credentials in error output.
 fn remote_git(dir: &Path, args: &[&str], operation: &str) -> Result<String, GitBridgeError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = super::git_command(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -560,7 +558,7 @@ fn write_pr_stack(
     Ok((slices, receipts))
 }
 
-/// Keep a cloned checkout isolated even when the upstream tree contains symlinks.
+/// Keep the cloned checkout isolated from symlinks in upstream trees.
 fn check_pr_paths(
     work: &Path,
     base: &Snapshot,
@@ -571,33 +569,7 @@ fn check_pr_paths(
             .into_iter()
             .flatten()
         {
-            let mut current = work.to_path_buf();
-            for component in Path::new(&container.path_meta).components() {
-                let std::path::Component::Normal(part) = component else {
-                    return Err(GitBridgeError::Invalid(format!(
-                        "invalid export path: {}",
-                        container.path_meta
-                    )));
-                };
-                if part.eq_ignore_ascii_case(".git") {
-                    return Err(GitBridgeError::Invalid(format!(
-                        "Git metadata cannot be exported: {}",
-                        container.path_meta
-                    )));
-                }
-                current.push(part);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => {
-                        return Err(GitBridgeError::Invalid(format!(
-                            "export path contains a symlink: {}",
-                            container.path_meta
-                        )));
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            super::checked_export_path(work, &container.path_meta)?;
         }
     }
     Ok(())

@@ -489,3 +489,89 @@ fn projection_is_byte_exact_with_or_without_final_newline() {
         assert_eq!(projected.files["record.py"], source);
     }
 }
+
+#[test]
+fn python_stubs_import_and_resolve_in_full_and_partial_imports() {
+    let directory = tempfile::tempdir().expect("temporary repository");
+    let root = directory.path();
+    std::fs::write(root.join("api.pyi"), "def ping() -> int: ...\n").expect("stub");
+    std::fs::write(
+        root.join("main.py"),
+        "from api import ping\n\ndef call():\n    return ping()\n",
+    )
+    .expect("consumer");
+    let root = root.to_str().expect("UTF-8 path");
+    let adapter = PyAdapter::new();
+    let full = adapter.import_repo(root).expect("full import");
+    let stub = symbol(&full, "api.pyi", "ping");
+    let call = symbol(&full, "main.py", "call");
+    assert!(call.refs.iter().any(|edge| edge.to == stub.symbol_id));
+
+    let partial = adapter
+        .import_files(root, &["api.pyi".into()])
+        .expect("partial import");
+    assert_eq!(
+        symbol(&partial, "api.pyi", "ping").symbol_id,
+        stub.symbol_id
+    );
+}
+
+#[test]
+fn ambiguous_bare_modules_do_not_link_to_an_arbitrary_file() {
+    let snapshot = fixture(&[
+        ("a/utils.py", "def work(): return 1\n"),
+        ("b/utils.py", "def work(): return 2\n"),
+        (
+            "packages/example/src/namespace/values.py",
+            "def value(): return 3\n",
+        ),
+        (
+            "main.py",
+            "from utils import work\nfrom a.utils import work as qualified\nfrom namespace.values import value\n\ndef bare(): return work()\ndef known(): return qualified() + value()\n",
+        ),
+    ]);
+    let a = symbol(&snapshot, "a/utils.py", "work");
+    let b = symbol(&snapshot, "b/utils.py", "work");
+    let bare = symbol(&snapshot, "main.py", "bare");
+    assert!(
+        bare.refs
+            .iter()
+            .all(|edge| edge.to != a.symbol_id && edge.to != b.symbol_id),
+        "{:?}",
+        bare.refs
+    );
+    let known = symbol(&snapshot, "main.py", "known");
+    assert!(known.refs.iter().any(|edge| edge.to == a.symbol_id));
+    let value = symbol(
+        &snapshot,
+        "packages/example/src/namespace/values.py",
+        "value",
+    );
+    assert!(known.refs.iter().any(|edge| edge.to == value.symbol_id));
+}
+
+#[test]
+fn empty_git_file_list_does_not_fall_back_to_a_walk() {
+    let directory = tempfile::tempdir().expect("temporary repository");
+    let git_root = directory.path();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(git_root)
+            .status()
+            .expect("Git init")
+            .success()
+    );
+    let root = git_root.join("ignored");
+    std::fs::create_dir(&root).expect("registered subdirectory");
+    std::fs::write(git_root.join(".gitignore"), "ignored/\n").expect("ignore rule");
+    std::fs::write(root.join("private.py"), "VALUE = 1\n").expect("ignored file");
+    let adapter = PyAdapter::new();
+    let root = root.to_str().expect("UTF-8 path");
+    let snapshot = adapter.import_repo(root).expect("Git import");
+    assert!(snapshot.containers.is_empty());
+    let partial = adapter
+        .import_files(root, &["private.py".into()])
+        .expect("partial Git import");
+    assert!(partial.containers.is_empty());
+}

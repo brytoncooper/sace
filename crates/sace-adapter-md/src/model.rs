@@ -93,7 +93,8 @@ pub(crate) struct DiskDoc {
 
 impl DiskDoc {
     fn load(rel: &str, text: &str) -> Self {
-        let (_, syms) = crate::MarkdownAdapter::build_file(rel, text, &slug::id_slug(rel));
+        let hash = sace_model::sha256_hex(rel.as_bytes());
+        let (_, syms) = crate::MarkdownAdapter::build_file(rel, text, &hash);
         let refs: Vec<&SymbolVersion> = syms.iter().collect();
         Self {
             anchors: Anchors::build(&refs),

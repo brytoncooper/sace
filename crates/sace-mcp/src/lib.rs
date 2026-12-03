@@ -3445,3 +3445,18 @@ pub fn instructions_for_profile(profile: ToolProfile) -> &'static str {
         ToolProfile::Core | ToolProfile::Graph | ToolProfile::Full => SACE_MCP_AGENT_INSTRUCTIONS,
     }
 }
+
+/// Use Git's visible path list for built-in routes when the source is a worktree.
+pub fn git_import_candidates(root: &str) -> Result<Option<Vec<String>>, String> {
+    sace_git::worktree_file_list(Path::new(root)).map_err(|error| error.to_string())
+}
+
+/// Let the fallback select paths before reading any bodies, also in plain directories.
+pub fn text_import_candidates(root: &str) -> Result<Option<Vec<String>>, String> {
+    if let Some(paths) = git_import_candidates(root)? {
+        return Ok(Some(paths));
+    }
+    sace_adapter_text::TextAdapter::from_spec("**")?
+        .discover(Path::new(root))
+        .map(Some)
+}

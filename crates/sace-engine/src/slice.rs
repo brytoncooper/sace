@@ -527,23 +527,41 @@ pub fn splice_container_text(
     base_header: &[String],
     target_header: &[String],
 ) -> Option<String> {
-    if base_text.contains("\r\n") {
+    if base_text.contains('\r')
+        || base_members
+            .iter()
+            .chain(target_members)
+            .any(|member| member.body.contains("\r\n"))
+    {
         let normalized = base_text.replace("\r\n", "\n");
-        // A mixed file has no single line ending to restore without altering untouched bytes.
-        if normalized.matches('\n').count() != base_text.matches("\r\n").count() {
+        let crlf = normalized.len() != base_text.len();
+        // Mixed line endings cannot be restored without altering untouched bytes.
+        if normalized.contains('\r')
+            || crlf && normalized.matches('\n').count() != base_text.matches("\r\n").count()
+        {
             return None;
         }
-        return splice_container_text(
+        let normalize = |members: &[MemberText]| -> Vec<MemberText> {
+            members
+                .iter()
+                .map(|member| MemberText {
+                    symbol_id: member.symbol_id.clone(),
+                    body: member.body.replace("\r\n", "\n"),
+                })
+                .collect()
+        };
+        let text = splice_container_text(
             &normalized,
-            base_members,
-            target_members,
+            &normalize(base_members),
+            &normalize(target_members),
             base_header,
             target_header,
-        )
-        .map(|text| text.replace('\n', "\r\n"));
-    }
-    if base_text.contains('\r') {
-        return None;
+        )?;
+        return Some(if crlf {
+            text.replace('\n', "\r\n")
+        } else {
+            text
+        });
     }
 
     // 1. Locate every base member as ordered, disjoint, unique spans.
@@ -1780,6 +1798,25 @@ mod tests {
         let doc_pos = out.find("//! Module doc.").unwrap();
         let use_pos = out.find("use std::path::Path;").unwrap();
         assert!(doc_pos < use_pos, "use landed before inner doc:\n{out}");
+    }
+
+    #[test]
+    fn splice_matches_crlf_members_in_both_checkout_styles() {
+        let before = "fn f() {\r\n    one();\r\n}";
+        let after = before.replace("one()", "two()");
+        let base = [m("f", before)];
+        let target = [m("f", &after)];
+        let text = format!("// retain this comment\r\n\r\n{before}\r\n");
+        let expected = text.replace("one()", "two()");
+
+        assert_eq!(
+            splice_container_text(&text, &base, &target, &[], &[]),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            splice_container_text(&text.replace("\r\n", "\n"), &base, &target, &[], &[]),
+            Some(expected.replace("\r\n", "\n"))
+        );
     }
 
     #[test]

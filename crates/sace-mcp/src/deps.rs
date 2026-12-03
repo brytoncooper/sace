@@ -1215,7 +1215,7 @@ fn commit_updates(
             )
         })?;
         adapter
-            .link_partial_import(head_snap, &mut partial)
+            .link_partial_import_at(head_snap, &mut partial, Some(plan.workspace))
             .map_err(|e| {
                 DepsError::new(
                     DepsErrorCode::Import,

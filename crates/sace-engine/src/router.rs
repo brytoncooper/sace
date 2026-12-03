@@ -109,6 +109,7 @@ const DEFAULT_EXTENSIONS: &[(&str, &str)] = &[
 struct Routed {
     adapter: Arc<dyn LanguageAdapter>,
     mode: SoundnessMode,
+    discover_import_paths: Option<DiscoverImportPaths>,
 }
 
 /// See the module docs.
@@ -206,8 +207,14 @@ impl RouterAdapter {
         adapter: Arc<dyn LanguageAdapter>,
         mode: SoundnessMode,
     ) {
-        self.routes
-            .insert(language.into(), Routed { adapter, mode });
+        self.routes.insert(
+            language.into(),
+            Routed {
+                adapter,
+                mode,
+                discover_import_paths: None,
+            },
+        );
     }
 
     /// Builder form of [`Self::register`].
@@ -507,6 +514,13 @@ impl RouterAdapter {
         cross_lang::link_all_contract_edges(&mut merged);
         merged.compute_id();
         Ok(merged)
+    }
+
+    /// Select files before calling a route that supports partial import.
+    pub fn set_import_path_discovery(&mut self, language: &str, discover: DiscoverImportPaths) {
+        if let Some(route) = self.routes.get_mut(language) {
+            route.discover_import_paths = Some(discover);
+        }
     }
 }
 
@@ -848,15 +862,34 @@ impl LanguageAdapter for RouterAdapter {
     /// files no specific route imported or owns (see [`Self::register_fallback`]).
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let fallback = self.fallback.as_deref();
+        let discovery = self
+            .routes
+            .iter()
+            .filter(|(lang, _)| Some(lang.as_str()) != fallback)
+            .find_map(|(_, route)| route.discover_import_paths);
+        let candidates = discovery
+            .map(|discover| discover(repo_root))
+            .transpose()?
+            .flatten();
         let mut parts = Vec::new();
         for (lang, r) in &self.routes {
             if Some(lang.as_str()) == fallback {
                 continue;
             }
-            let part = r
-                .adapter
-                .import_repo(repo_root)
-                .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
+            let imported = if let Some(paths) = candidates
+                .as_deref()
+                .filter(|_| r.discover_import_paths.is_some())
+            {
+                let selected: Vec<_> = paths
+                    .iter()
+                    .filter(|path| self.language_of_path(path) == Some(lang.as_str()))
+                    .cloned()
+                    .collect();
+                r.adapter.import_files(repo_root, &selected)
+            } else {
+                r.adapter.import_repo(repo_root)
+            };
+            let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
             parts.push((lang.clone(), self.scoped_part(lang, part)));
         }
         if let Some((lang, r)) = fallback.and_then(|f| self.routes.get_key_value(f)) {
@@ -864,10 +897,29 @@ impl LanguageAdapter for RouterAdapter {
                 .iter()
                 .flat_map(|(_, p)| p.containers.values().map(|c| c.path_meta.clone()))
                 .collect();
-            let part = r
-                .adapter
-                .import_repo(repo_root)
-                .map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
+            let fallback_paths;
+            let candidates = if let Some(paths) = candidates.as_deref() {
+                Some(paths)
+            } else if let Some(discover) = r.discover_import_paths {
+                fallback_paths = discover(repo_root)?;
+                fallback_paths.as_deref()
+            } else {
+                None
+            };
+            let imported = if let Some(paths) = candidates {
+                let selected: Vec<_> = paths
+                    .iter()
+                    .filter(|path| {
+                        !claimed.contains(path.as_str())
+                            && self.language_of_path(path) == Some(lang.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                r.adapter.import_files(repo_root, &selected)
+            } else {
+                r.adapter.import_repo(repo_root)
+            };
+            let part = imported.map_err(|e| format!("`{lang}` import_repo failed: {e}"))?;
             parts.push((
                 lang.clone(),
                 self.scoped_part(lang, self.fallback_part(part, &claimed)),
@@ -1082,6 +1134,9 @@ fn validation_view<'a>(
     );
     std::borrow::Cow::Owned(view)
 }
+
+/// Files visible to a full repository import. `None` delegates to the adapter's own discovery.
+pub type DiscoverImportPaths = fn(&str) -> Result<Option<Vec<String>>, String>;
 
 #[cfg(test)]
 mod tests {

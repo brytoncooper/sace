@@ -149,9 +149,11 @@ fn css_symbols_kinds_ids_and_duplicates() {
         .iter()
         .map(|s| s.symbol_id.as_str())
         .collect();
-    assert!(ids.contains(&"sym_css_styles_a_css__rule_btn"));
-    assert!(ids.contains(&"sym_css_styles_a_css__rule_btn_2"), "{ids:?}");
-    assert!(ids.contains(&"sym_css_styles_a_css__keyframes_keyframes_spin"));
+    let path_hash = sace_model::sha256_hex(b"styles/a.css");
+    for tail in ["rule_btn", "rule_btn_2", "keyframes_keyframes_spin"] {
+        let expected = format!("sym_css_{path_hash}__{tail}");
+        assert!(ids.contains(&expected.as_str()), "{ids:?}");
+    }
     assert_eq!(
         ids.iter().collect::<BTreeSet<_>>().len(),
         ids.len(),
@@ -172,7 +174,7 @@ fn css_symbols_kinds_ids_and_duplicates() {
             .ends_with("} /* trailing */\n")
     );
     let ctr = &snap.containers[&cid_of(&snap, "styles/a.css")];
-    assert_eq!(ctr.container_id, "ctr_css_styles_a_css");
+    assert_eq!(ctr.container_id, format!("ctr_css_{path_hash}"));
     assert!(ctr.ordering_sensitive);
 }
 
@@ -878,4 +880,29 @@ fn derived_writes_relink_dependents_of_a_renamed_keyframes() {
     );
     let seeds = CssAdapter.analysis_seed_patterns(&user);
     assert!(seeds.contains(&"spin".to_string()), "{seeds:?}");
+}
+
+#[test]
+fn container_ids_do_not_depend_on_import_batch() {
+    let shared_prefix = "x".repeat(110);
+    let deep_a = format!("{shared_prefix}/a.css");
+    let deep_b = format!("{shared_prefix}/b.css");
+    let paths = ["a/b.css", "a_b.css", "A_B.css", &deep_a, &deep_b];
+    let files = paths.map(|path| (path, ".rule {}\n"));
+
+    let full = import(&files);
+    assert_eq!(full.containers.len(), files.len());
+    for file in files {
+        let partial = import(&[file]);
+        assert_eq!(
+            cid_of(&full, file.0),
+            cid_of(&partial, file.0),
+            "{}",
+            file.0
+        );
+        assert_eq!(
+            syms(&full, file.0)[0].symbol_id,
+            syms(&partial, file.0)[0].symbol_id
+        );
+    }
 }

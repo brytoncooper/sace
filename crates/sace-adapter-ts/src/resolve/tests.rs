@@ -78,7 +78,7 @@ impl Fixture {
 
     fn link(&mut self) -> Result<(), String> {
         let projected = &self.projected;
-        link_snapshot(&mut self.snapshot, None, &|_, id| {
+        link_snapshot(&mut self.snapshot, None, None, &|_, id| {
             projected
                 .get(id)
                 .cloned()
@@ -141,6 +141,7 @@ fn resolves_relative_calls_named_and_star_barrels_with_shadowing() -> Result<(),
     let edges = symbol_edges(
         &fixture.snapshot,
         &fixture.snapshot.symbols["caller"],
+        None,
         None,
         &|_, id| {
             fixture
@@ -318,7 +319,7 @@ fn native_projection_and_symbol_edits_use_the_same_edges() -> Result<(), String>
             .map(|container| (container.container_id.clone(), container))
             .collect(),
     );
-    link_snapshot(&mut snapshot, None, &crate::project::project)?;
+    link_snapshot(&mut snapshot, None, None, &crate::project::project)?;
     let caller = snapshot
         .symbols
         .values_mut()

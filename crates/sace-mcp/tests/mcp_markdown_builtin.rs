@@ -127,12 +127,15 @@ fn sace_mcp_markdown_builtin_end_to_end() {
         &json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "md", "version": "0" } }),
     );
 
-    let (usage, old, c_a, fm) = (
-        "sym_md_a_md__usage",
-        "sym_md_b_md__old_heading",
-        "sym_md_c_md__a",
-        "sym_md_cursor_rules_docs_mdc__frontmatter",
-    );
+    let id = |path: &str, section: &str| {
+        let hash = sace_model::sha256_hex(path.as_bytes());
+        format!("sym_md_{hash}__{section}")
+    };
+    let usage = id("a.md", "usage");
+    let old = id("b.md", "old_heading");
+    let c_a = id("c.md", "a");
+    let fm = id(".cursor/rules/docs.mdc", "frontmatter");
+    let (usage, old, c_a, fm) = (usage.as_str(), old.as_str(), c_a.as_str(), fm.as_str());
     // Sections are searchable by title, and `.mdc` rules by description.
     let hits = c.tool("search_symbols", &json!({ "query": "Old Heading" }));
     assert!(hits.to_string().contains(old), "{hits}");
@@ -178,7 +181,7 @@ fn sace_mcp_markdown_builtin_end_to_end() {
     let r = c.edit(&[(usage, "See ", "See [gone](./gone.md) and ")]);
     assert_eq!(r["ok"], json!(false), "{r}");
     assert!(r.to_string().contains("newly broken link"), "{r}");
-    let r = c.edit(&[("sym_md_a_md__notes", "Legacy", "Old legacy")]);
+    let r = c.edit(&[(&id("a.md", "notes"), "Legacy", "Old legacy")]);
     assert_eq!(r["ok"], json!(true), "{r}");
 
     // Cursor rule frontmatter types are enforced.
@@ -435,4 +438,131 @@ fn hcl_builtin_imports_projects_and_renames_via_sace_mcp() {
 
     drop(c);
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn builtin_partial_imports_skip_build_directories_and_symlinks() {
+    use sace_engine::LanguageAdapter;
+
+    let base = std::env::temp_dir().join(format!("sace-partial-path-{}", std::process::id()));
+    let root = base.join("repo");
+    let outside = base.join("outside");
+    fs::create_dir_all(root.join("build")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+    let adapters: [(&dyn LanguageAdapter, &str, &str); 6] = [
+        (&sace_adapter_config::ConfigAdapter::new(), "x.json", "{}\n"),
+        (&sace_adapter_css::CssAdapter::new(), "x.css", ".rule {}\n"),
+        (
+            &sace_adapter_html::HtmlAdapter::new(),
+            "x.html",
+            "<p>hi</p>\n",
+        ),
+        (
+            &sace_adapter_md::MarkdownAdapter::new(),
+            "x.md",
+            "# Heading\n",
+        ),
+        (&sace_adapter_sql::SqlAdapter::new(), "x.sql", "SELECT 1;\n"),
+        (
+            &sace_adapter_hcl::HclAdapter::new(),
+            "x.tf",
+            "locals { x = 1 }\n",
+        ),
+    ];
+    for (adapter, name, text) in adapters {
+        fs::write(root.join(name), text).unwrap();
+        fs::write(root.join("build").join(name), text).unwrap();
+        fs::write(outside.join(name), text).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join(name), root.join(format!("link-{name}"))).unwrap();
+        let paths = [
+            name.to_owned(),
+            format!("build/{name}"),
+            format!("alias/{name}"),
+            format!("link-{name}"),
+            format!("../outside/{name}"),
+        ];
+        let partial = adapter
+            .import_files(root.to_str().unwrap(), &paths)
+            .unwrap();
+        let imported: Vec<_> = partial
+            .containers
+            .values()
+            .map(|container| container.path_meta.as_str())
+            .collect();
+        assert_eq!(imported, [name], "{}", adapter.language());
+    }
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn git_discovery_routes_only_visible_and_admitted_paths() {
+    use sace_engine::{LanguageAdapter, RouterAdapter};
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("sace-routed-git-{}", std::process::id()));
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (path, body) in [
+        ("pkg/.gitignore", "*.css\n!keep.css\n*.md\n!keep.md\n"),
+        ("pkg/keep.md", "# Included docs\n"),
+        ("pkg/hide.md", "# Ignored docs\n"),
+        ("pkg/keep.css", ".keep {}\n"),
+        ("pkg/hide.css", ".hide {}\n"),
+        ("pkg/hide.json", "{}\n"),
+        ("pkg/no-route.txt", "excluded\n"),
+        ("pkg/notes.txt", "imported by fallback\n"),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+    }
+    fs::write(root.join(".git/info/exclude"), "hide.json\n").unwrap();
+
+    let mut router = RouterAdapter::new()
+        .with("css", Box::new(sace_adapter_css::CssAdapter::new()))
+        .with(
+            "config",
+            Box::new(sace_adapter_config::ConfigAdapter::new()),
+        )
+        .with_fallback(
+            "text",
+            Box::new(sace_adapter_text::TextAdapter::from_spec("**").unwrap()),
+        );
+    router.set_path_filter(Arc::new(|_, path| path != "pkg/no-route.txt"));
+    for language in ["config", "css"] {
+        router.set_import_path_discovery(language, sace_mcp::git_import_candidates);
+    }
+    router.set_import_path_discovery("text", sace_mcp::text_import_candidates);
+
+    router.reserve_language("markdown");
+    let overlay = sace_adapter_md::MarkdownOverlay::new(
+        Box::new(router),
+        sace_adapter_md::MarkdownAdapter::new(),
+    );
+    let snapshot = overlay.import_repo(root.to_str().unwrap()).unwrap();
+    let paths: std::collections::BTreeSet<_> = snapshot
+        .containers
+        .values()
+        .map(|container| (container.path_meta.as_str(), container.language.as_str()))
+        .collect();
+    assert!(paths.contains(&("pkg/keep.css", "css")));
+    assert!(paths.contains(&("pkg/notes.txt", "text")));
+    assert!(paths.contains(&("pkg/keep.md", "markdown")));
+    for excluded in [
+        "pkg/hide.css",
+        "pkg/hide.json",
+        "pkg/hide.md",
+        "pkg/no-route.txt",
+    ] {
+        assert!(paths.iter().all(|(path, _)| *path != excluded), "{paths:?}");
+    }
+    fs::remove_dir_all(root).unwrap();
 }

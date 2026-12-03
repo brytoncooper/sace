@@ -11,13 +11,23 @@ use std::process::Command;
 
 const METHOD_SLOT: &str = "/*__sace_ts_method:";
 
-const SKIP_DIRS: [&str; 6] = [
+const SKIP_DIRS: &[&str] = &[
     ".git",
     ".next",
+    ".nx",
+    ".svelte-kit",
+    ".terraform",
+    "_build",
+    "_site",
+    "build",
+    "cdk.out",
     "coverage",
     "dist",
     "node_modules",
+    "out",
+    "site",
     "target",
+    "vendor",
 ];
 
 #[derive(Debug)]
@@ -472,7 +482,12 @@ fn discover(root: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-pub(crate) fn import(root: &Path, paths: Option<&[String]>) -> Result<Snapshot, String> {
+pub(crate) fn import(
+    root: &Path,
+    paths: Option<&[String]>,
+    configured_project: Option<&Path>,
+) -> Result<Snapshot, String> {
+    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     let mut snapshot = Snapshot::default();
     let root = root
         .canonicalize()
@@ -485,15 +500,32 @@ pub(crate) fn import(root: &Path, paths: Option<&[String]>) -> Result<Snapshot, 
         let Some(source_type) = source_type(&relative) else {
             continue;
         };
-        let path = root.join(&relative);
-        let Ok(real_path) = path.canonicalize() else {
-            continue;
-        };
-        if !real_path.starts_with(&root) || !real_path.is_file() {
+        let relative_path = Path::new(&relative);
+        if relative_path
+            .ancestors()
+            .skip(1)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .any(|parent| {
+                !std::fs::symlink_metadata(root.join(parent)).is_ok_and(|meta| meta.is_dir())
+            })
+        {
             continue;
         }
-        let bytes = std::fs::read(&real_path)
-            .map_err(|error| format!("cannot read {}: {error}", real_path.display()))?;
+        let path = root.join(relative_path);
+        if !std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES)
+        {
+            continue;
+        }
+        let file = std::fs::File::open(&path)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        let mut limited = std::io::Read::take(file, MAX_FILE_BYTES + 1);
+        let len = std::io::Read::read_to_end(&mut limited, &mut bytes)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if u64::try_from(len).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            continue;
+        }
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
@@ -507,7 +539,7 @@ pub(crate) fn import(root: &Path, paths: Option<&[String]>) -> Result<Snapshot, 
                 .map(|symbol| (symbol.symbol_id.clone(), symbol)),
         );
     }
-    crate::resolve::link_snapshot(&mut snapshot, Some(&root), &project)?;
+    crate::resolve::link_snapshot(&mut snapshot, Some(&root), configured_project, &project)?;
     snapshot.compute_id();
     Ok(snapshot)
 }

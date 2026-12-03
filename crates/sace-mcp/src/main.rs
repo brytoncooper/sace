@@ -112,6 +112,7 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
                 .unwrap_or_else(|| Err("not a built-in text route".into()))
                 .map_err(|e| format!("--adapter {}={}: {e}", spec.language, spec.program))?;
             router.register_fallback(spec.language.clone(), Box::new(text));
+            router.set_import_path_discovery(&spec.language, sace_mcp::text_import_candidates);
             continue;
         }
         if spec.program.starts_with("builtin:") {
@@ -137,6 +138,7 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
             )
         })?;
         router.register(spec.language.clone(), child);
+        router.set_import_path_discovery(&spec.language, sace_mcp::git_import_candidates);
     }
     if markdown {
         router.reserve_language("markdown");

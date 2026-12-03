@@ -59,6 +59,7 @@ impl<'a> Index<'a> {
     fn new(
         snapshot: &'a Snapshot,
         repo_root: Option<&Path>,
+        configured_project: Option<&Path>,
         project: &'a Projection<'a>,
     ) -> Result<Self, String> {
         let root = std::path::absolute(repo_root.unwrap_or_else(|| Path::new(".")))
@@ -91,7 +92,8 @@ impl<'a> Index<'a> {
             }
         }
         let files = GraphFiles::new(repo_root.map(|_| root.clone()), known_files, configs);
-        let (value_resolver, type_resolver) = module_resolver(files);
+        let configured_project = configured_project.map(|path| root.join(path));
+        let (value_resolver, type_resolver) = module_resolver(files, configured_project);
         Ok(Self {
             snapshot,
             project,
@@ -265,9 +267,10 @@ impl<'a> Index<'a> {
 pub(crate) fn link_snapshot(
     snapshot: &mut Snapshot,
     repo_root: Option<&Path>,
+    configured_project: Option<&Path>,
     project: &Projection<'_>,
 ) -> Result<(), String> {
-    let index = Index::new(snapshot, repo_root, project)?;
+    let index = Index::new(snapshot, repo_root, configured_project, project)?;
     let edges = import_edges(&index, snapshot)?;
     apply_import_edges(snapshot, edges);
     Ok(())
@@ -277,6 +280,7 @@ pub(crate) fn link_partial(
     context: &Snapshot,
     partial: &mut Snapshot,
     repo_root: Option<&Path>,
+    configured_project: Option<&Path>,
     project: &Projection<'_>,
 ) -> Result<(), String> {
     let mut view = context.clone();
@@ -294,7 +298,7 @@ pub(crate) fn link_partial(
     view.containers.extend(partial.containers.clone());
     view.symbols.extend(partial.symbols.clone());
 
-    let index = Index::new(&view, repo_root, project)?;
+    let index = Index::new(&view, repo_root, configured_project, project)?;
     let edges = import_edges(&index, partial)?;
     apply_import_edges(partial, edges);
     Ok(())
@@ -333,13 +337,14 @@ pub(crate) fn symbol_edges(
     snapshot: &Snapshot,
     symbol: &SymbolVersion,
     repo_root: Option<&Path>,
+    configured_project: Option<&Path>,
     project: &Projection<'_>,
 ) -> Result<BTreeSet<DependencyEdge>, String> {
     let container = snapshot
         .containers
         .get(&symbol.container_id)
         .ok_or_else(|| format!("TypeScript container {} is missing", symbol.container_id))?;
-    let index = Index::new(snapshot, repo_root, project)?;
+    let index = Index::new(snapshot, repo_root, configured_project, project)?;
     let path = index.root.join(&container.path_meta);
     if index
         .module(&path)?

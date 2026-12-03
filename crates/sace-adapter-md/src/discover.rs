@@ -141,6 +141,43 @@ pub fn discover(root: &Path) -> Result<Vec<String>, String> {
             root.display()
         ));
     }
+    if let Ok(listed) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        && listed.status.success()
+    {
+        let mut paths: Vec<_> = listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|path| std::str::from_utf8(path).ok())
+            .filter(|path| is_markdown_path(path))
+            .filter(|relative| {
+                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
+                    let path = root.join(path);
+                    fs::symlink_metadata(&path).is_ok_and(|meta| {
+                        if directory {
+                            meta.is_dir() && fs::symlink_metadata(path.join(".git")).is_err()
+                        } else {
+                            meta.is_file()
+                        }
+                    })
+                })
+            })
+            .map(str::to_owned)
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        return Ok(paths);
+    }
     let ignore = GitIgnore::load(root);
     let mut out = Vec::new();
     let mut stack = vec![String::new()];
@@ -163,7 +200,10 @@ pub fn discover(root: &Path) -> Result<Vec<String>, String> {
                 format!("{dir}/{name}")
             };
             if ft.is_dir() {
-                if !skipped_dir(&rel) && !ignore.ignored(&rel, true) {
+                if !skipped_dir(&rel)
+                    && !ignore.ignored(&rel, true)
+                    && fs::symlink_metadata(entry.path().join(".git")).is_err()
+                {
                     stack.push(rel);
                 }
             } else if ft.is_file() && is_markdown_path(&rel) && !ignore.ignored(&rel, false) {
