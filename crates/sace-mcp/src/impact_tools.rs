@@ -125,7 +125,7 @@ impl McpServer {
         let scopes: Vec<_> = suite
             .into_iter()
             .map(|suite| SuiteScope {
-                allow_opaque: suite.narrow.is_some() || suite.runner.is_some(),
+                allow_opaque: true,
                 cwd: suite.cwd.clone().unwrap_or_default(),
                 matches: suite.matches.clone(),
             })

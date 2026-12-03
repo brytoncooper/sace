@@ -236,14 +236,12 @@ reports them for the `sace-server` track.
 
 Two MCP controls cut test turnaround on edited symbols without changing default test runs:
 
-- **`find_impacted_tests`** (`Role::Read`): given `tx_id` or `changed_symbols`, walks the reverse
-  caller graph (`crates/sace-engine/src/impact.rs`) and returns impacted test symbols, suggested
-  filter flags (`cargo`, `pytest`, `node --test`, `phpunit`), and `fallback_to_full` whenever
-  narrowing is unsafe (macro edits, `build.rs`, manifest changes, unresolved edges, BFS cap, or
-  cross-crate `pub` edits).
-- **`run_tests(..., impacted_only: true)`**: automatically filters supported test commands
-  (`cargo test`, `pytest`, `node --test`, `phpunit`) to only the impacted tests, falling back to
-  the full command whenever `fallback_to_full` is true.
+- **`find_impacted_tests`** (`Role::Read`) walks the reverse caller graph and reports test
+  identities, suite ownership, and fallback reasons. MCP derives runner suggestions for recognized tests.
+- **`run_tests(..., impacted_only: true)`** narrows supported commands at the runner boundary,
+  using the resolved suite's working directory and match globs. The result reports whether the
+  command was narrowed or ran in full. See [Repository Configuration](REPO_CONFIG.md) for the runner
+  declarations and argument templates.
 
 For faster Rust test builds inside `run_tests`, two opt-in environment variables are supported
 (both off by default):

@@ -147,6 +147,42 @@ patterns = [".unwrap()", "todo!()"]
 - A denial identifies the rule, path, optional symbol, and a fix hint. A denied commit leaves
   the transaction open for correction. A denied operation in a staging batch rolls back the batch.
 
+## Impact-scoped test suites
+
+`run_tests(suite: "frontend", tx_id: ?, impacted_only: true)` uses the suite's working
+directory and repo-relative `match` globs. For custom discovery, set `match` to cover
+every file the suite can run. The command receives paths relative to its working directory.
+SACE recognizes Cargo, pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest,
+Nx, Bun, Jest, Deno and Playwright. When a suite has runner configuration with opaque
+discovery rules, use complete `match` globs to enable narrowing.
+
+Set `runner` when the suite uses a wrapper that transparently forwards runner flags:
+
+```toml
+[tests.frontend]
+command = ["./tools/test-wrapper"]
+cwd = "frontend"
+match = ["frontend/unit/**/*.ts"]
+runner = "vitest"
+```
+
+Supply an argument template for a runner with a custom CLI. `files = "{files}"`
+expands to one relative path argument per impacted file. The optional `names` list
+contains literal arguments and one `{names_regex}` argument, expanded to escaped test
+names separated by `|`. If some test names are unavailable, SACE selects entire files.
+The wrapper must accept those file arguments and preserve the suite's own selectors.
+
+```toml
+[tests.custom]
+command = ["./tools/custom-test"]
+match = ["qa/**/*.test"]
+runner = "custom-test"
+narrow = { files = "{files}", names = ["-t", "{names_regex}"] }
+```
+
+A requested impact run reports `impact_selection` as `narrowed` or `full_run`.
+`impact_note` gives the reason. A full run keeps the caller's original selection.
+
 ## Per-machine values: `local.toml`
 
 Each server keeps one per repo in its data dir: `<data-dir>/<repo_id>.local.toml`. It is never in
@@ -166,7 +202,7 @@ command = ["venv_django/Scripts/python.exe", "-m", "pytest", "--reuse-db"]
 remote = "upstream"
 ```
 
-It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`; a suite that exists only
+It accepts `[env]`, `[tests.<name>]` (`command`, `cwd`, `match`, `env`, `runner`, `narrow`; a suite that exists only
 locally must set `command`) and `[bridges.git]`. It refuses `[repo]` and `[[adapters]]`: they change
 the graph, and every machine must import the same snapshot. A `requires_local` value comes only
 from this file, never from the server's own environment: a suite can be staged in an uncommitted
