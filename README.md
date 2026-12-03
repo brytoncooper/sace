@@ -65,7 +65,7 @@ The live dashboard is at [localhost:8442](http://127.0.0.1:8442) with `sace up`,
 ## Documentation
 
 - [Architecture](./docs/ARCHITECTURE.md)
-- [Fast Rust benchmarks and roadmap](./docs/GOALS_AND_ROADMAP.md#historical-benchmarks) and [test and build speed](./docs/TESTING_AND_SPEED.md)
+- [Goals, benchmarks, and roadmap](./docs/GOALS_AND_ROADMAP.md) and [test and build speed](./docs/TESTING_AND_SPEED.md)
 - [Quint models and Lean 4 proofs](./docs/VERIFICATION.md)
 - [Core and experimental adapters](./docs/MAINTENANCE_SURFACE.md#ring-1-maintenance-inventory-language-adapters) and [writing an adapter](./docs/WRITING_AN_ADAPTER.md)
 - [Cross-language contracts (`@sace-contract`)](./docs/MAINTENANCE_SURFACE.md#cross-language-contracts) and [repository rules (`.sace/bridges.toml`)](./docs/MAINTENANCE_SURFACE.md#repository-boundary-rules)

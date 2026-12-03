@@ -2,7 +2,11 @@
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Report vulnerabilities privately using **GitHub Private Vulnerability Reporting** (`Security -> Advisories -> Report a vulnerability` on `brytoncooper/sace`) or email the maintainer directly at `git@brytoncooper.com`.
+## Reporting a Vulnerability
+
+Report vulnerabilities privately through [GitHub Private Vulnerability Reporting on `sace-dev/sace`](https://github.com/sace-dev/sace/security/advisories/new) (`Security -> Advisories -> Report a vulnerability` on `sace-dev/sace`).
+
+If you cannot use GitHub Private Vulnerability Reporting, email the maintainer directly at `git@brytoncooper.com` as a fallback.
 
 Include a clear description of the issue, reproduction steps or a minimal proof of concept, and which component is affected.
 
