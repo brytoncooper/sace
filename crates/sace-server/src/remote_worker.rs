@@ -479,6 +479,16 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     ) -> Result<(), String> {
         self.local.link_partial_import(context, partial)
     }
+
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&Path>,
+    ) -> Result<(), String> {
+        self.local
+            .link_partial_import_at(context, partial, repo_root)
+    }
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         self.local.import_files(repo_root, rel_paths)
     }

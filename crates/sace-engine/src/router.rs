@@ -924,6 +924,15 @@ impl LanguageAdapter for RouterAdapter {
         context: &Snapshot,
         partial: &mut Snapshot,
     ) -> Result<(), String> {
+        self.link_partial_import_at(context, partial, None)
+    }
+
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
         // Resolve contract edges of the re-imported symbols against `context + partial` (the
         // partial wins), so a consumer whose producer was not re-imported keeps its edge.
         let mut view = context.clone();
@@ -949,7 +958,7 @@ impl LanguageAdapter for RouterAdapter {
             }
             route
                 .adapter
-                .link_partial_import(&Self::language_view(&view, language), &mut part)
+                .link_partial_import_at(&Self::language_view(&view, language), &mut part, repo_root)
                 .map_err(|error| format!("`{language}` link_partial_import failed: {error}"))?;
             linked_parts.push(part);
         }

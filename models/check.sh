@@ -174,6 +174,7 @@ check_sync() {
   echo "#### Model 6: careful synchronization (overlay, slice, fail-closed, export) ($f)"
   tlc $f "real: incremental refs match full import" partial_link_real "invPartialLinksMatchFullImport" ok
   tlc $f "bug: skip child linker -> unresolved ref" partial_link_bug_skip_child "invPartialLinksMatchFullImport" violation
+  tlc $f "bug: keep deleted files -> stale resolved ref" partial_link_bug_stale_context "invPartialLinksMatchFullImport" violation
   tlc $f "real: no torn overlay/export, no stale shadow/skew, fail-closed" sync_real "invAll" ok
   tlc $f "bug: under-slice 2-hop dep  -> slice skew"         sync_bug_under_slice  "invNoUnderSliceSkew"   violation
   tlc $f "bug: stale overlay file     -> stale shadowing"    sync_bug_stale_shadow "invNoStaleShadow"      violation

@@ -222,25 +222,30 @@ theorem pinned_export_atomic_snapshot
           exact ih (exportStep pinnedSnap initDisk hd) c hTail
 
 /-- Re-imported entries shadow their old versions in the resolver's view. An absent
-    entry in the partial import can encode removal from a replaced container. -/
-def partialLinkView {File Entry : Type} (replaced : File → Bool)
+    entry at a deleted path is pruned from the old context. -/
+def partialLinkView {File Entry : Type} (replaced deleted : File → Bool)
     (context imported : File → Option Entry) : File → Option Entry :=
-  fun file => if replaced file then imported file else context file
+  fun file => if replaced file then imported file else if deleted file then none else context file
 
 /-- Incremental linking matches a fresh full import when unchanged sources retain valid refs.
     The child resolver may inspect any file in its view, including files outside the batch. -/
 theorem partial_link_equals_full_import {File Entry Refs : Type}
-    (replaced : File → Bool) (context imported target : File → Option Entry)
+    (replaced deleted : File → Bool) (context imported target : File → Option Entry)
     (oldRefs : File → Refs) (link : (File → Option Entry) → File → Refs)
     (hPartial : ∀ file, replaced file = true → imported file = target file)
-    (hContext : ∀ file, replaced file = false → context file = target file)
+    (hDeleted : ∀ file, deleted file = true → target file = none)
+    (hUnchanged : ∀ file, replaced file = false → deleted file = false →
+      context file = target file)
     (hStable : ∀ file, replaced file = false → oldRefs file = link target file) :
-    (fun file => if replaced file then link (partialLinkView replaced context imported) file
+    (fun file => if replaced file then link (partialLinkView replaced deleted context imported) file
       else oldRefs file) = link target := by
-  have hView : partialLinkView replaced context imported = target := by
+  have hView : partialLinkView replaced deleted context imported = target := by
     funext file
     cases h : replaced file with
-    | false => simpa [partialLinkView, h] using hContext file h
+    | false =>
+        cases hd : deleted file with
+        | false => simpa [partialLinkView, h, hd] using hUnchanged file h hd
+        | true => simp [partialLinkView, h, hd, hDeleted file hd]
     | true => simpa [partialLinkView, h] using hPartial file h
   funext file
   cases h : replaced file with

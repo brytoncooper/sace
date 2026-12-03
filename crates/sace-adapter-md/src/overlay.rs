@@ -383,12 +383,21 @@ impl LanguageAdapter for MarkdownOverlay {
         context: &Snapshot,
         partial: &mut Snapshot,
     ) -> Result<(), String> {
+        self.link_partial_import_at(context, partial, None)
+    }
+
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
         if let Some(inner) = self.inner.as_deref() {
             // The code half links against the code view; Markdown never reaches the router.
             let mut code_part = partial.clone();
             code_part.symbols.retain(|_, sv| sv.language != LANGUAGE);
             code_part.containers.retain(|_, c| c.language != LANGUAGE);
-            inner.link_partial_import(&Self::code_view(context), &mut code_part)?;
+            inner.link_partial_import_at(&Self::code_view(context), &mut code_part, repo_root)?;
             partial.containers.extend(code_part.containers);
             partial.symbols.extend(code_part.symbols);
         }

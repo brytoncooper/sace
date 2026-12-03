@@ -172,6 +172,16 @@ impl LanguageAdapter for AdapterSlot {
         self.current().link_partial_import(context, partial)
     }
 
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        self.current()
+            .link_partial_import_at(context, partial, repo_root)
+    }
+
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         self.current().import_files(repo_root, rel_paths)
     }

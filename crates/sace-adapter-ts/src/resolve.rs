@@ -280,8 +280,17 @@ pub(crate) fn link_partial(
     project: &Projection<'_>,
 ) -> Result<(), String> {
     let mut view = context.clone();
+    let replaced_paths: BTreeSet<&str> = partial
+        .containers
+        .values()
+        .map(|container| container.path_meta.as_str())
+        .collect();
+    view.containers.retain(|id, container| {
+        !partial.containers.contains_key(id)
+            && !replaced_paths.contains(container.path_meta.as_str())
+    });
     view.symbols
-        .retain(|_, symbol| !partial.containers.contains_key(&symbol.container_id));
+        .retain(|_, symbol| view.containers.contains_key(&symbol.container_id));
     view.containers.extend(partial.containers.clone());
     view.symbols.extend(partial.symbols.clone());
 
