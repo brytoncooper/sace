@@ -51,6 +51,7 @@ from . import task1_same_file
 from . import task2_refactor
 from . import task3_bughunt
 from . import task4_polyglot
+from . import task5_shared_interface
 
 
 TASK3_ID = "task3_bughunt"
@@ -62,6 +63,7 @@ TASK_ALIASES = {
     "task2": task2_refactor.TASK_ID,
     "task3": TASK3_ID,
     "task4": task4_polyglot.TASK_ID,
+    "task5": task5_shared_interface.TASK_ID,
 }
 
 
@@ -133,6 +135,7 @@ TASKS: dict[str, tuple[Callable[[], models.TaskSpec], Callable[[Path, models.Eva
     task2_refactor.TASK_ID: (build_task2, verify_task2),
     TASK3_ID: (build_task3, verify_task3),
     task4_polyglot.TASK_ID: (build_task4, verify_task4),
+    task5_shared_interface.TASK_ID: (task5_shared_interface.build_task, task5_shared_interface.verify),
 }
 
 
@@ -146,7 +149,7 @@ def resolve_task_id(name: str) -> str:
 
 
 def load_tasks(names: list[str] | None = None) -> list[models.TaskSpec]:
-    """The selected tasks in the order given (None or empty = all four), duplicates dropped."""
+    """The selected tasks in the order given (None or empty = all), duplicates dropped."""
     ids = [resolve_task_id(name) for name in names] if names else list(TASKS)
     tasks: list[models.TaskSpec] = []
     for task_id in dict.fromkeys(ids):
@@ -235,12 +238,14 @@ def prepare_sace(workspace: models.TrackWorkspace, task: models.TaskSpec,
     workspace.sace_token_file = config.sace_token_file
     workspace.extra.update(endpoint=endpoint, harness_token=harness_token, live=live)
     client = sace_client(workspace)
+    workspace.extra["telemetry_since_ms"] = time.time_ns() // 1_000_000
     ref = "main"
     if live:
-        ref = f"ab-eval/{task.task_id}-{int(time.time())}"
+        ref = f"ab-eval/{task.task_id}-{time.time_ns()}"
         client.tool("create_branch", {"name": ref, "from_ref": "main"})
     workspace.extra["ref"] = ref
     workspace.extra["base_commit"] = client.tool("head", {"ref": ref}).get("commit_id")
+    agent_endpoint = runners.sace_agent_endpoint(endpoint, config.sace_tool_profile)
     configs: list[Path] = []
     cwds: list[Path] = []
     for i in range(config.agents):
@@ -248,7 +253,7 @@ def prepare_sace(workspace: models.TrackWorkspace, task: models.TaskSpec,
         cwd.mkdir(parents=True)
         cfg = work_dir / f"mcp-agent-{i}.json"
         cfg.write_text(json.dumps({"mcpServers": {"sace": {
-            "type": "http", "url": endpoint,
+            "type": "http", "url": agent_endpoint,
             "headers": {"Authorization": f"Bearer {tokens[i]}"}}}}), encoding="utf-8")
         cfg.chmod(0o600)
         configs.append(cfg)
@@ -270,6 +275,7 @@ def prepare_track(track: str, task: models.TaskSpec, config: models.EvalConfig,
                                       disk_paths=[work_dir])
     workspace.extra.update(work_dir=str(work_dir), log_dir=str(work_dir / "logs"),
                            mode=config.runner)
+    task = runners.fixture_task(task, config)
     prompts = agent_prompts(task, config.agents)
     if prompts:
         workspace.extra["agent_prompts"] = prompts
@@ -391,6 +397,7 @@ def export_sace_ref(workspace: models.TrackWorkspace, task: models.TaskSpec) -> 
 def verify_task(workspace: models.TrackWorkspace, task: models.TaskSpec,
                 config: models.EvalConfig) -> bool:
     """Did the integrated result pass the task? Mock: the fixture landed intact."""
+    task = runners.fixture_task(task, config)
     if config.runner == "mock":
         return fixture_intact(workspace.root, task)
     grader = TASKS[task.task_id][1] if task.task_id in TASKS else None

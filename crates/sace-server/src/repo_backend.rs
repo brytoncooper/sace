@@ -351,11 +351,14 @@ pub struct McpRuntime {
     /// Process-wide lane scheduler (issue #101): every `run_tests` / `commit` / `preview_tx`
     /// holds one of its permits for the whole call (`McpRuntime::with_scheduler`).
     pub(crate) scheduler: Arc<crate::scheduler::LaneScheduler>,
+    /// Bounded sliding-window tracker for repeated concurrent write conflicts (#197).
+    hot_symbols: Mutex<hot_symbol::HotSymbolTracker>,
 }
 
 /// State guarded by [`McpRuntime`]'s mutex.
 struct McpInner {
     server: McpServer,
+    presence: BTreeMap<u64, TxPresence>,
     /// Engine txs whose commit is in flight: every other call on them is refused until it ends,
     /// so a staged write can never race (and be lost by) a landing commit.
     committing: BTreeSet<u64>,
@@ -404,21 +407,41 @@ impl StageGuard<'_> {
     /// Install `staged` (the detached copy as the staging call left it) over the still-open tx
     /// and clear the busy mark in ONE critical section. `Err` (`tx not found`) when the tx was
     /// aborted or reaped meanwhile: nothing is staged then.
-    fn land(mut self, staged: Option<TxHandle>) -> Result<(), String> {
+    fn land(
+        mut self,
+        staged: Option<TxHandle>,
+        containers: Option<BTreeSet<String>>,
+        requested: &BTreeSet<&str>,
+    ) -> Result<Vec<sace_engine::warnings::InFlightOverlap>, String> {
         let tx_id = self.tx_id;
-        let landed = {
-            let mut inner = self.runtime.lock();
-            inner.mutating.remove(&tx_id);
-            match staged {
-                Some(tx) => inner
-                    .server
-                    .restore_detached_tx(tx)
-                    .map_err(|_| format!("tx not found: {tx_id}")),
-                None => Err(format!("tx not found: {tx_id}")),
-            }
-        };
+        let mut inner = self.runtime.lock();
+        inner.mutating.remove(&tx_id);
         self.armed = false;
-        landed
+        let gone = || format!("tx not found: {tx_id}");
+        let tx = staged.ok_or_else(gone)?;
+        let previous = inner
+            .server
+            .commit_engine()
+            .active_tx(tx_id)
+            .ok_or_else(gone)?;
+        let mut changed = BTreeSet::new();
+        let mut symbol_ids = BTreeSet::new();
+        if containers.is_some() {
+            for (id, version) in &tx.writes {
+                symbol_ids.insert(id.clone());
+                if requested.contains(id.as_str()) || previous.writes.get(id) != Some(version) {
+                    changed.insert(id.clone());
+                }
+            }
+        }
+        inner.server.restore_detached_tx(tx).map_err(|_| gone())?;
+        if let Some(containers) = containers
+            && let Some(presence) = inner.presence.get_mut(&tx_id)
+        {
+            presence.symbol_ids = symbol_ids;
+            presence.containers = containers;
+        }
+        Ok(presence::in_flight_overlaps(&inner, tx_id, &changed))
     }
 }
 
@@ -472,6 +495,7 @@ impl McpRuntime {
         Ok(Self {
             inner: Mutex::new(McpInner {
                 server,
+                presence: BTreeMap::new(),
                 committing: BTreeSet::new(),
                 mutating: BTreeSet::new(),
             }),
@@ -491,6 +515,7 @@ impl McpRuntime {
             two_phase_max_symbols,
             large_repo: AtomicBool::new(false),
             scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
+            hot_symbols: Mutex::new(hot_symbol::HotSymbolTracker::default()),
         })
     }
 
@@ -950,7 +975,7 @@ impl<'a> ToolCall<'a> {
 }
 
 /// `true` when `warnings` is the empty `WarningDelivery` (`shown: []`, `overflow_count: 0`, no
-/// `sibling_additions`).
+/// sibling advisories).
 fn is_empty_warnings(warnings: &Value) -> bool {
     let shown_empty = warnings
         .get("shown")
@@ -965,7 +990,20 @@ fn is_empty_warnings(warnings: &Value) -> bool {
         .get("sibling_additions")
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
-    shown_empty && overflow_zero && siblings_empty
+    let branch_empty = warnings
+        .get("branch_additions")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    let reused_empty = warnings
+        .get("sibling_additions_reused")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0;
+    let overlaps_empty = warnings
+        .get("in_flight_overlap")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    shown_empty && overflow_zero && siblings_empty && branch_empty && reused_empty && overlaps_empty
 }
 
 /// A `tools/call` reply envelope (`ToolResponse` JSON as the single text content item).
@@ -1328,6 +1366,22 @@ impl RepoHandle {
                 "lease_expires_at_ms": meta.lease_expires_at_ms,
             }),
         );
+        let presence = presence::tx_presence(
+            &tx,
+            session_key,
+            call.args.get("intent").and_then(Value::as_str),
+            BTreeSet::new(),
+        );
+        let siblings = {
+            let mut inner = self.mcp().lock();
+            if inner.server.commit_engine().active_tx(tx_id).is_some() {
+                inner.presence.insert(tx_id, presence);
+            }
+            presence::active_sibling_summaries(&inner, tx_id)
+        };
+        if !siblings.is_empty() {
+            extra.insert("active_siblings".into(), json!(siblings));
+        }
         Some(with_result_fields(reply, extra))
     }
 
@@ -1533,7 +1587,21 @@ impl RepoHandle {
                 tool_reply(id, true, warnings, result)
             }
             Ok(CommitOutcome::ReadConflict(conflict)) => {
-                tool_reply(id, false, no_warnings(), conflict.into_result())
+                let is_write = conflict.code == "WriteConflict";
+                let symbols = conflict.conflicting_symbols.clone();
+                let mut result = conflict.into_result();
+                if is_write
+                    && let Some(hot) = self.record_hot_symbol_conflicts(
+                        session_key,
+                        &tx.target_ref,
+                        &tx.base_snapshot_id,
+                        &symbols,
+                    )
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert("hot_symbol".into(), hot);
+                }
+                tool_reply(id, false, no_warnings(), result)
             }
             Ok(CommitOutcome::ConfigRefused(issues)) => {
                 // Checked under the writer lock (#142): nothing landed, the tx stays open.
@@ -1563,6 +1631,16 @@ impl RepoHandle {
                 if let CommitError::ValidationFailed(diags) = &e {
                     extra.insert("diagnostics".into(), json!(diags));
                 }
+                if let CommitError::WriteConflict(symbols) = &e
+                    && let Some(hot) = self.record_hot_symbol_conflicts(
+                        session_key,
+                        &tx.target_ref,
+                        &tx.base_snapshot_id,
+                        symbols,
+                    )
+                {
+                    extra.insert("hot_symbol".into(), hot);
+                }
                 let failure = commit_failure(tx_id, &e.to_string(), is_conflict(&e), extra);
                 tool_reply(id, false, no_warnings(), failure)
             }
@@ -1583,6 +1661,16 @@ impl RepoHandle {
                     && let Value::Object(fields) = conflict.into_result()
                 {
                     extra.extend(fields);
+                }
+                if !conflicting_symbols.is_empty()
+                    && let Some(hot) = self.record_hot_symbol_conflicts(
+                        session_key,
+                        &tx.target_ref,
+                        &tx.base_snapshot_id,
+                        &conflicting_symbols,
+                    )
+                {
+                    extra.insert("hot_symbol".into(), hot);
                 }
                 extra.insert("needs_rebase".into(), Value::Bool(true));
                 extra.insert("head_commit".into(), Value::from(head_commit));
@@ -1828,7 +1916,9 @@ impl RepoHandle {
         if let Some(observed) = observed {
             cursor.merge_observations(observed);
         }
-        response.warnings = McpServer::piggyback_warnings(store, &mut cursor, args, reads);
+        let mut warnings = McpServer::piggyback_warnings(store, &mut cursor, args, reads);
+        warnings.in_flight_overlap = response.warnings.in_flight_overlap;
+        response.warnings = warnings;
         drop(cursor);
         detached_reply(&call.id, &response)
     }
@@ -1923,12 +2013,20 @@ impl RepoHandle {
                 observed,
             ));
         }
-        if let Err(gone) = guard.land(staged) {
-            response = ToolResponse {
-                ok: false,
-                warnings: sace_engine::WarningDelivery::default(),
-                result: json!({ "error": gone }),
-            };
+        let containers = staged
+            .as_ref()
+            .filter(|_| response.ok)
+            .map(|tx| presence::staged_container_paths(self.store().as_ref(), tx));
+        let requested = presence::staged_symbol_arguments(call.tool, &args);
+        match guard.land(staged, containers, &requested) {
+            Ok(overlaps) => response.warnings.in_flight_overlap = overlaps,
+            Err(gone) => {
+                response = ToolResponse {
+                    ok: false,
+                    warnings: sace_engine::WarningDelivery::default(),
+                    result: json!({ "error": gone }),
+                };
+            }
         }
         Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed))
     }
@@ -2054,6 +2152,9 @@ impl RepoHandle {
         else {
             return opened;
         };
+        let staged = run("stage_batch", args.stage_params(tx_id));
+        let stage = tool_response(&staged).unwrap_or(Value::Null);
+        let overlaps = &stage["warnings"]["in_flight_overlap"];
         let finish_error = |reply: Value| {
             if !args.keep_tx_on_error {
                 let abort_args = json!({ "tx_id": tx_id });
@@ -2083,7 +2184,7 @@ impl RepoHandle {
                 return tool_reply(
                     call.id.clone(),
                     false,
-                    response["warnings"].clone(),
+                    presence::with_overlap_warnings(response["warnings"].clone(), overlaps),
                     response["result"].clone(),
                 );
             }
@@ -2092,15 +2193,19 @@ impl RepoHandle {
                 let data = error.entry("data").or_insert_with(|| json!({}));
                 if let Some(fields) = data.as_object_mut() {
                     update(fields);
+                    if overlaps.is_array() {
+                        fields.insert(
+                            "warnings".into(),
+                            presence::with_overlap_warnings(no_warnings(), overlaps),
+                        );
+                    }
                 }
             }
             reply
         };
-        let staged = run("stage_batch", args.stage_params(tx_id));
         if !tool_ok(&staged) {
             return finish_error(staged);
         }
-        let stage = tool_response(&staged).unwrap_or(Value::Null);
         // Detect observations from before begin_tx even when those changes would also
         // fail compiler validation or an inline test. Phase 2 repeats the guard under lock.
         if let Some(tx) = self.mcp().tx_snapshot(tx_id) {
@@ -2154,7 +2259,7 @@ impl RepoHandle {
             tx_id: Some(tx_id),
             claims: call.claims,
         };
-        let result = self
+        let mut result = self
             .mcp_commit_with_reads(
                 session_key,
                 &message("commit", &commit_args),
@@ -2169,15 +2274,97 @@ impl RepoHandle {
                     "apply_edits: commit returned no reply",
                 )
             });
+        let mut retries = 0usize;
+        for _ in 0..3 {
+            if tool_ok(&result) {
+                break;
+            }
+            let Some(resp) = tool_response(&result) else {
+                break;
+            };
+            if !sace_mcp::sgp::clean_base_drift(&resp["result"]) {
+                break;
+            }
+            let rebased = run("rebase_tx", json!({ "tx_id": tx_id }));
+            let Some(rebase_resp) = tool_response(&rebased) else {
+                result = rebased;
+                break;
+            };
+            if !tool_ok(&rebased) || sace_mcp::sgp::has_conflicts(&rebase_resp["result"]) {
+                result = rebased;
+                break;
+            }
+            if let Some(tx) = self.mcp().tx_snapshot(tx_id) {
+                match reads.conflict(self.store().as_ref(), &tx) {
+                    Ok(Some(conflict)) => {
+                        result = tool_reply(
+                            call.id.clone(),
+                            false,
+                            no_warnings(),
+                            conflict.into_result(),
+                        );
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        result = tool_reply(
+                            call.id.clone(),
+                            false,
+                            no_warnings(),
+                            json!({ "error": error.to_string() }),
+                        );
+                        break;
+                    }
+                }
+            }
+            retries += 1;
+            result = self
+                .mcp_commit_with_reads(
+                    session_key,
+                    &message("commit", &commit_args),
+                    &commit,
+                    tx_id,
+                    Some(&reads),
+                )
+                .unwrap_or_else(|| {
+                    rpc_error(
+                        call.id.clone(),
+                        rpc_code::INTERNAL_ERROR,
+                        "apply_edits: commit returned no reply",
+                    )
+                });
+        }
         if !tool_ok(&result) {
             return finish_error(result);
+        }
+        let two_phase_rebased = tool_response(&result)
+            .and_then(|resp| {
+                resp.pointer("/result/two_phase/path")
+                    .and_then(Value::as_str)
+                    .map(|p| matches!(p, "orthogonal" | "revalidated"))
+            })
+            .unwrap_or(false);
+        if retries > 0 || two_phase_rebased {
+            extra.insert("auto_rebased".into(), Value::Bool(true));
+        }
+        if retries > 0 {
+            extra.insert("auto_rebase_retries".into(), json!(retries));
         }
         extra.insert("op_count".into(), stage["result"]["op_count"].clone());
         extra.insert(
             "advisory_diagnostics".into(),
             stage["result"]["advisory_diagnostics"].clone(),
         );
-        with_result_fields(result, extra)
+        let reply = with_result_fields(result, extra);
+        let Some(response) = tool_response(&reply).filter(|_| overlaps.is_array()) else {
+            return reply;
+        };
+        tool_reply(
+            call.id.clone(),
+            true,
+            presence::with_overlap_warnings(response["warnings"].clone(), overlaps),
+            response["result"].clone(),
+        )
     }
 
     /// A tx-free [`POOLED_READ_TOOLS`] call on an idle reader server over the repo's pooled
@@ -2290,6 +2477,7 @@ impl McpBackend for RepoHandle {
         Some(TxBinding {
             agent_id: row.agent_id,
             session_id: row.session_id,
+            ref_name: row.ref_name,
             state,
         })
     }
@@ -3152,6 +3340,7 @@ impl RepoHandle {
 
     /// Tombstone `tx_id`'s binding (best effort: logged on failure).
     fn close_binding(&self, tx_id: u64, state: McpTxState) {
+        self.mcp().lock().presence.remove(&tx_id);
         if let Err(e) = self
             .tx_store()
             .store()
@@ -3220,7 +3409,7 @@ impl RepoHandle {
                 .map_err(|e| e.to_string())
                 .and_then(|tx| {
                     if tx.tx_id == tx_id && tx.agent_id == row.agent_id {
-                        self.mcp().hydrate_tx(tx)
+                        self.mcp().hydrate_tx(tx, &row.session_id)
                     } else {
                         Err("stored tx does not match its binding".to_string())
                     }
@@ -3288,7 +3477,7 @@ impl McpRuntime {
             return Err(TxBusy);
         }
         let checkpoint = inner.server.commit_engine().active_tx(tx_id).cloned();
-        let (reply, before, after) =
+        let (mut reply, before, after) =
             self.run_locked_guarded(&mut inner, adapter, session_key, msg, None, scope);
         if !reply.as_ref().is_some_and(tool_ok) {
             return Ok((reply, before, after));
@@ -3311,15 +3500,26 @@ impl McpRuntime {
             );
             return Ok((Some(refusal), before, after));
         }
+        if msg["params"]["name"] == "rebase_tx" {
+            let siblings = presence::active_sibling_summaries(&inner, tx_id);
+            if !siblings.is_empty() {
+                let extra = Map::from_iter([("active_siblings".into(), json!(siblings))]);
+                reply = reply.map(|reply| with_result_fields(reply, extra));
+            }
+        }
         Ok((reply, before, after))
     }
 
     /// Re-open a durable copy of an open tx under its own id after a restart (its base
     /// snapshot is pinned first; an id already open is refused).
-    fn hydrate_tx(&self, tx: TxHandle) -> Result<u64, String> {
+    fn hydrate_tx(&self, tx: TxHandle, session_key: &str) -> Result<u64, String> {
         let mut inner = self.lock();
         let mut store = self.store_lock();
-        inner.server.hydrate_tx(&mut *store, tx)
+        let containers = presence::staged_container_paths(&*store, &tx);
+        let presence = presence::tx_presence(&tx, session_key, None, containers);
+        let tx_id = inner.server.hydrate_tx(&mut *store, tx)?;
+        inner.presence.insert(tx_id, presence);
+        Ok(tx_id)
     }
 
     /// Release the deterministic engine snapshot pin of a tx that was expired during crash
@@ -3850,6 +4050,7 @@ mod read_pool_tests {
             &call_as(&h, "s", "begin_tx", &json!({ "agent_id": "vm-1" })),
         );
         assert_eq!(shown(&begun), ["alpha"]);
+        assert!(begun["result"].get("active_siblings").is_none(), "{begun}");
         let tx_id = begun["result"]["tx_id"].as_u64().unwrap();
         let again = ok_response("head", &call_as(&h, "s", "head", &json!({})));
         assert!(shown(&again).is_empty(), "delivered once: {again}");
@@ -5590,4 +5791,364 @@ fn path_key(raw: &str) -> String {
         }
     }
     key
+}
+
+/// Advisory-only state, published after a durable begin or stage has succeeded.
+struct TxPresence {
+    session_tag: String,
+    branch: String,
+    intent: Option<String>,
+    symbol_ids: BTreeSet<String>,
+    containers: BTreeSet<String>,
+}
+
+mod presence {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use sace_engine::ObjectStore;
+    use serde_json::{Value, json};
+
+    use super::{McpInner, RepoHandle, TxHandle, TxPresence, no_warnings};
+
+    fn sanitize_tx_intent(raw: &str) -> Option<String> {
+        if raw.contains(crate::auth::TOKEN_PREFIX) || raw.contains("s1.") {
+            return None;
+        }
+        let intent: String = raw
+            .chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(
+                        *c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}'
+                            | '\u{feff}'
+                    )
+            })
+            .skip_while(|c| *c == ' ')
+            .take(120)
+            .collect();
+        (!intent.trim_end().is_empty()).then(|| intent.trim_end().to_owned())
+    }
+
+    pub(super) fn staged_container_paths(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+    ) -> BTreeSet<String> {
+        let ids = tx
+            .writes
+            .values()
+            .map(|symbol| symbol.container_id.clone())
+            .chain(tx.order_touched.iter().cloned())
+            .chain(tx.container_bases.keys().cloned())
+            .chain(tx.deleted_containers.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        let base = if ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            store
+                .get_containers_in_snapshot(&tx.base_snapshot_id, &ids)
+                .unwrap_or_default()
+        };
+        base.into_values()
+            .map(|container| container.path_meta)
+            .chain(
+                tx.container_writes
+                    .values()
+                    .map(|container| container.path_meta.clone()),
+            )
+            .collect()
+    }
+
+    fn presence_intent(presence: &TxPresence) -> &str {
+        presence
+            .intent
+            .as_deref()
+            .or_else(|| presence.containers.first().map(String::as_str))
+            .unwrap_or("No staged changes")
+    }
+
+    fn sibling_presences(inner: &McpInner, tx_id: u64) -> impl Iterator<Item = &TxPresence> {
+        let own = inner
+            .presence
+            .get(&tx_id)
+            .filter(|_| inner.server.commit_engine().active_tx(tx_id).is_some());
+        inner.presence.iter().filter_map(move |(id, sibling)| {
+            (*id != tx_id
+                && own.is_some_and(|own| own.branch == sibling.branch)
+                && inner.server.commit_engine().active_tx(*id).is_some())
+            .then_some(sibling)
+        })
+    }
+
+    pub(super) fn active_sibling_summaries(inner: &McpInner, tx_id: u64) -> Vec<Value> {
+        sibling_presences(inner, tx_id)
+            .take(8)
+            .map(|sibling| {
+                json!({
+                    "session_id": sibling.session_tag,
+                    "intent": presence_intent(sibling),
+                    "containers": sibling.containers.iter().take(4).collect::<Vec<_>>(),
+                    "staged_count": sibling.symbol_ids.len(),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn tx_presence(
+        tx: &TxHandle,
+        session_key: &str,
+        intent: Option<&str>,
+        containers: BTreeSet<String>,
+    ) -> TxPresence {
+        TxPresence {
+            session_tag: crate::session_token::session_tag(session_key),
+            branch: tx.target_ref.clone(),
+            intent: intent.and_then(sanitize_tx_intent),
+            symbol_ids: tx.writes.keys().cloned().collect(),
+            containers,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn presence_intents_are_bounded_display_text() {
+        assert_eq!(
+            sanitize_tx_intent("\n Fix\tstaging\u{202e} "),
+            Some("Fix staging".into())
+        );
+        assert_eq!(sanitize_tx_intent(&"é".repeat(121)), Some("é".repeat(120)));
+        assert_eq!(sanitize_tx_intent(" \u{0000} "), None);
+        assert_eq!(sanitize_tx_intent("Token sace_tok_example"), None);
+        assert_eq!(sanitize_tx_intent("Session s1.example"), None);
+    }
+
+    pub(super) fn in_flight_overlaps(
+        inner: &McpInner,
+        tx_id: u64,
+        changed: &BTreeSet<String>,
+    ) -> Vec<sace_engine::warnings::InFlightOverlap> {
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        sibling_presences(inner, tx_id)
+            .flat_map(|sibling| {
+                changed.intersection(&sibling.symbol_ids).map(move |id| {
+                    sace_engine::warnings::InFlightOverlap {
+                        symbol_id: id.clone(),
+                        sibling_session_id: sibling.session_tag.clone(),
+                        sibling_intent: presence_intent(sibling).to_owned(),
+                        hint: "Coordinate with this session before running tests or committing."
+                            .into(),
+                    }
+                })
+            })
+            .take(5)
+            .collect()
+    }
+
+    /// Explicit stage targets include writes that repeat a transaction's existing version.
+    pub(super) fn staged_symbol_arguments<'a>(tool: &str, args: &'a Value) -> BTreeSet<&'a str> {
+        let target = |tool, args: &'a Value| match tool {
+            "write_symbol" | "replace_in_symbol" | "delete_symbol" | "rename_symbol"
+            | "move_symbol" => args.get("symbol_id").and_then(Value::as_str),
+            _ => None,
+        };
+        if tool == "stage_batch" {
+            args["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|op| target(op["op"].as_str()?, op))
+                .collect()
+        } else {
+            target(tool, args).into_iter().collect()
+        }
+    }
+
+    pub(super) fn with_overlap_warnings(mut warnings: Value, overlaps: &Value) -> Value {
+        if overlaps.is_array() {
+            if !warnings.is_object() {
+                warnings = no_warnings();
+            }
+            warnings["in_flight_overlap"] = overlaps.clone();
+        }
+        warnings
+    }
+
+    impl RepoHandle {
+        pub(crate) fn active_tx_siblings(&self, tx_id: u64) -> Vec<Value> {
+            active_sibling_summaries(&self.mcp().lock(), tx_id)
+        }
+    }
+}
+
+/// Sliding-window hot-symbol contention diagnostics (#197).
+mod hot_symbol {
+    use super::{BTreeMap, PoisonError, RepoHandle, Value, json};
+    use sace_engine::ObjectStore;
+
+    const WINDOW_MS: u64 = 5 * 60 * 1000;
+    const MAX_KEYS: usize = 512;
+    const HOT_THRESHOLD: usize = 2;
+    const MAX_DIFF_PREVIEW_CHARS: usize = 1_500;
+    const GUIDANCE: &str = "This symbol hit repeated concurrent write conflicts; inspect head_diff_preview, land smaller slices, or split the hot symbol into smaller functions/entries.";
+
+    #[derive(Default)]
+    pub(super) struct HotSymbolTracker {
+        entries: BTreeMap<(String, String), Vec<(u64, String)>>,
+    }
+
+    impl HotSymbolTracker {
+        pub(super) fn record(
+            &mut self,
+            now_ms: u64,
+            branch: &str,
+            symbol_id: &str,
+            session_tag: &str,
+        ) -> (usize, String) {
+            let cutoff = now_ms.saturating_sub(WINDOW_MS);
+            self.entries.retain(|_, hits| {
+                hits.retain(|(ts, _)| *ts >= cutoff);
+                !hits.is_empty()
+            });
+            while self.entries.len() >= MAX_KEYS {
+                let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, hits)| hits.last().map_or(0, |(ts, _)| *ts))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+            let hits = self
+                .entries
+                .entry((branch.to_owned(), symbol_id.to_owned()))
+                .or_default();
+            let previous_writer = hits
+                .iter()
+                .rev()
+                .find(|(_, tag)| tag != session_tag)
+                .map_or_else(|| session_tag.to_owned(), |(_, tag)| tag.clone());
+            hits.push((now_ms, session_tag.to_owned()));
+            (hits.len(), previous_writer)
+        }
+    }
+
+    fn bounded_diff_preview(base_body: Option<&str>, head_body: Option<&str>) -> String {
+        let mut out = String::new();
+        let base_lines: Vec<&str> = base_body.unwrap_or_default().lines().collect();
+        let head_lines: Vec<&str> = head_body.unwrap_or_default().lines().collect();
+        let max_len = base_lines.len().max(head_lines.len());
+        for idx in 0..max_len {
+            let b = base_lines.get(idx).copied();
+            let h = head_lines.get(idx).copied();
+            if b == h {
+                continue;
+            }
+            if let Some(line) = b {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+            if let Some(line) = h {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+            if out.chars().count() >= MAX_DIFF_PREVIEW_CHARS {
+                break;
+            }
+        }
+        if out.chars().count() > MAX_DIFF_PREVIEW_CHARS {
+            out = out.chars().take(MAX_DIFF_PREVIEW_CHARS).collect();
+            out.push_str("\n... [truncated]");
+        }
+        out
+    }
+
+    impl RepoHandle {
+        pub(super) fn record_hot_symbol_conflicts(
+            &self,
+            session_key: &str,
+            branch: &str,
+            base_snapshot_id: &str,
+            symbols: &[String],
+        ) -> Option<Value> {
+            let now_ms = self.mcp().clock.now_ms();
+            let session_tag = crate::session_token::session_tag(session_key);
+            let mut tracker = self
+                .mcp()
+                .hot_symbols
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut hottest: Option<(String, usize, String)> = None;
+            for sid in symbols {
+                let (count, writer) = tracker.record(now_ms, branch, sid, &session_tag);
+                if count >= HOT_THRESHOLD
+                    && hottest.as_ref().is_none_or(|(_, best, _)| count > *best)
+                {
+                    hottest = Some((sid.clone(), count, writer));
+                }
+            }
+            drop(tracker);
+            let (symbol_id, conflicts_in_window, recent_writer_session) = hottest?;
+            let store = self.store();
+            let base_body = store
+                .get_symbol_in_snapshot(base_snapshot_id, &symbol_id)
+                .ok()
+                .flatten()
+                .map(|sv| sv.body);
+            let head_body = store
+                .get_ref(branch)
+                .ok()
+                .and_then(|cid| store.get_commit(&cid).ok())
+                .and_then(|c| {
+                    store
+                        .get_symbol_in_snapshot(&c.snapshot_id, &symbol_id)
+                        .ok()
+                        .flatten()
+                })
+                .map(|sv| sv.body);
+            let head_diff_preview =
+                bounded_diff_preview(base_body.as_deref(), head_body.as_deref());
+            Some(json!({
+                "symbol_id": symbol_id,
+                "conflicts_in_window": conflicts_in_window,
+                "recent_writer_session": recent_writer_session,
+                "head_diff_preview": head_diff_preview,
+                "guidance": GUIDANCE,
+            }))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{HotSymbolTracker, MAX_DIFF_PREVIEW_CHARS, WINDOW_MS, bounded_diff_preview};
+
+        #[test]
+        fn tracker_counts_within_sliding_window_and_expires_old_hits() {
+            let mut tracker = HotSymbolTracker::default();
+            let (c1, w1) = tracker.record(1_000, "main", "sym_hot", "sess_a");
+            assert_eq!((c1, w1.as_str()), (1, "sess_a"));
+            let (c2, w2) = tracker.record(2_000, "main", "sym_hot", "sess_b");
+            assert_eq!((c2, w2.as_str()), (2, "sess_a"));
+            let (c3, w3) = tracker.record(2_000 + WINDOW_MS + 1, "main", "sym_hot", "sess_c");
+            assert_eq!((c3, w3.as_str()), (1, "sess_c"));
+        }
+
+        #[test]
+        fn diff_preview_is_concise_and_bounded() {
+            let base = "fn f() { old(); }\n".repeat(200);
+            let head = "fn f() { new(); }\n".repeat(200);
+            let preview = bounded_diff_preview(Some(&base), Some(&head));
+            assert!(preview.contains("-fn f() { old(); }"));
+            assert!(preview.contains("+fn f() { new(); }"));
+            assert!(preview.chars().count() <= MAX_DIFF_PREVIEW_CHARS + 20);
+        }
+    }
 }

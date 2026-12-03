@@ -520,10 +520,13 @@ impl McpServer {
             .unwrap_or_default();
         if let Some(cursor) = observed.as_mut() {
             // The reply's warnings are dropped below: the session cursor this scratch one is
-            // merged into delivers its `sibling_additions` instead (#184).
+            // merged into delivers its `sibling_additions` / `branch_additions` instead (#184/#196).
             cursor
                 .warnings
                 .unreport_sibling_additions(&response.warnings.sibling_additions);
+            cursor
+                .warnings
+                .unreport_branch_additions(std::mem::take(&mut response.warnings.branch_additions));
         }
         response.warnings = sace_engine::WarningDelivery::default();
         (response, reads, observed)
@@ -540,7 +543,7 @@ impl McpServer {
     ) -> sace_engine::WarningDelivery {
         let ref_name = str_param(params, "ref").unwrap_or("main");
         Self::head_snapshot_id(store, ref_name)
-            .map(|snap_id| cursor.on_tool_call_store(store, &snap_id, reads))
+            .map(|snap_id| cursor.on_tool_call_store_for_ref(store, ref_name, &snap_id, reads))
             .unwrap_or_default()
     }
 

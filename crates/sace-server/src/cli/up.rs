@@ -31,7 +31,16 @@ async fn wait_import(api: &crate::proxy::HttpMcpClient, repo: &str) -> Result<()
     .await?
 }
 
+pub(super) fn resolve_profile(explicit: Option<&str>) -> Result<sace_mcp::ToolProfile> {
+    let env_profile = std::env::var(sace_mcp::tool_profiles::TOOL_PROFILE_ENV).ok();
+    Ok(sace_mcp::ToolProfile::resolve(
+        explicit,
+        env_profile.as_deref(),
+    )?)
+}
+
 pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
+    let profile = resolve_profile(args.value("profile"))?;
     let _lock = daemon::lock(home)?;
     let target = args.positional.first().copied().unwrap_or(".");
     let repo = args.value("repo");
@@ -99,7 +108,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         daemon::request(&api, "/v1/repos", Some(&request)).await?;
         wait_import(&api, &repo).await?;
     }
-    connect(home, &root, &repo, None)?;
+    connect(home, &root, &repo, None, profile, !args.flag("no-agent-md"))?;
     if args.flag("json") {
         println!("{}", json!({ "repo_id": repo, "repo_root": root }));
     } else {
@@ -111,10 +120,27 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn mcp(home: &Path, repo: &str) -> Result<()> {
+fn mcp_endpoint(
+    bind: std::net::SocketAddr,
+    repo: &str,
+    profile: Option<sace_mcp::ToolProfile>,
+) -> String {
+    let mut url = format!("http://{bind}/v1/repos/{repo}/mcp");
+    if let Some(profile) = profile {
+        url.push_str("?profile=");
+        url.push_str(profile.as_str());
+    }
+    url
+}
+
+pub(super) async fn mcp(
+    home: &Path,
+    repo: &str,
+    profile: Option<sace_mcp::ToolProfile>,
+) -> Result<()> {
     let token = std::fs::read_to_string(project_token(home, repo)?)?;
     crate::proxy::run_stdio_proxy(crate::proxy::ProxyConfig {
-        endpoint_url: format!("http://{}/v1/repos/{repo}/mcp", daemon::bind()?),
+        endpoint_url: mcp_endpoint(daemon::bind()?, repo, profile),
         bearer_token: token,
         ca_pem: None,
         max_retries: 3,
@@ -123,11 +149,83 @@ pub(super) async fn mcp(home: &Path, repo: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn connect(home: &Path, root: &Path, repo: &str, client: Option<&str>) -> Result<()> {
+pub(super) async fn connect_registered(home: &Path, args: &[String]) -> Result<()> {
+    let options = Options::parse(args, &["no-agent-md"], &["repo", "profile"], 1)?;
+    let profile = resolve_profile(options.value("profile"))?;
+    let _lock = daemon::lock(home)?;
+    let status = daemon::status(home).await?;
+    let repo = super::select_repo(&status, options.value("repo"))?;
+    let root = status["repos"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["repo_id"].as_str() == Some(repo))
+        })
+        .and_then(|row| row["repo_root"].as_str())
+        .ok_or("registered repo has no checkout")?;
+    connect(
+        home,
+        Path::new(root),
+        repo,
+        options.positional.first().copied(),
+        profile,
+        !options.flag("no-agent-md"),
+    )
+}
+
+pub(super) fn connect(
+    home: &Path,
+    root: &Path,
+    repo: &str,
+    client: Option<&str>,
+    profile: sace_mcp::ToolProfile,
+    write_agent_md: bool,
+) -> Result<()> {
     let path = project_token(home, repo)?;
     if !path.is_file() {
         let token = daemon::mint(home, "sace-local-agent", Role::Commit, repo)?;
         write_private(&path, token.as_bytes())?;
     }
-    project::configure(root, &["mcp", "--repo", repo], client)
+    project::configure_with_options(
+        root,
+        &["mcp", "--repo", repo, "--profile", profile.as_str()],
+        client,
+        write_agent_md.then_some(profile),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Result, mcp_endpoint, resolve_profile};
+    use sace_mcp::ToolProfile;
+
+    #[test]
+    fn explicit_profile_selects_mcp_endpoint() -> Result<()> {
+        let bind = "127.0.0.1:8111".parse()?;
+        for (profile, expected) in [("sgp", ToolProfile::Sgp), ("core", ToolProfile::Core)] {
+            let resolved = resolve_profile(Some(profile))?;
+            assert_eq!(resolved, expected);
+            assert_eq!(
+                mcp_endpoint(bind, "demo", Some(resolved)),
+                format!("http://127.0.0.1:8111/v1/repos/demo/mcp?profile={profile}")
+            );
+        }
+        assert_eq!(
+            mcp_endpoint(bind, "demo", None),
+            "http://127.0.0.1:8111/v1/repos/demo/mcp"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_profile_is_rejected_before_project_setup() -> Result<()> {
+        let args = ["--no-agent-md", "--profile", "invalid"].map(str::to_owned);
+        for command in ["up", "connect"] {
+            let Err(error) = super::super::run(command, &args).await else {
+                return Err("expected invalid --profile to fail".into());
+            };
+            assert!(error.to_string().contains("unknown tool profile `invalid`"));
+        }
+        Ok(())
+    }
 }

@@ -872,3 +872,19 @@
   }
   .merge-diff-pane { max-height: none; }
 }
+
+.coordination-card {
+  margin-block: var(--sace-space-4) var(--sace-space-6);
+}
+
+.coordination-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: var(--sace-space-2);
+  margin: 0;
+  padding: 0 var(--sace-space-3) var(--sace-space-3);
+}
+
+.coordination-grid dd {
+  margin: 0;
+}

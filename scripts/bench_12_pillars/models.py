@@ -55,6 +55,13 @@ class PillarMetrics:
     tool_calls: int | None = None
     tool_errors: int | None = None
     first_try_valid_call_rate: float | None = None
+    ttfc_p50_ms: float | None = None
+    clean_rebase_rate: float | None = None
+    sibling_reuse_rate: float | None = None
+    slice_granularity_p50: float | None = None
+    sgp_auto_rebase_saves: int | None = None
+    seam_signals_count: int | None = None
+    needs_consolidation: bool | None = None
     conflicts: int | None = None
     resolver_turns: int | None = None
     resolver_cost_usd: float | None = None
@@ -133,11 +140,13 @@ class BenchmarkReport:
     rows: list[BenchmarkRow] = field(default_factory=list)
     synthetic: bool = False
     schema_version: int = 1
+    zero_instructions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "synthetic": self.synthetic,
+            "zero_instructions": self.zero_instructions,
             "rows": [
                 {
                     **asdict(row),
@@ -157,5 +166,6 @@ class BenchmarkReport:
         return cls(
             rows=[BenchmarkRow.from_dict(row) for row in data["rows"]],
             synthetic=data.get("synthetic", False),
+            zero_instructions=data.get("zero_instructions", False),
         )
 

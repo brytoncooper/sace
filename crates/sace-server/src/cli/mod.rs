@@ -68,14 +68,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 const USAGE: &str = "\
 sace <command> [options]\n\n\
-  up [path-or-url]  Start the daemon and register a Git checkout or remote\n\
+  up [path-or-url] [--profile sgp|core|graph|full] [--no-agent-md]\n\
+                  Start the daemon and register a Git checkout or remote\n\
   new <name> [--template empty|typescript|react|nextjs|angular|rust|python] [--description <text>]\n\
                   [--init-git] [--url <url>] [--token <tok>] [--json]  Create a zero-Git project\n\
   deps add|remove <pkg>... | deps sync [--dev] [--manager <pm>] [--repo <id>] [--branch <ref>]\n\
                   [--url <url>] [--token <tok>] [--json]  Manage dependencies as SACE commits\n\
   share [--repo <id>]  Print an invitation for another computer\n\
   join <invite>   Connect this project to a shared repository\n\
-  connect [client] Refresh the registered project's MCP config\n\
+  connect [client] [--profile sgp|core|graph|full] [--no-agent-md]\n\
+                  Refresh the registered project's MCP config\n\
+                  Both commands use SACE_TOOL_PROFILE or core when --profile is omitted.\n\
+                  --no-agent-md skips AGENTS.md and CLAUDE.md.\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
                   Run an SGP pipeline (uses stdin by default)\n\
   pr              Export a pull request through the daemon\n\
@@ -97,32 +101,20 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "up" | "init" => {
             let options = Options::parse(
                 args,
-                &["prompt", "json"],
-                &["repo", "token", "token-env", "username", "auto-sync-secs"],
+                &["prompt", "json", "no-agent-md"],
+                &[
+                    "repo",
+                    "token",
+                    "token-env",
+                    "username",
+                    "auto-sync-secs",
+                    "profile",
+                ],
                 1,
             )?;
             up::up(&home, &options).await?;
         }
-        "connect" => {
-            let options = Options::parse(args, &[], &["repo"], 1)?;
-            let _lock = daemon::lock(&home)?;
-            let status = daemon::status(&home).await?;
-            let repo = select_repo(&status, options.value("repo"))?;
-            let root = status["repos"]
-                .as_array()
-                .and_then(|rows| {
-                    rows.iter()
-                        .find(|row| row["repo_id"].as_str() == Some(repo))
-                })
-                .and_then(|row| row["repo_root"].as_str())
-                .ok_or("registered repo has no checkout")?;
-            up::connect(
-                &home,
-                Path::new(root),
-                repo,
-                options.positional.first().copied(),
-            )?;
-        }
+        "connect" => up::connect_registered(&home, args).await?,
         "new" => new_cmd::run(&home, args).await?,
         "deps" => deps_cmd::run(&home, args).await?,
         "sgp" => sgp_cmd::run(&home, args).await?,
@@ -151,10 +143,18 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
             share::join(&home, invite).await?;
         }
         "mcp" => {
-            let options = Options::parse(args, &[], &["repo", "remote"], 0)?;
+            let options = Options::parse(args, &[], &["repo", "remote", "profile"], 0)?;
             match (options.value("repo"), options.value("remote")) {
-                (Some(repo), None) => up::mcp(&home, repo).await?,
-                (None, Some(remote)) => share::mcp(&home, remote).await?,
+                (Some(repo), None) => {
+                    let profile = options.value("profile").map(str::parse).transpose()?;
+                    up::mcp(&home, repo, profile).await?;
+                }
+                (None, Some(remote)) => {
+                    if options.value("profile").is_some() {
+                        return Err("--profile requires --repo".into());
+                    }
+                    share::mcp(&home, remote).await?;
+                }
                 _ => return Err("mcp needs one of --repo or --remote".into()),
             }
         }

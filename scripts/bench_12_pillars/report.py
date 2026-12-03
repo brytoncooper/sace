@@ -78,7 +78,8 @@ def _comparison_summary(groups: list[list[BenchmarkRow]]) -> list[str]:
     return lines
 
 def render_markdown(report: BenchmarkReport, titles: dict[PillarId, str] | None = None) -> str:
-    lines = ["# 12-Pillar Real-Project Benchmark", ""]
+    mode = "zero instructions" if report.zero_instructions else "with preamble"
+    lines = ["# 12-Pillar Real-Project Benchmark", "", f"**SACE instruction mode** · {mode}", ""]
     if report.synthetic:
         lines += ["Synthetic mock data. These scores do not measure live benchmark performance.", ""]
     lines += [
@@ -99,7 +100,7 @@ def render_markdown(report: BenchmarkReport, titles: dict[PillarId, str] | None 
         lines.append("| Metric | " + " | ".join(track.value for track in tracks) + " |")
         lines.append("| --- | " + " | ".join("---" for _ in tracks) + " |")
         for item in fields(PillarMetrics):
-            if item.name in {"notes", "error"}:
+            if item.name in COORDINATION_FIELDS or item.name in {"notes", "error"}:
                 continue
             values = [getattr(ordered[track], item.name) for track in tracks]
             if all(value is None for value in values) and not item.name.startswith("tool_search_"):
@@ -107,6 +108,14 @@ def render_markdown(report: BenchmarkReport, titles: dict[PillarId, str] | None 
             name = item.name.replace("tool_search_", "ToolSearch ").replace("_", " ")
             lines.append(f"| {name} | " + " | ".join(_cell(value) for value in values) + " |")
         lines.append("")
+        if any(getattr(ordered[track], key) is not None for track in tracks for key in COORDINATION_FIELDS):
+            lines += ["### Coordination & SGP Scorecard", "",
+                      "| Metric | " + " | ".join(track.value for track in tracks) + " |",
+                      "| --- | " + " | ".join("---" for _ in tracks) + " |"]
+            for key, label in COORDINATION_FIELDS.items():
+                values = (_cell(getattr(ordered[track], key)) for track in tracks)
+                lines.append(f"| {label} | " + " | ".join(values) + " |")
+            lines.append("")
         for track in tracks:
             metrics = ordered[track]
             if metrics.error:
@@ -125,3 +134,15 @@ def write_report(report: BenchmarkReport, out_dir: Path,
     scorecard.write_text(markdown, encoding="utf-8")
     return results, scorecard
 
+
+
+COORDINATION_FIELDS = {
+    "ttfc_p50_ms": "Time to first commit p50 (ms)",
+    "clean_rebase_rate": "Clean rebase rate",
+    "sibling_reuse_rate": "Sibling reuse rate",
+    "slice_granularity_p50": "Slice granularity p50 (symbols)",
+    "sgp_auto_rebase_saves": "SGP auto-rebase saves",
+    "first_try_valid_call_rate": "First-try valid call rate",
+    "seam_signals_count": "Seam signals",
+    "needs_consolidation": "Needs consolidation",
+}

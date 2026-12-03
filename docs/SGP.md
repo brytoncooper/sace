@@ -32,6 +32,8 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 
 | `op` | Arguments and behavior |
 | --- | --- |
+| `head` | Return the head commit and snapshot of `tx.ref`. |
+| `branch` | Use `action: "list"` to list refs or `action: "create"` with `name` and `from_ref` to create a ref. Branch creation takes effect immediately. Create the branch before sending a pipeline that edits it. |
 | `list` | Canonical `list_containers` filters such as `prefix` and `paths_only`. |
 | `search` | Canonical `search_symbols` filters, including `query`. |
 | `grep` | Canonical `grep_graph` pattern and filters. |

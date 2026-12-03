@@ -281,6 +281,9 @@ async fn ui_v3_serves_apollo_workbench_with_sticky_graph_and_strict_csp() {
         "tab-activity",
         "tab-server",
         "Activity",
+        "Coordination &amp; SGP Scorecard",
+        "coordination-unique-sessions",
+        "coordination-in-flight-overlap-warnings",
         "Server",
         "graph-rail-lanes",
         "graph-main-sticky",
@@ -498,6 +501,30 @@ async fn status_reports_ram_breakdown_and_windowed_telemetry() {
     assert_eq!(telemetry["window"], "1h", "{status}");
     assert!(telemetry["session_count"].is_u64(), "{status}");
     assert!(telemetry["buckets"].is_array(), "{status}");
+
+    let coordination = status["coordination"]
+        .as_object()
+        .expect("coordination scorecard");
+    let fields = [
+        "unique_sessions",
+        "ttfc_p50_ms",
+        "clean_rebase_rate",
+        "sibling_reuse_rate",
+        "written_symbols_p50",
+        "sgp_calls",
+        "sgp_first_try_valid_rate",
+        "auto_rebase_saves",
+        "seam_smell_rate",
+        "in_flight_overlap_warnings",
+    ];
+    assert_eq!(coordination.len(), fields.len());
+    for field in fields {
+        assert!(
+            coordination.contains_key(field),
+            "missing coordination.{field}"
+        );
+    }
+    assert_eq!(coordination["unique_sessions"], 0);
 }
 
 #[tokio::test]

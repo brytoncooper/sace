@@ -132,6 +132,8 @@ class EvalConfig:
     timeout_s: float | None = None
     keep: bool = False
     worktree_resolver: bool = True
+    zero_instructions: bool = False
+    sace_metrics_file: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _fields_dict(self)
@@ -273,6 +275,21 @@ class ResourceSample:
     def from_dict(cls, data: dict[str, Any]) -> ResourceSample:
         return cls(**_known_fields(cls, data))
 
+@dataclass
+class CoordinationSummary:
+    """Per-task SACE coordination measurements. None means no usable sample."""
+
+    ttfc_p50_ms: int | None = None
+    clean_rebase_rate: float | None = None
+    sibling_reuse_rate: float | None = None
+    slice_granularity_p50: int | None = None
+    seam_signals_count: int | None = None
+    needs_consolidation: bool | None = None
+    sgp_auto_rebase_saves: int | None = None
+    first_try_valid_call_rate: float | None = None
+    mvcc_paths: dict[str, int] = field(default_factory=dict)
+
+
 
 @dataclass
 class TrackResult:
@@ -293,6 +310,7 @@ class TrackResult:
     error: str | None = None
     notes: list[str] = field(default_factory=list)
     wasted_turns: int = 0
+    coordination: dict[str, CoordinationSummary] = field(default_factory=dict)
 
     @property
     def tasks_total(self) -> int:
@@ -354,6 +372,8 @@ class TrackResult:
 
     def to_dict(self) -> dict[str, Any]:
         out = _fields_dict(self)
+        if not self.coordination:
+            out.pop("coordination")
         out["summary"] = self.summary()
         return out
 
@@ -362,6 +382,10 @@ class TrackResult:
         kwargs = _known_fields(cls, data)
         kwargs["agents"] = [AgentTelemetry.from_dict(a) for a in data.get("agents", [])]
         kwargs["samples"] = [ResourceSample.from_dict(s) for s in data.get("samples", [])]
+        kwargs["coordination"] = {
+            task_id: CoordinationSummary(**_known_fields(CoordinationSummary, summary))
+            for task_id, summary in (data.get("coordination") or {}).items()
+        }
         return cls(**kwargs)
 
 

@@ -196,6 +196,18 @@ export interface StatusPayload {
   auth_summary?: AuthSummary | null;
   connected_machines?: ConnectedMachine[];
   telemetry?: TelemetrySummary;
+  coordination?: {
+    unique_sessions: number;
+    ttfc_p50_ms: number | null;
+    clean_rebase_rate: number | null;
+    sibling_reuse_rate: number | null;
+    written_symbols_p50: number | null;
+    sgp_calls: number;
+    sgp_first_try_valid_rate: number | null;
+    auto_rebase_saves: number;
+    seam_smell_rate: number | null;
+    in_flight_overlap_warnings: number;
+  };
   memory_budget?: MemoryBudget;
   process?: ProcessStatus;
   server?: ServerMemory;

@@ -263,6 +263,10 @@ impl SessionCursor {
             let overflow = delivery.sibling_additions.split_off(cap);
             self.warnings.unreport_sibling_additions(&overflow);
         }
+        if delivery.branch_additions.len() > cap {
+            let overflow = delivery.branch_additions.split_off(cap);
+            self.warnings.unreport_branch_additions(overflow);
+        }
     }
 
     pub fn read_set(&self, args: &ApplyEditArgs) -> ApplyReadSet {
@@ -275,13 +279,15 @@ impl SessionCursor {
             .unwrap_or_default()
     }
 
-    pub(crate) fn on_tool_call_store(
+    pub(crate) fn on_tool_call_store_for_ref(
         &mut self,
         store: &dyn ObjectStore,
+        ref_name: &str,
         snapshot: &str,
         reads: &BTreeSet<SymbolId>,
     ) -> WarningDelivery {
-        self.warnings.on_tool_call_store(store, snapshot, reads)
+        self.warnings
+            .on_tool_call_store_for_ref(store, Some(ref_name), snapshot, reads)
     }
 
     /// Fold a detached read's observations (and the containers it read) into this session.
@@ -442,6 +448,60 @@ impl McpServer {
                 params: args.commit_params(tx_id),
             },
         );
+        let mut retries = 0usize;
+        for _ in 0..3 {
+            if committed.ok || !crate::sgp::clean_base_drift(&committed.result) {
+                break;
+            }
+            let rebased = self.handle(
+                store,
+                adapter,
+                &ToolRequest {
+                    session_id: req.session_id.clone(),
+                    tool: "rebase_tx".into(),
+                    params: json!({ "tx_id": tx_id }),
+                },
+            );
+            crate::stage_batch::merge_warnings(&mut committed.warnings, rebased.warnings);
+            if !rebased.ok || crate::sgp::has_conflicts(&rebased.result) {
+                committed = ToolResponse {
+                    ok: false,
+                    warnings: committed.warnings,
+                    result: rebased.result,
+                };
+                break;
+            }
+            let recheck = self
+                .commit_engine
+                .active_tx(tx_id)
+                .ok_or_else(|| "apply_edits transaction closed during auto-rebase".to_string())
+                .and_then(|tx| read_set.conflict(store, tx).map_err(|e| e.to_string()));
+            match recheck {
+                Ok(None) => {}
+                Ok(Some(conflict)) => {
+                    committed.ok = false;
+                    committed.result = conflict.into_result();
+                    break;
+                }
+                Err(error) => {
+                    committed.ok = false;
+                    committed.result = json!({ "error": error });
+                    break;
+                }
+            }
+            retries += 1;
+            let prior_warnings = std::mem::take(&mut committed.warnings);
+            committed = self.handle(
+                store,
+                adapter,
+                &ToolRequest {
+                    session_id: req.session_id.clone(),
+                    tool: "commit".into(),
+                    params: args.commit_params(tx_id),
+                },
+            );
+            crate::stage_batch::merge_warnings(&mut committed.warnings, prior_warnings);
+        }
         crate::stage_batch::merge_warnings(&mut committed.warnings, started.warnings);
         crate::stage_batch::merge_warnings(&mut committed.warnings, staged.warnings);
         if let Some(report) = test {
@@ -454,6 +514,10 @@ impl McpServer {
             committed.result["op_count"] = staged.result["op_count"].clone();
             committed.result["advisory_diagnostics"] =
                 staged.result["advisory_diagnostics"].clone();
+            if retries > 0 {
+                committed.result["auto_rebased"] = Value::Bool(true);
+                committed.result["auto_rebase_retries"] = json!(retries);
+            }
             committed
         } else {
             self.apply_failure(store, tx_id, args.keep_tx_on_error, committed)

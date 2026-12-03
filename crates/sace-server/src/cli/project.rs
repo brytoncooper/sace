@@ -7,6 +7,15 @@ const BEGIN: &str = "<!-- sace:begin -->";
 const END: &str = "<!-- sace:end -->";
 
 pub(super) fn configure(root: &Path, args: &[&str], client: Option<&str>) -> super::Result<()> {
+    configure_with_options(root, args, client, Some(sace_mcp::ToolProfile::Core))
+}
+
+pub(super) fn configure_with_options(
+    root: &Path,
+    args: &[&str],
+    client: Option<&str>,
+    agent_doc_profile: Option<sace_mcp::ToolProfile>,
+) -> super::Result<()> {
     let executable = std::env::current_exe()?;
     let home = super::home()?;
     let entry = json!({
@@ -44,14 +53,35 @@ pub(super) fn configure(root: &Path, args: &[&str], client: Option<&str>) -> sup
             write_mcp_json(&path, &entry)?;
         }
     }
-    let template = r"## Use SACE for agent work
+    if let Some(profile) = agent_doc_profile {
+        write_agent_docs(root, profile)?;
+    }
+    Ok(())
+}
 
-- Start agents in the existing project workspace. Select shared or local workspace mode in the agent harness.
-- Use the project's SACE MCP endpoint for repository reads, searches, edits, tests, and commits. Never create a Git worktree or ask the harness for worktree isolation.
-- Create a shared SACE branch from `origin-main` with `create_branch`, or use the branch assigned by your lead. Pass its name to `begin_tx` and read the transaction with its `tx_id`.
-- Assign parallel agents different symbols or modules on that branch. Use `stage_batch`, check `diff_tx`, and run `run_tests` against the staged transaction.
-- Use `rebase_tx` if the branch moves, resolve any reported symbol conflicts, and commit a small, coherent slice. Export to Git when opening a pull request.";
-    let block = format!("{BEGIN}\n{}\n{END}", template.trim_end());
+fn write_agent_docs(root: &Path, profile: sace_mcp::ToolProfile) -> super::Result<()> {
+    let (workflow, export) = if profile == sace_mcp::ToolProfile::Sgp {
+        (
+            r"- Use `sgp` (Symbol Graph Protocol) with `tx.ref` set to the shared SACE branch and `auto_rebase: true`. Batch exploration, then run `edit`, `test`, and `commit` steps in one pipeline.",
+            "\n- In SGP, use a `diff` step with `from`, `to`, and `seam_signals: true` for the post-wave check. Use a client connected with `--profile core` for `export_pr` if your client only exposes `sgp`.",
+        )
+    } else {
+        (
+            r"- Use the branch assigned by your lead or create one from `origin-main` with `create_branch`. Use `apply_edits` with `impacted_only: true` to stage and test changes before committing. If a branch update causes a conflict, use `rebase_tx` and resolve the reported symbol overlaps.",
+            "",
+        )
+    };
+    let block = format!(
+        r"{BEGIN}
+## Use SACE for agent work
+
+- Start agents in the existing project workspace. Use the project's SACE MCP endpoint for repository reads, searches, edits, tests, and commits. Never create a Git worktree or ask the harness for worktree isolation.
+- Assign parallel agents by role or goal on one shared SACE branch. Do not partition by file or folder or pre-audit the work for collisions.
+- Reuse existing symbols at HEAD and start with shared interfaces. Commit small compiling slices often so symbol-level MVCC and caller validation surface overlaps early.
+{workflow}
+- After a parallel wave, run `diff_refs(from, to, seam_signals: true)` before `export_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git when opening a pull request.{export}
+{END}"
+    );
     for file in ["AGENTS.md", "CLAUDE.md"] {
         let path = root.join(file);
         let text = read_text(&path)?;
@@ -157,10 +187,137 @@ fn reject_symlink(path: &Path) -> super::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_block;
+    use super::{configure, replace_block};
+    use crate::cli::{Result, up};
+    use sace_mcp::ToolProfile;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Result<Self> {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("sace-cli-project-{}-{nonce}", std::process::id()));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn managed_block_updates_in_place() -> super::super::Result<()> {
+    fn managed_docs_use_role_based_coordination() -> Result<()> {
+        let root = Scratch::new()?;
+        configure(&root.0, &["mcp", "--repo", "demo"], Some("claude"))?;
+        for file in ["AGENTS.md", "CLAUDE.md"] {
+            let text = fs::read_to_string(root.0.join(file))?;
+            assert!(text.contains("by role or goal"));
+            assert!(text.contains("Do not partition by file or folder"));
+            assert!(text.contains("small compiling slices"));
+            assert!(text.contains("diff_refs(from, to, seam_signals: true)"));
+            assert!(text.contains("Never create a Git worktree"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn connect_sets_profile_in_every_client_and_updates_agent_docs() -> Result<()> {
+        let root = Scratch::new()?;
+        let token_path = up::project_token(&root.0, "demo")?;
+        crate::cli::write_private(&token_path, b"unused test token")?;
+        let agent_doc = root.0.join("AGENTS.md");
+        fs::write(
+            &agent_doc,
+            "# Project\n\n<!-- sace:begin -->\nold instructions\n<!-- sace:end -->\n\n## Local rules\n",
+        )?;
+
+        for (profile, present, absent) in [
+            (
+                ToolProfile::Sgp,
+                "`sgp` (Symbol Graph Protocol)",
+                "`apply_edits`",
+            ),
+            (
+                ToolProfile::Core,
+                "`apply_edits`",
+                "`sgp` (Symbol Graph Protocol)",
+            ),
+        ] {
+            up::connect(&root.0, &root.0, "demo", None, profile, true)?;
+            let args = ["mcp", "--repo", "demo", "--profile", profile.as_str()];
+            for path in [".mcp.json", ".cursor/mcp.json", ".agents/mcp_config.json"] {
+                let config: Value = serde_json::from_slice(&fs::read(root.0.join(path))?)?;
+                assert_eq!(config["mcpServers"]["sace"]["args"], json!(args));
+            }
+            let codex = fs::read_to_string(root.0.join(".codex/config.toml"))?;
+            assert!(codex.contains(&format!("args = {}", serde_json::to_string(&args)?)));
+
+            for path in ["AGENTS.md", "CLAUDE.md"] {
+                let text = fs::read_to_string(root.0.join(path))?;
+                assert!(text.contains(present));
+                assert!(!text.contains(absent));
+                assert_eq!(text.matches(super::BEGIN).count(), 1);
+                assert_eq!(text.matches(super::END).count(), 1);
+            }
+            let text = fs::read_to_string(&agent_doc)?;
+            assert!(text.starts_with("# Project\n\n"));
+            assert!(text.ends_with("\n\n## Local rules\n"));
+            assert!(!text.contains("old instructions"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_agent_md_skips_creating_or_updating_both_docs() -> Result<()> {
+        let root = Scratch::new()?;
+        let token_path = up::project_token(&root.0, "demo")?;
+        crate::cli::write_private(&token_path, b"unused test token")?;
+        let docs = ["AGENTS.md", "CLAUDE.md"].map(|name| root.0.join(name));
+
+        up::connect(
+            &root.0,
+            &root.0,
+            "demo",
+            Some("claude"),
+            ToolProfile::Sgp,
+            false,
+        )?;
+        assert!(root.0.join(".mcp.json").is_file());
+        for path in &docs {
+            assert!(!path.exists());
+            fs::write(path, super::BEGIN)?;
+        }
+
+        up::connect(
+            &root.0,
+            &root.0,
+            "demo",
+            Some("claude"),
+            ToolProfile::Core,
+            false,
+        )?;
+        for path in docs {
+            assert_eq!(fs::read_to_string(path)?, super::BEGIN);
+        }
+        let config: Value = serde_json::from_slice(&fs::read(root.0.join(".mcp.json"))?)?;
+        assert_eq!(
+            config["mcpServers"]["sace"]["args"],
+            json!(["mcp", "--repo", "demo", "--profile", "core"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_block_updates_in_place() -> Result<()> {
         let text = replace_block("# Project\n", "BEGIN", "END", "BEGIN\nfirst\nEND")?;
         let updated = replace_block(&text, "BEGIN", "END", "BEGIN\nsecond\nEND")?;
         assert_eq!(updated, "# Project\n\nBEGIN\nsecond\nEND\n");

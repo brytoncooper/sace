@@ -134,11 +134,9 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("main");
         if let Ok(snap_id) = Self::head_snapshot_id(store, ref_name) {
-            let tail = self.session_cursor(&req.session_id).on_tool_call_store(
-                store,
-                &snap_id,
-                &BTreeSet::new(),
-            );
+            let tail = self
+                .session_cursor(&req.session_id)
+                .on_tool_call_store_for_ref(store, ref_name, &snap_id, &BTreeSet::new());
             merge_warnings(&mut warnings, tail);
         }
         self.session_cursor(&req.session_id)
@@ -273,8 +271,8 @@ impl McpServer {
     }
 }
 
-/// Fold the stale-contract warnings (and `sibling_additions`) one per-op call delivered into the
-/// batch's reply.
+/// Fold the stale-contract warnings (and sibling / branch additions) one per-op call delivered into
+/// the batch's reply.
 pub(crate) fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) {
     for item in more.shown {
         if !into.shown.contains(&item) {
@@ -283,6 +281,24 @@ pub(crate) fn merge_warnings(into: &mut WarningDelivery, more: WarningDelivery) 
     }
     into.overflow_count = into.overflow_count.max(more.overflow_count);
     into.add_sibling_additions(more.sibling_additions);
+    into.add_branch_additions(more.branch_additions);
+    if let Some(reused) = more.sibling_additions_reused {
+        let total = into
+            .sibling_additions_reused
+            .unwrap_or(0)
+            .saturating_add(reused);
+        if total > 0 {
+            into.sibling_additions_reused = Some(total);
+        }
+    }
+    for item in more.in_flight_overlap {
+        if into.in_flight_overlap.len() >= 5 {
+            break;
+        }
+        if !into.in_flight_overlap.contains(&item) {
+            into.in_flight_overlap.push(item);
+        }
+    }
 }
 
 #[cfg(test)]

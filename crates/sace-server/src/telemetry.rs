@@ -105,6 +105,7 @@ fn append_event(path: &Path, event: &MetricEvent, rotate_bytes: u64) -> io::Resu
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct MetricEvent {
     pub ts_ms: u64,
     pub repo: String,
@@ -127,6 +128,30 @@ pub(crate) struct MetricEvent {
     pub staged_symbols: Option<usize>,
     pub test_command: Option<String>,
     pub test_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_symbols: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sgp_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rebase_retries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebase_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_phase_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_additions_shown: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_additions_reused: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_overlap_warnings: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_signals_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_consolidation: Option<bool>,
 }
 
 impl MetricEvent {
@@ -154,15 +179,49 @@ impl MetricEvent {
             response_bytes: 0,
             truncated: false,
             error_code: None,
-            branch: branch(tool, args),
+            branch: if tool == "sgp" {
+                branch(tool, &args["tx"])
+            } else {
+                branch(tool, args)
+            },
             staged_symbols: matches!(tool, "stage_batch" | "apply_edits")
                 .then(|| args["ops"].as_array().map(Vec::len))
                 .flatten(),
-            test_command: (tool == "run_tests")
-                .then(|| test_program(&args["command"]))
-                .flatten(),
+            test_command: match tool {
+                "run_tests" => request_test_program(args),
+                "sgp" => args["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|step| step["op"] == "test")
+                    .find_map(request_test_program),
+                _ => None,
+            },
             test_passed: None,
+            tool_profile: None,
+            committed: None,
+            written_symbols: None,
+            sgp_steps: None,
+            auto_rebase_retries: None,
+            rebase_outcome: None,
+            two_phase_path: None,
+            sibling_additions_shown: None,
+            sibling_additions_reused: None,
+            in_flight_overlap_warnings: None,
+            seam_signals_count: None,
+            needs_consolidation: None,
         }
+    }
+
+    // Legacy rows stored the full session hash. Its prefix is the current session tag.
+    fn session_key(&self) -> &str {
+        let id = self.session_id.as_str();
+        if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return id
+                .get(..crate::session_token::SESSION_TAG_LEN)
+                .unwrap_or(id);
+        }
+        id
     }
 
     pub(crate) fn finish(mut self, reply: &Value, response: Option<&Value>, now_ms: u64) -> Self {
@@ -185,10 +244,87 @@ impl MetricEvent {
                 .or_else(|| result["written_symbols"].as_array().map(Vec::len))
                 .or(self.staged_symbols);
         }
-        if self.tool == "run_tests" {
-            self.test_passed = result["passed"].as_bool();
+        match self.tool.as_str() {
+            "sgp" => self.finish_sgp(result),
+            "run_tests" => self.test_passed = result["passed"].as_bool(),
+            "rebase_tx" => self.rebase_outcome = rebase_outcome(result, self.ok),
+            "diff_refs" => self.record_seams(result),
+            "export_pr" => self.record_seams(&result["consolidation"]),
+            tool if is_commit(tool) => self.record_commit(result, self.ok),
+            _ => {}
         }
+        let warnings = &response["warnings"];
+        self.sibling_additions_shown = sum_counts(
+            count(&warnings["sibling_additions"]),
+            count(&warnings["branch_additions"]),
+        );
+        self.sibling_additions_reused = count(&warnings["sibling_additions_reused"])
+            .or_else(|| count(&result["sibling_additions_reused"]));
+        self.in_flight_overlap_warnings = count(&warnings["in_flight_overlap"]);
         self
+    }
+
+    fn record_commit(&mut self, result: &Value, committed: bool) {
+        self.committed = Some(committed);
+        self.auto_rebase_retries = count(&result["auto_rebase_retries"]);
+        if committed {
+            self.written_symbols = count(&result["written_symbols"])
+                .or_else(|| count(&result["written_symbols_count"]));
+            self.two_phase_path = result
+                .pointer("/two_phase/path")
+                .or_else(|| result.get("two_phase_path"))
+                .and_then(Value::as_str)
+                .filter(|path| matches!(*path, "fast_forward" | "orthogonal" | "revalidated"))
+                .map(ToOwned::to_owned);
+        }
+    }
+
+    fn record_seams(&mut self, result: &Value) {
+        self.seam_signals_count =
+            count(&result["signal_count"]).or_else(|| count(&result["seam_signals"]));
+        self.needs_consolidation = result["needs_consolidation"].as_bool();
+    }
+
+    fn finish_sgp(&mut self, result: &Value) {
+        self.committed = Some(false);
+        let failure = &result["error"];
+        let detail = &failure["detail"];
+        if failure["op"] == "commit" && is_coordination_conflict(detail) {
+            self.error_code = Some("WriteConflict".to_owned());
+        }
+        let failed_step_executed = detail.is_object()
+            && !matches!(
+                failure["code"].as_str(),
+                Some("invalid_ref" | "ambiguous_target")
+            );
+        self.sgp_steps = result["steps"]
+            .as_array()
+            .map(|steps| steps.len() + usize::from(failed_step_executed));
+        for step in result["steps"].as_array().into_iter().flatten() {
+            let outcome = &step["result"];
+            self.truncated |= outcome["truncated"] == true;
+            match step["op"].as_str() {
+                Some("commit") => self.record_commit(outcome, true),
+                Some("test") => {
+                    if let Some(passed) = outcome["passed"].as_bool() {
+                        self.test_passed = Some(self.test_passed.unwrap_or(true) && passed);
+                    }
+                }
+                Some("diff") if outcome["needs_consolidation"].is_boolean() => {
+                    self.record_seams(outcome);
+                }
+                _ => {}
+            }
+        }
+        if failure["op"] == "test" {
+            self.truncated |= detail["truncated"] == true;
+            if let Some(passed) = detail["passed"].as_bool() {
+                self.test_passed = Some(self.test_passed.unwrap_or(true) && passed);
+            }
+        }
+        self.auto_rebase_retries = count(&result["auto_rebase_retries"])
+            .or_else(|| count(&detail["auto_rebase_retries"]))
+            .or(self.auto_rebase_retries);
     }
 }
 
@@ -205,7 +341,7 @@ fn tool_name(name: &Value) -> &str {
             .filter_map(|tool| tool["name"].as_str().map(ToOwned::to_owned))
             .collect()
     });
-    if names.contains(name) {
+    if matches!(name, "initialize" | "sgp") || names.contains(name) {
         name
     } else {
         "unknown_tool"
@@ -337,6 +473,7 @@ pub(crate) struct StatsReport {
     pub tools: BTreeMap<String, ToolStats>,
     pub error_codes: BTreeMap<String, usize>,
     pub friction_hints: Vec<String>,
+    pub coordination: CoordinationScorecard,
 }
 
 #[derive(Debug, Serialize)]
@@ -415,7 +552,7 @@ pub(crate) fn summarize(events: &[MetricEvent], filter: StatsFilter<'_>) -> Stat
     for event in &events {
         totals.record(event);
         tools.entry(&event.tool).or_default().record(event);
-        report.total_commits += usize::from(event.ok && is_commit(&event.tool));
+        report.total_commits += usize::from(coordination::committed(event));
         report.truncated_calls += usize::from(event.truncated);
         if let Some(code) = &event.error_code {
             *report.error_codes.entry(code.clone()).or_default() += 1;
@@ -434,6 +571,7 @@ pub(crate) fn summarize(events: &[MetricEvent], filter: StatsFilter<'_>) -> Stat
         .into_iter()
         .map(|(tool, samples)| (tool.to_owned(), samples.summarize()))
         .collect();
+    report.coordination = coordination::build_coordination(&events);
     report.friction_hints = friction_hints(&events, &report);
     report
 }
@@ -441,35 +579,50 @@ pub(crate) fn summarize(events: &[MetricEvent], filter: StatsFilter<'_>) -> Stat
 #[derive(Default)]
 struct SessionWorkflow {
     read_streak: usize,
-    began_tx: bool,
+    manual: ManualWorkflow,
+    uses_compound_edits: bool,
+    initialized: bool,
+    committed: bool,
 }
 
 fn friction_hints(events: &[&MetricEvent], report: &StatsReport) -> Vec<String> {
     let mut hints = Vec::new();
-    let mut sessions = BTreeMap::<&str, SessionWorkflow>::new();
+    let mut sessions = BTreeMap::<(&str, &str), SessionWorkflow>::new();
     let mut read_bursts = 0;
-    let mut manual_commit = false;
     let mut commit_attempts = 0_usize;
     let mut conflicts = 0;
+    let mut oversized = 0;
     for event in events {
-        let session = sessions.entry(&event.session_id).or_default();
+        let session = sessions
+            .entry((&event.repo, event.session_key()))
+            .or_default();
+        session.uses_compound_edits |= matches!(event.tool.as_str(), "sgp" | "apply_edits")
+            || event.tool_profile.as_deref() == Some("sgp");
+        session.initialized |= event.tool == "initialize" && event.ok;
+        session.committed |= coordination::committed(event);
         if event.tool == "read_symbol" {
             session.read_streak += 1;
             read_bursts += usize::from(session.read_streak == 3);
         } else {
             session.read_streak = 0;
         }
-        session.began_tx |= event.tool == "begin_tx" && event.ok;
-        manual_commit |= event.tool == "commit" && session.began_tx;
-        if is_commit(&event.tool) {
-            commit_attempts += 1;
-            if matches!(
-                event.error_code.as_deref(),
-                Some("WriteConflict" | "StaleRead")
-            ) {
-                conflicts += 1;
-            }
-        }
+        session.manual = match (session.manual, event.tool.as_str(), event.ok) {
+            (ManualWorkflow::None, "begin_tx", true) => ManualWorkflow::Began,
+            (ManualWorkflow::Began, "commit", _) => ManualWorkflow::Committed,
+            (state, _, _) => state,
+        };
+        let conflict = coordination::coordination_conflict(event);
+        let landed = coordination::committed(event);
+        commit_attempts +=
+            usize::from(is_commit(&event.tool) || event.tool == "sgp" && (landed || conflict));
+        conflicts += usize::from(conflict && event.tool != "rebase_tx");
+        oversized += usize::from(
+            landed
+                && event
+                    .written_symbols
+                    .or(event.staged_symbols)
+                    .is_some_and(|n| n > 20),
+        );
     }
     if read_bursts > 0 {
         hints.push(format!(
@@ -496,13 +649,27 @@ fn friction_hints(events: &[&MetricEvent], report: &StatsReport) -> Vec<String> 
             report.truncated_calls, report.total_calls
         ));
     }
-    if manual_commit && !report.tools.contains_key("apply_edits") {
+    if sessions.values().any(|session| {
+        matches!(session.manual, ManualWorkflow::Committed) && !session.uses_compound_edits
+    }) {
         hints.push("Try apply_edits to stage and commit in one call.".to_owned());
     }
     if commit_attempts > 0 && conflicts >= commit_attempts.saturating_mul(15).div_ceil(100) {
         hints.push(format!(
-            "{conflicts}/{commit_attempts} commit attempts hit conflicts or stale reads. Try smaller slices or disjoint symbol assignments."
+            "Possible hot-spot contention. {conflicts}/{commit_attempts} commit attempts hit conflicts or stale reads. Try smaller slices or disjoint symbol assignments."
         ));
+    }
+    if oversized > 0 {
+        hints.push(format!(
+            "Commits writing more than 20 symbols ({oversized}). Try smaller compiling slices."
+        ));
+    }
+    let idle = sessions
+        .values()
+        .filter(|session| session.initialized && !session.committed)
+        .count();
+    if idle > 0 {
+        hints.push(format!("Initialized sessions with zero commits ({idle})."));
     }
     hints
 }
@@ -564,6 +731,7 @@ pub(crate) fn format_report(report: &StatsReport) -> String {
         report.overall_p50_ms,
         report.overall_p95_ms,
     );
+    coordination::format_coordination(&mut out, &report.coordination);
     if !report.tools.is_empty() {
         let _ = writeln!(
             out,
@@ -596,6 +764,384 @@ pub(crate) fn format_report(report: &StatsReport) -> String {
         }
     }
     out
+}
+
+fn request_test_program(args: &Value) -> Option<String> {
+    test_program(&args["command"]).or_else(|| {
+        let program = args["commands"].as_array()?.first()?.as_array()?.first()?;
+        test_program(program)
+    })
+}
+
+fn count(value: &Value) -> Option<usize> {
+    value
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .or_else(|| value.as_array().map(Vec::len))
+}
+
+fn sum_counts(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    (a.is_some() || b.is_some()).then(|| a.unwrap_or(0).saturating_add(b.unwrap_or(0)))
+}
+
+fn rebase_outcome(result: &Value, ok: bool) -> Option<String> {
+    let outcome = if is_coordination_conflict(result) {
+        "conflict"
+    } else if !ok {
+        return None;
+    } else if result["base_changed"] == false || result["noop"] == true {
+        "noop"
+    } else {
+        "clean"
+    };
+    Some(outcome.to_owned())
+}
+
+fn is_coordination_conflict(result: &Value) -> bool {
+    let has_conflicting_items = ["conflicting_symbols", "conflicting_containers"]
+        .iter()
+        .any(|key| {
+            result[*key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        });
+    has_conflicting_items
+        || result["conflict"] == true && result["needs_rebase"] != true
+        || matches!(
+            result["code"].as_str(),
+            Some("WriteConflict" | "StaleRead" | "write_conflict" | "stale_read_conflict")
+        )
+        || result["error"].as_str().is_some_and(|message| {
+            message.starts_with("write conflict") || message.starts_with("container conflict")
+        })
+}
+
+/// Coordination metrics shared by the CLI and the status API.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct CoordinationScorecard {
+    pub unique_sessions: usize,
+    pub peak_concurrent_sessions: usize,
+    pub ttfc_p50_ms: u64,
+    pub ttfc_p95_ms: u64,
+    pub sessions_with_commits: usize,
+    pub clean_rebases: usize,
+    pub conflict_aborts: usize,
+    pub clean_rebase_rate: f64,
+    pub mvcc_paths: coordination::MvccPaths,
+    pub sibling_additions_shown: usize,
+    pub sibling_additions_reused: usize,
+    pub sibling_reuse_rate: f64,
+    pub in_flight_overlap_warnings: usize,
+    pub written_symbols_p50: u64,
+    pub written_symbols_p95: u64,
+    pub commits_per_session: f64,
+    pub sgp_calls: usize,
+    pub sgp_avg_steps: f64,
+    pub sgp_first_try_valid_rate: f64,
+    pub auto_rebase_saves: usize,
+    pub seam_waves_checked: usize,
+    pub seam_waves_needing_consolidation: usize,
+    pub seam_smell_rate: f64,
+    pub seam_avg_signals: f64,
+}
+
+mod coordination {
+    use super::{CoordinationScorecard, MetricEvent, is_commit, percentile, ratio};
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Default, Serialize)]
+    pub(crate) struct MvccPaths {
+        pub fast_forward: usize,
+        pub orthogonal: usize,
+        pub revalidated: usize,
+        pub write_conflict: usize,
+    }
+
+    struct ObservedSession<'a> {
+        first_seen: u64,
+        last_seen: u64,
+        initialized: Option<u64>,
+        first_commit: Option<u64>,
+        commits: usize,
+        branches: BTreeMap<&'a str, (u64, u64)>,
+    }
+
+    impl<'a> ObservedSession<'a> {
+        fn new(event: &MetricEvent) -> Self {
+            Self {
+                first_seen: event.ts_ms,
+                last_seen: event.ts_ms,
+                initialized: None,
+                first_commit: None,
+                commits: 0,
+                branches: BTreeMap::new(),
+            }
+        }
+
+        fn record(&mut self, event: &'a MetricEvent) {
+            let finished = event.ts_ms.saturating_add(event.duration_ms);
+            self.first_seen = self.first_seen.min(event.ts_ms);
+            self.last_seen = self.last_seen.max(finished);
+            if event.tool == "initialize" && event.ok {
+                self.initialized = Some(
+                    self.initialized
+                        .map_or(event.ts_ms, |ts| ts.min(event.ts_ms)),
+                );
+            }
+            if committed(event) {
+                self.first_commit = Some(self.first_commit.map_or(finished, |ts| ts.min(finished)));
+                self.commits += 1;
+            }
+            if let Some(branch) = event.branch.as_deref() {
+                let span = self
+                    .branches
+                    .entry(branch)
+                    .or_insert((event.ts_ms, finished));
+                span.0 = span.0.min(event.ts_ms);
+                span.1 = span.1.max(finished);
+            }
+        }
+
+        fn time_to_first_commit(&self) -> Option<u64> {
+            Some(
+                self.first_commit?
+                    .saturating_sub(self.initialized.unwrap_or(self.first_seen)),
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct CoordinationSamples<'a> {
+        score: CoordinationScorecard,
+        sessions: BTreeMap<(&'a str, &'a str), ObservedSession<'a>>,
+        writes: Vec<u64>,
+        sgp_steps: usize,
+        sgp_valid: usize,
+        sgp_validation_outcomes: usize,
+        clean_retries: usize,
+        seam_signals: usize,
+        seam_signal_samples: usize,
+    }
+
+    impl<'a> CoordinationSamples<'a> {
+        fn record(&mut self, event: &'a MetricEvent) {
+            if !event.session_id.is_empty() {
+                self.sessions
+                    .entry((&event.repo, event.session_key()))
+                    .or_insert_with(|| ObservedSession::new(event))
+                    .record(event);
+            }
+            let retries = event.auto_rebase_retries.unwrap_or(0);
+            self.clean_retries = self.clean_retries.saturating_add(retries);
+            if committed(event) {
+                if let Some(count) = event.written_symbols.or(event.staged_symbols) {
+                    self.writes.push(u64::try_from(count).unwrap_or(u64::MAX));
+                }
+                self.score.auto_rebase_saves = self.score.auto_rebase_saves.saturating_add(retries);
+            }
+            self.score.clean_rebases +=
+                usize::from(event.rebase_outcome.as_deref() == Some("clean"));
+            self.score.conflict_aborts += usize::from(coordination_conflict(event));
+            let paths = &mut self.score.mvcc_paths;
+            match event.two_phase_path.as_deref() {
+                Some("fast_forward") => paths.fast_forward += 1,
+                Some("orthogonal") => paths.orthogonal += 1,
+                Some("revalidated") => paths.revalidated += 1,
+                _ if write_conflict(event) => paths.write_conflict += 1,
+                _ => {}
+            }
+            self.score.sibling_additions_shown = self
+                .score
+                .sibling_additions_shown
+                .saturating_add(event.sibling_additions_shown.unwrap_or(0));
+            self.score.sibling_additions_reused = self
+                .score
+                .sibling_additions_reused
+                .saturating_add(event.sibling_additions_reused.unwrap_or(0));
+            self.score.in_flight_overlap_warnings = self
+                .score
+                .in_flight_overlap_warnings
+                .saturating_add(event.in_flight_overlap_warnings.unwrap_or(0));
+            if event.tool == "sgp" {
+                self.score.sgp_calls += 1;
+                self.sgp_steps = self.sgp_steps.saturating_add(event.sgp_steps.unwrap_or(0));
+                if let Some(valid) = sgp_validity(event) {
+                    self.sgp_validation_outcomes += 1;
+                    self.sgp_valid += usize::from(valid);
+                }
+            }
+            if let Some(needs_consolidation) = event.needs_consolidation {
+                self.score.seam_waves_checked += 1;
+                self.score.seam_waves_needing_consolidation += usize::from(needs_consolidation);
+                if let Some(signals) = event.seam_signals_count {
+                    self.seam_signals = self.seam_signals.saturating_add(signals);
+                    self.seam_signal_samples += 1;
+                }
+            }
+        }
+
+        fn finish(mut self) -> CoordinationScorecard {
+            let score = &mut self.score;
+            score.unique_sessions = self.sessions.len();
+            score.peak_concurrent_sessions = peak_concurrent_sessions(&self.sessions);
+            let mut ttfc: Vec<_> = self
+                .sessions
+                .values()
+                .filter_map(ObservedSession::time_to_first_commit)
+                .collect();
+            ttfc.sort_unstable();
+            score.sessions_with_commits = ttfc.len();
+            score.ttfc_p50_ms = percentile(&ttfc, 50);
+            score.ttfc_p95_ms = percentile(&ttfc, 95);
+            let commits = self.sessions.values().map(|session| session.commits).sum();
+            score.commits_per_session = ratio(commits, score.unique_sessions);
+
+            self.writes.sort_unstable();
+            score.written_symbols_p50 = percentile(&self.writes, 50);
+            score.written_symbols_p95 = percentile(&self.writes, 95);
+            let clean = score.clean_rebases.saturating_add(self.clean_retries);
+            score.clean_rebase_rate = ratio(clean, clean.saturating_add(score.conflict_aborts));
+            score.sibling_reuse_rate = ratio(
+                score.sibling_additions_reused,
+                score.sibling_additions_shown,
+            );
+            score.sgp_avg_steps = ratio(self.sgp_steps, score.sgp_calls);
+            score.sgp_first_try_valid_rate = ratio(self.sgp_valid, self.sgp_validation_outcomes);
+            score.seam_smell_rate = ratio(
+                score.seam_waves_needing_consolidation,
+                score.seam_waves_checked,
+            );
+            score.seam_avg_signals = ratio(self.seam_signals, self.seam_signal_samples);
+            self.score
+        }
+    }
+
+    pub(super) fn build_coordination(events: &[&MetricEvent]) -> CoordinationScorecard {
+        let mut samples = CoordinationSamples::default();
+        for event in events {
+            samples.record(event);
+        }
+        samples.finish()
+    }
+
+    pub(super) fn committed(event: &MetricEvent) -> bool {
+        event
+            .committed
+            .unwrap_or_else(|| event.ok && is_commit(&event.tool))
+    }
+
+    fn write_conflict(event: &MetricEvent) -> bool {
+        matches!(
+            event.error_code.as_deref(),
+            Some("WriteConflict" | "write_conflict" | "conflict")
+        )
+    }
+
+    pub(super) fn coordination_conflict(event: &MetricEvent) -> bool {
+        event.rebase_outcome.as_deref() == Some("conflict")
+            || (is_commit(&event.tool) || event.tool == "sgp")
+                && (write_conflict(event)
+                    || matches!(
+                        event.error_code.as_deref(),
+                        Some("StaleRead" | "stale_read_conflict")
+                    ))
+    }
+
+    fn sgp_validity(event: &MetricEvent) -> Option<bool> {
+        match event.error_code.as_deref() {
+            Some(
+                "invalid_arguments" | "invalid_op" | "invalid_ref" | "bad_step_reference"
+                | "unknown_handle" | "incomplete_target" | "target_not_found" | "ambiguous_target"
+                | "RPC-32602",
+            ) => Some(false),
+            Some("test_failed" | "conflict" | "needs_rebase") => Some(true),
+            _ => (event.ok || event.sgp_steps.is_some_and(|steps| steps > 0)).then_some(true),
+        }
+    }
+
+    // A session is observable from its first event through the completion of its last event.
+    // Compute the peak on any one repository and branch. Branchless calls extend a session's
+    // span when exactly one branch is known (or when all calls use the default branch).
+    fn peak_concurrent_sessions(sessions: &BTreeMap<(&str, &str), ObservedSession<'_>>) -> usize {
+        let mut branches = BTreeMap::<(&str, &str), BTreeMap<u64, (usize, usize)>>::new();
+        for (&(repo, _), session) in sessions {
+            if session.branches.len() <= 1 {
+                let branch = session.branches.keys().next().copied().unwrap_or("main");
+                let times = branches.entry((repo, branch)).or_default();
+                times.entry(session.first_seen).or_default().0 += 1;
+                times.entry(session.last_seen).or_default().1 += 1;
+            } else {
+                for (&branch, &(start, end)) in &session.branches {
+                    let times = branches.entry((repo, branch)).or_default();
+                    times.entry(start).or_default().0 += 1;
+                    times.entry(end).or_default().1 += 1;
+                }
+            }
+        }
+        let mut peak = 0;
+        for timeline in branches.values() {
+            let mut active = 0;
+            for &(starts, ends) in timeline.values() {
+                active += starts;
+                peak = peak.max(active);
+                active -= ends;
+            }
+        }
+        peak
+    }
+
+    pub(super) fn format_coordination(out: &mut String, score: &CoordinationScorecard) {
+        use std::fmt::Write as _;
+
+        let _ = writeln!(
+            out,
+            "\nCoordination scorecard\n\
+             Sessions     {} observed · {} peak on one branch · {} with commits\n\
+             First commit p50 {} ms · p95 {} ms\n\
+             Rebases      {} clean · {} conflict aborts · {:.1}% clean incl. automatic retries\n\
+             MVCC paths   {} fast-forward · {} orthogonal · {} revalidated · {} write conflicts\n\
+             Sibling reuse {}/{} additions ({:.1}%) · {} in-flight overlap warnings\n\
+             Commit size  p50 {} symbols · p95 {} symbols · {:.1} commits per session\n\
+             SGP          {} calls · {:.1} steps/call · {:.1}% valid on first try · {} auto-rebase saves\n\
+             Seam checks  {}/{} need consolidation ({:.1}%) · {:.1} signals per wave",
+            score.unique_sessions,
+            score.peak_concurrent_sessions,
+            score.sessions_with_commits,
+            score.ttfc_p50_ms,
+            score.ttfc_p95_ms,
+            score.clean_rebases,
+            score.conflict_aborts,
+            score.clean_rebase_rate * 100.0,
+            score.mvcc_paths.fast_forward,
+            score.mvcc_paths.orthogonal,
+            score.mvcc_paths.revalidated,
+            score.mvcc_paths.write_conflict,
+            score.sibling_additions_reused,
+            score.sibling_additions_shown,
+            score.sibling_reuse_rate * 100.0,
+            score.in_flight_overlap_warnings,
+            score.written_symbols_p50,
+            score.written_symbols_p95,
+            score.commits_per_session,
+            score.sgp_calls,
+            score.sgp_avg_steps,
+            score.sgp_first_try_valid_rate * 100.0,
+            score.auto_rebase_saves,
+            score.seam_waves_needing_consolidation,
+            score.seam_waves_checked,
+            score.seam_smell_rate * 100.0,
+            score.seam_avg_signals,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum ManualWorkflow {
+    #[default]
+    None,
+    Began,
+    Committed,
 }
 
 #[cfg(test)]
@@ -635,6 +1181,18 @@ mod tests {
             staged_symbols: None,
             test_command: None,
             test_passed: None,
+            tool_profile: None,
+            committed: None,
+            written_symbols: None,
+            sgp_steps: None,
+            auto_rebase_retries: None,
+            rebase_outcome: None,
+            two_phase_path: None,
+            sibling_additions_shown: None,
+            sibling_additions_reused: None,
+            in_flight_overlap_warnings: None,
+            seam_signals_count: None,
+            needs_consolidation: None,
         }
     }
 
@@ -740,6 +1298,129 @@ mod tests {
     }
 
     #[test]
+    fn stats_json_includes_coordination_scorecard() -> serde_json::Result<()> {
+        let report = summarize(&[event("commit", 7)], StatsFilter::default());
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["coordination"]["sessions_with_commits"], 1);
+        assert!(format_report(&report).contains("Coordination scorecard"));
+        Ok(())
+    }
+
+    #[test]
+    fn summarizes_coordination_with_legacy_session_fallback() {
+        let mut init = event("initialize", 1);
+        init.ts_ms = 10;
+        init.tool_profile = Some("sgp".into());
+        let mut sgp = event("sgp", 20);
+        sgp.ts_ms = 70;
+        sgp.committed = Some(true);
+        sgp.written_symbols = Some(3);
+        sgp.sgp_steps = Some(4);
+        sgp.auto_rebase_retries = Some(2);
+        sgp.two_phase_path = Some("orthogonal".into());
+        sgp.sibling_additions_shown = Some(4);
+        sgp.sibling_additions_reused = Some(1);
+        sgp.in_flight_overlap_warnings = Some(1);
+        sgp.branch = Some("feature".into());
+        let mut legacy_read = event("head", 1);
+        legacy_read.ts_ms = 60;
+        legacy_read.session_id = "a".repeat(64);
+        legacy_read.branch = Some("feature".into());
+        let mut legacy_commit = legacy_read.clone();
+        legacy_commit.session_id = "a".repeat(crate::session_token::SESSION_TAG_LEN);
+        legacy_commit.tool = "commit".into();
+        legacy_commit.ts_ms = 200;
+        legacy_commit.staged_symbols = Some(21);
+        let mut other_branch = legacy_read.clone();
+        other_branch.session_id = "session-c".into();
+        other_branch.branch = Some("other".into());
+        let mut clean = event("rebase_tx", 1);
+        clean.rebase_outcome = Some("clean".into());
+        let mut noop = clean.clone();
+        noop.rebase_outcome = Some("noop".into());
+        let mut conflict = event("sgp", 1);
+        conflict.ok = false;
+        conflict.committed = Some(false);
+        conflict.sgp_steps = Some(2);
+        conflict.error_code = Some("conflict".into());
+        let mut invalid = conflict.clone();
+        invalid.sgp_steps = Some(0);
+        invalid.error_code = Some("invalid_op".into());
+        let mut seam = event("diff_refs", 1);
+        seam.needs_consolidation = Some(true);
+        seam.seam_signals_count = Some(6);
+        let mut clean_seam = seam.clone();
+        clean_seam.needs_consolidation = Some(false);
+        clean_seam.seam_signals_count = Some(0);
+        let report = summarize(
+            &[
+                sgp,
+                legacy_read,
+                legacy_commit,
+                other_branch,
+                init,
+                clean,
+                noop,
+                conflict,
+                invalid,
+                seam,
+                clean_seam,
+            ],
+            StatsFilter::default(),
+        );
+        assert_eq!(report.total_commits, 2);
+        let score = report.coordination;
+        assert_eq!(score.unique_sessions, 3);
+        assert_eq!(score.peak_concurrent_sessions, 2);
+        assert_eq!(score.sessions_with_commits, 2);
+        assert_eq!((score.ttfc_p50_ms, score.ttfc_p95_ms), (80, 141));
+        assert_eq!((score.clean_rebases, score.conflict_aborts), (1, 1));
+        assert!((score.clean_rebase_rate - 0.75).abs() < f64::EPSILON);
+        assert_eq!(score.mvcc_paths.orthogonal, 1);
+        assert_eq!(score.mvcc_paths.write_conflict, 1);
+        assert_eq!(score.sibling_additions_shown, 4);
+        assert_eq!(score.sibling_additions_reused, 1);
+        assert!((score.sibling_reuse_rate - 0.25).abs() < f64::EPSILON);
+        assert_eq!(score.in_flight_overlap_warnings, 1);
+        assert_eq!(
+            (score.written_symbols_p50, score.written_symbols_p95),
+            (3, 21)
+        );
+        assert!((score.commits_per_session - 2.0 / 3.0).abs() < f64::EPSILON);
+        assert_eq!(score.sgp_calls, 3);
+        assert!((score.sgp_avg_steps - 2.0).abs() < f64::EPSILON);
+        assert!((score.sgp_first_try_valid_rate - 2.0 / 3.0).abs() < f64::EPSILON);
+        assert_eq!(score.auto_rebase_saves, 2);
+        assert_eq!(score.seam_waves_checked, 2);
+        assert_eq!(score.seam_waves_needing_consolidation, 1);
+        assert!((score.seam_smell_rate - 0.5).abs() < f64::EPSILON);
+        assert!((score.seam_avg_signals - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn friction_hints_use_session_profile_and_actual_commit_size() {
+        let mut init = event("initialize", 1);
+        init.tool_profile = Some("sgp".into());
+        let begin = event("begin_tx", 1);
+        let mut commit = event("commit", 1);
+        commit.staged_symbols = Some(25);
+        commit.written_symbols = Some(20);
+        let mut oversized = event("sgp", 1);
+        oversized.committed = Some(true);
+        oversized.written_symbols = Some(21);
+        let mut idle = init.clone();
+        idle.session_id = "session-idle".into();
+        let hints = summarize(
+            &[init, begin, commit, oversized, idle],
+            StatsFilter::default(),
+        )
+        .friction_hints;
+        assert_eq!(hints.len(), 2);
+        assert!(hints[0].contains("more than 20 symbols (1)"));
+        assert!(hints[1].contains("zero commits"));
+    }
+
+    #[test]
     fn detects_all_friction_patterns_and_respects_thresholds() {
         let mut events = vec![
             event("read_symbol", 1),
@@ -822,6 +1503,132 @@ mod tests {
     }
 
     #[test]
+    fn extracts_sgp_commit_and_test_receipts() -> serde_json::Result<()> {
+        let params = json!({
+            "name": "sgp",
+            "arguments": {
+                "tx": {"ref": "feature/coordination", "auto_rebase": true},
+                "steps": [
+                    {"op": "edit", "target": "secret-symbol", "body": "secret-body"},
+                    {"op": "test", "commands": [["/private/bin/cargo", "secret-argument"]]},
+                    {"op": "commit"},
+                ],
+            },
+        });
+        let response = json!({
+            "ok": true,
+            "warnings": {
+                "sibling_additions": [{"symbol_id": "secret-sibling"}],
+                "branch_additions": [{"symbol_id": "secret-branch-symbol"}],
+                "in_flight_overlap": [{"symbol_id": "secret-overlap"}],
+                "sibling_additions_reused": 1,
+            },
+            "result": {
+                "steps": [
+                    {"op": "edit", "result": {"staged": true}},
+                    {"op": "test", "result": {"passed": true, "stdout": "secret-output"}},
+                    {"op": "commit", "result": {
+                        "written_symbols": ["secret-symbol", "secret-sibling"],
+                        "auto_rebase_retries": 2,
+                        "two_phase": {"path": "revalidated"},
+                    }},
+                ],
+            },
+        });
+        let event = MetricEvent::start(100, "alpha", "signed-token", "agent-a", &params, 20)
+            .finish(&json!({}), Some(&response), 125);
+        assert_eq!(event.tool, "sgp");
+        assert_eq!(event.branch.as_deref(), Some("feature/coordination"));
+        assert_eq!(event.committed, Some(true));
+        assert_eq!(event.written_symbols, Some(2));
+        assert_eq!(event.sgp_steps, Some(3));
+        assert_eq!(event.auto_rebase_retries, Some(2));
+        assert_eq!(event.two_phase_path.as_deref(), Some("revalidated"));
+        assert_eq!(event.test_command.as_deref(), Some("cargo"));
+        assert_eq!(event.test_passed, Some(true));
+        assert_eq!(event.sibling_additions_shown, Some(2));
+        assert_eq!(event.sibling_additions_reused, Some(1));
+        assert_eq!(event.in_flight_overlap_warnings, Some(1));
+        let encoded = serde_json::to_string(&event)?;
+        assert!(!encoded.contains("secret"));
+        assert!(!encoded.contains("/private/"));
+
+        let response = json!({
+            "ok": false,
+            "result": {
+                "steps": [{"op": "edit", "result": {"staged": true}}],
+                "error": {"op": "test", "code": "test_failed", "detail": {"passed": false}},
+            },
+        });
+        let event = MetricEvent::start(100, "alpha", "signed-token", "agent-a", &params, 20)
+            .finish(&json!({}), Some(&response), 125);
+        assert_eq!(event.sgp_steps, Some(2));
+        assert_eq!(event.committed, Some(false));
+        assert_eq!(event.test_passed, Some(false));
+        assert_eq!(event.written_symbols, None);
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_compound_tests_rebases_and_seams() {
+        let measured = |tool, args, ok, result| {
+            MetricEvent::start(
+                100,
+                "alpha",
+                "signed-token",
+                "agent-a",
+                &json!({"name": tool, "arguments": args}),
+                20,
+            )
+            .finish(&json!({}), Some(&json!({"ok": ok, "result": result})), 125)
+        };
+        let test = measured(
+            "run_tests",
+            json!({"commands": [["/private/bin/cargo", "test"], ["node", "test.mjs"]]}),
+            true,
+            json!({"passed": false}),
+        );
+        assert_eq!(test.test_command.as_deref(), Some("cargo"));
+        assert_eq!(test.test_passed, Some(false));
+        for (expected, ok, result) in [
+            ("clean", true, json!({"base_changed": true})),
+            ("noop", true, json!({"base_changed": false})),
+            (
+                "conflict",
+                true,
+                json!({"conflicting_containers": ["private-container"]}),
+            ),
+            (
+                "conflict",
+                false,
+                json!({"error": "write conflict on private symbol"}),
+            ),
+        ] {
+            assert_eq!(
+                measured("rebase_tx", json!({}), ok, result)
+                    .rebase_outcome
+                    .as_deref(),
+                Some(expected),
+            );
+        }
+        let diff = measured(
+            "diff_refs",
+            json!({"seam_signals": true}),
+            true,
+            json!({"seam_signals": [{"symbol_id": "secret"}], "needs_consolidation": true}),
+        );
+        assert_eq!(diff.seam_signals_count, Some(1));
+        assert_eq!(diff.needs_consolidation, Some(true));
+        let export = measured(
+            "export_pr",
+            json!({}),
+            true,
+            json!({"consolidation": {"seam_signals": [], "signal_count": 12, "needs_consolidation": true}}),
+        );
+        assert_eq!(export.seam_signals_count, Some(12));
+    }
+
+    #[test]
     fn legacy_lines_without_session_or_client_name_still_parse() -> io::Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sace-telemetry-legacy-{}", std::process::id()));
@@ -845,7 +1652,25 @@ mod tests {
         assert_eq!(events[2].client_name.as_deref(), Some("claude-code"));
         // An absent client name is omitted, keeping lines byte-compatible with older readers.
         let bare = serde_json::to_string(&event("head", 1))?;
-        assert!(!bare.contains("client_name"));
+        for field in [
+            "client_name",
+            "tool_profile",
+            "committed",
+            "written_symbols",
+            "sgp_steps",
+            "auto_rebase_retries",
+            "rebase_outcome",
+            "two_phase_path",
+            "sibling_additions_shown",
+            "sibling_additions_reused",
+            "in_flight_overlap_warnings",
+            "seam_signals_count",
+            "needs_consolidation",
+        ] {
+            assert!(!bare.contains(field), "{field} should be omitted");
+        }
+        assert_eq!(events[0].committed, None);
+        assert_eq!(events[1].sgp_steps, None);
         Ok(())
     }
 }

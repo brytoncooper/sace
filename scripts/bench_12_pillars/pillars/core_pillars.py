@@ -124,11 +124,11 @@ def p1_efficiency(ctx):
     if ctx.mcp is None:
         raise ValueError("P1 requires a live SACE endpoint for this track")
     baseline = sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})
-    response = run_agent(
-        ctx, f"{work}\nUse the configured SACE tools on {ctx.mcp.ref}. "
-        f"Run both checks ({commands}) via run_tests with delta projection. "
-        "Commit your edit and tests to that ref after both pass.",
-    )
+    prompt = f"{work}\nRun both checks ({commands}) and commit your edit and tests to {ctx.mcp.ref} after both pass."
+    if not ctx.runner.zero_instructions:
+        tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "run_tests"
+        prompt += f" Use the configured SACE tools and {tool} with delta projection."
+    response = run_agent(ctx, prompt)
     params = {"ref": ctx.mcp.ref, "projection": "delta"}
     test_passed = response.ok and sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref}) != baseline
     if test_passed:

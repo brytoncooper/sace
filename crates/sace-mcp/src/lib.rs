@@ -47,7 +47,7 @@ pub struct ToolRequest {
 }
 
 fn warning_delivery_is_empty(w: &WarningDelivery) -> bool {
-    w.is_empty()
+    WarningDelivery::is_empty(w)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1418,7 +1418,7 @@ impl McpServer {
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "sace-mcp", "version": "0.1.0" },
-                "instructions": SACE_MCP_AGENT_INSTRUCTIONS
+                "instructions": instructions_for_profile(self.tool_profile)
                 })
             }
             "ping" => json!({}),
@@ -1467,19 +1467,19 @@ impl McpServer {
         let mut tools = json!([
             { "name": "head", "description": "commit_id + snapshot_id of a ref or commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "list_containers", "description": "List containers (files / modules). compact=true: \"path (container_id, N)\" strings; paths_only=true: paths only", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "compact": { "type": "boolean" }, "paths_only": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "search_symbols", "description": "Search live symbols by exact name substring, semantic BM25, or hybrid. Batch queries deduplicate by symbol id in query order", "inputSchema": { "type": "object", "oneOf": [{ "required": ["query"] }, { "required": ["queries"] }], "properties": { "query": { "type": "string" }, "queries": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Total unique hits; default 200 exact, 20 semantic / hybrid" }, "path_prefix": { "type": "string" }, "kind": { "type": "string" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "search_symbols", "description": "Start in the graph: search by substring, semantic BM25, or hybrid. Batch queries deduplicate by symbol id in query order", "inputSchema": { "type": "object", "oneOf": [{ "required": ["query"] }, { "required": ["queries"] }], "properties": { "query": { "type": "string" }, "queries": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Total unique hits; default 200 exact, 20 semantic / hybrid" }, "path_prefix": { "type": "string" }, "kind": { "type": "string" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "grep_graph", "description": "Substring search over symbol bodies. Batch patterns return groups of hits and shared symbol metadata", "inputSchema": { "type": "object", "oneOf": [{ "required": ["pattern"] }, { "required": ["patterns"] }], "properties": { "pattern": { "type": "string" }, "patterns": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "path_prefix": { "type": "string" }, "limit": { "type": "integer", "description": "Total hits; default 100 for a single pattern" }, "max_matches_per_pattern": { "type": "integer", "description": "Batch hits per pattern; default 100" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_symbol", "description": "Read one symbol: body, contract, path, source_line. Opt in only as needed: include_outline (siblings), include_deps (1-hop dependency_contracts), include_imports (container_imports), include_metadata (hashes, refs). read_symbols batches", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (base + staged); exclusive with ref. Adds staged / container_staged" }, "symbol_id": { "type": "string" }, "include_outline": { "type": "boolean" }, "include_deps": { "type": "boolean" }, "include_imports": { "type": "boolean" }, "include_metadata": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_container", "description": "Container outlines or projected source (bodies=true). Batch paths or container_ids return a containers array in target order", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx; exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string" }, "container_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "paths": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "callers", "description": "Live dependents of a symbol over resolved edges: path, source_line, edge_kinds, hop, via, call_path, call_site. coverage.status: static_complete | partial_dynamic (dynamic dispatch unobservable) | incomplete (an unresolved edge names the target) | unknown", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (base + staged); exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive hops (default 1, max 5)" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "begin_tx", "description": "Start an MVCC tx pinned to a ref's HEAD (not a commit id). Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" } } } },
+            { "name": "begin_tx", "description": "Start an MVCC tx on the shared SACE ref; coordinate by role and skip Git worktrees. Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" }, "intent": { "type": "string" } } } },
             { "name": "write_symbol", "description": "Stage a new body for one symbol; refs + contract re-extracted (contract_surface overrides). Returns advisory diagnostics", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "body": { "type": "string" }, "contract_surface": { "type": "string" } } } },
             { "name": "replace_in_symbol", "description": "Exact, unique string replacement in one symbol's body; refs + contract re-extracted", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "old", "new"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } },
             { "name": "rename_symbol", "description": "All-or-nothing rename staged in tx_id. update_references=true (default) also rewrites the identifier in its body, every live caller body and their import lines (not comments / strings); false = metadata only (body_hash unchanged)", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "new_name"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "new_name": { "type": "string" }, "update_references": { "type": "boolean" } } } },
             { "name": "move_symbol", "description": "Move a symbol to another container (body_hash unchanged)", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "container_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "container_id": { "type": "string" } } } },
             { "name": "delete_symbol", "description": "Stage a symbol tombstone", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id"], "properties": { "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" } } } },
             { "name": "rebase_tx", "description": "Move an open tx's base to HEAD, keeping staged writes", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
-            { "name": "commit", "description": "Atomically validate and commit a tx with staged writes. On rejection, the tx stays open with its writes (tx_alive, tx_id). Fix or rebase_tx, then retry.", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string", "description": "Brief 1-sentence summary of changes" } } } },
+            { "name": "commit", "description": "Validate and commit small compiling slices. On rejection, the tx keeps its staged writes (tx_alive, tx_id). Fix or rebase_tx, then retry.", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string", "description": "Brief 1-sentence summary of changes" } } } },
             { "name": "abort", "description": "Discard a tx and release its GC pin", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
             { "name": "merge_branches", "description": "N-way causal merge of commits onto target_ref (default main; its HEAD is always a parent). Any unresolvable entry errors with target_ref unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "target_ref": { "type": "string", "description": "Ref to advance (default main)" }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },
             { "name": "preview_merge", "description": "Dry-run merge of exactly these commits; no ref changes (returns resolved commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },
@@ -2040,10 +2040,19 @@ impl McpServer {
 
             "rebase_tx" => {
                 let tx_id = req.params.get("tx_id").and_then(Value::as_u64).unwrap_or(0);
+                let prior_base = self
+                    .commit_engine
+                    .active_tx(tx_id)
+                    .map(|tx| tx.base_commit.clone());
                 self.commit_engine
                     .rebase_tx(store, adapter, tx_id)
                     .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))
-                    .and_then(to_json)
+                    .and_then(|report| {
+                        let changed = prior_base.as_ref() != Some(&report.new_base_commit);
+                        let mut result = to_json(report)?;
+                        result["base_changed"] = json!(changed);
+                        Ok(result)
+                    })
             }
 
             "commit" => {
@@ -2993,13 +3002,18 @@ impl McpServer {
         });
 
         // Piggybacked stale-contract check runs on EVERY call (O(|read_set|) RAM via SQLite index!)
+        if let Some(target_sid) = str_param(&req.params, "symbol_id")
+            && matches!(
+                req.tool.as_str(),
+                "write_symbol" | "replace_in_symbol" | "rename_symbol" | "delete_symbol"
+            )
+        {
+            returned_reads.insert(target_sid.to_string());
+        }
         let warnings = Self::head_snapshot_id(store, warning_ref)
             .map(|snap_id| {
-                self.session_cursor(&req.session_id).on_tool_call_store(
-                    store,
-                    &snap_id,
-                    &returned_reads,
-                )
+                self.session_cursor(&req.session_id)
+                    .on_tool_call_store_for_ref(store, warning_ref, &snap_id, &returned_reads)
             })
             .unwrap_or_default();
 
@@ -3096,22 +3110,18 @@ pub use dep_index::SharedDepCache;
 
 mod tx_reads;
 
-/// Graph-first workflow guidance shown by stdio and HTTP MCP initialization.
+/// Graph-first guidance for the standalone MCP tool profiles.
 pub const SACE_MCP_AGENT_INSTRUCTIONS: &str = "\
-Start with SACE MCP tools search_symbols or grep_graph. Use read_symbols to batch target bodies and \
-read_neighborhood for dependency and caller contracts. When apply_edits is available, pass the \
-edits and an optional test command with impacted_only=true to test the staged change before the \
-commit. For a multi-step change use begin_tx, stage_batch, run_tests with tx_id and \
-impacted_only=true, then commit. Work on the requested SACE branch. Assign parallel agents by \
-role or goal on one shared SACE branch; do NOT partition work by file or folder or pre-audit \
-specs to prevent collisions. Start immediately and commit small compiling slices often (shared \
-interfaces first); reuse existing symbols on HEAD instead of adding parallel wrappers or runtime \
-shims, and let symbol-level MVCC, caller validation, and rebase_tx surface any rare overlap \
-early. Keep all code reads, edits, and tests in SACE. After a parallel wave and before \
-export_pr, run diff_refs(from, to, seam_signals: true); if needs_consolidation is false skip \
-cleanup, otherwise run one focused Consolidator pass touching ONLY the flagged symbols and their \
-callers with apply_edits(..., impacted_only: true). Export to Git when opening a PR. Do NOT \
-create Git worktrees or duplicate checkouts.";
+Use SACE MCP tools search_symbols or grep_graph. Batch read_symbols and inspect read_neighborhood. Use \
+apply_edits (impacted_only=true) or begin_tx, stage_batch, run_tests with tx_id, then commit. \
+Assign agents by role or goal on one shared SACE branch; do NOT partition work by file or \
+folder or pre-audit. Start immediately, shared interfaces first. Commit small compiling slices; \
+reuse existing symbols on HEAD, avoiding runtime shims. Trust symbol-level MVCC, caller \
+validation and rebase_tx. Keep all code reads, edits, and tests in SACE. After a parallel wave \
+and before export_pr run diff_refs(from, to, seam_signals: true); if needs_consolidation is \
+false skip cleanup. Else run one focused Consolidator pass on ONLY the flagged symbols and \
+their callers with apply_edits(..., impacted_only: true). Export to Git when opening a PR. Do \
+NOT create Git worktrees.";
 
 /// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
 /// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
@@ -3295,7 +3305,7 @@ fn grep_graph_at(
 }
 
 pub(crate) fn sgp_tool_schema() -> Value {
-    json!({"name":"sgp","description":"Symbol Graph Protocol pipeline. For reads use list(prefix), search(query), grep(pattern), callers(target), read(targets,bodies,scope), neighborhood(targets), diff(from,to). For writes use edit(target,body or old+new), create(scope,path,body), delete(scope,target), rename(target,new_name), imports(target,add,remove), test(command,args or commands), commit(message), abort. Scope defaults to symbol; use container for paths. Raw symbol IDs, path::Name and call-local @sN work as symbol targets. Use $step.field to pass results. Mutations open a tx when needed. Clean drift retries up to 3 times.\nExplore: {\"steps\":[{\"id\":\"hits\",\"op\":\"callers\",\"target\":\"src/lib.rs::build\"},{\"op\":\"read\",\"targets\":\"$hits.symbol_ids\"}]}\nLand: {\"steps\":[{\"op\":\"edit\",\"target\":\"sym_build\",\"old\":\"false\",\"new\":\"true\"},{\"op\":\"test\",\"command\":\"cargo\",\"args\":[\"test\"]},{\"op\":\"commit\"}]}\nConflict: preserve the tx with keep_tx_on_error:true. Inspect with {\"tx\":{\"tx_id\":42,\"keep_tx_on_error\":true},\"steps\":[{\"op\":\"diff\"}]} to inspect staged changes.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string","default":"main"},"tx_id":{"type":"integer","minimum":0},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":["list","search","grep","callers","read","neighborhood","diff","edit","create","delete","rename","imports","test","commit","abort"]}}}}}}})
+    json!({"name":"sgp","description":"SGP pipeline for all reads, edits and tests. Share one SACE branch by role; no Git worktrees. Set tx.ref. Discover with head, branch(action:list), list(prefix), search(query), grep(pattern), callers(target), read(targets,bodies,scope), neighborhood(targets). Create a branch with branch(action:create,name,from_ref). Batch edit(target,body or old+new), test(suite or commands), commit(message) in small compiling slices. Also create(scope,path,body), delete(scope,target), rename(target,new_name), imports(target,add,remove), abort. Use raw IDs, path::Name or @sN (call-local); $step.field binds earlier results. Scope defaults to symbol. Clean drift rebases automatically. For conflicts keep_tx_on_error:true and inspect with diff under tx.tx_id. After a parallel wave use diff(from,to,seam_signals:true).","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string","default":"main"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
 }
 
 pub mod apply_edits;
@@ -3375,6 +3385,29 @@ mod agent_instructions_tests {
     }
 
     #[test]
+    fn stdio_sgp_initialize_advertises_the_pipeline() {
+        let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let reply = McpServer::new(2, 10)
+            .with_tool_profile(super::ToolProfile::Sgp)
+            .handle_jsonrpc(&mut store, &RouterAdapter::new(), "s", &msg)
+            .expect("initialize replies");
+        let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
+        for phrase in [
+            "`sgp`",
+            "small compiling slices",
+            "seam_signals: true",
+            "Git worktrees",
+        ] {
+            assert!(instructions.contains(phrase), "{phrase}: {reply}");
+        }
+        for tool in ["begin_tx", "stage_batch", "apply_edits", "search_symbols"] {
+            assert!(!instructions.contains(tool), "{tool}: {reply}");
+        }
+    }
+
+    #[test]
     fn stdio_initialize_returns_the_coordination_guidance() {
         let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
         let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
@@ -3394,3 +3427,21 @@ mod codegen;
 
 /// Affected-tests metadata for Git PR exports.
 mod affected_tests;
+
+/// Workflow guidance for the single-tool SGP profile.
+pub const SACE_MCP_SGP_INSTRUCTIONS: &str = "\
+Use `sgp` pipelines for all reads, edits and tests. Start with head or branch; search or grep, \
+then batch read and neighborhood. Set tx.ref and auto_rebase:true. Assign agents by role or \
+goal on one shared SACE branch (#183); let symbol-level MVCC and caller validation resolve \
+overlap. Reuse existing symbols; batch edit, test and commit in small compiling slices, shared \
+interfaces first. After a parallel wave run diff(from,to,seam_signals: true); consolidate only \
+flagged symbols and callers. Do NOT create Git worktrees.";
+
+/// Agent instructions for the tools advertised by `profile`.
+#[must_use]
+pub fn instructions_for_profile(profile: ToolProfile) -> &'static str {
+    match profile {
+        ToolProfile::Sgp => SACE_MCP_SGP_INSTRUCTIONS,
+        ToolProfile::Core | ToolProfile::Graph | ToolProfile::Full => SACE_MCP_AGENT_INSTRUCTIONS,
+    }
+}

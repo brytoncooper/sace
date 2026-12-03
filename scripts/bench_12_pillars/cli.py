@@ -15,7 +15,10 @@ from typing import TYPE_CHECKING, TypeVar
 from .models import BenchmarkReport, BenchmarkRow, ClientKind, PillarId, PillarMetrics, RepoKind, TrackKind
 from .report import write_report
 from .repos import copy_offline_repo, offline_env, prepare_offline_cache
-from .runners import ClientRunner, RunContext, boot_sace
+from dataclasses import replace
+from .runners import (
+    ClientRunner, RunContext, boot_sace, collect_coordination, coordination_baseline, strip_instruction_files,
+)
 
 if TYPE_CHECKING:
     from .pillars import PillarSpec
@@ -60,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tracks", type=lambda text: _parse_csv(text, TrackKind), default=DEFAULT_TRACKS)
     parser.add_argument("--clients", type=lambda text: _parse_csv(text, ClientKind), default=DEFAULT_CLIENTS)
     parser.add_argument("--runner", choices=("live", "mock"), default="live")
+    instructions = parser.add_mutually_exclusive_group()
+    instructions.add_argument("--zero-instructions", dest="zero_instructions", action="store_true",
+                              help="run SACE agents without instruction files or tool tutorials (default)")
+    instructions.add_argument("--with-preamble", dest="zero_instructions", action="store_false",
+                              help="enable the SACE scenario's tool hints and client instructions")
+    parser.set_defaults(zero_instructions=True)
     parser.add_argument("--agents", type=_agent_counts, default=(2, 10, 20))
     parser.add_argument("--stress-agents", type=_agent_counts, default=(5, 10, 20, 35, 50))
     parser.add_argument("--out-dir", type=Path, default=Path("target/bench-12-pillars"))
@@ -94,6 +103,7 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
         runner = ClientRunner(row.client, options.codex_bin, options.codex_model, options.codex_prices)
     else:
         runner = ClientRunner(row.client)
+    runner = replace(runner, zero_instructions=options.zero_instructions)
     context = RunContext(row.pillar, row.repo, row.track, row.client, row.agents, runner, scope=row.scope)
     if runner.kind is ClientKind.MOCK:
         return spec.run(context)
@@ -102,6 +112,8 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
         context.workspace = copy_offline_repo(row.repo, cache, root / row.repo.value)
         context.env = offline_env(row.repo, cache)
         if row.track in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
+            if runner.zero_instructions:
+                strip_instruction_files(context.workspace)
             context.agent_cwd = root / "client"
             context.agent_cwd.mkdir()
             with boot_sace(
@@ -110,12 +122,15 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
                 adapter_idle_secs=2 if row.pillar is PillarId.P8 else 600,
             ) as endpoint:
                 context.mcp = endpoint
-                return spec.run(context)
+                baseline = coordination_baseline(endpoint)
+                metrics = spec.run(context)
+                collect_coordination(endpoint, baseline, metrics)
+                return metrics
         return spec.run(context)
 
 def run_matrix(options: argparse.Namespace, pillars: Sequence[PillarId],
                registry: Mapping[PillarId, PillarSpec], cache: Path) -> BenchmarkReport:
-    report = BenchmarkReport(synthetic=options.runner == "mock")
+    report = BenchmarkReport(synthetic=options.runner == "mock", zero_instructions=options.zero_instructions)
     for pillar, repo, track, client in itertools.product(
         pillars, options.repos, options.tracks, options.clients,
     ):

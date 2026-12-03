@@ -397,6 +397,54 @@
             <div id="tools-list" class="tools-list" role="tabpanel" aria-labelledby="tools-view-tool"></div>
             <div id="agents-list" class="agents-list" role="tabpanel" aria-labelledby="tools-view-agent" hidden></div>
           </section>
+          <section class="bento-card coordination-card" aria-labelledby="coordination-title">
+            <header class="bento-header">
+              <h2 id="coordination-title">Coordination &amp; SGP Scorecard</h2>
+              <span id="coordination-window" class="tools-span"></span>
+            </header>
+            <dl class="coordination-grid">
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Unique sessions</dt>
+                <dd id="coordination-unique-sessions" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Time to first commit (p50)</dt>
+                <dd id="coordination-ttfc-p50-ms" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Clean rebase rate</dt>
+                <dd id="coordination-clean-rebase-rate" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Sibling reuse rate</dt>
+                <dd id="coordination-sibling-reuse-rate" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Symbols per commit (p50)</dt>
+                <dd id="coordination-written-symbols-p50" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">SGP calls</dt>
+                <dd id="coordination-sgp-calls" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">SGP first-try validity</dt>
+                <dd id="coordination-sgp-first-try-valid-rate" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Auto-rebase saves</dt>
+                <dd id="coordination-auto-rebase-saves" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">Seam smell rate</dt>
+                <dd id="coordination-seam-smell-rate" class="tools-stat-value mono">—</dd>
+              </div>
+              <div class="tools-stat">
+                <dt class="tools-stat-label">In-flight overlap warnings</dt>
+                <dd id="coordination-in-flight-overlap-warnings" class="tools-stat-value mono">—</dd>
+              </div>
+            </dl>
+          </section>
         </div>
       </div>
     </main>

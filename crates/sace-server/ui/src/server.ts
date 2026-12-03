@@ -666,6 +666,7 @@ export function renderServer(status: StatusPayload | undefined, cpu: number | nu
   renderRepos(snapshot.repos ?? [], now);
   renderTools(snapshot.telemetry ?? {}, now);
   renderServerAdapters(currentRepo());
+  renderCoordination(snapshot);
 }
 
 export function initServer(): void {
@@ -697,4 +698,27 @@ function renderServerAdapters(repo: RepoStatus | undefined): void {
     return row;
   });
   setRows("server-adapters-list", rows, "No adapters reported.");
+}
+
+function renderCoordination(snapshot: StatusPayload): void {
+  const window = activeWindow(snapshot.telemetry ?? {});
+  setText("coordination-window", window === "all" ? "All time" : WINDOW_LABELS[window]);
+  const score = snapshot.coordination;
+  const hasSessions = (score?.unique_sessions ?? 0) > 0;
+  const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+  const metrics = [
+    ["unique-sessions", score?.unique_sessions, number],
+    ["ttfc-p50-ms", score?.ttfc_p50_ms, decimal, " ms"],
+    ["clean-rebase-rate", score?.clean_rebase_rate, percent],
+    ["sibling-reuse-rate", score?.sibling_reuse_rate, percent],
+    ["written-symbols-p50", score?.written_symbols_p50, number],
+    ["sgp-calls", score?.sgp_calls, number],
+    ["sgp-first-try-valid-rate", score?.sgp_first_try_valid_rate, percent],
+    ["auto-rebase-saves", score?.auto_rebase_saves, number],
+    ["seam-smell-rate", score?.seam_smell_rate, percent],
+    ["in-flight-overlap-warnings", score?.in_flight_overlap_warnings, number],
+  ] as const;
+  for (const [id, value, format, unit] of metrics) {
+    setText("coordination-" + id, hasSessions && finite(value) ? format.format(value) + (unit ?? "") : "—");
+  }
 }
