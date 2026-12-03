@@ -241,22 +241,55 @@ pub(crate) fn link_snapshot(
     project: &Projection<'_>,
 ) -> Result<(), String> {
     let index = Index::new(snapshot, repo_root, project)?;
+    let edges = import_edges(&index, snapshot)?;
+    apply_import_edges(snapshot, edges);
+    Ok(())
+}
+
+pub(crate) fn link_partial(
+    context: &Snapshot,
+    partial: &mut Snapshot,
+    repo_root: Option<&Path>,
+    project: &Projection<'_>,
+) -> Result<(), String> {
+    let mut view = context.clone();
+    view.symbols
+        .retain(|_, symbol| !partial.containers.contains_key(&symbol.container_id));
+    view.containers.extend(partial.containers.clone());
+    view.symbols.extend(partial.symbols.clone());
+
+    let index = Index::new(&view, repo_root, project)?;
+    let edges = import_edges(&index, partial)?;
+    apply_import_edges(partial, edges);
+    Ok(())
+}
+
+fn import_edges(
+    index: &Index<'_>,
+    owners: &Snapshot,
+) -> Result<BTreeMap<SymbolId, BTreeSet<DependencyEdge>>, String> {
     let mut edges = BTreeMap::new();
-    for (id, symbol) in snapshot
+    for (id, symbol) in owners
         .live_symbols()
         .filter(|(_, symbol)| symbol.language == crate::LANGUAGE)
     {
-        if let Some(container) = snapshot.containers.get(&symbol.container_id) {
+        if let Some(container) = owners.containers.get(&symbol.container_id) {
             let linked = index.edges(&index.root.join(&container.path_meta), id)?;
             edges.insert(id.clone(), linked);
         }
     }
+    Ok(edges)
+}
+
+fn apply_import_edges(
+    snapshot: &mut Snapshot,
+    edges: BTreeMap<SymbolId, BTreeSet<DependencyEdge>>,
+) {
     for (id, refs) in edges {
         if let Some(symbol) = snapshot.symbols.get_mut(&id) {
             symbol.refs = refs;
         }
     }
-    Ok(())
 }
 
 /// Reanalyze one staged symbol with its whole module and the same live export graph as import.

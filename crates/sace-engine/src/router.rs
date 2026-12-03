@@ -927,16 +927,38 @@ impl LanguageAdapter for RouterAdapter {
         // Resolve contract edges of the re-imported symbols against `context + partial` (the
         // partial wins), so a consumer whose producer was not re-imported keeps its edge.
         let mut view = context.clone();
-        for (cid, c) in &partial.containers {
-            view.containers.insert(cid.clone(), c.clone());
+        let paths: BTreeSet<&str> = partial
+            .containers
+            .values()
+            .map(|container| container.path_meta.as_str())
+            .collect();
+        // Hide old containers before taking language views. A file can change its route
+        // between imports, so the replacement can belong to a different language.
+        view.containers.retain(|id, container| {
+            !partial.containers.contains_key(id) && !paths.contains(container.path_meta.as_str())
+        });
+        view.symbols.retain(|id, symbol| {
+            view.containers.contains_key(&symbol.container_id) && !partial.symbols.contains_key(id)
+        });
+
+        let mut linked_parts = Vec::new();
+        for (language, route) in &self.routes {
+            let mut part = Self::language_view(partial, language).into_owned();
+            if part.containers.is_empty() && part.symbols.is_empty() {
+                continue;
+            }
+            route
+                .adapter
+                .link_partial_import(&Self::language_view(&view, language), &mut part)
+                .map_err(|error| format!("`{language}` link_partial_import failed: {error}"))?;
+            linked_parts.push(part);
         }
-        let reimported: BTreeSet<&ContainerId> = partial.containers.keys().collect();
-        view.symbols
-            .retain(|_, sv| !reimported.contains(&sv.container_id));
-        for (sid, sv) in &partial.symbols {
-            view.symbols.insert(sid.clone(), sv.clone());
+        for part in linked_parts {
+            partial.containers.extend(part.containers);
+            partial.symbols.extend(part.symbols);
         }
-        let mut changed = false;
+        view.containers.extend(partial.containers.clone());
+        view.symbols.extend(partial.symbols.clone());
         for sv in partial.symbols.values_mut() {
             let mut edges = cross_lang::extract_contract_edges(&view, sv);
             edges.extend(cross_lang::angular::template_edges(&view, &sv.refs));
@@ -948,12 +970,9 @@ impl LanguageAdapter for RouterAdapter {
             }
             if touched {
                 sv.rehash();
-                changed = true;
             }
         }
-        if changed {
-            partial.compute_id();
-        }
+        partial.compute_id();
         Ok(())
     }
 
