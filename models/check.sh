@@ -968,7 +968,8 @@ check_git_export_safety() {
   local R="invReceiptRequiresLandedExport" O="invOwnerIsolatedForcePush" L="invOffLockNoLostCommits"
   local W="invWorktreeAdvanceScoped" N="invNetworkOffLock"
   echo "#### Model 35: Git bridge export safety: receipt ordering, owner-guarded branches, off-lock network Git (#219) ($f)"
-  tlc $f "real: all 5 invariants (exhaustive)"                     git_export_safety_real "invAll" ok
+  tlc $f "real: all 6 invariants (exhaustive)"                     git_export_safety_real "invAll" ok
+  tlc $f "bug: torn tracking cursor -> ref and cursor differ"     git_export_safety_bug_torn_cursor "invTrackingCursorAtomic" violation
   tlc $f "bug: receipt before push      -> unlanded receipt"       git_export_safety_bug_receipt_before_push "$R" violation
   tlc $f "bug: receipt before push      -> other 4 intact"         git_export_safety_bug_receipt_before_push "$O $L $W $N" ok
   tlc $f "bug: shared owner marker      -> peer branch clobbered"  git_export_safety_bug_shared_owner_marker "$O" violation

@@ -171,6 +171,13 @@ pub struct GitBridge {
     pub remote: Option<String>,
     pub branch: Option<String>,
     pub tracking_ref: Option<String>,
+    /// `forge`: `github`, `gitlab`, `bitbucket`, `azure-devops` or `none` (detected from the
+    /// remote URL when absent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge: Option<String>,
+    /// `forge_host`: the forge's web host (`host[:port]`) when it differs from the remote's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge_host: Option<String>,
 }
 
 impl GitBridge {
@@ -188,6 +195,11 @@ impl GitBridge {
             remote,
             branch,
             tracking_ref,
+            forge: self
+                .forge
+                .as_deref()
+                .and_then(sace_git::forge::ForgeKind::parse),
+            forge_host: self.forge_host.clone(),
         }
     }
 
@@ -201,6 +213,8 @@ impl GitBridge {
                 .tracking_ref
                 .clone()
                 .or_else(|| self.tracking_ref.clone()),
+            forge: local.forge.clone().or_else(|| self.forge.clone()),
+            forge_host: local.forge_host.clone().or_else(|| self.forge_host.clone()),
         }
     }
 }
@@ -844,6 +858,8 @@ fn bridges_section(bridges: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssu
         git.remote = f.string("remote", issues);
         git.branch = f.string("branch", issues);
         git.tracking_ref = f.string("tracking_ref", issues);
+        git.forge = f.string("forge", issues);
+        git.forge_host = f.string("forge_host", issues);
         for (name, v) in [
             ("remote", &git.remote),
             ("branch", &git.branch),
@@ -868,7 +884,32 @@ fn bridges_section(bridges: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssu
                  branch",
             ));
         }
-        f.finish(&["remote", "branch", "tracking_ref"], issues);
+        if git
+            .forge
+            .as_deref()
+            .is_some_and(|forge| sace_git::forge::ForgeKind::parse(forge).is_none())
+        {
+            issues.push(ConfigIssue::new(
+                "bridges.git.forge",
+                "must be `github`, `gitlab`, `bitbucket`, `azure-devops` or `none`",
+            ));
+        }
+        if git
+            .forge_host
+            .as_deref()
+            .is_some_and(|host| sace_git::forge::parse_forge_host(host).is_err())
+        {
+            // The value is not echoed: a mistyped `user:token@host` must not leak its token.
+            issues.push(ConfigIssue::new(
+                "bridges.git.forge_host",
+                "must be a plain host name with an optional `:port` (no scheme, credentials, \
+                 path or whitespace)",
+            ));
+        }
+        f.finish(
+            &["remote", "branch", "tracking_ref", "forge", "forge_host"],
+            issues,
+        );
     }
     top.finish(&["git"], issues);
     git

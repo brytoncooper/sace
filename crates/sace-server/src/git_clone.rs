@@ -405,15 +405,16 @@ fn run_clone(
         })?;
     }
     let mut command = Command::new("git");
+    command.args(["-c", "protocol.ext.allow=never"]);
+    if token.is_some() {
+        command.args(["-c", "core.hooksPath=/dev/null", "-c", "credential.helper="]);
+    }
+    command.args(["clone", "--quiet", "--no-recurse-submodules"]);
+    if token.is_some() {
+        command.arg("--no-checkout");
+    }
     command
-        .args([
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--quiet",
-            "--no-recurse-submodules",
-            "--",
-        ])
+        .arg("--")
         .arg(url)
         .arg(dest)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -463,7 +464,10 @@ fn run_clone(
     let secrets = [token.unwrap_or(""), header_secret.as_str()];
     let outcome = run_with_deadline(command, clock);
     let result = match outcome {
-        Ok((true, _)) => verify_no_secret(dest, &secrets),
+        Ok((true, _)) if token.is_some() => verify_no_secret(dest, &secrets)
+            .and_then(|()| checkout_without_token(dest, clock))
+            .and_then(|()| verify_no_secret(dest, &secrets)),
+        Ok((true, _)) => Ok(()),
         Ok((false, stderr)) => Err(CloneError::Failed(format!(
             "git clone failed: {}",
             scrub_error(&stderr, &secrets)
@@ -478,10 +482,14 @@ fn run_clone(
 
 /// Defence in depth: the token must never be persisted in the new checkout's config.
 fn verify_no_secret(dest: &Path, secrets: &[&str]) -> Result<(), CloneError> {
-    let config = std::fs::read_to_string(dest.join(".git").join("config")).unwrap_or_default();
+    let config = std::fs::read(dest.join(".git").join("config"))
+        .map_err(|error| CloneError::Failed(format!("cannot verify clone config: {error}")))?;
     if secrets
         .iter()
-        .any(|secret| !secret.is_empty() && config.contains(secret))
+        .map(|secret| secret.as_bytes())
+        .any(|secret| {
+            !secret.is_empty() && config.windows(secret.len()).any(|bytes| bytes == secret)
+        })
     {
         return Err(CloneError::Failed(
             "refusing a checkout whose .git/config contains the access token".to_owned(),
@@ -571,6 +579,35 @@ pub fn peer_label(ip: IpAddr) -> String {
         "localhost".to_owned()
     } else {
         ip.to_string()
+    }
+}
+
+/// Populate the working tree only after the credential-bearing process has exited.
+fn checkout_without_token(dest: &Path, clock: &dyn Clock) -> Result<(), CloneError> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dest)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "reset",
+            "--hard",
+            "--quiet",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    match run_with_deadline(command, clock) {
+        Ok((true, _)) => Ok(()),
+        Ok((false, stderr)) => Err(CloneError::Failed(format!(
+            "git checkout failed: {}",
+            scrub_error(&stderr, &[])
+        ))),
+        Err(message) => Err(CloneError::Failed(message)),
     }
 }
 
@@ -735,6 +772,27 @@ mod tests {
         assert!(matches!(err, super::CloneError::Failed(_)), "{err:?}");
         assert!(!missing.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clone_config_check_rejects_tokens_even_with_non_utf8_content() {
+        let root = std::env::temp_dir().join(format!("sace-git-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let config = git_dir.join("config");
+        let token = "fixture-secret";
+        let encoded = base64_std(format!("x-access-token:{token}").as_bytes());
+        let secrets = [token, encoded.as_str()];
+        for secret in secrets {
+            let mut raw = b"[core]\n\tcomment = \xff".to_vec();
+            raw.extend_from_slice(secret.as_bytes());
+            std::fs::write(&config, raw).unwrap();
+            assert!(super::verify_no_secret(&root, &secrets).is_err());
+        }
+        std::fs::write(&config, b"[core]\n\tcomment = \xff\n").unwrap();
+        assert!(super::verify_no_secret(&root, &secrets).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

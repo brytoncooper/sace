@@ -51,21 +51,28 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         return Err("choose one of --token, --token-env, or --prompt".into());
     }
     let token = token.or(token_env);
-    let (repo, root) = if Path::new(target).exists() {
+    // #219: the checkout's `[bridges.git] remote` (`sace.toml` overlaid by `local.toml`), not
+    // always `origin`.
+    let data_dir = home.join("data");
+    let (repo, root, bridge_remote) = if Path::new(target).exists() {
         let (repo, root) = git::checkout(target, repo, home)?;
+        let bridge_remote = git::configured_remote(&root, &data_dir, &repo)?;
         if token.is_some() || prompt {
+            let remote = git::upstream_remote(&root, bridge_remote.as_deref())?;
             git::save_credential(
                 home,
-                &git::origin_url(&root, "origin")?,
+                &git::origin_url(&root, &remote)?,
                 token,
                 prompt,
                 args.value("username"),
             )?;
         }
-        (repo, root)
+        (repo, root, bridge_remote)
     } else {
         git::save_credential(home, target, token, prompt, args.value("username"))?;
-        git::checkout(target, repo, home)?
+        let (repo, root) = git::checkout(target, repo, home)?;
+        let bridge_remote = git::configured_remote(&root, &data_dir, &repo)?;
+        (repo, root, bridge_remote)
     };
     let api = daemon::start(home).await?;
     let count = daemon::request(&api, "/v1/repos", None).await?;
@@ -93,8 +100,9 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         if seconds > 86400 {
             return Err("--auto-sync-secs must be between 0 and 86400".into());
         }
+        // Automatic sync fetches the remote `upstream_remote` resolves (#219): only it counts.
         let auto_sync_secs = (seconds > 0
-            && git::origin_url(&root, "origin").is_ok()
+            && git::upstream_remote(&root, bridge_remote.as_deref()).is_ok()
             && sace_git::clean_head_sha(&root).is_some())
         .then_some(seconds);
         let request = json!({

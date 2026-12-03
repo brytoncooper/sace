@@ -869,4 +869,45 @@ theorem advance_any_checkout_moves_foreign_branch {target : L} (s : State E B L 
   rw [upd_same]
   exact Nat.ne_of_gt hff
 
+/-! ### Crash-atomic tracking ref publication -/
+
+/-- The durable references to one Git sync commit, including its SHA lookup. -/
+structure TrackingPublication where
+  trackingRef : Nat
+  cursor : Nat
+  shaMapping : Nat
+
+/-- The effective publication resolves an interrupted sync from its prepared graph commit. -/
+inductive TrackingReachable : TrackingPublication → Prop where
+  | initial : TrackingReachable ⟨0, 0, 0⟩
+  | rollback {s} : TrackingReachable s → TrackingReachable s
+  | publish {s} (commit : Nat) : TrackingReachable s →
+      TrackingReachable ⟨commit, commit, commit⟩
+
+theorem tracking_cursor_atomic {s : TrackingPublication} (h : TrackingReachable s) :
+    s.trackingRef = s.cursor ∧ s.cursor = s.shaMapping := by
+  induction h with
+  | initial => exact ⟨rfl, rfl⟩
+  | rollback _ ih => exact ih
+  | publish _ _ _ => exact ⟨rfl, rfl⟩
+
+/-- A crash after a cursor-only write exposes a cursor that disagrees with the tracking ref. -/
+theorem torn_cursor_breaks_atomicity (oldCommit newCommit : Nat) (h : oldCommit ≠ newCommit) :
+    ¬ TrackingReachable ⟨oldCommit, newCommit, newCommit⟩ := by
+  intro reachable
+  exact h (tracking_cursor_atomic reachable).1
+
+/-- A prepared Git sync is eligible for recovery only at the exact ref head it describes. -/
+def recoverPreparedCursor (head storedCursor : Nat) (prepared : Option Nat) : Nat :=
+  if prepared = some head then head else storedCursor
+
+theorem prepared_cursor_repairs_interrupted_sync (head storedCursor : Nat) :
+    recoverPreparedCursor head storedCursor (some head) = head := by
+  simp [recoverPreparedCursor]
+
+theorem uncommitted_preparation_preserves_cursor (head storedCursor attempted : Nat)
+    (h : attempted ≠ head) :
+    recoverPreparedCursor head storedCursor (some attempted) = storedCursor := by
+  simp [recoverPreparedCursor, h]
+
 end SACE.GitExportSafety

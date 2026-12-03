@@ -63,6 +63,8 @@ reuse = ["frontend/node_modules"]       # host dirs run_tests relies on (see bel
 remote = "origin"
 branch = "master"
 tracking_ref = "origin-main"
+forge = "github"                        # optional: github, gitlab, bitbucket, azure-devops or none
+forge_host = "ghe.corp.internal:8443"   # optional: the forge's web host when it differs from the remote's
 ```
 
 Paths are repo-relative with `/` separators on every OS. Globs use the text adapter's syntax: `*`
@@ -81,6 +83,7 @@ Unknown keys are refused with the list of valid ones.
 | `[codegen.<name>]` | `run_codegen(tx_id, name)` runs the generator listed in the transaction's committed base and stages captured outputs in the open transaction. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
 | `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. `export_pr` (MCP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
+| `[bridges.git] forge` / `forge_host` | Which forge hosts the remote. `forge` is `github` (GitHub and GitHub Enterprise), `gitlab`, `bitbucket`, `azure-devops` or `none`; when it is absent SACE detects `github.*`, `gitlab.*`, `bitbucket.*`, `dev.azure.com` and `*.visualstudio.com` from the remote URL and treats any other host as `none`. `forge_host` (`host[:port]`, no scheme or credentials) replaces the remote's host in forge URLs, for example when the SSH host is not the web host. `export_pr` opens and updates PRs through `gh` (GitHub) or `glab` (GitLab); Bitbucket, Azure DevOps and `none` get a compare link (when the forge has one) and manual steps, and the push still succeeds. Neither setting changes export branch names. |
 
 Each generator declares an executable and its argument array. SACE starts it directly with the
 test runner's scrubbed environment and process-group timeout. The default timeout is 60,000 ms,

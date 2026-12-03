@@ -816,6 +816,7 @@ mod tests {
             remote: Some("upstream".to_string()),
             branch: Some("master".to_string()),
             tracking_ref: None,
+            ..GitBridge::default()
         };
         let params = GitPullRequest::default().resolve_with(&bridge).unwrap();
         assert_eq!(params.remote, "upstream");

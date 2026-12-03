@@ -1,3 +1,11 @@
+use crate::forge::{
+    CliForge, CommandRunner, ForgeError, ForgeKind, ForgePort, ForgeRepo, OpenPrRequest,
+    parse_forge_remote,
+};
+use crate::pr_template::{
+    PrBodyOptions, StackEntry, StackNav, discover_pr_template, render_pr_body, render_slice_title,
+    render_stack_nav, upsert_stack_nav,
+};
 use crate::{
     GitBridgeError, SyncOptions, ensure_plan_valid, export_receipts, export_surgical, git, git_ok,
     identity_args, rev_parse_commit, scratch_dir, sync_from_git_with_options,
@@ -46,6 +54,11 @@ pub struct GitTarget {
     pub remote: String,
     pub branch: String,
     pub tracking_ref: String,
+    /// `[bridges.git] forge`: the forge hosting `remote`; `None` detects it from the remote URL.
+    pub forge: Option<ForgeKind>,
+    /// `[bridges.git] forge_host` (`host[:port]`): the forge's web host when it differs from the
+    /// remote's host (for example an SSH-only host name).
+    pub forge_host: Option<String>,
 }
 
 impl Default for GitTarget {
@@ -54,6 +67,8 @@ impl Default for GitTarget {
             remote: "origin".into(),
             branch: "main".into(),
             tracking_ref: "origin-main".into(),
+            forge: None,
+            forge_host: None,
         }
     }
 }
@@ -85,6 +100,9 @@ impl GitTarget {
                 "invalid tracking_ref `{}`",
                 self.tracking_ref
             )));
+        }
+        if let Some(host) = &self.forge_host {
+            crate::forge::parse_forge_host(host).map_err(GitBridgeError::Invalid)?;
         }
         Ok(())
     }
@@ -246,7 +264,10 @@ fn run_bridge_command(mut command: Command, operation: &str) -> Result<String, G
     stderr.take(ERROR_BYTES).read_to_end(&mut bytes)?;
     let mut detail = String::from_utf8_lossy(&bytes).into_owned();
     for (key, value) in command.get_envs() {
-        if (key == "SACE_GIT_PASSWORD" || key == "GH_TOKEN" || key == "GITHUB_TOKEN")
+        if (key == "SACE_GIT_PASSWORD"
+            || key == "GH_TOKEN"
+            || key == "GITHUB_TOKEN"
+            || key == "GITLAB_TOKEN")
             && let Some(secret) = value
                 .and_then(std::ffi::OsStr::to_str)
                 .filter(|s| !s.is_empty())
@@ -265,31 +286,32 @@ fn refresh_pr_base(
     adapter: &dyn LanguageAdapter,
     work_root: &Path,
     git_sha: &str,
-    local_head: &str,
     target: &GitTarget,
 ) -> Result<String, GitBridgeError> {
     let tracking = target.tracking_ref.as_str();
-    let (from_sha, parent) = match store.get_git_ref_cursor(tracking)? {
+    let (from_sha, parent) = match super::recover_git_sync_cursor(store, tracking)? {
         Some(cursor) => cursor,
-        None => match store.get_git_ref_cursor("main")? {
-            Some(cursor) => cursor,
-            None => (
-                local_head.to_owned(),
-                store.resolve_git_sha(local_head)?.ok_or_else(|| {
-                    GitBridgeError::Invalid(
-                        "import the Git base into SACE before exporting a PR".into(),
-                    )
-                })?,
-            ),
-        },
+        None => (
+            git_sha.to_owned(),
+            store.resolve_git_sha(git_sha)?.ok_or_else(|| {
+                GitBridgeError::Invalid(format!(
+                    "no Git base recorded for tracking ref `{tracking}`; run pull_from_git \
+                     for {}/{} before exporting",
+                    target.remote, target.branch
+                ))
+            })?,
+        ),
     };
     if !git_ok(
         work_root,
         &["merge-base", "--is-ancestor", &from_sha, git_sha],
     ) {
         return Err(GitBridgeError::Invalid(format!(
-            "{}/{} no longer descends from the recorded Git base",
-            target.remote, target.branch
+            "{}/{} at {git_sha} no longer descends from the recorded Git base {from_sha} \
+             for `{tracking}`. Verify the upstream rewrite, then run pull_from_git with \
+             remote=`{}`, remote_branch=`{}`, tracking_ref=`{tracking}`, and from=`{from_sha}`. \
+             Restore the old Git commit locally first if it is missing.",
+            target.remote, target.branch, target.remote, target.branch
         )));
     }
     match store.get_ref(tracking) {
@@ -380,148 +402,10 @@ fn stack_plan(
     Ok(plan_slices(adapter, base, target, Some(&expanded))?)
 }
 
-/// Parse a GitHub remote into a repository slug without carrying any credentials.
-fn github_slug(url: &str) -> Option<&str> {
-    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
-            return None;
-        }
-        rest.split_once('/')?
-    } else {
-        url.split_once(':')?
-    };
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if let Some((host, port)) = host.split_once(':') {
-        if port.parse::<u16>().ok()? == 0 {
-            return None;
-        }
-        host
-    } else {
-        host
-    };
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
-    let valid = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    (valid(owner) && valid(repo)).then_some(path)
-}
-
-fn github_pr(
-    dir: &Path,
-    (slug, head, url): (&str, &str, &str),
-    slice: &ExportedPr,
-    title: &str,
-    draft: bool,
-    body_section: Option<&str>,
-    configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
-) -> (Option<String>, Option<String>) {
-    let gh = |args: &[&str]| {
-        let mut command = Command::new("gh");
-        command
-            .current_dir(dir)
-            .args(["pr"])
-            .args(args)
-            .args(["--repo", slug])
-            .env("GH_PROMPT_DISABLED", "1")
-            .env_remove("GH_DEBUG");
-        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        configure(url, &mut command)?;
-        run_bridge_command(command, "GitHub PR command").map(|output| output.trim().to_owned())
-    };
-    let owner = head.split_once(':').map_or_else(
-        || slug.split('/').next().unwrap_or_default(),
-        |(owner, _)| owner,
-    );
-    let filter = format!(
-        ".[] | select((.headRepositoryOwner.login // \"\" | ascii_downcase) == \"{}\") | [.number,.url,.baseRefName] | @tsv",
-        owner.to_ascii_lowercase()
-    );
-    let existing = match gh(&[
-        "list",
-        "--state",
-        "open",
-        "--head",
-        &slice.branch,
-        "--limit",
-        "100",
-        "--json",
-        "number,url,baseRefName,headRepositoryOwner",
-        "--jq",
-        &filter,
-    ]) {
-        Ok(existing) => existing,
-        Err(error) => return (None, Some(error.to_string())),
-    };
-    if let Some(line) = existing.lines().next() {
-        let mut fields = line.split('\t');
-        let (Some(number), Some(url), Some(base)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return (
-                None,
-                Some("GitHub returned an invalid open PR entry.".into()),
-            );
-        };
-        let update = || -> Result<(), GitBridgeError> {
-            if base != slice.base_branch {
-                gh(&["edit", number, "--base", &slice.base_branch])?;
-            }
-            if let Some(section) = body_section {
-                let body = gh(&["view", number, "--json", "body", "--jq", ".body"])?;
-                let updated = append_export_section(&body, section);
-                if updated != body {
-                    gh(&["edit", number, "--body", &updated])?;
-                }
-            }
-            Ok(())
-        };
-        return (
-            Some(url.to_owned()),
-            update().err().map(|error| error.to_string()),
-        );
-    }
-    let default_body = "Exported from SACE.";
-    let body = body_section.map_or_else(
-        || default_body.to_owned(),
-        |section| append_export_section(default_body, section),
-    );
-    let mut args = vec![
-        "create",
-        "--base",
-        &slice.base_branch,
-        "--head",
-        head,
-        "--title",
-        title,
-        "--body",
-        &body,
-    ];
-    if draft {
-        args.push("--draft");
-    }
-    match gh(&args) {
-        Ok(url) if !url.is_empty() => (Some(url), None),
-        Ok(_) => (None, Some("GitHub did not return the new PR URL.".into())),
-        Err(error) => (None, Some(error.to_string())),
-    }
-}
-
 fn push_pr_stack(
     dir: &Path,
     slices: &[ExportedPr],
+    base: &str,
     marker: &str,
     configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
 ) -> Result<(), GitBridgeError> {
@@ -549,13 +433,13 @@ fn push_pr_stack(
                 push_url,
                 configure,
             )?;
-            let message = git(dir, &["show", "-s", "--format=%B", existing])?;
-            if message.lines().rev().find(|line| !line.is_empty()) != Some(marker) {
+            if rev_parse_commit(dir, &tracking)? != existing {
                 return Err(GitBridgeError::Invalid(format!(
-                    "remote branch `{}` was not created by this SACE export",
+                    "remote branch `{}` changed while checking its ownership",
                     slice.branch
                 )));
             }
+            check_pr_ownership(dir, base, existing, marker, &slice.branch)?;
         }
         args.push(format!("--force-with-lease={branch}:{existing}"));
         refspecs.push(format!("{branch}:{branch}"));
@@ -566,14 +450,25 @@ fn push_pr_stack(
     authenticated_git(dir, &args, "push PR branches", push_url, configure).map(|_| ())
 }
 
-/// Copy the objects, then atomically update the source branches with their observed tips as leases.
 fn retain_pr_stack(
     repo: &Path,
     work: &Path,
     slices: &[ExportedPr],
+    base: &str,
     marker: &str,
 ) -> Result<(), GitBridgeError> {
     let worktrees = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let work_path = work.to_string_lossy();
+    let mut fetch = vec![
+        "fetch",
+        "--no-write-fetch-head",
+        "--no-tags",
+        "--",
+        &work_path,
+    ];
+    fetch.extend(slices.iter().map(|slice| slice.git_sha.as_str()));
+    remote_git(repo, &fetch, "copy local PR objects")?;
+
     let mut updates = vec!["start".to_owned()];
     for slice in slices {
         let branch = format!("refs/heads/{}", slice.branch);
@@ -594,28 +489,12 @@ fn retain_pr_stack(
         }
         updates.push("option no-deref".into());
         if let Ok(existing) = rev_parse_commit(repo, &branch) {
-            let message = git(repo, &["show", "-s", "--format=%B", &existing])?;
-            if message.lines().rev().find(|line| !line.is_empty()) != Some(marker) {
-                return Err(GitBridgeError::Invalid(format!(
-                    "local branch `{}` was not created by this SACE export",
-                    slice.branch
-                )));
-            }
+            check_pr_ownership(repo, base, &existing, marker, &slice.branch)?;
             updates.push(format!("update {branch} {} {existing}", slice.git_sha));
         } else {
             updates.push(format!("create {branch} {}", slice.git_sha));
         }
     }
-    let work_path = work.to_string_lossy();
-    let mut fetch = vec![
-        "fetch",
-        "--no-write-fetch-head",
-        "--no-tags",
-        "--",
-        &work_path,
-    ];
-    fetch.extend(slices.iter().map(|slice| slice.git_sha.as_str()));
-    remote_git(repo, &fetch, "copy local PR objects")?;
 
     updates.extend(["prepare".into(), "commit".into(), String::new()]);
     let input = work.join(".git/sace-export-refs");
@@ -641,8 +520,8 @@ fn prepare_pr_checkout(
     target: &GitTarget,
     configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
 ) -> Result<(PrWorkspace, PathBuf, String, (String, String)), GitBridgeError> {
-    let top = git(repo, &["rev-parse", "--show-toplevel"])?;
-    let subdir = git(repo, &["rev-parse", "--show-prefix"])?;
+    let top = git_line(repo, &["rev-parse", "--show-toplevel"])?;
+    let subdir = git_line(repo, &["rev-parse", "--show-prefix"])?;
     let url = git(repo, &["remote", "get-url", "--", &target.remote])?;
     let url = url.trim();
     let push_url = git(repo, &["remote", "get-url", "--push", "--", &target.remote])?;
@@ -657,15 +536,19 @@ fn prepare_pr_checkout(
     let workspace = PrWorkspace(scratch);
     let work = workspace.0.join("repo");
     let work_path = work.to_string_lossy();
+    // `--shared` borrows the source's object store through `objects/info/alternates` instead of
+    // copying every pack on each export. The clone's own writes (fetched base, slice commits)
+    // land in its private store, so the source's refs, objects, index and worktree are never
+    // written; dropping `workspace` deletes the clone, including on error.
     remote_git(
         repo,
         &[
             "clone",
             "--quiet",
-            "--no-hardlinks",
+            "--shared",
             "--no-checkout",
             "--",
-            top.trim(),
+            &top,
             &work_path,
         ],
         "clone repository for PR export",
@@ -675,10 +558,7 @@ fn prepare_pr_checkout(
         if value.contains(':') || Path::new(value).is_absolute() {
             value.to_owned()
         } else {
-            Path::new(top.trim())
-                .join(value)
-                .to_string_lossy()
-                .into_owned()
+            Path::new(&top).join(value).to_string_lossy().into_owned()
         }
     };
     remote_git(
@@ -698,6 +578,13 @@ fn prepare_pr_checkout(
         "configure origin push URL",
     )?;
     copy_pr_config(repo, &work, &target.remote)?;
+    // Every later checkout, base re-import and `git add` in the clone converts line endings
+    // like the registered checkout (see `line_ending_config`).
+    for setting in line_ending_config(repo) {
+        if let Some((key, value)) = setting.split_once('=') {
+            git(&work, &["config", key, value])?;
+        }
+    }
     let base = format!("refs/remotes/origin/{}", target.branch);
     authenticated_git(
         &work,
@@ -712,18 +599,8 @@ fn prepare_pr_checkout(
         configure,
     )?;
     let base_git_sha = rev_parse_commit(&work, &base)?;
-    git(
-        &work,
-        &[
-            "-c",
-            "core.autocrlf=false",
-            "checkout",
-            "--quiet",
-            "--detach",
-            &base_git_sha,
-        ],
-    )?;
-    let work_root = fs::canonicalize(work.join(subdir.trim()))?;
+    git(&work, &["checkout", "--quiet", "--detach", &base_git_sha])?;
+    let work_root = fs::canonicalize(work.join(&subdir))?;
     if !work_root.starts_with(fs::canonicalize(&work)?) {
         return Err(GitBridgeError::Invalid(
             "Git checkout root escapes the export workspace".into(),
@@ -849,13 +726,13 @@ fn write_pr_stack(
     for slice in &plan.slices {
         check_pr_paths(work, previous_snapshot, slice)?;
         let branch = if stack {
-            format!("{prefix}/{}", slice.index + 1)
+            stacked_pr_branch(prefix, slice)
         } else {
             prefix.into()
         };
         git(work, &["switch", "--quiet", "--create", &branch])?;
         let report = export_surgical(adapter, previous_snapshot, &slice.snapshot, work, work)?;
-        git(work, &["-c", "core.autocrlf=false", "add", "-A", "--", "."])?;
+        git(work, &["-c", "core.safecrlf=false", "add", "-A", "--", "."])?;
         let staged = git(
             work,
             &["diff", "--cached", "--name-only", "--relative", "-z"],
@@ -1042,21 +919,25 @@ pub fn fetch_branch(
 }
 
 /// Gitlinks are commit pointers. The bridge must never read or overwrite their checkout paths.
+/// Entries are parsed as bytes: a gitlink whose path is not UTF-8 cannot contain any (UTF-8)
+/// SACE path, so it is skipped rather than decoded lossily into a path that might.
 pub(crate) fn gitlinks(
     repo: &Path,
     tree: Option<&str>,
 ) -> Result<std::collections::BTreeSet<String>, GitBridgeError> {
     let entries = match tree {
-        Some(tree) => git(repo, &["ls-tree", "-r", "-z", tree, "--", "."])?,
-        None => git(repo, &["ls-files", "--stage", "-z", "--", "."])?,
+        Some(tree) => crate::git_bytes(repo, &["ls-tree", "-r", "-z", tree, "--", "."])?,
+        None => crate::git_bytes(repo, &["ls-files", "--stage", "-z", "--", "."])?,
     };
     Ok(entries
-        .split('\0')
+        .split(|byte| *byte == 0)
         .filter_map(|entry| {
-            let (mode_and_object, path) = entry.split_once('\t')?;
-            mode_and_object
-                .starts_with("160000 ")
-                .then(|| path.to_owned())
+            let tab = entry.iter().position(|byte| *byte == b'\t')?;
+            let (mode_and_object, path) = entry.split_at(tab);
+            if !mode_and_object.starts_with(b"160000 ") {
+                return None;
+            }
+            std::str::from_utf8(path.get(1..)?).ok().map(str::to_owned)
         })
         .collect())
 }
@@ -1121,13 +1002,23 @@ pub fn export_pr_with_host<T>(
     let owner_hash = sace_model::sha256_hex(&owner_bytes);
     let owner = &owner_hash[..20];
     let selection = match (&request.commits, &request.agent) {
+        (Some(commits), _) if request.stack => {
+            let commits: std::collections::BTreeSet<_> = commits.iter().collect();
+            format!("commits:{commits:?}")
+        }
         (Some(commits), _) => format!("commits:{commits:?}"),
         (_, Some(agent)) => format!("agent:{agent:?}"),
+        (None, None) if request.stack => format!("ref:{target_ref}"),
         (None, None) => format!("head:{target_commit_id}"),
     };
-    let selection_hash = sace_model::sha256_hex(
-        format!("{selection}:{:?}:{:?}", git_target, request.groups).as_bytes(),
-    );
+    // Stack grouping controls the order of PRs, independent of their branch namespace.
+    let identity = export_identity(git_target);
+    let selection_key = if request.stack {
+        format!("{selection}:{identity}")
+    } else {
+        format!("{selection}:{identity}:{:?}", request.groups)
+    };
+    let selection_hash = sace_model::sha256_hex(selection_key.as_bytes());
     let default_prefix = format!("sace/{mode}/{target_ref}-{owner}-{}", &selection_hash[..20]);
     let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
     if prefix == "main"
@@ -1163,16 +1054,9 @@ pub fn export_pr_with_host<T>(
             host.configure_git(url, command)
         })?;
     let work = workspace.0.join("repo");
-    let local_head = rev_parse_commit(repo, "HEAD")?;
     let (base_commit_id, base, target, plan) = host.with_store(|store| {
-        let base_commit_id = refresh_pr_base(
-            store,
-            adapter,
-            &work_root,
-            &base_git_sha,
-            &local_head,
-            git_target,
-        )?;
+        let base_commit_id =
+            refresh_pr_base(store, adapter, &work_root, &base_git_sha, git_target)?;
         let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
         let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
         let target = match selection {
@@ -1203,8 +1087,6 @@ pub fn export_pr_with_host<T>(
     })?;
     let title = request.title.as_deref().unwrap_or(target_ref);
     let marker = format!("SACE-Export: {owner} {target_ref} {prefix}");
-    let upstream_slug = github_slug(fetch_url.trim());
-    let push_slug = github_slug(push_url.trim());
     let (mut slices, receipts) = write_pr_stack(
         adapter,
         &work_root,
@@ -1228,54 +1110,66 @@ pub fn export_pr_with_host<T>(
     let mut pushed = false;
     if !request.dry_run && !slices.is_empty() {
         if request.push {
-            push_pr_stack(&work, &slices, &marker, &|url, command| {
+            push_pr_stack(&work, &slices, &base_git_sha, &marker, &|url, command| {
                 host.configure_git(url, command)
             })?;
             pushed = true;
         } else {
-            retain_pr_stack(repo, &work, &slices, &marker)?;
+            retain_pr_stack(repo, &work, &slices, &base_git_sha, &marker)?;
         }
         host.with_store(|store| store.record_export_provenance(&receipts))?;
         receipts_recorded = receipts.len();
     }
-    for slice in &mut slices {
-        let base_slug = if slice.base_branch == git_target.branch {
-            upstream_slug
-        } else {
-            push_slug.or(upstream_slug)
+    let forge_repo = |url: &str| {
+        parse_forge_remote(
+            url.trim(),
+            git_target.forge,
+            git_target.forge_host.as_deref(),
+        )
+        .ok()
+    };
+    let upstream_repo = forge_repo(&fetch_url);
+    let fork_repo = forge_repo(&push_url).filter(|push| {
+        upstream_repo
+            .as_ref()
+            .is_some_and(|upstream| !same_repository(upstream, push))
+    });
+    let configure = |url: &str, command: &mut Command| host.configure_git(url, command);
+    let upstream_port = upstream_repo.as_ref().map(|repo| {
+        let runner = BridgeRunner {
+            dir: &work,
+            url: fetch_url.trim_end(),
+            configure: &configure,
         };
-        let head_owner = push_slug
-            .filter(|push| base_slug.is_some_and(|base| !push.eq_ignore_ascii_case(base)))
-            .and_then(|push| push.split_once('/').map(|(owner, _)| owner));
-        let head = head_owner.map_or_else(
-            || slice.branch.clone(),
-            |owner| format!("{owner}:{}", slice.branch),
-        );
-        if let Some(slug) = base_slug {
-            slice.compare_url = Some(format!(
-                "https://github.com/{slug}/compare/{}...{head}?expand=1",
-                slice.base_branch
-            ));
-            if pushed && request.open_pr {
-                (slice.pr_url, slice.instructions) = github_pr(
-                    &work,
-                    (
-                        slug,
-                        &head,
-                        if base_slug == upstream_slug {
-                            fetch_url.trim_end()
-                        } else {
-                            push_url.trim_end()
-                        },
-                    ),
-                    slice,
-                    title,
-                    request.draft,
-                    body_section.as_deref(),
-                    &|url, command| host.configure_git(url, command),
-                );
-            }
-        }
+        CliForge::new(repo.clone(), Box::new(runner))
+    });
+    let fork_port = fork_repo.as_ref().map(|repo| {
+        let runner = BridgeRunner {
+            dir: &work,
+            url: push_url.trim_end(),
+            configure: &configure,
+        };
+        CliForge::new(repo.clone(), Box::new(runner))
+    });
+    let route = ForgeRoute {
+        upstream: route_entry(upstream_repo.as_ref(), upstream_port.as_ref()),
+        fork: route_entry(fork_repo.as_ref(), fork_port.as_ref()),
+    };
+    let open = pushed && request.open_pr;
+    let template = if open {
+        discover_pr_template(&work)
+    } else {
+        None
+    };
+    let text = PrText {
+        title,
+        draft: request.draft,
+        template: template.as_deref(),
+        metadata: body_section.as_deref(),
+        stack: request.stack,
+    };
+    publish_prs(&mut slices, route, &git_target.branch, &text, open);
+    for slice in &mut slices {
         if slice.pr_url.is_none() && slice.instructions.is_none() {
             slice.instructions = Some(if request.dry_run {
                 "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
@@ -1313,21 +1207,16 @@ fn apply_pulled_tip(
     opts: &crate::PullOptions<'_>,
     tip: &str,
 ) -> Result<crate::PullReport, GitBridgeError> {
-    let from_rev = match opts.from {
-        Some(f) => f.to_string(),
-        None => store
-            .get_git_ref_cursor(opts.tracking_ref)?
-            .map(|(sha, _)| sha)
-            .ok_or_else(|| {
-                GitBridgeError::Invalid(format!(
-                    "no Git cursor recorded for tracking ref `{}`; pass `from` (the Git commit \
-                     the SACE graph was imported / last synced from)",
-                    opts.tracking_ref
-                ))
-            })?,
+    let tip = rev_parse_commit(repo, tip)?;
+    let from_rev = match (
+        opts.from,
+        super::recover_git_sync_cursor(store, opts.tracking_ref)?,
+    ) {
+        (Some(from), _) => from.to_owned(),
+        (None, Some((sha, _))) => sha,
+        (None, None) => initial_pull_base(store, repo, opts, &tip)?,
     };
     let from_sha = rev_parse_commit(repo, &from_rev)?;
-    let tip = rev_parse_commit(repo, tip)?;
     if opts.from.is_none()
         && tip != from_sha
         && git_ok(repo, &["merge-base", "--is-ancestor", &tip, &from_sha])
@@ -1337,22 +1226,23 @@ fn apply_pulled_tip(
             opts.tracking_ref
         )));
     }
-    if store.get_ref(opts.tracking_ref).is_err() {
-        let base = match store.resolve_git_sha(&from_sha)? {
-            Some(cid) => cid,
-            None => store
-                .get_git_ref_cursor(opts.tracking_ref)?
-                .filter(|(sha, _)| *sha == from_sha)
-                .map(|(_, cid)| cid)
-                .ok_or_else(|| {
+    match store.get_ref(opts.tracking_ref) {
+        Ok(_) => {}
+        Err(sace_engine::StoreError::RefNotFound(_)) => {
+            let cursor = store.get_git_ref_cursor(opts.tracking_ref)?;
+            let base = match cursor.filter(|(sha, _)| *sha == from_sha) {
+                Some((_, cid)) => cid,
+                None => store.resolve_git_sha(&from_sha)?.ok_or_else(|| {
                     GitBridgeError::Invalid(format!(
                         "tracking ref `{}` does not exist and no SACE commit is recorded for Git \
-                         {from_sha}; sync it once with sync_from_git (parent_ref) first",
+                         {from_sha}; import that baseline first",
                         opts.tracking_ref
                     ))
                 })?,
-        };
-        store.cas_ref(opts.tracking_ref, None, base)?;
+            };
+            store.cas_ref(opts.tracking_ref, None, base)?;
+        }
+        Err(error) => return Err(error.into()),
     }
     let sync = sync_from_git_with_options(
         store,
@@ -1502,6 +1392,7 @@ pub(crate) fn check_pull_target(
         remote: opts.remote.to_string(),
         branch: opts.remote_branch.to_string(),
         tracking_ref: opts.tracking_ref.to_string(),
+        ..GitTarget::default()
     }
     .check(repo)?;
     if git(repo, &["remote"])?
@@ -1514,5 +1405,978 @@ pub(crate) fn check_pull_target(
             "remote `{}` is not configured in this checkout (`git remote`)",
             opts.remote
         )))
+    }
+}
+
+fn check_pr_ownership(
+    dir: &Path,
+    base: &str,
+    tip: &str,
+    marker: &str,
+    branch: &str,
+) -> Result<(), GitBridgeError> {
+    if git(dir, &["rev-parse", "--is-shallow-repository"])?.trim() != "false" {
+        return Err(GitBridgeError::Invalid(format!(
+            "cannot verify ownership of branch `{branch}` with shallow Git history"
+        )));
+    }
+    // Use the fetched upstream base for every slice. Walking all parents excludes
+    // upstream history while checking the shared ancestry of the existing stack.
+    let commits = git(
+        dir,
+        &[
+            "--no-replace-objects",
+            "rev-list",
+            &format!("{base}..{tip}"),
+        ],
+    )?;
+    if commits.is_empty() {
+        return Err(GitBridgeError::Invalid(format!(
+            "branch `{branch}` has no export commits beyond the Git base"
+        )));
+    }
+    for commit in commits.lines() {
+        let message = git(
+            dir,
+            &["--no-replace-objects", "show", "-s", "--format=%B", commit],
+        )?;
+        if message.lines().rev().find(|line| !line.is_empty()) != Some(marker) {
+            return Err(GitBridgeError::Invalid(format!(
+                "branch `{branch}` contains commit `{commit}` without this SACE export's ownership marker"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Find an imported Git baseline on the fetched branch, never using an off-branch HEAD.
+fn initial_pull_base(
+    store: &dyn ObjectStore,
+    repo: &Path,
+    opts: &crate::PullOptions<'_>,
+    tip: &str,
+) -> Result<String, GitBridgeError> {
+    if store.resolve_git_sha(tip)?.is_some() {
+        return Ok(tip.to_owned());
+    }
+    let local_branch = format!("refs/heads/{}", opts.remote_branch);
+    for revision in [local_branch.as_str(), "HEAD"] {
+        if let Ok(base) = git(repo, &["merge-base", revision, tip]) {
+            let base = base.trim();
+            if store.resolve_git_sha(base)?.is_some() {
+                return Ok(base.to_owned());
+            }
+        }
+    }
+    Err(GitBridgeError::Invalid(format!(
+        "no Git cursor recorded for tracking ref `{}` and no imported baseline on {}/{};          pass `from` with a Git commit on that branch already imported into SACE",
+        opts.tracking_ref, opts.remote, opts.remote_branch
+    )))
+}
+
+fn stacked_pr_branch(prefix: &str, slice: &sace_engine::PrSlice) -> String {
+    let (kind, ids) = if slice.symbols.is_empty() {
+        ("containers", &slice.containers)
+    } else {
+        ("symbols", &slice.symbols)
+    };
+    let mut identity = kind.as_bytes().to_vec();
+    for id in ids {
+        identity.extend_from_slice(id.len().to_string().as_bytes());
+        identity.push(b':');
+        identity.extend_from_slice(id.as_bytes());
+    }
+    let hash = sace_model::sha256_hex(&identity);
+    format!("{prefix}/{}", &hash[..20])
+}
+
+/// Run `git` and decode its output as UTF-8 without lossy replacement. Under `-z` Git reports
+/// paths verbatim, so they can hold arbitrary bytes, but SACE paths are UTF-8. A path that is
+/// not is reported with its bytes escaped instead of being silently turned into U+FFFD.
+pub(crate) fn git_utf8(dir: &Path, args: &[&str]) -> Result<String, GitBridgeError> {
+    String::from_utf8(crate::git_bytes(dir, args)?).map_err(|error| {
+        let bytes = error.as_bytes();
+        let (head, tail) = bytes.split_at(error.utf8_error().valid_up_to());
+        let start = head
+            .iter()
+            .rposition(|byte| matches!(byte, 0 | b'\n'))
+            .map_or(0, |at| at + 1);
+        let end = tail
+            .iter()
+            .position(|byte| matches!(byte, 0 | b'\n'))
+            .map_or(bytes.len(), |at| head.len() + at);
+        GitBridgeError::Invalid(format!(
+            "Git path \"{}\" is not valid UTF-8; SACE cannot represent it, so rename it or keep \
+             it out of the registered tree",
+            bytes.get(start..end).unwrap_or_default().escape_ascii()
+        ))
+    })
+}
+
+/// A single-line path from `git` (`--show-prefix`, `--show-toplevel`): strictly UTF-8, with only
+/// the terminating newline removed so leading or trailing spaces in directory names survive.
+pub(crate) fn git_line(dir: &Path, args: &[&str]) -> Result<String, GitBridgeError> {
+    let mut line = git_utf8(dir, args)?;
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+/// Find the common Git commit with the configured branch for a clean registration.
+pub fn import_merge_base(repo: &Path, target: &GitTarget, head: &str) -> Option<String> {
+    let head = rev_parse_commit(repo, head).ok()?;
+    let refs = [
+        format!("refs/sace/remotes/{}/{}", target.remote, target.branch),
+        format!("refs/remotes/{}/{}", target.remote, target.branch),
+        format!("refs/heads/{}", target.branch),
+    ];
+    let branch = refs
+        .iter()
+        .find_map(|name| rev_parse_commit(repo, name).ok())?;
+    git(repo, &["merge-base", &head, &branch])
+        .ok()
+        .map(|sha| sha.trim().to_owned())
+}
+
+/// Read a clean import from the configured branch's merge base without switching the checkout.
+pub fn with_import_baseline<T>(
+    repo: &Path,
+    target: &GitTarget,
+    import: impl FnOnce(&Path, Option<&str>) -> T,
+) -> Result<T, GitBridgeError> {
+    let Some(head) = super::clean_head_sha(repo) else {
+        return Ok(import(repo, None));
+    };
+    let Some(base) = import_merge_base(repo, target, &head) else {
+        return Ok(import(repo, Some(&head)));
+    };
+    if base == head {
+        return Ok(import(repo, Some(&base)));
+    }
+    let prefix = git_line(repo, &["rev-parse", "--show-prefix"])?;
+    let checkout = super::TempWorktree::add(
+        repo,
+        "import",
+        &["--detach", &base],
+        &line_ending_config(repo),
+    )?;
+    Ok(import(&checkout.dir.join(prefix), Some(&base)))
+}
+
+/// The registered checkout's effective line-ending conversion (`core.autocrlf`, `core.eol`) as
+/// `key=value` settings. SACE stores that checkout's working-tree bytes, so every scratch
+/// checkout the bridge imports from or commits in must convert exactly like it. Otherwise a
+/// CRLF registration commits CRLF into LF blobs (or reads LF where it imported CRLF) and every
+/// line of a touched file shows as changed.
+pub(crate) fn line_ending_config(repo: &Path) -> Vec<String> {
+    let value = |key: &str| {
+        git(repo, &["config", "--get", key])
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let autocrlf = value("core.autocrlf").unwrap_or_else(|| "false".to_owned());
+    let mut settings = vec![format!("core.autocrlf={autocrlf}")];
+    if let Some(eol) = value("core.eol") {
+        settings.push(format!("core.eol={eol}"));
+    }
+    settings
+}
+
+/// The text naming an export target in its default branch prefix: exactly the `Debug` form
+/// `GitTarget` had before it carried forge settings. `forge` / `forge_host` only steer pull
+/// request automation, so configuring a forge never renames existing export branches.
+fn export_identity(target: &GitTarget) -> String {
+    format!(
+        "GitTarget {{ remote: {:?}, branch: {:?}, tracking_ref: {:?} }}",
+        target.remote, target.branch, target.tracking_ref
+    )
+}
+
+/// Runs a forge CLI the way the Git transport runs: wall-clock timeout, output captured to
+/// files, scrubbed errors, prompts off, `GH_DEBUG` cleared, and the host's credentials for the
+/// remote URL.
+struct BridgeRunner<'a> {
+    dir: &'a Path,
+    url: &'a str,
+    configure: &'a dyn Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
+}
+
+impl CommandRunner for BridgeRunner<'_> {
+    fn run(&self, program: &str, args: &[String]) -> Result<String, ForgeError> {
+        let failed = |error: GitBridgeError| ForgeError::Command {
+            program: program.to_owned(),
+            message: error.to_string(),
+        };
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.dir)
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_PROMPT", "1")
+            .env_remove("GH_DEBUG");
+        // Named explicitly so a failure's stderr is scrubbed of their values.
+        for name in ["GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        (self.configure)(self.url, &mut command).map_err(failed)?;
+        run_bridge_command(command, "forge CLI")
+            .map(|output| output.trim().to_owned())
+            .map_err(failed)
+    }
+}
+
+/// The forges one export talks to. `upstream` is the fetch remote's forge, where pull requests
+/// into the configured branch open. `fork` is the push remote's forge when that is another
+/// repository: stacked pull requests into earlier slices open there, while one into the
+/// configured branch crosses repositories, which the forge port does not open, so it gets a
+/// compare link and manual steps instead.
+#[derive(Clone, Copy)]
+struct ForgeRoute<'f> {
+    upstream: Option<(&'f ForgeRepo, &'f dyn ForgePort)>,
+    fork: Option<(&'f ForgeRepo, &'f dyn ForgePort)>,
+}
+
+/// One side of a [`ForgeRoute`], when both its repository and its forge port exist.
+fn route_entry<'f>(
+    repo: Option<&'f ForgeRepo>,
+    port: Option<&'f CliForge<'_>>,
+) -> Option<(&'f ForgeRepo, &'f dyn ForgePort)> {
+    Some((repo?, port?))
+}
+
+/// Whether two remotes name the same forge repository, whatever their URL scheme, port or case
+/// (a fetch URL over HTTPS and a push URL over SSH are one repository, not a fork).
+fn same_repository(a: &ForgeRepo, b: &ForgeRepo) -> bool {
+    a.kind == b.kind
+        && a.host.eq_ignore_ascii_case(&b.host)
+        && a.owner_path.eq_ignore_ascii_case(&b.owner_path)
+        && a.repo.eq_ignore_ascii_case(&b.repo)
+}
+
+/// The pull request text every slice of one export shares.
+struct PrText<'a> {
+    title: &'a str,
+    draft: bool,
+    /// The repository's pull request template, when it has one.
+    template: Option<&'a str>,
+    /// The caller's export metadata, kept between `sace-export-metadata` markers.
+    metadata: Option<&'a str>,
+    /// Whether the slices form a stack (numbered titles and a navigation table).
+    stack: bool,
+}
+
+/// A slice's open pull request, found or opened by this export.
+struct SlicePr<'f> {
+    forge: &'f dyn ForgePort,
+    id: String,
+    /// The description this export just opened it with (`None`: read it from the forge).
+    body: Option<String>,
+}
+
+/// Forge work for the exported slices: a compare URL for each and, when `open` is set, each
+/// slice's pull request, found (and retargeted when its base moved) or opened with the
+/// repository template, a per-slice title and the export summary. Afterwards the SACE sections
+/// of every description (export metadata and, for a stack, the navigation table) are brought
+/// up to date, writing a description only when it changes, so a repeated export edits nothing.
+/// A forge without a CLI, or a CLI that fails, leaves manual instructions on the slice instead:
+/// the branches are already pushed, so the export itself never fails here.
+fn publish_prs(
+    slices: &mut [ExportedPr],
+    route: ForgeRoute<'_>,
+    target_branch: &str,
+    text: &PrText<'_>,
+    open: bool,
+) {
+    let total = if text.stack { slices.len() } else { 1 };
+    let titles: Vec<String> = (0..slices.len())
+        .map(|index| render_slice_title(text.title, index, total, None))
+        .collect();
+    let prs: Vec<_> = slices
+        .iter_mut()
+        .zip(&titles)
+        .map(|(slice, title)| publish_slice(slice, route, target_branch, title, text, open))
+        .collect();
+    let failures = {
+        let entries: Vec<StackEntry<'_>> = slices
+            .iter()
+            .zip(&titles)
+            .zip(&prs)
+            .map(|((slice, title), pr)| StackEntry {
+                branch: &slice.branch,
+                title,
+                pr_url: slice.pr_url.as_deref(),
+                pr_number: pr.as_ref().and_then(|pr| pr.id.parse().ok()),
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for (index, pr) in prs.iter().enumerate() {
+            let Some(pr) = pr else { continue };
+            let nav = (text.stack && entries.len() > 1).then(|| {
+                render_stack_nav(&StackNav {
+                    slice_index: index,
+                    entries: &entries,
+                })
+            });
+            if let Err(error) = refresh_sections(pr, text.metadata, nav.as_deref()) {
+                failures.push((index, error));
+            }
+        }
+        failures
+    };
+    for (index, error) in failures {
+        if let Some(slice) = slices.get_mut(index) {
+            slice.instructions = Some(format!(
+                "The pull request is open, but SACE could not update its description: {error}"
+            ));
+        }
+    }
+}
+
+/// [`publish_prs`] for one slice: its compare URL and, when `open` is set, its pull request.
+fn publish_slice<'f>(
+    slice: &mut ExportedPr,
+    route: ForgeRoute<'f>,
+    target_branch: &str,
+    title: &str,
+    text: &PrText<'_>,
+    open: bool,
+) -> Option<SlicePr<'f>> {
+    let (_, forge) = match (route.upstream, route.fork) {
+        (Some((upstream, _)), Some((fork, _))) if slice.base_branch == target_branch => {
+            cross_repo_pr(slice, upstream, fork);
+            return None;
+        }
+        (_, Some(fork)) => fork,
+        (Some(upstream), None) => upstream,
+        (None, None) => return None,
+    };
+    slice.compare_url = forge.compare_url(&slice.base_branch, &slice.branch);
+    if !open {
+        return None;
+    }
+    match find_or_open(forge, slice, title, text) {
+        Ok((url, pr)) => {
+            slice.pr_url = Some(url);
+            Some(pr)
+        }
+        Err(ForgeError::Unsupported { .. }) => {
+            slice.instructions = Some(forge.manual_instructions(&slice.base_branch, &slice.branch));
+            None
+        }
+        Err(error) => {
+            slice.instructions = Some(format!(
+                "The forge did not open the pull request ({error}). {}",
+                forge.manual_instructions(&slice.base_branch, &slice.branch)
+            ));
+            None
+        }
+    }
+}
+
+/// A slice pushed to a fork whose base is the upstream branch: the forge port opens
+/// same-repository pull requests only, so the slice gets the upstream compare page (GitHub's
+/// `owner:branch` form) and manual steps.
+fn cross_repo_pr(slice: &mut ExportedPr, upstream: &ForgeRepo, fork: &ForgeRepo) {
+    let compare = (upstream.kind == ForgeKind::Github).then(|| {
+        format!(
+            "{}/compare/{}...{}:{}?expand=1",
+            upstream.base_url, slice.base_branch, fork.owner_path, slice.branch
+        )
+    });
+    slice.instructions = Some(format!(
+        "`{}` is pushed to the fork {}; open a pull request from it into `{}` on {}{}",
+        slice.branch,
+        fork.base_url,
+        slice.base_branch,
+        upstream.base_url,
+        compare
+            .as_deref()
+            .map(|url| format!(": {url}"))
+            .unwrap_or_default(),
+    ));
+    slice.compare_url = compare;
+}
+
+/// The slice's open pull request (retargeted when its base moved), or a new one, with its URL.
+fn find_or_open<'f>(
+    forge: &'f dyn ForgePort,
+    slice: &ExportedPr,
+    title: &str,
+    text: &PrText<'_>,
+) -> Result<(String, SlicePr<'f>), ForgeError> {
+    if let Some(existing) = forge.find_pr(&slice.branch, &slice.base_branch)? {
+        if existing.base_branch != slice.base_branch {
+            forge.retarget_pr(&existing.id, &slice.base_branch)?;
+        }
+        let pr = SlicePr {
+            forge,
+            id: existing.id,
+            body: None,
+        };
+        return Ok((existing.url, pr));
+    }
+    let metadata = text
+        .metadata
+        .map(|section| append_export_section("", section));
+    let body = render_pr_body(&PrBodyOptions {
+        template: text.template,
+        files_written: &slice.files_written,
+        affected_tests_md: metadata.as_deref(),
+        ..PrBodyOptions::default()
+    });
+    let opened = forge.open_pr(&OpenPrRequest {
+        base_branch: slice.base_branch.clone(),
+        head_branch: slice.branch.clone(),
+        title: title.to_owned(),
+        body: body.clone(),
+        draft: text.draft,
+    })?;
+    let pr = SlicePr {
+        forge,
+        id: opened.id,
+        body: Some(body),
+    };
+    Ok((opened.url, pr))
+}
+
+/// Brings `pr`'s SACE sections (export metadata, stack navigation) up to date, writing the
+/// description only when it changes. Text outside the marked sections is left as people wrote it.
+fn refresh_sections(
+    pr: &SlicePr<'_>,
+    metadata: Option<&str>,
+    nav: Option<&str>,
+) -> Result<(), ForgeError> {
+    if metadata.is_none() && nav.is_none() {
+        return Ok(());
+    }
+    let current = match &pr.body {
+        Some(body) => body.clone(),
+        None => pr.forge.pr_body(&pr.id)?,
+    };
+    let mut wanted = metadata.map_or_else(
+        || current.clone(),
+        |section| append_export_section(&current, section),
+    );
+    if let Some(nav) = nav {
+        wanted = upsert_stack_nav(&wanted, nav);
+    }
+    if wanted != current {
+        pr.forge.update_pr_body(&pr.id, &wanted)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod forge_export_tests {
+    use super::{GitTarget, export_identity};
+    use crate::forge::ForgeKind;
+
+    #[test]
+    fn export_identity_keeps_the_legacy_debug_form_whatever_the_forge() {
+        let legacy =
+            r#"GitTarget { remote: "origin", branch: "main", tracking_ref: "origin-main" }"#;
+        assert_eq!(export_identity(&GitTarget::default()), legacy);
+        let forged = GitTarget {
+            forge: Some(ForgeKind::Gitlab),
+            forge_host: Some("gitlab.corp.internal:8443".into()),
+            ..GitTarget::default()
+        };
+        assert_eq!(export_identity(&forged), legacy);
+    }
+
+    #[test]
+    fn check_refuses_a_forge_host_that_is_not_a_plain_host() {
+        let repo = std::env::temp_dir();
+        let ghe = GitTarget {
+            forge: Some(ForgeKind::Github),
+            forge_host: Some("ghe.corp.internal:8443".into()),
+            ..GitTarget::default()
+        };
+        assert!(ghe.check(&repo).is_ok());
+        for host in [
+            "https://ghe.example",
+            "ghe.example/path",
+            "-x",
+            "a b",
+            "ghe.example:0",
+        ] {
+            let target = GitTarget {
+                forge_host: Some(host.into()),
+                ..GitTarget::default()
+            };
+            assert!(target.check(&repo).is_err(), "{host}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod forge_publish_tests {
+    use super::{BridgeRunner, ExportedPr, ForgeRoute, PrText, publish_prs, same_repository};
+    use crate::GitBridgeError;
+    use crate::forge::{
+        CommandRunner, ForgeError, ForgeKind, ForgePort, ForgeRepo, forge_with_runner,
+        parse_forge_remote,
+    };
+    use std::collections::VecDeque;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    type Calls = Arc<Mutex<Vec<Vec<String>>>>;
+    type Reply = Result<String, ForgeError>;
+
+    /// Records every CLI call and answers with queued replies (empty stdout once drained); no
+    /// process or network is involved.
+    struct MockRunner {
+        calls: Calls,
+        replies: Mutex<VecDeque<Reply>>,
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run(&self, program: &str, args: &[String]) -> Result<String, ForgeError> {
+            let mut call = vec![program.to_owned()];
+            call.extend(args.iter().cloned());
+            self.calls.lock().unwrap().push(call);
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(String::new()))
+        }
+    }
+
+    struct MockForge {
+        repo: ForgeRepo,
+        port: Box<dyn ForgePort>,
+        calls: Calls,
+    }
+
+    impl MockForge {
+        fn new(remote: &str, kind: Option<ForgeKind>, replies: Vec<Reply>) -> Self {
+            let repo = parse_forge_remote(remote, kind, None).unwrap();
+            let calls = Calls::default();
+            let runner = MockRunner {
+                calls: Arc::clone(&calls),
+                replies: Mutex::new(replies.into()),
+            };
+            let port = forge_with_runner(repo.clone(), Box::new(runner));
+            Self { repo, port, calls }
+        }
+
+        fn route(&self) -> ForgeRoute<'_> {
+            ForgeRoute {
+                upstream: Some((&self.repo, self.port.as_ref())),
+                fork: None,
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// The subcommand of every recorded call (`list`, `create`, `edit`, `view`, ...).
+        fn ops(&self) -> Vec<String> {
+            self.calls().iter().map(|call| call[2].clone()).collect()
+        }
+    }
+
+    fn replies(texts: &[&str]) -> Vec<Reply> {
+        texts.iter().map(|text| Ok((*text).to_owned())).collect()
+    }
+
+    fn slice(branch: &str, base: &str) -> ExportedPr {
+        ExportedPr {
+            branch: branch.into(),
+            base_branch: base.into(),
+            git_sha: "0".repeat(40),
+            symbols: Vec::new(),
+            files_written: vec!["src/lib.rs".into()],
+            files_deleted: Vec::new(),
+            compare_url: None,
+            pr_url: None,
+            instructions: None,
+        }
+    }
+
+    fn text(metadata: Option<&str>, stack: bool) -> PrText<'_> {
+        PrText {
+            title: "Export title",
+            draft: false,
+            template: Some("## Checklist\n\n- [ ] Tests"),
+            metadata,
+            stack,
+        }
+    }
+
+    /// The value of a recorded `--flag=value` argument.
+    fn flag<'c>(call: &'c [String], name: &str) -> Option<&'c str> {
+        call.iter().find_map(|arg| arg.strip_prefix(name))
+    }
+
+    /// `text` as a JSON string literal, for scripted `glab` output.
+    fn json_string(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    #[test]
+    fn github_opens_once_then_reuses_retargets_and_rewrites_only_changed_sections() {
+        let remote = "git@github.com:acme/widgets.git";
+        let url = "https://github.com/acme/widgets/pull/7";
+        let metadata = Some("## Affected tests\n\n- a");
+        let first = MockForge::new(remote, None, replies(&["", url]));
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        publish_prs(
+            &mut slices,
+            first.route(),
+            "main",
+            &text(metadata, false),
+            true,
+        );
+        assert_eq!(slices[0].pr_url.as_deref(), Some(url));
+        assert_eq!(
+            slices[0].compare_url.as_deref(),
+            Some("https://github.com/acme/widgets/compare/main...sace/pr/x?expand=1")
+        );
+        assert_eq!(slices[0].instructions, None);
+        assert_eq!(first.ops(), ["list", "create"]);
+        let create = &first.calls()[1];
+        assert_eq!(flag(create, "--title="), Some("Export title"));
+        assert!(!create.iter().any(|arg| arg == "--draft"));
+        let body = flag(create, "--body=").unwrap().to_owned();
+        assert!(
+            body.starts_with("## Checklist\n\n- [ ] Tests\n\n## SACE export\n\nWrote 1 file."),
+            "{body}"
+        );
+        assert!(
+            body.ends_with(
+                "<!-- sace-export-metadata:start -->\n## Affected tests\n\n- a\n\
+                 <!-- sace-export-metadata:end -->"
+            ),
+            "{body}"
+        );
+
+        // Re-export: the PR exists with a stale base and unchanged metadata, so it is
+        // retargeted and its description is read but not rewritten.
+        let stale = format!("7\t{url}\tdev");
+        let second = MockForge::new(remote, None, replies(&[&stale, "", &body]));
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        publish_prs(
+            &mut slices,
+            second.route(),
+            "main",
+            &text(metadata, false),
+            true,
+        );
+        assert_eq!(slices[0].pr_url.as_deref(), Some(url));
+        assert_eq!(second.ops(), ["list", "edit", "view"]);
+        assert_eq!(
+            second.calls()[1][3..],
+            ["7", "--repo", "github.com/acme/widgets", "--base", "main"]
+        );
+
+        // New metadata replaces only the marked section; human text stays.
+        let current = format!("7\t{url}\tmain");
+        let edited = format!("Human intro\n\n{body}");
+        let third = MockForge::new(remote, None, replies(&[&current, &edited]));
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        let metadata = Some("## Affected tests\n\n- b");
+        publish_prs(
+            &mut slices,
+            third.route(),
+            "main",
+            &text(metadata, false),
+            true,
+        );
+        assert_eq!(third.ops(), ["list", "view", "edit"]);
+        let updated = flag(&third.calls()[2], "--body=").unwrap().to_owned();
+        assert!(
+            updated.starts_with("Human intro\n\n## Checklist"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("\n- b\n<!-- sace-export-metadata:end -->"),
+            "{updated}"
+        );
+        assert!(!updated.contains("\n- a\n"), "{updated}");
+    }
+
+    #[test]
+    fn gitlab_stacks_get_numbered_titles_and_navigation_written_once() {
+        let remote = "git@gitlab.com:org/sub/repo.git";
+        let mr = |iid: u32| format!("https://gitlab.com/org/sub/repo/-/merge_requests/{iid}");
+        let created = |iid: u32| format!("!{iid} Export title\n {}\n", mr(iid));
+        let first = MockForge::new(
+            remote,
+            None,
+            replies(&["[]", &created(10), "[]", &created(11)]),
+        );
+        let mut slices = vec![
+            slice("sace/stack/a", "main"),
+            slice("sace/stack/b", "sace/stack/a"),
+        ];
+        publish_prs(&mut slices, first.route(), "main", &text(None, true), true);
+        assert_eq!(
+            first.ops(),
+            ["list", "create", "list", "create", "update", "update"]
+        );
+        let calls = first.calls();
+        assert_eq!(flag(&calls[1], "--title="), Some("[1/2] Export title"));
+        assert_eq!(flag(&calls[3], "--title="), Some("[2/2] Export title"));
+        assert!(
+            calls[3]
+                .windows(2)
+                .any(|pair| pair == ["--target-branch", "sace/stack/a"])
+        );
+        assert_eq!((calls[4][3].as_str(), calls[5][3].as_str()), ("10", "11"));
+        let bodies: Vec<String> = [&calls[4], &calls[5]]
+            .iter()
+            .map(|call| flag(call, "--description=").unwrap().to_owned())
+            .collect();
+        for (body, current) in bodies.iter().zip([1, 2]) {
+            assert!(
+                body.contains("<!-- sace-stack:start -->\n## PR stack"),
+                "{body}"
+            );
+            assert!(
+                body.contains(&format!("| {current} **this PR** | sace/stack/")),
+                "{body}"
+            );
+            assert!(body.contains(&format!("[#11](<{}>)", mr(11))), "{body}");
+        }
+        assert_eq!(slices[1].pr_url.as_deref(), Some(mr(11).as_str()));
+
+        // Re-export with both MRs open and their navigation current: nothing is written.
+        let listed = |iid: u32, target: &str| {
+            format!(
+                r#"[{{"iid":{iid},"source_project_id":1,"target_project_id":1,"target_branch":"{target}","web_url":"{}"}}]"#,
+                mr(iid)
+            )
+        };
+        let viewed = |iid: u32, body: &str| {
+            format!(r#"{{"iid":{iid},"description":{}}}"#, json_string(body))
+        };
+        let second = MockForge::new(
+            remote,
+            None,
+            replies(&[
+                &listed(10, "main"),
+                &listed(11, "sace/stack/a"),
+                &viewed(10, &bodies[0]),
+                &viewed(11, &bodies[1]),
+            ]),
+        );
+        let mut slices = vec![
+            slice("sace/stack/a", "main"),
+            slice("sace/stack/b", "sace/stack/a"),
+        ];
+        publish_prs(&mut slices, second.route(), "main", &text(None, true), true);
+        assert_eq!(second.ops(), ["list", "list", "view", "view"]);
+        assert_eq!(slices[0].pr_url.as_deref(), Some(mr(10).as_str()));
+    }
+
+    #[test]
+    fn bitbucket_azure_and_no_forge_leave_a_compare_link_and_manual_steps() {
+        for (remote, kind, needle) in [
+            (
+                "git@bitbucket.org:team/app.git",
+                None,
+                "https://bitbucket.org/team/app/pull-requests/new?source=sace%2Fpr%2Fx&dest=main",
+            ),
+            (
+                "https://dev.azure.com/acme/Platform/_git/api",
+                None,
+                "https://dev.azure.com/acme/Platform/_git/api/pullrequestcreate?sourceRef=sace%2Fpr%2Fx&targetRef=main",
+            ),
+            (
+                "https://code.example.org/team/app.git",
+                None,
+                "No forge is configured",
+            ),
+            (
+                "https://github.com/acme/widgets.git",
+                Some(ForgeKind::None),
+                "No forge is configured",
+            ),
+        ] {
+            let target = MockForge::new(remote, kind, Vec::new());
+            let mut slices = vec![slice("sace/pr/x", "main")];
+            publish_prs(
+                &mut slices,
+                target.route(),
+                "main",
+                &text(Some("m"), false),
+                true,
+            );
+            let manual = slices[0].instructions.as_deref().unwrap_or_default();
+            assert!(manual.contains(needle), "{remote}: {manual}");
+            assert_eq!(slices[0].pr_url, None, "{remote}");
+            assert_eq!(
+                slices[0].compare_url.is_some(),
+                needle.starts_with("https://"),
+                "{remote}"
+            );
+            assert!(target.calls().is_empty(), "{remote}");
+        }
+    }
+
+    #[test]
+    fn fork_exports_link_the_upstream_compare_page_and_open_stacked_prs_in_the_fork() {
+        let upstream = MockForge::new("https://github.com/acme/widgets.git", None, Vec::new());
+        let fork = MockForge::new(
+            "git@github.com:bob/widgets.git",
+            None,
+            replies(&["", "https://github.com/bob/widgets/pull/3"]),
+        );
+        let route = ForgeRoute {
+            upstream: Some((&upstream.repo, upstream.port.as_ref())),
+            fork: Some((&fork.repo, fork.port.as_ref())),
+        };
+        let mut slices = vec![
+            slice("sace/stack/a", "main"),
+            slice("sace/stack/b", "sace/stack/a"),
+        ];
+        publish_prs(&mut slices, route, "main", &text(None, true), true);
+        assert_eq!(
+            slices[0].compare_url.as_deref(),
+            Some("https://github.com/acme/widgets/compare/main...bob:sace/stack/a?expand=1")
+        );
+        let manual = slices[0].instructions.as_deref().unwrap_or_default();
+        assert!(
+            manual.contains("https://github.com/bob/widgets") && manual.contains("`main`"),
+            "{manual}"
+        );
+        assert_eq!(slices[0].pr_url, None);
+        assert_eq!(
+            slices[1].pr_url.as_deref(),
+            Some("https://github.com/bob/widgets/pull/3")
+        );
+        assert!(upstream.calls().is_empty());
+        // The stacked PR opens in the fork, then gets its navigation table.
+        assert_eq!(fork.ops(), ["list", "create", "edit"]);
+    }
+
+    #[test]
+    fn a_failing_forge_cli_leaves_instructions_instead_of_failing_the_export() {
+        let denied = ForgeError::Command {
+            program: "gh".into(),
+            message: "HTTP 401: Bad credentials".into(),
+        };
+        let target = MockForge::new(
+            "https://github.com/acme/widgets.git",
+            None,
+            vec![Err(denied)],
+        );
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        publish_prs(
+            &mut slices,
+            target.route(),
+            "main",
+            &text(None, false),
+            true,
+        );
+        let manual = slices[0].instructions.as_deref().unwrap_or_default();
+        assert!(manual.contains("HTTP 401"), "{manual}");
+        assert!(
+            manual.contains("https://github.com/acme/widgets/compare/main...sace/pr/x?expand=1"),
+            "{manual}"
+        );
+        assert_eq!(slices[0].pr_url, None);
+    }
+
+    #[test]
+    fn without_open_pr_or_a_forge_remote_no_cli_runs() {
+        let target = MockForge::new("git@gitlab.com:org/sub/repo.git", None, Vec::new());
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        publish_prs(
+            &mut slices,
+            target.route(),
+            "main",
+            &text(None, false),
+            false,
+        );
+        assert!(slices[0].compare_url.as_deref().is_some_and(|url| {
+            url.starts_with("https://gitlab.com/org/sub/repo/-/merge_requests/new?")
+        }));
+        assert_eq!(slices[0].pr_url, None);
+        assert_eq!(slices[0].instructions, None);
+        assert!(target.calls().is_empty());
+
+        let local = ForgeRoute {
+            upstream: None,
+            fork: None,
+        };
+        let mut slices = vec![slice("sace/pr/x", "main")];
+        publish_prs(&mut slices, local, "main", &text(None, false), true);
+        assert_eq!(slices[0].compare_url, None);
+        assert_eq!(slices[0].instructions, None);
+    }
+
+    #[test]
+    fn https_fetch_and_ssh_push_of_one_repository_are_not_a_fork() {
+        let parse = |remote: &str| parse_forge_remote(remote, None, None).unwrap();
+        let upstream = parse("https://github.com/Acme/Widgets.git");
+        for same in [
+            "git@github.com:acme/widgets.git",
+            "ssh://git@github.com:22/acme/widgets",
+            "http://github.com/ACME/widgets/",
+        ] {
+            assert!(same_repository(&upstream, &parse(same)), "{same}");
+        }
+        for other in [
+            "git@github.com:bob/widgets.git",
+            "git@github.com:acme/gadgets.git",
+            "git@gitlab.com:acme/widgets.git",
+        ] {
+            assert!(!same_repository(&upstream, &parse(other)), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_runner_applies_the_host_credentials_and_scrubs_them_from_errors() {
+        let dir = std::env::temp_dir();
+        let seen = Mutex::new(Vec::new());
+        let configure = |url: &str, command: &mut Command| -> Result<(), GitBridgeError> {
+            seen.lock().unwrap().push(url.to_owned());
+            command.env("GH_TOKEN", "s3cret-token");
+            Ok(())
+        };
+        let runner = BridgeRunner {
+            dir: &dir,
+            url: "https://github.com/acme/widgets.git",
+            configure: &configure,
+        };
+        let script = |body: &str| vec!["-c".to_owned(), body.to_owned()];
+        let output = runner
+            .run(
+                "sh",
+                &script("printf '  %s %s\\n' \"$GH_TOKEN\" \"$GH_PROMPT_DISABLED\""),
+            )
+            .unwrap();
+        assert_eq!(output, "s3cret-token 1");
+        let error = runner
+            .run("sh", &script("echo \"denied for $GH_TOKEN\" >&2; exit 3"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("denied for"), "{error}");
+        assert!(!error.contains("s3cret-token"), "{error}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["https://github.com/acme/widgets.git"; 2]
+        );
     }
 }

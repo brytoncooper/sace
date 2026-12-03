@@ -163,6 +163,12 @@ Stacked PRs, split into dependency-closed slices that each build on their own:
 
 Push the branches and open PRs `agents/parser/1` into `main`, `agents/parser/2` into `agents/parser/1`, and so on.
 
+For stacks exported with `export_pr` and `stack: true`, use the branch and base names in the export report. Each branch ends in a hash of the slice's sorted symbol IDs, or its container IDs for a metadata-only slice. Inserting, removing, or reordering other slices keeps the branch name for a slice with the same IDs.
+
+The default stack prefix stays stable for a moving target ref or an agent selection. An explicit commit selection gets its own prefix based on the set of commits. Set a consistent `branch_prefix` to keep the same stack namespace while changing the selected commit set.
+
+Existing numbered `export_pr` branches and PRs stay in place. Re-exporting creates branches with stable IDs, so review and supersede any numbered PRs separately. The `slice_pr` materialization example above still uses numbered branches.
+
 ## 6. After GitHub Merges Your PR
 
 A squash or rebase merge creates a new Git commit, so the re-imported symbols on `origin-main` do not share history with the SACE commits you exported. Your agents may also have kept editing the same symbols since the export.

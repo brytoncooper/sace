@@ -549,15 +549,34 @@ impl RepoRegistry {
         self.pin_entry(&mut entry)?;
         // `sace.toml` (#142) shapes the import: read through the config adapter, validated first.
         let layout = RepoLayout::for_import(repo_root).map_err(RegistryError::Adapter)?;
-        let adapter =
-            spawn_adapters_with_env(&entry.adapters, Some(repo_root), false, &[], None, &layout)?;
-        let root = repo_root.to_string_lossy();
-        let snapshot = adapter.import_repo(&root).map_err(|e| {
-            RegistryError::Adapter(format!("failed to import `{}`: {e}", repo_root.display()))
-        })?;
-        drop(adapter);
-        check_imported_config(&layout, &snapshot)?;
-        self.finish_import(entry, agent_id, snapshot)
+        let target = layout
+            .config()
+            .map_or_else(sace_git::pr::GitTarget::default, |config| {
+                config.git.export_target()
+            });
+        let (snapshot, git_sha) =
+            sace_git::pr::with_import_baseline(repo_root, &target, |import_root, git_sha| {
+                let layout = RepoLayout::for_import(import_root).map_err(RegistryError::Adapter)?;
+                let adapter = spawn_adapters_with_env(
+                    &entry.adapters,
+                    Some(import_root),
+                    false,
+                    &[],
+                    None,
+                    &layout,
+                )?;
+                let root = import_root.to_string_lossy();
+                let snapshot = adapter.import_repo(&root).map_err(|error| {
+                    RegistryError::Adapter(format!(
+                        "failed to import `{}`: {error}",
+                        import_root.display()
+                    ))
+                })?;
+                check_imported_config(&layout, &snapshot)?;
+                Ok::<_, RegistryError>((snapshot, git_sha.map(str::to_owned)))
+            })
+            .map_err(|error| RegistryError::Adapter(error.to_string()))??;
+        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref())
     }
 
     /// Register `entry` and write `snapshot` as the root `main` commit of its fresh DB. Refused if
@@ -571,7 +590,11 @@ impl RepoRegistry {
         self.check_entry(&entry)?;
         let _reservation = self.reserve_import(&entry.repo_id)?;
         self.pin_entry(&mut entry)?;
-        self.finish_import(entry, agent_id, snapshot)
+        let git_sha = entry
+            .repo_root
+            .as_deref()
+            .and_then(sace_git::clean_head_sha);
+        self.finish_import(entry, agent_id, snapshot, git_sha.as_deref())
     }
 
     /// Reserve `repo_id` for an import so concurrent imports / registers of it are refused.
@@ -591,6 +614,7 @@ impl RepoRegistry {
         entry: RepoEntry,
         agent_id: &str,
         snapshot: Snapshot,
+        git_sha: Option<&str>,
     ) -> Result<ImportOutcome, RegistryError> {
         let store_err = |e: sace_engine::StoreError| RegistryError::Store {
             repo_id: entry.repo_id.clone(),
@@ -620,20 +644,25 @@ impl RepoRegistry {
             .map_or_else(sace_git::pr::GitTarget::default, |config| {
                 config.git.export_target()
             });
-        if let Some(sha) = entry
-            .repo_root
-            .as_deref()
-            .and_then(sace_git::clean_head_sha)
-        {
-            store.record_git_sha(&sha, &commit_id).map_err(store_err)?;
-            if store.get_ref(&target.tracking_ref).is_err() {
+        if let Some(sha) = git_sha {
+            store.record_git_sha(sha, &commit_id).map_err(store_err)?;
+            // Seed the tracking ref unless `target.branch` exists and diverges from `sha`
+            // (e.g. direct snapshot registration while HEAD is on a feature branch). When the
+            // repo has no `target.branch` ref at all (such as a fresh `master`-only checkout),
+            // `with_import_baseline` imported `sha` directly and the tracking ref seeds to it.
+            let on_target = entry.repo_root.as_deref().is_some_and(|repo| {
+                sace_git::pr::import_merge_base(repo, &target, sha).is_none_or(|base| base == sha)
+            });
+            if on_target {
+                if store.get_ref(&target.tracking_ref).is_err() {
+                    store
+                        .cas_ref(&target.tracking_ref, None, commit_id.clone())
+                        .map_err(store_err)?;
+                }
                 store
-                    .cas_ref(&target.tracking_ref, None, commit_id.clone())
+                    .record_git_ref_cursor(&target.tracking_ref, sha, &commit_id)
                     .map_err(store_err)?;
             }
-            store
-                .record_git_ref_cursor(&target.tracking_ref, &sha, &commit_id)
-                .map_err(store_err)?;
         }
         drop(store);
         self.merge_disk_edits();
@@ -2570,6 +2599,106 @@ mod tests {
     fn register(reg: &RepoRegistry, repo_id: &str) {
         reg.register_repo(reg.new_entry(repo_id, None, Vec::new()).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn git_import_uses_configured_merge_base_from_a_feature_checkout() {
+        let dir = test_dir("feature-import");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["-c", "user.name=SACE", "-c", "user.email=test@sace.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-qb", "develop"]);
+        fs::write(repo.join("base.md"), "# Base\n").unwrap();
+        fs::write(
+            repo.join("sace.toml"),
+            "[bridges.git]\nbranch = \"develop\"\ntracking_ref = \"mirror\"\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let baseline = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-qc", "feature"]);
+        fs::write(repo.join("feature.md"), "# Feature\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "feature"]);
+
+        let reg = registry(&dir.join("store"), 1);
+        let imported = reg
+            .import_repo_with_adapters(
+                "demo",
+                &repo,
+                "agent",
+                vec![
+                    ("markdown".into(), argv(&[BUILTIN_ADAPTER])),
+                    ("config".into(), argv(&[BUILTIN_ADAPTER])),
+                ],
+            )
+            .unwrap();
+        let store = open_store(&imported.entry, 8).unwrap();
+        assert_eq!(
+            store.get_git_ref_cursor("mirror").unwrap(),
+            Some((baseline, imported.commit_id.clone()))
+        );
+        let commit = store.get_commit(&imported.commit_id).unwrap();
+        let paths = store
+            .container_paths_in_snapshot(&commit.snapshot_id)
+            .unwrap();
+        assert!(paths.contains("base.md"));
+        assert!(!paths.contains("feature.md"));
+        assert_eq!(git(&["branch", "--show-current"]), "feature");
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn git_import_seeds_tracking_ref_when_default_branch_is_master() {
+        let dir = test_dir("master-only-import");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["-c", "user.name=SACE", "-c", "user.email=test@sace.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-qb", "master"]);
+        fs::write(repo.join("notes.txt"), "hello\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "seed"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let reg = registry(&dir.join("store"), 1);
+        let imported = reg
+            .import_repo_with_adapters(
+                "demo",
+                &repo,
+                "agent",
+                vec![("text".into(), argv(&[BUILTIN_ADAPTER]))],
+            )
+            .unwrap();
+        let store = open_store(&imported.entry, 8).unwrap();
+        assert_eq!(store.get_ref("origin-main").unwrap(), imported.commit_id);
+        assert_eq!(
+            store.get_git_ref_cursor("origin-main").unwrap(),
+            Some((head, imported.commit_id))
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

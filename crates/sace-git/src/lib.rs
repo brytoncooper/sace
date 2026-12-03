@@ -695,7 +695,7 @@ impl TempWorktree {
         repo: &Path,
         tag: &str,
         extra: &[&str],
-        autocrlf: Option<&str>,
+        conversion: &[String],
     ) -> Result<Self, GitBridgeError> {
         let dir = scratch_dir(tag);
         if dir.exists() {
@@ -710,10 +710,9 @@ impl TempWorktree {
             );
             let _ = fs::remove_dir_all(&dir);
         }
-        let conversion = autocrlf.map(|value| format!("core.autocrlf={value}"));
         let mut args = Vec::new();
-        if let Some(conversion) = conversion.as_deref() {
-            args.extend(["-c", conversion]);
+        for setting in conversion {
+            args.extend(["-c", setting.as_str()]);
         }
         args.extend(["worktree", "add"]);
         args.extend_from_slice(extra);
@@ -791,10 +790,17 @@ pub fn materialize_slices_git(
 ) -> Result<Vec<MaterializedSlice>, GitBridgeError> {
     ensure_plan_valid(plan)?;
     let mut start = rev_parse_commit(repo, base_rev)?;
-    let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
-    let prefix = prefix.trim_end_matches(['\r', '\n']);
+    let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.as_str();
     let ident = identity_args(repo);
     let ident_refs: Vec<&str> = ident.iter().map(String::as_str).collect();
+    // Check out and stage like the registered checkout the base snapshot was imported from.
+    let conversion = pr::line_ending_config(repo);
+    let mut add: Vec<&str> = conversion
+        .iter()
+        .flat_map(|setting| ["-c", setting.as_str()])
+        .collect();
+    add.extend(["-c", "core.safecrlf=false", "add", "-A", "--", "."]);
     let n = plan.slices.len();
     let mut prev_snap = base.clone();
     let mut out = Vec::new();
@@ -813,7 +819,7 @@ pub fn materialize_slices_git(
                 "branch `{branch}` already exists"
             )));
         }
-        let wt = TempWorktree::add(repo, "slice", &["-b", &branch, &start], Some("false"))?;
+        let wt = TempWorktree::add(repo, "slice", &["-b", &branch, &start], &conversion)?;
         let work_root = fs::canonicalize(wt.dir.join(prefix))?;
         if !work_root.starts_with(fs::canonicalize(&wt.dir)?) {
             return Err(GitBridgeError::Invalid(
@@ -821,10 +827,7 @@ pub fn materialize_slices_git(
             ));
         }
         let rep = export_surgical(adapter, &prev_snap, &s.snapshot, &work_root, &work_root)?;
-        git(
-            &work_root,
-            &["-c", "core.autocrlf=false", "add", "-A", "--", "."],
-        )?;
+        git(&work_root, &add)?;
         let mut names = s.symbol_names.clone();
         names.sort();
         let msg = format!(
@@ -916,8 +919,9 @@ pub fn git_changed_files(
 ) -> Result<GitChanges, GitBridgeError> {
     let from_sha = rev_parse_commit(repo, from)?;
     let to_sha = to.map(|to| rev_parse_commit(repo, to)).transpose()?;
+    // Decoded strictly: a lossy `git()` would turn a non-UTF-8 path into one that does not exist.
     let mut ch = if let Some(to_sha) = &to_sha {
-        parse_name_status_z(&git(
+        parse_name_status_z(&pr::git_utf8(
             repo,
             &[
                 "diff",
@@ -930,7 +934,7 @@ pub fn git_changed_files(
             ],
         )?)
     } else {
-        let mut ch = parse_name_status_z(&git(
+        let mut ch = parse_name_status_z(&pr::git_utf8(
             repo,
             &[
                 "diff",
@@ -941,7 +945,7 @@ pub fn git_changed_files(
                 &from_sha,
             ],
         )?);
-        let untracked = git(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let untracked = pr::git_utf8(repo, &["ls-files", "-z", "--others", "--exclude-standard"])?;
         ch.added.extend(
             untracked
                 .split('\0')
@@ -1008,7 +1012,7 @@ fn commit_rewrite(
     removed_containers: &BTreeSet<ContainerId>,
     restored: &BTreeMap<SymbolId, ExportProvenance>,
     agent: &str,
-    link_exports: bool,
+    git_sha: Option<&str>,
 ) -> Result<Commit, GitBridgeError> {
     let mut base = head_snap.clone();
     for cid in removed_containers {
@@ -1021,7 +1025,7 @@ fn commit_rewrite(
     let empty = BTreeMap::new();
     let written: BTreeSet<SymbolId> = writes.keys().cloned().collect();
     let mut provisional = apply_overlay(&base, writes, &empty, &touched, expected.seq + 1, None);
-    let landed = if link_exports {
+    let landed = if git_sha.is_some() {
         landed_export_commits(store, expected, &provisional, restored)?
     } else {
         Vec::new()
@@ -1065,6 +1069,12 @@ fn commit_rewrite(
             sv.meta_commit.clone_from(&prov.meta_commit);
             sv.last_commit.clone_from(&prov.last_commit);
         }
+    }
+    if let Some(sha) = git_sha {
+        // Persist recovery metadata before the graph CAS. A failed CAS leaves the intent
+        // unreachable from the ref, and a crash after CAS can recover the exact mapping.
+        let id = &provisional_commit.commit_id;
+        store.record_git_ref_cursor(&git_sync_intent_key(target_ref, id), sha, id)?;
     }
     // O(k) delta commit onto `expected` (#79): only the rewritten symbols / containers reach the
     // store, so `SqliteStore` advances its HEAD indexes instead of rebuilding them.
@@ -1246,6 +1256,9 @@ pub fn sync_from_git_with_options(
     let repo = fs::canonicalize(repo)?;
     let from_sha = rev_parse_commit(&repo, from)?;
     let to_sha = to.map(|t| rev_parse_commit(&repo, t)).transpose()?;
+    if store.get_git_ref_cursor(target_ref)?.is_some() {
+        recover_git_sync_cursor(store, target_ref)?;
+    }
     if !options.allow_clobber {
         clobber_guard(store, target_ref, &from_sha)?;
     }
@@ -1262,16 +1275,13 @@ pub fn sync_from_git_with_options(
             if head.as_deref() == Some(sha.as_str()) && clean {
                 repo.clone()
             } else {
-                let prefix = git(&repo, &["rev-parse", "--show-prefix"])?
-                    .trim()
-                    .to_string();
+                let prefix = pr::git_line(&repo, &["rev-parse", "--show-prefix"])?;
                 // Match the registered checkout's conversion, including worktree-local config.
-                let autocrlf = git(&repo, &["config", "--get", "core.autocrlf"]).ok();
                 let wt = TempWorktree::add(
                     &repo,
                     "sync",
                     &["--detach", sha],
-                    autocrlf.as_deref().map(str::trim),
+                    &pr::line_ending_config(&repo),
                 )?;
                 let root = wt.dir.join(prefix);
                 worktree_guard = Some(wt);
@@ -1434,7 +1444,7 @@ pub fn sync_from_git_with_options(
         return Ok(report);
     }
     let restored = restorable_provenance(store, &writes)?;
-    let agent = format!("git-sync:{}", &report.git_to[..report.git_to.len().min(12)]);
+    let agent = format!("git-sync:{}", report.git_to);
     let commit = commit_rewrite(
         store,
         target_ref,
@@ -1445,7 +1455,7 @@ pub fn sync_from_git_with_options(
         &removed_containers,
         &restored,
         &agent,
-        to_sha.is_some(),
+        to_sha.as_deref(),
     )?;
     report.provenance_restored = restored.into_keys().collect();
     report.snapshot_id.clone_from(&commit.snapshot_id);
@@ -1968,4 +1978,47 @@ fn git_command(dir: &Path) -> Command {
     let mut command = pr::git_command(dir);
     command.args(["-c", "core.longpaths=true"]);
     command
+}
+
+pub mod forge;
+
+pub mod pr_template;
+
+/// Recovery records are private metadata keyed by the exact graph commit and ref. An abandoned
+/// attempt can never be mistaken for another writer's committed snapshot.
+fn git_sync_intent_key(ref_name: &str, commit_id: &str) -> String {
+    format!("\0sace.git-sync:{commit_id}:{ref_name}")
+}
+
+/// Repair an interrupted Git sync only when its prepared commit is the current ref HEAD.
+pub fn recover_git_sync_cursor(
+    store: &mut dyn ObjectStore,
+    ref_name: &str,
+) -> Result<Option<(String, CommitId)>, GitBridgeError> {
+    if ref_name.contains('\0') {
+        return Err(GitBridgeError::Invalid(
+            "invalid Git tracking ref".to_owned(),
+        ));
+    }
+    let cursor = store.get_git_ref_cursor(ref_name)?;
+    let head = match store.get_ref(ref_name) {
+        Ok(head) => head,
+        Err(StoreError::RefNotFound(_)) => return Ok(cursor),
+        Err(error) => return Err(error.into()),
+    };
+    if cursor.as_ref().is_some_and(|(_, commit)| commit == &head) {
+        return Ok(cursor);
+    }
+    let key = git_sync_intent_key(ref_name, &head);
+    let Some((sha, commit)) = store.get_git_ref_cursor(&key)? else {
+        return Ok(cursor);
+    };
+    if commit != head {
+        return Err(GitBridgeError::Invalid(format!(
+            "Git sync recovery record does not match the HEAD of `{ref_name}`"
+        )));
+    }
+    store.record_git_sha(&sha, &head)?;
+    store.record_git_ref_cursor(ref_name, &sha, &head)?;
+    Ok(Some((sha, head)))
 }
