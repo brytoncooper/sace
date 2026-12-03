@@ -265,9 +265,16 @@ fn is_cargo_run(args: &Value) -> bool {
         .filter_map(Value::as_array)
         .flatten()
         .filter_map(Value::as_str);
+    let cargo_suite = args
+        .get("sgp_cargo_suite_fallback")
+        .and_then(Value::as_bool)
+        .filter(|enabled| *enabled)
+        .and_then(|_| args.get("suite"))
+        .and_then(Value::as_str);
     std::iter::once(command)
         .chain(words)
         .chain(compound_words)
+        .chain(cargo_suite)
         .any(is_cargo_program)
 }
 
@@ -549,7 +556,7 @@ impl McpRuntime {
     }
 
     /// Handle one JSON-RPC message; also returns the open-tx count before and after it.
-    pub fn handle_jsonrpc(
+    pub fn dispatch_runtime_rpc(
         &self,
         adapter: &dyn LanguageAdapter,
         session_key: &str,
@@ -782,17 +789,7 @@ impl McpRuntime {
         } else {
             &self.other_slots
         };
-        let root = self.repo_root.as_deref();
-        let lease = pool.acquire();
-        let index = lease.index();
-        let (pool_id, state) = warm_test_slot_state(pool, index);
-        let workspace_owner = format!("{repo_id}-pool-{pool_id}");
-        WarmTestSlot {
-            _lease: lease,
-            workspace: slot_workspace_dir(root, &workspace_owner, index),
-            state,
-            cargo_target: is_cargo.then(|| slot_target_dir(root, index)),
-        }
+        warm_test_slot(self.repo_root.as_deref(), repo_id, is_cargo, pool.acquire())
     }
 
     /// Phase A of a lock-free `run_tests`: validate and plan the run under the server lock and
@@ -1200,7 +1197,7 @@ impl RepoHandle {
     fn raw_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
         let counted = self
             .mcp()
-            .handle_jsonrpc(self.adapter().as_ref(), session_key, msg);
+            .dispatch_runtime_rpc(self.adapter().as_ref(), session_key, msg);
         self.apply_counts(counted)
     }
 
@@ -1453,6 +1450,23 @@ impl RepoHandle {
         if let Err(refusal) = self.lease_check(&call.id, tx_id) {
             return Some(refusal);
         }
+        let queued_test = match tx
+            .as_ref()
+            .map(|tx| {
+                let queue = queued_tests::for_repo(self);
+                if queue.has_gate(tx_id) {
+                    queue.commit_gate(tx_id, &sace_model::content_hash(tx))
+                } else {
+                    Ok(None)
+                }
+            })
+            .transpose()
+        {
+            Ok(job_id) => job_id.flatten(),
+            Err(refusal) => {
+                return Some(tool_reply(call.id.clone(), false, no_warnings(), refusal));
+            }
+        };
         // Durable commit intent: a crash from here on leaves the tx `Committing`, which recovery
         // never re-opens (the commit may have landed): at most one commit per tx.
         let marked = match self
@@ -1472,16 +1486,32 @@ impl RepoHandle {
         let mcp = self.mcp();
         let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| {
             reads.is_some()
+                || queued_test.is_some()
                 || (mcp.two_phase_max_symbols > 0 && !mcp.large_repo.load(Ordering::Relaxed))
         });
         let pooled = match (runtime, &tx) {
-            (Some(runtime), Some(tx)) => {
-                self.two_phase_commit(&runtime, session_key, call, tx, reads)
-            }
+            (Some(runtime), Some(tx)) => self.two_phase_commit(
+                &runtime,
+                session_key,
+                call,
+                tx,
+                reads,
+                queued_test.as_deref(),
+            ),
             _ => None,
         };
         let reply = if let Some(reply) = pooled {
             Some(reply)
+        } else if let Some(job_id) = queued_test {
+            Some(tool_reply(
+                call.id.clone(),
+                false,
+                no_warnings(),
+                json!({
+                    "code":"test_gate_failed", "job_id":job_id, "tx_id":tx_id, "tx_alive":true,
+                    "error":"This server cannot atomically guard the tested snapshot for this commit."
+                }),
+            ))
         } else {
             // Not an open tx (the engine reports it), a repo above `two_phase_max_symbols`, or
             // no runtime to drive the pool: the engine's own single-lock O(k) delta commit
@@ -1537,6 +1567,7 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx: &TxHandle,
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
+        queued_test: Option<&str>,
     ) -> Option<Value> {
         let tx_id = tx.tx_id;
         let meta = CommitMeta {
@@ -1554,8 +1585,11 @@ impl RepoHandle {
             tx,
             &meta,
             reads,
-            &call.policy_scope(),
-            &self.entry(),
+            (
+                &call.policy_scope(),
+                &self.entry(),
+                queued_test.map(|_| tx.base_snapshot_id.as_str()),
+            ),
         );
         Some(match outcome {
             Ok(CommitOutcome::TooLarge { .. }) => {
@@ -1677,6 +1711,10 @@ impl RepoHandle {
                 {
                     extra.insert("hot_symbol".into(), hot);
                 }
+                if let Some(job_id) = queued_test {
+                    extra.insert("code".into(), Value::from("test_stale"));
+                    extra.insert("job_id".into(), Value::from(job_id));
+                }
                 extra.insert("needs_rebase".into(), Value::Bool(true));
                 extra.insert("head_commit".into(), Value::from(head_commit));
                 extra.insert("conflicting_symbols".into(), json!(conflicting_symbols));
@@ -1786,18 +1824,7 @@ impl RepoHandle {
             return refusal;
         }
 
-        let pending = pending.with_warm_workspace_slot(&slot.workspace, &slot.state);
-        let pending = match &slot.cargo_target {
-            Some(dir) => pending.with_cargo_target_dir(dir),
-            None => pending,
-        };
-        // Per-job memory caps (issue #101) unless the server's own environment overrides them.
-        let pending = crate::scheduler::default_child_env(|key| std::env::var_os(key).is_some())
-            .into_iter()
-            .fold(pending, |run, (key, value)| {
-                run.with_default_env(key, value)
-            });
-        let response = pending.finish(self.adapter().as_ref());
+        let response = finish_warm_test(self, pending, &slot);
         let warnings = serde_json::to_value(&response.warnings).unwrap_or_else(|_| no_warnings());
         tool_reply(call.id.clone(), response.ok, warnings, response.result)
     }
@@ -2040,11 +2067,18 @@ impl RepoHandle {
         session_key: &str,
         msg: &Value,
         claims: Option<&AgentClaims>,
+        owned: Option<&Arc<Self>>,
     ) -> Option<Value> {
         let Some(mut call) = ToolCall::parse(msg) else {
             return self.raw_jsonrpc(session_key, msg);
         };
         call.claims = claims;
+        if call.tool == "test_status" {
+            return Some(queued_tests::status(self, session_key, &call));
+        }
+        let queue_tx = call.tx_id.filter(|_| {
+            owned.is_some() && call.tool == "run_tests" && call.args["queue_on_busy"] == true
+        });
         if call.tool == "apply_edits" {
             return Some(self.mcp_apply_edits(session_key, &call));
         }
@@ -2060,6 +2094,22 @@ impl RepoHandle {
             return Some(refusal);
         }
         let class = crate::scheduler::run_tests_class(call.args, is_cargo_run(call.args));
+        if call.tool == "commit"
+            && let Some(tx_id) = call.tx_id
+        {
+            let queue = queued_tests::for_repo(self);
+            let runtime = self.mcp();
+            let inner = runtime.lock();
+            if queue.has_gate(tx_id)
+                && let Some(tx) = inner.server.commit_engine().active_tx(tx_id)
+                && let Err(refusal) = queue.commit_gate(tx_id, &sace_model::content_hash(tx))
+            {
+                return Some(tool_reply(call.id.clone(), false, no_warnings(), refusal));
+            }
+        }
+        if let Some(tx_id) = queue_tx {
+            return Some(queued_tests::schedule(owned?, session_key, &call, tx_id));
+        }
         let _permit = match self.mcp().scheduler().admit_lane(lane, class) {
             Ok(permit) => permit,
             Err(refused) => {
@@ -2201,7 +2251,7 @@ impl RepoHandle {
             })
         };
         let run = |name: &str, args: Value| {
-            self.dispatch_jsonrpc(session_key, &message(name, &args), call.claims)
+            self.dispatch_jsonrpc(session_key, &message(name, &args), call.claims, None)
                 .unwrap_or_else(|| {
                     rpc_error(
                         call.id.clone(),
@@ -2500,7 +2550,7 @@ impl RepoHandle {
 
 impl McpBackend for RepoHandle {
     fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
-        self.dispatch_jsonrpc(session_key, msg, None)
+        self.dispatch_jsonrpc(session_key, msg, None, None)
     }
 
     fn handle_authenticated_jsonrpc(
@@ -2509,27 +2559,8 @@ impl McpBackend for RepoHandle {
         msg: &Value,
         claims: &AgentClaims,
     ) -> Option<Value> {
-        let reply = self.dispatch_jsonrpc(session_key, msg, Some(claims))?;
-        let Some(response) = tool_response(&reply) else {
-            return Some(reply);
-        };
-        let result = &response["result"];
-        let mut denied = result;
-        while let Some(nested) = denied.get("op_error") {
-            denied = nested;
-        }
-        let Some(mut details) = denied["policy_violation"].as_object().cloned() else {
-            return Some(reply);
-        };
-        for key in ["tx_id", "tx_alive", "op_index"] {
-            if let Some(value) = result.get(key) {
-                details.insert(key.to_owned(), value.clone());
-            }
-        }
-        let message = denied["error"].as_str().unwrap_or("write denied by policy");
-        let mut refusal = rpc_error(reply["id"].clone(), rpc_code::POLICY_DENIED, message);
-        refusal["error"]["data"] = Value::Object(details);
-        Some(refusal)
+        self.dispatch_jsonrpc(session_key, msg, Some(claims), None)
+            .map(authenticated_tool_reply)
     }
 
     fn tx_binding(&self, tx_id: u64) -> Option<TxBinding> {
@@ -2553,6 +2584,16 @@ impl McpBackend for RepoHandle {
 
     fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
         Some(self)
+    }
+
+    fn handle_hosted_jsonrpc(
+        self: Arc<Self>,
+        session_key: &str,
+        msg: &Value,
+        claims: &AgentClaims,
+    ) -> Option<Value> {
+        self.dispatch_jsonrpc(session_key, msg, Some(claims), Some(&self))
+            .map(authenticated_tool_reply)
     }
 }
 
@@ -3425,6 +3466,8 @@ impl RepoHandle {
                 "sace-server: repo `{}`: closing the durable binding of tx {tx_id} failed: {e}",
                 self.repo_id()
             );
+        } else {
+            queued_tests::for_repo(self).close(tx_id);
         }
     }
 
@@ -4243,9 +4286,11 @@ mod read_pool_tests {
             if i >= cases.len() {
                 let _ = ok_response(tool, &pooled);
             }
-            let (stateful, _, _) =
-                h.mcp()
-                    .handle_jsonrpc(h.adapter().as_ref(), &format!("stateful-{i}"), &request);
+            let (stateful, _, _) = h.mcp().dispatch_runtime_rpc(
+                h.adapter().as_ref(),
+                &format!("stateful-{i}"),
+                &request,
+            );
             assert_eq!(Some(pooled), stateful, "{tool} {args}");
         }
         assert_eq!(covered, POOLED_READ_TOOLS.into_iter().collect());
@@ -4265,7 +4310,7 @@ mod read_pool_tests {
         let pooled = h.handle_jsonrpc("bare-1", &bare);
         let (stateful, _, _) = h
             .mcp()
-            .handle_jsonrpc(h.adapter().as_ref(), "bare-2", &bare);
+            .dispatch_runtime_rpc(h.adapter().as_ref(), "bare-2", &bare);
         assert_eq!(pooled, stateful);
         drop(h);
         let _ = std::fs::remove_dir_all(dir);
@@ -4387,7 +4432,7 @@ mod read_pool_tests {
             drop(writer);
             drop(inner);
             // Same reply as the stateful path gives (fresh sessions, same out_dir).
-            let (stateful, _, _) = h.mcp().handle_jsonrpc(
+            let (stateful, _, _) = h.mcp().dispatch_runtime_rpc(
                 h.adapter().as_ref(),
                 "admin-stateful",
                 &msg("export_git", &export),
@@ -6590,4 +6635,857 @@ impl Drop for TestSlotPool {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
     }
+}
+
+mod queued_tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use sace_engine::{Clock, ObjectStore};
+    use serde_json::{Value, json};
+
+    const MAX_WORKERS: usize = 64;
+    const MAX_PENDING_AGE: Duration = Duration::from_mins(15);
+    const MAX_RESULT_AGE: Duration = Duration::from_mins(15);
+    const MAX_WAIT_MS: u64 = 20_000;
+    pub(super) const ADMISSION_WAIT: Duration = Duration::from_millis(200);
+    static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "operational test-queue timeouts only; never used for engine decisions or snapshot IDs"
+    )]
+    fn monotonic_now() -> Instant {
+        Instant::now()
+    }
+
+    pub(super) struct WorkerSlot;
+
+    impl WorkerSlot {
+        pub(super) fn reserve() -> Option<Self> {
+            ACTIVE_WORKERS
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_WORKERS).then_some(count + 1)
+                })
+                .ok()
+                .map(|_| Self)
+        }
+    }
+
+    impl Drop for WorkerSlot {
+        fn drop(&mut self) {
+            ACTIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Status {
+        Queued,
+        Running,
+        Passed,
+        Failed,
+        Stale,
+        Expired,
+    }
+
+    impl Status {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Queued => "queued",
+                Self::Running => "running",
+                Self::Passed => "passed",
+                Self::Failed => "failed",
+                Self::Stale => "stale",
+                Self::Expired => "expired",
+            }
+        }
+
+        fn pending(self) -> bool {
+            matches!(self, Self::Queued | Self::Running)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct JobKey {
+        pub(super) id: String,
+        pub(super) tx_id: u64,
+        pub(super) revision: String,
+        pub(super) owner: String,
+        pub(super) request: String,
+        created: Instant,
+    }
+
+    #[derive(Debug)]
+    struct Job {
+        key: JobKey,
+        status: Status,
+        test: Option<Value>,
+        updated: Instant,
+    }
+
+    impl Job {
+        fn expired(&self) -> bool {
+            match self.status {
+                Status::Queued => {
+                    monotonic_now().duration_since(self.key.created) >= MAX_PENDING_AGE
+                }
+                Status::Running => false,
+                _ => monotonic_now().duration_since(self.updated) >= MAX_RESULT_AGE,
+            }
+        }
+
+        fn result(&self) -> Value {
+            let mut result = json!({
+                "status": self.status.name(),
+                "job_id": self.key.id,
+                "tx_id": self.key.tx_id,
+            });
+            if let Some(test) = &self.test {
+                if let Some(snapshot) = test.get("snapshot_id") {
+                    result["snapshot_id"] = snapshot.clone();
+                }
+                result["test"] = test.clone();
+            }
+            result
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        next_id: u64,
+        jobs_by_tx: BTreeMap<u64, Job>,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Queue {
+        state: Mutex<State>,
+        changed: Condvar,
+        gate_dir: PathBuf,
+    }
+
+    impl Queue {
+        pub(super) fn new(db_path: &Path) -> Self {
+            Self {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+                gate_dir: db_path.with_extension("test-gates"),
+            }
+        }
+
+        fn lock(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn gate_path(&self, tx_id: u64) -> PathBuf {
+            self.gate_dir.join(tx_id.to_string())
+        }
+
+        pub(super) fn has_gate(&self, tx_id: u64) -> bool {
+            // Existence means a lost queue (including a restart) requires a fresh test.
+            self.gate_path(tx_id).try_exists().unwrap_or(true)
+        }
+
+        pub(super) fn existing(
+            &self,
+            tx_id: u64,
+            owner: &str,
+            revision: &str,
+            request: &str,
+        ) -> Option<Value> {
+            let state = self.lock();
+            let job = state.jobs_by_tx.get(&tx_id)?;
+            (job.key.owner == owner
+                && job.key.revision == revision
+                && job.key.request == request
+                && job.status.pending()
+                && !job.expired())
+            .then(|| job.result())
+        }
+
+        pub(super) fn register(
+            &self,
+            tx_id: u64,
+            owner: &str,
+            revision: String,
+            request: String,
+        ) -> io::Result<JobKey> {
+            let mut state = self.lock();
+            // Create the fail-closed gate before acknowledging the job. A process restart
+            // loses its in-flight work, but a recovered durable tx cannot land it untested.
+            fs::create_dir_all(&self.gate_dir)?;
+            let path = self.gate_path(tx_id);
+            if !path.try_exists()? {
+                fs::File::create(path)?.sync_all()?;
+            }
+            state.jobs_by_tx.retain(|_, job| !job.expired());
+            state.next_id += 1;
+            let id = sace_model::content_hash(&(
+                tx_id,
+                owner,
+                state.next_id,
+                sace_mcp::SystemClock.now_ms(),
+            ));
+            let key = JobKey {
+                id,
+                tx_id,
+                revision,
+                owner: owner.to_owned(),
+                request,
+                created: monotonic_now(),
+            };
+            state.jobs_by_tx.insert(
+                tx_id,
+                Job {
+                    key: key.clone(),
+                    status: Status::Queued,
+                    test: None,
+                    updated: monotonic_now(),
+                },
+            );
+            self.changed.notify_all();
+            Ok(key)
+        }
+
+        pub(super) fn update(&self, key: &JobKey, status: Status, result: Option<Value>) {
+            let mut state = self.lock();
+            if let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id)
+                && job.key.id == key.id
+            {
+                job.status = status;
+                job.test = result;
+                job.updated = monotonic_now();
+                self.changed.notify_all();
+            }
+        }
+
+        fn start(&self, key: &JobKey) -> bool {
+            let mut state = self.lock();
+            let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id) else {
+                return false;
+            };
+            if job.key.id != key.id || job.status != Status::Queued {
+                return false;
+            }
+            let expired = job.expired();
+            job.status = if expired {
+                Status::Expired
+            } else {
+                Status::Running
+            };
+            job.updated = monotonic_now();
+            self.changed.notify_all();
+            !expired
+        }
+
+        pub(super) fn is_current(&self, key: &JobKey) -> bool {
+            self.lock()
+                .jobs_by_tx
+                .get(&key.tx_id)
+                .is_some_and(|job| job.key.id == key.id && job.status.pending() && !job.expired())
+        }
+
+        pub(super) fn status(&self, owner: &str, id: &str, wait_ms: u64) -> Option<Value> {
+            let deadline = monotonic_now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+            let mut state = self.lock();
+            loop {
+                let job = state
+                    .jobs_by_tx
+                    .values()
+                    .find(|job| job.key.id == id && job.key.owner == owner)?;
+                let now = monotonic_now();
+                if job.expired() {
+                    return Some(json!({"status":"expired", "job_id":id, "tx_id":job.key.tx_id}));
+                }
+                if !job.status.pending() || now >= deadline {
+                    return Some(job.result());
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+
+        pub(super) fn commit_gate(
+            &self,
+            tx_id: u64,
+            revision: &str,
+        ) -> Result<Option<String>, Value> {
+            let state = self.lock();
+            let job = match state.jobs_by_tx.get(&tx_id) {
+                Some(job) => job,
+                None if self.has_gate(tx_id) => {
+                    return Err(json!({
+                        "code":"test_stale", "tx_id":tx_id, "tx_alive":true,
+                        "error":"The queued test result expired or the server restarted. Re-run the test before committing."
+                    }));
+                }
+                None => return Ok(None),
+            };
+            let code = if job.key.revision != revision || job.expired() {
+                "test_stale"
+            } else if job.status.pending() {
+                "test_pending"
+            } else if job.status == Status::Passed {
+                return Ok(Some(job.key.id.clone()));
+            } else if job.status == Status::Stale || job.status == Status::Expired {
+                "test_stale"
+            } else {
+                "test_gate_failed"
+            };
+            Err(json!({
+                "code": code, "job_id":job.key.id, "tx_id":tx_id, "tx_alive":true,
+                "error":"The staged transaction needs a passing test result for its current revision."
+            }))
+        }
+
+        pub(super) fn close(&self, tx_id: u64) {
+            self.lock().jobs_by_tx.remove(&tx_id);
+            let _ = fs::remove_file(self.gate_path(tx_id));
+            self.changed.notify_all();
+        }
+    }
+
+    pub(super) fn for_repo(handle: &crate::registry::RepoHandle) -> Arc<Queue> {
+        static QUEUES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Queue>>>> = OnceLock::new();
+        let mut queues = QUEUES
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let path = &handle.entry().db_path;
+        if let Some(queue) = queues.get(path) {
+            return Arc::clone(queue);
+        }
+        queues
+            .retain(|_, queue| Arc::strong_count(queue) > 1 || !queue.lock().jobs_by_tx.is_empty());
+        let queue = Arc::new(Queue::new(path));
+        queues.insert(path.clone(), Arc::clone(&queue));
+        queue
+    }
+
+    fn try_test_slot(
+        handle: &crate::registry::RepoHandle,
+        is_cargo: bool,
+    ) -> Option<super::WarmTestSlot<'_>> {
+        let runtime = handle.mcp();
+        let pool = if is_cargo {
+            &runtime.cargo_slots
+        } else {
+            &runtime.other_slots
+        };
+        let index = pool.free_slots().pop_first()?;
+        let lease = super::TestSlot { pool, index };
+        Some(super::warm_test_slot(
+            runtime.repo_root.as_deref(),
+            handle.repo_id(),
+            is_cargo,
+            lease,
+        ))
+    }
+
+    fn run(
+        handle: &crate::registry::RepoHandle,
+        queue: &Queue,
+        args: &Value,
+        key: &JobKey,
+        slot: super::WarmTestSlot<'_>,
+    ) -> sace_mcp::ToolResponse {
+        let runtime = handle.mcp();
+        if !queue.start(key) {
+            return sace_mcp::ToolResponse {
+                ok: false,
+                warnings: sace_engine::WarningDelivery::default(),
+                result: json!({
+                    "code":"test_stale", "job_id":key.id, "tx_id":key.tx_id, "tx_alive":true,
+                    "error":"This test job no longer covers the staged transaction."
+                }),
+            };
+        }
+        // This worker may start after a short lease expired. Check it before locking
+        // the runtime or store to prepare the command.
+        if let Err(refused) = handle.lease_check(&Value::Null, key.tx_id) {
+            let code = if refused["error"]["code"].as_i64() == Some(super::rpc_code::LEASE_EXPIRED)
+            {
+                "lease_expired"
+            } else {
+                "test_gate_failed"
+            };
+            let result = json!({
+                "code": code,
+                "job_id": key.id,
+                "tx_id": key.tx_id,
+                "error": refused["error"]["message"].as_str().unwrap_or("Could not verify the test transaction lease."),
+            });
+            queue.update(key, Status::Expired, Some(result.clone()));
+            return sace_mcp::ToolResponse {
+                ok: false,
+                warnings: sace_engine::WarningDelivery::default(),
+                result,
+            };
+        }
+        let pending = {
+            let mut inner = runtime.lock();
+            let mut store = runtime.store_lock();
+            let tx = inner.server.commit_engine().active_tx(key.tx_id);
+            if !queue.is_current(key)
+                || inner.committing.contains(&key.tx_id)
+                || inner.mutating.contains(&key.tx_id)
+                || tx.is_none_or(|tx| {
+                    sace_model::content_hash(tx) != key.revision
+                        || store.get_ref(&tx.target_ref).ok().as_ref() != Some(&tx.base_commit)
+                })
+            {
+                queue.update(key, Status::Stale, None);
+                return sace_mcp::ToolResponse {
+                    ok: false,
+                    warnings: sace_engine::WarningDelivery::default(),
+                    result: json!({
+                        "code":"test_stale", "job_id":key.id, "tx_id":key.tx_id, "tx_alive":true,
+                        "error":"The transaction or its branch changed before testing; rebase and re-run the test."
+                    }),
+                };
+            }
+            runtime.with_session_cursor(&mut inner.server, &key.owner, |server| {
+                server.begin_run_tests(&mut *store, &key.owner, args)
+            })
+        };
+        let response = super::finish_warm_test(handle, pending, &slot);
+        drop(slot);
+        let status = if response.ok && response.result["passed"] == true {
+            Status::Passed
+        } else {
+            Status::Failed
+        };
+        queue.update(key, status, Some(response.result.clone()));
+        response
+    }
+
+    pub(super) fn schedule(
+        handle: &Arc<crate::registry::RepoHandle>,
+        session: &str,
+        call: &super::ToolCall<'_>,
+        tx_id: u64,
+    ) -> Value {
+        let Some(target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+            return super::tool_reply(
+                call.id.clone(),
+                false,
+                super::no_warnings(),
+                json!({ "error": "server is shutting down" }),
+            );
+        };
+        let runtime = handle.mcp();
+        let queue = for_repo(handle);
+        let request = sace_model::content_hash(call.args);
+        let (key, worker, immediate, class, is_cargo) = {
+            // Keep planning, the staged revision, and gate registration on the same
+            // transaction view. Pending jobs only retain their arguments and revision.
+            let mut inner = runtime.lock();
+            if inner.committing.contains(&tx_id) || inner.mutating.contains(&tx_id) {
+                return super::tx_busy_error(call.id.clone(), tx_id);
+            }
+            let Some(tx) = inner.server.commit_engine().active_tx(tx_id) else {
+                return super::tool_reply(
+                    call.id.clone(),
+                    false,
+                    super::no_warnings(),
+                    json!({"code":"test_stale", "error":"The staged transaction is no longer open."}),
+                );
+            };
+            let revision = sace_model::content_hash(tx);
+            if let Some(job) = queue.existing(tx_id, session, &revision, &request) {
+                return super::tool_reply(call.id.clone(), true, super::no_warnings(), job);
+            }
+            let has_gate = queue.has_gate(tx_id);
+            let (pending, immediate, class, is_cargo) = {
+                let mut store = runtime.store_lock();
+                runtime.with_session_cursor(&mut inner.server, session, |server| {
+                    let cursor = server.take_warning_cursor(session);
+                    if let Some(cursor) = &cursor {
+                        server.put_warning_cursor(session, cursor.clone());
+                    }
+                    let pending = server.begin_run_tests(&mut *store, session, call.args);
+                    // Resolved suites use the same Cargo lane and workspace as direct commands.
+                    let is_cargo = pending.command_words().any(super::is_cargo_program);
+                    let class = crate::scheduler::run_tests_class(call.args, is_cargo);
+                    let immediate =
+                        crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                            .and_then(|permit| Some((permit, try_test_slot(handle, is_cargo)?)));
+                    if (has_gate || immediate.is_none())
+                        && let Some(cursor) = cursor
+                    {
+                        // A queued job plans again after admission. Deliver warnings then.
+                        server.put_warning_cursor(session, cursor);
+                    }
+                    (pending, immediate, class, is_cargo)
+                })
+            };
+            if !has_gate && let Some((_permit, slot)) = immediate {
+                drop(inner);
+                if let Err(refusal) = handle.lease_check(&call.id, tx_id) {
+                    return refusal;
+                }
+                let response = super::finish_warm_test(handle, pending, &slot);
+                return reply(call, response);
+            }
+            let worker = if immediate.is_some() {
+                None
+            } else if let Some(worker) = WorkerSlot::reserve() {
+                Some(worker)
+            } else {
+                return queue_full(call, tx_id);
+            };
+            let key = match queue.register(tx_id, session, revision, request) {
+                Ok(key) => key,
+                Err(error) => {
+                    return super::tool_reply(
+                        call.id.clone(),
+                        false,
+                        super::no_warnings(),
+                        json!({
+                            "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
+                            "error":format!("Could not record the test gate: {error}")
+                        }),
+                    );
+                }
+            };
+            (key, worker, immediate, class, is_cargo)
+        };
+        if let Some((_permit, slot)) = immediate {
+            return reply(call, run(handle, &queue, call.args, &key, slot));
+        }
+        drop(target_reservation);
+        let retained = Arc::clone(handle);
+        let worker_queue = Arc::clone(&queue);
+        let args = call.args.clone();
+        let job_id = key.id.clone();
+        let queued = key.clone();
+        let thread = std::thread::Builder::new()
+            .name("sace-test-queue".into())
+            .spawn(move || {
+                let _worker = worker;
+                let runtime = retained.mcp();
+                while worker_queue.is_current(&key) {
+                    let Some(target_reservation) =
+                        crate::scratch_maintenance::reserve_test_target()
+                    else {
+                        break;
+                    };
+                    if let Some(slot) = try_test_slot(&retained, is_cargo)
+                        && let Some(_permit) =
+                            crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                    {
+                        let _ = run(&retained, &worker_queue, &args, &key, slot);
+                        return;
+                    }
+                    drop(target_reservation);
+                    std::thread::sleep(ADMISSION_WAIT);
+                }
+                worker_queue.update(&key, Status::Expired, None);
+            });
+        if thread.is_err() {
+            queue.update(&queued, Status::Expired, None);
+            return queue_full(call, tx_id);
+        }
+        super::tool_reply(
+            call.id.clone(),
+            true,
+            super::no_warnings(),
+            json!({"status":"queued", "job_id":job_id, "tx_id":tx_id}),
+        )
+    }
+
+    fn reply(call: &super::ToolCall<'_>, response: sace_mcp::ToolResponse) -> Value {
+        let warnings =
+            serde_json::to_value(&response.warnings).unwrap_or_else(|_| super::no_warnings());
+        super::tool_reply(call.id.clone(), response.ok, warnings, response.result)
+    }
+
+    fn queue_full(call: &super::ToolCall<'_>, tx_id: u64) -> Value {
+        super::tool_reply(
+            call.id.clone(),
+            false,
+            super::no_warnings(),
+            json!({
+                "code":"test_queue_full", "tx_id":tx_id, "tx_alive":true, "retry_after_ms":1000,
+                "error":"The server's pending test queue is full; the staged transaction is retained."
+            }),
+        )
+    }
+
+    pub(super) fn status(
+        handle: &crate::registry::RepoHandle,
+        session: &str,
+        call: &super::ToolCall<'_>,
+    ) -> Value {
+        let id = call.args["job_id"].as_str().unwrap_or_default();
+        let wait_ms = call.args["wait_ms"].as_u64().unwrap_or_default();
+        let queue = for_repo(handle);
+        match queue.status(session, id, wait_ms) {
+            Some(status) => super::tool_reply(call.id.clone(), true, super::no_warnings(), status),
+            None => super::tool_reply(
+                call.id.clone(),
+                false,
+                super::no_warnings(),
+                json!({
+                    "code":"test_job_not_found", "error":"No queued test with that ID belongs to this MCP session."
+                }),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cargo_suite_fallback_reserves_a_cargo_slot() {
+            let mut args = json!({"suite":"cargo test -p sace-mcp"});
+            assert!(!super::super::is_cargo_run(&args));
+            args["sgp_cargo_suite_fallback"] = Value::Bool(true);
+            assert!(super::super::is_cargo_run(&args));
+        }
+
+        #[test]
+        fn queued_test_gates_are_owned_revision_bound_and_fail_closed_on_restart()
+        -> Result<(), Box<dyn std::error::Error>> {
+            let root = std::env::temp_dir().join(format!(
+                "sace-queued-test-{}-{}",
+                std::process::id(),
+                sace_mcp::SystemClock.now_ms()
+            ));
+            let db = root.join("repo.sqlite");
+            let queue = Queue::new(&db);
+            assert_eq!(queue.commit_gate(7, "same"), Ok(None));
+            let job = queue.register(7, "owner", "same".into(), "request".into())?;
+            assert!(queue.status("other", &job.id, 0).is_none());
+            assert_eq!(
+                queue.status("owner", &job.id, 0).ok_or("missing job")?["status"],
+                "queued"
+            );
+            assert_eq!(
+                queue.commit_gate(7, "same").unwrap_err()["code"],
+                "test_pending"
+            );
+            assert_eq!(
+                queue
+                    .existing(7, "owner", "same", "request")
+                    .ok_or("not deduplicated")?["job_id"],
+                job.id
+            );
+            queue.update(&job, Status::Failed, Some(json!({"passed":false})));
+            assert_eq!(
+                queue.commit_gate(7, "same").unwrap_err()["code"],
+                "test_gate_failed"
+            );
+            queue.update(
+                &job,
+                Status::Passed,
+                Some(json!({"passed":true,"snapshot_id":"tested"})),
+            );
+            assert_eq!(queue.commit_gate(7, "same"), Ok(Some(job.id.clone())));
+            assert_eq!(
+                queue.status("owner", &job.id, 0).ok_or("missing result")?["snapshot_id"],
+                "tested"
+            );
+            assert_eq!(
+                queue.commit_gate(7, "edited").unwrap_err()["code"],
+                "test_stale"
+            );
+            assert_eq!(
+                Queue::new(&db).commit_gate(7, "same").unwrap_err()["code"],
+                "test_stale"
+            );
+            queue.close(7);
+            assert_eq!(queue.commit_gate(7, "same"), Ok(None));
+            fs::remove_dir_all(root)?;
+            Ok(())
+        }
+
+        #[test]
+        fn queued_expiry_does_not_shorten_a_running_job_or_its_result() {
+            let now = monotonic_now();
+            let mut job = Job {
+                key: JobKey {
+                    id: "job".into(),
+                    tx_id: 1,
+                    revision: "revision".into(),
+                    owner: "session".into(),
+                    request: "tests".into(),
+                    created: now.checked_sub(MAX_PENDING_AGE).unwrap(),
+                },
+                status: Status::Queued,
+                test: None,
+                updated: now,
+            };
+            assert!(job.expired());
+            job.status = Status::Running;
+            assert!(!job.expired());
+            job.status = Status::Passed;
+            assert!(!job.expired());
+            job.updated = now.checked_sub(MAX_RESULT_AGE).unwrap();
+            assert!(job.expired());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn hosted_staged_test_waits_for_budget_without_blocking_staging()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::mcp_http::tool_response;
+            use crate::registry::{RegistryConfig, RepoRegistry};
+            use crate::scheduler::{COMPILE_WEIGHT_MB, LaneScheduler};
+            use sace_engine::SimClock;
+            use sace_model::Snapshot;
+
+            let root = std::env::temp_dir().join(format!(
+                "sace-queued-hosted-test-{}-{}",
+                std::process::id(),
+                sace_mcp::SystemClock.now_ms()
+            ));
+            let mut config = RegistryConfig::new(root.join("data"));
+            let lanes = Arc::new(LaneScheduler::new(COMPILE_WEIGHT_MB, 1));
+            config.scheduler = Arc::clone(&lanes);
+            config.test_slots_per_repo = 1;
+            let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+            let registry = RepoRegistry::open(config, clock)?;
+            registry.import_snapshot(
+                registry.new_entry("r", None, Vec::new())?,
+                "seed",
+                Snapshot::default(),
+            )?;
+            let handle = registry.open_or_get("r")?;
+            let call = |session: &str, name: &str, args: Value| -> Result<Value, &'static str> {
+                let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":name,"arguments":args}});
+                let response = handle
+                    .dispatch_jsonrpc(session, &msg, None, Some(&handle))
+                    .ok_or("no reply")?;
+                tool_response(&response).ok_or("no tool response")
+            };
+            let tx_id = call("owner", "begin_tx", json!({"ref":"main"}))?["result"]["tx_id"]
+                .as_u64()
+                .ok_or("begin_tx returned no tx")?;
+            let occupied = lanes
+                .try_admit_compile()
+                .map_err(|_| "could not fill budget")?;
+            let args = json!({"tx_id":tx_id,"queue_on_busy":true,"command":"sh","args":["-c","printf queued-done"]});
+            let queued = call("owner", "run_tests", args.clone())?;
+            assert_eq!(queued["result"]["status"], "queued", "{queued}");
+            let job_id = queued["result"]["job_id"].clone();
+            assert_eq!(
+                call("owner", "run_tests", args)?["result"]["job_id"],
+                job_id
+            );
+            assert_eq!(
+                call("other", "test_status", json!({"job_id":job_id}))?["result"]["code"],
+                "test_job_not_found"
+            );
+            assert_eq!(
+                call("owner", "commit", json!({"tx_id":tx_id}))?["result"]["code"],
+                "test_pending"
+            );
+            drop(occupied);
+            let complete = call(
+                "owner",
+                "test_status",
+                json!({"job_id":job_id, "wait_ms":10000}),
+            )?;
+            assert_eq!(complete["result"]["status"], "passed", "{complete}");
+            assert_eq!(complete["result"]["test"]["stdout"], "queued-done");
+            assert_eq!(call("owner", "abort", json!({"tx_id":tx_id}))?["ok"], true);
+            // Memory is available now, but the per-repo Cargo slot is occupied.
+            let tx_id = call("owner", "begin_tx", json!({"ref":"main"}))?["result"]["tx_id"]
+                .as_u64()
+                .ok_or("begin_tx returned no tx for the slot probe")?;
+            let slot = handle.mcp().cargo_slots.acquire();
+            let queued = call(
+                "owner",
+                "run_tests",
+                json!({
+                    "tx_id":tx_id, "queue_on_busy":true, "command":"sh",
+                    "args":["-c",": cargo; printf slot-done"]
+                }),
+            )?;
+            assert_eq!(queued["result"]["status"], "queued", "{queued}");
+            let job_id = queued["result"]["job_id"].clone();
+            drop(slot);
+            let complete = call(
+                "owner",
+                "test_status",
+                json!({"job_id":job_id, "wait_ms":10000}),
+            )?;
+            assert_eq!(complete["result"]["status"], "passed", "{complete}");
+            assert_eq!(complete["result"]["test"]["stdout"], "slot-done");
+            assert_eq!(call("owner", "abort", json!({"tx_id":tx_id}))?["ok"], true);
+            drop(handle);
+            drop(registry);
+            fs::remove_dir_all(root)?;
+            Ok(())
+        }
+    }
+}
+
+fn authenticated_tool_reply(reply: Value) -> Value {
+    let Some(response) = tool_response(&reply) else {
+        return reply;
+    };
+    let result = &response["result"];
+    let mut denied = result;
+    while let Some(nested) = denied.get("op_error") {
+        denied = nested;
+    }
+    let Some(mut details) = denied["policy_violation"].as_object().cloned() else {
+        return reply;
+    };
+    for key in ["tx_id", "tx_alive", "op_index"] {
+        if let Some(value) = result.get(key) {
+            details.insert(key.to_owned(), value.clone());
+        }
+    }
+    let message = denied["error"].as_str().unwrap_or("write denied by policy");
+    let mut refusal = rpc_error(reply["id"].clone(), rpc_code::POLICY_DENIED, message);
+    refusal["error"]["data"] = Value::Object(details);
+    refusal
+}
+
+fn warm_test_slot<'a>(
+    root: Option<&std::path::Path>,
+    repo_id: &str,
+    is_cargo: bool,
+    lease: TestSlot<'a>,
+) -> WarmTestSlot<'a> {
+    let index = lease.index();
+    let (pool_id, state) = warm_test_slot_state(lease.pool, index);
+    let workspace_owner = format!("{repo_id}-pool-{pool_id}");
+    WarmTestSlot {
+        _lease: lease,
+        workspace: slot_workspace_dir(root, &workspace_owner, index),
+        state,
+        cargo_target: is_cargo.then(|| slot_target_dir(root, index)),
+    }
+}
+
+fn finish_warm_test(
+    handle: &RepoHandle,
+    pending: RunTestsCall,
+    slot: &WarmTestSlot<'_>,
+) -> ToolResponse {
+    let pending = pending.with_warm_workspace_slot(&slot.workspace, &slot.state);
+    let pending = match &slot.cargo_target {
+        Some(dir) => pending.with_cargo_target_dir(dir),
+        None => pending,
+    };
+    // Per-job memory caps (issue #101) unless the server's own environment overrides them.
+    let pending = crate::scheduler::default_child_env(|key| std::env::var_os(key).is_some())
+        .into_iter()
+        .fold(pending, |run, (key, value)| {
+            run.with_default_env(key, value)
+        });
+    pending.finish(handle.adapter().as_ref())
 }

@@ -681,10 +681,13 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
-        caller: &sace_model::policy::CallerPolicyScope,
-        entry: &crate::registry::RepoEntry,
+        policy: (
+            &sace_model::policy::CallerPolicyScope,
+            &crate::registry::RepoEntry,
+            Option<&str>,
+        ),
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, reads, Some((caller, entry))))
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, reads, Some(policy)))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -719,11 +722,12 @@ impl RepoCommitter {
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
             Option<&std::path::Path>,
+            Option<&str>,
         )>,
     ) -> Result<Landing, CommitError> {
         let adapter = self.guard_adapter.as_ref();
         let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
-            if let Some((caller, repo_root)) = policy {
+            if let Some((caller, repo_root, tested_snapshot)) = policy {
                 sace_engine::phase2_cas_delta_with_policy(
                     store,
                     adapter,
@@ -732,6 +736,14 @@ impl RepoCommitter {
                     meta,
                     caller,
                     |store, snapshot_id| {
+                        if tested_snapshot.is_some_and(|tested| tested != snapshot_id) {
+                            return Err(StoreError::CasFailed {
+                                ref_name: tx.target_ref.clone(),
+                                expected: Some(tx.base_commit.clone()),
+                                actual: Some(store.get_ref(&tx.target_ref)?),
+                            }
+                            .into());
+                        }
                         sace_mcp::McpServer::load_repo_policy_at_snapshot(
                             store,
                             snapshot_id,
@@ -749,7 +761,14 @@ impl RepoCommitter {
                 phase2_cas_delta(store, adapter, tx, checked, meta)
             }
         };
-        if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
+        if let (Some((caller, repo_root, tested_snapshot)), Checked::Full(checked)) =
+            (policy, checked)
+        {
+            if tested_snapshot.is_some() {
+                return Err(CommitError::PolicyUnavailable(
+                    "queued test snapshots require an atomic delta store".into(),
+                ));
+            }
             let head = store.get_ref(&tx.target_ref)?;
             let snapshot_id = store.get_commit(&head)?.snapshot_id;
             let repo_policy =
@@ -810,6 +829,7 @@ impl RepoCommitter {
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
             &crate::registry::RepoEntry,
+            Option<&str>,
         )>,
     ) -> Result<CommitOutcome, CompilerPoolError> {
         /// Run one slice load in a committed WAL view, then close it before compiler validation.
@@ -835,8 +855,10 @@ impl RepoCommitter {
         // closure slice staged bodies are re-extracted against, Phase 1 validates an `O(k)`
         // slice of the checked snapshot and Phase 2 lands an `O(k)` delta commit. Full-snapshot
         // stores (`MemoryStore`) keep the whole base (Phase 2's write-conflict yardstick).
-        let db_path = policy.map(|(_, entry)| entry.db_path.as_path());
-        let policy = policy.map(|(caller, entry)| (caller, entry.repo_root.as_deref()));
+        let db_path = policy.map(|(_, entry, _)| entry.db_path.as_path());
+        let policy = policy.map(|(caller, entry, tested_snapshot)| {
+            (caller, entry.repo_root.as_deref(), tested_snapshot)
+        });
         let delta = db_path.is_some() || self.with_store(|s| s.supports_delta_commit())?;
         let (base, mut check) = if delta {
             let slice = read_phase1_snapshot(self, db_path, |s| {
@@ -1338,8 +1360,11 @@ mod tests {
                 &tx,
                 &CommitMeta::default(),
                 None,
-                &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
-                &entry,
+                (
+                    &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
+                    &entry,
+                    None,
+                ),
             )
         })
         .await
