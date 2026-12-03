@@ -395,3 +395,62 @@ module sync_bug_torn_export {
     BUG_TORN_EXPORT = true,
   ).*
 }
+
+
+// Partial Git import: an edited consumer may depend on a producer outside the batch.
+// Unedited sources retain their original refs, so their resolution inputs stay stable here.
+module partial_link_core {
+  const SKIP_CHILD_LINK: bool
+
+  pure val sources = Set("py:a", "ts:a")
+  pure val targets = Set("py:b", "ts:b")
+  pure val nativeTarget = Map("py:a" -> "py:b", "ts:a" -> "ts:b")
+
+  // A selected target models an import statement. An absent target produces an unresolved ref.
+  pure def link(imports: Set[str], visible: Set[str]): str -> str =
+    sources.mapBy(src =>
+      if (not(imports.contains(src))) "none"
+      else if (visible.contains(nativeTarget.get(src))) nativeTarget.get(src)
+      else "unresolved"
+    )
+
+  var targetTree: Set[str]
+  var imports: Set[str]
+  var refs: str -> str
+  var synced: bool
+
+  action init = {
+    nondet available = targets.powerset().oneOf()
+    nondet before = sources.powerset().oneOf()
+    all {
+      targetTree' = available,
+      imports' = before,
+      refs' = link(before, available),
+      synced' = false,
+    }
+  }
+
+  action step = {
+    nondet edited = sources.powerset().oneOf()
+    nondet replacement = sources.powerset().oneOf()
+    val nextImports = imports.exclude(edited).union(replacement.intersect(edited))
+    // The parser sees the changed files only. With no child linking it cannot see any producer.
+    val linked = link(nextImports, if (SKIP_CHILD_LINK) Set() else targetTree)
+    all {
+      targetTree' = targetTree,
+      imports' = nextImports,
+      refs' = sources.mapBy(src => if (edited.contains(src)) linked.get(src) else refs.get(src)),
+      synced' = true,
+    }
+  }
+
+  val invPartialLinksMatchFullImport = synced implies refs == link(imports, targetTree)
+}
+
+module partial_link_real {
+  import partial_link_core(SKIP_CHILD_LINK = false).*
+}
+
+module partial_link_bug_skip_child {
+  import partial_link_core(SKIP_CHILD_LINK = true).*
+}
