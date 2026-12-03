@@ -914,11 +914,21 @@ check_policy_gate() {
 
 check_sgp_pipeline() {
   local f=sgp_pipeline.qnt
-  echo "#### Model 32: SGP pipeline isolation, cleanup, and bounded rebase ($f)"
-  tlc $f "real: all four SGP invariants (exhaustive)" sgp_real "allInvariants" ok
+  echo "#### Model 32: SGP pipeline isolation, cleanup, bounded rebase, file routing, write ACL and session handles ($f)"
+  tlc $f "real: all six SGP pipeline invariants (exhaustive)" sgp_real "allInvariants" ok
   tlc $f "bug: skip implicit error abort -> leaked tx" sgp_bug_leak_on_error "NoLeakedImplicitTx" violation
+  tlc $f "bug: ambiguous edit route stages every match" sgp_bug_ambiguous_route "AutoRoutedEditSingleSymbolIsolation" violation
+  tlc $f "bug: overwrite stages unchanged symbols" sgp_bug_stage_unchanged "WriteFileAclAndMvcc" violation
+  tlc $f "bug: write_file skips the path ACL" sgp_bug_skip_path_acl "WriteFileAclAndMvcc" violation
+  tlc $f "bug: merge skips the engine check" sgp_bug_skip_merge_auth "NoAuthOrOwnershipBypass" violation
   tlc $f "reachable: conflict on a staged symbol" sgp_real "not(obsConflict)" violation
   tlc $f "reachable: retry budget exhausted after peer commits" sgp_real "not(obsRetryExhausted)" violation
+  tlc $f "reachable: sibling file edits both land" sgp_real "not(obsSiblingFileEditsLand)" violation
+  tlc $f "reachable: a committed branch is merged" sgp_real "not(obsMerged)" violation
+  tlc $f "real: session handle isolation and no aliasing" sgp_session_real "allSessionInvariants" ok
+  tlc $f "bug: evicted index reused for a new symbol" sgp_bug_reuse_evicted_index "MonotonicNoAliasAfterEviction" violation
+  tlc $f "bug: handles shared across sessions of an agent" sgp_bug_share_handles_across_sessions "SessionHandleIsolation" violation
+  tlc $f "reachable: eviction then a fresh index" sgp_session_real "not(obsEvictedThenReissued)" violation
   echo
 }
 

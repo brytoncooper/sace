@@ -1733,7 +1733,7 @@ pub fn install_packages_tool(
 pub fn install_packages_tool_schema() -> Value {
     json!({
         "name": "install_packages",
-        "description": "Add / remove / sync deps with the branch's package manager (detected from root manifests / lockfiles) in a warm per-branch workspace, then commit changed manifests + lockfiles as ONE commit (commit_id null if none). Argv only, validated specs, 180 s timeout",
+        "description": "Add / remove / sync deps with the branch's package manager in a warm per-branch workspace, then commit changed manifests + lockfiles as ONE commit (commit_id null if none). Argv only, validated specs, 180 s timeout",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
