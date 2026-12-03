@@ -13,6 +13,7 @@ The dependency DAG and the invariants it enforces are in [`docs/CRATE_ARCHITECTU
 | `crates/sace-store-sqlite` | `SqliteStore` (WAL, O(k) deltas, zstd blobs, FTS5 trigram, reverse edges, delta-safe GC). The only `rusqlite`/`zstd` user. |
 | `crates/sace-adapter-stdio` | `StdioAdapter` JSON-RPC client with closure slicing. The only crate that spawns adapter sidecars. |
 | `crates/sace-git` | Surgical `export_git`, stacked-branch materialization for `slice_pr`, and incremental `sync_from_git`. The only crate that runs `git`. |
+| `crates/sace-host` | Std-only host portability helpers for every crate that starts an external tool: `plain_path` (no verbatim `\\?\` path reaches a child), `link_any` (symlink, else a Windows junction or copy), `resolve_program` (a project's `node_modules/.bin` / `.venv` tools, then `PATH`, through `PATHEXT`) and `spawn_bounded` (deadline plus process-tree kill). Never a dependency of `sace-model` or `sace-engine`. |
 | `crates/sace-mcp` | Local stdio MCP JSON-RPC 2.0 server (`sace-mcp` binary) exposing 27 symbol, authoring, transaction, test, merge, export, and GC tools, plus the sandboxed `run_tests` runner (`test_runner`) |
 | `crates/sace-sim` | Seeded `SplitMix64` deterministic simulation runner, `MockAdapter`, and the single consolidated integration-test binary (`tests/it/`): DST, `proptest`, SQLite memory/GC, `tsgo`/Python/Git E2E, swarm |
 

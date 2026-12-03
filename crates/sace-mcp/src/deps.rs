@@ -139,9 +139,16 @@ impl PackageManager {
         }
     }
 
-    /// Executable run for this manager (`pip` runs as `python3 -m pip`).
+    /// Executable run for this manager (`pip` runs as an interpreter module).
     pub fn program(self) -> &'static str {
         match self {
+            Self::Pip if cfg!(windows) => {
+                if !program_on_path("python") && program_on_path("py") {
+                    "py"
+                } else {
+                    "python"
+                }
+            }
             Self::Pip => "python3",
             other => other.as_str(),
         }
@@ -464,10 +471,9 @@ pub fn detect_package_manager<'a>(
     Ok(manager)
 }
 
-/// Whether `program` resolves to a file in one of `PATH`'s directories (e.g. `uv`).
+/// Whether the host can resolve a package-manager executable, including Windows shims.
 pub fn program_on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+    sace_host::resolve_program(program, None).is_some()
 }
 
 /// `(program, args)` for `manager` doing `action` on `packages`: an argv vector, never a shell
@@ -531,7 +537,11 @@ pub fn build_manager_command(
     if manager != PackageManager::Pip {
         arguments.extend(packages.iter().cloned());
     }
-    Ok((manager.program().to_string(), arguments))
+    let program = manager.program();
+    if manager == PackageManager::Pip && program == "py" {
+        arguments.insert(0, "-3".to_string());
+    }
+    Ok((program.to_string(), arguments))
 }
 
 /// The development-dependency flag of `manager` for `action` (`None`: not needed).
@@ -680,6 +690,13 @@ impl ProcessRunner {
         let mut spawned = self.override_argv.clone();
         spawned.push(program.to_string());
         spawned.extend(args.iter().cloned());
+        if cfg!(windows)
+            && let Some(executable) = spawned.first_mut()
+            && let Some(resolved) = sace_host::resolve_program(executable, None)
+            && let Some(path) = resolved.to_str()
+        {
+            path.clone_into(executable);
+        }
         spawned
     }
 }
@@ -767,20 +784,9 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> Result<(ExitStatus, boo
     }
 }
 
-/// SIGKILL `child`'s process group (Unix: it leads its own group), then `child` itself.
+/// Kill the package manager and its subprocesses using the host process-tree rules.
 fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        // Best effort: the direct kill below still stops the leader.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
+    sace_host::kill_tree(child);
 }
 
 /// Drain `reader` on its own thread, keeping only the last [`OUTPUT_TAIL_BYTES`] bytes.
@@ -857,7 +863,12 @@ pub fn default_work_dir(repo_root: Option<&Path>) -> PathBuf {
 /// The persistent workspace of `branch` under `work_dir` (`node_modules/`, `target/`, `.venv/`
 /// survive between runs and are refreshed in place).
 pub fn workspace_dir(work_dir: &Path, branch: &str) -> PathBuf {
-    work_dir.join(WORKSPACE_DIR).join(slug(branch))
+    let workspace = work_dir.join(WORKSPACE_DIR).join(slug(branch));
+    if cfg!(windows) {
+        sace_host::plain_path(&workspace)
+    } else {
+        workspace
+    }
 }
 
 /// Filesystem-safe, collision-resistant name for `text` (sanitized prefix + FNV-1a hash).
@@ -2250,8 +2261,12 @@ mod tests {
                 "{manager} {action:?}"
             );
         }
-        let pip = [
-            "python3",
+        let program = Pip.program();
+        let mut pip = vec![program];
+        if program == "py" {
+            pip.push("-3");
+        }
+        pip.extend([
             "-m",
             "pip",
             "install",
@@ -2260,7 +2275,7 @@ mod tests {
             "--quiet",
             "-r",
             "requirements.txt",
-        ];
+        ]);
         assert_eq!(argv(Pip, Add, &["fastapi>=0.110"], false), strings(&pip));
         assert_eq!(argv(Pip, Remove, &["fastapi"], false), strings(&pip));
         assert_eq!(argv(Pip, Sync, &[], false), strings(&pip));
@@ -2315,6 +2330,63 @@ mod tests {
         assert_eq!(edit_requirements(text, DepsAction::Sync, &[]), text);
     }
 
+    #[test]
+    fn windows_lookup_finds_package_manager_shims() {
+        let bin = Path::new("tools");
+        let resolve = |program: &str, names: &[&str]| {
+            sace_host::find_program(
+                program,
+                None,
+                Some(bin.as_os_str()),
+                Some(".EXE;.BAT;.CMD"),
+                true,
+                |candidate| names.iter().any(|name| candidate == bin.join(name)),
+            )
+        };
+        for (program, file) in [
+            ("npm", "npm.cmd"),
+            ("pnpm", "pnpm.cmd"),
+            ("yarn", "yarn.bat"),
+            ("uv", "uv.exe"),
+        ] {
+            assert_eq!(resolve(program, &[file]), Some(bin.join(file)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pip_uses_python_or_the_launcher_on_the_host_path() {
+        const MARKER: &str = "SACE_TEST_WINDOWS_PIP_CHILD";
+        if let Some(bin) = std::env::var_os(MARKER) {
+            assert!(program_on_path("npm"));
+            let argv = ProcessRunner::default().argv("npm", &[]);
+            assert_eq!(Path::new(&argv[0]), Path::new(&bin).join("npm.cmd"));
+            assert_eq!(PackageManager::Pip.program(), "py");
+            fs::write(Path::new(&bin).join("python.exe"), "").unwrap();
+            assert_eq!(PackageManager::Pip.program(), "python");
+            return;
+        }
+
+        let bin = ScratchDir::create().unwrap();
+        fs::write(bin.path().join("npm.cmd"), "").unwrap();
+        fs::write(bin.path().join("py.exe"), "").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "deps::tests::windows_pip_uses_python_or_the_launcher_on_the_host_path",
+            ])
+            .env(MARKER, bin.path())
+            .env("PATH", bin.path())
+            .env("PATHEXT", ".EXE;.CMD")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn process_runner_spawns_argv_bounds_time_and_honors_the_override() {
@@ -2340,6 +2412,20 @@ mod tests {
         assert_eq!(failed.exit_code, Some(1));
         let slow = run(&plain, "sleep", &["5"], Duration::from_millis(100)).unwrap();
         assert!(slow.timed_out && !slow.success);
+        let tree = run(
+            &plain,
+            "sh",
+            &[
+                "-c",
+                "(sleep 1; echo survived > orphan-marker) & echo started; wait",
+            ],
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(tree.timed_out && !tree.success);
+        assert_eq!(tree.stdout, "started\n");
+        thread::sleep(Duration::from_millis(600));
+        assert!(!ws.path().join("orphan-marker").exists());
         assert!(run(&plain, "sace-no-such-program", &[], Duration::from_secs(1)).is_err());
         let overridden = ProcessRunner::with_override(strings(&["echo", "via-override"]));
         assert_eq!(

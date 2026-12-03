@@ -11,6 +11,7 @@ publish = false
 doctest = false
 
 [dependencies]
+sace-host.workspace = true
 ruff_python_ast = "=0.0.15"
 ruff_python_parser = "=0.0.15"
 ruff_text_size = "=0.0.15"

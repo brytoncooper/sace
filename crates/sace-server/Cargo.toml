@@ -28,6 +28,7 @@ path = "src/bin/sace.rs"
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true
+sace-host.workspace = true
 sace-store-sqlite.workspace = true
 sace-adapter-md.workspace = true
 sace-adapter-css.workspace = true

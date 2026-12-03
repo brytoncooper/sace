@@ -14,6 +14,7 @@ test = true
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true
+sace-host.workspace = true
 sace-store-sqlite.workspace = true
 sace-adapter-stdio.workspace = true
 sace-adapter-md.workspace = true

@@ -7,8 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-# std-only on purpose: `cargo xtask` must compile in about a second on a cold cache.
+# Keep `cargo xtask` lightweight on a cold cache.
 [dependencies]
+sace-host.workspace = true
 
 [[bin]]
 name = "xtask"

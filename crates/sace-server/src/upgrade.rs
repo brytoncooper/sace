@@ -1528,25 +1528,40 @@ fn host_processes() -> Vec<HostProcess> {
 
 #[cfg(unix)]
 fn host_processes() -> Vec<HostProcess> {
-    let Ok(out) = Command::new("ps")
-        .args(["-eo", "pid=,etime=,args="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    // POSIX `-A` first. A BusyBox `ps` lists every process without it, may print headers and may
+    // not know `etime` (the age is then unknown; Linux still names the exact image), so retry
+    // with plainer forms while one fails or yields no rows.
+    let Some((text, with_etime)) = [
+        (&["-A", "-o", "pid=,etime=,args="][..], true),
+        (&["-o", "pid,etime,args"][..], true),
+        (&["-o", "pid,args"][..], false),
+    ]
+    .into_iter()
+    .find_map(|(args, with_etime)| {
+        let out = Command::new("ps")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success()
+            && text
+                .lines()
+                .any(|line| split_ps_row(line, with_etime).is_some()))
+        .then_some((text, with_etime))
+    }) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
+    text.lines()
         .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid: u32 = parts.next()?.parse().ok()?;
+            let (pid, etime, args) = split_ps_row(line, with_etime)?;
             // `etime` truncates to whole seconds: the process may be up to 999 ms older.
-            let age_ms = parse_etime(parts.next()?).map(|s| s * 1000 + 999);
-            let command = parts.collect::<Vec<_>>().join(" ");
-            // Linux names the running image, renamed or not. Elsewhere an absolute argv[0] names
-            // the binary (other installations are left alone); a bare `sace-server` found on PATH
-            // cannot be told apart and counts as ours.
+            let age_ms = parse_etime(etime).map(|s| s * 1000 + 999);
+            // Linux names the running image, renamed or not. Elsewhere the absolute program at
+            // the front of the command line (an install path may hold spaces) names the binary
+            // (other installations are left alone); a bare `sace-server` found on PATH cannot be
+            // told apart and counts as ours.
             let image = fs::read_link(format!("/proc/{pid}/exe")).ok().map(|path| {
                 let path = path.to_string_lossy().into_owned();
                 path.strip_suffix(" (deleted)")
@@ -1554,16 +1569,10 @@ fn host_processes() -> Vec<HostProcess> {
                     .unwrap_or(path)
             });
             let exact_image = image.is_some();
-            let exe = image.or_else(|| {
-                command
-                    .split_whitespace()
-                    .next()
-                    .filter(|program| Path::new(program).is_absolute())
-                    .map(ToString::to_string)
-            });
+            let (program, command) = ps_program(args, Path::is_file);
             Some(HostProcess {
                 pid,
-                exe,
+                exe: image.or(program),
                 command,
                 age_ms,
                 exact_image,
@@ -1590,6 +1599,45 @@ fn parse_etime(etime: &str) -> Option<u64> {
         _ => return None,
     };
     Some(((days * 24 + h) * 60 + m) * 60 + s)
+}
+
+/// One `ps -o pid,etime,args` row (`with_etime`) or `ps -o pid,args` row as `(pid, etime, args)`,
+/// `args` verbatim so an install path with spaces survives and `etime` empty without that
+/// column; `None` for a header or malformed row.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn split_ps_row(line: &str, with_etime: bool) -> Option<(u32, &str, &str)> {
+    let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+    let pid = pid.parse().ok()?;
+    let rest = rest.trim_start();
+    let (etime, args) = if with_etime {
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    } else {
+        ("", rest)
+    };
+    Some((pid, etime, args.trim()))
+}
+
+/// The absolute program an unquoted Unix `args` line starts with, and the line with that program
+/// double-quoted when it holds spaces (so [`split_command`] keeps it one word): the shortest
+/// space-separated prefix `is_file` accepts (`/Users/A B/sace-server proxy` ->
+/// `/Users/A B/sace-server`), else the first word. No program for a relative one.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn ps_program(args: &str, is_file: impl Fn(&Path) -> bool) -> (Option<String>, String) {
+    if !args.starts_with('/') {
+        return (None, args.to_string());
+    }
+    let program = args
+        .match_indices(' ')
+        .map(|(end, _)| &args[..end])
+        .chain(std::iter::once(args))
+        .find(|prefix| is_file(Path::new(prefix)))
+        .unwrap_or_else(|| args.split(' ').next().unwrap_or(args));
+    let command = if program.contains(' ') && !program.contains('"') {
+        format!("\"{program}\"{}", &args[program.len()..])
+    } else {
+        args.to_string()
+    };
+    (Some(program.to_string()), command)
 }
 
 #[cfg(test)]
@@ -1720,6 +1768,45 @@ mod tests {
         assert_eq!(parse_etime("02:05:03"), Some(7503));
         assert_eq!(parse_etime("1-00:00:01"), Some(86_401));
         assert_eq!(parse_etime("x"), None);
+    }
+
+    #[test]
+    fn ps_rows_keep_install_paths_with_spaces_and_skip_headers() {
+        assert_eq!(
+            split_ps_row(
+                "  4242    01:02 /Users/A B/.sace/bin/sace-server proxy --url x",
+                true
+            ),
+            Some((
+                4242,
+                "01:02",
+                "/Users/A B/.sace/bin/sace-server proxy --url x"
+            ))
+        );
+        assert_eq!(split_ps_row("  PID ELAPSED COMMAND", true), None);
+        assert_eq!(split_ps_row("", true), None);
+        // BusyBox `ps -o pid,args` (no `etime` column there).
+        assert_eq!(
+            split_ps_row("    7 /Users/A B/sace-server proxy", false),
+            Some((7, "", "/Users/A B/sace-server proxy"))
+        );
+        assert_eq!(split_ps_row("PID   COMMAND", false), None);
+        let installed = |path: &Path| path == Path::new("/Users/A B/.sace/bin/sace-server");
+        let (program, command) =
+            ps_program("/Users/A B/.sace/bin/sace-server proxy --url x", installed);
+        assert_eq!(program.as_deref(), Some("/Users/A B/.sace/bin/sace-server"));
+        assert_eq!(
+            command,
+            "\"/Users/A B/.sace/bin/sace-server\" proxy --url x"
+        );
+        assert!(is_proxy_command(&command));
+        let (program, command) = ps_program("/usr/local/bin/sace mcp --repo r", |_: &Path| false);
+        assert_eq!(program.as_deref(), Some("/usr/local/bin/sace"));
+        assert_eq!(command, "/usr/local/bin/sace mcp --repo r");
+        assert_eq!(
+            ps_program("sace-server proxy", installed),
+            (None, "sace-server proxy".to_string())
+        );
     }
 
     #[test]

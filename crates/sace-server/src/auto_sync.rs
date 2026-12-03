@@ -50,7 +50,9 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             }
             let repo = entry.repo_id.clone();
             let state = state.clone();
-            let worker = tokio::task::spawn_blocking(move || sync_and_record(&state, &entry));
+            let cancel = stop.clone();
+            let worker =
+                tokio::task::spawn_blocking(move || sync_and_record(&state, &entry, &cancel));
             schedule.insert(
                 repo,
                 (now.saturating_add(seconds.saturating_mul(1_000)), worker),
@@ -62,9 +64,9 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     }
 }
 
-fn sync_and_record(state: &AppState, entry: &RepoEntry) {
+fn sync_and_record(state: &AppState, entry: &RepoEntry, cancel: &watch::Receiver<bool>) {
     let now = state.registry.clock().now_ms();
-    let status = match sync_one(&state.registry, entry) {
+    let status = match sync_one(&state.registry, entry, cancel) {
         Ok(report) => {
             if let Some(commit) = &report.merge_commit {
                 state.publish_commit(
@@ -91,6 +93,7 @@ fn sync_and_record(state: &AppState, entry: &RepoEntry) {
 fn sync_one(
     registry: &RepoRegistry,
     entry: &RepoEntry,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<sace_git::PullReport, &'static str> {
     let root = entry.repo_root.as_deref().ok_or("checkout unavailable")?;
     // Open a separate connection and parser so network I/O, diffing and importing
@@ -106,7 +109,7 @@ fn sync_one(
     // `sace.toml` is agent-editable: only a remote the checkout already configures is fetched,
     // never a URL or path written into `[bridges.git] remote`.
     crate::cli::git::origin_url(root, remote).map_err(|_| "unknown git remote")?;
-    fetch(root, remote, registry.clock().as_ref())?;
+    fetch(root, remote, registry.clock().as_ref(), cancel)?;
     let router = crate::registry::spawn_adapters_with_layout(&entry.adapters, Some(root), &layout)
         .map_err(|_| "load sync adapters")?;
     let defaults = sace_git::PullOptions::default();
@@ -145,7 +148,12 @@ fn git_bridge(
     Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
 }
 
-fn fetch(root: &Path, remote: &str, clock: &dyn Clock) -> Result<(), &'static str> {
+fn fetch(
+    root: &Path,
+    remote: &str,
+    clock: &dyn Clock,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), &'static str> {
     let mut command = Command::new("git");
     command
         .args([
@@ -158,7 +166,8 @@ fn fetch(root: &Path, remote: &str, clock: &dyn Clock) -> Result<(), &'static st
         ])
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        // Never a Git Credential Manager GUI prompt on a background fetch.
+        .env("GCM_INTERACTIVE", "never")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(stop) = std::env::var_os("SACE_MANAGED_STOP").map(PathBuf::from)
@@ -168,24 +177,35 @@ fn fetch(root: &Path, remote: &str, clock: &dyn Clock) -> Result<(), &'static st
         crate::cli::git::configure_auth(home, &url, &mut command)
             .map_err(|_| "configure Git credentials")?;
     }
-    let mut child = command.spawn().map_err(|_| "start git fetch")?;
-    let deadline = clock.now_ms().saturating_add(30_000);
+    // Its own process group, so a timeout also ends `git-remote-https` / `ssh` children.
+    let mut child = sace_host::spawn_in_group(&mut command).map_err(|_| "start git fetch")?;
+    let timeout = fetch_timeout_ms(
+        std::env::var("SACE_AUTO_SYNC_FETCH_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    );
+    let deadline = clock.now_ms().saturating_add(timeout);
     loop {
-        match child.try_wait().map_err(|_| "wait for git fetch")? {
-            Some(status) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err("git fetch failed")
-                };
-            }
-            None if clock.now_ms() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("git fetch timed out");
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
+        if let Some(status) = child.try_wait().map_err(|_| "wait for git fetch")? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("git fetch failed")
+            };
         }
+        // `serve` awaits this worker on shutdown: a stop request (or a dropped sender) ends the
+        // fetch now instead of after its deadline.
+        let stopping = *cancel.borrow() || cancel.has_changed().is_err();
+        if stopping || clock.now_ms() >= deadline {
+            sace_host::kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(if stopping {
+                "git fetch cancelled: server stopping"
+            } else {
+                "git fetch timed out"
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -198,9 +218,19 @@ pub(crate) fn status(entry: &RepoEntry) -> Option<Value> {
     })
 }
 
+/// Default deadline of one background `git fetch`: a large repository's first fetch over a slow
+/// link needs minutes (a 30 s cap killed it every cycle, so it never completed).
+const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// The background fetch deadline in ms: `SACE_AUTO_SYNC_FETCH_TIMEOUT_MS` (a positive integer),
+/// else [`FETCH_TIMEOUT`].
+fn fetch_timeout_ms(raw: Option<&str>) -> u64 {
+    u64::try_from(sace_host::timeout_from_value(raw, FETCH_TIMEOUT).as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{run, status_path};
+    use super::{fetch_timeout_ms, run, status_path};
     use crate::auth::TokenStore;
     use crate::metrics::ServerMetrics;
     use crate::registry::{RegistryConfig, RepoRegistry};
@@ -227,6 +257,15 @@ mod tests {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
         Ok(String::from_utf8(output.stdout)?.trim_end().into())
+    }
+
+    /// #221: the background fetch deadline defaults to minutes, not 30 s, and is configurable.
+    #[test]
+    fn fetch_timeout_defaults_to_ten_minutes_and_takes_an_override() {
+        assert_eq!(fetch_timeout_ms(None), 600_000);
+        assert_eq!(fetch_timeout_ms(Some("1800000")), 1_800_000);
+        assert_eq!(fetch_timeout_ms(Some("0")), 600_000);
+        assert_eq!(fetch_timeout_ms(Some("soon")), 600_000);
     }
 
     /// The checkout's only remote is `upstream` and `sace.toml` says so (`[bridges.git]`), and it

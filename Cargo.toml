@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/sace-model",
   "crates/sace-engine",
+  "crates/sace-host",
   "crates/sace-store-sqlite",
   "crates/sace-adapter-stdio",
   "crates/sace-adapter-md",
@@ -39,6 +40,7 @@ proptest = "1"
 zstd = "0.14"
 sace-model = { path = "crates/sace-model" }
 sace-engine = { path = "crates/sace-engine" }
+sace-host = { path = "crates/sace-host" }
 sace-store-sqlite = { path = "crates/sace-store-sqlite" }
 sace-adapter-stdio = { path = "crates/sace-adapter-stdio" }
 sace-adapter-md = { path = "crates/sace-adapter-md" }

@@ -1,0 +1,15 @@
+[package]
+name = "sace-host"
+description = "SACE host portability: plain child paths, privilege-free links, PATHEXT program resolution, bounded tree-killed child processes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+

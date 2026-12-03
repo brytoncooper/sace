@@ -1503,65 +1503,17 @@ impl Overlay {
 
 #[cfg(unix)]
 fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
-    std::os::unix::fs::symlink(target, dst).map_err(|e| format!("symlink {}: {e}", dst.display()))
+    sace_host::link_any(target, dst).map_err(|e| format!("link {}: {e}", dst.display()))
 }
 
-/// Windows: a directory or file symlink when this process may create one (Developer Mode or an
-/// elevated token), else an NTFS junction for a directory (no privilege needed) and a copy for
-/// a file. A dangling target is skipped: there is nothing to reach through it. Removing the
-/// scratch dir deletes junctions and symlinks themselves, never what they point at.
 #[cfg(windows)]
 fn link_any(target: &Path, dst: &Path) -> Result<(), String> {
-    use std::os::windows::fs::{symlink_dir, symlink_file};
-    let resolved = match dst.parent() {
-        Some(parent) if target.is_relative() => parent.join(target),
-        _ => target.to_path_buf(),
-    };
-    match fs::metadata(&resolved) {
-        Ok(meta) if meta.is_dir() => {
-            if symlink_dir(target, dst).is_ok() {
-                return Ok(());
-            }
-            junction(&plain_path(resolved), dst)
-        }
-        Ok(_) => {
-            if symlink_file(target, dst).is_ok() {
-                return Ok(());
-            }
-            fs::copy(&resolved, dst)
-                .map(drop)
-                .map_err(|e| format!("copy {}: {e}", resolved.display()))
-        }
-        Err(_) => Ok(()),
-    }
+    sace_host::link_any(target, dst).map_err(|e| format!("link {}: {e}", dst.display()))
 }
 
-/// Create the NTFS junction `dst` -> `target` (an absolute directory) with `mklink /J`, which
-/// needs no privilege. The paths are quoted for `cmd.exe`; `%` and `"` cannot be quoted, so a
-/// path holding either is refused instead of being mangled.
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn junction(target: &Path, dst: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    let (t, d) = (target.display().to_string(), dst.display().to_string());
-    if t.contains(['%', '"']) || d.contains(['%', '"']) {
-        return Err(format!(
-            "junction {d}: `%` or `\"` in the path cannot be passed to mklink"
-        ));
-    }
-    let out = Command::new("cmd")
-        .raw_arg(format!("/D /C mklink /J \"{d}\" \"{t}\""))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("junction {d}: cannot run cmd /C mklink: {e}"))?;
-    if out.status.success() && fs::symlink_metadata(dst).is_ok() {
-        Ok(())
-    } else {
-        Err(format!(
-            "junction {d} -> {t} failed: {}{}",
-            String::from_utf8_lossy(&out.stdout).trim(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+    sace_host::junction(target, dst).map_err(|e| e.to_string())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1580,24 +1532,18 @@ fn link_dir(src: &Path, dst: &Path) -> Result<(), String> {
     link_any(&abs, dst)
 }
 
-/// `p` without the verbatim `\\?\` prefix `fs::canonicalize` adds on Windows, when the rest is
-/// an ordinary drive path. `cmd.exe`, which runs every `.cmd` / `.bat` shim, refuses a
-/// verbatim working directory and silently falls back to `C:\Windows`. Other paths, and every
-/// path off Windows, are returned unchanged.
-fn plain_path(p: PathBuf) -> PathBuf {
-    if cfg!(windows)
-        && let Some(rest) = p.to_str().and_then(strip_verbatim_drive)
-    {
-        return PathBuf::from(rest);
+/// Normalize a canonical path before passing it as a child working directory.
+fn plain_path(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        sace_host::plain_path(&path)
+    } else {
+        path
     }
-    p
 }
 
-/// `C:\x` for `\\?\C:\x`; `None` for anything else (no prefix, `\\?\UNC\...`, devices).
-fn strip_verbatim_drive(s: &str) -> Option<&str> {
-    let rest = s.strip_prefix(r"\\?\")?;
-    let b = rest.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+#[cfg(all(test, windows))]
+fn strip_verbatim_drive(path: &str) -> Option<&str> {
+    sace_host::strip_verbatim_drive(path)
 }
 
 struct Outcome {
@@ -1691,10 +1637,11 @@ fn spawn_and_wait(
     // Low CPU priority (`SACE_BUILD_NICE`), so concurrent agents' test builds never starve the
     // interactive machine; `nice` execs in place, so exit codes, output and the process group
     // `kill_tree` signals are unchanged.
+    let nice_bin = sace_host::resolve_program(NICE_BIN, None);
     let mut cmd = child_command(
         &spec.command,
         build_niceness(std::env::var("SACE_BUILD_NICE").ok().as_deref()),
-        Path::new(NICE_BIN),
+        nice_bin.as_deref(),
         ws,
         child_path_var(spec).as_deref(),
     );
@@ -1707,6 +1654,38 @@ fn spawn_and_wait(
     ) {
         cmd.env_remove(key);
     }
+    // Scratch commands can invoke Cargo indirectly. Remove inherited build metadata before
+    // applying explicit overrides, while preserving Cargo's network and registry settings.
+    let cargo_build_env_is_internal = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        matches!(
+            key.as_str(),
+            "CARGO_BIN_NAME"
+                | "CARGO_BUILD_BUILD_DIR"
+                | "CARGO_BUILD_JOBS"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "CARGO_BUILD_TARGET_DIR"
+                | "CARGO_CRATE_NAME"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "CARGO_MAKEFLAGS"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_PRIMARY_PACKAGE"
+                | "CARGO_TARGET_DIR"
+        ) || [
+            "CARGO_BIN_EXE_",
+            "CARGO_CFG_",
+            "CARGO_FEATURE_",
+            "CARGO_PKG_",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    };
+    for (key, _) in std::env::vars_os() {
+        if cargo_build_env_is_internal(&key.to_string_lossy()) {
+            cmd.env_remove(key);
+        }
+    }
     cmd.args(child_args(spec, repo_root))
         .current_dir(ws)
         .stdin(Stdio::null())
@@ -1715,17 +1694,6 @@ fn spawn_and_wait(
         // Keep Python from writing `__pycache__` into symlinked untouched repo directories.
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .envs(spec.env.iter().map(|(k, v)| (k, v)));
-    // For EVERY command (not only `cargo`: `sh -c "cargo test"`, `make`, npm scripts and xtasks
-    // spawn cargo too): scrub the outer cargo's environment (CARGO_MANIFEST_DIR, CARGO_PKG_*, a
-    // CARGO_TARGET_DIR pointing into repo_root, ...) and build into a persistent per-repo target
-    // dir OUTSIDE repo_root and any workspace lock, so repeated runs are incremental and no cargo
-    // build ever writes into the real repository's `target/`.
-    for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy().to_string();
-        if k.starts_with("CARGO_") && k != "CARGO_HOME" {
-            cmd.env_remove(&k);
-        }
-    }
     cmd.env("CARGO_TARGET_DIR", cargo_target_dir(spec, repo_root));
     // Bounded cargo parallelism (applied after the scrub, which also drops an inherited value).
     cmd.env(
@@ -1746,8 +1714,8 @@ fn spawn_and_wait(
         cmd.env("RUSTFLAGS", flags);
     }
     // Opt-in compiler cache (`SACE_RUSTC_WRAPPER`, e.g. `sccache`), else the server's own
-    // `RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC_WRAPPER` passes through (the scrub above drops the
-    // latter, so it is re-exported). Never resolved against the workspace (absolute or PATH only).
+    // `RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC_WRAPPER` passes through (the build-environment scrub
+    // drops the latter, so it is re-exported). Never resolved against the workspace (absolute or PATH only).
     match rustc_wrapper_action(
         &spec.config.rustc_wrapper,
         spec_env_value(spec, "RUSTC_WRAPPER"),
@@ -1851,7 +1819,10 @@ fn secret_env_to_scrub(
 /// [`SECRET_ENV_KEYS`]. Case-insensitive, as Windows environment names are.
 fn is_secret_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    upper.starts_with("SACE_") || SECRET_ENV_KEYS.contains(&upper.as_str())
+    upper.starts_with("SACE_")
+        || upper == "CARGO_REGISTRY_TOKEN"
+        || (upper.starts_with("CARGO_REGISTRIES_") && upper.ends_with("_TOKEN"))
+        || SECRET_ENV_KEYS.contains(&upper.as_str())
 }
 
 /// Well-known host credentials a `run_tests` child never inherits (besides every `SACE_*`).
@@ -2099,7 +2070,7 @@ fn cargo_build_jobs(
 }
 
 /// The `nice` binary `run_tests` children are started through.
-const NICE_BIN: &str = "/usr/bin/nice";
+const NICE_BIN: &str = "nice";
 
 /// Niceness of `run_tests` children from `SACE_BUILD_NICE`: unset, empty or unparsable means 10,
 /// `0` (or negative) disables it, larger values are capped at 19. Only `nice`: never a quality-of-service
@@ -2137,17 +2108,18 @@ pub(super) fn program_resolves(
 }
 
 /// The child `Command` for `program`: through `nice -n <niceness>` when a niceness is given,
-/// `nice_bin` exists and `program` resolves, else `program` itself, so a missing command still
-/// fails to spawn (instead of becoming `nice`'s exit 127).
+/// `nice_bin` was found on the host PATH and `program` resolves. A missing command still
+/// fails to spawn with its own error.
 fn child_command(
     program: &str,
     niceness: Option<u8>,
-    nice_bin: &Path,
+    nice_bin: Option<&Path>,
     cwd: &Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Command {
-    match niceness {
-        Some(n) if cfg!(unix) && nice_bin.is_file() && program_resolves(program, cwd, path_var) => {
+    let nice_bin = nice_bin.and_then(|path| std::path::absolute(path).ok());
+    match (niceness, nice_bin) {
+        (Some(n), Some(nice_bin)) if cfg!(unix) && program_resolves(program, cwd, path_var) => {
             let mut cmd = Command::new(nice_bin);
             cmd.arg("-n").arg(n.to_string()).arg(program);
             cmd
@@ -2160,19 +2132,14 @@ fn child_command(
                 path_var,
                 std::env::var("PATHEXT").ok().as_deref(),
             )
-            .map_or_else(|| PathBuf::from(program), plain_path),
+            .unwrap_or_else(|| PathBuf::from(program)),
         ),
         #[cfg(not(windows))]
         _ => Command::new(program),
     }
 }
 
-/// The file Windows runs for `program`, found through `PATHEXT` (default
-/// `.COM;.EXE;.BAT;.CMD`). Rust's `Command` only tries `<program>.exe`, so `npm`, `npx`, `pnpm`
-/// and `nx` (`*.cmd` shims) would not be found; given the shim's full path, `Command` runs it
-/// through `cmd.exe` with correct argument escaping. A name that already ends in a `PATHEXT`
-/// extension is taken as is. Bare names are searched in `path_var`; names with a separator are
-/// resolved against `cwd`. `None` when nothing matches (the spawn then reports it missing).
+/// Resolve a Windows command on the child PATH, or against its cwd for explicit paths.
 #[cfg(windows)]
 fn pathext_program(
     program: &str,
@@ -2180,30 +2147,11 @@ fn pathext_program(
     path_var: Option<&std::ffi::OsStr>,
     pathext: Option<&str>,
 ) -> Option<PathBuf> {
-    if program.is_empty() {
-        return None;
-    }
-    let exts: Vec<String> = pathext
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or(".COM;.EXE;.BAT;.CMD")
-        .split(';')
-        .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| e.starts_with('.') && e.len() > 1)
-        .collect();
-    let lower = program.to_ascii_lowercase();
-    let names: Vec<String> = if exts.iter().any(|e| lower.ends_with(e.as_str())) {
-        vec![program.to_string()]
-    } else {
-        exts.iter().map(|e| format!("{program}{e}")).collect()
-    };
-    let dirs: Vec<PathBuf> = if program.contains(['/', '\\']) {
-        vec![cwd.to_path_buf()]
-    } else {
-        path_var.map_or_else(Vec::new, |p| std::env::split_paths(p).collect())
-    };
-    dirs.iter()
-        .flat_map(|d| names.iter().map(move |n| d.join(n)))
-        .find(|p| p.is_file())
+    let project = program
+        .contains(['/', '\\'])
+        .then(|| sace_host::ProjectBins::only(cwd));
+    sace_host::find_program(program, project, path_var, pathext, true, Path::is_file)
+        .map(|path| sace_host::plain_path(&path))
 }
 
 /// Outcome of planning `run_tests(impacted_only: true)`: copied into the
@@ -3225,8 +3173,6 @@ mod build_budget_tests {
     use super::{build_niceness, cargo_build_jobs};
     #[cfg(unix)]
     use super::{child_command, program_resolves};
-    #[cfg(unix)]
-    use std::path::Path;
 
     #[test]
     fn cargo_build_jobs_keeps_explicit_values_and_defaults_from_the_cores() {
@@ -3258,7 +3204,8 @@ mod build_budget_tests {
     fn only_a_resolvable_command_is_wrapped_in_nice() {
         let cwd = std::env::temp_dir();
         let path = std::env::var_os("PATH");
-        let nice = Path::new(super::NICE_BIN);
+        let nice = sace_host::resolve_program(super::NICE_BIN, None);
+        let nice = nice.as_deref();
         assert!(program_resolves("sh", &cwd, path.as_deref()));
         assert!(!program_resolves(
             "definitely-not-a-binary-sace",
@@ -3276,9 +3223,11 @@ mod build_budget_tests {
         assert_eq!(missing.get_program(), "definitely-not-a-binary-sace");
         let off = child_command("sh", None, nice, &cwd, path.as_deref());
         assert_eq!(off.get_program(), "sh");
-        if cfg!(unix) && nice.is_file() {
-            let on = child_command("sh", Some(10), nice, &cwd, path.as_deref());
-            assert_eq!(on.get_program(), nice.as_os_str());
+        let no_nice = child_command("sh", Some(10), None, &cwd, path.as_deref());
+        assert_eq!(no_nice.get_program(), "sh");
+        if let Some(nice) = nice {
+            let on = child_command("sh", Some(10), Some(nice), &cwd, path.as_deref());
+            assert_eq!(on.get_program(), std::path::absolute(nice).unwrap());
             assert_eq!(on.get_args().collect::<Vec<_>>(), ["-n", "10", "sh"]);
         }
     }
@@ -3496,6 +3445,108 @@ mod build_budget_spawn_tests {
     }
 
     #[test]
+    fn inherited_cargo_config_survives_while_build_metadata_and_tokens_are_scrubbed() {
+        const MARKER: &str = "SACE_TEST_CARGO_ENV_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "test_runner::build_budget_spawn_tests::inherited_cargo_config_survives_while_build_metadata_and_tokens_are_scrubbed",
+                ])
+                .env(MARKER, "1")
+                .env("CARGO_HTTP_PROXY", "http://proxy.invalid")
+                .env("CARGO_REGISTRIES_FOO_INDEX", "https://registry.invalid")
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_PKG_VERSION", "0.0.0")
+                .env("CARGO_REGISTRY_TOKEN", "fake-token")
+                .env("CARGO_REGISTRIES_FOO_TOKEN", "fake-other-token")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
+            return;
+        }
+        let out = sh(
+            concat!(
+                "printf '%s\\n' ",
+                "\"$CARGO_HTTP_PROXY\" \"$CARGO_REGISTRIES_FOO_INDEX\" \"$CARGO_NET_OFFLINE\" ",
+                "\"$CARGO_PKG_VERSION\" \"$CARGO_REGISTRY_TOKEN\" \"$CARGO_REGISTRIES_FOO_TOKEN\""
+            ),
+            &[],
+        )
+        .unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            "http://proxy.invalid\nhttps://registry.invalid\ntrue\n\n\n\n"
+        );
+    }
+
+    #[test]
+    fn caller_cargo_environment_survives_the_build_environment_scrub() {
+        let out = sh(
+            concat!(
+                "printf '%s\\n' ",
+                "\"$CARGO_HTTP_PROXY\" \"$CARGO_REGISTRIES_FOO_INDEX\" \"$CARGO_MANIFEST_DIR\""
+            ),
+            &[
+                ("CARGO_HTTP_PROXY", "http://proxy.invalid"),
+                ("CARGO_REGISTRIES_FOO_INDEX", "https://registry.invalid"),
+                ("CARGO_MANIFEST_DIR", "/explicit-manifest"),
+            ],
+        )
+        .unwrap();
+        assert!(out.success, "{}", out.stderr);
+        assert_eq!(
+            out.stdout,
+            "http://proxy.invalid\nhttps://registry.invalid\n/explicit-manifest\n"
+        );
+    }
+
+    #[test]
+    fn niceness_wrapper_comes_from_the_host_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MARKER: &str = "SACE_TEST_NICE_PATH_CHILD";
+        if std::env::var_os(MARKER).is_some() {
+            let dir = ScratchDir::create().unwrap();
+            let spec = TestRunSpec::new(
+                "/bin/sh",
+                vec!["-c".to_string(), "echo child".to_string()],
+                Some(30_000),
+                None,
+            );
+            let out = spawn_and_wait(&spec, dir.path(), None).unwrap();
+            assert!(out.success, "{}", out.stderr);
+            assert_eq!(out.stdout, "path-nice\nchild\n");
+            return;
+        }
+
+        let bin = ScratchDir::create().unwrap();
+        let nice = bin.path().join("nice");
+        std::fs::write(&nice, "#!/bin/sh\necho path-nice\nshift 2\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&nice, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_runner::build_budget_spawn_tests::niceness_wrapper_comes_from_the_host_path",
+            ])
+            .env(MARKER, "1")
+            .env("PATH", bin.path())
+            .env("SACE_BUILD_NICE", "10")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
+
+    #[test]
     fn niced_children_keep_exit_codes_and_output_and_run_at_lower_priority() {
         let out = sh("echo out; echo err >&2; exit 7", &[]).unwrap();
         assert!(!out.success);
@@ -3513,7 +3564,7 @@ mod build_budget_spawn_tests {
         let child = sh("ps -o nice= -p $$", &[]).unwrap();
         let level: i64 = child.stdout.trim().parse().unwrap();
         let bump = match build_niceness(std::env::var("SACE_BUILD_NICE").ok().as_deref()) {
-            Some(n) if std::path::Path::new(super::NICE_BIN).is_file() => i64::from(n),
+            Some(n) if sace_host::resolve_program(super::NICE_BIN, None).is_some() => i64::from(n),
             _ => 0,
         };
         let max_nice = if cfg!(target_os = "macos") { 20 } else { 19 };

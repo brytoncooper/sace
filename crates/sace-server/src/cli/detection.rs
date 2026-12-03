@@ -119,12 +119,53 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
     })
 }
 
+/// `name` in `bin`, else on `PATH`, as the absolute path it was FOUND at: never canonicalized,
+/// so the stored adapter command keeps working across a `brew upgrade` (Homebrew's
+/// `/opt/homebrew/bin/node` is a symlink into a versioned `Cellar` dir that cleanup deletes),
+/// keeps a Volta shim's name (the shim picks the tool by the name it was invoked by), and is
+/// never a verbatim `\\?\` path on Windows.
 fn program(bin: &Path, name: &str) -> Option<PathBuf> {
-    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
+    program_in(bin, name, &path)
+}
+
+/// [`program`] over an explicit `PATH` value.
+fn program_in(bin: &Path, name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::iter::once(bin.to_path_buf())
-        .chain(std::env::split_paths(&path))
+        .chain(std::env::split_paths(path))
+        .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(&name))
         .find(|path| path.is_file())
-        .and_then(|path| path.canonicalize().ok())
+        .and_then(|path| std::path::absolute(path).ok())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::program_in;
+    use std::fs;
+
+    /// #221: a PATH hit is stored as found (the Homebrew / Volta symlink), not its target.
+    #[test]
+    fn detected_programs_keep_the_path_entry_they_were_found_at() {
+        let root = std::env::temp_dir().join(format!("sace-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cellar = root.join("Cellar/node/23.1.0/bin");
+        let bin = root.join("bin");
+        fs::create_dir_all(&cellar).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(cellar.join("node"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(cellar.join("node"), bin.join("node")).unwrap();
+        let path = std::env::join_paths([bin.as_path()]).unwrap();
+        let found = program_in(&root.join("sace-bin"), "node", &path).unwrap();
+        assert_eq!(found, bin.join("node"));
+        assert!(
+            fs::symlink_metadata(&found)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(program_in(&root.join("sace-bin"), "absent", &path), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
