@@ -197,7 +197,18 @@ fn doctor_detects_language_and_project_manifest() -> TestResult<()> {
         result["project"]["project_roots"],
         serde_json::json!(["packages/site"])
     );
-    assert!(result["project"].to_string().contains("typescript"));
+    let adapters = result["project"]["adapters"]
+        .as_array()
+        .expect("project adapters array");
+    assert!(
+        adapters.iter().any(|entry| entry == "typescript=builtin"),
+        "expected typescript=builtin in adapters: {result}"
+    );
+    assert_eq!(
+        result["project"]["missing_adapters"],
+        serde_json::json!([]),
+        "expected no missing adapters for built-in TypeScript: {result}"
+    );
     assert_eq!(result["daemon_live"], false);
     Ok(())
 }
