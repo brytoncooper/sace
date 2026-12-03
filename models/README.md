@@ -17,11 +17,11 @@ npm install
 |---|---|---|
 | `commit.qnt` | Language-agnostic 2PC, containers, `move_symbol`, namespaces, `rebase_tx`, derived contracts, ordering, sound vs dynamic adapters | 21/21 (12 planted bugs) |
 | `merge.qnt` | Arbitrary N-way causal DAG merge, criss-cross dominance, orthogonal body/metadata merge, order-independence, idempotence | 8/8 (3 planted bugs) |
-| `gc.qnt` | Snapshot pinning and two-step `rebase_tx` vs offline mark-and-sweep GC | 4/4 (2 planted bugs) |
+| `gc.qnt` | Snapshot pinning, two-step `rebase_tx`, named refs and guarded `delete_ref` (refuses `main` and refs with an open tx) vs offline mark-and-sweep GC; deleted-branch heads reclaimable unless still live | 8/8 (4 planted bugs) |
 | `warnings.qnt` | Piggybacked stale-contract cursor delivery, overflow bounds, no duplicates | 4/4 (3 planted bugs) |
 | `memory.qnt` | Bounded LRU cache, handle-only transactions, O(k) blob allocation, safe eviction, exact GC | 6/6 (4 planted bugs) |
 | `sync.qnt` | Dependency-closure slicing, warm `tsgo` overlay coherence, overlay mutex, fail-closed compiler errors, atomic export | 7/7 (5 planted bugs) |
-| `delta.qnt` | O(k) delta-snapshot chains, materialized `head_symbols` and `head_edges` coherence, base compaction, delta-parent GC closure | 6/6 (4 planted bugs) |
+| `delta.qnt` | O(k) delta-snapshot chains, materialized `head_symbols` and `head_edges` coherence, base compaction, delta-parent GC closure, deletable branch ref (no eager purge on `delete_ref`) | 8/8 (5 planted bugs) |
 | `slice.qnt` | PR-ready Git bridge: dependency-closed stacked PR slices (transitive closure), stack partition completeness and order, surgical export preserving untouched code | 5/5 (3 planted bugs) |
 | `extract.qnt` | Automatic `refs` and `contract` re-extraction on every staged body write, preventing silent call/signature skew | 7/7 (2 planted bugs) |
 | `workspace_dag.qnt` | Self-verifying workspace crate DAG: acyclicity, pure-core I/O boundary, contract-preserving single-crate checks, impact-scoped test selection | 10/10 (4 planted bugs) |

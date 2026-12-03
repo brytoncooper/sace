@@ -6,8 +6,11 @@
 //   2. Materialized `head_symbols` & reverse `head_edges` stay atomically coherent with HEAD.
 //   3. Offline GC marking the delta-parent closure NEVER deletes a parent needed by a live delta.
 //   4. Every delta commit writes O(k) entries (strictly <= MAX_K, independent of repo size N).
+//   5. `delete_ref` of a feature branch (#27) only drops that ref as a GC root: the delta-parent
+//      closure still reached from HEAD / pins survives, and snapshots only the deleted branch
+//      reached become reclaimable by the next sweep (never eagerly purged on delete).
 //
-// Includes 4 planted-bug mutation checks (all caught in seconds).
+// Includes 5 planted-bug mutation checks (all caught in seconds).
 
 module delta_core {
   const SYMS: Set[str]
@@ -18,6 +21,7 @@ module delta_core {
   const BUG_STALE_REVERSE_EDGES: bool
   const BUG_GC_DELETES_DELTA_PARENT: bool
   const BUG_WRONG_DELTA_ORDER: bool
+  const BUG_DELETE_REF_EAGER_PURGE: bool
 
   type DeltaNode = {
     parent: int,               // -1 for base snapshot, >= 0 for delta on parent
@@ -35,6 +39,8 @@ module delta_core {
   var nextSnap: int
   var headSnapId: int
   var pinnedSnaps: Set[int]
+  var branchSnap: int          // head of the feature-branch ref (-1 = no such ref)
+  var deletedBranchSnap: int   // head of the most recently deleted branch (-1 = none)
 
   // Materialized HEAD indexes (`head_symbols` + reverse `head_edges`)
   var headSymIdx: str -> int
@@ -117,6 +123,8 @@ module delta_core {
     nextSnap' = 1,
     headSnapId' = 0,
     pinnedSnaps' = Set(),
+    branchSnap' = -1,
+    deletedBranchSnap' = -1,
     headSymIdx' = SYMS.mapBy(_ => 0),
     headRevEdges' = SYMS.mapBy(_ => Set()),
     lastCommitDeltaSize' = 0,
@@ -150,6 +158,8 @@ module delta_core {
       nextSnap' = nextSnap + 1,
       headSnapId' = newId,
       pinnedSnaps' = pinnedSnaps,
+      branchSnap' = branchSnap,
+      deletedBranchSnap' = deletedBranchSnap,
       headSymIdx' = nextHeadIdx,
       headRevEdges' = nextRev,
       lastCommitDeltaSize' = 1,
@@ -173,6 +183,8 @@ module delta_core {
       nextSnap' = nextSnap + 1,
       headSnapId' = newId,
       pinnedSnaps' = pinnedSnaps,
+      branchSnap' = branchSnap,
+      deletedBranchSnap' = deletedBranchSnap,
       headSymIdx' = headSymIdx,
       headRevEdges' = headRevEdges,
       lastCommitDeltaSize' = 0,
@@ -183,6 +195,8 @@ module delta_core {
   action pinHead: bool = all {
     not(pinnedSnaps.contains(headSnapId)),
     pinnedSnaps' = pinnedSnaps.union(Set(headSnapId)),
+    branchSnap' = branchSnap,
+    deletedBranchSnap' = deletedBranchSnap,
     oracleSym' = oracleSym,
     oracleEdge' = oracleEdge,
     deltaStore' = deltaStore,
@@ -198,6 +212,8 @@ module delta_core {
   action unpin(sid: int): bool = all {
     pinnedSnaps.contains(sid),
     pinnedSnaps' = pinnedSnaps.exclude(Set(sid)),
+    branchSnap' = branchSnap,
+    deletedBranchSnap' = deletedBranchSnap,
     oracleSym' = oracleSym,
     oracleEdge' = oracleEdge,
     deltaStore' = deltaStore,
@@ -210,9 +226,52 @@ module delta_core {
     gcReclaimed' = gcReclaimed,
   }
 
-  // Offline GC: MUST preserve delta-parent closure of `roots = {headSnapId} ∪ pinnedSnaps`!
+  // `create_branch` from HEAD: a second ref whose head is a GC root.
+  action forkBranch: bool = all {
+    branchSnap < 0,
+    branchSnap' = headSnapId,
+    deletedBranchSnap' = deletedBranchSnap,
+    oracleSym' = oracleSym,
+    oracleEdge' = oracleEdge,
+    deltaStore' = deltaStore,
+    liveSnaps' = liveSnaps,
+    nextSnap' = nextSnap,
+    headSnapId' = headSnapId,
+    pinnedSnaps' = pinnedSnaps,
+    headSymIdx' = headSymIdx,
+    headRevEdges' = headRevEdges,
+    lastCommitDeltaSize' = lastCommitDeltaSize,
+    gcReclaimed' = gcReclaimed,
+  }
+
+  // `delete_ref` of the branch: only drops it as a root; reclamation is left to `gcSweep`.
+  // Planted bug eagerly purges the deleted head's delta chain, even parts HEAD still needs!
+  action deleteBranch: bool = all {
+    branchSnap >= 0,
+    branchSnap' = -1,
+    deletedBranchSnap' = branchSnap,
+    liveSnaps' =
+      if (BUG_DELETE_REF_EAGER_PURGE) liveSnaps.exclude(parentChain(deltaStore, branchSnap))
+      else liveSnaps,
+    oracleSym' = oracleSym,
+    oracleEdge' = oracleEdge,
+    deltaStore' = deltaStore,
+    nextSnap' = nextSnap,
+    headSnapId' = headSnapId,
+    pinnedSnaps' = pinnedSnaps,
+    headSymIdx' = headSymIdx,
+    headRevEdges' = headRevEdges,
+    lastCommitDeltaSize' = lastCommitDeltaSize,
+    gcReclaimed' = gcReclaimed,
+  }
+
+  // GC roots: HEAD, pins, and the branch head while that ref exists.
+  def gcRoots: Set[int] =
+    Set(headSnapId).union(pinnedSnaps).union(if (branchSnap >= 0) Set(branchSnap) else Set())
+
+  // Offline GC: MUST preserve delta-parent closure of `roots = {headSnapId} ∪ pinnedSnaps ∪ refs`!
   action gcSweep: bool = {
-    val roots = Set(headSnapId).union(pinnedSnaps)
+    val roots = gcRoots
     val keep =
       if (BUG_GC_DELETES_DELTA_PARENT) roots // BUG: deletes delta parents!
       else roots.fold(Set(), (acc, r) => acc.union(parentChain(deltaStore, r)))
@@ -226,6 +285,8 @@ module delta_core {
       nextSnap' = nextSnap,
       headSnapId' = headSnapId,
       pinnedSnaps' = pinnedSnaps,
+      branchSnap' = branchSnap,
+      deletedBranchSnap' = deletedBranchSnap,
       headSymIdx' = headSymIdx,
       headRevEdges' = headRevEdges,
       lastCommitDeltaSize' = lastCommitDeltaSize,
@@ -238,6 +299,8 @@ module delta_core {
     commitDelta(s, d),
     compactBase,
     pinHead,
+    forkBranch,
+    deleteBranch,
     nondet p = pinnedSnaps.oneOf()
     unpin(p),
     gcSweep,
@@ -247,7 +310,7 @@ module delta_core {
 
   // 1. Every reachable snapshot's entire delta-parent chain is still live (no dangling parent!)
   val invDeltaGcSafe: bool = {
-    val roots = Set(headSnapId).union(pinnedSnaps)
+    val roots = gcRoots
     roots.forall(r => parentChain(deltaStore, r).subseteq(liveSnaps))
   }
 
@@ -277,6 +340,10 @@ module delta_core {
   }
 
   val obsReclaimed: bool = gcReclaimed
+
+  // Witness: a deleted branch's head is reclaimed by a later sweep once nothing else needs it.
+  val obsDeletedBranchReclaimed: bool =
+    deletedBranchSnap >= 0 and not(liveSnaps.contains(deletedBranchSnap))
 }
 
 module delta_real {
@@ -287,6 +354,7 @@ module delta_real {
     BUG_STALE_REVERSE_EDGES = false,
     BUG_GC_DELETES_DELTA_PARENT = false,
     BUG_WRONG_DELTA_ORDER = false,
+    BUG_DELETE_REF_EAGER_PURGE = false,
   ).*
 }
 
@@ -298,6 +366,7 @@ module delta_bug_stale_head_idx {
     BUG_STALE_REVERSE_EDGES = false,
     BUG_GC_DELETES_DELTA_PARENT = false,
     BUG_WRONG_DELTA_ORDER = false,
+    BUG_DELETE_REF_EAGER_PURGE = false,
   ).*
 }
 
@@ -309,6 +378,7 @@ module delta_bug_stale_edges {
     BUG_STALE_REVERSE_EDGES = true,
     BUG_GC_DELETES_DELTA_PARENT = false,
     BUG_WRONG_DELTA_ORDER = false,
+    BUG_DELETE_REF_EAGER_PURGE = false,
   ).*
 }
 
@@ -320,6 +390,7 @@ module delta_bug_gc_parent {
     BUG_STALE_REVERSE_EDGES = false,
     BUG_GC_DELETES_DELTA_PARENT = true,
     BUG_WRONG_DELTA_ORDER = false,
+    BUG_DELETE_REF_EAGER_PURGE = false,
   ).*
 }
 
@@ -331,5 +402,18 @@ module delta_bug_wrong_order {
     BUG_STALE_REVERSE_EDGES = false,
     BUG_GC_DELETES_DELTA_PARENT = false,
     BUG_WRONG_DELTA_ORDER = true,
+    BUG_DELETE_REF_EAGER_PURGE = false,
+  ).*
+}
+
+module delta_bug_delete_ref_purge {
+  import delta_core(
+    SYMS = Set("s1", "s2"),
+    MAX_SNAPS = 2,
+    BUG_STALE_HEAD_INDEX = false,
+    BUG_STALE_REVERSE_EDGES = false,
+    BUG_GC_DELETES_DELTA_PARENT = false,
+    BUG_WRONG_DELTA_ORDER = false,
+    BUG_DELETE_REF_EAGER_PURGE = true,
   ).*
 }

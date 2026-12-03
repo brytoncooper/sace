@@ -10,11 +10,11 @@ Run the full suite with `./models/check.sh all` (**375/375 checks passing across
 |---|---|---|---|---|---|
 | 1 | Core Commit Protocol | `models/commit.qnt` | 21/21 | `realSound` 355k (12s), `realDynamic` 510k (14s), 4-agent sim 10k traces | 12/12 |
 | 2 | N-Way Causal Merge | `models/merge.qnt` | 8/8 | `real3` 6.5k (4s), 6-way sim 10k traces | 3/3 |
-| 3 | Snapshot Pinning & GC | `models/gc.qnt` | 4/4 | `real` 620 (3s) | 2/2 |
+| 3 | Snapshot Pinning, Named Refs, Guarded `delete_ref` & GC | `models/gc.qnt` | 8/8 | `real` 234,160 (4s) | 4/4 |
 | 4 | Piggybacked Warnings | `models/warnings.qnt` | 4/4 | `real` 762k (32s) | 3/3 |
 | 5 | Memory & Bounded RAM | `models/memory.qnt` | 6/6 | `real` 12.6k (4s) | 4/4 |
 | 6 | Careful Synchronization | `models/sync.qnt` | 7/7 | `sync_real` 104.7k (4s) | 5/5 |
-| 7 | O(k) Delta & HEAD Indexes | `models/delta.qnt` | 6/6 | `delta_real` 37.4k (4s) | 4/4 |
+| 7 | O(k) Delta & HEAD Indexes (+ deletable branch ref) | `models/delta.qnt` | 8/8 | `delta_real` 683,720 (5s) | 5/5 |
 | 8 | PR-Ready Git Bridge (slices + surgical export) | `models/slice.qnt` | 5/5 | `slice_real` 6.5k (4s) | 3/3 |
 | 9 | Staged Write Re-Extraction | `models/extract.qnt` | 7/7 | `extract_real` 4,256 (7s) | 2/2 |
 | 10 | Workspace Crate DAG & Purity Boundary | `models/workspace_dag.qnt` | 10/10 | `dag_real` 603 (8s) | 4/4 |
@@ -47,7 +47,7 @@ Build all proofs with `cd proofs && lake build` (~5 seconds, **42 build jobs acr
 | `SACE/Adapter.lean` | `rename_preserves_body`, `move_preserves_body`, abstract `LanguageAdapter` locality and impact axioms |
 | `SACE/Commit.lean` | `commit_preserves_fullValid`, `commit_preserves_coreValid`, `commit_no_lost_updates`, `commit_no_spurious_rejection` |
 | `SACE/Merge.lean` | `mergeN_set_invariant`, `mergeOneSym_ancestor_idempotent`, `mergeOneSym_dominance_unique`, `mergeN_sound`, `mergeN_no_silent_body_overwrite` |
-| `SACE/GC.lean` | `gc_noDanglingRef`, `gc_noDanglingTxBase` |
+| `SACE/GC.lean` | `gc_noDanglingRef`, `gc_noDanglingTxBase`, `gc_openTxTargetRefExists`, `gc_mainExists`, `deleteRef_preserves_inv`, `deletedHead_reclaimable`, `deletedHead_kept_if_live` + counter-witnesses (`unguardedDelete_breaks_openTxTargetRefExists`, `delete_main_breaks_mainExists`) |
 | `SACE/Memory.lean` | `ram_strictly_bounded`, `incremental_storage_bound`, `cache_eviction_preserves_durability`, `no_pin_leak_and_exact_gc` |
 | `SACE/Sync.lean` | `warm_overlay_exact_coherence`, `slice_validation_equiv`, `acquire_preserves_mutex`, `locked_overlay_no_torn_read`, `compiler_fail_closed`, `pinned_export_atomic_snapshot` |
 | `SACE/Delta.lean` | `delta_chain_equiv_full`, `head_index_coherent`, `reverse_edge_index_coherent`, `delta_gc_closure_preserves_chain`, `delta_commit_storage_o_k` |
