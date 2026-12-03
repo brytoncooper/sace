@@ -90,3 +90,23 @@ test("cancelling an upload clears the pending retry and notice", async () => {
   assert.equal(pending.calls.length, 1);
 });
 
+test("export PR helpers filter non-exportable refs and reject unsafe URLs", () => {
+  const helpers = runInNewContext(modals + "\n({ safeHttpUrl, exportableBranches })", {
+    URL,
+  });
+  assert.equal(helpers.safeHttpUrl("https://github.com/org/repo/pull/42"), "https://github.com/org/repo/pull/42");
+  assert.equal(helpers.safeHttpUrl("http://localhost:3000/pr/1"), "http://localhost:3000/pr/1");
+  assert.equal(helpers.safeHttpUrl("javascript:alert(1)"), null);
+  assert.equal(helpers.safeHttpUrl("not-a-url"), null);
+  assert.deepEqual(
+    Array.from(helpers.exportableBranches([
+      { name: "origin-main", is_tracking: true },
+      { name: "backup/main-1", is_backup: true },
+      { name: "feat/ui", is_default: false },
+      { name: "main", is_default: true },
+    ], "feat/ui")),
+    ["feat/ui", "main"],
+  );
+  assert.deepEqual(Array.from(helpers.exportableBranches([])), ["main"]);
+});
+

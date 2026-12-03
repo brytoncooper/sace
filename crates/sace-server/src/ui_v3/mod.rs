@@ -137,6 +137,13 @@ mod tests {
             "add-dialog",
             "resolve-dialog",
             "branches-drawer",
+            "export-pr-dialog",
+            "export-pr-form",
+            "export-pr-ref",
+            "export-pr-submit",
+            "export-pr-status",
+            "export-pr-result",
+            "hdr-sync-status",
         ] {
             assert_eq!(
                 html.matches(&format!("id=\"{id}\"")).count(),
@@ -826,9 +833,35 @@ mod tests {
                 "\"/v1/blobs/status\"",
                 "/import-status",
                 "/git/resolve",
+                "/git/pr",
+                "/git/pull",
                 "/branches/",
             ],
             "endpoint",
+        );
+    }
+
+    #[test]
+    fn export_pr_modal_is_wired_to_git_pr_endpoint_and_handles_read_only_sessions() {
+        assert_contains_all(
+            APP_JS,
+            &[
+                "initExportPr();",
+                "on(\"hdr-export-pr-btn\", \"click\", () => dialogs.openExportPr?.());",
+                "repoPath(repoId) + \"/git/pr\"",
+                "function safeHttpUrl",
+                "function exportableBranches",
+                "caller_role === \"read\"",
+                "error instanceof HttpError && error.status === 403",
+                "Open PR: ",
+                "Access key rejected. Check your token and try again.",
+            ],
+            "export PR modal wiring",
+        );
+        assert!(
+            !APP_JS
+                .contains("on(\"hdr-export-pr-btn\", \"click\", () => dialogs.openBranches?.());"),
+            "Export PR button must open the Export PR modal, not the Branches drawer"
         );
     }
 

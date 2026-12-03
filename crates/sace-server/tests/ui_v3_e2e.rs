@@ -310,6 +310,11 @@ async fn ui_v3_serves_apollo_workbench_with_sticky_graph_and_strict_csp() {
         "folder-dropzone",
         "resolve-dialog",
         "branches-drawer",
+        "export-pr-dialog",
+        "export-pr-form",
+        "export-pr-ref",
+        "export-pr-result",
+        "/git/pr",
     ] {
         assert!(html.contains(hook), "dashboard is missing {hook}");
     }
@@ -715,4 +720,143 @@ async fn commit_diff_classifies_graph_native_rust_impl_scope_move() {
         .expect("scope move row");
     assert_eq!(helper["move_info"]["kind"], "scope_moved");
     assert_eq!(helper["adapted_callers"][0]["symbol_id"], caller_id);
+}
+
+#[tokio::test]
+async fn export_pr_endpoint_enforces_commit_role_and_returns_report_for_ui() {
+    let server = TestServer::new();
+    let reader = server.token("ui-reader", Role::Read);
+    let committer = server.token("ui-committer", Role::Commit);
+
+    let remote = server.scratch.0.join("origin.git");
+    let root = server.scratch.0.join("fixture");
+    std::fs::create_dir(&root).expect("create git fixture root");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("git stdout utf8")
+            .trim()
+            .to_owned()
+    };
+    git(
+        &server.scratch.0,
+        &["init", "--bare", "-b", "main", "origin.git"],
+    );
+    git(&root, &["init", "-b", "main"]);
+    std::fs::write(root.join("README.md"), "# Original\n\nInitial text.\n")
+        .expect("write README.md");
+    git(&root, &["add", "--all"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=SACE Test",
+            "-c",
+            "user.email=sace@example.invalid",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    );
+    let remote_str = remote.to_str().expect("remote path");
+    git(&root, &["remote", "add", "origin", remote_str]);
+    git(&root, &["push", "-u", "origin", "main"]);
+
+    let imported = server
+        .state
+        .registry
+        .import_repo_with_adapters(
+            "fixture",
+            &root,
+            "seed",
+            vec![("markdown".to_owned(), vec!["builtin".to_owned()])],
+        )
+        .expect("import markdown fixture");
+    let mut store = SqliteStore::open(imported.entry.db_path, 32).expect("open fixture store");
+
+    let commit = store
+        .get_commit(&imported.commit_id)
+        .expect("read seed commit");
+    let snapshot = store
+        .get_snapshot(&commit.snapshot_id)
+        .expect("read seed snapshot");
+    let section_id = snapshot
+        .symbols
+        .values()
+        .find(|symbol| symbol.display_name == "Original")
+        .expect("find Original section")
+        .symbol_id
+        .clone();
+    store
+        .cas_ref("feat/export-ui", None, imported.commit_id.clone())
+        .expect("create feature branch");
+    server.commit_changes(
+        &mut store,
+        "feat/export-ui",
+        &json!([{
+            "op": "write_symbol",
+            "symbol_id": section_id,
+            "body": "# Original\n\nUpdated from UI test.\n",
+        }]),
+    );
+
+    let payload = json!({
+        "ref": "feat/export-ui",
+        "title": "UI export smoke test",
+        "draft": true,
+        "stack": false,
+        "dry_run": true,
+        "push": false,
+        "open_pr": false,
+    });
+
+    // Read-only UI tokens get a clean 403 Forbidden envelope.
+    let denied = server
+        .request(
+            Method::POST,
+            "/v1/repos/fixture/git/pr",
+            Some(&reader),
+            Some(payload.clone()),
+        )
+        .await;
+    let denied_body = json_response(denied, StatusCode::FORBIDDEN).await;
+    assert_eq!(denied_body["ok"], false, "{denied_body}");
+    assert_eq!(denied_body["error"]["code"], "forbidden", "{denied_body}");
+
+    // Commit tokens succeed and return the ExportPrReport consumed by the Export PR modal.
+    let ok = server
+        .request(
+            Method::POST,
+            "/v1/repos/fixture/git/pr",
+            Some(&committer),
+            Some(payload),
+        )
+        .await;
+    let body = json_response(ok, StatusCode::OK).await;
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["repo"], "fixture", "{body}");
+    assert_eq!(body["report"]["dry_run"], true, "{body}");
+    assert_eq!(body["report"]["pushed"], false, "{body}");
+    let slices = body["report"]["slices"]
+        .as_array()
+        .expect("export PR slices");
+    assert_eq!(slices.len(), 1, "{body}");
+    assert_eq!(slices[0]["base_branch"], "main", "{body}");
+    assert_eq!(slices[0]["files_written"], json!(["README.md"]), "{body}");
+    assert!(
+        slices[0]["instructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("Dry run")),
+        "{body}"
+    );
 }

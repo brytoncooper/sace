@@ -100,10 +100,11 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <span id="hdr-sync-status" class="topbar-sync-status" role="status" hidden></span>
           <button id="hdr-split-merge-btn" class="btn" type="button">Split Merge View</button>
           <button id="hdr-expand-graph-btn" class="btn" type="button" hidden>Full Graph</button>
           <button id="hdr-sync-git-btn" class="btn" type="button" hidden>Sync Git</button>
-          <button id="hdr-export-pr-btn" class="btn btn-primary" type="button">Export PR</button>
+          <button id="hdr-export-pr-btn" class="btn btn-primary" type="button" aria-haspopup="dialog">Export PR</button>
         </div>
       </div>
     </header>
@@ -584,4 +585,35 @@
   </div>
   <div id="branches-list" class="branches-list"></div>
   <p id="branches-status" role="status" hidden></p>
+</dialog>
+
+<dialog id="export-pr-dialog" class="dialog export-pr-dialog" aria-labelledby="export-pr-title">
+  <form id="export-pr-form">
+    <header class="dialog-header">
+      <h2 id="export-pr-title">Export PR</h2>
+      <button id="export-pr-close" class="btn btn-icon" type="button" aria-label="Close export pull request">×</button>
+    </header>
+    <p id="export-pr-role-note" class="export-pr-banner" role="note" hidden></p>
+    <label for="export-pr-ref">Branch / ref</label>
+    <select id="export-pr-ref" class="field-input"></select>
+    <p id="export-pr-base-hint" class="export-pr-hint"></p>
+    <label for="export-pr-title-input">PR title (optional)</label>
+    <input id="export-pr-title-input" class="field-input" type="text" placeholder="Defaults to the selected branch name">
+    <label for="export-pr-branch-prefix">Git branch prefix (optional)</label>
+    <input id="export-pr-branch-prefix" class="field-input" type="text" spellcheck="false" placeholder="Auto-generated sace/... branch if blank">
+    <fieldset class="export-pr-options">
+      <legend>Export options</legend>
+      <label class="checkbox-row"><input id="export-pr-draft" type="checkbox"><span>Open as draft PR</span></label>
+      <label class="checkbox-row"><input id="export-pr-stack" type="checkbox"><span>Split into stacked PRs</span></label>
+      <label class="checkbox-row"><input id="export-pr-push" type="checkbox" checked><span>Push branch to Git remote</span></label>
+      <label class="checkbox-row"><input id="export-pr-open-pr" type="checkbox" checked><span>Open PR on Git forge</span></label>
+      <label class="checkbox-row"><input id="export-pr-dry-run" type="checkbox"><span>Dry run (preview without pushing or recording receipts)</span></label>
+    </fieldset>
+    <p id="export-pr-status" role="status" hidden></p>
+    <div id="export-pr-result" class="export-pr-result" hidden></div>
+    <div class="dialog-actions">
+      <button id="export-pr-cancel" class="btn" type="button">Close</button>
+      <button id="export-pr-submit" class="btn btn-primary" type="submit">Export PR</button>
+    </div>
+  </form>
 </dialog>

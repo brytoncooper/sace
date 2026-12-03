@@ -277,6 +277,8 @@ export function setRepo(repoId: string | null | undefined): void {
   hooks.closeInspector?.();
   selectedRepo = repoId;
   restoreRepo = false;
+  show("hdr-sync-status", false);
+  setText("hdr-sync-status", "");
   persistSelection();
   updatePicker();
   connectActivity();
@@ -343,6 +345,8 @@ function setToken(value: string): void {
   hooks.closeInspector?.();
   show("clear-token", !!token);
   show("auth", false);
+  setText("gate-message", signedOut ? "Signed out." : "");
+  setText("auth-message", "");
   setAuthLocked(signedOut);
   render();
   void poll();
@@ -364,6 +368,8 @@ function renderContext(repo: RepoStatus | undefined): void {
   const headLabel = head ? head.name + " @ " + shortId(head.commit_id || head.sha || head.oid || head.target) : "—";
   setText("ctx-repo", repo?.repo_id || "No repository");
   setText("ctx-head", headLabel);
+  const exportBtn = byId<HTMLButtonElement>("hdr-export-pr-btn");
+  if (exportBtn) exportBtn.disabled = !repo;
   const facts: string[] = [];
   if (repo?.symbol_count != null) facts.push(compact(repo.symbol_count) + " symbols");
   if (repo?.container_count != null) facts.push(compact(repo.container_count) + " files");
@@ -622,6 +628,12 @@ export async function poll(): Promise<void> {
       stopActivity();
       latestStatus = undefined;
       hooks.closeInspector?.();
+      if (token) {
+        setText("gate-message", "Access key rejected. Check your token and try again.");
+        setText("auth-message", "Access key rejected.");
+      } else {
+        setText("gate-message", "Enter an access key to continue.");
+      }
       setAuthLocked(true);
       render();
       return;
@@ -633,6 +645,8 @@ export async function poll(): Promise<void> {
     sample(status);
     selectAvailableRepo(status);
     updatePicker();
+    setText("gate-message", "");
+    setText("auth-message", "");
     setAuthLocked(false);
     const healthy = status.health === "healthy";
     setText("heartbeat", healthy ? "Server healthy" : "Server degraded");
