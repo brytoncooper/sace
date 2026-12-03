@@ -802,7 +802,7 @@ function initAdd(): void {
       await importFinished(repoId, setProgress);
       await poll();
       setRepo(repoId);
-      setTab("activity");
+      setTab("graph");
       if (dialog?.open) dialog.close();
     } catch (error) {
       setProgress("");
@@ -1140,8 +1140,38 @@ export function initModals(): void {
   initAdd();
   initResolve();
   initBranches();
+  initHeaderSync();
+  on("hdr-export-pr-btn", "click", () => dialogs.openBranches?.());
   on("repo-add-quick", "click", openAddDialog);
   on("sync-chip", "click", () => dialogs.openResolve?.());
   on("branches-open-btn", "click", () => dialogs.openBranches?.());
 }
 
+function initHeaderSync(): void {
+  const button = byId<HTMLButtonElement>("hdr-sync-git-btn");
+  if (!button) return;
+  const label = button.textContent;
+  button.addEventListener("click", async () => {
+    const repository = currentRepo();
+    if (!repository || button.disabled) return;
+    if (["conflict", "diverged"].includes(repository.git_sync?.state ?? "")) {
+      dialogs.openResolve?.();
+      return;
+    }
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    button.textContent = "Syncing…";
+    try {
+      await request(repoPath(repository.repo_id) + "/git/pull", "POST", {});
+      button.title = "Git sync complete";
+    } catch (error) {
+      button.title = errorMessage(error);
+    } finally {
+      await poll();
+      button.textContent = label;
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
+    if (currentRepo()?.repo_id === repository.repo_id) dialogs.openResolve?.();
+  });
+}

@@ -2,6 +2,7 @@ import { hooks, startCore } from "./core.js";
 import { closeInspector, initInspector } from "./inspector.js";
 import { onLiveCommit, renderGraph, renderHistoryFeed } from "./graph.js";
 import { initServer, renderServer } from "./server.js";
+import { initWorkbench, renderWorkbench } from "./workbench.js";
 import { initModals, openAddDialog } from "./modals.js";
 
 /** Dashboard entry point: wires the late-bound hooks between modules and boots each page section. */
@@ -12,7 +13,9 @@ export function main(): void {
   hooks.closeInspector = closeInspector;
   hooks.onLiveCommit = onLiveCommit;
   hooks.openAddDialog = openAddDialog;
+  hooks.renderWorkbench = renderWorkbench;
   initInspector();
+  initWorkbench();
   initServer();
   initModals();
   startCore();

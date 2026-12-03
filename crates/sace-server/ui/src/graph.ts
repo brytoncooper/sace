@@ -636,7 +636,9 @@ function mainAheadOfGit(
   return ahead;
 }
 
-function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
+function buildLayout(repo: RepoStatus, viewportWidth: number, query: string): Layout {
+  const matches = (branch: GraphBranch): boolean => !query || branch.name.toLowerCase().includes(query)
+    || [branch.commit_id, branch.sha, branch.oid, branch.target].some(id => id?.toLowerCase().startsWith(query));
   const { gitMode, sace, git } = historyCommits(repo);
   const history = gitMode ? git : sace;
   const commits = new Map(history.map(commit => [commit.commit_id, commit]));
@@ -653,8 +655,10 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   const gitCommits = new Map(git.map(commit => [commit.commit_id, commit]));
   const originHistory = ancestry(gitCommits, originSha ?? undefined, false);
   const zoneCommits = pinGit ? git.filter(commit => originHistory.has(commit.commit_id) && !commits.has(commit.commit_id)) : [];
-  const gitLane: Lane | null = pinGit ? {
-    branch: { name: "origin-main", git: true, ...(originSha ? { commit_id: originSha } : {}) },
+  const origin: GraphBranch = { name: tracking?.name || "origin-main", git: true,
+    ...(originSha || tracking?.commit_id ? { commit_id: originSha || tracking?.commit_id } : {}) };
+  const gitLane: Lane | null = pinGit && matches(origin) ? {
+    branch: origin,
     color: "var(--sace-accent-secondary)", merged: false, mergedInto: null, y: 0
   } : null;
   const now = serverNow();
@@ -670,6 +674,7 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   let visible = gitMode || graphMode === "all" ? others.slice() : others.filter(branch => active.includes(branch)
     || (showMerged && isMerged(branch)));
   if (!showMerged) visible = visible.filter(branch => !isMerged(branch));
+  if (query) visible = others.filter(matches);
   const newestVisible = new Map<string, number>();
   for (const branch of visible) {
     let id = branch.commit_id;
@@ -725,7 +730,7 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   // Second-parent chains nobody owns are merged-away branches: give them their own lane.
   const side: Lane[] = [];
   const newestFirst = history.slice().sort((left, right) => (right.timestamp_ms || 0) - (left.timestamp_ms || 0));
-  for (const commit of newestFirst) {
+  for (const commit of query ? [] : newestFirst) {
     const parents = commit.parents || [];
     if (parents.length < 2 || hidden.has(commit.commit_id)) continue;
     for (const parentId of parents.slice(1)) {
@@ -750,7 +755,7 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   }
 
   const trackingLanes = gitMode ? [] : named.slice(1).filter(lane => isGitTracking(lane.branch, repo));
-  const pinned = gitLane ? [gitLane, mainLane] : [mainLane];
+  const pinned = [gitLane, matches(main) ? mainLane : null].filter((lane): lane is Lane => lane !== null);
   const pinnedHeight = pinned.length * PINNED_H;
   const lanes = [...pinned, ...named.slice(1).filter(lane => !trackingLanes.includes(lane)), ...side, ...trackingLanes];
   lanes.forEach((lane, index) => {
@@ -760,8 +765,10 @@ function buildLayout(repo: RepoStatus, viewportWidth: number): Layout {
   });
 
   // Ensure parents appear to the left even if commit clocks disagree.
-  const shown = topoOrder(history).filter(commit => !hidden.has(commit.commit_id));
-  const zoneShown = topoOrder(zoneCommits);
+  const displayed = new Set(lanes);
+  const shown = topoOrder(history).filter(commit => !hidden.has(commit.commit_id)
+    && (!query || displayed.has(owners.get(commit.commit_id) || mainLane)));
+  const zoneShown = gitLane ? topoOrder(zoneCommits) : [];
   const lastGitX = START_X + Math.max(0, zoneShown.length - 1) * GIT_STEP_X;
   const bridgeX = zoneShown.length ? lastGitX + BRIDGE_GAP : 0;
   const startX = zoneShown.length ? bridgeX + BRIDGE_GAP + 12 : START_X;
@@ -1499,6 +1506,7 @@ function wireControls(body: HTMLElement): void {
     body.addEventListener(type, noteUserScrollIntent, { passive: true });
   }
   byId("graph-jump-latest")?.addEventListener("click", () => pinToLatest(true));
+  byId("graph-branch-filter")?.addEventListener("input", () => renderGraph(graphRepo));
   for (const name of ["active", "all"] as const) {
     byId("graph-mode-" + name)?.addEventListener("click", () => {
       if (graphMode === name) return;
@@ -1549,7 +1557,8 @@ export function renderGraph(repo: RepoStatus | undefined): void {
   graphRepo = repo;
   ensureHistory(repo);
   refreshHistoryUi();
-  const signature = JSON.stringify([repo.repo_id, repo.branches, repo.recent_commits, repo.merged_branches,
+  const query = byId<HTMLInputElement>("graph-branch-filter")?.value.trim().toLowerCase() ?? "";
+  const signature = JSON.stringify([query, repo.repo_id, repo.branches, repo.recent_commits, repo.merged_branches,
     repo.git_sync?.tracking_ref, repo.git_sync?.ahead, repo.git_sync?.last_synced_git_sha,
     repo.last_commit?.commit_id, body.clientWidth, graphMode, source,
     showMerged, historyVersion, Math.floor(Date.now() / 60000)]);
@@ -1558,7 +1567,7 @@ export function renderGraph(repo: RepoStatus | undefined): void {
     return;
   }
   currentSignature = signature;
-  const layout = buildLayout(repo, body.clientWidth);
+  const layout = buildLayout(repo, body.clientWidth, query);
   currentLayout = layout;
   const modes = [["active", "Active", layout.activeCount], ["all", "All", layout.allCount]] as const;
   for (const [name, label, total] of modes) {

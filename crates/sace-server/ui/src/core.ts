@@ -143,7 +143,9 @@ function adoptFragmentToken(): void {
 }
 
 function normalizeTab(tab: string | null | undefined): TabName | null {
+  if (tab === "graph" || tab === "merge") return tab;
   if (tab === "server" || tab === "infra") return "server";
+  if (tab === "policy" || tab === "auth") return "policy";
   if (tab === "activity" || tab === "observatory") return "activity";
   return null;
 }
@@ -159,7 +161,7 @@ const savedRepo = preference("localStorage", repoKey);
 let selectedRepo = params.get("repo") || savedRepo || "";
 
 let activeTab: TabName = normalizeTab(params.get("tab"))
-  || normalizeTab(preference("localStorage", tabKey)) || "activity";
+  || normalizeTab(preference("localStorage", tabKey)) || "graph";
 
 let telemetryWindow: TelemetryWindow = normalizeWindow(params.get("window"))
   || normalizeWindow(preference("localStorage", windowKey)) || "all";
@@ -229,7 +231,11 @@ function persistSelection(): void {
 }
 
 function updateTabs(): void {
-  for (const tab of ["activity", "server"] as const) {
+  setText("topbar-view-title", TAB_TITLES[activeTab]);
+  show("hdr-split-merge-btn", activeTab === "graph");
+  show("hdr-expand-graph-btn", activeTab === "merge");
+  show("hdr-sync-git-btn", activeTab === "activity" || activeTab === "graph");
+  for (const tab of Object.keys(TAB_TITLES) as TabName[]) {
     const button = byId("tab-" + tab);
     if (button) {
       button.setAttribute("aria-selected", String(tab === activeTab));
@@ -322,10 +328,12 @@ function setAuthLocked(locked: boolean): void {
   document.body.classList.toggle("auth-locked", locked);
   show("auth-gate", locked);
   show("details", !locked && !!latestStatus);
+  setText("token-button", token && !locked && latestStatus ? "Sign out" : "Login");
 }
 
 function setToken(value: string): void {
   token = value.trim();
+  signedOut = !token;
   save("sessionStorage", sessionKey, token);
   stopActivity();
   latestStatus = undefined;
@@ -335,7 +343,8 @@ function setToken(value: string): void {
   hooks.closeInspector?.();
   show("clear-token", !!token);
   show("auth", false);
-  setAuthLocked(false);
+  setAuthLocked(signedOut);
+  render();
   void poll();
 }
 
@@ -351,9 +360,10 @@ function submitToken(event: SubmitEvent, inputId: string): void {
 
 function renderContext(repo: RepoStatus | undefined): void {
   const branches = repo?.branches || [];
-  const head = branches.find(branch => branch.is_default) || branches[0];
+  const head = branches.find(branch => branch.is_default) || branches.find(branch => branch.name === "main") || branches[0];
+  const headLabel = head ? head.name + " @ " + shortId(head.commit_id || head.sha || head.oid || head.target) : "—";
   setText("ctx-repo", repo?.repo_id || "No repository");
-  setText("ctx-head", head ? head.name + " @ " + shortId(head.commit_id) : "—");
+  setText("ctx-head", headLabel);
   const facts: string[] = [];
   if (repo?.symbol_count != null) facts.push(compact(repo.symbol_count) + " symbols");
   if (repo?.container_count != null) facts.push(compact(repo.container_count) + " files");
@@ -472,8 +482,9 @@ function sample(status: StatusPayload): void {
 }
 
 function render(): void {
-  if (!latestStatus) return;
   const repo = currentRepo();
+  hooks.renderWorkbench?.(latestStatus, repo, activeTab);
+  if (!latestStatus) return;
   renderContext(repo);
   updateSyncChip();
   renderKpis(latestStatus, repo);
@@ -595,6 +606,10 @@ function connectActivity(): void {
 export async function poll(): Promise<void> {
   clearTimeout(pollTimer);
   pollController?.abort();
+  if (signedOut) {
+    pollController = undefined;
+    return;
+  }
   const controller = new AbortController();
   pollController = controller;
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -608,6 +623,7 @@ export async function poll(): Promise<void> {
       latestStatus = undefined;
       hooks.closeInspector?.();
       setAuthLocked(true);
+      render();
       return;
     }
     if (!response.ok) return;
@@ -670,8 +686,17 @@ export function startCore(): void {
   listen("auth", "submit", event => submitToken(event, "token"));
   listen("clear-token", "click", () => setToken(""));
   listen("token-button", "click", () => {
+    if (token && latestStatus) {
+      setToken("");
+      byId("gate-token")?.focus();
+      return;
+    }
     const auth = byId("auth");
-    if (!auth) return;
+    if (!auth) {
+      setAuthLocked(true);
+      byId("gate-token")?.focus();
+      return;
+    }
     auth.hidden = !auth.hidden;
     if (!auth.hidden) byId("token")?.focus();
   });
@@ -679,17 +704,19 @@ export function startCore(): void {
     show("auth", true);
     byId("token")?.focus();
   });
-  listen("tab-activity", "click", () => setTab("activity"));
-  listen("tab-server", "click", () => setTab("server"));
-  for (const tab of ["activity", "server"] as const) {
+  const tabs = Object.keys(TAB_TITLES) as TabName[];
+  tabs.forEach((tab, index) => {
+    listen("tab-" + tab, "click", () => setTab(tab));
     listen("tab-" + tab, "keydown", event => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const offset = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+      const next = event.key === "Home" ? tabs.at(0) : event.key === "End" ? tabs.at(-1)
+        : offset === undefined ? undefined : tabs[(index + offset + tabs.length) % tabs.length];
+      if (!next) return;
       event.preventDefault();
-      const next = tab === "activity" ? "server" : "activity";
       setTab(next);
       byId("tab-" + next)?.focus();
     });
-  }
+  });
   listen("sync-chip", "keydown", event => {
     const chip = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     if (chip?.dataset.resolvable !== "true") return;
@@ -706,9 +733,19 @@ export function startCore(): void {
   window.addEventListener("sace:refresh", () => void poll());
   document.addEventListener("keydown", closeTopDialog);
   show("clear-token", !!token);
+  setText("token-button", "Login");
   updateTabs();
   updateWindowButtons();
   setInterval(updateSyncChip, 1000);
   void poll();
 }
 
+const TAB_TITLES: Readonly<Record<TabName, string>> = {
+  graph: "Graph", merge: "Merge & Diff", activity: "Activity", policy: "Policy & Auth", server: "Server"
+};
+
+let signedOut = false;
+
+export function apiFetch(path: string, signal?: AbortSignal): Promise<Response> {
+  return fetch(path, { headers: authHeaders(), signal, cache: "no-store", redirect: "error" });
+}

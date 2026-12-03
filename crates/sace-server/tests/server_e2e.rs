@@ -4736,7 +4736,7 @@ async fn status_dashboard_is_embedded_and_reports_registered_repos() {
         );
         assert!(
             page.text()
-                .contains("<title>SACE — Activity &amp; Server</title>")
+                .contains("<title>SACE — Apollo Workbench</title>")
         );
         assert!(page.text().contains("/v1/status"));
         assert!(page.text().contains("/favicon.svg"));

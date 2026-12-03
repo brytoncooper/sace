@@ -1,7 +1,7 @@
 // Shared payload and UI types for the embedded SACE status dashboard.
 // Field names mirror the JSON served by `/v1/status`, `/v1/repos/{repo}/...` and the SSE event stream.
 
-export type TabName = "activity" | "server";
+export type TabName = "graph" | "merge" | "activity" | "policy" | "server";
 
 export type TelemetryWindow = "15m" | "1h" | "24h" | "7d" | "all";
 
@@ -119,6 +119,8 @@ export interface RepoStatus {
   db_bytes?: number | null;
   wal_bytes?: number | null;
   db_health?: string;
+  commit_count?: number;
+  policy?: RepoPolicySummary | null;
 }
 
 export interface ToolTelemetry {
@@ -191,6 +193,7 @@ export interface StatusPayload {
   uptime_seconds?: number;
   repos: RepoStatus[];
   recent_clients?: RecentClient[];
+  auth_summary?: AuthSummary | null;
   connected_machines?: ConnectedMachine[];
   telemetry?: TelemetrySummary;
   memory_budget?: MemoryBudget;
@@ -370,6 +373,9 @@ export interface DiffEntry extends DiffSource {
   path?: string;
   old_path?: string;
   status?: string;
+  container_path?: string;
+  conflict?: boolean;
+  conflicted?: boolean;
   category?: string;
   change_category?: string;
   ui_cat?: ChangeCategory;
@@ -483,6 +489,9 @@ export interface DiffPayload extends ImpactSummary {
   summary?: string;
   branch?: string;
   truncated?: boolean;
+  total_changes?: number;
+  conflict_count?: number;
+  conflicts?: DiffEntry[] | number;
   changes?: DiffEntry[];
   symbols?: DiffEntry[];
   files?: DiffFile[];
@@ -494,6 +503,7 @@ export interface DiffPayload extends ImpactSummary {
 }
 
 export interface DashboardHooks {
+  renderWorkbench?: (status: StatusPayload | undefined, repo: RepoStatus | undefined, tab: TabName) => void;
   renderGraph?: (repo: RepoStatus | undefined) => void;
   renderFeed?: (repo: RepoStatus | undefined) => void;
   renderServer?: (status: StatusPayload, cpu: number | null) => void;
@@ -514,3 +524,27 @@ declare global {
   }
 }
 
+export type RepoPolicyRule =
+  | { id: string; kind: "forbid_import"; from: string[]; to: string[] }
+  | { id: string; kind: "forbid_pattern"; paths: string[]; exclude: string[]; patterns: string[] };
+
+export interface RepoPolicySummary {
+  has_policy: boolean;
+  protected_paths: string[];
+  deny_delete_symbol_kinds: string[];
+  deny_test_weakening: boolean;
+  rules: RepoPolicyRule[];
+}
+
+export interface AuthSummary {
+  caller_agent_id: string;
+  caller_role: string;
+  active_tokens_count: number;
+  tokens: {
+    agent_id: string;
+    role: string;
+    repos: string[];
+    allowed_paths: string[];
+    denied_paths: string[];
+  }[];
+}
