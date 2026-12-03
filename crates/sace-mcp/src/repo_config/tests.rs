@@ -686,3 +686,73 @@ fn git_bridge_derives_tracking_ref_from_the_remote_and_branch() {
     let custom = RepoConfig::parse("[bridges.git]\ntracking_ref = \"my-cursor\"\n").unwrap();
     assert_eq!(custom.git.export_target().tracking_ref, "my-cursor");
 }
+
+#[test]
+fn git_bridge_forge_settings_parse_overlay_and_reach_the_export_target() {
+    use sace_git::forge::ForgeKind;
+    let c = RepoConfig::parse(
+        "[bridges.git]\nremote = \"upstream\"\nforge = \"gitlab\"\n\
+         forge_host = \"gitlab.corp.internal:8443\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.git.forge.as_deref(), Some("gitlab"));
+    let target = c.git.export_target();
+    assert_eq!(target.forge, Some(ForgeKind::Gitlab));
+    assert_eq!(
+        target.forge_host.as_deref(),
+        Some("gitlab.corp.internal:8443")
+    );
+    for kind in ForgeKind::ALL {
+        let text = format!("[bridges.git]\nforge = \"{kind}\"\n");
+        let parsed = RepoConfig::parse(&text).unwrap();
+        assert_eq!(parsed.git.export_target().forge, Some(kind), "{text}");
+    }
+
+    // Absent settings leave detection to the remote URL and stay out of the JSON defaults.
+    let plain = RepoConfig::parse("[bridges.git]\nremote = \"upstream\"\n").unwrap();
+    let target = plain.git.export_target();
+    assert_eq!((target.forge, target.forge_host), (None, None));
+    let json = serde_json::to_value(&plain.git).unwrap();
+    assert!(
+        json.get("forge").is_none() && json.get("forge_host").is_none(),
+        "{json}"
+    );
+
+    // local.toml overrides each forge field on its own.
+    let local = LocalConfig::parse("[bridges.git]\nforge = \"none\"\n").unwrap();
+    let git = c.git.overlaid(&local.git);
+    assert_eq!(git.forge.as_deref(), Some("none"));
+    assert_eq!(git.forge_host.as_deref(), Some("gitlab.corp.internal:8443"));
+    assert_eq!(git.remote.as_deref(), Some("upstream"));
+    assert_eq!(git.export_target().forge, Some(ForgeKind::None));
+}
+
+#[test]
+fn git_bridge_refuses_unknown_forges_and_hosts_that_are_not_plain() {
+    for forge in ["GitHub", "gitea", ""] {
+        assert_issue(
+            &format!("[bridges.git]\nforge = \"{forge}\"\n"),
+            "bridges.git.forge",
+            "azure-devops",
+        );
+    }
+    for host in [
+        "https://ghe.example",
+        "ghe.example/path",
+        "-x",
+        "ghe.example:0",
+        "a b",
+        "user:hunter2@ghe.example",
+    ] {
+        let text = format!("[bridges.git]\nforge_host = \"{host}\"\n");
+        assert_issue(&text, "bridges.git.forge_host", "plain host name");
+        let refused = format!("{:?}", RepoConfig::parse(&text).unwrap_err());
+        assert!(!refused.contains("hunter2"), "{refused}");
+        assert!(LocalConfig::parse(&text).is_err(), "{text}");
+    }
+    assert_issue(
+        "[bridges.git]\nforge_url = \"https://ghe.example\"\n",
+        "bridges.git.forge_url",
+        "forge, forge_host",
+    );
+}

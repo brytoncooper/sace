@@ -104,7 +104,15 @@ fn sync_one(
         .open_or_get(&entry.repo_id)
         .map_err(|error| ("open repo", error.to_string()))?;
     let layout = RepoLayout::at_ref(handle.store().as_ref(), "main", &entry.repo_id);
-    let target = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?.export_target();
+    let bridge = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?;
+    let mut target = bridge.export_target();
+    if bridge.remote.is_none() {
+        // #219: as for `sace up`, an unset `[bridges.git] remote` means `origin`, else the
+        // checkout's only remote. The tracking ref stays the default the import recorded its
+        // Git cursor on.
+        target.remote = crate::cli::git::upstream_remote(root, None)
+            .map_err(|error| ("fetch", error.to_string()))?;
+    }
     let tip = fetch(root, &target, registry.clock().as_ref(), cancel)
         .map_err(|error| ("fetch", error))?;
     let opts = sace_git::PullOptions {
@@ -305,6 +313,69 @@ mod tests {
         assert_eq!(fetch_timeout_ms(Some("1800000")), 1_800_000);
         assert_eq!(fetch_timeout_ms(Some("0")), 600_000);
         assert_eq!(fetch_timeout_ms(Some("soon")), 600_000);
+    }
+
+    /// #219: `[bridges.git] remote` is unset and the checkout's only remote is `upstream` (no
+    /// `origin`): the worker fetches `upstream` onto the tracking ref the import recorded.
+    #[tokio::test]
+    async fn worker_syncs_the_only_remote_when_the_bridge_remote_is_unset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = sace_mcp::SystemClock.now_ms();
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("sace-auto-sync-only-{}-{id}", std::process::id())),
+        );
+        let remote = scratch.0.join("remote");
+        fs::create_dir_all(&remote)?;
+        git(&remote, &["init", "-b", "main"])?;
+        fs::write(remote.join("README.md"), "# Initial\n")?;
+        git(&remote, &["add", "--all"])?;
+        let commit = |message| {
+            git(
+                &remote,
+                &[
+                    "-c",
+                    "user.name=SACE Test",
+                    "-c",
+                    "user.email=sace@example.invalid",
+                    "commit",
+                    "-m",
+                    message,
+                ],
+            )
+        };
+        commit("initial")?;
+        git(
+            &scratch.0,
+            &["clone", "--origin", "upstream", "remote", "local"],
+        )?;
+        let checkout = scratch.0.join("local");
+        let config = RegistryConfig::new(scratch.0.join("data"));
+        let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?);
+        let mut entry = registry.new_entry(
+            "only",
+            Some(checkout.clone()),
+            vec![
+                ("config".into(), vec!["builtin".into()]),
+                ("markdown".into(), vec!["builtin".into()]),
+            ],
+        )?;
+        entry.auto_sync_secs = Some(1);
+        registry.import_configured_repo(entry.clone(), &checkout, "test")?;
+        fs::write(remote.join("README.md"), "# Updated\n")?;
+        git(&remote, &["add", "--all"])?;
+        commit("update")?;
+        let expected = git(&remote, &["rev-parse", "HEAD"])?;
+        let state = AppState::new(
+            ServerConfig::default(),
+            Arc::new(TokenStore::new()),
+            registry,
+            Arc::new(ServerMetrics::new()),
+        );
+        let (_stop, watch) = watch::channel(false);
+        super::sync_and_record(&state, &entry, &watch);
+        let synced = super::status(&entry).ok_or("missing automatic sync status")?;
+        assert_eq!(synced["last"]["git_sha"], expected.as_str(), "{synced}");
+        Ok(())
     }
 
     /// The checkout's only remote is `upstream` and `sace.toml` says so (`[bridges.git]`), and it

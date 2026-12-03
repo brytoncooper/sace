@@ -9,9 +9,6 @@ publish = false
 
 [lib]
 doctest = false
-# No unit tests here (integration suites live in sace-sim/tests/it); skipping the empty
-# harness saves a link step. `cargo xtask ci` fails if a #[cfg(test)] module appears.
-test = false
 
 [dependencies]
 sace-model.workspace = true

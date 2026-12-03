@@ -14,7 +14,9 @@
 //          remote already moved;
 //       4. re-takes the writer lock only for a CAS-guarded store commit: the export receipt
 //          (only for an attempt whose push / ref update was acknowledged, #2 #23) and the
-//          tracking cursor (only ever advanced, never regressed, #3 #12).
+//          effective tracking cursor (only ever advanced, never regressed, #3 #12).
+//          The model treats an eligible prepared sync as published once its graph ref moves.
+//          If the stored cursor still lags, SACE repairs it from that exact commit.
 //   * Concurrently: agents commit to SACE `main`, `auto_sync` fetches and advances the
 //     tracking cursor, humans push foreign commits onto PR branches and merge into the
 //     remote target branch, and the user switches the local checkout between branches.
@@ -52,6 +54,7 @@ module git_export_safety_core {
   const BUG_DROP_LEASE: bool
   const BUG_STALE_SNAPSHOT_WRITEBACK: bool
   const BUG_ADVANCE_ANY_CHECKOUT: bool
+  const BUG_TORN_CURSOR: bool
 
   pure val NOBODY = ""
   pure val HUMAN = "human"
@@ -87,7 +90,7 @@ module git_export_safety_core {
     snapCommits: Set(), observed: NO_TIP, fetched: 0, reason: "",
   }
 
-  type Store = { commits: Set[int], receipts: Set[int], cursor: int }
+  type Store = { commits: Set[int], receipts: Set[int], cursor: int, trackingRef: int }
   type Remote = { tips: str -> Tip, localRefs: str -> int, sha: int }
   type Sync = { phase: str, fetched: int }
   type Worktree = { checkedOut: str, heads: str -> int }
@@ -111,7 +114,7 @@ module git_export_safety_core {
   var ghost: Ghost
 
   action init = all {
-    store' = { commits: Set(), receipts: Set(), cursor: 0 },
+    store' = { commits: Set(), receipts: Set(), cursor: 0, trackingRef: 0 },
     exps' = EXPORTERS.mapBy(_ => IDLE),
     remote' = { tips: BRANCHES.mapBy(_ => NO_TIP), localRefs: BRANCHES.mapBy(_ => 0), sha: 0 },
     lock' = NOBODY,
@@ -239,6 +242,7 @@ module git_export_safety_core {
         commits: if (BUG_STALE_SNAPSHOT_WRITEBACK) x.snapCommits else store.commits,
         receipts: if (ok) store.receipts.union(Set(x.attempt)) else store.receipts,
         cursor: newCursor,
+        trackingRef: newCursor,
       },
       ghost' = ghost.with("cursorPeak", maxInt(ghost.cursorPeak, newCursor)),
       exps' = exps.set(e, IDLE),
@@ -274,7 +278,8 @@ module git_export_safety_core {
     sync.phase == "fetched",
     val c = maxInt(store.cursor, sync.fetched)
     all {
-      store' = store.with("cursor", c),
+      store' = store.with("cursor", c)
+        .with("trackingRef", if (BUG_TORN_CURSOR) store.trackingRef else c),
       ghost' = ghost.with("cursorPeak", maxInt(ghost.cursorPeak, c)),
     },
     sync' = { phase: "idle", fetched: 0 },
@@ -377,11 +382,14 @@ module git_export_safety_core {
   val invNetworkOffLock: bool =
     EXPORTERS.forall(e =>
       Set("snapped", "ready", "landed", "failed").contains(exps.get(e).phase) implies lock != e)
+  // #12: a crash must never expose only one half of a Git sync publication.
+  val invTrackingCursorAtomic: bool = store.trackingRef == store.cursor
 
   val invAll: bool = all {
     invReceiptRequiresLandedExport,
     invOwnerIsolatedForcePush,
     invOffLockNoLostCommits,
+    invTrackingCursorAtomic,
     invWorktreeAdvanceScoped,
     invNetworkOffLock,
   }
@@ -453,6 +461,7 @@ module git_export_safety_real {
     BUG_DROP_LEASE = false,
     BUG_STALE_SNAPSHOT_WRITEBACK = false,
     BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = false,
   ).*
 }
 
@@ -470,6 +479,7 @@ module git_export_safety_bug_receipt_before_push {
     BUG_DROP_LEASE = false,
     BUG_STALE_SNAPSHOT_WRITEBACK = false,
     BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = false,
   ).*
 }
 
@@ -487,6 +497,7 @@ module git_export_safety_bug_shared_owner_marker {
     BUG_DROP_LEASE = false,
     BUG_STALE_SNAPSHOT_WRITEBACK = false,
     BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = false,
   ).*
 }
 
@@ -504,6 +515,7 @@ module git_export_safety_bug_drop_lease {
     BUG_DROP_LEASE = true,
     BUG_STALE_SNAPSHOT_WRITEBACK = false,
     BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = false,
   ).*
 }
 
@@ -521,6 +533,7 @@ module git_export_safety_bug_stale_snapshot_writeback {
     BUG_DROP_LEASE = false,
     BUG_STALE_SNAPSHOT_WRITEBACK = true,
     BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = false,
   ).*
 }
 
@@ -538,5 +551,24 @@ module git_export_safety_bug_advance_any_checkout {
     BUG_DROP_LEASE = false,
     BUG_STALE_SNAPSHOT_WRITEBACK = false,
     BUG_ADVANCE_ANY_CHECKOUT = true,
+    BUG_TORN_CURSOR = false,
+  ).*
+}
+
+module git_export_safety_bug_torn_cursor {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+    BUG_TORN_CURSOR = true,
   ).*
 }

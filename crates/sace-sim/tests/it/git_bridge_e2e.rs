@@ -1810,6 +1810,7 @@ fn master_target() -> sace_git::pr::GitTarget {
         remote: "upstream".into(),
         branch: "master".into(),
         tracking_ref: "origin-master".into(),
+        ..sace_git::pr::GitTarget::default()
     }
 }
 
@@ -2291,4 +2292,52 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
                 if symbol_id == &id
         )));
     }
+}
+
+#[test]
+fn sqlite_git_sync_recovers_only_the_intent_whose_commit_landed() {
+    let db = fresh_dir("git-cursor-crash").join("sace.db");
+    let tracking = "origin-main";
+    let base_sha = "a".repeat(40);
+    let landed_sha = "b".repeat(40);
+    let abandoned_sha = "c".repeat(40);
+    let (base, landed) = {
+        let mut store = SqliteStore::open(&db, 4).unwrap();
+        let base = store.ensure_root(Snapshot::default(), tracking).unwrap();
+        store
+            .record_git_ref_cursor(tracking, &base_sha, &base)
+            .unwrap();
+        let snapshot = store.get_commit(&base).unwrap().snapshot_id;
+        let mut prepare = |sha: &str| {
+            let commit = sace_model::Commit::new(
+                vec![base.clone()],
+                snapshot.clone(),
+                format!("git-sync:{sha}"),
+                1,
+                BTreeSet::new(),
+            );
+            let id = store.put_commit(commit).unwrap();
+            let intent = format!("\0sace.git-sync:{id}:{tracking}");
+            store.record_git_ref_cursor(&intent, sha, &id).unwrap();
+            id
+        };
+        let landed = prepare(&landed_sha);
+        prepare(&abandoned_sha);
+        store
+            .cas_ref(tracking, Some(&base), landed.clone())
+            .unwrap();
+        (base, landed)
+    };
+
+    let mut reopened = SqliteStore::open(&db, 4).unwrap();
+    assert_eq!(
+        reopened.get_git_ref_cursor(tracking).unwrap(),
+        Some((base_sha, base))
+    );
+    assert_eq!(
+        sace_git::recover_git_sync_cursor(&mut reopened, tracking).unwrap(),
+        Some((landed_sha.clone(), landed.clone()))
+    );
+    assert_eq!(reopened.resolve_git_sha(&landed_sha).unwrap(), Some(landed));
+    assert!(reopened.resolve_git_sha(&abandoned_sha).unwrap().is_none());
 }

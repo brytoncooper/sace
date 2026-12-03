@@ -2460,10 +2460,9 @@ impl McpServer {
                 // Explicit `from` > the Git cursor recorded for `target_ref` (#55).
                 let from = match req.params.get("from").and_then(Value::as_str) {
                     Some(f) if !f.is_empty() => Ok(Some(f.to_string())),
-                    _ => store
-                        .get_git_ref_cursor(target_ref)
-                        .map(|c| c.map(|(sha, _)| sha))
-                        .map_err(|e| e.to_string()),
+                    _ => sace_git::recover_git_sync_cursor(store, target_ref)
+                        .map(|cursor| cursor.map(|(sha, _)| sha))
+                        .map_err(|error| error.to_string()),
                 };
                 match from {
                     Err(e) => Err(e),

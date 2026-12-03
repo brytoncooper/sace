@@ -106,9 +106,74 @@ pub(crate) fn origin_url(root: &Path, remote: &str) -> super::Result<String> {
         .args(["config", "--get", &format!("remote.{remote}.url")])
         .output()?;
     if !output.status.success() {
-        return Err("the checkout has no configured Git remote".into());
+        return Err(format!("the checkout has no Git remote named `{remote}`").into());
     }
     Ok(String::from_utf8(output.stdout)?.trim_end().into())
+}
+
+/// `[bridges.git] remote` for a checkout `sace up` serves (#219): the checkout's `sace.toml`
+/// overlaid by the repo's `local.toml` in `data_dir`, as the daemon's automatic sync reads them.
+/// An invalid `sace.toml` is ignored (the daemon then serves the repo with auto-detection); an
+/// unreadable or invalid `local.toml` is an error, as it fails automatic sync.
+pub(super) fn configured_remote(
+    root: &Path,
+    data_dir: &Path,
+    repo: &str,
+) -> super::Result<Option<String>> {
+    let committed = match fs::read_to_string(root.join(sace_mcp::repo_config::CONFIG_PATH)) {
+        Ok(text) => sace_mcp::repo_config::RepoConfig::parse(&text)
+            .map(|config| config.git)
+            .unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sace_mcp::repo_config::GitBridge::default()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let local = crate::repo_layout::read_local_text(data_dir, repo)?
+        .map(|text| sace_mcp::repo_config::LocalConfig::parse(&text))
+        .transpose()
+        .map_err(|_| "the repo's local.toml is invalid: fix it before `sace up`")?;
+    Ok(match local {
+        Some(local) => committed.overlaid(&local.git).remote,
+        None => committed.remote,
+    })
+}
+
+/// The remote an unset `[bridges.git] remote` stands for (#219), and the one `sace up` saves
+/// credentials for: `configured` when set (it must already be a remote of the checkout, never a
+/// URL or path), else `origin`, else the checkout's only remote.
+pub(crate) fn upstream_remote(root: &Path, configured: Option<&str>) -> super::Result<String> {
+    if let Some(name) = configured {
+        if origin_url(root, name).is_err() {
+            return Err(format!(
+                "`[bridges.git] remote` names `{name}`, which this checkout does not configure \
+                 (see `git remote -v`)"
+            )
+            .into());
+        }
+        return Ok(name.into());
+    }
+    if origin_url(root, "origin").is_ok() {
+        return Ok("origin".into());
+    }
+    let output = Command::new("git")
+        .current_dir(root)
+        .arg("remote")
+        .output()?;
+    if !output.status.success() {
+        return Err("cannot list the checkout's Git remotes".into());
+    }
+    let names = String::from_utf8(output.stdout)?;
+    let mut names = names.lines().filter(|name| !name.is_empty());
+    match (names.next(), names.next()) {
+        (Some(only), None) => Ok(only.into()),
+        (None, _) => Err("the checkout has no configured Git remote".into()),
+        (Some(_), Some(_)) => Err(
+            "the checkout has several Git remotes and none is `origin`: name one with \
+             `[bridges.git] remote` in sace.toml or local.toml"
+                .into(),
+        ),
+    }
 }
 
 fn credentials(home: &Path) -> super::Result<BTreeMap<String, Credential>> {
@@ -282,7 +347,7 @@ impl sace_git::pr::PrExportHost for RepoGitHost<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{configure_auth, save_credential};
+    use super::{configure_auth, configured_remote, origin_url, save_credential, upstream_remote};
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
@@ -294,6 +359,125 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> super::super::Result<()> {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("git {args:?} failed").into())
+        }
+    }
+
+    #[test]
+    fn an_upstream_only_checkout_uses_its_configured_bridge_remote() -> super::super::Result<()> {
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("sace-bridge-remote-test-{}", std::process::id())),
+        );
+        let root = dir.0.join("work");
+        let data = dir.0.join("data");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&data)?;
+        git(&root, &["init", "--quiet"])?;
+        let url = "https://sace.example.invalid/team/upstream.git";
+        git(&root, &["remote", "add", "upstream", url])?;
+        fs::write(
+            root.join("sace.toml"),
+            "[bridges.git]\nremote = \"upstream\"\n",
+        )?;
+        // #219: there is no `origin`; `[bridges.git] remote` names the checkout's only remote.
+        assert!(origin_url(&root, "origin").is_err());
+        let configured = configured_remote(&root, &data, "work")?;
+        assert_eq!(configured.as_deref(), Some("upstream"));
+        // Automatic sync and saved credentials both use the configured remote.
+        let remote = upstream_remote(&root, configured.as_deref())?;
+        assert_eq!(remote, "upstream");
+        let credential_url = origin_url(&root, &remote)?;
+        assert_eq!(credential_url, url);
+        save_credential(
+            &dir.0,
+            &credential_url,
+            Some("fixture-token".into()),
+            false,
+            None,
+        )?;
+        let mut fetch = Command::new("git");
+        configure_auth(&dir.0, &credential_url, &mut fetch)?;
+        assert!(
+            fetch
+                .get_envs()
+                .any(|(key, value)| key == "SACE_GIT_PASSWORD"
+                    && value == Some(std::ffi::OsStr::new("fixture-token")))
+        );
+        // The repo's `local.toml` overrides the committed remote.
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "mirror",
+                "https://sace.example.invalid/team/mirror.git",
+            ],
+        )?;
+        fs::write(
+            data.join("work.local.toml"),
+            "[bridges.git]\nremote = \"mirror\"\n",
+        )?;
+        assert_eq!(
+            configured_remote(&root, &data, "work")?.as_deref(),
+            Some("mirror")
+        );
+        // A configured name the checkout does not have is refused, never fetched.
+        assert!(upstream_remote(&root, Some("missing")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn without_bridge_config_origin_else_the_only_remote_is_used() -> super::super::Result<()> {
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("sace-only-remote-test-{}", std::process::id())),
+        );
+        let root = dir.0.join("work");
+        fs::create_dir_all(&root)?;
+        git(&root, &["init", "--quiet"])?;
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://sace.example.invalid/a.git",
+            ],
+        )?;
+        assert_eq!(configured_remote(&root, &dir.0, "work")?, None);
+        assert_eq!(upstream_remote(&root, None)?, "upstream");
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "fork",
+                "https://sace.example.invalid/b.git",
+            ],
+        )?;
+        assert!(upstream_remote(&root, None).is_err());
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://sace.example.invalid/c.git",
+            ],
+        )?;
+        assert_eq!(upstream_remote(&root, None)?, "origin");
+        Ok(())
     }
 
     #[test]

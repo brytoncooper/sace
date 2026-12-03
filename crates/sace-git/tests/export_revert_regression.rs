@@ -1404,3 +1404,728 @@ fn windows_slice_materialization_accepts_long_paths() {
     .unwrap();
     assert_eq!(slices[0].files_written, [path]);
 }
+
+#[test]
+fn pr_export_requires_explicit_recovery_after_an_upstream_rewrite() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_git::{PullOptions, pull_from_git};
+    use sace_model::Commit;
+
+    let co = Checkout::new("rewritten-pr-base");
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(
+        &co.repo,
+        &["commit", "--allow-empty", "-qm", "old upstream"],
+    );
+    let old_base = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+    store.cas_ref("origin-main", None, root.clone()).unwrap();
+    store
+        .record_git_ref_cursor("origin-main", old_base.trim(), &root)
+        .unwrap();
+
+    git(&co.repo, &["reset", "--hard", "HEAD^"]);
+    git(
+        &co.repo,
+        &["commit", "--allow-empty", "-qm", "rewritten upstream"],
+    );
+    git(
+        &co.repo,
+        &["push", "-q", "--force", "origin", "HEAD:refs/heads/main"],
+    );
+    let rewritten = git(&co.repo, &["rev-parse", "HEAD"]);
+    let request = ExportPrRequest {
+        dry_run: true,
+        ..ExportPrRequest::default()
+    };
+    let target = GitTarget::default();
+    let error = export_pr(&mut store, &co.adapter, &co.repo, &request, &target)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pull_from_git"), "{error}");
+    assert!(error.contains(old_base.trim()), "{error}");
+    assert_eq!(store.get_ref("origin-main").unwrap(), root);
+    assert_eq!(
+        store.get_git_ref_cursor("origin-main").unwrap(),
+        Some((old_base.trim().to_owned(), root))
+    );
+
+    let opts = PullOptions {
+        from: Some(old_base.trim()),
+        ..PullOptions::default()
+    };
+    pull_from_git(&mut store, &co.adapter, &co.repo, &opts).unwrap();
+    let report = export_pr(&mut store, &co.adapter, &co.repo, &request, &target).unwrap();
+    assert_eq!(report.base_git_sha, rewritten.trim());
+}
+
+#[test]
+fn initial_pull_seeds_from_the_target_merge_base_on_a_feature_checkout() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::{PullOptions, pull_from_git};
+    use sace_model::Commit;
+
+    let co = Checkout::new("initial-pull-on-feature");
+    let branch_point = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(&co.repo, &["branch", "-M", "main"]);
+    git(
+        &co.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ],
+    );
+    write_files(&co.repo, &[("upstream.txt", "upstream only\n")]);
+    git(&co.repo, &["add", "upstream.txt"]);
+    git(&co.repo, &["commit", "-qm", "upstream"]);
+    let tip = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(
+        &co.repo,
+        &["update-ref", "refs/remotes/origin/main", tip.trim()],
+    );
+    git(&co.repo, &["switch", "-qc", "feature", branch_point.trim()]);
+    write_files(&co.repo, &[("feature.txt", "feature only\n")]);
+    git(&co.repo, &["add", "feature.txt"]);
+    git(&co.repo, &["commit", "-qm", "feature"]);
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let base = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, base.clone()).unwrap();
+    store.record_git_sha(branch_point.trim(), &base).unwrap();
+    let opts = PullOptions {
+        fetch: false,
+        ..PullOptions::default()
+    };
+    let report = pull_from_git(&mut store, &co.adapter, &co.repo, &opts).unwrap();
+    assert_eq!(report.sync.git_from, branch_point.trim());
+    assert_eq!(report.sync.git_to, tip.trim());
+    assert!(report.merged);
+    let head = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
+    let snapshot = store.get_snapshot(&head.snapshot_id).unwrap();
+    let paths: BTreeSet<&str> = snapshot
+        .containers
+        .values()
+        .map(|container| container.path_meta.as_str())
+        .collect();
+    assert!(paths.contains("upstream.txt"));
+    assert!(!paths.contains("feature.txt"));
+}
+
+#[test]
+fn pr_reexport_rejects_unowned_commits_beneath_owned_tips() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let mut checkout = Checkout::new("pr-ownership-range");
+    let remote = checkout.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &checkout.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(
+        &checkout.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let base = git(&checkout.repo, &["rev-parse", "HEAD"]);
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(checkout.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let selected = checkout.sace_commit(&tree(&[("a.txt", "exported change\n")], &[]));
+    let snapshot = store.put_snapshot(selected).unwrap();
+    let head = store
+        .put_commit(Commit::new(
+            vec![root],
+            snapshot,
+            "agent",
+            1,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+
+    let request = ExportPrRequest {
+        push: true,
+        ..ExportPrRequest::default()
+    };
+    let target = GitTarget::default();
+    let first = export_pr(
+        &mut store,
+        &checkout.adapter,
+        &checkout.repo,
+        &request,
+        &target,
+    )
+    .unwrap();
+    let slice = &first.slices[0];
+    let branch = format!("refs/heads/{}", slice.branch);
+    let message = git(&remote, &["show", "-s", "--format=%B", &slice.git_sha]);
+    let tree = git(
+        &remote,
+        &["rev-parse", &format!("{}^{{tree}}", slice.git_sha)],
+    );
+    let human = git(
+        &remote,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            base.trim(),
+            "-m",
+            "human edit",
+        ],
+    );
+    let mut rejections = Vec::new();
+    for merge in [false, true] {
+        let mut args = vec![
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            human.trim(),
+            "-m",
+            message.trim(),
+        ];
+        if merge {
+            args.splice(2..2, ["-p", slice.git_sha.as_str()]);
+        }
+        let tip = git(&remote, &args);
+        git(&remote, &["update-ref", &branch, tip.trim()]);
+        let result = export_pr(
+            &mut store,
+            &checkout.adapter,
+            &checkout.repo,
+            &request,
+            &target,
+        );
+        let current = git(&remote, &["rev-parse", &branch]);
+        rejections.push((result.err().map(|error| error.to_string()), current == tip));
+    }
+    for (error, retained) in rejections {
+        assert!(
+            error.is_some_and(|message| message.contains(human.trim())),
+            "expected the refusal to identify the human commit"
+        );
+        assert!(retained, "the existing remote tip must be retained");
+    }
+}
+
+#[test]
+fn stacked_pr_branch_names_survive_insertions_and_reordering() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let mut checkout = Checkout::new("stable-pr-slices");
+    let remote = checkout.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &checkout.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(
+        &checkout.repo,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let base = git(&checkout.repo, &["rev-parse", "HEAD"]);
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(checkout.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+
+    let first_edits = [("a.txt", "first slice\n"), ("c.txt", "second slice\n")];
+    let expanded_edits = [
+        first_edits[0],
+        first_edits[1],
+        ("d.txt", "inserted slice\n"),
+    ];
+    let add_commit =
+        |checkout: &mut Checkout, store: &mut MemoryStore, edits: &[(&str, &str)], parent: &str| {
+            let changed = checkout.sace_commit(&tree(edits, &[]));
+            let snapshot = store.put_snapshot(changed).unwrap();
+            let next = store
+                .put_commit(Commit::new(
+                    vec![parent.to_owned()],
+                    snapshot,
+                    "agent",
+                    1,
+                    BTreeSet::new(),
+                ))
+                .unwrap();
+            store.cas_ref("main", Some(parent), next.clone()).unwrap();
+            next
+        };
+    let initial_head = add_commit(&mut checkout, &mut store, &first_edits, &root);
+    let target = GitTarget::default();
+    let export = |checkout: &Checkout, store: &mut MemoryStore, paths: &[&str]| {
+        let request = ExportPrRequest {
+            groups: Some(paths.iter().map(|path| vec![(*path).to_owned()]).collect()),
+            push: true,
+            stack: true,
+            ..ExportPrRequest::default()
+        };
+        export_pr(store, &checkout.adapter, &checkout.repo, &request, &target)
+            .unwrap()
+            .slices
+    };
+
+    let first = export(&checkout, &mut store, &["a.txt", "c.txt"]);
+    add_commit(&mut checkout, &mut store, &expanded_edits, &initial_head);
+    let inserted = export(&checkout, &mut store, &["d.txt", "a.txt", "c.txt"]);
+    let reordered = export(&checkout, &mut store, &["c.txt", "d.txt", "a.txt"]);
+
+    assert_eq!(first.len(), 2);
+    assert_eq!(inserted.len(), 3);
+    assert_eq!(reordered.len(), 3);
+    assert_eq!(inserted[1].branch, first[0].branch);
+    assert_eq!(inserted[2].branch, first[1].branch);
+    assert_eq!(reordered[0].branch, inserted[2].branch);
+    assert_eq!(reordered[1].branch, inserted[0].branch);
+    assert_eq!(reordered[2].branch, inserted[1].branch);
+    assert_eq!(reordered[0].base_branch, target.branch);
+    for pair in reordered.windows(2) {
+        assert_eq!(pair[1].base_branch, pair[0].branch);
+    }
+    for slice in reordered {
+        assert_eq!(
+            git(&remote, &["rev-parse", &slice.branch]).trim(),
+            slice.git_sha
+        );
+    }
+}
+
+/// #219 finding 25: a Git path that is not UTF-8 is reported with its escaped bytes instead of
+/// being decoded lossily into U+FFFD and re-imported under a path that does not exist.
+#[test]
+fn changed_files_report_non_utf8_paths_instead_of_mangling_them() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let checkout = Checkout::new("non-utf8");
+    let plumbing = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&checkout.repo)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Built through the index, so filesystems that reject raw-byte names (APFS, NTFS) run it too.
+    let blob = plumbing(&["hash-object", "-w", "--stdin"], b"latin-1 name\n");
+    let mut entry = format!("100644 {}\t", blob.trim()).into_bytes();
+    entry.extend_from_slice(b"caf\xe9.txt\0");
+    plumbing(&["update-index", "-z", "--index-info"], &entry);
+    git(&checkout.repo, &["commit", "-qm", "latin-1 file name"]);
+
+    let message = sace_git::git_changed_files(&checkout.repo, "HEAD~1", Some("HEAD"))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("caf\\xe9.txt"), "{message}");
+    assert!(message.contains("not valid UTF-8"), "{message}");
+    assert!(!message.contains('\u{FFFD}'), "{message}");
+}
+
+/// #219 finding 25: the registered prefix keeps its whitespace when a detached commit is read
+/// from a temporary worktree (`--show-prefix` output was trimmed, dropping a leading space).
+#[test]
+fn sync_keeps_whitespace_in_the_registered_prefix() {
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let checkout = Checkout::new("space-prefix");
+    let registered = checkout.repo.join(" spaced");
+    for text in ["first\n", "second\n"] {
+        write_files(&registered, &[("a.txt", text)]);
+        git(&checkout.repo, &["add", "-A"]);
+        git(
+            &checkout.repo,
+            &["commit", "-qm", "update the spaced registration"],
+        );
+    }
+    let (mut store, _) = MemoryStore::init_with_root(WholeFileAdapter::build(&[]), "main");
+    // HEAD~1 is not checked out, so the sync reads it from a temporary worktree at the prefix.
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &checkout.adapter,
+        &registered,
+        "HEAD~2",
+        Some("HEAD~1"),
+        "main",
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.reimported_files, ["a.txt"]);
+    let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
+    let imported = store.get_snapshot(&commit.snapshot_id).unwrap();
+    assert_eq!(imported.symbols["sym_wf_a_txt"].body, "first\n");
+}
+
+/// #219 finding 18: the PR scratch clone borrows the source's objects through alternates
+/// instead of copying every pack, and an export that fails mid-way removes the scratch clone
+/// and leaves the source repository (refs, HEAD, index, worktree, objects, config) untouched.
+#[test]
+fn pr_scratch_clone_shares_objects_and_leaves_the_source_untouched_on_error() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::GitBridgeError;
+    use sace_git::pr::{ExportPrRequest, GitTarget, PrExportHost, export_pr_with_host};
+    use std::cell::RefCell;
+
+    struct ProbeHost {
+        store: MemoryStore,
+        probe: RefCell<Option<(PathBuf, bool, usize)>>,
+    }
+    impl PrExportHost for ProbeHost {
+        fn with_store<R>(&mut self, operation: impl FnOnce(&mut dyn ObjectStore) -> R) -> R {
+            operation(&mut self.store)
+        }
+        fn configure_git(&self, _url: &str, command: &mut Command) -> Result<(), GitBridgeError> {
+            fn files(dir: &Path) -> usize {
+                fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| !path.ends_with("info"))
+                        .map(|path| if path.is_dir() { files(&path) } else { 1 })
+                        .sum()
+                })
+            }
+            let args: Vec<_> = command.get_args().collect();
+            let work = args
+                .windows(2)
+                .find(|pair| pair[0] == "-C")
+                .map(|pair| PathBuf::from(pair[1]))
+                .unwrap();
+            let objects = work.join(".git/objects");
+            let shared = objects.join("info/alternates").is_file();
+            *self.probe.borrow_mut() = Some((work, shared, files(&objects)));
+            Err(GitBridgeError::Git("probe stops the export".into()))
+        }
+    }
+
+    let co = Checkout::new("shared-clone");
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(&co.repo, &["gc", "-q"]);
+    let state = |repo: &Path| {
+        [
+            git(repo, &["for-each-ref"]),
+            git(repo, &["rev-parse", "HEAD"]),
+            git(repo, &["status", "--porcelain", "--ignored"]),
+            git(repo, &["count-objects", "-v"]),
+            git(repo, &["worktree", "list", "--porcelain"]),
+            fs::read_to_string(repo.join(".git/config")).unwrap(),
+        ]
+    };
+    let before = state(&co.repo);
+
+    let (store, _) = MemoryStore::init_with_root(co.base.clone(), "main");
+    let mut host = ProbeHost {
+        store,
+        probe: RefCell::new(None),
+    };
+    let error = export_pr_with_host(
+        &mut host,
+        &co.adapter,
+        &co.repo,
+        &ExportPrRequest::default(),
+        &GitTarget::default(),
+        None,
+        |_, _| Ok(((), None)),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("probe stops the export"),
+        "{error}"
+    );
+
+    let (work, shared, copied) = host.probe.into_inner().unwrap();
+    assert!(shared, "the scratch clone must borrow the source objects");
+    assert_eq!(copied, 0, "the scratch clone must not copy object files");
+    assert!(!work.exists(), "the scratch clone must be removed on error");
+    assert_eq!(
+        state(&co.repo),
+        before,
+        "the source repository must be untouched"
+    );
+}
+
+/// #219 finding 11: a CRLF registration (`core.autocrlf=true`) imports CRLF working-tree bytes,
+/// so stacked slice branches must check out and stage with the same conversion. Before, the
+/// slice worktree pinned `core.autocrlf=false`, committing a new CRLF file as a CRLF blob.
+#[test]
+fn crlf_registration_slices_commit_normalized_blobs() {
+    use sace_engine::MemoryStore;
+
+    let checkout = Checkout::new("slice-crlf");
+    git(&checkout.repo, &["config", "core.autocrlf", "true"]);
+    for (rel, _) in base_files() {
+        fs::remove_file(checkout.repo.join(rel)).unwrap();
+    }
+    git(
+        &checkout.repo,
+        &["-c", "core.autocrlf=true", "checkout", "--", "."],
+    );
+    assert!(checkout.read("a.txt").contains("\r\n"), "CRLF checkout");
+    let base = checkout
+        .adapter
+        .import_repo(checkout.repo.to_str().unwrap())
+        .unwrap();
+    let edited = tree(
+        &[
+            ("a.txt", "alpha\nedited in sace\nend of a\n"),
+            ("n.txt", "brand\nnew\n"),
+        ],
+        &[],
+    );
+    let crlf: Vec<(String, String)> = edited
+        .iter()
+        .map(|(rel, text)| ((*rel).to_owned(), text.replace('\n', "\r\n")))
+        .collect();
+    let target = WholeFileAdapter::build(&crlf);
+    let plan = sace_engine::slice::plan_slices(&checkout.adapter, &base, &target, None).unwrap();
+
+    let slices = sace_git::materialize_slices_git(
+        &checkout.adapter,
+        &plan,
+        &base,
+        &checkout.repo,
+        "HEAD",
+        "crlf-slice",
+        "CRLF",
+    )
+    .unwrap();
+    let tip = slices.last().unwrap().location.clone();
+    let blob = |rel: &str| git(&checkout.repo, &["cat-file", "-p", &format!("{tip}:{rel}")]);
+    assert_eq!(blob("n.txt"), "brand\nnew\n");
+    assert_eq!(blob("a.txt"), "alpha\nedited in sace\nend of a\n");
+    assert_eq!(
+        git(&checkout.repo, &["diff", "--name-only", "HEAD", &tip]),
+        "a.txt\nn.txt\n"
+    );
+
+    // Syncing the slice back onto the snapshot it was cut from changes nothing.
+    let (mut store, _) = MemoryStore::init_with_root(target, "main");
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &checkout.adapter,
+        &checkout.repo,
+        "HEAD",
+        Some(&tip),
+        "main",
+        None,
+    )
+    .unwrap();
+    assert!(
+        report.symbols_written.is_empty(),
+        "{:?}",
+        report.symbols_written
+    );
+}
+
+/// #219 finding 11: `export_pr` from a CRLF registration commits LF blobs. Before, the PR
+/// scratch clone pinned `core.autocrlf=false` for checkout and `git add`, so a new CRLF file
+/// landed as a CRLF blob (and edited files lost their surgical splice).
+#[test]
+fn crlf_registration_pr_export_commits_normalized_blobs() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let co = Checkout::new("pr-crlf");
+    git(&co.repo, &["config", "core.autocrlf", "true"]);
+    for (rel, _) in base_files() {
+        fs::remove_file(co.repo.join(rel)).unwrap();
+    }
+    git(
+        &co.repo,
+        &["-c", "core.autocrlf=true", "checkout", "--", "."],
+    );
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+
+    let mut store = MemoryStore::default();
+    let imported = co.adapter.import_repo(co.repo.to_str().unwrap()).unwrap();
+    let snapshot = store.put_snapshot(imported).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let edited = tree(
+        &[
+            ("a.txt", "alpha\nedited in sace\nend of a\n"),
+            ("n.txt", "brand\nnew\n"),
+        ],
+        &[],
+    );
+    let crlf: Vec<(String, String)> = edited
+        .iter()
+        .map(|(rel, text)| ((*rel).to_owned(), text.replace('\n', "\r\n")))
+        .collect();
+    let id = store.put_snapshot(WholeFileAdapter::build(&crlf)).unwrap();
+    let head = store
+        .put_commit(Commit::new(vec![root], id, "agent", 1, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+
+    let export = export_pr(
+        &mut store,
+        &co.adapter,
+        &co.repo,
+        &ExportPrRequest::default(),
+        &GitTarget::default(),
+    )
+    .unwrap();
+    let [slice] = export.slices.as_slice() else {
+        panic!("one slice expected: {:?}", export.slices);
+    };
+    let blob = |rel: &str| {
+        git(
+            &co.repo,
+            &["cat-file", "-p", &format!("{}:{rel}", slice.git_sha)],
+        )
+    };
+    assert_eq!(blob("n.txt"), "brand\nnew\n");
+    assert_eq!(blob("a.txt"), "alpha\nedited in sace\nend of a\n");
+    assert_eq!(
+        git(
+            &co.repo,
+            &["diff", "--name-only", base.trim(), &slice.git_sha]
+        ),
+        "a.txt\nn.txt\n"
+    );
+}
+
+#[test]
+fn pull_recovers_a_committed_ref_with_an_unpublished_git_cursor() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::{PullOptions, pull_from_git, sync_from_git};
+    use sace_model::Commit;
+
+    let co = Checkout::new("torn-git-cursor");
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(
+        &co.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ],
+    );
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+    store.cas_ref("origin-main", None, root.clone()).unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    store
+        .record_git_ref_cursor("origin-main", base.trim(), &root)
+        .unwrap();
+
+    write_files(&co.repo, &[("transient.txt", "only in the first commit\n")]);
+    git(&co.repo, &["add", "transient.txt"]);
+    git(&co.repo, &["commit", "-qm", "first upstream commit"]);
+    let first = git(&co.repo, &["rev-parse", "HEAD"]);
+    // Stop after graph publication, before the caller writes the Git SHA mapping and cursor.
+    let interrupted = sync_from_git(
+        &mut store,
+        &co.adapter,
+        &co.repo,
+        base.trim(),
+        Some(first.trim()),
+        "origin-main",
+        None,
+    )
+    .unwrap()
+    .commit
+    .unwrap()
+    .commit_id;
+    assert_eq!(
+        store.get_git_ref_cursor("origin-main").unwrap(),
+        Some((base.trim().to_owned(), root))
+    );
+    assert_eq!(store.get_ref("origin-main").unwrap(), interrupted);
+    assert!(store.resolve_git_sha(first.trim()).unwrap().is_none());
+
+    git(&co.repo, &["rm", "transient.txt"]);
+    git(&co.repo, &["commit", "-qm", "second upstream commit"]);
+    let second = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(
+        &co.repo,
+        &["update-ref", "refs/remotes/origin/main", second.trim()],
+    );
+    let report = pull_from_git(
+        &mut store,
+        &co.adapter,
+        &co.repo,
+        &PullOptions {
+            fetch: false,
+            ..PullOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.sync.git_from, first.trim());
+    assert_eq!(
+        store.resolve_git_sha(first.trim()).unwrap(),
+        Some(interrupted)
+    );
+    let final_commit = store.get_ref("origin-main").unwrap();
+    assert_eq!(
+        store.get_git_ref_cursor("origin-main").unwrap(),
+        Some((second.trim().to_owned(), final_commit.clone()))
+    );
+    let snapshot = store.get_commit(&final_commit).unwrap().snapshot_id;
+    assert!(
+        !store
+            .container_paths_in_snapshot(&snapshot)
+            .unwrap()
+            .contains("transient.txt")
+    );
+}
