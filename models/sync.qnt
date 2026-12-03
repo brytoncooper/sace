@@ -401,6 +401,7 @@ module sync_bug_torn_export {
 // Unedited sources retain their original refs, so their resolution inputs stay stable here.
 module partial_link_core {
   const SKIP_CHILD_LINK: bool
+  const KEEP_DELETED_TARGETS: bool
 
   pure val sources = Set("py:a", "ts:a")
   pure val targets = Set("py:b", "ts:b")
@@ -433,11 +434,19 @@ module partial_link_core {
   action step = {
     nondet edited = sources.powerset().oneOf()
     nondet replacement = sources.powerset().oneOf()
+    nondet nextTree = targets.powerset().oneOf()
     val nextImports = imports.exclude(edited).union(replacement.intersect(edited))
-    // The parser sees the changed files only. With no child linking it cannot see any producer.
-    val linked = link(nextImports, if (SKIP_CHILD_LINK) Set() else targetTree)
+    val added = nextTree.exclude(targetTree)
+    val deleted = targetTree.exclude(nextTree)
+    val context = if (KEEP_DELETED_TARGETS) targetTree else targetTree.exclude(deleted)
+    val linked = link(nextImports, if (SKIP_CHILD_LINK) added else context.union(added))
     all {
-      targetTree' = targetTree,
+      // A source left out of the batch keeps its refs, so its imports must still resolve
+      // the same way. A producer change can affect any consumer included in the batch.
+      imports.exclude(edited).forall(src =>
+        targetTree.contains(nativeTarget.get(src)) == nextTree.contains(nativeTarget.get(src))
+      ),
+      targetTree' = nextTree,
       imports' = nextImports,
       refs' = sources.mapBy(src => if (edited.contains(src)) linked.get(src) else refs.get(src)),
       synced' = true,
@@ -448,9 +457,13 @@ module partial_link_core {
 }
 
 module partial_link_real {
-  import partial_link_core(SKIP_CHILD_LINK = false).*
+  import partial_link_core(SKIP_CHILD_LINK = false, KEEP_DELETED_TARGETS = false).*
 }
 
 module partial_link_bug_skip_child {
-  import partial_link_core(SKIP_CHILD_LINK = true).*
+  import partial_link_core(SKIP_CHILD_LINK = true, KEEP_DELETED_TARGETS = false).*
+}
+
+module partial_link_bug_stale_context {
+  import partial_link_core(SKIP_CHILD_LINK = false, KEEP_DELETED_TARGETS = true).*
 }

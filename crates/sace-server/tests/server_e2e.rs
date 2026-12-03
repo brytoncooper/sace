@@ -2889,6 +2889,7 @@ struct PartialLinkFixture {
     base_caller: &'static str,
     edited_caller: &'static str,
     target_path: &'static str,
+    moved_target_path: Option<&'static str>,
     target: &'static str,
 }
 
@@ -2898,6 +2899,7 @@ const PARTIAL_LINK_PY: PartialLinkFixture = PartialLinkFixture {
     base_caller: "from b import callee\n\ndef caller():\n    return callee()\n",
     edited_caller: "from b import callee\n\ndef caller():\n    return callee() + 1\n",
     target_path: "b.py",
+    moved_target_path: None,
     target: "def callee():\n    return 1\n",
 };
 
@@ -2907,10 +2909,41 @@ const PARTIAL_LINK_TS: PartialLinkFixture = PartialLinkFixture {
     base_caller: "import { callee } from './b';\nexport function caller() { return callee(); }\n",
     edited_caller: "import { callee } from './b';\nexport function caller() { return callee() + 1; }\n",
     target_path: "b.ts",
+    moved_target_path: None,
     target: "export function callee() { return 1; }\n",
 };
 
-fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
+fn commit_partial_link_fixture_edits(
+    repo: &Path,
+    fixtures: &[PartialLinkFixture],
+    target_tsconfig: Option<&str>,
+) -> BTreeSet<&'static str> {
+    let mut reimported = BTreeSet::new();
+    for fixture in fixtures {
+        reimported.insert(fixture.caller_path);
+        std::fs::write(repo.join(fixture.caller_path), fixture.edited_caller).unwrap();
+        if let Some(destination) = fixture.moved_target_path {
+            let destination_path = repo.join(destination);
+            std::fs::create_dir_all(destination_path.parent().unwrap()).unwrap();
+            run_git(repo, &["mv", fixture.target_path, destination]);
+            reimported.insert(destination);
+        }
+    }
+    if let Some(target) = target_tsconfig {
+        reimported.insert("tsconfig.json");
+        std::fs::write(repo.join("tsconfig.json"), target).unwrap();
+    }
+    run_git(
+        repo,
+        &["commit", "-qam", "edit callers and any moved targets"],
+    );
+    reimported
+}
+
+fn sync_edit_and_compare_with_full_import(
+    fixtures: &[PartialLinkFixture],
+    tsconfigs: Option<(&str, &str)>,
+) {
     use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
     use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter};
     use sace_model::{DependencyEdge, EdgeKind, Snapshot};
@@ -2931,6 +2964,9 @@ fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
         std::fs::write(repo.join(fixture.caller_path), fixture.base_caller).unwrap();
         std::fs::write(repo.join(fixture.target_path), fixture.target).unwrap();
     }
+    if let Some((base, _)) = tsconfigs {
+        std::fs::write(repo.join("tsconfig.json"), base).unwrap();
+    }
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-qm", "base"]);
 
@@ -2945,17 +2981,20 @@ fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
     let mut store = SqliteStore::open(dir.join("sace.db"), 8).unwrap();
     store.ensure_root(base, "main").unwrap();
 
-    for fixture in fixtures {
-        std::fs::write(repo.join(fixture.caller_path), fixture.edited_caller).unwrap();
+    let reimported =
+        commit_partial_link_fixture_edits(&repo, fixtures, tsconfigs.map(|(_, target)| target));
+    let target_commit = run_git(&repo, &["rev-parse", "HEAD"]);
+    let base_commit = run_git(&repo, &["rev-parse", "HEAD~1"]);
+    if tsconfigs.is_some() {
+        run_git(&repo, &["checkout", "--detach", &base_commit]);
     }
-    run_git(&repo, &["commit", "-qam", "edit callers only"]);
 
     let report = sace_git::sync_from_git(
         &mut store,
         &adapter,
         &repo,
-        "HEAD~1",
-        Some("HEAD"),
+        &base_commit,
+        Some(&target_commit),
         "main",
         None,
     )
@@ -2966,7 +3005,7 @@ fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
-        fixtures.iter().map(|fixture| fixture.caller_path).collect()
+        reimported
     );
     assert!(report.commit.is_some());
     let (_, synced) = store.head_snapshot("main").unwrap();
@@ -2997,6 +3036,9 @@ fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
         );
     }
 
+    if tsconfigs.is_some() {
+        run_git(&repo, &["checkout", "--detach", &target_commit]);
+    }
     let full = adapter.import_repo(repo.to_str().unwrap()).unwrap();
     assert_eq!(graph(&synced), graph(&full));
     for (id, container) in &full.containers {
@@ -3008,17 +3050,55 @@ fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
 
 #[test]
 fn git_sync_preserves_python_calls_to_an_unchanged_file() {
-    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY]);
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY], None);
 }
 
 #[test]
 fn git_sync_preserves_typescript_calls_to_an_unchanged_file() {
-    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_TS]);
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_TS], None);
 }
 
 #[test]
 fn git_sync_refs_match_full_import_in_a_python_and_typescript_repo() {
-    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY, PARTIAL_LINK_TS]);
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY, PARTIAL_LINK_TS], None);
+}
+
+#[test]
+fn git_sync_links_python_callers_to_a_producer_moved_into_a_package() {
+    sync_edit_and_compare_with_full_import(
+        &[PartialLinkFixture {
+            moved_target_path: Some("b/__init__.py"),
+            ..PARTIAL_LINK_PY
+        }],
+        None,
+    );
+}
+
+#[test]
+fn git_sync_links_typescript_callers_to_a_producer_moved_into_an_index() {
+    sync_edit_and_compare_with_full_import(
+        &[PartialLinkFixture {
+            moved_target_path: Some("b/index.ts"),
+            ..PARTIAL_LINK_TS
+        }],
+        None,
+    );
+}
+
+#[test]
+fn git_sync_uses_the_target_commits_tsconfig_for_import_aliases() {
+    sync_edit_and_compare_with_full_import(
+        &[PartialLinkFixture {
+            base_caller: "import { callee } from '@callee';\nexport function caller() { return callee(); }\n",
+            edited_caller: "import { callee } from '@callee';\nexport function caller() { return callee() + 1; }\n",
+            moved_target_path: Some("b/index.ts"),
+            ..PARTIAL_LINK_TS
+        }],
+        Some((
+            r#"{"compilerOptions":{"paths":{"@callee":["./b.ts"]}}}"#,
+            r#"{"compilerOptions":{"paths":{"@callee":["./b/index.ts"]}}}"#,
+        )),
+    );
 }
 
 /// A teammate's merged GitHub PR: in their own clone, rewrite `sym_NN` of `app.py` to return

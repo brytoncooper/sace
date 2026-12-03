@@ -257,7 +257,21 @@ impl LanguageAdapter for TsAdapter {
         context: &Snapshot,
         partial: &mut Snapshot,
     ) -> Result<(), String> {
-        resolve::link_partial(context, partial, self.repo_root(), &project::project)
+        self.link_partial_import_at(context, partial, None)
+    }
+
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        repo_root: Option<&Path>,
+    ) -> Result<(), String> {
+        resolve::link_partial(
+            context,
+            partial,
+            repo_root.or(self.repo_root()),
+            &project::project,
+        )
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

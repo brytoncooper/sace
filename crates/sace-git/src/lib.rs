@@ -1279,10 +1279,20 @@ pub fn sync_from_git_with_options(
         let mut partial = adapter
             .import_files(&import_root.to_string_lossy(), &reimport)
             .map_err(GitBridgeError::Adapter)?;
-        // Edges that leave the partial (e.g. a cross-language consumer whose producer was not
-        // re-imported) are resolved against the head being synced onto.
+        // Deletions and moves must be reflected in the resolver view before linking.
+        let mut context = std::borrow::Cow::Borrowed(&head_snap);
+        if !changes.deleted.is_empty() {
+            let deleted: BTreeSet<&str> = changes.deleted.iter().map(String::as_str).collect();
+            let context = context.to_mut();
+            context
+                .containers
+                .retain(|_, container| !deleted.contains(container.path_meta.as_str()));
+            context
+                .symbols
+                .retain(|_, symbol| context.containers.contains_key(&symbol.container_id));
+        }
         adapter
-            .link_partial_import(&head_snap, &mut partial)
+            .link_partial_import_at(&context, &mut partial, Some(&import_root))
             .map_err(GitBridgeError::Adapter)?;
         partial
     };

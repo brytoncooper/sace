@@ -264,6 +264,17 @@ pub trait LanguageAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Finish a partial import with the same checkout used by `import_files`.
+    /// Adapters that resolve from the snapshot alone can use `link_partial_import`.
+    fn link_partial_import_at(
+        &self,
+        context: &Snapshot,
+        partial: &mut Snapshot,
+        _repo_root: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        self.link_partial_import(context, partial)
+    }
+
     /// Incremental import (`git_bridge::sync_from_git`): parse ONLY `rel_paths` (relative to
     /// `repo_root`) and return a partial `Snapshot` holding just their containers + symbols, with
     /// ids identical to a full import of the same root. Adapters without incremental import keep
