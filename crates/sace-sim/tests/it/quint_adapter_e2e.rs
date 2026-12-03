@@ -383,7 +383,7 @@ fn quint_adapter_imports_every_model_with_zero_diagnostics_and_lossless_projecti
     }
     let gc_step = decl(&snap, "gc.qnt", "landCommit");
     assert_eq!(gc_step.kind, "action");
-    assert!(gc_step.body.contains("mainRef' = nextSnap"));
+    assert!(gc_step.body.contains("refs' = refs.set(r, nextSnap)"));
 
     // 0 diagnostics: every live symbol of every model validates.
     let all_ids: BTreeSet<SymbolId> = snap.live_symbols().map(|(id, _)| id.clone()).collect();

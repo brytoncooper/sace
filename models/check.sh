@@ -4,7 +4,7 @@
 # Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
-#        ./check.sh gc          Model 3: snapshot pinning & offline GC
+#        ./check.sh gc          Model 3: snapshot pinning, named refs, guarded delete_ref & offline GC
 #        ./check.sh warnings    Model 4: piggybacked stale warnings
 #        ./check.sh slice       Model 8: PR-ready git bridge (stacked slices + surgical export)
 #        ./check.sh extract     Model 9: refs/contract re-extraction on every staged write
@@ -98,11 +98,15 @@ obs() {
 
 check_gc() {
   local f=gc.qnt
-  echo "#### Model 3: snapshot pinning & GC ($f)"
-  tlc $f "real: no dangling refs or tx bases (exhaustive)"       real          "noDanglingRef noDanglingTxBase" ok
+  echo "#### Model 3: snapshot pinning, named refs, guarded delete_ref & GC ($f)"
+  tlc $f "real: ref/tx-base/target-ref/main safety + reclaim (exhaustive)" real "noDanglingRef noDanglingTxBase openTxTargetRefExists mainExists sweepReclaimsNonRoots deletedHeadReclaimable" ok
   tlc $f "bug: no tx pin              -> dangling tx base"     bugNoTxPin    "noDanglingTxBase"               violation
   tlc $f "bug: unpin before pin       -> dangling tx base"     bugUnpinFirst "noDanglingTxBase"               violation
+  tlc $f "bug: delete ref w/ open tx  -> tx targets missing ref" bugDeleteRefWithOpenTx "openTxTargetRefExists" violation
+  tlc $f "bug: delete ref w/ open tx  -> pins hide it from txBase" bugDeleteRefWithOpenTx "noDanglingTxBase"   ok
+  tlc $f "bug: delete main            -> main missing"         bugDeleteMain "mainExists"                     violation
   obs $f "reachable: GC reclaims unpinned old snapshots"       real          "obsReclaimed"
+  obs $f "reachable: GC reclaims a deleted branch's head"      real          "obsDeletedBranchReclaimed"
   echo
 }
 
@@ -199,7 +203,9 @@ check_delta() {
   tlc $f "bug: stale reverse edges    -> missed callers"                 delta_bug_stale_edges    "invHeadIndexCoherent" violation
   tlc $f "bug: GC drops delta parent  -> dangling delta chain"           delta_bug_gc_parent      "invDeltaGcSafe"       violation
   tlc $f "bug: wrong delta precedence -> parent overwrites child"        delta_bug_wrong_order    "invDeltaEqualsFull"   violation
+  tlc $f "bug: delete_ref eager purge -> dangling delta chain"           delta_bug_delete_ref_purge "invDeltaGcSafe"     violation
   obs $f "reachable: GC reclaims old snapshots after base compaction"    delta_real               "obsReclaimed"
+  obs $f "reachable: GC reclaims a deleted branch's head"                delta_real               "obsDeletedBranchReclaimed"
   echo
 }
 

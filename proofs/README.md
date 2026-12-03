@@ -20,7 +20,7 @@ Builds all 42 jobs across 20 `.lean` files in ~5 seconds.
 | `SACE/Adapter.lean` | `rename_preserves_body`, `move_preserves_body`, `LanguageAdapter` axiom boundary |
 | `SACE/Commit.lean` | `commit_preserves_fullValid`, `commit_preserves_coreValid`, `commit_no_lost_updates`, `commit_no_spurious_rejection` |
 | `SACE/Merge.lean` | `mergeN_set_invariant`, `mergeOneSym_ancestor_idempotent`, `mergeOneSym_dominance_unique`, `mergeN_sound`, `mergeN_no_silent_body_overwrite` |
-| `SACE/GC.lean` | `gc_noDanglingRef`, `gc_noDanglingTxBase` |
+| `SACE/GC.lean` | `gc_noDanglingRef`, `gc_noDanglingTxBase`, `gc_openTxTargetRefExists`, `gc_mainExists`, `deleteRef_preserves_inv`, `deletedHead_reclaimable`, `deletedHead_kept_if_live` + counter-witnesses (`unguardedDelete_breaks_openTxTargetRefExists`, `delete_main_breaks_mainExists`) |
 | `SACE/Memory.lean` | `ram_strictly_bounded`, `incremental_storage_bound`, `cache_eviction_preserves_durability`, `no_pin_leak_and_exact_gc` |
 | `SACE/Sync.lean` | `warm_overlay_exact_coherence`, `slice_validation_equiv`, `acquire_preserves_mutex`, `locked_overlay_no_torn_read`, `compiler_fail_closed`, `pinned_export_atomic_snapshot` |
 | `SACE/Delta.lean` | `delta_chain_equiv_full`, `head_index_coherent`, `reverse_edge_index_coherent`, `delta_gc_closure_preserves_chain`, `delta_commit_storage_o_k` |
