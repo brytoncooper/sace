@@ -496,7 +496,7 @@ fn export_then_squash_merge(fx: &mut Fixture, review: Option<&str>) -> String {
     assert_eq!(v1.last_commit, c1);
     assert!(
         fx.store
-            .lookup_export_provenance(&x, &sace_git::export_content_hash(&v1))
+            .lookup_export_provenance(&x, &v1.version_hash)
             .unwrap()
             .is_some(),
         "receipt for X@v1"

@@ -3307,10 +3307,35 @@ impl CommitEngine {
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx_id: TxId,
-        mut symbol: SymbolVersion,
+        symbol: SymbolVersion,
         contract_override: Option<Contract>,
         placement: &SymbolPlacement,
     ) -> Result<Vec<Diagnostic>, CommitError> {
+        self.stage_create_symbol_with_order(
+            store,
+            adapter,
+            tx_id,
+            symbol,
+            contract_override,
+            (placement, None),
+        )
+    }
+
+    /// Stage a positioned create with adapter-imported ranks for the same projection order.
+    /// The rank map includes the new symbol and any existing members whose ranks may change.
+    ///
+    /// # Errors
+    /// See [`Self::stage_create_symbol_placed`].
+    pub fn stage_create_symbol_with_order(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx_id: TxId,
+        mut symbol: SymbolVersion,
+        contract_override: Option<Contract>,
+        order: (&SymbolPlacement, Option<&BTreeMap<SymbolId, u64>>),
+    ) -> Result<Vec<Diagnostic>, CommitError> {
+        let (placement, canonical) = order;
         let (anchor, after) = match placement {
             SymbolPlacement::End => {
                 return self.stage_create_symbol(store, adapter, tx_id, symbol, contract_override);
@@ -3324,7 +3349,24 @@ impl CommitEngine {
             return Err(CommitError::ContainerNotFound(cid));
         }
         let members = Self::staged_live_members(store, tx, &cid)?;
-        let (rank, bumped) = placement_ranks(&members, &cid, anchor, after)?;
+        let (mut rank, mut bumped) = placement_ranks(&members, &cid, anchor, after)?;
+        if let Some(ranks) = canonical
+            && let Some(&canonical_rank) = ranks.get(&symbol.symbol_id)
+        {
+            rank = canonical_rank;
+            bumped = members
+                .into_values()
+                .filter_map(|mut member| {
+                    let &next = ranks.get(&member.symbol_id)?;
+                    if next == member.order_rank {
+                        return None;
+                    }
+                    member.order_rank = next;
+                    member.rehash();
+                    Some(member)
+                })
+                .collect();
+        }
         let extra = bumped
             .iter()
             .filter(|sv| !tx.writes.contains_key(&sv.symbol_id))
