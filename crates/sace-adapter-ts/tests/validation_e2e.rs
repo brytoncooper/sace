@@ -346,4 +346,466 @@ mod parity {
             .validate_scoped(&snapshot, &BTreeSet::from([checked]))
             .unwrap();
     }
+
+    /// #247: a Bun isolated install. The package's own `node_modules/react` is a relative
+    /// symlink into `frontend/node_modules/.bun` (JavaScript only, no `.d.ts`), the types come
+    /// from the hoisted `frontend/node_modules/@types/react`, and the package's tsconfig names
+    /// them in `compilerOptions.types` (resolved from the tsconfig's own directory).
+    #[cfg(unix)]
+    #[allow(clippy::unwrap_used)]
+    fn write_bun_isolated_react_workspace(root: &std::path::Path) -> &'static str {
+        let frontend = root.join("frontend");
+        let react = frontend.join("node_modules/.bun/react@19.2.5/node_modules/react");
+        let types = frontend.join("node_modules/@types/react");
+        let package = frontend.join("libs/pm/feature-workspaces");
+        for directory in [
+            &react,
+            &types,
+            &package.join("src"),
+            &package.join("node_modules"),
+        ] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for (path, text) in [
+            (
+                react.join("package.json"),
+                r#"{"name":"react","version":"19.2.5","main":"index.js","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}"#,
+            ),
+            (react.join("index.js"), "module.exports = {};\n"),
+            (react.join("jsx-runtime.js"), "module.exports = {};\n"),
+            (
+                types.join("package.json"),
+                r#"{"name":"@types/react","version":"19.2.7","types":"index.d.ts"}"#,
+            ),
+            (
+                types.join("index.d.ts"),
+                "export function useState<S>(initial: S): [S, (updater: (prev: S) => S) => void];\n",
+            ),
+            (
+                types.join("jsx-runtime.d.ts"),
+                concat!(
+                    "export namespace JSX {\n",
+                    "    interface Element {}\n",
+                    "    interface IntrinsicElements { [name: string]: Record<string, unknown> }\n",
+                    "}\n",
+                    "export function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\n",
+                    "export function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\n",
+                ),
+            ),
+            (
+                frontend.join("tsconfig.base.json"),
+                r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","skipLibCheck":true}}"#,
+            ),
+            (
+                package.join("tsconfig.json"),
+                r#"{"extends":"../../../tsconfig.base.json","compilerOptions":{"strict":true,"noImplicitAny":true,"jsx":"react-jsx","types":["react"]},"include":["src"]}"#,
+            ),
+            (
+                package.join("src/AutomationEditor.tsx"),
+                concat!(
+                    "import { useState } from 'react';\n",
+                    "export function AutomationEditor() {\n",
+                    "    const [form, setForm] = useState(0);\n",
+                    "    const bump = () => setForm((previous) => previous + 1);\n",
+                    "    return <button onClick={bump}>{form}</button>;\n",
+                    "}\n",
+                ),
+            ),
+        ] {
+            fs::write(path, text).unwrap();
+        }
+        std::os::unix::fs::symlink(
+            "../../../../node_modules/.bun/react@19.2.5/node_modules/react",
+            package.join("node_modules/react"),
+        )
+        .unwrap();
+        "frontend/libs/pm/feature-workspaces/src/AutomationEditor.tsx"
+    }
+
+    /// #247: an edit beside a React-typed callback validates cleanly (no false TS7006 or
+    /// TS2688), and a real type error in the same callback is still reported.
+    #[cfg(unix)]
+    #[test]
+    fn bun_isolated_install_resolves_hoisted_react_types() {
+        if available_checker().is_none() {
+            eprintln!("skipping Bun isolated-install parity: neither tsgo nor tsc is installed");
+            return;
+        }
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-bun-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&fixture.0);
+        let editor = write_bun_isolated_react_workspace(&fixture.0);
+        let adapter = RouterAdapter::new()
+            .with(
+                "typescript",
+                Box::new(TsAdapter::with_repo_root(fixture.0.clone())),
+            )
+            .with("config", Box::new(ConfigAdapter::new()));
+        let paths = [
+            editor,
+            "frontend/libs/pm/feature-workspaces/tsconfig.json",
+            "frontend/tsconfig.base.json",
+        ]
+        .map(str::to_owned);
+        let mut snapshot = adapter
+            .import_files(&fixture.0.to_string_lossy(), &paths)
+            .unwrap();
+        let checked = checked_symbol(&snapshot, "AutomationEditor");
+        let body = snapshot.symbols[&checked].body.clone();
+        snapshot.symbols.get_mut(&checked).unwrap().body =
+            body.replace("previous + 1);", "previous + 1); // bench");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap();
+
+        snapshot.symbols.get_mut(&checked).unwrap().body =
+            body.replace("previous + 1);", "`${previous}`);");
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic.line == 3
+                    && diagnostic.message.contains("TS2322")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("TS7006")
+                    || diagnostic.message.contains("TS2688")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// A `tsgo` on `PATH`: the warm in-place `tsgo --lsp` check applies (#247). Behaviour the
+    /// scratch fallback cannot reproduce (an untracked ambient `.d.ts` reached only through the
+    /// project's `include`) is asserted only then.
+    fn in_place_checker() -> bool {
+        std::env::var_os("SACE_TS_LSP").is_none_or(|value| value != "0")
+            && Command::new("tsgo")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+    }
+
+    /// A fixture checkout of `files`, imported (only `tracked`) through a TypeScript + config
+    /// router whose TypeScript adapter is rooted at the checkout.
+    #[allow(clippy::unwrap_used)]
+    fn workspace(
+        label: &str,
+        files: &[(&str, &str)],
+        tracked: &[&str],
+    ) -> (Fixture, RouterAdapter, Snapshot) {
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-{label}-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&fixture.0);
+        for (path, text) in files {
+            let path = fixture.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let adapter = RouterAdapter::new()
+            .with(
+                "typescript",
+                Box::new(TsAdapter::with_repo_root(fixture.0.clone())),
+            )
+            .with("config", Box::new(ConfigAdapter::new()));
+        let tracked: Vec<String> = tracked.iter().map(|path| (*path).to_owned()).collect();
+        let snapshot = adapter
+            .import_files(&fixture.0.to_string_lossy(), &tracked)
+            .unwrap();
+        (fixture, adapter, snapshot)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn edit(snapshot: &mut Snapshot, symbol: &SymbolId, old: &str, new: &str) {
+        let body = &mut snapshot.symbols.get_mut(symbol).unwrap().body;
+        assert!(body.contains(old), "{body}");
+        *body = body.replace(old, new);
+    }
+
+    const STRICT: &str = r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","noEmit":true},"include":["src"]}"#;
+
+    /// #247 / #137: an ambient declaration file and a JSON module that SACE does not track are
+    /// reached only through the project's own `include` and `resolveJsonModule`, exactly as the
+    /// project's `tsc -p` sees them (the scratch reconstruction's `include: []` missed both).
+    #[test]
+    fn ambient_declarations_and_json_resolve_through_the_project_include() {
+        if !in_place_checker() {
+            eprintln!("skipping in-place ambient include: tsgo is not installed");
+            return;
+        }
+        let (_fixture, adapter, mut snapshot) = workspace(
+            "ambient",
+            &[
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","resolveJsonModule":true,"noEmit":true},"include":["src","types"]}"#,
+                ),
+                (
+                    "types/env.d.ts",
+                    "declare const APP_NAME: string;\ndeclare module 'virtual:config' {\n    export const port: number;\n}\n",
+                ),
+                ("src/data.json", "{\"retries\": 3}\n"),
+                (
+                    "src/main.ts",
+                    concat!(
+                        "import data from './data.json';\n",
+                        "import { port } from 'virtual:config';\n",
+                        "export function describe(extra: number): string {\n",
+                        "    const total = data.retries + port + extra;\n",
+                        "    return `${APP_NAME}:${total}`;\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+            &["src/main.ts", "tsconfig.json"],
+        );
+        let checked = checked_symbol(&snapshot, "describe");
+        edit(&mut snapshot, &checked, "+ extra;", "+ extra; // staged");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap();
+        edit(
+            &mut snapshot,
+            &checked,
+            "const total = data.retries",
+            "const total: string = data.retries",
+        );
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic.line == 2
+                    && diagnostic.message.contains("TS2322")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// #137: `extends` names a shared config package inside `node_modules`; its `strict` /
+    /// `noImplicitAny` apply to the staged code.
+    #[test]
+    fn extends_from_a_config_package_applies_its_options() {
+        if available_checker().is_none() {
+            eprintln!("skipping package extends: neither tsgo nor tsc is installed");
+            return;
+        }
+        let (_fixture, adapter, mut snapshot) = workspace(
+            "extends",
+            &[
+                (
+                    "node_modules/@org/tsconfig/package.json",
+                    r#"{"name":"@org/tsconfig","version":"1.0.0"}"#,
+                ),
+                (
+                    "node_modules/@org/tsconfig/base.json",
+                    r#"{"compilerOptions":{"strict":true,"noImplicitAny":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","types":[]}}"#,
+                ),
+                (
+                    "tsconfig.json",
+                    r#"{"extends":"@org/tsconfig/base.json","include":["src"]}"#,
+                ),
+                (
+                    "src/math.ts",
+                    "export function twice(value: number) {\n    return value * 2;\n}\n",
+                ),
+            ],
+            &["src/math.ts", "tsconfig.json"],
+        );
+        let checked = checked_symbol(&snapshot, "twice");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap();
+        edit(&mut snapshot, &checked, "value: number", "value");
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic.line == 1
+                    && diagnostic.message.contains("TS7006")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// The snapshot wins over a divergent checkout: a stale tracked file on disk is overridden
+    /// by its snapshot bytes, and a file deleted in the snapshot but still on disk is gone.
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn snapshot_bytes_win_over_a_divergent_checkout() {
+        if available_checker().is_none() {
+            eprintln!("skipping divergent checkout: neither tsgo nor tsc is installed");
+            return;
+        }
+        let (fixture, adapter, mut snapshot) = workspace(
+            "divergent",
+            &[
+                ("tsconfig.json", STRICT),
+                ("src/dep.ts", "export const value: number = 1;\n"),
+                (
+                    "src/legacy.ts",
+                    "function legacyHelper(): number {\n    return 1;\n}\n",
+                ),
+                (
+                    "src/main.ts",
+                    concat!(
+                        "import { value } from './dep';\n",
+                        "export function read(): number {\n",
+                        "    return value;\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+            &[
+                "src/main.ts",
+                "src/dep.ts",
+                "src/legacy.ts",
+                "tsconfig.json",
+            ],
+        );
+        fs::write(
+            fixture.0.join("src/dep.ts"),
+            "export const value: string = 'stale';\n",
+        )
+        .unwrap();
+        let checked = checked_symbol(&snapshot, "read");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap();
+
+        edit(
+            &mut snapshot,
+            &checked,
+            "return value;",
+            "return value + legacyHelper();",
+        );
+        if in_place_checker() {
+            // The global script is part of the real project (its `include`).
+            adapter
+                .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+                .unwrap();
+        }
+        let legacy = snapshot
+            .containers
+            .values()
+            .find(|container| container.path_meta == "src/legacy.ts")
+            .unwrap()
+            .container_id
+            .clone();
+        for symbol in snapshot.symbols.values_mut() {
+            if symbol.container_id == legacy {
+                symbol.alive = false;
+            }
+        }
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic.line == 2
+                    && diagnostic.message.contains("TS2304")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// The warm checker keeps nothing between calls: a broken staged body fails, and the next
+    /// call on the same adapter validates the clean snapshot with no diagnostics.
+    #[test]
+    fn consecutive_validations_do_not_leak_staged_buffers() {
+        if available_checker().is_none() {
+            eprintln!("skipping warm isolation: neither tsgo nor tsc is installed");
+            return;
+        }
+        let (_fixture, adapter, clean) = workspace(
+            "warm",
+            &[
+                ("tsconfig.json", STRICT),
+                (
+                    "src/shape.ts",
+                    "export function area(side: number): number {\n    return side * side;\n}\n",
+                ),
+                (
+                    "src/use.ts",
+                    "import { area } from './shape';\nexport function total(): number {\n    return area(2);\n}\n",
+                ),
+            ],
+            &["src/shape.ts", "src/use.ts", "tsconfig.json"],
+        );
+        let area = checked_symbol(&clean, "area");
+        let total = checked_symbol(&clean, "total");
+        let mut broken = clean.clone();
+        edit(
+            &mut broken,
+            &area,
+            "side: number): number",
+            "side: number): string",
+        );
+        let diagnostics = adapter
+            .validate_scoped(&broken, &BTreeSet::from([area.clone(), total.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == total
+                    && diagnostic.message.contains("TS2322")),
+            "{diagnostics:?}"
+        );
+        for _ in 0..2 {
+            adapter
+                .validate_scoped(&clean, &BTreeSet::from([area.clone(), total.clone()]))
+                .unwrap();
+        }
+    }
+
+    /// #247: a root module-resolution failure on an unchecked `__import_N` binding is surfaced
+    /// on the checked symbol that uses it, instead of being dropped (it used to show only as
+    /// downstream implicit-`any` errors, or not at all).
+    #[test]
+    fn a_missing_module_on_an_unchecked_import_is_reported() {
+        if available_checker().is_none() {
+            eprintln!("skipping hidden import error: neither tsgo nor tsc is installed");
+            return;
+        }
+        let (_fixture, adapter, snapshot) = workspace(
+            "missing-import",
+            &[
+                ("tsconfig.json", STRICT),
+                (
+                    "src/main.ts",
+                    concat!(
+                        "import { helper } from './missing-module';\n",
+                        "export function run(value: number) {\n",
+                        "    return helper(value);\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+            &["src/main.ts", "tsconfig.json"],
+        );
+        let checked = checked_symbol(&snapshot, "run");
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic
+                        .message
+                        .starts_with("validation environment: TS2307:")),
+            "{diagnostics:?}"
+        );
+    }
 }
