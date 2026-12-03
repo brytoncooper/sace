@@ -466,4 +466,234 @@ theorem dangling_with_clean_parent_is_rejected {parents : CommitId → Prop}
 
 end DanglingRefs
 
+section DagHardening
+
+/-!
+## DAG hardening (issue #26)
+
+Mirrors `crates/sace-engine/src/dag.rs` / `merge.rs` and `models/merge.qnt` (`seqMonotonic`,
+`boundedAncestryExact`, `dagHardeningRules`), for ANY commit DAG:
+
+  6. `bounded_ancestry_exact`: when every writer stamps `seq` strictly above each parent
+     (`check_commit_seq`, preserved by `monotonic_extend`), the ancestry walk that never expands
+     a commit below `seq a` is exact, so merge-base / LCA walks are bounded by `seq` instead of
+     scanning full history (`below_floor_not_ancestor`).
+  7. `targetFirst_head` / `mergeN_targetFirst`: `parents[0]` of a merge commit is the target HEAD,
+     and the merged snapshot is unchanged by that ordering (commutativity is preserved).
+  8. `allBasesAgree_sound` / `allBasesAgree_complete` / `allBasesAgree_perm` /
+     `allBasesAgree_disagree`: a criss-cross container merge succeeds only when EVERY merge base
+     yields the same result, independently of base order; disagreeing bases never pick a winner.
+  9. `fp_chain_trans` / `fp_chain_ancestor`: a first-parent fast-forward keeps every former
+     target HEAD on the target's first-parent history, which is a sub-history of its ancestry.
+ 10. `own_revert_not_undone_merge`: `PreviouslyUndoneMerge` never fires for the target's own
+     (first-parent) change, and `undone_merge_is_dominated` shows why the check is needed: the
+     undoing commit causally dominates the branch change, so plain causal merge keeps the undo.
+-/
+
+/-- Reflexive-transitive closure of the parent relation: `Reach parent b a` iff `a ∈ ancestors(b)`. -/
+inductive Reach (parent : CommitId → CommitId → Prop) : CommitId → CommitId → Prop
+  | refl (c : CommitId) : Reach parent c c
+  | step {c p a : CommitId} : parent c p → Reach parent p a → Reach parent c a
+
+/-- The pruned walk: only commits whose `seq` is at least `floor` are ever expanded. -/
+inductive ReachAbove (parent : CommitId → CommitId → Prop) (seq : CommitId → Nat) (floor : Nat) :
+    CommitId → CommitId → Prop
+  | refl (c : CommitId) : ReachAbove parent seq floor c c
+  | step {c p a : CommitId} :
+      parent c p → floor ≤ seq p → ReachAbove parent seq floor p a → ReachAbove parent seq floor c a
+
+/-- Commit generation: `seq` strictly increases along every parent edge. -/
+def SeqMonotonic (parent : CommitId → CommitId → Prop) (seq : CommitId → Nat) : Prop :=
+  ∀ c p, parent c p → seq p < seq c
+
+theorem reach_seq_le {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) {b a : CommitId} (h : Reach parent b a) : seq a ≤ seq b := by
+  induction h with
+  | refl c => exact Nat.le_refl _
+  | step hp _ ih => exact Nat.le_trans ih (Nat.le_of_lt (hMono _ _ hp))
+
+theorem reach_seq_lt {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) {b a : CommitId} (h : Reach parent b a) (hNe : a ≠ b) :
+    seq a < seq b := by
+  cases h with
+  | refl c => exact absurd rfl hNe
+  | step hp hr => exact Nat.lt_of_le_of_lt (reach_seq_le hMono hr) (hMono _ _ hp)
+
+/-- A commit strictly below the floor can never reach `a`: the walk may stop there. -/
+theorem below_floor_not_ancestor {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) {c a : CommitId} (hBelow : seq c < seq a) :
+    ¬ Reach parent c a :=
+  fun h => Nat.lt_irrefl _ (Nat.lt_of_le_of_lt (reach_seq_le hMono h) hBelow)
+
+theorem reachAbove_sound {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat} {floor : Nat}
+    {b a : CommitId} (h : ReachAbove parent seq floor b a) : Reach parent b a := by
+  induction h with
+  | refl c => exact Reach.refl c
+  | step hp _ _ ih => exact Reach.step hp ih
+
+theorem reachAbove_complete {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) {b a : CommitId} (h : Reach parent b a) :
+    ReachAbove parent seq (seq a) b a := by
+  induction h with
+  | refl c => exact ReachAbove.refl c
+  | step hp hr ih => exact ReachAbove.step hp (reach_seq_le hMono hr) ih
+
+/-- **Theorem 6 (`bounded_ancestry_exact`)**: with monotonic `seq`, the `seq`-pruned walk decides
+    ancestry exactly, on any DAG and any history length. -/
+theorem bounded_ancestry_exact {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) (b a : CommitId) :
+    Reach parent b a ↔ ReachAbove parent seq (seq a) b a :=
+  ⟨reachAbove_complete hMono, reachAbove_sound⟩
+
+/-- Writing a new commit `n` whose parents `ps` all have a smaller `seq` (`check_commit_seq`)
+    preserves monotonicity of the whole DAG. -/
+theorem monotonic_extend {parent : CommitId → CommitId → Prop} {seq : CommitId → Nat}
+    (hMono : SeqMonotonic parent seq) (n : CommitId) (ps : CommitId → Prop)
+    (hNew : ∀ p, ps p → seq p < seq n) :
+    SeqMonotonic (fun c p => parent c p ∨ (c = n ∧ ps p)) seq := by
+  intro c p h
+  rcases h with h | ⟨rfl, hp⟩
+  · exact hMono c p h
+  · exact hNew p hp
+
+/-- Merge-commit parents (`target_first_parents`): the target HEAD, then every other branch. -/
+def targetFirst (target : CommitId) (branches : List CommitId) : List CommitId :=
+  target :: branches.filter (fun c => decide (c ≠ target))
+
+theorem targetFirst_head (target : CommitId) (branches : List CommitId) :
+    (targetFirst target branches).head? = some target := rfl
+
+theorem targetFirst_mem (target c : CommitId) (branches : List CommitId) :
+    c ∈ targetFirst target branches ↔ c ∈ target :: branches := by
+  unfold targetFirst
+  simp only [List.mem_cons, List.mem_filter, decide_eq_true_eq]
+  constructor
+  · rintro (h | ⟨h, _⟩)
+    · exact Or.inl h
+    · exact Or.inr h
+  · rintro (h | h)
+    · exact Or.inl h
+    · by_cases e : c = target
+      · exact Or.inl e
+      · exact Or.inr ⟨h, e⟩
+
+/-- **Theorem 7 (`mergeN_targetFirst`)**: ordering the target HEAD first never changes the merge. -/
+theorem mergeN_targetFirst {SymId ContainerId Namespace Name Contract Body : Type}
+    (A : LanguageAdapter SymId ContainerId Namespace Name Contract Body)
+    (dag : CommitDAG SymId ContainerId Namespace Name Contract Body)
+    (target : CommitId) (branches : List CommitId)
+    (merged : Snapshot SymId ContainerId Namespace Name Contract Body) :
+    MergeNSpec A dag (targetFirst target branches) merged ↔
+    MergeNSpec A dag (target :: branches) merged :=
+  mergeN_set_invariant A dag _ _ (fun c => targetFirst_mem target c branches) merged
+
+/-- `AllBasesAgree` (`merge_container_all_bases`): the per-base merge `f` must give the same
+    result for every merge base; otherwise the merge fails (reported), never tie-broken. -/
+def allBasesAgree {α β : Type} [DecidableEq β] (f : α → Option β) : List α → Option β
+  | [] => none
+  | b :: bs =>
+    match f b with
+    | none => none
+    | some r => if bs.all (fun x => decide (f x = some r)) then some r else none
+
+theorem allBasesAgree_sound {α β : Type} [DecidableEq β] (f : α → Option β) :
+    ∀ (bs : List α) (r : β), allBasesAgree f bs = some r → ∀ b ∈ bs, f b = some r
+  | [], _, h => by simp [allBasesAgree] at h
+  | b :: bs, r, h => by
+    unfold allBasesAgree at h
+    cases hfb : f b with
+    | none => simp [hfb] at h
+    | some r0 =>
+      simp only [hfb] at h
+      by_cases hall : bs.all (fun x => decide (f x = some r0)) = true
+      · simp only [hall, ite_true, Option.some.injEq] at h
+        subst h
+        intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx
+        · exact hfb
+        · have := List.all_eq_true.mp hall x hx
+          simpa using this
+      · simp [hall] at h
+
+theorem allBasesAgree_complete {α β : Type} [DecidableEq β] (f : α → Option β) (r : β) :
+    ∀ (bs : List α), bs ≠ [] → (∀ b ∈ bs, f b = some r) → allBasesAgree f bs = some r
+  | [], hNe, _ => absurd rfl hNe
+  | b :: bs, _, h => by
+    have hb : f b = some r := h b (List.mem_cons_self ..)
+    have hall : bs.all (fun x => decide (f x = some r)) = true :=
+      List.all_eq_true.mpr fun x hx => by simpa using h x (List.mem_cons_of_mem b hx)
+    simp [allBasesAgree, hb, hall]
+
+/-- **Theorem 8 (`allBasesAgree_perm`)**: the criss-cross container merge does not depend on
+    the order (or multiplicity) in which the merge bases are visited. -/
+theorem allBasesAgree_perm {α β : Type} [DecidableEq β] (f : α → Option β) (bs₁ bs₂ : List α)
+    (hSame : ∀ x, x ∈ bs₁ ↔ x ∈ bs₂) (h₁ : bs₁ ≠ []) (h₂ : bs₂ ≠ []) :
+    allBasesAgree f bs₁ = allBasesAgree f bs₂ := by
+  cases e₁ : allBasesAgree f bs₁ with
+  | some r =>
+    have := allBasesAgree_sound f bs₁ r e₁
+    exact (allBasesAgree_complete f r bs₂ h₂ fun b hb => this b ((hSame b).mpr hb)).symm
+  | none =>
+    cases e₂ : allBasesAgree f bs₂ with
+    | none => rfl
+    | some r =>
+      have := allBasesAgree_sound f bs₂ r e₂
+      have := allBasesAgree_complete f r bs₁ h₁ fun b hb => this b ((hSame b).mp hb)
+      rw [e₁] at this
+      exact absurd this (by simp)
+
+/-- Two merge bases that disagree make the container merge fail: no base is silently chosen. -/
+theorem allBasesAgree_disagree {α β : Type} [DecidableEq β] (f : α → Option β) (bs : List α)
+    (x y : α) (hx : x ∈ bs) (hy : y ∈ bs) (hNe : f x ≠ f y) : allBasesAgree f bs = none := by
+  cases e : allBasesAgree f bs with
+  | none => rfl
+  | some r =>
+    have h := allBasesAgree_sound f bs r e
+    exact absurd ((h x hx).trans (h y hy).symm) hNe
+
+/-- `FirstParentChain fp h x`: `x` is on the first-parent (`parents[0]`) chain of `h`. -/
+inductive FirstParentChain (fp : CommitId → Option CommitId) : CommitId → CommitId → Prop
+  | refl (c : CommitId) : FirstParentChain fp c c
+  | step {c p x : CommitId} : fp c = some p → FirstParentChain fp p x → FirstParentChain fp c x
+
+/-- **Theorem 9 (`fp_chain_trans`)**: fast-forwarding the target from `t` to `c` only when `t`
+    is on `c`'s first-parent chain keeps every former HEAD `old` on the new first-parent chain. -/
+theorem fp_chain_trans {fp : CommitId → Option CommitId} {c t old : CommitId}
+    (h₁ : FirstParentChain fp c t) (h₂ : FirstParentChain fp t old) : FirstParentChain fp c old := by
+  induction h₁ with
+  | refl _ => exact h₂
+  | step hp _ ih => exact FirstParentChain.step hp (ih h₂)
+
+/-- The first-parent chain is a sub-history of ancestry (when `parents[0]` is a parent). -/
+theorem fp_chain_ancestor {parent : CommitId → CommitId → Prop} {fp : CommitId → Option CommitId}
+    (hFp : ∀ c p, fp c = some p → parent c p) {h x : CommitId} (hc : FirstParentChain fp h x) :
+    Reach parent h x := by
+  induction hc with
+  | refl c => exact Reach.refl c
+  | step hp _ ih => exact Reach.step (hFp _ _ hp) ih
+
+/-- `PreviouslyUndoneMerge` (`undone_merges`): the branch's body commit `lb` reached the target
+    `t` other than through its first-parent chain, the target's undoing commit `u` causally
+    follows `lb`, and the branch `b` has not seen `u`. -/
+def UndoneMerge (parent : CommitId → CommitId → Prop) (fp : CommitId → Option CommitId)
+    (t b lb u : CommitId) : Prop :=
+  lb ≠ u ∧ Reach parent u lb ∧ Reach parent t lb ∧ ¬ Reach parent b u ∧
+    ¬ FirstParentChain fp t lb
+
+/-- **Theorem 10a**: a revert of the target's own first-parent change is never reported. -/
+theorem own_revert_not_undone_merge {parent : CommitId → CommitId → Prop}
+    {fp : CommitId → Option CommitId} {t b lb u : CommitId} (hOwn : FirstParentChain fp t lb) :
+    ¬ UndoneMerge parent fp t b lb u :=
+  fun h => h.2.2.2.2 hOwn
+
+/-- **Theorem 10b**: in a reported undone merge, the undo causally dominates the branch change
+    (`lb ≺ u`), so causal dominance alone (`mergeOneSym_dominance_unique`) would silently keep
+    the undone state; that is why the merge reports it. -/
+theorem undone_merge_is_dominated {parent : CommitId → CommitId → Prop}
+    {fp : CommitId → Option CommitId} {t b lb u : CommitId}
+    (h : UndoneMerge parent fp t b lb u) : lb ≠ u ∧ Reach parent u lb :=
+  ⟨h.1, h.2.1⟩
+
+end DagHardening
+
 end SACE.Merge

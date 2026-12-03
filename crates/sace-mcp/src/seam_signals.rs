@@ -1340,7 +1340,9 @@ mod tests {
     ) -> String {
         let snapshot_id = store.put_snapshot(snapshot(symbols)).expect("snapshot");
         let written = written.iter().map(|id| (*id).to_owned()).collect();
-        let next = Commit::new(vec![parent.to_owned()], snapshot_id, agent, 1, written);
+        // `seq` must increase along every parent edge (commit generation, #26).
+        let seq = store.get_commit(parent).map_or(1, |p| p.seq + 1);
+        let next = Commit::new(vec![parent.to_owned()], snapshot_id, agent, seq, written);
         let id = store.put_commit(next).expect("commit");
         store
             .cas_ref("main", Some(parent), id.clone())

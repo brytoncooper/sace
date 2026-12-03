@@ -29,6 +29,7 @@ mod graph_audit_e2e;
 mod group_commit_bisect_dst;
 mod http_bridge_e2e;
 mod incremental_sync_e2e;
+mod merge_dag_hardening_dst;
 mod merge_resolutions_e2e;
 mod offlock_tx_e2e;
 

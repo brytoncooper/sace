@@ -12,6 +12,7 @@
 
 use crate::adapter::LanguageAdapter;
 use crate::commit::same_container_meta;
+use crate::dag::CommitGraph;
 use crate::store::{ObjectStore, StoreError};
 use sace_model::Diagnostic;
 use sace_model::{
@@ -29,6 +30,30 @@ pub enum MergeConflict {
     },
     /// Cross-branch semantic or scope conflict across the merged N branches.
     SemanticConflict(Vec<Diagnostic>),
+    /// Re-merging a branch whose change to `symbol_id` was merged into the target earlier
+    /// (`merged_commit`, reached through a second parent) and then undone on the target
+    /// (`undoing_commit` restored the pre-merge body, or deleted a symbol the branch created).
+    /// Causal dominance alone would silently keep the undone state (issue #26).
+    PreviouslyUndoneMerge {
+        symbol_id: SymbolId,
+        merged_commit: CommitId,
+        undoing_commit: CommitId,
+    },
+}
+
+/// How a target HEAD relates to a commit merged into it (issue #26, first-parent rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FastForward {
+    /// The commit is already an ancestor of (or equal to) the target HEAD.
+    UpToDate,
+    /// The target HEAD is on the commit's first-parent chain: moving the target to the commit
+    /// keeps every former target HEAD on the target's first-parent history.
+    FirstParent,
+    /// The commit descends from the target HEAD only through a second parent: fast-forwarding
+    /// would rewrite the target's first-parent history, so a merge commit is required.
+    NotFirstParent,
+    /// Neither descends from the other.
+    Diverged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,44 +100,35 @@ fn inherited_scope_collision(
 pub struct MergeEngine;
 
 impl MergeEngine {
-    /// Strict causal precedence in the DAG (`a != b` and `a ∈ ancestors(b)`).
-    fn strictly_before(anc_map: &BTreeMap<CommitId, BTreeSet<CommitId>>, a: &str, b: &str) -> bool {
-        if a == b || a.is_empty() {
-            return a != b && !b.is_empty();
-        }
-        anc_map.get(b).is_some_and(|ancs| ancs.contains(a))
+    /// Strict causal precedence in the DAG (`a != b` and `a ∈ ancestors(b)`), answered by a
+    /// `seq`-bounded walk ([`CommitGraph::strictly_before`]).
+    fn strictly_before(graph: &mut CommitGraph<'_>, a: &str, b: &str) -> bool {
+        graph.strictly_before(a, b)
     }
 
-    /// Containers at the merge base of `commits`: the union over their maximal common ancestors
-    /// (lowest id first on a collision). `None` when there is no common ancestor or a base
-    /// snapshot is no longer loadable (the caller then falls back to base-free rules).
+    /// Containers of EACH merge base of `commits` (their maximal common ancestors, found by the
+    /// `seq`-bounded [`CommitGraph::merge_bases`] walk), one map per base in commit-id order.
+    /// `None` when there is no common ancestor or a base snapshot is no longer loadable (the
+    /// caller then falls back to base-free rules). Several bases (criss-cross) are reconciled by
+    /// [`merge_container_all_bases`], never by an arbitrary tie-break.
     fn merge_base_containers(
         store: &dyn ObjectStore,
-        anc_map: &BTreeMap<CommitId, BTreeSet<CommitId>>,
+        graph: &mut CommitGraph<'_>,
         commits: &BTreeSet<CommitId>,
-    ) -> Option<BTreeMap<ContainerId, Container>> {
-        let mut common: Option<BTreeSet<CommitId>> = None;
-        for cid in commits {
-            let ancs = anc_map.get(cid)?;
-            common = Some(match common {
-                None => ancs.clone(),
-                Some(acc) => acc.intersection(ancs).cloned().collect(),
-            });
-        }
-        let common = common?;
-        let lcas: Vec<&CommitId> = common
-            .iter()
-            .filter(|c| !common.iter().any(|o| Self::strictly_before(anc_map, c, o)))
-            .collect();
+    ) -> Option<Vec<BTreeMap<ContainerId, Container>>> {
+        let lcas = graph.merge_bases(commits)?;
         if lcas.is_empty() {
             return None;
         }
-        let mut out = BTreeMap::new();
-        for lca in lcas {
+        let mut out = Vec::with_capacity(lcas.len());
+        for lca in &lcas {
             let snap_id = store.get_commit(lca).ok()?.snapshot_id;
-            for c in store.list_containers_in_snapshot(&snap_id, "").ok()? {
-                out.entry(c.container_id.clone()).or_insert(c);
-            }
+            let ctrs = store.list_containers_in_snapshot(&snap_id, "").ok()?;
+            out.push(
+                ctrs.into_iter()
+                    .map(|c| (c.container_id.clone(), c))
+                    .collect(),
+            );
         }
         Some(out)
     }
@@ -326,17 +342,18 @@ impl MergeEngine {
         }
 
         // Compare branch ancestry before symbol provenance. Git can restore a symbol's
-        // provenance from outside its snapshot's ancestry.
-        let mut anc_map: BTreeMap<CommitId, BTreeSet<CommitId>> = unique_cids
-            .iter()
-            .map(|cid| Ok((cid.clone(), store.ancestors(cid)?)))
-            .collect::<Result<_, StoreError>>()?;
+        // provenance from outside its snapshot's ancestry. Every ancestry query is a
+        // `seq`-bounded walk of the commit DAG (issue #26), never a full-history scan.
+        for cid in &unique_cids {
+            store.get_commit(cid)?;
+        }
+        let mut graph = CommitGraph::new(store);
         let maximal_cids: BTreeSet<CommitId> = unique_cids
             .iter()
             .filter(|cid| {
                 !unique_cids
                     .iter()
-                    .any(|other| Self::strictly_before(&anc_map, cid, other))
+                    .any(|other| Self::strictly_before(&mut graph, cid, other))
             })
             .cloned()
             .collect();
@@ -352,38 +369,12 @@ impl MergeEngine {
         let mut snaps: BTreeMap<CommitId, Snapshot> = BTreeMap::new();
         let mut all_syms: BTreeSet<SymbolId> = BTreeSet::new();
         let mut all_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
-        let relevant_ancestors: BTreeSet<_> = maximal_cids
-            .iter()
-            .flat_map(|cid| &anc_map[cid])
-            .cloned()
-            .collect();
-        for ancestor in relevant_ancestors {
-            if !anc_map.contains_key(&ancestor)
-                && let Ok(ancestry) = store.ancestors(&ancestor)
-            {
-                anc_map.insert(ancestor, ancestry);
-            }
-        }
         for cid in &maximal_cids {
             let commit = store.get_commit(cid)?;
             let snap = store.get_snapshot(&commit.snapshot_id)?;
             all_syms.extend(snap.symbols.keys().cloned());
             all_ctrs.extend(snap.containers.keys().cloned());
             snaps.insert(cid.clone(), snap);
-        }
-
-        // Also ensure ancestry exists for every provenance commit ID referenced by any symbol.
-        for snap in snaps.values() {
-            for sv in snap.symbols.values() {
-                for prov in [&sv.last_commit, &sv.body_commit, &sv.meta_commit] {
-                    if !prov.is_empty()
-                        && !anc_map.contains_key(prov)
-                        && let Ok(sub_ancs) = store.ancestors(prov)
-                    {
-                        anc_map.insert(prov.clone(), sub_ancs);
-                    }
-                }
-            }
         }
 
         let mut conflicts = Vec::new();
@@ -406,7 +397,7 @@ impl MergeEngine {
             let mut maximal: Vec<SymbolVersion> = Vec::new();
             for cand in &present {
                 let dominated = present.iter().any(|other| {
-                    Self::strictly_before(&anc_map, &cand.last_commit, &other.last_commit)
+                    Self::strictly_before(&mut graph, &cand.last_commit, &other.last_commit)
                 });
                 if !dominated && !maximal.iter().any(|m| m.version_hash == cand.version_hash) {
                     maximal.push(cand.clone());
@@ -429,7 +420,7 @@ impl MergeEngine {
                 .filter(|bv| {
                     !maximal
                         .iter()
-                        .any(|o| Self::strictly_before(&anc_map, bv, &o.body_commit))
+                        .any(|o| Self::strictly_before(&mut graph, bv, &o.body_commit))
                 })
                 .collect();
             let max_meta_commits: BTreeSet<&String> = maximal
@@ -438,7 +429,7 @@ impl MergeEngine {
                 .filter(|mv| {
                     !maximal
                         .iter()
-                        .any(|o| Self::strictly_before(&anc_map, mv, &o.meta_commit))
+                        .any(|o| Self::strictly_before(&mut graph, mv, &o.meta_commit))
                 })
                 .collect();
 
@@ -500,12 +491,13 @@ impl MergeEngine {
             return Ok(MergeOutcome::Conflicts(conflicts));
         }
 
-        // Step 2: Commutative N-way container reconstruction against the merge base (the
+        // Step 2: Commutative N-way container reconstruction against the merge bases (the
         // maximal common ancestors): a container absent on a branch but present at the base was
         // DELETED there (never resurrected), one absent at the base was CREATED; concurrent
         // `external_imports` edits are 3-way merged; any other divergent edit, delete-vs-modify,
-        // or live symbol left in a deleted container is a semantic conflict.
-        let base_ctrs = Self::merge_base_containers(store, &anc_map, &maximal_cids);
+        // or live symbol left in a deleted container is a semantic conflict. With several bases
+        // (criss-cross) every base must yield the same container (`AllBasesAgree`).
+        let base_ctrs = Self::merge_base_containers(store, &mut graph, &maximal_cids);
         // Live members (symbol-id order) and tombstone presence per container, grouped in one
         // pass so the per-container work below is linear in the symbol count, not `O(C * N)`.
         let mut ctr_live: BTreeMap<&ContainerId, Vec<(&SymbolId, u64)>> = BTreeMap::new();
@@ -531,72 +523,13 @@ impl MergeEngine {
             let present: Vec<&Container> = versions.iter().flatten().copied().collect();
             let live = ctr_live.get(ctr_id).unwrap_or(&no_live);
             let order_ver = present.iter().map(|c| c.order_ver).max().unwrap_or(0);
-            let chosen: Option<Container> = if let Some(base) = &base_ctrs {
-                let base_c = base.get(ctr_id);
-                let mut changed: Vec<Option<&Container>> = Vec::new();
-                for v in &versions {
-                    if !same_container_meta(*v, base_c)
-                        && !changed.iter().any(|c| same_container_meta(*c, *v))
-                    {
-                        changed.push(*v);
+            let chosen: Option<Container> = if let Some(bases) = &base_ctrs {
+                match merge_container_all_bases(ctr_id, bases, &versions) {
+                    Ok(c) => c,
+                    Err(diag) => {
+                        ctr_diags.push(diag);
+                        None
                     }
-                }
-                match changed.as_slice() {
-                    [] => base_c.cloned(),
-                    [only] => only.cloned(),
-                    many => match (base_c, many.iter().all(Option::is_some)) {
-                        (Some(b), true)
-                            if many.iter().flatten().all(|v| {
-                                let mut probe = (*v).clone();
-                                probe.external_imports.clone_from(&b.external_imports);
-                                same_container_meta(Some(&probe), Some(b))
-                            }) =>
-                        {
-                            // Canonical N-way import merge (independent of commit ids): the
-                            // base order minus every branch's removals, then the union of every
-                            // branch's additions in sorted order.
-                            let removed: BTreeSet<&String> = many
-                                .iter()
-                                .flatten()
-                                .flat_map(|v| {
-                                    b.external_imports
-                                        .iter()
-                                        .filter(|l| !v.external_imports.contains(l))
-                                })
-                                .collect();
-                            let added: BTreeSet<&String> = many
-                                .iter()
-                                .flatten()
-                                .flat_map(|v| {
-                                    v.external_imports
-                                        .iter()
-                                        .filter(|l| !b.external_imports.contains(l))
-                                })
-                                .collect();
-                            let mut acc = b.clone();
-                            acc.external_imports = b
-                                .external_imports
-                                .iter()
-                                .filter(|l| !removed.contains(l))
-                                .chain(added)
-                                .cloned()
-                                .collect();
-                            Some(acc)
-                        }
-                        _ => {
-                            ctr_diags.push(Diagnostic {
-                                    symbol_id: ctr_id.clone(),
-                                    line: 1,
-                                    message: format!(
-                                        "container `{ctr_id}` was changed incompatibly on several branches (deleted vs modified, or divergent metadata)"
-                                    ),
-                                    suggestion: Some(
-                                        "merge the container edits on one branch first".into(),
-                                    ),
-                                });
-                            None
-                        }
-                    },
                 }
             } else {
                 // No loadable merge base (e.g. reclaimed by GC): deterministic highest
@@ -756,6 +689,13 @@ impl MergeEngine {
     /// resolution or validation failure returns `Ok(Err(..))` and never moves `target_ref`. A
     /// resolved symbol's `last_commit`, `body_commit` and `meta_commit` are all stamped with the
     /// merge commit id, so the resolution causally dominates every competing branch version.
+    ///
+    /// DAG hardening (issue #26): `parents[0]` of the merge commit is always the target's
+    /// pre-merge HEAD, followed by the other branch commits in commit-id order, so the target's
+    /// first-parent chain is its own history (the merged snapshot does not depend on this order).
+    /// A branch change that the target merged earlier and then undid is reported as
+    /// [`MergeConflict::PreviouslyUndoneMerge`] instead of being silently kept undone; a
+    /// resolution for that symbol re-applies the given body.
     pub fn merge_into_ref_with_resolutions(
         store: &mut dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
@@ -766,26 +706,49 @@ impl MergeEngine {
     ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
         let target_head = store.get_ref(target_ref)?;
         let target_commit = store.get_commit(&target_head)?;
-        let mut all_parents: BTreeSet<CommitId> = branch_commits.iter().cloned().collect();
-        all_parents.insert(target_head.clone());
-        let parents_vec: Vec<CommitId> = all_parents.into_iter().collect();
+        let parents_vec = target_first_parents(&target_head, branch_commits);
+        let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
+
+        // A symbol whose earlier merged change was undone on the target: a resolution re-applies
+        // a body for it, so it is NOT passed to the pure merge (where it would be extraneous).
+        let undone = undone_merges(&*store, &target_head, &target_snap, &parents_vec)?;
+        let (reapply, merge_resolutions): (BTreeMap<SymbolId, String>, BTreeMap<SymbolId, String>) =
+            resolutions.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(sid, _)| {
+                undone.iter().any(|c| {
+                    matches!(c, MergeConflict::PreviouslyUndoneMerge { symbol_id, .. } if symbol_id == sid)
+                })
+            });
 
         let mut synthesized = BTreeSet::new();
         match Self::merge_with_synthesized(
             store,
             adapter,
             &parents_vec,
-            resolutions,
+            &merge_resolutions,
             &mut synthesized,
         )? {
             MergeOutcome::Conflicts(c) => Ok(Err(c)),
             MergeOutcome::Merged(mut snap) => {
+                let unresolved: Vec<MergeConflict> = undone
+                    .into_iter()
+                    .filter(|c| {
+                        !matches!(c, MergeConflict::PreviouslyUndoneMerge { symbol_id, .. } if reapply.contains_key(symbol_id))
+                    })
+                    .collect();
+                if !unresolved.is_empty() {
+                    return Ok(Err(unresolved));
+                }
+                if !reapply.is_empty() {
+                    match reapply_undone(adapter, &snap, &reapply) {
+                        Ok(next) => snap = next,
+                        Err(diags) => return Ok(Err(vec![MergeConflict::SemanticConflict(diags)])),
+                    }
+                }
                 let mut max_seq = target_commit.seq;
                 for p in &parents_vec {
                     max_seq = max_seq.max(store.get_commit(p)?.seq);
                 }
                 let next_seq = max_seq + 1;
-                let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
                 let written = snap
                     .symbols
                     .iter()
@@ -831,6 +794,306 @@ impl MergeEngine {
                 Ok(Ok(final_commit))
             }
         }
+    }
+}
+
+/// The 3-way container merge of the branch `versions` against ONE base `base_c` (`None`:
+/// absent at the base). `Some(None)`: the container is deleted; `None`: the branches changed
+/// it incompatibly (deleted vs modified, or divergent metadata other than imports).
+///
+/// A version equal to the base is unchanged; one distinct change wins; several changes that
+/// differ only in `external_imports` are merged canonically (independent of commit ids): the
+/// base order minus every branch's removals, then the union of additions in sorted order.
+fn merge_container_against(
+    base_c: Option<&Container>,
+    versions: &[Option<&Container>],
+) -> Result<Option<Container>, ()> {
+    let mut changed: Vec<Option<&Container>> = Vec::new();
+    for v in versions {
+        if !same_container_meta(*v, base_c) && !changed.iter().any(|c| same_container_meta(*c, *v))
+        {
+            changed.push(*v);
+        }
+    }
+    match changed.as_slice() {
+        [] => Ok(base_c.cloned()),
+        [only] => Ok(only.cloned()),
+        many => match (base_c, many.iter().all(Option::is_some)) {
+            (Some(b), true)
+                if many.iter().flatten().all(|v| {
+                    let mut probe = (*v).clone();
+                    probe.external_imports.clone_from(&b.external_imports);
+                    same_container_meta(Some(&probe), Some(b))
+                }) =>
+            {
+                let removed: BTreeSet<&String> = many
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| {
+                        b.external_imports
+                            .iter()
+                            .filter(|l| !v.external_imports.contains(l))
+                    })
+                    .collect();
+                let added: BTreeSet<&String> = many
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| {
+                        v.external_imports
+                            .iter()
+                            .filter(|l| !b.external_imports.contains(l))
+                    })
+                    .collect();
+                let mut acc = b.clone();
+                acc.external_imports = b
+                    .external_imports
+                    .iter()
+                    .filter(|l| !removed.contains(l))
+                    .chain(added)
+                    .cloned()
+                    .collect();
+                Ok(Some(acc))
+            }
+            _ => Err(()),
+        },
+    }
+}
+
+/// `AllBasesAgree` (issue #26): merge container `ctr_id` against EVERY merge base and accept
+/// the result only when all bases agree on it (same presence and metadata). A criss-cross
+/// whose bases lead to different results is reported, never resolved by picking one base.
+///
+/// `Ok(Some(c))`: merged container (highest `(order_ver, hash)` among agreeing results, so
+/// the choice is independent of base order); `Ok(None)`: deleted; `Err(diag)`: conflict.
+fn merge_container_all_bases(
+    ctr_id: &ContainerId,
+    bases: &[BTreeMap<ContainerId, Container>],
+    versions: &[Option<&Container>],
+) -> Result<Option<Container>, Diagnostic> {
+    let conflict = |message: String, suggestion: &str| Diagnostic {
+        symbol_id: ctr_id.clone(),
+        line: 1,
+        message,
+        suggestion: Some(suggestion.into()),
+    };
+    let mut results: Vec<Option<Container>> = Vec::with_capacity(bases.len());
+    for base in bases {
+        match merge_container_against(base.get(ctr_id), versions) {
+            Ok(r) => results.push(r),
+            Err(()) => {
+                return Err(conflict(
+                    format!(
+                        "container `{ctr_id}` was changed incompatibly on several branches (deleted vs modified, or divergent metadata)"
+                    ),
+                    "merge the container edits on one branch first",
+                ));
+            }
+        }
+    }
+    let Some(first) = results.first() else {
+        return Ok(None);
+    };
+    if results
+        .iter()
+        .any(|r| !same_container_meta(r.as_ref(), first.as_ref()))
+    {
+        return Err(conflict(
+            format!(
+                "container `{ctr_id}`: the {} merge bases of this criss-cross merge disagree on its merged state (AllBasesAgree failed)",
+                bases.len()
+            ),
+            "merge the branches pairwise first, or make the container edit on one branch",
+        ));
+    }
+    Ok(results
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| (a.order_ver, &a.container_hash).cmp(&(b.order_ver, &b.container_hash))))
+}
+
+/// Merge-commit parents: the target's HEAD first (`parents[0]`, so the target's first-parent
+/// chain stays its own history), then every other branch commit once, in commit-id order.
+fn target_first_parents(target_head: &CommitId, branch_commits: &[CommitId]) -> Vec<CommitId> {
+    let others: BTreeSet<&CommitId> = branch_commits
+        .iter()
+        .filter(|c| *c != target_head)
+        .collect();
+    std::iter::once(target_head.clone())
+        .chain(others.into_iter().cloned())
+        .collect()
+}
+
+/// `PreviouslyUndoneMerge` detection (issue #26) for merging `parents[1..]` into the target
+/// whose HEAD is `parents[0]`.
+///
+/// A branch version `vb` of a symbol was undone on the target when:
+/// 1. the target's version `vt` differs from `vb` and causally dominates it: `vb`'s body
+///    commit `lb` precedes `vt`'s undoing commit `u` (its body commit, or its delete);
+/// 2. `lb` reached the target through a merge: it is an ancestor of the target HEAD but not
+///    on the target's first-parent chain (the target's own history, see
+///    [`target_first_parents`]);
+/// 3. the branch has not seen the undo (`u` is not an ancestor of the branch commit);
+/// 4. `vt` restores the symbol as it was just before `lb` (same body in `lb`'s first
+///    parent), or deletes a symbol `lb` created.
+///
+/// Every ancestry query is a `seq`-bounded walk. Unloadable history never reports.
+fn undone_merges(
+    store: &dyn ObjectStore,
+    target_head: &CommitId,
+    target_snap: &Snapshot,
+    parents: &[CommitId],
+) -> Result<Vec<MergeConflict>, StoreError> {
+    let mut graph = CommitGraph::new(store);
+    let mut found: BTreeMap<SymbolId, MergeConflict> = BTreeMap::new();
+    for branch in parents.iter().filter(|c| *c != target_head) {
+        let branch_snap = store.get_snapshot(&store.get_commit(branch)?.snapshot_id)?;
+        for (sid, vb) in &branch_snap.symbols {
+            let Some(vt) = target_snap.symbols.get(sid) else {
+                continue;
+            };
+            let lb = &vb.body_commit;
+            let undoing = if vt.alive {
+                &vt.body_commit
+            } else {
+                &vt.meta_commit
+            };
+            if found.contains_key(sid)
+                || !vb.alive
+                || vt.version_hash == vb.version_hash
+                || (vt.alive && vt.body_hash == vb.body_hash)
+                || lb.is_empty()
+                || !graph.strictly_before(lb, undoing)
+                || !graph.is_ancestor(lb, target_head)
+                || graph.is_ancestor(undoing, branch)
+                || graph.on_first_parent_chain(target_head, lb)
+            {
+                continue;
+            }
+            let Ok(before) = version_before(store, lb, sid) else {
+                continue;
+            };
+            let restored = match (&before, vt.alive) {
+                (Some(prev), true) => prev.alive && prev.body_hash == vt.body_hash,
+                (None, true) => false,
+                (prev, false) => prev.as_ref().is_none_or(|p| !p.alive),
+            };
+            if restored {
+                found.insert(
+                    sid.clone(),
+                    MergeConflict::PreviouslyUndoneMerge {
+                        symbol_id: sid.clone(),
+                        merged_commit: lb.clone(),
+                        undoing_commit: undoing.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// The version of `sid` in the first parent of `commit` (`None`: absent there, or `commit` is a
+/// root); an error when that history is not loadable.
+fn version_before(
+    store: &dyn ObjectStore,
+    commit: &str,
+    sid: &str,
+) -> Result<Option<SymbolVersion>, StoreError> {
+    let c = store.get_commit(commit)?;
+    let Some(parent) = c.parents.first() else {
+        return Ok(None);
+    };
+    let snap_id = store.get_commit(parent)?.snapshot_id;
+    store.get_symbol_in_snapshot(&snap_id, sid)
+}
+
+/// Re-apply the resolution bodies of previously undone symbols onto `snap` (fail closed):
+/// refs / contract / doc are re-extracted, and the adapter re-validates every re-applied
+/// symbol and its `impacted` dependents. A deleted symbol cannot be re-created this way.
+fn reapply_undone(
+    adapter: &dyn LanguageAdapter,
+    snap: &Snapshot,
+    reapply: &BTreeMap<SymbolId, String>,
+) -> Result<Snapshot, Vec<Diagnostic>> {
+    let mut next = snap.clone();
+    let mut diags = Vec::new();
+    for (sid, body) in reapply {
+        let diag = |message: String| Diagnostic {
+            symbol_id: sid.clone(),
+            line: 1,
+            message,
+            suggestion: None,
+        };
+        let Some(current) = snap.symbols.get(sid).filter(|sv| sv.alive) else {
+            diags.push(diag(format!(
+                "`{sid}` was deleted on the target; re-create it on the branch instead of resolving it"
+            )));
+            continue;
+        };
+        let Some(mut sv) = MergeEngine::resolved_version(std::slice::from_ref(current), body)
+        else {
+            continue;
+        };
+        match adapter.analyze_symbol_with_doc(&next, &sv) {
+            Ok(analysis) => {
+                sv.refs = analysis.refs;
+                sv.contract = analysis.contract;
+                if let Some(doc) = analysis.doc {
+                    sv.doc = doc;
+                }
+                sv.rehash();
+                next.symbols.insert(sid.clone(), sv);
+            }
+            Err(message) => diags.push(diag(format!(
+                "adapter could not re-extract refs/contract of the re-applied `{sid}`: {message}"
+            ))),
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    next.compute_id();
+    let mut to_check = BTreeSet::new();
+    for sid in reapply.keys() {
+        to_check.insert(sid.clone());
+        to_check.extend(adapter.impacted(&next, sid));
+        if let Some(sv) = next.symbols.get(sid) {
+            for dep in sv.resolved_deps() {
+                if !next.symbols.get(&dep).is_some_and(|d| d.alive) {
+                    diags.push(Diagnostic {
+                        symbol_id: sid.clone(),
+                        line: 1,
+                        message: format!("re-applied `{sid}` has a dangling ref to `{dep}`"),
+                        suggestion: None,
+                    });
+                }
+            }
+        }
+    }
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    adapter.validate_scoped(&next, &to_check)?;
+    Ok(next)
+}
+
+/// Classify merging `commit` into a target whose HEAD is `target_head` ([`FastForward`]).
+/// Only [`FastForward::FirstParent`] may move the target without a merge commit.
+/// Ancestry is answered by `seq`-bounded walks.
+pub fn classify_fast_forward(
+    store: &dyn ObjectStore,
+    target_head: &str,
+    commit: &str,
+) -> FastForward {
+    let mut graph = CommitGraph::new(store);
+    if graph.is_ancestor(commit, target_head) {
+        FastForward::UpToDate
+    } else if graph.on_first_parent_chain(commit, target_head) {
+        FastForward::FirstParent
+    } else if graph.is_ancestor(target_head, commit) {
+        FastForward::NotFirstParent
+    } else {
+        FastForward::Diverged
     }
 }
 
@@ -1193,7 +1456,8 @@ mod tests {
             .iter()
             .filter_map(|c| match c {
                 MergeConflict::SymbolConflict { symbol_id, .. } => Some(symbol_id.clone()),
-                MergeConflict::SemanticConflict(_) => None,
+                MergeConflict::SemanticConflict(_)
+                | MergeConflict::PreviouslyUndoneMerge { .. } => None,
             })
             .collect()
     }
@@ -1203,7 +1467,8 @@ mod tests {
             .iter()
             .filter_map(|c| match c {
                 MergeConflict::SemanticConflict(d) => Some(d.clone()),
-                MergeConflict::SymbolConflict { .. } => None,
+                MergeConflict::SymbolConflict { .. }
+                | MergeConflict::PreviouslyUndoneMerge { .. } => None,
             })
             .flatten()
             .collect()
@@ -1450,5 +1715,374 @@ mod tests {
             assert!(symbol_conflicts(&conflicts).is_empty());
             assert_eq!(store.get_ref("main").unwrap(), head_before);
         }
+    }
+
+    // ─── Issue #26: merge DAG hardening ──────────────────────────────────────────────────
+
+    /// A commit on `parents` (first parent's snapshot) with real provenance: `edit` returns the
+    /// written symbols, which are stamped with the new commit's id (as the engine does).
+    fn dag_commit(
+        store: &mut MemoryStore,
+        parents: &[&CommitId],
+        tag: &str,
+        edit: impl FnOnce(&mut Snapshot) -> Vec<SymbolId>,
+    ) -> CommitId {
+        let seq = parents
+            .iter()
+            .map(|p| store.get_commit(p).unwrap().seq)
+            .max()
+            .unwrap()
+            + 1;
+        let mut snap = store
+            .get_snapshot(&store.get_commit(parents[0]).unwrap().snapshot_id)
+            .unwrap();
+        let written = edit(&mut snap);
+        snap.compute_id();
+        let provisional = Commit::new(
+            parents.iter().map(|p| (*p).clone()).collect(),
+            snap.snapshot_id.clone(),
+            tag,
+            seq,
+            written.iter().cloned().collect(),
+        );
+        for sid in &written {
+            let sv = snap.symbols.get_mut(sid).unwrap();
+            sv.last_commit.clone_from(&provisional.commit_id);
+            sv.body_commit.clone_from(&provisional.commit_id);
+            sv.meta_commit.clone_from(&provisional.commit_id);
+            sv.rehash();
+        }
+        snap.compute_id();
+        let snapshot_id = store.put_snapshot(snap).unwrap();
+        store
+            .put_commit(Commit {
+                snapshot_id,
+                ..provisional
+            })
+            .unwrap()
+    }
+
+    fn set_body(
+        sid: &'static str,
+        body: &'static str,
+    ) -> impl FnOnce(&mut Snapshot) -> Vec<SymbolId> {
+        move |snap| {
+            let sv = snap.symbols.get_mut(sid).unwrap();
+            sv.body = body.into();
+            sv.rehash();
+            vec![sid.into()]
+        }
+    }
+
+    /// Several body edits in one commit (a revert that also touches another symbol, so its
+    /// snapshot never collides with an older snapshot whose ids ignore provenance).
+    fn set_bodies(
+        edits: &'static [(&'static str, &'static str)],
+    ) -> impl FnOnce(&mut Snapshot) -> Vec<SymbolId> {
+        move |snap| {
+            for (sid, body) in edits {
+                let sv = snap.symbols.get_mut(*sid).unwrap();
+                sv.body = (*body).into();
+                sv.rehash();
+            }
+            edits.iter().map(|(sid, _)| (*sid).to_string()).collect()
+        }
+    }
+
+    fn set_imports(
+        imports: &'static [&'static str],
+    ) -> impl FnOnce(&mut Snapshot) -> Vec<SymbolId> {
+        move |snap| {
+            let ctr = snap.containers.get_mut("m1").unwrap();
+            ctr.external_imports = imports.iter().map(|s| (*s).to_string()).collect();
+            ctr.rehash();
+            Vec::new()
+        }
+    }
+
+    fn advance(store: &mut MemoryStore, to: &CommitId) {
+        let head = store.get_ref("main").unwrap();
+        store.cas_ref("main", Some(&head), to.clone()).unwrap();
+    }
+
+    #[test]
+    fn merge_commit_parent_zero_is_always_the_target_head() {
+        let adapter = BodyAdapter::default();
+        for round in 0..6 {
+            let (mut store, root) = resolution_repo();
+            let tag = format!("main{round}");
+            let head = dag_commit(&mut store, &[&root], &tag, set_body("f", "fn f() { main }"));
+            advance(&mut store, &head);
+            let side = dag_commit(
+                &mut store,
+                &[&root],
+                "side",
+                set_body("g", "fn g() { side }"),
+            );
+            let merge = MergeEngine::merge_into_ref(
+                &mut store,
+                &adapter,
+                std::slice::from_ref(&side),
+                "main",
+                "m",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                merge.parents,
+                vec![head.clone(), side.clone()],
+                "round {round}"
+            );
+            // The merged snapshot does not depend on the parent order (commutativity).
+            let pure = MergeEngine::merge_commits(&store, &adapter, &[side, head]).unwrap();
+            let MergeOutcome::Merged(pure) = pure else {
+                panic!("{pure:?}")
+            };
+            assert_eq!(pure.symbols["f"].body, "fn f() { main }");
+            assert_eq!(pure.symbols["g"].body, "fn g() { side }");
+        }
+    }
+
+    #[test]
+    fn criss_cross_bases_that_disagree_on_a_container_are_reported() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let c_a = dag_commit(&mut store, &[&root], "a", set_imports(&["use a;"]));
+        let c_b = dag_commit(&mut store, &[&root], "b", set_body("g", "fn g() { b }"));
+        // X keeps A's import, Y resolves the criss-cross by dropping it.
+        let c_x = dag_commit(&mut store, &[&c_a, &c_b], "x", |snap| {
+            let sv = snap.symbols.get_mut("g").unwrap();
+            sv.body = "fn g() { b }".into();
+            sv.rehash();
+            snap.containers.get_mut("m1").unwrap().external_imports = vec!["use a;".into()];
+            snap.containers.get_mut("m1").unwrap().rehash();
+            vec!["g".into()]
+        });
+        let c_y = dag_commit(
+            &mut store,
+            &[&c_b, &c_a],
+            "y",
+            set_body("f", "fn f() { y }"),
+        );
+        let outcome =
+            MergeEngine::merge_commits(&store, &adapter, &[c_x.clone(), c_y.clone()]).unwrap();
+        let diags = semantic_diags(match &outcome {
+            MergeOutcome::Conflicts(c) => c,
+            MergeOutcome::Merged(_) => panic!("criss-cross base disagreement merged silently"),
+        });
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.symbol_id == "m1" && d.message.contains("AllBasesAgree")),
+            "{diags:?}"
+        );
+        // Commutative: the reversed order reports the same conflict.
+        assert_eq!(
+            MergeEngine::merge_commits(&store, &adapter, &[c_y, c_x]).unwrap(),
+            outcome
+        );
+
+        // When every base yields the same container, the criss-cross merges.
+        let right_agree = dag_commit(&mut store, &[&c_b, &c_a], "y2", |snap| {
+            let sv = snap.symbols.get_mut("f").unwrap();
+            sv.body = "fn f() { y2 }".into();
+            sv.rehash();
+            snap.containers.get_mut("m1").unwrap().external_imports = vec!["use a;".into()];
+            snap.containers.get_mut("m1").unwrap().rehash();
+            vec!["f".into()]
+        });
+        let left_agree = dag_commit(
+            &mut store,
+            &[&c_a, &c_b],
+            "x2",
+            set_body("h", "fn h() { call:f } // x2"),
+        );
+        let merged =
+            MergeEngine::merge_commits(&store, &adapter, &[left_agree, right_agree]).unwrap();
+        let MergeOutcome::Merged(merged) = merged else {
+            panic!("{merged:?}")
+        };
+        assert_eq!(
+            merged.containers["m1"].external_imports,
+            vec!["use a;".to_string()]
+        );
+    }
+
+    #[test]
+    fn remerging_a_reverted_branch_reports_previously_undone_merge() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let f1 = dag_commit(
+            &mut store,
+            &[&root],
+            "feature",
+            set_body("g", "fn g() { feature }"),
+        );
+        let m1 = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&f1),
+            "main",
+            "m",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(m1.parents[0], root);
+        // `main` undoes the merged change; the feature branch keeps going.
+        let revert = dag_commit(
+            &mut store,
+            &[&m1.commit_id],
+            "revert",
+            set_bodies(&[("g", "fn g() {}"), ("h", "fn h() { call:f } // reverted")]),
+        );
+        advance(&mut store, &revert);
+        let f2 = dag_commit(
+            &mut store,
+            &[&f1],
+            "feature2",
+            set_body("f", "fn f() { more }"),
+        );
+
+        let conflicts = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&f2),
+            "main",
+            "m",
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            conflicts,
+            vec![MergeConflict::PreviouslyUndoneMerge {
+                symbol_id: "g".into(),
+                merged_commit: f1.clone(),
+                undoing_commit: revert.clone(),
+            }]
+        );
+        assert_eq!(
+            store.get_ref("main").unwrap(),
+            revert,
+            "a conflict never moves the ref"
+        );
+
+        // A resolution re-applies the undone body explicitly.
+        let merge = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[f2],
+            "main",
+            "m",
+            &resolve(&[("g", "fn g() { feature }")]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(merge.parents[0], revert);
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(head.symbols["g"].body, "fn g() { feature }");
+        assert_eq!(head.symbols["g"].body_commit, merge.commit_id);
+        assert_eq!(head.symbols["f"].body, "fn f() { more }");
+    }
+
+    #[test]
+    fn a_revert_of_the_targets_own_change_is_not_an_undone_merge() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let own = dag_commit(&mut store, &[&root], "own", set_body("g", "fn g() { own }"));
+        advance(&mut store, &own);
+        let feature = dag_commit(
+            &mut store,
+            &[&own],
+            "feature",
+            set_body("f", "fn f() { feat }"),
+        );
+        let undo = dag_commit(
+            &mut store,
+            &[&own],
+            "undo",
+            set_bodies(&[("g", "fn g() {}"), ("h", "fn h() { call:f } // undo")]),
+        );
+        advance(&mut store, &undo);
+        let merge = MergeEngine::merge_into_ref(&mut store, &adapter, &[feature], "main", "m")
+            .unwrap()
+            .unwrap();
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(merge.parents[0], undo);
+        assert_eq!(head.symbols["g"].body, "fn g() {}");
+        assert_eq!(head.symbols["f"].body, "fn f() { feat }");
+    }
+
+    #[test]
+    fn first_parent_fast_forward_classification() {
+        let (mut store, root) = resolution_repo();
+        let a = dag_commit(&mut store, &[&root], "a", set_body("f", "fn f() { a }"));
+        let side = dag_commit(&mut store, &[&root], "side", set_body("g", "fn g() { s }"));
+        // `side` merged `a` in through its SECOND parent.
+        let side_merge = dag_commit(
+            &mut store,
+            &[&side, &a],
+            "sm",
+            set_body("h", "fn h() { call:f } //"),
+        );
+        let a2 = dag_commit(&mut store, &[&a], "a2", set_body("f", "fn f() { a2 }"));
+        let classify = |t: &str, c: &str| classify_fast_forward(&store, t, c);
+        assert_eq!(classify(&a, &root), FastForward::UpToDate);
+        assert_eq!(classify(&a, &a), FastForward::UpToDate);
+        assert_eq!(classify(&a, &a2), FastForward::FirstParent);
+        assert_eq!(classify(&a, &side_merge), FastForward::NotFirstParent);
+        assert_eq!(classify(&a2, &side_merge), FastForward::Diverged);
+    }
+
+    /// Issue #26 benchmark: a merge over 1,000 commits of history stays correct; the
+    /// `seq`-bounded walks only visit commits above the merge base.
+    #[test]
+    fn thousand_commit_history_merge() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let mut tip = root;
+        for i in 0..1_000u32 {
+            let sid = if i % 2 == 0 { "f" } else { "g" };
+            let body: &'static str = if i % 4 < 2 {
+                "fn x() { even }"
+            } else {
+                "fn x() { odd }"
+            };
+            tip = dag_commit(&mut store, &[&tip], &format!("c{i}"), set_body(sid, body));
+        }
+        advance(&mut store, &tip);
+        let left = dag_commit(
+            &mut store,
+            &[&tip],
+            "left",
+            set_body("f", "fn f() { left }"),
+        );
+        let right = dag_commit(
+            &mut store,
+            &[&tip],
+            "right",
+            set_body("g", "fn g() { right }"),
+        );
+        advance(&mut store, &left);
+        let merge = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&right),
+            "main",
+            "m",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(merge.parents, vec![left.clone(), right]);
+        assert_eq!(merge.seq, 1_002);
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(head.symbols["f"].body, "fn f() { left }");
+        assert_eq!(head.symbols["g"].body, "fn g() { right }");
+
+        let mut graph = CommitGraph::new(&store);
+        let bases = graph
+            .merge_bases(&BTreeSet::from([left, merge.commit_id]))
+            .unwrap();
+        assert_eq!(bases.len(), 1);
+        assert!(graph.loaded() < 10, "walked {} commits", graph.loaded());
     }
 }

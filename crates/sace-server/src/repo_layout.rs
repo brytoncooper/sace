@@ -330,12 +330,13 @@ mod exclude_recovery_tests {
             [(container.container_id.clone(), container)].into(),
         );
         let snapshot_id = store.put_snapshot(snapshot).unwrap();
+        let seq = parent.map_or(0, |p| store.get_commit(p).unwrap().seq + 1);
         store
             .put_commit(Commit::new(
                 parent.into_iter().map(str::to_string).collect(),
                 snapshot_id,
                 "test",
-                0,
+                seq,
                 BTreeSet::new(),
             ))
             .unwrap()

@@ -402,6 +402,163 @@ module merge {
     }
   }
 
+  // ── DAG hardening (issue #26) ────────────────────────────────────────────
+  //
+  // `mergeDag` in `crates/sace-engine/src/dag.rs` + `merge.rs`. A commit id here is allocated by
+  // `nextCid`, strictly above every parent, so it doubles as the commit `seq` (generation number)
+  // that every store writer must stamp (`check_commit_seq`).
+
+  /// `seq` strictly increases along every parent edge (the store-enforced commit generation).
+  val seqMonotonic = dag.keys().forall(c => dag.get(c).parents.forall(p => p < c))
+
+  /// `a ∈ ancestors(b)` answered by a walk from `b` that never expands a commit whose `seq` is
+  /// below `seq(a)` (`CommitGraph::is_ancestor`): bounded by the commits above the floor, not
+  /// by the whole history.
+  pure def boundedReach(d: CommitId -> Commit, a: CommitId, b: CommitId): bool = {
+    val floor = if (BUG == "prune off by one") a + 1 else a
+    val reached = 0.to(MAX_COMMITS).fold(Set(b), (acc, _) =>
+      acc.union(acc.filter(c => c > floor)
+        .map(c => d.get(c).parents).flatten().filter(p => p >= floor)))
+    a == b or reached.contains(a)
+  }
+
+  /// The pruned walk agrees with the full ancestor sets on every pair of commits.
+  val boundedAncestryExact = dag.keys().forall(a => dag.keys().forall(b =>
+    boundedReach(dag, a, b) == dag.get(b).ancestors.contains(a)))
+
+  /// Merge bases: maximal common ancestors of `cids`, through the bounded walk.
+  pure def mergeBases(d: CommitId -> Commit, cids: Set[CommitId]): Set[CommitId] = {
+    val common = d.keys().filter(a => cids.forall(c => boundedReach(d, a, c)))
+    common.filter(a => not(common.exists(o => a != o and boundedReach(d, a, o))))
+  }
+
+  /// 3-way `external_imports` merge against ONE base (`merge_container_against`): the base
+  /// minus every branch's removals, plus every branch's additions.
+  pure def mergeImports(base: Set[str], vs: Set[Set[str]]): Set[str] = {
+    val removed = vs.fold(Set(), (acc, v) => acc.union(base.exclude(v)))
+    val added = vs.fold(Set(), (acc, v) => acc.union(v.exclude(base)))
+    base.exclude(removed).union(added)
+  }
+
+  /// `AllBasesAgree` (`merge_container_all_bases`): merge against EVERY base and accept only a
+  /// result every base agrees on. The planted bug is the old lowest-commit-id tie-break.
+  pure def mergeCtrAllBases(ctr: CommitId -> Set[str], bases: Set[CommitId],
+                            vs: Set[Set[str]]): { ok: bool, imports: Set[str] } = {
+    val results = bases.map(b => mergeImports(ctr.get(b), vs))
+    if (BUG == "lowest base tie-break") {
+      val lowest = bases.fold(MAX_COMMITS + 100, (m, b) => if (b < m) b else m)
+      { ok: true, imports: mergeImports(ctr.get(lowest), vs) }
+    } else if (results.size() == 1) {
+      { ok: true, imports: results.fold(Set(), (_, r) => r) }
+    } else {
+      { ok: false, imports: Set() }
+    }
+  }
+
+  /// Merge-commit parents (`target_first_parents`): the target HEAD first, then the others.
+  pure def mergeParentList(target: CommitId, branches: Set[CommitId]): List[CommitId] = {
+    val everyCid = branches.union(Set(target))
+    if (BUG == "lowest id first parent") {
+      val low = everyCid.fold(MAX_COMMITS + 100, (m, b) => if (b < m) b else m)
+      everyCid.exclude(Set(low)).fold(List(low), (acc, c) => acc.append(c))
+    } else {
+      branches.exclude(Set(target)).fold(List(target), (acc, c) => acc.append(c))
+    }
+  }
+
+  /// First-parent chain of `tip` (reflexive); `fp` maps a root to itself.
+  pure def fpChain(fp: CommitId -> CommitId, tip: CommitId): Set[CommitId] =
+    0.to(MAX_COMMITS + 4).fold(Set(tip), (acc, _) => acc.union(acc.map(c => fp.get(c))))
+
+  /// `classify_fast_forward`: 0 UpToDate, 1 FirstParent, 2 NotFirstParent, 3 Diverged.
+  pure def classifyFf(d: CommitId -> Commit, fp: CommitId -> CommitId,
+                      target: CommitId, c: CommitId): int =
+    if (d.get(target).ancestors.contains(c)) 0
+    else if (BUG == "ancestor fast-forward" and d.get(c).ancestors.contains(target)) 1
+    else if (fpChain(fp, c).contains(target)) 1
+    else if (d.get(c).ancestors.contains(target)) 2
+    else 3
+
+  /// `PreviouslyUndoneMerge` (`undone_merges`) for one symbol with per-commit `body` and body
+  /// provenance `bv`: the branch's body commit reached the target through a second parent, the
+  /// target then restored the pre-merge body, and the branch has not seen that undo.
+  pure def undoneMerge(d: CommitId -> Commit, fp: CommitId -> CommitId,
+                       body: CommitId -> int, bv: CommitId -> CommitId,
+                       target: CommitId, branch: CommitId): bool = {
+    val lb = bv.get(branch)
+    val u = bv.get(target)
+    and {
+      BUG != "silently keep undone",
+      body.get(target) != body.get(branch),
+      lb != u,
+      d.get(u).ancestors.contains(lb),
+      d.get(target).ancestors.contains(lb),
+      not(d.get(branch).ancestors.contains(u)),
+      not(fpChain(fp, target).contains(lb)),
+      body.get(target) == body.get(fp.get(lb)),
+    }
+  }
+
+  pure def node(parents: Set[CommitId], ancestors: Set[CommitId]): Commit =
+    { parents: parents, ancestors: ancestors, snap: Map() }
+
+  /// Concrete DAG hardening scenarios (criss-cross, second parent, revert-then-remerge).
+  pure val dagHardeningRules = {
+    // Criss-cross: A=1 and B=2 fork from 0; X=3 = merge(A, B), Y=4 = merge(B, A).
+    val criss = Map(
+      0 -> node(Set(), Set(0)),
+      1 -> node(Set(0), Set(0, 1)),
+      2 -> node(Set(0), Set(0, 2)),
+      3 -> node(Set(1, 2), Set(0, 1, 2, 3)),
+      4 -> node(Set(1, 2), Set(0, 1, 2, 4)),
+    )
+    val bases = mergeBases(criss, Set(3, 4))
+    val ctr = Map(0 -> Set(), 1 -> Set("a"), 2 -> Set(), 3 -> Set("a"), 4 -> Set())
+    val disagree = mergeCtrAllBases(ctr, bases, Set(ctr.get(3), ctr.get(4)))
+    val agree = mergeCtrAllBases(ctr, bases, Set(Set("a")))
+    // Second parent: side=2 merged a=1 through its SECOND parent (3); a2=4 extends a.
+    val side = Map(
+      0 -> node(Set(), Set(0)),
+      1 -> node(Set(0), Set(0, 1)),
+      2 -> node(Set(0), Set(0, 2)),
+      3 -> node(Set(2, 1), Set(0, 1, 2, 3)),
+      4 -> node(Set(1), Set(0, 1, 4)),
+    )
+    val sideFp = Map(0 -> 0, 1 -> 0, 2 -> 0, 3 -> 2, 4 -> 1)
+    // Revert-then-remerge: feature=1 merged into main as 2 (first parent 0), main reverts it
+    // in 3, the feature keeps going in 4. `own`: main's own change 1, reverted in 3.
+    val rev = Map(
+      0 -> node(Set(), Set(0)),
+      1 -> node(Set(0), Set(0, 1)),
+      2 -> node(Set(0, 1), Set(0, 1, 2)),
+      3 -> node(Set(2), Set(0, 1, 2, 3)),
+      4 -> node(Set(1), Set(0, 1, 4)),
+    )
+    val revFp = Map(0 -> 0, 1 -> 0, 2 -> 0, 3 -> 2, 4 -> 1)
+    val own = Map(
+      0 -> node(Set(), Set(0)),
+      1 -> node(Set(0), Set(0, 1)),
+      2 -> node(Set(1), Set(0, 1, 2)),
+      3 -> node(Set(1), Set(0, 1, 3)),
+    )
+    val ownFp = Map(0 -> 0, 1 -> 0, 2 -> 1, 3 -> 1)
+    val body = Map(0 -> 0, 1 -> 1, 2 -> 1, 3 -> 0, 4 -> 1)
+    val bv = Map(0 -> 0, 1 -> 1, 2 -> 1, 3 -> 3, 4 -> 1)
+    and {
+      bases == Set(1, 2),
+      not(disagree.ok),
+      agree.ok and agree.imports == Set("a"),
+      mergeParentList(3, Set(1)).head() == 3,
+      mergeParentList(3, Set(1)).length() == 2,
+      classifyFf(side, sideFp, 1, 0) == 0,
+      classifyFf(side, sideFp, 1, 4) == 1,
+      classifyFf(side, sideFp, 1, 3) == 2,
+      classifyFf(side, sideFp, 4, 3) == 3,
+      undoneMerge(rev, revFp, body, bv, 3, 4),
+      not(undoneMerge(own, ownFp, body, bv, 3, 2)),
+    }
+  }
+
   // ── Observations (reachability) ──────────────────────────────────────────
 
   val obsMerged = dag.keys().exists(c => dag.get(c).parents.size() >= 2)
@@ -432,6 +589,28 @@ module sim6 {
 module bugSkipSemantic   { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "skip semantic check").* }
 module bugLastWriterWins { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "last writer wins").* }
 module bugIgnoreDom      { import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "ignore dominance").* }
+
+
+// Issue #26 DAG hardening: each planted bug MUST violate `boundedAncestryExact` or `dagHardeningRules`.
+module bugPruneOffByOne {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "prune off by one").*
+}
+
+module bugLowestBase {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "lowest base tie-break").*
+}
+
+module bugLowestFirstParent {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "lowest id first parent").*
+}
+
+module bugAncestorFf {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "ancestor fast-forward").*
+}
+
+module bugKeepUndone {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "silently keep undone").*
+}
 
 module mergeConformance {
   import merge(BRANCHES = Set("b1", "b2"), MAX_COMMITS = 8, BUG = "none").*

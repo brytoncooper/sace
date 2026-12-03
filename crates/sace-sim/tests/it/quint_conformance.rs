@@ -58,6 +58,7 @@ fn merge_conflict(conflict: &MergeConflict) -> &'static str {
             competing_commits: _,
         } => "SymbolConflict",
         MergeConflict::SemanticConflict(_) => "SemanticConflict",
+        MergeConflict::PreviouslyUndoneMerge { .. } => "PreviouslyUndoneMerge",
     }
 }
 

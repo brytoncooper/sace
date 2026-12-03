@@ -109,14 +109,21 @@ check_gc() {
 check_merge() {
   local f=merge.qnt
   echo "#### Model 2: N-way causal DAG branch merge ($f)"
-  tlc $f "real3 (3-way + criss-cross): all 4 properties"       real3 "allBranchesSound noSilentOverwrite dominanceNoFalseConflict mergeIsIdempotent" ok
-  sim $f "sim6 (6-way merges + criss-cross, stress test)"      sim6  "allBranchesSound and noSilentOverwrite and dominanceNoFalseConflict and mergeIsIdempotent" 10000 18 ok
+  tlc $f "real3 (3-way + criss-cross): all 6 properties"       real3 "allBranchesSound noSilentOverwrite dominanceNoFalseConflict mergeIsIdempotent seqMonotonic boundedAncestryExact" ok
+  sim $f "sim6 (6-way merges + criss-cross, stress test)"      sim6  "allBranchesSound and noSilentOverwrite and dominanceNoFalseConflict and mergeIsIdempotent and seqMonotonic and boundedAncestryExact" 10000 18 ok
   tlc $f "bug: skip semantic check    -> unsound branch"       bugSkipSemantic   "allBranchesSound"         violation
   tlc $f "bug: last writer wins       -> silent overwrite"     bugLastWriterWins "noSilentOverwrite"        violation
   tlc $f "bug: ignore dominance       -> false conflict"       bugIgnoreDom      "dominanceNoFalseConflict" violation
   sim $f "real: imported provenance and inherited dangling refs" real3 "importedMergeRules" 1 1 ok
   sim $f "bug: ancestor considered despite restored provenance" bugIgnoreDom "importedMergeRules" 1 1 violation
   sim $f "bug: newly dangling reference accepted" bugSkipSemantic "importedMergeRules" 1 1 violation
+  # Issue #26 DAG hardening: seq-bounded LCA, AllBasesAgree, target-first parents, first-parent FF, re-merge.
+  sim $f "real: criss-cross / second-parent / revert-then-remerge" real3 "dagHardeningRules" 1 1 ok
+  tlc $f "bug: seq pruning off by one -> wrong ancestry"   bugPruneOffByOne     "boundedAncestryExact" violation
+  sim $f "bug: lowest-id base tie-break -> silent criss-cross" bugLowestBase "dagHardeningRules" 1 1 violation
+  sim $f "bug: lowest-id parents[0]  -> target not first"  bugLowestFirstParent "dagHardeningRules" 1 1 violation
+  sim $f "bug: any-ancestor fast-forward -> FP rewritten"  bugAncestorFf        "dagHardeningRules" 1 1 violation
+  sim $f "bug: undone merge kept silently on re-merge"     bugKeepUndone        "dagHardeningRules" 1 1 violation
   obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"
