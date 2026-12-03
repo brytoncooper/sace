@@ -1,8 +1,9 @@
-//! `sace-hammer`: zero-LLM synthetic load and chaos harness for a live `sace-server` (issue #110).
+//! `sace-hammer`: zero-LLM synthetic load, chaos and soak harness for a live `sace-server`
+//! (issues #110, #67).
 //!
 //! A thin CLI over [`sace_server::hammer`]: parse the flags, run every virtual agent on a
-//! multi-threaded Tokio runtime, print the scorecard (or `--json`) and exit 0 on PASS, 1 on
-//! FAIL, 2 on a usage error.
+//! multi-threaded Tokio runtime, print the scorecard (or `--json` / `--markdown`) and exit 0 on
+//! PASS, 1 on FAIL (an invariant, a lost write or a regression threshold), 2 on a usage error.
 
 use sace_server::hammer::{parse_args, run_hammer, usage};
 use std::process::ExitCode;
@@ -20,7 +21,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let json = config.json;
+    let (json, markdown) = (config.json, config.markdown);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -34,6 +35,8 @@ fn main() -> ExitCode {
     let report = runtime.block_on(run_hammer(config));
     if json {
         println!("{}", report.to_json());
+    } else if markdown {
+        print!("{}", report.render_markdown());
     } else {
         print!("{}", report.render_scorecard());
     }
