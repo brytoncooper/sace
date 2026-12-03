@@ -1518,8 +1518,19 @@ pub fn pull_from_git(
     opts: &PullOptions<'_>,
 ) -> Result<PullReport, GitBridgeError> {
     let repo = fs::canonicalize(repo)?;
+    pr::check_pull_target(&repo, opts)?;
     if opts.fetch {
-        git(&repo, &["fetch", "--quiet", opts.remote])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.ext.allow=never",
+                "fetch",
+                "--quiet",
+                "--",
+                opts.remote,
+            ],
+        )?;
     }
     let from_rev = match opts.from {
         Some(f) => f.to_string(),

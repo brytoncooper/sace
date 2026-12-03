@@ -845,12 +845,14 @@ fn bridges_section(bridges: BTreeMap<String, Value>, issues: &mut Vec<ConfigIssu
             ("tracking_ref", &git.tracking_ref),
         ] {
             if let Some(v) = v
-                && !is_ref_name(v)
+                && !(is_ref_name(v) && sace_git::pr::is_plain_git_name(v))
             {
+                // #223: the same plain-name rule `pull_from_git` and `export_pr` enforce, so an
+                // option, URL or revision expression is refused when `sace.toml` is committed.
                 issues.push(ConfigIssue::new(
                     format!("bridges.git.{name}"),
-                    "must be a non-blank name of at most 255 bytes without spaces or control \
-                     characters that does not start with `-`",
+                    "must be a plain Git name of at most 255 bytes (ASCII letters, digits, `.`, \
+                     `_`, `/` and `-`) that does not start with `-`",
                 ));
             }
         }
