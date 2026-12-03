@@ -560,3 +560,42 @@ export interface AuthSummary {
     denied_paths: string[];
   }[];
 }
+
+export interface ExportPrPayload {
+  ref?: string;
+  title?: string;
+  branch_prefix?: string;
+  draft: boolean;
+  stack: boolean;
+  dry_run: boolean;
+  push: boolean;
+  open_pr: boolean;
+}
+
+export interface ExportedPrSlice {
+  branch: string;
+  base_branch: string;
+  git_sha: string;
+  symbols: string[];
+  files_written: string[];
+  files_deleted: string[];
+  compare_url?: string | null;
+  pr_url?: string | null;
+  instructions?: string | null;
+}
+
+export interface ExportPrReport {
+  base_git_sha: string;
+  base_commit_id: string;
+  target_commit_id: string;
+  dry_run: boolean;
+  pushed: boolean;
+  receipts_recorded: number;
+  slices: ExportedPrSlice[];
+}
+
+export interface ExportPrReply {
+  ok?: boolean;
+  repo?: string;
+  report?: ExportPrReport;
+}

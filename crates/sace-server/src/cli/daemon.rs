@@ -49,10 +49,38 @@ pub(super) async fn request(
     Ok(response)
 }
 
+pub(super) fn read_admin_token(home: &Path) -> super::Result<String> {
+    match fs::read_to_string(home.join("local-admin.token")) {
+        Ok(token) => Ok(token),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("not connected to SACE — run `sace up` in this repository first".into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_daemon_unreachable(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<crate::proxy::ProxyError>(),
+        Some(crate::proxy::ProxyError::Transport(_))
+    )
+}
+
 pub(super) async fn status(home: &Path) -> super::Result<Value> {
-    let token = fs::read_to_string(home.join("local-admin.token"))?;
+    let token = read_admin_token(home)?;
     let client = local_client(token, None)?;
-    tokio::time::timeout(Duration::from_secs(2), request(&client, "/v1/repos", None)).await?
+    match tokio::time::timeout(Duration::from_secs(2), request(&client, "/v1/repos", None)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) if is_daemon_unreachable(error.as_ref()) => Err(
+            "not connected to SACE — local daemon is not running; run `sace up` in this repository first"
+                .into(),
+        ),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(
+            "not connected to SACE — local daemon did not respond; run `sace up` in this repository first"
+                .into(),
+        ),
+    }
 }
 
 pub(super) async fn down(home: &Path) -> super::Result<()> {

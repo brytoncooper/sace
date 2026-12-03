@@ -30,8 +30,8 @@ impl Fixture {
         })
     }
 
-    fn cli(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_sace"))
+    fn cli_output(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_sace"))
             .current_dir(root)
             .env("SACE_HOME", self.root.join(home))
             .env("SACE_LOCAL_BIND", &self.bind)
@@ -39,8 +39,11 @@ impl Fixture {
             .env_remove("SACE_TELEMETRY")
             .env_remove("SACE_TELEMETRY_PATH")
             .args(args)
-            .output()?;
-        checked(output)
+            .output()?)
+    }
+
+    fn cli(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<String> {
+        checked(self.cli_output(root, home, args)?)
     }
 
     fn repo(&self, name: &str) -> TestResult<PathBuf> {
@@ -401,5 +404,56 @@ async fn ui_command_mints_read_only_token_and_authenticates_status_only() -> Tes
         .await?;
     assert_eq!(admin_code, http::StatusCode::FORBIDDEN);
 
+    Ok(())
+}
+
+#[test]
+fn status_when_disconnected_prints_friendly_error_and_exits_nonzero() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo("unconnected")?;
+
+    // Before `sace up`: missing local-admin.token prints a friendly message, not os error 2.
+    for args in [&["status"][..], &["status", "--json"][..]] {
+        let output = fixture.cli_output(&repo, "owner", args)?;
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit for `sace {args:?}` when disconnected"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "expected empty stdout, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not connected to SACE") && stderr.contains("sace up"),
+            "expected friendly disconnected error, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("os error 2") && !stderr.contains("No such file or directory"),
+            "raw OS error leaked into stderr: {stderr}"
+        );
+    }
+
+    // Start and stop the daemon so local-admin.token exists while the daemon is stopped.
+    fixture.cli(&repo, "owner", &["up"])?;
+    let connected = fixture.cli(&repo, "owner", &["status", "--json"])?;
+    assert_eq!(serde_json::from_str::<Value>(&connected)?["count"], 1);
+    fixture.cli(&repo, "owner", &["down"])?;
+
+    let stopped = fixture.cli_output(&repo, "owner", &["status"])?;
+    assert!(
+        !stopped.status.success(),
+        "expected non-zero exit for `sace status` after `sace down`"
+    );
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        stderr.contains("not connected to SACE") && stderr.contains("sace up"),
+        "expected friendly stopped-daemon error, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("transport:"),
+        "raw transport error leaked into stderr: {stderr}"
+    );
     Ok(())
 }

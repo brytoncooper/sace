@@ -296,6 +296,28 @@ body.auth-locked .auth-bar {
   gap: var(--sace-space-2);
   flex: none;
 }
+.topbar-sync-status {
+  max-width: 28ch;
+  overflow: hidden;
+  padding: 2px 8px;
+  border-radius: var(--sace-radius-pill);
+  font-size: var(--sace-text-xs);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-sync-status[data-tone="good"] {
+  background: var(--sace-status-success-surface);
+  color: var(--sace-status-success);
+}
+.topbar-sync-status[data-tone="bad"] {
+  background: var(--sace-status-danger-surface);
+  color: var(--sace-status-danger);
+}
+.topbar-sync-status[data-tone="info"] {
+  background: var(--sace-status-info-surface);
+  color: var(--sace-status-info);
+}
 .auth-inner {
   display: flex;
   flex-wrap: wrap;

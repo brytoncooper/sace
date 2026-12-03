@@ -250,6 +250,8 @@ function setRepo(repoId) {
     hooks.closeInspector?.();
     selectedRepo = repoId;
     restoreRepo = false;
+    show("hdr-sync-status", false);
+    setText("hdr-sync-status", "");
     persistSelection();
     updatePicker();
     connectActivity();
@@ -314,6 +316,8 @@ function setToken(value) {
     hooks.closeInspector?.();
     show("clear-token", !!token);
     show("auth", false);
+    setText("gate-message", signedOut ? "Signed out." : "");
+    setText("auth-message", "");
     setAuthLocked(signedOut);
     render();
     void poll();
@@ -334,6 +338,9 @@ function renderContext(repo) {
     const headLabel = head ? head.name + " @ " + shortId(head.commit_id || head.sha || head.oid || head.target) : "—";
     setText("ctx-repo", repo?.repo_id || "No repository");
     setText("ctx-head", headLabel);
+    const exportBtn = byId("hdr-export-pr-btn");
+    if (exportBtn)
+        exportBtn.disabled = !repo;
     const facts = [];
     if (repo?.symbol_count != null)
         facts.push(compact(repo.symbol_count) + " symbols");
@@ -608,6 +615,13 @@ async function poll() {
             stopActivity();
             latestStatus = undefined;
             hooks.closeInspector?.();
+            if (token) {
+                setText("gate-message", "Access key rejected. Check your token and try again.");
+                setText("auth-message", "Access key rejected.");
+            }
+            else {
+                setText("gate-message", "Enter an access key to continue.");
+            }
             setAuthLocked(true);
             render();
             return;
@@ -621,6 +635,8 @@ async function poll() {
         sample(status);
         selectAvailableRepo(status);
         updatePicker();
+        setText("gate-message", "");
+        setText("auth-message", "");
         setAuthLocked(false);
         const healthy = status.health === "healthy";
         setText("heartbeat", healthy ? "Server healthy" : "Server degraded");
@@ -6062,6 +6078,14 @@ function initBranches() {
         });
         diff.setAttribute("aria-label", "Diff " + branch.name);
         actions.append(diff);
+        if (badge !== "Git remote" && badge !== "backup") {
+            const exportPr = rowButton("Export PR", () => {
+                closeDrawer();
+                dialogs.openExportPr?.(branch.name);
+            });
+            exportPr.setAttribute("aria-label", "Export PR for " + branch.name);
+            actions.append(exportPr);
+        }
         row.append(dot, name, sha, pill, stats, activity, actions);
         if (!badge) {
             const checkbox = document.createElement("input");
@@ -6137,6 +6161,249 @@ function initBranches() {
     });
     on("branches-close", "click", closeDrawer);
 }
+function safeHttpUrl(raw) {
+    if (!raw)
+        return null;
+    try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+    }
+    catch {
+        return null;
+    }
+}
+function exportableBranches(branches, requested) {
+    const names = [];
+    const seen = new Set();
+    const add = (name) => {
+        if (!name || seen.has(name))
+            return;
+        seen.add(name);
+        names.push(name);
+    };
+    if (requested)
+        add(requested);
+    const defaultBranch = branches.find(branch => branch.is_default || branch.name === "main");
+    if (defaultBranch)
+        add(defaultBranch.name);
+    for (const branch of branches) {
+        const kind = protection(branch);
+        if (kind === "Git remote" || kind === "backup")
+            continue;
+        add(branch.name);
+    }
+    if (!names.length)
+        add("main");
+    return names;
+}
+function renderExportSlice(slice) {
+    const card = textElement("article", "", "export-pr-slice");
+    const head = textElement("div", "", "export-pr-slice-head");
+    head.append(textElement("code", slice.branch, "mono"), textElement("span", "→", "muted"), textElement("code", slice.base_branch, "mono"), textElement("code", slice.git_sha.slice(0, 8), "export-pr-slice-meta"));
+    const counts = [
+        countNoun(slice.symbols.length, "symbol"),
+        countNoun(slice.files_written.length, "file written"),
+    ];
+    if (slice.files_deleted.length)
+        counts.push(countNoun(slice.files_deleted.length, "file deleted"));
+    card.append(head, textElement("span", counts.join(" · "), "export-pr-slice-meta"));
+    const prHref = safeHttpUrl(slice.pr_url);
+    if (prHref) {
+        const link = textElement("a", "Open PR: " + prHref, "export-pr-link");
+        link.href = prHref;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        card.append(link);
+    }
+    const compareHref = safeHttpUrl(slice.compare_url);
+    if (compareHref && compareHref !== prHref) {
+        const link = textElement("a", "Compare branch: " + compareHref, "export-pr-link");
+        link.href = compareHref;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        card.append(link);
+    }
+    if (slice.instructions) {
+        card.append(textElement("p", slice.instructions, "export-pr-instructions"));
+    }
+    return card;
+}
+function initExportPr() {
+    const dialog = byId("export-pr-dialog");
+    const form = byId("export-pr-form");
+    const refSelect = byId("export-pr-ref");
+    const baseHint = byId("export-pr-base-hint");
+    const roleNote = byId("export-pr-role-note");
+    const titleInput = byId("export-pr-title-input");
+    const prefixInput = byId("export-pr-branch-prefix");
+    const draftCheck = byId("export-pr-draft");
+    const stackCheck = byId("export-pr-stack");
+    const pushCheck = byId("export-pr-push");
+    const openPrCheck = byId("export-pr-open-pr");
+    const dryRunCheck = byId("export-pr-dry-run");
+    const status = byId("export-pr-status");
+    const resultBox = byId("export-pr-result");
+    const submit = byId("export-pr-submit");
+    if (!dialog || !form || !refSelect || !draftCheck || !stackCheck || !pushCheck || !openPrCheck || !dryRunCheck
+        || !status || !resultBox || !submit)
+        return;
+    const modal = dialog;
+    const exportForm = form;
+    const refEl = refSelect;
+    const draftEl = draftCheck;
+    const stackEl = stackCheck;
+    const pushEl = pushCheck;
+    const openPrEl = openPrCheck;
+    const dryRunEl = dryRunCheck;
+    const statusEl = status;
+    const resultEl = resultBox;
+    const submitEl = submit;
+    let repoId;
+    let busy = false;
+    function syncOptions() {
+        const dry = dryRunEl.checked;
+        pushEl.disabled = busy || dry;
+        if (dry) {
+            openPrEl.disabled = true;
+        }
+        else {
+            if (!pushEl.checked)
+                openPrEl.checked = false;
+            openPrEl.disabled = busy || !pushEl.checked;
+        }
+        draftEl.disabled = busy;
+        stackEl.disabled = busy;
+        dryRunEl.disabled = busy;
+        refEl.disabled = busy || !refEl.options.length;
+        if (titleInput)
+            titleInput.disabled = busy;
+        if (prefixInput)
+            prefixInput.disabled = busy;
+        submitEl.disabled = busy || !repoId;
+        submitEl.textContent = busy
+            ? (dry ? "Running dry run…" : "Exporting PR…")
+            : (dry ? "Preview export" : "Export PR");
+    }
+    function renderReport(report) {
+        resultEl.replaceChildren();
+        if (!report.slices.length) {
+            resultEl.hidden = true;
+            setMessage(statusEl, "No changes ahead of base to export.", "info");
+            return;
+        }
+        const summary = report.dry_run
+            ? "Dry run prepared " + countNoun(report.slices.length, "PR slice") + "."
+            : report.pushed
+                ? "Exported and pushed " + countNoun(report.slices.length, "PR slice") + "."
+                : "Prepared " + countNoun(report.slices.length, "local PR branch") + ".";
+        setMessage(statusEl, summary, "good");
+        resultEl.replaceChildren(...report.slices.map(renderExportSlice));
+        resultEl.hidden = false;
+    }
+    function closeExportDialog() {
+        if (modal.open)
+            modal.close();
+    }
+    dialogs.openExportPr = function openExportPrDialog(branchName) {
+        const repo = currentRepo();
+        if (!repo)
+            return;
+        if (!busy) {
+            repoId = repo.repo_id;
+            exportForm.reset();
+            pushEl.checked = true;
+            openPrEl.checked = true;
+            const choices = exportableBranches(repo.branches ?? [], branchName);
+            refEl.replaceChildren(...choices.map(name => new Option(name, name)));
+            refEl.value = branchName && choices.includes(branchName) ? branchName : (choices[0] ?? "main");
+            if (baseHint) {
+                const tracking = repo.git_sync?.tracking_ref || "origin-main";
+                baseHint.textContent = "Repository: " + repo.repo_id + " · Base tracking ref: " + tracking;
+            }
+            if (roleNote) {
+                const readOnly = getLatestStatus()?.auth_summary?.caller_role === "read";
+                roleNote.textContent = readOnly
+                    ? "Read-only session: exporting a PR requires a commit or admin access key. Sign out and log in with a commit/admin token, or run sace pr in your terminal."
+                    : "";
+                roleNote.hidden = !readOnly;
+            }
+            setMessage(statusEl, "");
+            resultEl.replaceChildren();
+            resultEl.hidden = true;
+            syncOptions();
+        }
+        if (!modal.open)
+            modal.showModal();
+        refEl.focus();
+    };
+    async function submitExportPr(event) {
+        event.preventDefault();
+        if (busy || !repoId)
+            return;
+        const selectedRef = refEl.value.trim();
+        const title = titleInput?.value.trim() ?? "";
+        const prefix = prefixInput?.value.trim() ?? "";
+        const dryRun = dryRunEl.checked;
+        const push = !dryRun && pushEl.checked;
+        const openPr = push && openPrEl.checked;
+        const payload = {
+            draft: draftEl.checked,
+            stack: stackEl.checked,
+            dry_run: dryRun,
+            push,
+            open_pr: openPr,
+        };
+        if (selectedRef)
+            payload.ref = selectedRef;
+        if (title)
+            payload.title = title;
+        if (prefix)
+            payload.branch_prefix = prefix;
+        busy = true;
+        resultEl.replaceChildren();
+        resultEl.hidden = true;
+        const progressText = dryRun ? "Running PR export dry run…" : "Exporting PR…";
+        setMessage(statusEl, progressText, "info");
+        syncOptions();
+        try {
+            const reply = await request(repoPath(repoId) + "/git/pr", "POST", payload, undefined, delayMs => setMessage(statusEl, delayMs === null ? progressText : modalRetryMessage(delayMs), "info"));
+            if (reply.report) {
+                renderReport(reply.report);
+                if (!reply.report.dry_run)
+                    await poll();
+            }
+            else {
+                setMessage(statusEl, "Export completed.", "good");
+            }
+        }
+        catch (error) {
+            if (error instanceof HttpError && error.status === 403) {
+                setMessage(statusEl, "Permission denied (read-only access key). Exporting a PR requires a commit or admin token — sign out and log in with a commit/admin key, or run sace pr in your terminal.", "bad");
+            }
+            else if (error instanceof HttpError && error.status === 401) {
+                setMessage(statusEl, "Authentication required. Sign in with a commit or admin access key to export a PR.", "bad");
+            }
+            else {
+                setMessage(statusEl, errorMessage(error), "bad");
+            }
+        }
+        finally {
+            busy = false;
+            syncOptions();
+        }
+    }
+    pushEl.addEventListener("change", syncOptions);
+    dryRunEl.addEventListener("change", syncOptions);
+    on("export-pr-close", "click", event => {
+        event.preventDefault();
+        closeExportDialog();
+    });
+    on("export-pr-cancel", "click", event => {
+        event.preventDefault();
+        closeExportDialog();
+    });
+    exportForm.addEventListener("submit", submitExportPr);
+}
 /** Openers registered by each dialog's init; they close over that dialog's DOM state. */
 const dialogs = {};
 function openAddDialog() {
@@ -6146,17 +6413,30 @@ function initModals() {
     initAdd();
     initResolve();
     initBranches();
+    initExportPr();
     initHeaderSync();
-    on("hdr-export-pr-btn", "click", () => dialogs.openBranches?.());
+    on("hdr-export-pr-btn", "click", () => dialogs.openExportPr?.());
     on("repo-add-quick", "click", openAddDialog);
     on("sync-chip", "click", () => dialogs.openResolve?.());
     on("branches-open-btn", "click", () => dialogs.openBranches?.());
 }
 function initHeaderSync() {
     const button = byId("hdr-sync-git-btn");
+    const status = byId("hdr-sync-status");
     if (!button)
         return;
     const label = button.textContent;
+    let clearTimer;
+    const setSyncNotice = (message, tone, autoHideMs) => {
+        clearTimeout(clearTimer);
+        if (status) {
+            setMessage(status, message, tone);
+            status.title = message;
+            if (autoHideMs && message) {
+                clearTimer = setTimeout(() => setMessage(status, ""), autoHideMs);
+            }
+        }
+    };
     button.addEventListener("click", async () => {
         const repository = currentRepo();
         if (!repository || button.disabled)
@@ -6168,12 +6448,18 @@ function initHeaderSync() {
         button.disabled = true;
         button.setAttribute("aria-busy", "true");
         button.textContent = "Syncing…";
+        setSyncNotice("", "info");
         try {
             await request(repoPath(repository.repo_id) + "/git/pull", "POST", {});
             button.title = "Git sync complete";
+            setSyncNotice("Synced", "good", 4000);
         }
         catch (error) {
-            button.title = errorMessage(error);
+            const detail = error instanceof HttpError && error.status === 403
+                ? "Sync requires a commit/admin key"
+                : errorMessage(error);
+            button.title = detail;
+            setSyncNotice(detail, "bad");
         }
         finally {
             await poll();

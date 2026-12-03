@@ -256,7 +256,7 @@ async fn pr(home: &Path, args: &[String]) -> Result<()> {
         ],
         0,
     )?;
-    let token = std::fs::read_to_string(home.join("local-admin.token"))?;
+    let token = daemon::read_admin_token(home)?;
     let api = daemon::local_client(token, None)?;
     let status = daemon::request(&api, "/v1/repos", None).await?;
     let repo = select_repo(&status, options.value("repo"))?;
@@ -366,7 +366,7 @@ async fn diff(home: &Path, args: &[String]) -> Result<()> {
         options.positional.first().copied(),
         options.value("path-prefix"),
     )?;
-    let token = std::fs::read_to_string(home.join("local-admin.token"))?;
+    let token = daemon::read_admin_token(home)?;
     let api = daemon::local_client(token, None)?;
     let status = daemon::request(&api, "/v1/repos", None).await?;
     let repo = select_repo(&status, options.value("repo"))?;
