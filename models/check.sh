@@ -226,6 +226,8 @@ check_dag() {
   tlc $f "bug: pure crate imports I/O -> purity broken"          dag_bug_pure_imports_io                   "invPureBoundary"          violation
   tlc $f "bug: skip downstream check  -> broken main"            dag_bug_skip_downstream_on_contract_break "invIncrementalCheckSound" violation
   tlc $f "bug: test edited crate only -> missed failure"         dag_bug_tests_edited_only                 "invImpactTestsSound"      violation
+  tlc $f "real: suite scope keeps every required test"           suite_scope_real                          "invSuiteScopeSound"       ok
+  tlc $f "bug: scope drops out-of-scope test -> missed test"     suite_scope_bug_drop_outside              "invSuiteScopeSound"       violation
   obs $f "reachable: single-crate edit lands"                    dag_real                                  "obsSingleCrateLanded"
   obs $f "reachable: contract change lands with fixup"           dag_real                                  "obsContractChangeLanded"
   obs $f "reachable: cascading contract change lands"            dag_real                                  "obsCascadeLanded"
