@@ -60,6 +60,11 @@ pub struct ImpactTestPlan {
     pub suggested_filters: BTreeMap<String, Vec<String>>,
 }
 
+/// Whether the runner conventions recognize a symbol as a test for edit policy.
+pub fn is_test(symbol: &SymbolVersion, path: &str) -> bool {
+    classify_test(symbol, path).is_some()
+}
+
 /// The test runner owning a test symbol and the names selecting it, or `None` when `sv` (in
 /// the container at `path`) is not a test. A test whose names cannot be derived yields
 /// `Some((runner, []))`. PHP tests keep the adapter's `Class::method` name as their
@@ -95,7 +100,7 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
         return go_test_name(sv).map(|name| ("go", vec![name]));
     }
     if matches!(ext, "java" | "kt" | "groovy" | "scala")
-        && path.contains("/src/test/")
+        && (path.starts_with("src/test/") || path.contains("/src/test/"))
         && (sv.kind == "test"
             || matches!(sv.kind.as_str(), "class" | "struct" | "object")
             || sv.body.contains("@Test"))
@@ -122,7 +127,7 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
         if sv.kind == "test" {
             return Some(("node", vec![sv.display_name.clone()]));
         }
-        if !is_js_test_path(path) && !file.contains("_test.") {
+        if !is_js_test_path(path) {
             return None;
         }
         return js_test_name(&sv.body).map(|n| ("node", n.into_iter().collect()));
@@ -644,7 +649,13 @@ fn is_swift_test_path(path: &str, stem: &str) -> bool {
 
 pub(crate) fn is_js_test_path(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
-    file.contains(".test.") || file.contains(".spec.") || path.split('/').any(|p| p == "__tests__")
+    [".test.", ".spec.", "_test.", "_spec."]
+        .iter()
+        .any(|part| file.contains(part))
+        || file
+            .split_once('.')
+            .is_some_and(|(stem, _)| matches!(stem, "test" | "spec"))
+        || path.split('/').any(|p| p == "__tests__")
 }
 
 /// Suite path ownership, including the invocation working directory.
@@ -902,6 +913,139 @@ mod tests {
                 ("frontend/qa/load.ts", "loads metadata")
             ]
         );
+    }
+
+    #[test]
+    fn opaque_suite_helpers_still_check_unresolved_callers() {
+        let helper = sym(
+            "helper",
+            "a",
+            "typescript",
+            "function",
+            "makeUser",
+            "function makeUser() {}",
+            &[],
+        );
+        let reachable = sym(
+            "known",
+            "a",
+            "typescript",
+            "test",
+            "known",
+            "test('known', makeUser)",
+            &["helper"],
+        );
+        let mut hidden = sym(
+            "hidden",
+            "b",
+            "typescript",
+            "test",
+            "hidden",
+            "test('hidden', makeUser)",
+            &[],
+        );
+        hidden.refs.insert(DependencyEdge {
+            to: "makeUser".into(),
+            kind: EdgeKind::Unresolved,
+        });
+        let (store, snap) = store_of(snapshot(
+            &[
+                ("a", "typescript", "qa/a.test.ts"),
+                ("b", "typescript", "qa/b.test.ts"),
+            ],
+            vec![helper, reachable, hidden],
+        ));
+        let scope = SuiteScope {
+            cwd: "qa".into(),
+            matches: vec!["qa/**/*.ts".into()],
+            allow_opaque: true,
+        };
+        let plan =
+            find_with_suites(&store, &snap, &ids(&["helper"]), &BTreeSet::new(), &[scope]).unwrap();
+        assert!(
+            plan.fallback_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("unresolved") && why.contains("makeUser")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn runner_discovery_recognizes_bare_and_underscore_names_and_root_gradle_tests() {
+        let js = sym(
+            "test",
+            "c",
+            "typescript",
+            "expression",
+            "call",
+            "test('runs', f)",
+            &[],
+        );
+        for file in ["qa/router_spec.ts", "qa/test.js", "qa/spec.js", "test.ts"] {
+            assert!(classify_test(&js, file).is_some(), "{file}");
+        }
+        let java = sym(
+            "jvm",
+            "j",
+            "java",
+            "class",
+            "SmokeTest",
+            "class SmokeTest {}",
+            &[],
+        );
+        assert_eq!(
+            classify_test(&java, "src/test/java/SmokeTest.java")
+                .unwrap()
+                .0,
+            "gradle"
+        );
+    }
+
+    #[test]
+    fn policy_callback_protects_runner_tests_and_allows_production_test_prefixed_names() {
+        use sace_engine::CommitEngine;
+        use sace_model::{CallerPolicyScope, RepoPolicy};
+        let policy = RepoPolicy {
+            deny_test_weakening: true,
+            ..RepoPolicy::default()
+        };
+        for (attribute, name, denied) in [
+            ("#[rstest]\n", "case", true),
+            ("#[test_case(1)]\n", "case", true),
+            ("#[wasm_bindgen_test]\n", "case", true),
+            ("#[quickcheck]\n", "case", true),
+            ("", "testConnection", false),
+        ] {
+            let body = format!("{attribute}fn {name}() {{ assert!(true); }}");
+            let before = sym("sym", "lib", "rust", "function", name, &body, &[]);
+            let (mut store, snap) = store_of(snapshot(
+                &[("lib", "rust", "src/lib.rs")],
+                vec![before.clone()],
+            ));
+            let mut engine = CommitEngine::new(1);
+            let tx_id = engine.begin_tx(&mut store, "agent", "main").unwrap();
+            let tx = engine.active_tx(tx_id).unwrap();
+            let mut after = before;
+            after.body = if denied {
+                format!("#[ignore]\n{body}")
+            } else {
+                format!("fn {name}() {{}}")
+            };
+            let result = CommitEngine::check_commit_policy_with_derived(
+                &store,
+                tx,
+                &snap,
+                &BTreeMap::from([("sym".into(), after)]),
+                &policy,
+                &CallerPolicyScope::unrestricted_admin(),
+                is_test,
+            );
+            assert_eq!(
+                matches!(result, Err(sace_engine::CommitError::PolicyDenied(_))),
+                denied,
+                "{attribute}: {result:?}"
+            );
+        }
     }
 
     fn sym(

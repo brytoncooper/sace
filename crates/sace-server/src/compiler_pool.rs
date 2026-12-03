@@ -742,6 +742,11 @@ impl RepoCommitter {
                             snapshot_id,
                             repo_root,
                         )
+                        .map(|policy| {
+                            let classify: sace_engine::policy::TestClassifier =
+                                sace_mcp::runner_impact::is_test;
+                            (policy, classify)
+                        })
                         .map_err(CommitError::PolicyUnavailable)
                     },
                 )
@@ -762,6 +767,7 @@ impl RepoCommitter {
                 &checked.derived_writes,
                 &repo_policy,
                 caller,
+                sace_mcp::runner_impact::is_test,
             )?;
         }
         Ok(match checked {

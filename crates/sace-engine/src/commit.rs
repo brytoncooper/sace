@@ -872,6 +872,7 @@ pub struct CommitEngine {
     max_staged_per_tx: usize,
     txs: BTreeMap<TxId, TxHandle>,
     policy: sace_model::RepoPolicy,
+    test_classifier: crate::policy::TestClassifier,
     caller_policy_scope: sace_model::CallerPolicyScope,
     /// Unresolved-edge ratchet stamped on every new tx (default [`UnresolvedRatchet::Off`]).
     unresolved_ratchet: UnresolvedRatchet,
@@ -894,9 +895,17 @@ impl CommitEngine {
             max_staged_per_tx,
             txs: BTreeMap::new(),
             policy: sace_model::RepoPolicy::default(),
+            test_classifier: crate::policy::no_test_classification,
             caller_policy_scope: sace_model::CallerPolicyScope::unrestricted_admin(),
             unresolved_ratchet: UnresolvedRatchet::Off,
         }
+    }
+
+    /// Supply application-owned test recognition for the edit policy.
+    #[must_use]
+    pub fn with_test_classifier(mut self, classifier: crate::policy::TestClassifier) -> Self {
+        self.test_classifier = classifier;
+        self
     }
 
     /// Sets the repository policy for subsequent stages and commits.
@@ -949,6 +958,7 @@ impl CommitEngine {
             &BTreeMap::new(),
             policy,
             caller,
+            crate::policy::no_test_classification,
         )
     }
 
@@ -963,8 +973,17 @@ impl CommitEngine {
         derived: &BTreeMap<SymbolId, SymbolVersion>,
         policy: &sace_model::RepoPolicy,
         caller: &sace_model::CallerPolicyScope,
+        classify: crate::policy::TestClassifier,
     ) -> Result<(), CommitError> {
-        crate::policy::check_tx(store, tx, head_snapshot_id, derived, policy, caller)
+        crate::policy::check_tx(
+            store,
+            tx,
+            head_snapshot_id,
+            derived,
+            policy,
+            caller,
+            classify,
+        )
     }
 
     /// Run an existing staging operation and admit the resulting overlay only if policy allows it.
@@ -987,6 +1006,7 @@ impl CommitEngine {
                 &BTreeMap::new(),
                 &self.policy,
                 &self.caller_policy_scope,
+                self.test_classifier,
             )?;
             Ok(value)
         });
@@ -2058,6 +2078,7 @@ impl CommitEngine {
                 &derived,
                 &self.policy,
                 &self.caller_policy_scope,
+                self.test_classifier,
             ) {
                 store.narrow_pin(&pin, tx.base_snapshot_id.clone())?;
                 return Err(error);
@@ -2543,6 +2564,7 @@ impl CommitEngine {
                 &checked.derived_writes,
                 &self.policy,
                 &self.caller_policy_scope,
+                self.test_classifier,
             )?;
 
             // Commit! Stamp new seq, build new snapshot & commit, CAS ref, release pin.
@@ -2624,7 +2646,7 @@ impl CommitEngine {
                 &checked,
                 meta,
                 &self.caller_policy_scope,
-                |_, _| Ok(self.policy.clone()),
+                |_, _| Ok((self.policy.clone(), self.test_classifier)),
             ) {
                 Ok(Phase2DeltaOutcome::Landed { commit, .. }) => {
                     self.txs.remove(&tx_id);
@@ -3176,7 +3198,12 @@ pub fn phase2_cas_delta(
         checked_delta,
         meta,
         &sace_model::CallerPolicyScope::unrestricted_admin(),
-        |_, _| Ok(sace_model::RepoPolicy::default()),
+        |_, _| {
+            Ok((
+                sace_model::RepoPolicy::default(),
+                crate::policy::no_test_classification,
+            ))
+        },
     )
 }
 
@@ -3509,7 +3536,13 @@ pub fn phase2_cas_delta_with_policy(
     checked_delta: &CheckedDeltaTx,
     meta: &CommitMeta,
     caller: &sace_model::CallerPolicyScope,
-    load_policy: impl FnOnce(&dyn ObjectStore, &str) -> Result<sace_model::RepoPolicy, CommitError>,
+    load_policy: impl FnOnce(
+        &dyn ObjectStore,
+        &str,
+    ) -> Result<
+        (sace_model::RepoPolicy, crate::policy::TestClassifier),
+        CommitError,
+    >,
 ) -> Result<Phase2DeltaOutcome, CommitError> {
     let checked = &checked_delta.checked;
     let ops = tx.container_ops();
@@ -3595,7 +3628,7 @@ pub fn phase2_cas_delta_with_policy(
         });
     }
 
-    let policy = load_policy(store, &head_snap_id)?;
+    let (policy, classify) = load_policy(store, &head_snap_id)?;
     CommitEngine::check_commit_policy_with_derived(
         store,
         tx,
@@ -3603,6 +3636,7 @@ pub fn phase2_cas_delta_with_policy(
         &checked.derived_writes,
         &policy,
         caller,
+        classify,
     )?;
 
     // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.

@@ -1521,6 +1521,7 @@ impl RanInstall {
             &derived,
             &policy,
             plan.caller,
+            crate::runner_impact::is_test,
         )
         .map_err(DepsError::from_policy_error)?;
         Ok(delta)

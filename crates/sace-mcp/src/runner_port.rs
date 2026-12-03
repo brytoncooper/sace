@@ -218,29 +218,47 @@ pub(super) fn default_owner(path: &str, language: &str) -> &'static str {
         .map_or("node", |(name, _, _)| *name)
 }
 
-pub(super) fn suite_runner_owns(
-    suite: &crate::repo_config::TestSuite,
-    test: &ImpactedTest,
-) -> bool {
+fn registered(name: &str) -> Option<&'static Runner> {
+    RUNNERS
+        .iter()
+        .find(|runner| runner.name == name || runner.programs.contains(&name))
+}
+
+pub(super) fn known_runner(name: &str) -> bool {
+    registered(name).is_some()
+}
+
+fn suite_runner(suite: &ResolvedSuite, root: Option<&Path>) -> Option<&'static Runner> {
     if let Some(name) = &suite.runner {
-        return RUNNERS
-            .iter()
-            .find(|runner| runner.name == name)
-            .is_some_and(|runner| runner.owns(test));
+        return registered(name);
     }
-    let Some((program, args)) = suite.command.split_first() else {
-        return false;
-    };
+    let (program, args) = suite.command.split_first()?;
     parse(
         program,
         args,
         suite.cwd.clone().unwrap_or_default(),
-        None,
-        false,
+        root,
+        true,
     )
     .ok()
     .flatten()
-    .is_some_and(|call| call.runner.owns(test))
+    .map(|call| call.runner)
+}
+
+pub(super) fn suite_scope(suite: &ResolvedSuite, root: Option<&Path>) -> SuiteScope {
+    SuiteScope {
+        allow_opaque: suite.narrow.is_some() || suite_runner(suite, root).is_some(),
+        cwd: suite.cwd.clone().unwrap_or_default(),
+        matches: suite.matches.clone(),
+    }
+}
+
+pub(super) fn suite_runner_owns(
+    suite: &ResolvedSuite,
+    test: &ImpactedTest,
+    root: Option<&Path>,
+) -> bool {
+    suite_runner(suite, root).is_some_and(|runner| runner.owns(test))
 }
 
 /// Identify the registered runner reached by a command.
@@ -290,9 +308,6 @@ fn parse<'a>(
             script_args: Vec::new(),
         }));
     }
-    if !scripts {
-        return Ok(None);
-    }
     let Some((name, offset)) = script_name(tool, own, root, &cwd) else {
         if matches!(tool, "pnpm" | "yarn") {
             let sub = manager_action(own);
@@ -305,6 +320,9 @@ fn parse<'a>(
         }
         return Ok(None);
     };
+    if !scripts {
+        return Ok(None);
+    }
     let Some(body) = package_script(root, &cwd, name) else {
         return Ok(None);
     };
@@ -514,9 +532,7 @@ fn narrow(
         Err(reason) => return Err(reason),
     };
     let runner = match declared {
-        Some(name) => RUNNERS
-            .iter()
-            .find(|r| r.name == name || r.programs.contains(&name)),
+        Some(name) => registered(name),
         None => parsed.as_ref().map(|c| c.runner),
     };
     if let (Some(declared), Some(call)) = (declared, &parsed)
@@ -559,8 +575,14 @@ fn narrow(
             .tests
             .iter()
             .filter(|t| {
-                scope.contains(&t.path)
-                    && (!scope.matches.is_empty() || runner.is_none_or(|r| r.owns(t)))
+                let owned = runner.is_some_and(|r| r.owns(t));
+                (scope.contains(&t.path)
+                    && (!scope.matches.is_empty() || owned || runner.is_none()))
+                    || (template.is_none()
+                        && owned
+                        && runner.is_some_and(|r| {
+                            matches!(r.selection, Selection::Names | Selection::Module)
+                        }))
             })
             .cloned()
             .collect(),
@@ -705,7 +727,7 @@ fn name_selection(
             return Err("PHPUnit already has a filter whose regex semantics are ambiguous".into());
         }
         // PHPUnit treats a plain filter as a case-insensitive substring.
-        let merged = format!("/(?=.*{})(?:{})/i", regex_escape(prior), filters[1]);
+        let merged = format!("/^(?=.*{}).*(?:{})/i", regex_escape(prior), filters[1]);
         args.splice(*i..*i + used, ["--filter".into(), merged]);
     } else if !given.is_empty() {
         return Err(format!(
@@ -714,8 +736,8 @@ fn name_selection(
         ));
     } else {
         if runner == "cargo" {
-            if let Some(split) = args.iter().position(|a| a == "--") {
-                if args[split + 1..].iter().any(|a| !a.starts_with('-')) {
+            if let Some(split) = own.iter().position(|a| a == "--") {
+                if cargo_harness_has_selection(&own[split + 1..]) {
                     return Err("cargo already selects tests with positional filters".into());
                 }
                 filters.remove(0);
@@ -739,6 +761,23 @@ fn name_selection(
         names: names.into_iter().collect(),
         how: "test filter(s)".into(),
     }))
+}
+
+fn cargo_harness_has_selection(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--test-threads" | "--format" | "--color" | "--logfile" => {
+                if args.next().is_none() {
+                    return true;
+                }
+            }
+            "--" => return true,
+            value if !value.starts_with('-') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn cargo_positional(args: &[String]) -> bool {
@@ -813,20 +852,22 @@ fn file_selection(
             index += used;
             continue;
         }
-        if !matches!(
-            arg.as_str(),
-            "test" | "--" | "--ci" | "--runInBand" | "--no-watch" | "--silent"
-        ) {
+        let bun_execution_flag = call.runner.name == "bun"
+            && matches!(
+                arg.as_str(),
+                "--isolate" | "--coverage" | "--bail" | "--concurrent"
+            );
+        if !bun_execution_flag
+            && !matches!(
+                arg.as_str(),
+                "test" | "--" | "--ci" | "--runInBand" | "--no-watch" | "--silent"
+            )
+        {
             return Err("the command already has options or file selectors with unknown selection semantics".into());
         }
         index += 1;
     }
-    if !matched
-        && tests.iter().any(|t| {
-            let file = t.path.rsplit('/').next().unwrap_or(&t.path);
-            !(is_js_test_path(&t.path) || call.runner.name == "deno" && file.contains("_test."))
-        })
-    {
+    if !matched && tests.iter().any(|t| !is_js_test_path(&t.path)) {
         return Err(
             "an impacted test uses custom discovery; declare the suite's match globs".into(),
         );
@@ -898,21 +939,47 @@ fn custom_discovery(root: &Path, cwd: &str, runner: &str) -> bool {
                         })
                     }
                     "vitest" => {
-                        name.starts_with("vitest.config.")
-                            || name.starts_with("vite.config.")
-                            || name.starts_with("vitest.workspace.")
+                        name.starts_with("vitest.workspace.")
+                            || ((name.starts_with("vitest.config.")
+                                || name.starts_with("vite.config."))
+                                && file_changes_discovery(
+                                    &entry.path(),
+                                    &["include", "projects", "workspace", "root", "dir"],
+                                ))
                     }
                     "jest" if name == "package.json" => fs::read_to_string(entry.path())
                         .ok()
                         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                        .is_some_and(|json| json.get("jest").is_some()),
-                    "jest" => name.starts_with("jest.config."),
+                        .and_then(|json| json.get("jest").cloned())
+                        .is_some_and(|jest| {
+                            JEST_DISCOVERY.iter().any(|key| jest.get(key).is_some())
+                        }),
+                    "jest" => {
+                        name.starts_with("jest.config.")
+                            && file_changes_discovery(&entry.path(), JEST_DISCOVERY)
+                    }
                     "deno" => matches!(name.as_ref(), "deno.json" | "deno.jsonc"),
                     "playwright" => name.starts_with("playwright.config."),
                     "bun" => name == "bunfig.toml",
                     _ => false,
                 }
             })
+    })
+}
+
+const JEST_DISCOVERY: &[&str] = &[
+    "testMatch",
+    "testRegex",
+    "projects",
+    "rootDir",
+    "roots",
+    "preset",
+];
+
+fn file_changes_discovery(path: &Path, keys: &[&str]) -> bool {
+    fs::read_to_string(path).map_or(true, |text| {
+        text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .any(|word| keys.contains(&word))
     })
 }
 
@@ -1835,13 +1902,13 @@ mod tests {
         let local = LocalConfig::parse(
             r#"
             [tests.unit]
-            runner = "custom"
+            runner = "bun"
             narrow = { files = "{files}", names = ["--name", "{names_regex}"] }
         "#,
         )
         .unwrap();
         let suite = config.resolve_suite("unit", Some(&local)).unwrap();
-        assert_eq!(suite.runner.as_deref(), Some("custom"));
+        assert_eq!(suite.runner.as_deref(), Some("bun"));
         let plan = ImpactTestPlan {
             tests: vec![test("test/math.ts", "node", "add (fast)")],
             ..ImpactTestPlan::default()
@@ -1860,6 +1927,203 @@ mod tests {
         let (narrowed, impact) = apply_impact_plan(spec("bun", &["test", "-t", "fast"]), &plan);
         assert_eq!(narrowed.args, ["test", "-t", "fast", "./src/math.test.ts"]);
         assert!(impact.tests.is_some());
+    }
+
+    #[test]
+    fn phpunit_intersection_matches_a_namespaced_test_after_the_prefix() {
+        let plan = ImpactTestPlan {
+            tests: vec![test(
+                "tests/Unit/FooTest.php",
+                "phpunit",
+                r"Tests\Unit\FooTest::testBar",
+            )],
+            ..ImpactTestPlan::default()
+        };
+        let (narrowed, _) = apply_impact_plan(spec("phpunit", &["--filter", "Unit"]), &plan);
+        assert_eq!(
+            narrowed.args,
+            [
+                "--filter",
+                r"/^(?=.*Unit).*(?:Tests\\Unit\\FooTest::testBar)/i"
+            ]
+        );
+    }
+
+    #[test]
+    fn name_filters_keep_impacted_tests_outside_suite_cwd_and_match() {
+        let config = RepoConfig::parse(
+            r#"
+            [tests.workspace]
+            command = ["cargo", "test", "--workspace", "--", "--test-threads", "1"]
+            cwd = "crates/x"
+            match = ["crates/x/**/*.rs"]
+        "#,
+        )
+        .unwrap();
+        let suite = config.resolve_suite("workspace", None).unwrap();
+        let mut command = spec(
+            "cargo",
+            &["test", "--workspace", "--", "--test-threads", "1"],
+        );
+        command.cwd.clone_from(&suite.cwd);
+        let plan = ImpactTestPlan {
+            tests: vec![
+                test("crates/x/src/lib.rs", "cargo", "test_x"),
+                test("crates/y/src/lib.rs", "cargo", "test_y"),
+            ],
+            ..ImpactTestPlan::default()
+        };
+        let (result, impact) = apply_in_suite(command, &plan, None, Some(&suite));
+        assert_eq!(
+            result.args,
+            [
+                "test",
+                "--workspace",
+                "--",
+                "--test-threads",
+                "1",
+                "test_x",
+                "test_y"
+            ],
+            "{impact:?}"
+        );
+
+        let mut pytest = spec("pytest", &["../shared/tests"]);
+        pytest.cwd = Some("app".into());
+        let plan = ImpactTestPlan {
+            tests: vec![test("shared/tests/test_common.py", "pytest", "test_common")],
+            ..ImpactTestPlan::default()
+        };
+        let (result, impact) = apply_impact_plan(pytest, &plan);
+        assert_eq!(
+            result.args,
+            ["../shared/tests", "-k", "test_common"],
+            "{impact:?}"
+        );
+    }
+
+    #[test]
+    fn configured_bun_isolate_suite_narrows() {
+        let config = RepoConfig::parse(
+            r#"
+            [tests.frontend]
+            command = ["bun", "test", "--isolate"]
+        "#,
+        )
+        .unwrap();
+        let suite = config.resolve_suite("frontend", None).unwrap();
+        let plan = ImpactTestPlan {
+            tests: vec![test("src/math_spec.ts", "node", "adds")],
+            ..ImpactTestPlan::default()
+        };
+        let (narrowed, impact) = apply_in_suite(
+            spec("bun", &["test", "--isolate"]),
+            &plan,
+            None,
+            Some(&suite),
+        );
+        assert_eq!(
+            narrowed.args,
+            ["test", "--isolate", "./src/math_spec.ts", "-t", "adds"],
+            "{impact:?}"
+        );
+    }
+
+    #[test]
+    fn jest_deno_and_playwright_use_their_own_file_arguments() {
+        for (runner, file, expected) in [
+            (
+                "jest",
+                "qa/spec.js",
+                &["--runTestsByPath", "./qa/spec.js"][..],
+            ),
+            ("deno", "qa/test.ts", &["test", "./qa/test.ts"]),
+            ("playwright", "qa/a.spec.ts", &["test", r"qa\/a\.spec\.ts"]),
+        ] {
+            let plan = ImpactTestPlan {
+                tests: vec![test(file, "node", "works")],
+                ..ImpactTestPlan::default()
+            };
+            let args = if runner == "jest" {
+                &[][..]
+            } else {
+                &["test"][..]
+            };
+            let (narrowed, impact) = apply_impact_plan(spec(runner, args), &plan);
+            assert_eq!(narrowed.args, expected, "{impact:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_overrides_fall_back_and_standard_vitest_config_still_narrows() {
+        let fixture = ScratchDir::create().unwrap();
+        let root = fixture.path();
+        let plan = ImpactTestPlan {
+            tests: vec![test("qa/a.test.ts", "node", "works")],
+            ..ImpactTestPlan::default()
+        };
+        let run = |command| apply_in_suite(spec(command, &[]), &plan, Some(root), None).1;
+        let config = root.join("vite.config.ts");
+        fs::write(&config, "export default { test: { globals: true } }").unwrap();
+        assert!(run("vitest").tests.is_some());
+        fs::write(
+            &config,
+            "export default { test: { include: ['qa/**/*.ts'] } }",
+        )
+        .unwrap();
+        assert!(
+            run("vitest")
+                .note
+                .unwrap()
+                .contains("change test discovery")
+        );
+        fs::write(
+            root.join("jest.config.js"),
+            "module.exports = { testMatch: ['qa/**'] }",
+        )
+        .unwrap();
+        assert!(run("jest").note.unwrap().contains("change test discovery"));
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\npython_files = specs_*.py",
+        )
+        .unwrap();
+        assert!(
+            run("pytest")
+                .note
+                .unwrap()
+                .contains("change test discovery")
+        );
+    }
+
+    #[test]
+    fn package_scripts_can_invoke_a_runner_through_pnpm_or_yarn() {
+        let fixture = ScratchDir::create().unwrap();
+        let root = fixture.path();
+        let plan = ImpactTestPlan {
+            tests: vec![test("qa/a.test.ts", "node", "works")],
+            ..ImpactTestPlan::default()
+        };
+        for manager in ["pnpm", "yarn"] {
+            fs::write(
+                root.join("package.json"),
+                format!(r#"{{"scripts":{{"test":"{manager} vitest"}}}}"#),
+            )
+            .unwrap();
+            let (result, impact) = apply_in_suite(spec("npm", &["test"]), &plan, Some(root), None);
+            assert_eq!(result.args, ["test", "--", "qa/a.test.ts"], "{impact:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_runner_names_are_rejected_in_committed_and_local_config() {
+        let config = r#"[tests.unit]
+            command = ["wrapper"]
+            runner = "typo"
+            narrow = { files = "{files}" }
+        "#;
+        assert!(RepoConfig::parse(config).is_err());
+        assert!(LocalConfig::parse(config).is_err());
     }
 
     #[test]
