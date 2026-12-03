@@ -226,7 +226,21 @@ mod evaluation {
 
     fn is_test(symbol: &SymbolVersion, path: &str) -> bool {
         symbol.kind.eq_ignore_ascii_case("test")
-            || crate::classify_test(symbol, path).is_some()
+            || symbol
+                .display_name
+                .rsplit(['.', ':', '/'])
+                .next()
+                .is_some_and(|name| {
+                    ["test", "Test", "Benchmark", "Fuzz", "Example"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                })
+            || [
+                "#[test]", "::test]", "::test(", "#[Test]", "@test", "@Test", "test(", "it(",
+                "run ",
+            ]
+            .iter()
+            .any(|marker| symbol.body.contains(marker))
             || path
                 .split('/')
                 .any(|part| matches!(part, "test" | "tests" | "__tests__"))

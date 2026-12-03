@@ -2,10 +2,12 @@
 //! ([`sace_engine::impact`]) over an OPEN transaction (its staged writes are the seeds) or a
 //! committed ref (explicit `symbol_ids`).
 
-use crate::test_runner::{self, ImpactRun, TestRunSpec};
+use crate::repo_config::ResolvedSuite;
+use crate::runner_impact::{SuiteScope, find_impacted_tests_in_tx, find_with_suites};
+use crate::runner_port;
+use crate::test_runner::{ImpactRun, TestRunSpec};
 use crate::{McpServer, repo_config, string_list, to_json};
 use sace_engine::ObjectStore;
-use sace_engine::impact::{find_impacted_tests, find_impacted_tests_in_tx};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -23,7 +25,7 @@ impl McpServer {
         })
     }
 
-    /// `find_impacted_tests`: the exact [`sace_engine::ImpactTestPlan`] JSON.
+    /// `find_impacted_tests`: the exact [`crate::runner_impact::ImpactTestPlan`] JSON.
     pub(crate) fn find_impacted_tests_tool(
         &self,
         store: &dyn ObjectStore,
@@ -34,7 +36,11 @@ impl McpServer {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let (plan, config) = if let Some(tx_id) = params.get("tx_id").and_then(Value::as_u64) {
+        let local = self.local_config();
+        let local_suites = local.as_ref().ok().and_then(Option::as_ref);
+        let (plan, config, suites) = if let Some(tx_id) =
+            params.get("tx_id").and_then(Value::as_u64)
+        {
             if params.get("ref").is_some_and(|r| !r.is_null()) {
                 return Err(
                     "`find_impacted_tests`: `tx_id` and `ref` are mutually exclusive".into(),
@@ -44,8 +50,12 @@ impl McpServer {
                 .commit_engine
                 .active_tx(tx_id)
                 .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-            let plan = find_impacted_tests_in_tx(store, tx, &symbols);
-            (plan, repo_config::snapshot::load_in_tx(store, tx))
+            let config = repo_config::snapshot::load_in_tx(store, tx);
+            let suites =
+                effective_suites(config.as_ref().ok().and_then(Option::as_ref), local_suites);
+            let scopes: Vec<_> = suites.values().map(suite_scope).collect();
+            let plan = find_impacted_tests_in_tx(store, tx, &symbols, &scopes);
+            (plan, config, suites)
         } else {
             if symbols.is_empty() {
                 return Err(
@@ -53,30 +63,46 @@ impl McpServer {
                 );
             }
             let snapshot_id = Self::head_snapshot_id(store, ref_name)?;
-            let plan = find_impacted_tests(store, &snapshot_id, &symbols, &BTreeSet::new());
-            (plan, repo_config::snapshot::load(store, &snapshot_id))
+            let config = repo_config::snapshot::load(store, &snapshot_id);
+            let suites =
+                effective_suites(config.as_ref().ok().and_then(Option::as_ref), local_suites);
+            let scopes: Vec<_> = suites.values().map(suite_scope).collect();
+            let plan = find_with_suites(store, &snapshot_id, &symbols, &BTreeSet::new(), &scopes);
+            (plan, config, suites)
         };
         let plan = plan.map_err(|e| e.to_string())?;
         let mut out = to_json(&plan)?;
         if let Value::Object(fields) = &mut out {
-            match config {
-                Ok(Some(config)) if !config.tests.is_empty() => {
-                    let (suites, unmatched) = suites_json(&config, &plan);
-                    fields.insert("suites".into(), suites);
-                    fields.insert("unmatched_tests".into(), unmatched);
+            if !suites.is_empty() {
+                let (grouped, unmatched) = suites_json(&suites, &plan);
+                if let Some(Value::Array(tests)) = fields.get_mut("tests") {
+                    for (row, test) in tests.iter_mut().zip(&plan.tests) {
+                        let owners: Vec<_> = suites
+                            .iter()
+                            .filter(|(_, suite)| suite_owns(suite, test))
+                            .map(|(name, _)| name)
+                            .collect();
+                        if let [owner] = owners.as_slice() {
+                            row["runner"] = json!(owner);
+                        }
+                        row["suites"] = json!(owners);
+                    }
                 }
-                Ok(_) => {}
-                // Selection still answers; the config problem is reported beside it.
-                Err(e) => {
-                    fields.insert("config_error".into(), json!(e.to_string()));
-                }
+                fields.insert("suites".into(), grouped);
+                fields.insert("unmatched_tests".into(), unmatched);
+            }
+            if let Err(e) = config {
+                fields.insert("config_error".into(), json!(e.to_string()));
+            }
+            if let Err(e) = local {
+                fields.insert("local_config_error".into(), json!(e));
             }
         }
         Ok(out)
     }
 
     /// `run_tests` with `impacted_only`: narrow `spec` to the open tx's impacted tests (see
-    /// [`test_runner::apply_impact_plan_in`], which reads runner manifests under `repo_root`); a
+    /// [`crate::test_runner::apply_impact_plan_in`], which reads runner manifests under `repo_root`); a
     /// no-op when `impacted_only` is false.
     pub(crate) fn impacted_run_spec(
         &self,
@@ -84,6 +110,7 @@ impl McpServer {
         tx_id: Option<u64>,
         impacted_only: bool,
         spec: TestRunSpec,
+        suite: Option<&ResolvedSuite>,
     ) -> Result<(TestRunSpec, ImpactRun), String> {
         if !impacted_only {
             return Ok((spec, ImpactRun::default()));
@@ -95,12 +122,21 @@ impl McpServer {
             .commit_engine
             .active_tx(tx_id)
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-        let plan =
-            find_impacted_tests_in_tx(store, tx, &BTreeSet::new()).map_err(|e| e.to_string())?;
-        Ok(test_runner::apply_impact_plan_in(
+        let scopes: Vec<_> = suite
+            .into_iter()
+            .map(|suite| SuiteScope {
+                allow_opaque: suite.narrow.is_some() || suite.runner.is_some(),
+                cwd: suite.cwd.clone().unwrap_or_default(),
+                matches: suite.matches.clone(),
+            })
+            .collect();
+        let plan = find_impacted_tests_in_tx(store, tx, &BTreeSet::new(), &scopes)
+            .map_err(|e| e.to_string())?;
+        Ok(runner_port::apply_in_suite(
             spec,
             &plan,
             self.repo_root(),
+            suite,
         ))
     }
 }
@@ -109,17 +145,20 @@ impl McpServer {
 /// by the `sace.toml` suites whose `match` globs select them (#142), and the impacted test files
 /// no suite matches.
 fn suites_json(
-    config: &repo_config::RepoConfig,
-    plan: &sace_engine::ImpactTestPlan,
+    suites: &std::collections::BTreeMap<String, repo_config::TestSuite>,
+    plan: &crate::runner_impact::ImpactTestPlan,
 ) -> (Value, Value) {
-    let mut by_suite: std::collections::BTreeMap<String, BTreeSet<&str>> = config
-        .tests
+    let mut by_suite: std::collections::BTreeMap<String, BTreeSet<&str>> = suites
         .keys()
         .map(|k| (k.clone(), BTreeSet::new()))
         .collect();
     let mut unmatched: BTreeSet<&str> = BTreeSet::new();
     for test in &plan.tests {
-        let names = config.suites_for_path(&test.path, None);
+        let names: Vec<_> = suites
+            .iter()
+            .filter(|(_, suite)| suite_owns(suite, test))
+            .map(|(name, _)| name.clone())
+            .collect();
         if names.is_empty() {
             unmatched.insert(test.path.as_str());
         }
@@ -129,8 +168,49 @@ fn suites_json(
     }
     let mut out = serde_json::Map::new();
     for (name, tests) in by_suite {
-        let command = config.tests.get(&name).map(|s| s.command.clone());
+        let command = suites.get(&name).map(|s| s.command.clone());
         out.insert(name, json!({ "command": command, "tests": tests }));
     }
     (Value::Object(out), json!(unmatched))
+}
+
+fn suite_scope(suite: &repo_config::TestSuite) -> SuiteScope {
+    SuiteScope {
+        allow_opaque: suite.narrow.is_some() || suite.runner.is_some(),
+        cwd: suite.cwd.clone().unwrap_or_default(),
+        matches: suite.matches.clone(),
+    }
+}
+
+fn suite_owns(suite: &repo_config::TestSuite, test: &crate::runner_impact::ImpactedTest) -> bool {
+    suite_scope(suite).contains(&test.path)
+        && (!suite.matches.is_empty() || runner_port::suite_runner_owns(suite, test))
+}
+
+fn effective_suites(
+    config: Option<&repo_config::RepoConfig>,
+    local: Option<&repo_config::LocalConfig>,
+) -> std::collections::BTreeMap<String, repo_config::TestSuite> {
+    let mut suites = config.map_or_else(std::collections::BTreeMap::new, |config| {
+        config.tests.clone()
+    });
+    for (name, overrides) in local.into_iter().flat_map(|local| &local.tests) {
+        let suite = suites.entry(name.clone()).or_default();
+        if let Some(command) = &overrides.command {
+            suite.command.clone_from(command);
+        }
+        if let Some(matches) = &overrides.matches {
+            suite.matches.clone_from(matches);
+        }
+        if overrides.cwd.is_some() {
+            suite.cwd.clone_from(&overrides.cwd);
+        }
+        if overrides.runner.is_some() {
+            suite.runner.clone_from(&overrides.runner);
+        }
+        if overrides.narrow.is_some() {
+            suite.narrow.clone_from(&overrides.narrow);
+        }
+    }
+    suites
 }

@@ -1,5 +1,5 @@
+use crate::runner_impact::{ImpactedTest, find_impacted_tests, is_fallback_path};
 use crate::{McpServer, export_pr_reply, to_json};
-use sace_engine::impact::{ImpactedTest, find_impacted_tests, is_fallback_path};
 use sace_engine::slice::{changed_symbols, container_meta_eq, text_changed_containers};
 use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_git::GitBridgeError;

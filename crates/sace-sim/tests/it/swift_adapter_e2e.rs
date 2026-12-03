@@ -21,8 +21,9 @@
 //! print why they were skipped and pass.
 
 use sace_adapter_stdio::StdioAdapter;
-use sace_engine::impact::is_fallback_path;
-use sace_engine::{CompatClass, ImpactTestPlan, ImpactedTest, LanguageAdapter, SoundnessMode};
+use sace_engine::{CompatClass, LanguageAdapter, SoundnessMode};
+use sace_mcp::runner_impact::is_fallback_path;
+use sace_mcp::runner_impact::{ImpactTestPlan, ImpactedTest};
 use sace_mcp::test_runner::{TestRunSpec, apply_impact_plan_in};
 use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{

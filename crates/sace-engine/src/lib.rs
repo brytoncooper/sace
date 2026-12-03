@@ -36,9 +36,7 @@ pub use graph_audit::{
     Completeness, ContainerTally, GraphHealth, UnresolvedCategory, UnresolvedEdge,
     UnresolvedRatchet,
 };
-pub use impact::{
-    ImpactTestPlan, ImpactedTest, classify_test, find_impacted_tests, find_impacted_tests_in_tx,
-};
+pub use impact::{ImpactTestPlan, ImpactedTest, find_impacted_tests, find_impacted_tests_in_tx};
 pub use merge::{MergeConflict, MergeEngine, MergeOutcome};
 pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};

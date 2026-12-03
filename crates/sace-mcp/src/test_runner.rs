@@ -55,6 +55,10 @@
 //!   killed on timeout; stdout / stderr are drained on bounded reader threads that are never
 //!   joined unboundedly.
 
+#[cfg(test)]
+use crate::runner_port::quint_test_call;
+pub use crate::runner_port::{apply_impact_plan, apply_impact_plan_in, test_runner_kind};
+use crate::runner_port::{exe_name, flag_value, full_run, with_local_runner};
 use crate::{McpServer, ToolResponse, str_param, string_list, to_json};
 use sace_engine::slice::{MemberIndex, strip_banner, text_changed_containers};
 use sace_engine::{LanguageAdapter, ObjectStore, WarningDelivery, validate_container_path};
@@ -430,6 +434,9 @@ pub struct TestRunReport {
     /// `impacted_only`: how the run was narrowed, or why it ran in full.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact_note: Option<String>,
+    /// Selection outcome when impact filtering was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact_selection: Option<&'static str>,
 }
 
 /// Result of a single command in a compound test run.
@@ -605,7 +612,7 @@ pub fn prepare_tests(
     target: RunTarget,
     spec: TestRunSpec,
 ) -> Result<PreparedTestRun, String> {
-    let spec = with_local_quint(spec, repo_root);
+    let spec = with_local_runner(spec, repo_root);
     if spec.command.trim().is_empty() {
         return Err("run_tests requires a non-empty `command`".into());
     }
@@ -757,20 +764,17 @@ impl McpServer {
             (command, args) = first.clone();
         }
         let mut spec = TestRunSpec::new(command, args, timeout_ms, max_out);
-        if let Some(suite) = suite {
-            spec.env = suite.env;
-            spec.cwd = suite.cwd;
+        if let Some(suite) = &suite {
+            spec.env.clone_from(&suite.env);
+            spec.cwd.clone_from(&suite.cwd);
         }
         let (spec, impact) = if batch.is_some() && impacted_only {
             (
                 spec,
-                ImpactRun {
-                    tests: None,
-                    note: Some("compound test runs execute each command in full".to_string()),
-                },
+                full_run("compound test runs execute each command in full"),
             )
         } else {
-            self.impacted_run_spec(store, tx_id, impacted_only, spec)?
+            self.impacted_run_spec(store, tx_id, impacted_only, spec, suite.as_ref())?
         };
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
@@ -1014,6 +1018,7 @@ fn execute(
         projection_note,
         impacted_tests: None,
         impact_note: None,
+        impact_selection: None,
     };
     drop(scratch);
     Ok(report)
@@ -1043,7 +1048,7 @@ fn execute_batch(
         let mut command_spec = spec.clone();
         command_spec.command.clone_from(command);
         command_spec.args.clone_from(args);
-        let actual_spec = with_local_quint(command_spec, repo_root);
+        let actual_spec = with_local_runner(command_spec, repo_root);
         let started = wall_clock_now();
         let outcome =
             spawn_and_wait(&actual_spec, run_dir, repo_root).unwrap_or_else(|mut error| {
@@ -2048,7 +2053,7 @@ fn build_niceness(raw: Option<&str>) -> Option<u8> {
 }
 
 /// The `PATH` the child resolves its command with: the spec's own, else the server's.
-fn child_path_var(spec: &TestRunSpec) -> Option<std::ffi::OsString> {
+pub(super) fn child_path_var(spec: &TestRunSpec) -> Option<std::ffi::OsString> {
     spec_env_value(spec, "PATH")
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"))
@@ -2056,7 +2061,11 @@ fn child_path_var(spec: &TestRunSpec) -> Option<std::ffi::OsString> {
 
 /// Whether `program` names an existing file: a path (relative ones against `cwd`), or a bare
 /// name found in one of `path_var`'s directories.
-fn program_resolves(program: &str, cwd: &Path, path_var: Option<&std::ffi::OsStr>) -> bool {
+pub(super) fn program_resolves(
+    program: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> bool {
     if program.is_empty() {
         return false;
     }
@@ -2149,1129 +2158,17 @@ pub struct ImpactRun {
 impl ImpactRun {
     /// Record this plan's outcome on `report`.
     pub fn finish(self, mut report: TestRunReport) -> TestRunReport {
+        report.impact_selection = self.note.as_ref().map(|_| {
+            if self.tests.is_some() {
+                "narrowed"
+            } else {
+                "full_run"
+            }
+        });
         report.impacted_tests = self.tests;
         report.impact_note = self.note;
         report
     }
-}
-
-/// The test runner `spec` invokes, as a key of
-/// [`sace_engine::ImpactTestPlan::suggested_filters`]: `cargo` (`cargo [+tc] test`), `pytest`
-/// (`pytest`, `py.test`, `python -m pytest`), `node` (`node ... --test`) or `phpunit`
-/// (`phpunit`, `vendor/bin/phpunit`, `php vendor/bin/phpunit`) or `go` (`go test ...`). `None`
-/// for anything else (`sh -c`, `make`, `cargo nextest`, `go vet`, ...), which then always runs in
-/// full.
-pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
-    // `quint test <module>.qnt` (direct, or `npx` / `bunx` / `pnpx`): see [`quint_test_call`].
-    if quint_test_call(spec).is_some() {
-        return Some("quint");
-    }
-    let base = |p: &str| -> String {
-        let file = p.rsplit(['/', '\\']).next().unwrap_or(p);
-        file.strip_suffix(".exe").unwrap_or(file).to_string()
-    };
-    let cmd = base(&spec.command);
-    let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-    match cmd.as_str() {
-        "cargo" => {
-            let sub = args.iter().find(|a| !a.starts_with('+'));
-            (sub == Some(&"test")).then_some("cargo")
-        }
-        "pytest" | "py.test" => Some("pytest"),
-        "phpunit" => Some("phpunit"),
-        "go" => (args.first() == Some(&"test")).then_some("go"),
-        "swift" => (args.first() == Some(&"test")).then_some("swift"),
-        "swift-test" => Some("swift"),
-        "node" => args.contains(&"--test").then_some("node"),
-        "php" => args
-            .first()
-            .is_some_and(|a| base(a) == "phpunit")
-            .then_some("phpunit"),
-        c if c.starts_with("python") => args
-            .windows(2)
-            .any(|w| w[0] == "-m" && w[1] == "pytest")
-            .then_some("pytest"),
-        _ => None,
-    }
-}
-
-/// Narrow `spec` to the impacted tests of `plan` (`run_tests(impacted_only: true)`): append the
-/// plan's filters for the command's runner, or keep the FULL command (and say why in the note)
-/// when the plan fell back, the runner is not recognized, or no test of that runner is impacted.
-/// [`apply_impact_plan_in`] additionally narrows Vitest, Nx, `xcodebuild` and Gradle commands.
-pub fn apply_impact_plan(
-    mut spec: TestRunSpec,
-    plan: &sace_engine::ImpactTestPlan,
-) -> (TestRunSpec, ImpactRun) {
-    let full = |note: String| ImpactRun {
-        tests: None,
-        note: Some(format!("impacted_only: ran the FULL command: {note}")),
-    };
-    if plan.fallback_to_full {
-        let reason = plan
-            .fallback_reason
-            .as_deref()
-            .unwrap_or("fallback_to_full");
-        return (spec, full(format!("impact selection fell back ({reason})")));
-    }
-    let Some(runner) = test_runner_kind(&spec) else {
-        let note = full(format!(
-            "`{}` is not a recognized test runner (cargo test, pytest, node --test, phpunit, \
-             go test, quint test, swift test; with repo_root also vitest, nx, xcodebuild test, gradle test)",
-            spec.command
-        ));
-        return (spec, note);
-    };
-    if runner == "quint" {
-        // One input module per `quint test`: narrowed per module, not by the merged filter.
-        return quint_selection(spec, plan);
-    }
-    let names: Vec<String> = plan
-        .tests
-        .iter()
-        .filter(|t| t.runner == runner)
-        .flat_map(|t| t.filters.iter().cloned())
-        .collect::<BTreeSet<String>>()
-        .into_iter()
-        .collect();
-    let filters = plan.suggested_filters.get(runner).filter(|f| !f.is_empty());
-    let Some(filters) = filters.filter(|_| !names.is_empty()) else {
-        return (
-            spec,
-            full(format!(
-                "no impacted `{runner}` tests ({} impacted test(s) in total, {} symbols visited)",
-                plan.tests.len(),
-                plan.visited_symbols
-            )),
-        );
-    };
-    // `swift test`: repeated `--filter`s are OR-ed, so appending ours to a caller's own selection
-    // would WIDEN it; the caller's command runs as given.
-    if runner == "swift"
-        && spec.args.iter().any(|a| {
-            matches!(a.as_str(), "--filter" | "-s" | "--specifier") || a.starts_with("--filter=")
-        })
-    {
-        return (
-            spec,
-            full("`swift test` already selects tests with its own `--filter`".to_string()),
-        );
-    }
-    // `go test`: arguments after `-args` go to the test binary, so the `-run` filter goes before
-    // it; a caller's own `-run` is kept (a second one would silently replace it).
-    let go_flags_end = (runner == "go").then(|| {
-        spec.args
-            .iter()
-            .position(|a| a == "-args" || a == "--args")
-            .unwrap_or(spec.args.len())
-    });
-    if let Some(end) = go_flags_end
-        && spec.args.iter().take(end).any(|a| {
-            matches!(a.as_str(), "-run" | "--run")
-                || a.starts_with("-run=")
-                || a.starts_with("--run=")
-        })
-    {
-        return (
-            spec,
-            full("`go test` already selects tests with its own `-run`".to_string()),
-        );
-    }
-    let skip = usize::from(runner == "cargo" && spec.args.iter().any(|a| a == "--"));
-    let at = go_flags_end.unwrap_or(spec.args.len());
-    let binary_args = spec.args.split_off(at);
-    spec.args.extend(filters.iter().skip(skip).cloned());
-    spec.args.extend(binary_args);
-    let note = format!(
-        "impacted_only: running {} impacted `{runner}` test filter(s) ({} symbols visited)",
-        names.len(),
-        plan.visited_symbols
-    );
-    (
-        spec,
-        ImpactRun {
-            tests: Some(names),
-            note: Some(note),
-        },
-    )
-}
-
-/// [`apply_impact_plan`] with `repo_root` (the `run_tests` overlay source), which also narrows
-/// the test runners selected by FILE / class / project ([`AffectedFrontend`]: Vitest, Nx,
-/// `xcodebuild test`, Gradle) after reading at most a few manifests (`package.json` scripts,
-/// `nx.json`, `project.json`, `build.gradle`) under `repo_root`. Any shape it cannot narrow
-/// soundly runs the FULL command and says why in the note.
-pub fn apply_impact_plan_in(
-    spec: TestRunSpec,
-    plan: &sace_engine::ImpactTestPlan,
-    repo_root: Option<&Path>,
-) -> (TestRunSpec, ImpactRun) {
-    if plan.fallback_to_full || test_runner_kind(&spec).is_some() {
-        return apply_impact_plan(spec, plan);
-    }
-    let call = match tool_call(&spec, repo_root) {
-        Ok(Some(call)) => call,
-        Ok(None) => return apply_impact_plan(spec, plan),
-        Err(why) => return (spec, full_run(&why)),
-    };
-    let selected = match call.frontend {
-        AffectedFrontend::Vitest => vitest_selection(&spec, &call, plan),
-        AffectedFrontend::Nx => nx_selection(&spec, &call, plan, repo_root),
-        AffectedFrontend::Xcode => xcode_selection(&spec, plan),
-        AffectedFrontend::Gradle => gradle_selection(&spec, plan, repo_root),
-    };
-    let key = call.frontend.key();
-    match selected {
-        Ok(Some(Narrowed { args, names, how })) => {
-            let note = format!(
-                "impacted_only: running {} impacted `{key}` {how} ({} symbols visited)",
-                names.len(),
-                plan.visited_symbols
-            );
-            let narrowed = TestRunSpec { args, ..spec };
-            (
-                narrowed,
-                ImpactRun {
-                    tests: Some(names),
-                    note: Some(note),
-                },
-            )
-        }
-        Ok(None) => {
-            let why = format!(
-                "no impacted `{key}` tests ({} impacted test(s) in total, {} symbols visited)",
-                plan.tests.len(),
-                plan.visited_symbols
-            );
-            (spec, full_run(&why))
-        }
-        Err(why) => (spec, full_run(&format!("`{key}`: {why}"))),
-    }
-}
-
-/// The FULL-command outcome of an `impacted_only` run that could not be narrowed.
-fn full_run(why: &str) -> ImpactRun {
-    ImpactRun {
-        tests: None,
-        note: Some(format!("impacted_only: ran the FULL command: {why}")),
-    }
-}
-
-/// A `quint test` invocation ([`quint_test_call`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct QuintTestCall {
-    /// Index in `spec.args` of the `test` subcommand (`0` when `quint` is the program itself).
-    test_at: usize,
-    /// The input module: the first `*.qnt` argument after `test` (as written, e.g. `./m.qnt`).
-    file: Option<String>,
-}
-
-/// Whether program / launcher argument `tool` is the Quint CLI: `quint`, a path ending in
-/// `/quint` (`models/node_modules/.bin/quint`), or the npm package `@informalsystems/quint`
-/// (optionally `@<version>`).
-fn is_quint_tool(tool: &str) -> bool {
-    let pkg = tool.strip_prefix("@informalsystems/").unwrap_or(tool);
-    pkg == "quint"
-        || pkg.starts_with("quint@")
-        || (!tool.starts_with('@') && exe_name(tool) == "quint")
-}
-
-/// The `quint test` invocation of `spec`: direct (`quint test ...`, `<dir>/node_modules/.bin/quint
-/// test ...`) or through `npx` / `bunx` / `pnpx` with only `-y` / `--yes` / `--no` /
-/// `--no-install` / `-q` / `--quiet` before the tool. `None` for other subcommands (`verify`,
-/// `run`, `typecheck`) and launcher options this parser does not understand.
-fn quint_test_call(spec: &TestRunSpec) -> Option<QuintTestCall> {
-    let args = &spec.args;
-    let test_at = if is_quint_tool(&spec.command) {
-        0
-    } else if matches!(exe_name(&spec.command), "npx" | "bunx" | "pnpx") {
-        let tool = args.iter().position(|a| !a.starts_with('-'))?;
-        let quiet = args.iter().take(tool).all(|a| {
-            matches!(
-                a.as_str(),
-                "-y" | "--yes" | "--no" | "--no-install" | "-q" | "--quiet"
-            )
-        });
-        (quiet && is_quint_tool(args.get(tool)?)).then_some(tool + 1)?
-    } else {
-        return None;
-    };
-    if args.get(test_at).map(String::as_str) != Some("test") {
-        return None;
-    }
-    let file = args
-        .iter()
-        .skip(test_at + 1)
-        .find(|a| !a.starts_with('-') && has_ext(a, &["qnt"]))
-        .cloned();
-    Some(QuintTestCall { test_at, file })
-}
-
-/// Narrow a `quint test <module>.qnt` command to the impacted `run` definitions of THAT module by
-/// appending an anchored `--match ^(a|b)$`. `quint test` takes ONE input module, so impacted runs
-/// of other modules never narrow it; with none in this module, a caller's own `--match` (a second
-/// one would silently replace it) or no `.qnt` input, the FULL command runs (a sound superset) and
-/// the note says why.
-fn quint_selection(
-    mut spec: TestRunSpec,
-    plan: &sace_engine::ImpactTestPlan,
-) -> (TestRunSpec, ImpactRun) {
-    let Some(call) = quint_test_call(&spec) else {
-        return (spec, full_run("not a `quint test` command"));
-    };
-    if spec
-        .args
-        .iter()
-        .skip(call.test_at + 1)
-        .any(|a| a == "--match" || a.starts_with("--match="))
-    {
-        return (
-            spec,
-            full_run("`quint test` already selects runs with `--match`"),
-        );
-    }
-    let Some(file) = call.file else {
-        return (spec, full_run("`quint test` names no `.qnt` input module"));
-    };
-    let module = file.trim_start_matches("./");
-    let names: BTreeSet<String> = plan
-        .tests
-        .iter()
-        .filter(|t| t.runner == "quint" && t.path == module)
-        .flat_map(|t| t.filters.iter().cloned())
-        .collect();
-    if names.is_empty() {
-        let why = format!(
-            "no impacted `quint` runs in `{module}` ({} impacted test(s) in total, {} symbols visited)",
-            plan.tests.len(),
-            plan.visited_symbols
-        );
-        return (spec, full_run(&why));
-    }
-    spec.args
-        .extend(sace_engine::impact::runner_filter_args("quint", &names));
-    let note = format!(
-        "impacted_only: running {} impacted `quint` run(s) of `{module}` ({} symbols visited)",
-        names.len(),
-        plan.visited_symbols
-    );
-    (
-        spec,
-        ImpactRun {
-            tests: Some(names.into_iter().collect()),
-            note: Some(note),
-        },
-    )
-}
-
-/// `<dir>/node_modules/.bin/quint` (relative to `root`) of the nearest ancestor `dir` of
-/// `module` holding an installed Quint CLI under `root` (`models/commit.qnt` ->
-/// `models/node_modules/.bin/quint`, then `node_modules/.bin/quint`). `None` for absolute or
-/// `..` module paths.
-fn local_quint_bin(root: &Path, module: &str) -> Option<String> {
-    let module = module.trim_start_matches("./");
-    if module.starts_with('/') || module.split('/').any(|s| s == "..") {
-        return None;
-    }
-    Path::new(module).ancestors().skip(1).find_map(|dir| {
-        let bin = dir.join("node_modules").join(".bin").join("quint");
-        if root.join(&bin).is_file() {
-            bin.to_str().map(ToString::to_string)
-        } else {
-            None
-        }
-    })
-}
-
-/// `run_tests` of a `quint test <module>.qnt` command whose program is a bare `quint` missing
-/// from `PATH`, or an `npx` / `bunx` / `pnpx` launch of it: Quint is normally a `devDependency`
-/// of the models package (`models/node_modules/.bin/quint`), and `npx quint` at the sandbox root
-/// resolves no local install (it would fetch an unrelated registry package). Such a command runs
-/// the module's nearest installed `<dir>/node_modules/.bin/quint` ([`local_quint_bin`]) instead,
-/// with the launcher arguments dropped. The sparse overlay mirrors that `node_modules` as ONE
-/// symlink into `repo_root` (nothing copied, never written), so the relative program resolves
-/// inside the sandbox. Every other command (and any run without `repo_root`) is unchanged.
-fn with_local_quint(mut spec: TestRunSpec, repo_root: Option<&Path>) -> TestRunSpec {
-    let (Some(root), Some(call)) = (repo_root, quint_test_call(&spec)) else {
-        return spec;
-    };
-    let launched = call.test_at > 0;
-    let missing = spec.command == "quint"
-        && !program_resolves("quint", root, child_path_var(&spec).as_deref());
-    if !launched && !missing {
-        return spec;
-    }
-    let Some(bin) = call.file.as_deref().and_then(|f| local_quint_bin(root, f)) else {
-        return spec;
-    };
-    spec.command = bin;
-    spec.args = spec.args.split_off(call.test_at);
-    spec
-}
-
-/// A narrowed `impacted_only` command: its new `args`, the selected test names (files, projects
-/// or classes) and how to describe them in the note.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Narrowed {
-    args: Vec<String>,
-    names: Vec<String>,
-    how: &'static str,
-}
-
-/// Whether `path` has one of `exts` (ASCII case-insensitive, without the dot).
-fn has_ext(path: &str, exts: &[&str]) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
-}
-
-/// Test runners [`apply_impact_plan_in`] narrows from the plan's impacted test FILES, classes or
-/// projects (beyond the engine's per-runner name filters of [`test_runner_kind`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AffectedFrontend {
-    /// `vitest`, `npx vitest`, `pnpm exec vitest`, `pnpm -C pkg vitest run`, or a
-    /// `package.json` script whose last command is `vitest` (`npm run test`, `pnpm dad-test`):
-    /// appends the impacted test FILES (relative to the package dir), a sound superset.
-    Vitest,
-    /// `nx` (with `nx.json`): `affected` becomes `run-many --projects=<impacted>` (the sandbox
-    /// has no `.git` to diff), `run-many` gets `--projects`, `run <p>:<t>` / `<t> <p>` gets
-    /// `-- <files>`.
-    Nx,
-    /// `xcodebuild ... test`: `-only-testing:<Target>/<Class>[/<method>]` per impacted test.
-    Xcode,
-    /// `gradle` / `./gradlew` with one `test` task: `<project>:test --tests <fqcn>` per project.
-    Gradle,
-}
-
-impl AffectedFrontend {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Vitest => "vitest",
-            Self::Nx => "nx",
-            Self::Xcode => "xcode",
-            Self::Gradle => "gradle",
-        }
-    }
-
-    fn of_tool(name: &str) -> Option<Self> {
-        match name {
-            "vitest" => Some(Self::Vitest),
-            "nx" => Some(Self::Nx),
-            "xcodebuild" => Some(Self::Xcode),
-            "gradle" | "gradlew" => Some(Self::Gradle),
-            _ => None,
-        }
-    }
-}
-
-/// A recognized test tool inside a (possibly package-manager-wrapped) command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ToolCall {
-    frontend: AffectedFrontend,
-    /// Index in `spec.args` of the first argument the tool itself receives.
-    args_at: usize,
-    /// Directory the tool runs in, relative to `repo_root` (`""`: the root).
-    cwd: String,
-    /// `npm run <script>`: appended arguments need a `--` separator to reach the script.
-    npm_script: bool,
-    /// Arguments a `package.json` script body itself passes the tool (empty when invoked
-    /// directly): checked like the caller's own arguments before narrowing.
-    script_args: Vec<String>,
-}
-
-/// File name of executable `path` without `.exe` / `.cmd` / `.bat`.
-fn exe_name(path: &str) -> &str {
-    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    [".exe", ".cmd", ".bat"]
-        .iter()
-        .find_map(|ext| file.strip_suffix(ext))
-        .unwrap_or(file)
-}
-
-/// `(value, tokens consumed)` when `args[i]` is one of `names` (`--flag v`, `--flag=v`, `-f v`).
-fn flag_value<'a>(args: &'a [String], i: usize, names: &[&str]) -> Option<(&'a str, usize)> {
-    let arg = args.get(i)?.as_str();
-    for name in names {
-        if arg == *name {
-            return args.get(i + 1).map(|v| (v.as_str(), 2));
-        }
-        if let Some(v) = arg.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
-            return Some((v, 1));
-        }
-    }
-    None
-}
-
-/// `dir` joined to the package-relative `sub` (`""` = the repo root); refuses absolute paths and
-/// `..`.
-fn join_rel(dir: &str, sub: &str) -> Result<String, String> {
-    let sub = sub.trim_start_matches("./").trim_end_matches('/');
-    if sub.starts_with('/') || sub.split('/').any(|s| s == "..") {
-        return Err(format!("directory `{sub}` leaves the repository"));
-    }
-    Ok(match (dir.is_empty(), sub.is_empty() || sub == ".") {
-        (_, true) => dir.to_string(),
-        (true, false) => sub.to_string(),
-        (false, false) => format!("{dir}/{sub}"),
-    })
-}
-
-/// `package.json` `scripts[name]` of `cwd` (relative to `repo_root`).
-fn package_script(repo_root: Option<&Path>, cwd: &str, name: &str) -> Option<String> {
-    let text = fs::read_to_string(repo_root?.join(cwd).join("package.json")).ok()?;
-    let json: Value = serde_json::from_str(&text).ok()?;
-    json.get("scripts")?
-        .get(name)?
-        .as_str()
-        .map(ToString::to_string)
-}
-
-/// The tool a `package.json` script body ends with, plus the arguments the body passes it:
-/// appended arguments reach only the LAST command of `a && b; c | d`, after env assignments
-/// (`KEY=value`) and `npx` / `pnpm exec` / `cross-env`. `None` for shell expansion / redirection.
-fn script_tool(body: &str) -> Option<(String, Vec<String>)> {
-    let last = body
-        .rsplit(['&', '|', ';', '\n'])
-        .next()
-        .unwrap_or(body)
-        .trim();
-    if last.contains(['$', '`', '(', '<', '>']) {
-        return None;
-    }
-    let mut words = last.split_whitespace();
-    loop {
-        let word = words.next()?;
-        let env = word.split_once('=').is_some_and(|(k, _)| {
-            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        let launcher = matches!(
-            word,
-            "npx" | "bunx" | "pnpx" | "cross-env" | "exec" | "pnpm" | "yarn"
-        );
-        if !env && !launcher {
-            return Some((
-                exe_name(word).to_string(),
-                words.map(ToString::to_string).collect(),
-            ));
-        }
-    }
-}
-
-/// Locate the test tool of `spec` (direct, via `npx` / `pnpm exec` / `yarn` / `bun x`, or via
-/// a `package.json` script run by `npm` / `pnpm` / `yarn` / `bun`). `Ok(None)`: not a test
-/// tool [`AffectedFrontend`] knows; `Err`: a known tool in a shape that cannot be narrowed.
-fn tool_call(spec: &TestRunSpec, repo_root: Option<&Path>) -> Result<Option<ToolCall>, String> {
-    let args = &spec.args;
-    let command = exe_name(&spec.command);
-    let direct = |frontend, args_at, cwd: String| {
-        Ok(Some(ToolCall {
-            frontend,
-            args_at,
-            cwd,
-            npm_script: false,
-            script_args: Vec::new(),
-        }))
-    };
-    if let Some(frontend) = AffectedFrontend::of_tool(command) {
-        return direct(frontend, 0, String::new());
-    }
-    let manager = match command {
-        "npx" | "bunx" | "pnpx" | "npm" | "pnpm" | "yarn" | "bun" => command,
-        _ => return Ok(None),
-    };
-    let mut cwd = String::new();
-    let mut i = 0;
-    // Package-manager options before the subcommand: only directory switches are understood.
-    while let Some(arg) = args.get(i).filter(|a| a.starts_with('-')) {
-        if let Some((dir, used)) = flag_value(args, i, &["-C", "--dir", "--prefix", "--cwd"]) {
-            cwd = join_rel(&cwd, dir)?;
-            i += used;
-        } else if matches!(
-            arg.as_str(),
-            "-y" | "--yes" | "-s" | "--silent" | "-q" | "--quiet"
-        ) {
-            i += 1;
-        } else {
-            return Err(format!(
-                "`{manager}` option `{arg}` (workspace filters need a package scan; pass `-C <dir>` instead)"
-            ));
-        }
-    }
-    let Some(sub) = args.get(i).map(String::as_str) else {
-        return Ok(None);
-    };
-    let (tool, script, at) = match (manager, sub) {
-        ("npm", "exec" | "x") | ("pnpm", "exec" | "dlx") | ("yarn", "exec") | ("bun", "x") => {
-            let at = i + 1 + usize::from(args.get(i + 1).is_some_and(|a| a == "--"));
-            let Some(tool) = args.get(at) else {
-                return Ok(None);
-            };
-            (tool.clone(), None, at + 1)
-        }
-        ("npm", "test" | "t" | "tst") | ("pnpm" | "yarn", "test" | "t") => {
-            (String::new(), Some("test".to_string()), i + 1)
-        }
-        ("npm" | "pnpm" | "yarn" | "bun", "run" | "run-script") => {
-            let Some(name) = args.get(i + 1) else {
-                return Ok(None);
-            };
-            (String::new(), Some(name.clone()), i + 2)
-        }
-        ("pnpm" | "yarn", name) if package_script(repo_root, &cwd, name).is_some() => {
-            (String::new(), Some(name.to_string()), i + 1)
-        }
-        ("npx" | "bunx" | "pnpx" | "pnpm" | "yarn", tool) => (tool.to_string(), None, i + 1),
-        _ => return Ok(None),
-    };
-    let Some(name) = script else {
-        return match AffectedFrontend::of_tool(exe_name(&tool)) {
-            Some(frontend) => direct(frontend, at, cwd),
-            None => Ok(None),
-        };
-    };
-    let Some(body) = package_script(repo_root, &cwd, &name) else {
-        return Ok(None);
-    };
-    let Some((tool, script_args)) = script_tool(&body) else {
-        return Ok(None);
-    };
-    match AffectedFrontend::of_tool(&tool) {
-        Some(AffectedFrontend::Vitest) => Ok(Some(ToolCall {
-            frontend: AffectedFrontend::Vitest,
-            args_at: at,
-            cwd,
-            npm_script: manager == "npm",
-            script_args,
-        })),
-        Some(other) => Err(format!(
-            "script `{name}` runs `{}`, which is only narrowed when invoked directly",
-            other.key()
-        )),
-        None => Ok(None),
-    }
-}
-
-/// Whether `value` may be appended as ONE argument: package-manager scripts and Nx
-/// `run-commands` targets pass appended arguments through a shell, so only a conservative
-/// character set is allowed, and never a leading `-` (it would be read as an option).
-fn safe_arg(value: &str) -> bool {
-    !value.is_empty()
-        && !value.starts_with('-')
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | '+' | '-'))
-}
-
-/// Default Vitest test-file names (`*.test.*` / `*.spec.*` with a JS / TS extension).
-fn is_vitest_file(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
-    (file.contains(".test.") || file.contains(".spec."))
-        && matches!(
-            ext,
-            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
-        )
-}
-
-/// Vitest options taking a separate value (so it is never mistaken for a file filter).
-const VITEST_VALUE_FLAGS: &[&str] = &[
-    "-c",
-    "--config",
-    "-t",
-    "--testNamePattern",
-    "--project",
-    "--reporter",
-    "--outputFile",
-    "--environment",
-    "--pool",
-    "--shard",
-    "--mode",
-    "--maxWorkers",
-    "--minWorkers",
-    "--testTimeout",
-    "--hookTimeout",
-    "--retry",
-    "--bail",
-];
-
-/// Why Vitest arguments `args` cannot be narrowed by appending file filters (`None`: they can).
-fn vitest_refusal(args: &[&str]) -> Option<String> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i).copied() {
-        if matches!(arg, "-r" | "--root" | "--dir")
-            || arg.starts_with("--root=")
-            || arg.starts_with("--dir=")
-        {
-            return Some(format!("`{arg}` moves the Vitest root"));
-        }
-        if arg == "--passWithNoTests" || arg.starts_with("--passWithNoTests=") {
-            return Some(
-                "`--passWithNoTests` would turn a filter matching nothing into a pass".into(),
-            );
-        }
-        if VITEST_VALUE_FLAGS.contains(&arg) {
-            i += 2;
-            continue;
-        }
-        if matches!(
-            arg,
-            "related" | "watch" | "dev" | "bench" | "list" | "typecheck" | "init"
-        ) {
-            return Some(format!("`vitest {arg}` is not narrowed"));
-        }
-        if !arg.starts_with('-') && arg != "run" && arg != "--" {
-            return Some(format!(
-                "the command already selects `{arg}`; ran it as given"
-            ));
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Vitest: the impacted `*.test.*` / `*.spec.*` files under the tool's working dir, appended
-/// relative to it (Vitest keeps every test file whose path contains a filter: a superset).
-fn vitest_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    plan: &sace_engine::ImpactTestPlan,
-) -> Result<Option<Narrowed>, String> {
-    let own = &spec.args[call.args_at.min(spec.args.len())..];
-    // The script body's own vitest arguments, then the caller's.
-    let given: Vec<&str> = call
-        .script_args
-        .iter()
-        .chain(own)
-        .map(String::as_str)
-        .collect();
-    if let Some(why) = vitest_refusal(&given) {
-        return Err(why);
-    }
-    let mut files: BTreeSet<String> = BTreeSet::new();
-    for t in plan.tests.iter().filter(|t| t.runner == "node") {
-        let rel = if call.cwd.is_empty() {
-            Some(t.path.as_str())
-        } else {
-            t.path
-                .strip_prefix(call.cwd.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-        };
-        let Some(rel) = rel else {
-            continue;
-        };
-        if !is_vitest_file(rel) {
-            return Err(format!(
-                "impacted test `{}` is not a Vitest test file (*.test.* / *.spec.*)",
-                t.path
-            ));
-        }
-        if !safe_arg(rel) {
-            return Err(format!("unsafe characters in test path `{}`", t.path));
-        }
-        files.insert(rel.to_string());
-    }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let mut args = spec.args.clone();
-    if call.npm_script && !own.iter().any(|a| a == "--") {
-        args.push("--".to_string());
-    }
-    let names: Vec<String> = files.into_iter().collect();
-    args.extend(names.iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test file(s)",
-    }))
-}
-
-/// Nx project `(name, root dir)` owning `path`: the nearest `project.json` (its `name`), else
-/// the nearest non-root `package.json` with a `name`.
-fn nx_project_of(root: &Path, path: &str) -> Result<(String, String), String> {
-    let mut dir = Path::new(path).parent();
-    while let Some(d) = dir {
-        let rel = d.to_string_lossy().replace('\\', "/");
-        for (manifest, root_ok) in [("project.json", true), ("package.json", false)] {
-            if rel.is_empty() && !root_ok {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(root.join(d).join(manifest)) else {
-                continue;
-            };
-            let json: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("{rel}/{manifest} is not JSON: {e}"))?;
-            if let Some(name) = json.get("name").and_then(Value::as_str) {
-                return Ok((name.to_string(), rel));
-            }
-            if manifest == "project.json" {
-                return Err(format!("`{rel}/project.json` has no `name`"));
-            }
-        }
-        dir = d.parent();
-    }
-    Err(format!("no Nx project owns `{path}`"))
-}
-
-/// Nx options of `nx affected` that only drive its git diff (dropped by the rewrite).
-const NX_AFFECTED_ONLY: &[&str] = &["--base", "--head", "--files"];
-
-/// Nx: impacted projects (`affected` -> `run-many --projects`, `run-many` gets `--projects`) or,
-/// for one project (`run <p>:<target>` / `<target> <p>`), its impacted test files after `--`.
-fn nx_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    plan: &sace_engine::ImpactTestPlan,
-    repo_root: Option<&Path>,
-) -> Result<Option<Narrowed>, String> {
-    let root = repo_root.ok_or("no repo_root to read the Nx workspace from")?;
-    if !root.join(&call.cwd).join("nx.json").is_file() {
-        return Err("no `nx.json` in the Nx working directory".into());
-    }
-    if !call.cwd.is_empty() {
-        return Err("Nx must run from the repository root".into());
-    }
-    // Project -> its root and impacted test files (relative to the project root).
-    let mut projects: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
-    for t in &plan.tests {
-        let (name, dir) = nx_project_of(root, &t.path)?;
-        if !safe_arg(&name) {
-            return Err(format!("unsafe characters in Nx project name `{name}`"));
-        }
-        let rel = if dir.is_empty() {
-            t.path.clone()
-        } else {
-            t.path
-                .strip_prefix(&format!("{dir}/"))
-                .unwrap_or(&t.path)
-                .to_string()
-        };
-        let entry = projects
-            .entry(name)
-            .or_insert_with(|| (dir, BTreeSet::new()));
-        entry.1.insert(rel);
-    }
-    if projects.is_empty() {
-        return Ok(None);
-    }
-    let prefix = &spec.args[..call.args_at.min(spec.args.len())];
-    let own = &spec.args[call.args_at.min(spec.args.len())..];
-    let Some(sub_at) = own.iter().position(|a| !a.starts_with('-')) else {
-        return Err("no Nx command".into());
-    };
-    let sub = own[sub_at].as_str();
-    let rebuild = |tail: Vec<String>| -> Vec<String> {
-        prefix
-            .iter()
-            .chain(own[..sub_at].iter())
-            .cloned()
-            .chain(tail)
-            .collect()
-    };
-    let rest = &own[sub_at + 1..];
-    if sub == "affected" || sub.starts_with("affected:") || sub == "run-many" {
-        let mut tail = vec!["run-many".to_string()];
-        if let Some(target) = sub.strip_prefix("affected:") {
-            tail.extend(["-t".to_string(), target.to_string()]);
-        }
-        let mut targets: Vec<&str> = sub.strip_prefix("affected:").into_iter().collect();
-        let mut wanted: Option<BTreeSet<String>> = None;
-        let mut i = 0;
-        while i < rest.len() {
-            if let Some((list, used)) = flag_value(rest, i, &["--targets", "--target", "-t"]) {
-                targets.extend(list.split(',').map(str::trim));
-                tail.extend(rest[i..i + used].iter().cloned());
-                i += used;
-            } else if let Some((list, used)) = flag_value(rest, i, &["--projects", "-p"]) {
-                wanted = Some(list.split(',').map(str::trim).map(String::from).collect());
-                i += used;
-            } else if let Some((_, used)) = flag_value(rest, i, NX_AFFECTED_ONLY) {
-                i += used;
-            } else if matches!(rest[i].as_str(), "--all" | "--uncommitted" | "--untracked") {
-                i += 1;
-            } else {
-                tail.push(rest[i].clone());
-                i += 1;
-            }
-        }
-        // Other targets (build, lint, e2e) must still run for every affected project.
-        if targets != ["test"] {
-            return Err(format!(
-                "target(s) `{}` are not exactly `test`",
-                targets.join(",")
-            ));
-        }
-        let names: Vec<String> = projects
-            .keys()
-            .filter(|p| wanted.as_ref().is_none_or(|w| w.contains(*p)))
-            .cloned()
-            .collect();
-        if names.is_empty() {
-            return Ok(None);
-        }
-        tail.push(format!("--projects={}", names.join(",")));
-        let how = if sub == "run-many" {
-            "project(s)"
-        } else {
-            "project(s) (`nx affected` rewritten to `nx run-many`: the sandbox has no `.git` to diff)"
-        };
-        return Ok(Some(Narrowed {
-            args: rebuild(tail),
-            names,
-            how,
-        }));
-    }
-    let split = |s: &str| {
-        let mut parts = s.split(':').map(ToString::to_string);
-        (parts.next(), parts.next())
-    };
-    let (project, target) = if sub == "run" {
-        rest.first().map(String::as_str).map_or((None, None), split)
-    } else if sub.contains(':') {
-        split(sub)
-    } else {
-        (
-            rest.iter().find(|a| !a.starts_with('-')).cloned(),
-            Some(sub.to_string()),
-        )
-    };
-    if target.as_deref() != Some("test") {
-        return Err(format!(
-            "target `{}` is not `test`",
-            target.unwrap_or_default()
-        ));
-    }
-    let Some(project) = project else {
-        return Err(format!("unsupported Nx command `{sub}`"));
-    };
-    let Some((_, files)) = projects.get(&project) else {
-        return Ok(None);
-    };
-    if let Some(bad) = files.iter().find(|f| !safe_arg(f)) {
-        return Err(format!("unsafe characters in test path `{bad}`"));
-    }
-    let mut args = spec.args.clone();
-    if !own.iter().any(|a| a == "--") {
-        args.push("--".to_string());
-    }
-    let names: Vec<String> = files.iter().cloned().collect();
-    args.extend(names.iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test file(s)",
-    }))
-}
-
-/// Whether `s` is a Swift / Java / Kotlin identifier (ASCII).
-fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// `(class, method)` of an impacted test symbol: a class / struct is `(name, None)`; a method
-/// is `(Class, Some(method))` only when its name is qualified (`Class.method` / `Class::method`
-/// / `Class/method`). An unqualified method's class is NOT guessed from its file name.
-fn test_class_of(t: &sace_engine::ImpactedTest) -> Option<(String, Option<String>)> {
-    let name = t.name.as_str();
-    if matches!(t.kind.as_str(), "class" | "struct" | "object") {
-        return is_ident(name).then(|| (name.to_string(), None));
-    }
-    let (class, method) = name
-        .rsplit_once("::")
-        .or_else(|| name.rsplit_once('.'))
-        .or_else(|| name.rsplit_once('/'))?;
-    let class = class.rsplit(['.', ':', '/']).next().unwrap_or(class);
-    (is_ident(class) && is_ident(method)).then(|| (class.to_string(), Some(method.to_string())))
-}
-
-/// `xcodebuild test`: one `-only-testing:<Target>/<Class>[/<method>]` per impacted Swift /
-/// Objective-C test; `<Target>` is the nearest enclosing `*Tests` directory.
-fn xcode_selection(
-    spec: &TestRunSpec,
-    plan: &sace_engine::ImpactTestPlan,
-) -> Result<Option<Narrowed>, String> {
-    if !spec
-        .args
-        .iter()
-        .any(|a| a == "test" || a == "test-without-building")
-    {
-        return Err("no `test` / `test-without-building` action".into());
-    }
-    if spec.args.iter().any(|a| a.starts_with("-only-testing")) {
-        return Err("the command already selects tests with -only-testing; ran it as given".into());
-    }
-    let mut ids: BTreeSet<String> = BTreeSet::new();
-    for t in &plan.tests {
-        if !has_ext(&t.path, &["swift", "m", "mm"]) {
-            continue;
-        }
-        let target = t
-            .path
-            .split('/')
-            .rev()
-            .skip(1)
-            .find(|d| d.ends_with("Tests") && is_ident(d))
-            .ok_or_else(|| format!("no `*Tests` target directory above `{}`", t.path))?;
-        let (class, method) = test_class_of(t).ok_or_else(|| {
-            format!(
-                "cannot derive the XCTest class of `{}` in `{}`",
-                t.name, t.path
-            )
-        })?;
-        ids.insert(match method {
-            Some(m) => format!("{target}/{class}/{m}"),
-            None => format!("{target}/{class}"),
-        });
-    }
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    let mut args = spec.args.clone();
-    args.extend(ids.iter().map(|id| format!("-only-testing:{id}")));
-    Ok(Some(Narrowed {
-        args,
-        names: ids.into_iter().collect(),
-        how: "test class(es) / method(s)",
-    }))
-}
-
-/// Gradle project path (`:`, `:app`, `:libs:core`) and fully-qualified test class of the JVM
-/// test file `path` (`<module>/src/<sourceSet>/<java|kotlin|groovy|scala>/<pkg>/<File>`).
-fn gradle_test_of(
-    t: &sace_engine::ImpactedTest,
-    repo_root: Option<&Path>,
-) -> Result<(String, String), String> {
-    let path = t.path.as_str();
-    let (module, in_src) = if let Some(rest) = path.strip_prefix("src/") {
-        ("", rest)
-    } else {
-        let at = path
-            .find("/src/")
-            .ok_or_else(|| format!("`{path}` is not under a Gradle `src/` dir"))?;
-        (&path[..at], &path[at + 5..])
-    };
-    let mut parts = in_src.splitn(3, '/');
-    let (_set, lang, file) = (parts.next(), parts.next(), parts.next());
-    let (Some(lang), Some(file)) = (lang, file) else {
-        return Err(format!(
-            "`{path}` is not under `src/<sourceSet>/<language>/`"
-        ));
-    };
-    if !matches!(lang, "java" | "kotlin" | "groovy" | "scala") {
-        return Err(format!("`{path}` is not under a JVM source root"));
-    }
-    let (pkg_path, file_name) = file.rsplit_once('/').unwrap_or(("", file));
-    let stem = file_name.split('.').next().unwrap_or(file_name);
-    let class = match test_class_of(t) {
-        Some((class, _)) => class,
-        // Java requires a public top-level class to match its file name.
-        None if has_ext(path, &["java"]) && is_ident(stem) => stem.to_string(),
-        None => {
-            return Err(format!(
-                "cannot derive the test class of `{}` in `{path}`",
-                t.name
-            ));
-        }
-    };
-    if !pkg_path
-        .split('/')
-        .all(|p| pkg_path.is_empty() || is_ident(p))
-    {
-        return Err(format!("`{path}` has a non-identifier package directory"));
-    }
-    let fqcn = if pkg_path.is_empty() {
-        class
-    } else {
-        format!("{}.{class}", pkg_path.replace('/', "."))
-    };
-    if let Some(root) = repo_root {
-        let dir = root.join(module);
-        if !dir.join("build.gradle").is_file() && !dir.join("build.gradle.kts").is_file() {
-            return Err(format!("no build.gradle(.kts) in `{module}` for `{path}`"));
-        }
-    }
-    if !module
-        .split('/')
-        .all(|s| module.is_empty() || (safe_arg(s) && !s.contains('.')))
-    {
-        return Err(format!("unsupported Gradle module dir `{module}`"));
-    }
-    let project = if module.is_empty() {
-        String::new()
-    } else {
-        format!(":{}", module.replace('/', ":"))
-    };
-    Ok((project, fqcn))
-}
-
-/// Gradle: exactly one `test` task (`test` -> one `<project>:test --tests <fqcn>...` group per
-/// project owning an impacted JVM test; `:p:test` keeps only that project's classes).
-fn gradle_selection(
-    spec: &TestRunSpec,
-    plan: &sace_engine::ImpactTestPlan,
-    repo_root: Option<&Path>,
-) -> Result<Option<Narrowed>, String> {
-    if spec
-        .args
-        .iter()
-        .any(|a| a == "--tests" || a.starts_with("--tests="))
-    {
-        return Err("the command already selects tests with --tests; ran it as given".into());
-    }
-    let tasks: Vec<usize> = spec
-        .args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| *a == "test" || (a.ends_with(":test") && !a.starts_with('-')))
-        .map(|(i, _)| i)
-        .collect();
-    let [task_at] = tasks[..] else {
-        return Err(format!(
-            "expected exactly one `test` task, found {}",
-            tasks.len()
-        ));
-    };
-    let mut by_project: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for t in &plan.tests {
-        if !has_ext(&t.path, &["java", "kt", "groovy", "scala"]) {
-            continue;
-        }
-        let (project, fqcn) = gradle_test_of(t, repo_root)?;
-        by_project.entry(project).or_default().insert(fqcn);
-    }
-    let task = spec.args[task_at].as_str();
-    if let Some(project) = task.strip_suffix(":test").filter(|_| task != "test") {
-        by_project.retain(|p, _| p == project);
-    }
-    if by_project.is_empty() {
-        return Ok(None);
-    }
-    let mut group: Vec<String> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (project, classes) in &by_project {
-        group.push(if task == "test" {
-            format!("{project}:test")
-        } else {
-            task.to_string()
-        });
-        for fqcn in classes {
-            group.extend(["--tests".to_string(), fqcn.clone()]);
-            names.push(fqcn.clone());
-        }
-    }
-    let mut args: Vec<String> = spec.args[..task_at].to_vec();
-    args.extend(group);
-    args.extend(spec.args[task_at + 1..].iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test class(es)",
-    }))
 }
 
 /// `RUSTFLAGS` for opt-in fast Rust dev builds in `run_tests`, or `None` (leave the environment
@@ -3717,7 +2614,7 @@ mod isolation_tests {
 #[cfg(test)]
 mod affected_runner_tests {
     use super::{ImpactRun, ScratchDir, TestRunSpec, apply_impact_plan_in};
-    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use crate::runner_impact::{ImpactTestPlan, ImpactedTest};
     use std::fs;
     use std::path::Path;
 
@@ -5267,8 +4164,8 @@ mod go_runner_tests {
     #[cfg(unix)]
     use super::go_env_overrides;
     use super::{TestRunSpec, apply_impact_plan, isolated_go_dir, test_runner_kind};
-    use sace_engine::impact::runner_filter_args;
-    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use crate::runner_impact::runner_filter_args;
+    use crate::runner_impact::{ImpactTestPlan, ImpactedTest};
     use std::collections::{BTreeMap, BTreeSet};
     #[cfg(unix)]
     use std::ffi::OsString;
@@ -5508,14 +4405,15 @@ mod go_runner_tests {
 
 #[cfg(test)]
 mod quint_runner_tests {
-    use super::{
-        Overlay, ScratchDir, TestRunSpec, apply_impact_plan_in, quint_test_call, spawn_and_wait,
-        test_runner_kind, with_local_quint,
-    };
-    use sace_engine::impact::{quint_file_filters, runner_filter_args};
-    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    #[cfg(unix)]
+    use super::{Overlay, ScratchDir, spawn_and_wait, with_local_runner};
+    use super::{TestRunSpec, apply_impact_plan_in, quint_test_call, test_runner_kind};
+    use crate::runner_impact::{ImpactTestPlan, ImpactedTest};
+    use crate::runner_impact::{quint_file_filters, runner_filter_args};
     use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::path::Path;
 
     fn spec(command: &str, args: &[&str]) -> TestRunSpec {
@@ -5569,6 +4467,7 @@ mod quint_runner_tests {
         ])
     }
 
+    #[cfg(unix)]
     fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
         let p = root.join(rel);
         if let Some(dir) = p.parent() {
@@ -5619,7 +4518,7 @@ mod quint_runner_tests {
             ("quint", &[][..]),
             ("npx", &["@other/quint", "test", "x.qnt"][..]),
             ("npx", &["--package", "quint", "quint", "test", "x.qnt"][..]),
-            ("npx", &["vitest", "run"][..]),
+            ("npx", &["eslint", "."][..]),
         ] {
             assert_eq!(test_runner_kind(&spec(cmd, args)), None, "{cmd} {args:?}");
         }
@@ -5753,13 +4652,13 @@ mod quint_runner_tests {
         };
 
         // A bare `quint` missing from PATH, and `npx quint`, run the models package's install.
-        let bare = with_local_quint(
+        let bare = with_local_runner(
             no_path(spec("quint", &["test", "models/commit.qnt"])),
             Some(root),
         );
         assert_eq!(bare.command, "models/node_modules/.bin/quint");
         assert_eq!(bare.args, ["test", "models/commit.qnt"]);
-        let npx = with_local_quint(
+        let npx = with_local_runner(
             spec(
                 "npx",
                 &[
@@ -5790,11 +4689,11 @@ mod quint_runner_tests {
             no_path(spec("quint", &["test", "../outside/x.qnt"])),
             no_path(spec("quint", &["test", "/abs/x.qnt"])),
         ] {
-            let out = with_local_quint(kept.clone(), Some(root));
+            let out = with_local_runner(kept.clone(), Some(root));
             assert_eq!((out.command, out.args), (kept.command, kept.args));
         }
         let unrooted =
-            with_local_quint(no_path(spec("quint", &["test", "models/commit.qnt"])), None);
+            with_local_runner(no_path(spec("quint", &["test", "models/commit.qnt"])), None);
         assert_eq!(unrooted.command, "quint");
 
         // In the sandbox `models/node_modules` is ONE symlink into repo_root (never copied), and
@@ -5821,7 +4720,7 @@ mod swift_runner_tests {
         BUILD_OUTPUT_DIRS, PACKAGE_MANIFESTS, TestRunSpec, apply_impact_plan, apply_impact_plan_in,
         child_args, isolated_swift_scratch_dir, test_runner_kind,
     };
-    use sace_engine::{ImpactTestPlan, ImpactedTest};
+    use crate::runner_impact::{ImpactTestPlan, ImpactedTest};
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -5867,7 +4766,7 @@ mod swift_runner_tests {
                 .collect();
             plan.suggested_filters.insert(
                 runner.to_string(),
-                sace_engine::impact::runner_filter_args(runner, &names),
+                crate::runner_impact::runner_filter_args(runner, &names),
             );
         }
         plan
