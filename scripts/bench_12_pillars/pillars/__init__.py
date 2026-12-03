@@ -5,17 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
-from ..models import PillarId, PillarMetrics
-from .core_pillars import (
-    p1_efficiency, p2_caller_discovery, p4_semantic_merge_safety, p5_impacted_tests,
-)
-from .db_pillars import (
-    p8_onboarding_hygiene, p10_policy_guardrails, p11_symbol_provenance,
-    p12_speculative_best_of_n,
-)
-from .swarm_pillars import (
-    p3_coordinated_swarm, p6_multi_wave_drift, p7_fault_isolation, p9_seam_hygiene,
-)
+if __name__ == "pillars":
+    # `unittest discover -s scripts/bench_12_pillars` imports this directory as a
+    # top-level package while searching for tests. It holds none, so skip it.
+    import unittest
+    raise unittest.SkipTest("scenarios load as scripts.bench_12_pillars.pillars")
+from ..models import PillarMetrics, PillarId
+from .core_pillars import p1_efficiency, p2_caller_discovery, p4_semantic_merge_safety, p5_impacted_tests
+from .db_pillars import p8_onboarding_hygiene, p10_policy_guardrails, p11_symbol_provenance, p12_speculative_best_of_n
+from .swarm_pillars import p3_coordinated_swarm, p6_multi_wave_drift, p7_fault_isolation, p9_seam_hygiene
 
 if TYPE_CHECKING:
     from ..runners import RunContext

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..models import PillarMetrics, RepoKind, TrackKind
 from .core_pillars import VITEST_GLOBALS, is_mock, merge_fixture, project_checks, run_agent, sace_call
+from .core_pillars import capture_quality, mock_quality, quality_baseline
 
 EPIC_RULES = (
     "request id with absent-header fallback",
@@ -54,8 +55,16 @@ def feature_assignment(agents):
         for index, rule in enumerate(epic)
     ]
 
+
+
+STRESS_TELEMETRY = (
+    "p95_rss_mb", "p95_cpu_pct", "peak_processes", "load_avg_1m_peak", "swap_delta_mb", "oom_kills",
+    "psi_cpu_some_ms", "psi_mem_some_ms", "psi_mem_full_ms", "psi_io_some_ms",
+    "disk_read_mb", "disk_write_mb", "baseline_repo_mb", "peak_disk_delta_mb", "retained_disk_mb",
+)
+
 def stress_result(wall, landed, agents, resources, wait):
-    return PillarMetrics(
+    result = PillarMetrics(
         total_agents=agents, landed_agents=landed, pass_rate=landed / agents,
         wall_s=wall, cpu_s=resources.get("cpu_seconds"),
         peak_rss_mb=resources.get("peak_rss_mb"),
@@ -64,6 +73,10 @@ def stress_result(wall, landed, agents, resources, wait):
         cost_usd=0.0, throughput_per_s=landed / wall if wall else None,
         lock_wait_s=wait,
     )
+    for name in STRESS_TELEMETRY:
+        if resources.get(name) is not None:
+            setattr(result, name, resources[name])
+    return result
 
 @contextmanager
 def worker_worktrees(ctx, directories):
@@ -196,6 +209,7 @@ def run_stress(ctx):
                     started = time.monotonic()
                     outcomes = list(pool.map(worktree_build, directories))
                     wall = time.monotonic() - started
+            sampler.record_retained()
             resources = sampler.summary()
             resources["peak_disk"] = resources["peak_disk_mb"]
 
@@ -223,6 +237,7 @@ def run_coordinated(ctx):
         f"{feature}: {rule} ({'shared hub' if shared else 'dedicated module'})"
         for feature, rule, shared in assignments
     )
+    base = quality_baseline(ctx)
     started = time.monotonic()
     coordinator = run_agent(
         ctx, "Inspect this checkout read-only. Make an implementation plan "
@@ -247,7 +262,8 @@ def run_coordinated(ctx):
         for feature, rule, _ in assignments
     ]
     if not ctx.mcp:
-        result = run_worktree(ctx, prompts, checks[-1])
+        # Verify the integrated branch with the same full checks list as SACE.
+        result = run_worktree(ctx, prompts, checks)
     else:
         def sace_feature(prompt):
             prompt += f" Land your feature on {ctx.mcp.ref} and return its commit_id in a JSON object."
@@ -299,7 +315,8 @@ def run_coordinated(ctx):
                 if worker_value is not None and coordinator_value is not None else None)
     result.effective_cost_per_landed_usd = effective_cost(result.cost_usd, result.landed_agents)
     result.wall_per_landed_s = effective_cost(result.wall_s, result.landed_agents)
-    return result
+    # Quality runs after wall_s is recorded, so its lint and holdout time is not charged.
+    return capture_quality(ctx, base, result)
 
 def p3_coordinated_swarm(ctx):
     if ctx.agents < 1:
@@ -321,18 +338,19 @@ def p3_coordinated_swarm(ctx):
             total_agents=ctx.agents, landed_agents=landed, pass_rate=landed / ctx.agents,
             wall_s=10, wall_per_landed_s=10 / landed, cost_usd=cost,
             effective_cost_per_landed_usd=effective_cost(cost, landed),
-            coordinator_cost_usd=coordinator, resolver_cost_usd=resolver,
+            coordinator_cost_usd=coordinator, resolver_cost_usd=resolver, **mock_quality(ctx),
         )
     return run_coordinated(ctx)
 
 def p6_multi_wave_drift(ctx):
     if is_mock(ctx):
-        return PillarMetrics(rebase_s=0.2, rebuild_s=2.1, conflicts=1, pass_rate=1.0)
+        return PillarMetrics(rebase_s=0.2, rebuild_s=2.1, conflicts=1, pass_rate=1.0, **mock_quality(ctx))
     fixture = drift_fixture(ctx.repo)
     measure = sace_waves if ctx.mcp else git_waves
+    base = quality_baseline(ctx)
     result = measure(ctx, *fixture)
     result.notes.append("Rebase measures restacking and scripted repair; rebuild time tracks tests.")
-    return result
+    return capture_quality(ctx, base, result)
 
 def p7_fault_isolation(ctx):
     agents = 20
@@ -350,15 +368,16 @@ def p9_seam_hygiene(ctx):
     if is_mock(ctx):
         before = (2, 1, 140)
         after = (0, 0, 109) if ctx.track in (TrackKind.SACE_MCP, TrackKind.SACE_SGP) else before
-        return PillarMetrics(**dict(zip(keys, before + after)), pass_rate=1.0)
+        return PillarMetrics(**dict(zip(keys, before + after)), pass_rate=1.0, **mock_quality(ctx))
 
     lanes = seam_fixture(ctx.repo)
     measure = measure_sace_seams if ctx.mcp else measure_worktree_seams
+    base = quality_baseline(ctx)
     before, after, result = measure(ctx, lanes)
     for key, value in zip(keys, before + after, strict=True):
         setattr(result, key, value)
     result.notes.append("Counts cover the planted seams. Changed lines count additions from the empty fixture baseline.")
-    return result
+    return capture_quality(ctx, base, result)
 def fault_commands():
     return {
         "syntax": "compile('def broken(:', 'fault-syntax.py', 'exec')",

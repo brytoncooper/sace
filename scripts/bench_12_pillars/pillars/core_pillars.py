@@ -11,6 +11,9 @@ import time
 from pathlib import Path
 
 from ..models import ClientKind, PillarMetrics, RepoKind, TrackKind
+import difflib
+from ..holdouts import analyze_diff, count_lint_findings, holdout_for, holdout_metrics
+from ..models import PillarId
 
 def caller_scores(found, expected):
     """Score exact identities. Duplicate answers earn no additional credit."""
@@ -39,7 +42,9 @@ def coding_task(repo):
             "Add a public HeaderMapExt::get_str method to axum-extra's header-map "
             "extension surface (create a new additive extension trait if necessary). "
             "It should return Option<&str> for the first value, returning None for "
-            "a missing header or a non-visible-ASCII value. Add tests for these "
+            "a missing header or a non-visible-ASCII value. Export the trait from the "
+            "crate root as axum_extra::HeaderMapExt so callers can write "
+            "headers.get_str(\"x-name\"). Add tests for these "
             "cases and document the distinction from UTF-8 decoding. "
             "Compile and run cargo test --offline -p axum-extra."
         )
@@ -56,32 +61,6 @@ def run_agent(ctx, prompt):
         raise ValueError("live scenarios require an isolated upstream workspace")
     return ctx.runner.run(prompt, ctx.agent_cwd or ctx.workspace, env=ctx.env, mcp=ctx.mcp)
 
-def observe(ctx, instructions, fields):
-    """Run a live protocol and require complete, finite observations."""
-    response = run_agent(
-        ctx,
-        f"Use only this trial's disposable {ctx.repo.value} fixture.\n"
-        f"Track: {ctx.track.value}. For SACE tracks use the configured server "
-        f"and trial ref {ctx.mcp.ref if ctx.mcp else 'main'}.\n"
-        + instructions
-        + "\nReturn a final JSON object, with keys "
-        + ", ".join(fields)
-        + ". Use numbers for timings and counts and arrays for IDs. "
-          "Include an evidence array of commands/tool receipts with their exit "
-          "status. Never invent a measurement or an unsupported operation. "
-          "If blocked, instead return an error string explaining the blocker.",
-    )
-    if not response.ok:
-        raise RuntimeError("agent runner failed during scenario")
-    data = response.observation()
-    if data.get("error"):
-        raise RuntimeError(str(data["error"]))
-    missing = set(fields) - data.keys()
-    if missing or not data.get("evidence"):
-        raise ValueError(f"incomplete observation; missing {sorted(missing)} or evidence")
-    response.metrics.notes.append("Protocol measurements reported by the live agent.")
-    return response.metrics, data
-
 def numeric(data, field, *, count=False):
     value = data[field]
     allowed = type(value) is int if count else type(value) in (int, float)
@@ -95,52 +74,349 @@ def ids(data, field):
         raise ValueError(f"expected a list of strings for {field}")
     return frozenset(value)
 
-def p1_efficiency(ctx):
-    checks = project_checks(ctx.repo)
+
+
+MOCK_P1_PATCH = (
+    "diff --git a/src/header_map_ext.rs b/src/header_map_ext.rs\n"
+    "index 0000000..1111111 100644\n"
+    "--- a/src/header_map_ext.rs\n"
+    "+++ b/src/header_map_ext.rs\n"
+    "@@ -1,2 +1,8 @@\n"
+    " pub trait HeaderMapExt {\n"
+    "-    fn placeholder(&self);\n"
+    "+    /// First value as visible ASCII.\n"
+    "+    fn get_str(&self, name: &str) -> Option<&str>;\n"
+    " }\n"
+    "+#[test]\n"
+    "+fn get_str_missing() {}\n"
+    "+// built in {tmp}\n"
+)
+
+
+
+def write_patch(ctx, diff_text):
+    """Keep the landed diff for the blind A/B review, when the CLI asked for artifacts."""
+    directory = getattr(ctx, "artifact_dir", None)
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "agent.patch").write_text(diff_text, encoding="utf-8")
+
+
+
+def review_task(pillar, repo, agents=1):
+    """The task text a blind judge reads for one coding pillar, or None for non-coding pillars."""
+    if pillar == PillarId.P1:
+        return coding_task(repo)
+    rust = repo == RepoKind.AXUM
+    if pillar == PillarId.P3:
+        from .swarm_pillars import EPIC_RULES, feature_assignment
+
+        features = "; ".join(f"{feature}: {rule}" for feature, rule, _ in
+                             feature_assignment(min(max(agents, 1), len(EPIC_RULES))))
+        return ("Implement a frozen request-diagnostics epic in parallel, one feature per worker, "
+                "each with focused tests, integrated onto one green branch without regressing "
+                f"existing routing behavior. Features: {features}.")
+    api = "api::status" if rust else "status in api.ts"
+    if pillar == PillarId.P4:
+        return (f"Change the shared {api} to take the status value as a parameter and update its "
+                "existing caller in the same change. A concurrently queued compatible caller must be "
+                "rebased, rejected by the semantic check, repaired, and landed without ever breaking "
+                "the green branch.")
+    if pillar == PillarId.P6:
+        return (f"Wave one publishes {api}; wave two adds a consumer and wave three tests it. "
+                "Wave 1.5 then changes the shared API to take a parameter. Restack waves two and "
+                "three onto the refactor, repair the stale consumer, and keep every check green.")
+    if pillar == PillarId.P9:
+        return ("Three parallel lanes each add a route module with a shared status helper, an unused "
+                "status helper, and a serve_route consumer. Consolidate the duplicated "
+                "get_shared_route_status helper and the dead get_unused_route_status export while "
+                "keeping every lane's serve_route behavior and tests intact.")
+    if pillar == PillarId.P12:
+        from .db_pillars import speculative_fixture
+
+        path, *_, command = speculative_fixture(repo)
+        return (f"Fix the root path normalization bug in {path}. The immutable regression test in "
+                "the same file must pass; preserve it byte-for-byte. Modify only the path "
+                f"normalization function. Run {' '.join(command)}.")
+    return None
+
+
+
+
+
+def mock_patch(ctx):
+    """A small, track-neutral synthetic patch with one duplicated helper and one dead export."""
+    feature = f"{ctx.pillar.value.lower()}_feature"
+    tmp = f"/tmp/bench-{ctx.repo.value}-{ctx.pillar.value}-{ctx.track.value}0a1b2c"
     if ctx.repo == RepoKind.AXUM:
+        path, lines = f"axum/src/bench_{feature}.rs", [
+            f"pub fn {feature}(value: u16) -> u16 {{ normalize(value) }}",
+            "fn normalize(value: u16) -> u16 { value.min(599) }",
+            "fn normalize_copy(value: u16) -> u16 { value.min(599) }",
+            f"pub fn {feature}_unused() -> u16 {{ 418 }}",
+            "#[test]",
+            f"fn {feature}_works() {{ assert_eq!({feature}(204), 204); }}",
+            f"// built in {tmp}",
+        ]
+    else:
+        path, lines = f"src/bench-{feature.replace('_', '-')}.ts", [
+            f"export function {feature}(value: number): number {{ return normalize(value) }}",
+            "function normalize(value: number): number { return Math.min(value, 599) }",
+            "const normalizeCopy = (value: number): number => Math.min(value, 599)",
+            f"export const {feature}Unused = (): number => 418",
+            f"it('{feature} works', () => expect({feature}(204)).toBe(204))",
+            f"// built in {tmp}",
+        ]
+    header = (f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+              f"@@ -0,0 +1,{len(lines)} @@\n")
+    return header + "".join(f"+{line}\n" for line in lines)
+
+
+
+
+
+def mock_quality(ctx, patch=None):
+    """Synthetic quality metrics for --runner mock, with the patch kept for blind review."""
+    holdout = holdout_for(ctx.pillar, ctx.repo)
+    patch = mock_patch(ctx) if patch is None else patch
+    write_patch(ctx, patch)
+    return {
+        "holdout_passed": True if holdout else None,
+        "holdout_tests_passed": holdout.total if holdout else None,
+        "holdout_tests_total": holdout.total if holdout else None,
+        "lint_warnings": 0,
+        **analyze_diff(patch, holdout.public_api if holdout else ()),
+    }
+
+
+
+
+
+def quality_baseline(ctx):
+    """The landed-result baseline: the trial ref's commit on SACE, HEAD on worktree tracks."""
+    if ctx.mcp is not None:
+        return sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})["commit_id"]
+    from .db_pillars import git_trial
+
+    return git_trial(ctx.workspace, ctx.env, "rev-parse", "HEAD")
+
+
+
+
+
+def capture_quality(ctx, base, result, seeded=None):
+    """Diff hygiene, strict lint, and the hidden holdout for any coding pillar's landed result.
+
+    seeded maps repo-relative paths to the contents a SACE-only fixture had at base,
+    so the SACE diff matches the worktree diff from the same seeded commit.
+    """
+    holdout = holdout_for(ctx.pillar, ctx.repo)
+    try:
+        if ctx.mcp is not None:
+            sace_quality(ctx, base, holdout, result, seeded)
+        else:
+            worktree_quality(ctx, base, holdout, result)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        result.notes.append(f"Quality capture failed: {exc}")
+    return result
+
+
+
+
+
+def p1_checks(repo):
+    """The exact post-verification commands every P1 track must pass."""
+    checks = project_checks(repo)
+    if repo == RepoKind.AXUM:
         checks = tuple(tuple("axum-extra" if arg == "axum" else arg for arg in cmd)
                        for cmd in checks)
+    return checks
+
+def p1_efficiency(ctx):
+    checks = p1_checks(ctx.repo)
+    holdout = holdout_for(PillarId.P1, ctx.repo)
     if is_mock(ctx):
+        patch = MOCK_P1_PATCH.replace("{tmp}", f"/tmp/bench-{ctx.repo.value}-P1-{ctx.track.value}0a1b2c")
+        write_patch(ctx, patch)
         return PillarMetrics(
             pass_rate=1.0, total_agents=1, landed_agents=1, wall_s=9.0,
+            setup_wall_s=0.5, agent_wall_s=7.0, integration_wall_s=0.5, verify_wall_s=1.0,
             total_tokens=2100, tool_search_calls=2, tool_search_wall_s=0.25,
-            first_try_valid_call_rate=0.90,
+            first_try_valid_call_rate=0.90, holdout_passed=True,
+            holdout_tests_passed=holdout.total if holdout else None,
+            holdout_tests_total=holdout.total if holdout else None, lint_warnings=0,
+            **analyze_diff(patch, holdout.public_api if holdout else ()),
         )
 
     work = coding_task(ctx.repo)
     commands = " && ".join(" ".join(command) for command in checks)
-    if ctx.track == TrackKind.WORKTREE:
+    if ctx.track in (TrackKind.WORKTREE, TrackKind.WORKTREE_SHARED_TARGET):
         from ..runners import run_worktree
-        # The worktree runner verifies the final landing using the test command,
-        # which also compiles the package. The explicit check is required in-agent.
+        from .db_pillars import git_trial
+
+        base = git_trial(ctx.workspace, ctx.env, "rev-parse", "HEAD")
+        # Both tracks verify the landed result with the identical checks list.
         result = run_worktree(
-            ctx, [f"{work}\nRun {commands} before committing."], checks[-1]
+            ctx, [f"{work}\nRun {commands} before committing."], checks
         )
         if result.pass_rate == 0.0 or not result.landed_agents:
             result.landed_agents = 0
             result.pass_rate = 0.0
+        worktree_quality(ctx, base, holdout, result)
         return result
 
     if ctx.mcp is None:
         raise ValueError("P1 requires a live SACE endpoint for this track")
-    baseline = sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})
-    prompt = f"{work}\nRun both checks ({commands}) and commit your edit and tests to {ctx.mcp.ref} after both pass."
-    if not ctx.runner.zero_instructions:
-        tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "run_tests"
-        prompt += f" Use the configured SACE tools and {tool} with delta projection."
-    response = run_agent(ctx, prompt)
-    params = {"ref": ctx.mcp.ref, "projection": "delta"}
-    test_passed = response.ok and sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref}) != baseline
-    if test_passed:
-        for command, *args in checks:
-            test_passed &= sace_call(ctx.mcp, 
-                "run_tests", {**params, "command": command, "args": args}
-            )["passed"]
+    from ..runners import HostSampler
+
+    data_dir = getattr(ctx.mcp, "data_dir", None)
+    sampler = HostSampler(worktree_paths=[data_dir] if isinstance(data_dir, (str, Path)) else [])
+    started = time.monotonic()
+    with sampler:
+        baseline = sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})
+        prompt = (f"{work}\nRun both checks ({commands}) and commit your edit and tests to "
+                  f"{ctx.mcp.ref} after both pass.")
+        if not ctx.runner.zero_instructions:
+            tool = "sgp" if ctx.track is TrackKind.SACE_SGP else "run_tests"
+            prompt += f" Use the configured SACE tools and {tool} with delta projection."
+        setup_wall = time.monotonic() - started
+        agent_started = time.monotonic()
+        response = run_agent(ctx, prompt)
+        agent_wall = time.monotonic() - agent_started
+        verify_started = time.monotonic()
+        params = {"ref": ctx.mcp.ref, "projection": "delta"}
+        test_passed = response.ok and sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref}) != baseline
+        if test_passed:
+            for command, *args in checks:
+                test_passed &= sace_call(ctx.mcp,
+                    "run_tests", {**params, "command": command, "args": args}
+                )["passed"]
+        verify_wall = time.monotonic() - verify_started
+    wall = time.monotonic() - started
+    sampler.record_retained()
     result = response.metrics
     result.total_agents = 1
     result.landed_agents = int(test_passed)
     result.pass_rate = float(test_passed)
+    # wall_s is total start-to-finish time, matching the worktree runner.
+    result.wall_s, result.setup_wall_s, result.agent_wall_s = wall, setup_wall, agent_wall
+    result.integration_wall_s, result.verify_wall_s = 0.0, verify_wall
+    for name, value in sampler.summary().items():
+        setattr(result, name, value)
+    if isinstance(baseline, dict) and isinstance(baseline.get("commit_id"), str):
+        sace_quality(ctx, baseline["commit_id"], holdout, result)
     return result
+
+
+
+def _apply(result, values):
+    for name, value in values.items():
+        setattr(result, name, value)
+
+
+
+def worktree_quality(ctx, base, holdout, result):
+    """Diff shape, strict lint, then the hidden holdout on the landed checkout."""
+    from ..runners import run_process
+
+    work = ctx.workspace
+    diff = run_process(["git", "diff", base, "HEAD"], work, 120, ctx.env)
+    if diff.exit_code == 0:
+        write_patch(ctx, diff.stdout + "\n")
+        _apply(result, analyze_diff(diff.stdout, holdout.public_api if holdout else ()))
+    if holdout is None:
+        return
+    lint = run_process(holdout.lint, work, 900, ctx.env)
+    result.lint_warnings = count_lint_findings(lint.stdout + "\n" + lint.stderr)
+    path = work / holdout.path
+    previous = path.read_bytes() if path.is_file() else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current = previous.decode("utf-8", errors="replace") if previous is not None else None
+    path.write_text(holdout.materialize(current), encoding="utf-8")
+    try:
+        run = run_process(holdout.command, work, 900, ctx.env)
+    finally:
+        if previous is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(previous)
+    _apply(result, holdout_metrics(holdout, run.exit_code, run.stdout + "\n" + run.stderr))
+
+
+
+def exported_diff(workspace, export_dir, seeded=None):
+    """Unified diff of a surgical export against the base checkout.
+
+    seeded overrides the base contents of paths that exist only in SACE.
+    """
+    seeded = seeded or {}
+    chunks = []
+    for file in sorted(export_dir.rglob("*")):
+        if not file.is_file():
+            continue
+        name = file.relative_to(export_dir).as_posix()
+        source = workspace / name
+        existed = name in seeded or source.is_file()
+        if name in seeded:
+            before = seeded[name]
+        else:
+            before = source.read_text(encoding="utf-8", errors="replace") if existed else ""
+        after = file.read_text(encoding="utf-8", errors="replace")
+        if before == after:
+            continue
+        chunks.append(f"diff --git a/{name} b/{name}\n")
+        chunks.extend(difflib.unified_diff(
+            before.splitlines(keepends=True), after.splitlines(keepends=True),
+            f"a/{name}" if existed else "/dev/null", f"b/{name}",
+        ))
+    return "".join(chunks)
+
+
+
+def sace_quality(ctx, baseline_commit, holdout, result, seeded=None):
+    """The SACE-track mirror of worktree_quality, evaluated against the trial ref."""
+    endpoint = ctx.mcp
+    seeded = seeded or {}
+    current = None
+    with tempfile.TemporaryDirectory(prefix="quality-", dir=ctx.workspace.parent) as directory:
+        sace_call(endpoint, "export_git", {
+            "ref": endpoint.ref, "out_dir": directory, "surgical": True,
+            "base_ref": baseline_commit, "base_dir": str(ctx.workspace),
+        })
+        diff = exported_diff(ctx.workspace, Path(directory), seeded)
+        if holdout is not None and holdout.append:
+            landed, base_file = Path(directory) / holdout.path, ctx.workspace / holdout.path
+            if landed.is_file():
+                current = landed.read_text(encoding="utf-8", errors="replace")
+            elif holdout.path in seeded:
+                current = seeded[holdout.path]
+            elif base_file.is_file():
+                current = base_file.read_text(encoding="utf-8", errors="replace")
+    write_patch(ctx, diff)
+    _apply(result, analyze_diff(diff, holdout.public_api if holdout else ()))
+    if holdout is None:
+        return
+
+    def run(command, **scope):
+        binary, *args = command
+        return sace_call(endpoint, "run_tests", {
+            **scope, "command": binary, "args": args, "projection": "delta",
+            "max_output_bytes": 262144, "timeout_ms": 900000,
+        })
+
+    lint = run(holdout.lint, ref=endpoint.ref)
+    result.lint_warnings = count_lint_findings(lint.get("stdout", "") + "\n" + lint.get("stderr", ""))
+    tx = sace_call(endpoint, "begin_tx", {"ref": endpoint.ref})["tx_id"]
+    try:
+        sace_call(endpoint, "write_file", {"tx_id": tx, "path": holdout.path,
+                                           "content": holdout.materialize(current), "overwrite": True})
+        outcome = run(holdout.command, tx_id=tx)
+    finally:
+        sace_call(endpoint, "abort", {"tx_id": tx})
+    exit_code = outcome.get("exit_code", 0 if outcome.get("passed") else 1)
+    _apply(result, holdout_metrics(
+        holdout, exit_code, outcome.get("stdout", "") + "\n" + outcome.get("stderr", ""),
+    ))
 
 def caller_fixture(repo):
     """Return path/header/declarations and the compiler-unambiguous caller set."""
@@ -282,13 +558,14 @@ def p4_semantic_merge_safety(ctx):
         return PillarMetrics(
             detect_ms=18000 if ctx.track == TrackKind.WORKTREE else 12,
             green_fix_s=27, wasted_ci_build_s=18, wasted_agent_tokens=0,
-            pass_rate=1.0, notes=[caveat],
+            pass_rate=1.0, notes=[caveat], **mock_quality(ctx),
         )
     fixture = merge_fixture(ctx.repo)
     runner = merge_queue_sace if ctx.mcp else merge_queue_worktree
+    base = quality_baseline(ctx)
     result = runner(ctx, *fixture)
     result.notes[:0] = [caveat, "Both tracks use identical, scripted edits and repairs."]
-    return result
+    return capture_quality(ctx, base, result)
 
 def p5_impacted_tests(ctx):
     fixture = impact_fixture(ctx.repo)

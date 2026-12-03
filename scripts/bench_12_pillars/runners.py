@@ -16,12 +16,15 @@ import threading
 import time
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .models import ClientKind, PillarId, PillarMetrics, RepoKind, TrackKind
 from collections.abc import Iterable, Iterator, Sequence
+import http.client
+import platform
+import re
+from dataclasses import dataclass, field, replace
+from .models import ClientKind, PillarId, PillarMetrics, RepoKind, RunMetadata, TrackKind
 
 @dataclass
 class ProcessResult:
@@ -70,6 +73,7 @@ class SaceEndpoint:
     adapter_idle_secs: int | None = None
     metrics_path: Path | None = None
     stats_bin: str | None = None
+    server_bin: str | None = None
     _local: threading.local = field(default_factory=threading.local, init=False, compare=False, repr=False)
 
     def _post(self, method: str, params: dict[str, Any], *, notification: bool = False
@@ -343,22 +347,163 @@ class RunContext:
     mcp: SaceEndpoint | None = None
     scope: str = "standard"
     agent_cwd: Path | None = None
+    repeat: int = 1
+    artifact_dir: Path | None = None
+
+
+
+MB = 1024 * 1024
+
+
+
+def percentile(values: Sequence[float], fraction: float) -> float | None:
+    """Nearest-rank percentile; None for an empty series."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, -(-len(ordered) * fraction // 1))
+    return ordered[min(len(ordered), int(rank)) - 1]
+
+
+
+def disk_usage_mb(paths: Iterable[str | Path]) -> float:
+    """Apparent bytes under paths, counting hard links once and never following symlinks."""
+    size = 0
+    seen: set[tuple[int, int]] = set()
+    for root in paths:
+        for directory, _, files in os.walk(root):
+            for name in files:
+                with contextlib.suppress(OSError):
+                    info = (Path(directory) / name).lstat()
+                    key = (info.st_dev, info.st_ino)
+                    if key not in seen:
+                        seen.add(key)
+                        size += info.st_size
+    return size / MB
+
+
+
+def parse_psi(text: str) -> dict[str, int]:
+    """Map PSI lines (some/full) to their cumulative stall microseconds."""
+    totals: dict[str, int] = {}
+    for line in text.splitlines():
+        kind, *pairs = line.split()
+        for pair in pairs:
+            key, _, value = pair.partition("=")
+            if key == "total" and value.isdecimal():
+                totals[kind] = int(value)
+    return totals
+
+
+
+def parse_proc_io(text: str) -> tuple[int, int] | None:
+    """Return storage-layer (read_bytes, write_bytes) from /proc/<pid>/io."""
+    values = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if value.strip().isdecimal():
+            values[key.strip()] = int(value)
+    if "read_bytes" not in values or "write_bytes" not in values:
+        return None
+    return values["read_bytes"], values["write_bytes"]
+
+
+
+def parse_meminfo_swap_kb(text: str) -> int | None:
+    values = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        fields_ = rest.split()
+        if fields_ and fields_[0].isdecimal():
+            values[key] = int(fields_[0])
+    if "SwapTotal" not in values or "SwapFree" not in values:
+        return None
+    return values["SwapTotal"] - values["SwapFree"]
+
+
+
+def parse_vmstat_oom(text: str) -> int | None:
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "oom_kill" and value.strip().isdecimal():
+            return int(value)
+    return None
+
+
+
+def parse_ps(text: str) -> dict[int, tuple[int, float, float]]:
+    """Parse `ps -A -o pid=,ppid=,rss=,%cpu=` into pid -> (ppid, rss_kb, cpu_pct)."""
+    table: dict[int, tuple[int, float, float]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        with contextlib.suppress(ValueError):
+            table[int(parts[0])] = (int(parts[1]), float(parts[2]), float(parts[3].replace(",", ".")))
+    return table
+
+
+
+def _descendants(root: int, parents: dict[int, int]) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for pid, parent in parents.items():
+        children.setdefault(parent, []).append(pid)
+    tree, stack = set(), [root]
+    while stack:
+        pid = stack.pop()
+        if pid in tree:
+            continue
+        tree.add(pid)
+        stack.extend(children.get(pid, ()))
+    return tree
+
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text()
+    except OSError:
+        return None
+
+
 
 @dataclass
 class HostSampler:
-    """Measure trial process-tree RSS/CPU on Linux and workspace bytes everywhere."""
+    """Measure the trial process tree, host pressure, and workspace bytes.
+
+    Linux reads /proc (per-tree RSS/CPU/IO, PSI, vmstat, meminfo). Other POSIX
+    hosts fall back to `ps` for RSS, CPU, and process counts. Disk usage of
+    worktree_paths is measured everywhere: the first sample is the baseline,
+    and record_retained() measures what survives teardown.
+    """
 
     worktree_paths: Sequence[str | Path] = ()
     interval_s: float = 0.5
+    proc_root: Path = Path("/proc")
+    root_pid: int = field(default_factory=os.getpid)
     _cancel: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
-    _rss: float | None = field(default=None, init=False)
-    _cpu: float | None = field(default=None, init=False)
-    _disk: float = field(default=0, init=False)
-    _previous: dict[int, int] = field(default_factory=dict, init=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _rss: list[float] = field(default_factory=list, init=False)
+    _cpu: list[float] = field(default_factory=list, init=False)
+    _processes: int | None = field(default=None, init=False)
+    _load: float | None = field(default=None, init=False)
+    _disk: float | None = field(default=None, init=False)
+    _baseline_disk: float | None = field(default=None, init=False)
+    _retained: float | None = field(default=None, init=False)
+    _previous: dict[tuple[int, int], int] = field(default_factory=dict, init=False)
     _previous_at: float | None = field(default=None, init=False)
+    _io_start: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, init=False)
+    _io_last: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, init=False)
+    _io_seen: bool = field(default=False, init=False)
+    _host_start: dict[str, int] = field(default_factory=dict, init=False)
+    _host_end: dict[str, int] = field(default_factory=dict, init=False)
+    _swap_start: int | None = field(default=None, init=False)
+    _swap_peak: int | None = field(default=None, init=False)
+    _first: bool = field(default=True, init=False)
 
     def __enter__(self) -> HostSampler:
+        self._host_start = self._host_counters()
         self._sample()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -369,56 +514,263 @@ class HostSampler:
         if self._thread is not None:
             self._thread.join()
         self._sample()
+        self._host_end = self._host_counters()
 
     def _loop(self) -> None:
         while not self._cancel.wait(self.interval_s):
             self._sample()
 
+    def _linux(self) -> bool:
+        return (self.proc_root / "self" / "stat").is_file() or (self.proc_root / str(self.root_pid)).is_dir()
+
+    def _host_counters(self) -> dict[str, int]:
+        """Cumulative host-wide counters: PSI stall totals (us) and OOM kills."""
+        counters: dict[str, int] = {}
+        if not self._linux():
+            return counters
+        for resource in ("cpu", "memory", "io"):
+            if (text := _read(self.proc_root / "pressure" / resource)) is not None:
+                for kind, total in parse_psi(text).items():
+                    counters[f"{resource}_{kind}"] = total
+        if (text := _read(self.proc_root / "vmstat")) is not None and (oom := parse_vmstat_oom(text)) is not None:
+            counters["oom_kill"] = oom
+        return counters
+
     def _sample(self) -> None:
-        size = 0
-        seen: set[tuple[int, int]] = set()
-        for root in self.worktree_paths:
-            for directory, _, files in os.walk(root):
-                for name in files:
-                    with contextlib.suppress(OSError):
-                        info = (Path(directory) / name).lstat()
-                        key = (info.st_dev, info.st_ino)
-                        if key not in seen:
-                            seen.add(key)
-                            size += info.st_size
-        self._disk = max(self._disk, size / (1024 * 1024))
-        proc = Path("/proc")
-        if not (proc / "self" / "stat").is_file():
-            return
-        children: dict[int, list[int]] = {}
-        stats: dict[int, tuple[int, int]] = {}
+        with self._lock:
+            disk = disk_usage_mb(self.worktree_paths)
+            if self._baseline_disk is None:
+                self._baseline_disk = disk
+            self._disk = max(self._disk or 0.0, disk)
+            with contextlib.suppress(OSError, AttributeError):
+                load = os.getloadavg()[0]
+                self._load = max(self._load or 0.0, load)
+            if self._linux():
+                self._sample_proc()
+            elif os.name == "posix":
+                self._sample_ps()
+            self._first = False
+
+    def _sample_proc(self) -> None:
+        proc = self.proc_root
+        parents: dict[int, int] = {}
+        stats: dict[int, tuple[int, int, int]] = {}
         for path in proc.iterdir():
             if not path.name.isdecimal():
                 continue
             with contextlib.suppress(OSError, ValueError, IndexError):
                 tail = (path / "stat").read_text().rsplit(")", 1)[1].split()
-                pid, parent = int(path.name), int(tail[1])
-                children.setdefault(parent, []).append(pid)
-                stats[pid] = (int(tail[11]) + int(tail[12]), max(0, int(tail[21])))
-        stack = [os.getpid()]
-        rss = 0
-        ticks: dict[int, int] = {}
-        while stack:
-            pid = stack.pop()
-            if pid in stats:
-                ticks[pid], pages = stats[pid]
-                rss += pages
-            stack.extend(children.get(pid, ()))
-        self._rss = max(self._rss or 0, rss * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024))
+                pid = int(path.name)
+                parents[pid] = int(tail[1])
+                # utime+stime, start time (identity across PID reuse), RSS pages.
+                stats[pid] = (int(tail[11]) + int(tail[12]), int(tail[19]), max(0, int(tail[21])))
+        tree = _descendants(self.root_pid, parents) & stats.keys()
+        page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+        rss_pages = 0
+        ticks: dict[tuple[int, int], int] = {}
+        for pid in tree:
+            tick, started, pages = stats[pid]
+            ticks[(pid, started)] = tick
+            rss_pages += pages
+            if (text := _read(proc / str(pid) / "io")) is not None and (io := parse_proc_io(text)) is not None:
+                self._io_seen = True
+                key = (pid, started)
+                if self._first:
+                    self._io_start.setdefault(key, io)
+                self._io_last[key] = io
+        self._rss.append(rss_pages * page / MB)
+        self._processes = max(self._processes or 0, len(tree))
         now = time.monotonic()
         if self._previous_at is not None and now > self._previous_at:
             elapsed = now - self._previous_at
-            delta = sum(max(0, tick - self._previous.get(pid, 0)) for pid, tick in ticks.items())
-            self._cpu = max(self._cpu or 0, 100 * delta / os.sysconf("SC_CLK_TCK") / elapsed)
+            delta = sum(max(0, tick - self._previous.get(key, 0)) for key, tick in ticks.items())
+            hertz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+            self._cpu.append(100 * delta / hertz / elapsed)
         self._previous, self._previous_at = ticks, now
+        if (text := _read(proc / "meminfo")) is not None and (swap := parse_meminfo_swap_kb(text)) is not None:
+            if self._swap_start is None:
+                self._swap_start = swap
+            self._swap_peak = max(self._swap_peak or swap, swap)
 
-    def summary(self) -> dict[str, float | None]:
-        return {"peak_rss_mb": self._rss, "peak_cpu_pct": self._cpu, "peak_disk_mb": self._disk}
+    def _sample_ps(self) -> None:
+        try:
+            listing = subprocess.run(
+                ["ps", "-A", "-o", "pid=,ppid=,rss=,%cpu="], capture_output=True, text=True,
+                timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if listing.returncode:
+            return
+        table = parse_ps(listing.stdout)
+        tree = _descendants(self.root_pid, {pid: row[0] for pid, row in table.items()}) & table.keys()
+        self._rss.append(sum(table[pid][1] for pid in tree) / 1024)
+        self._cpu.append(sum(table[pid][2] for pid in tree))
+        self._processes = max(self._processes or 0, len(tree))
+
+    def record_retained(self) -> float | None:
+        """Measure bytes left behind after teardown, relative to the baseline."""
+        if self._baseline_disk is None:
+            return None
+        self._retained = max(0.0, disk_usage_mb(self.worktree_paths) - self._baseline_disk)
+        return self._retained
+
+    def _host_delta(self, key: str) -> int | None:
+        if key not in self._host_start or key not in self._host_end:
+            return None
+        return max(0, self._host_end[key] - self._host_start[key])
+
+    def summary(self) -> dict[str, float | int | None]:
+        def psi_ms(key: str) -> float | None:
+            delta = self._host_delta(key)
+            return None if delta is None else delta / 1000
+
+        io = None
+        if self._io_seen:
+            reads = writes = 0
+            for key, (read, write) in self._io_last.items():
+                first_read, first_write = self._io_start.get(key, (0, 0))
+                reads += max(0, read - first_read)
+                writes += max(0, write - first_write)
+            io = (reads / MB, writes / MB)
+        swap = None
+        if self._swap_start is not None and self._swap_peak is not None:
+            swap = (self._swap_peak - self._swap_start) / 1024
+        has_disk = bool(self.worktree_paths)
+        return {
+            "peak_rss_mb": max(self._rss) if self._rss else None,
+            "p95_rss_mb": percentile(self._rss, 0.95),
+            "peak_cpu_pct": max(self._cpu) if self._cpu else None,
+            "p95_cpu_pct": percentile(self._cpu, 0.95),
+            "peak_processes": self._processes,
+            "load_avg_1m_peak": self._load,
+            "swap_delta_mb": swap,
+            "oom_kills": self._host_delta("oom_kill"),
+            "psi_cpu_some_ms": psi_ms("cpu_some"),
+            "psi_mem_some_ms": psi_ms("memory_some"),
+            "psi_mem_full_ms": psi_ms("memory_full"),
+            "psi_io_some_ms": psi_ms("io_some"),
+            "disk_read_mb": io[0] if io else None,
+            "disk_write_mb": io[1] if io else None,
+            "peak_disk_mb": self._disk if self._disk is not None else 0.0,
+            "baseline_repo_mb": self._baseline_disk if has_disk else None,
+            "peak_disk_delta_mb": (
+                max(0.0, self._disk - self._baseline_disk)
+                if has_disk and self._disk is not None and self._baseline_disk is not None else None
+            ),
+            "retained_disk_mb": self._retained,
+        }
+
+
+
+def _first_line(command: Sequence[str], cwd: Path | None = None) -> str | None:
+    try:
+        result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = result.stdout.strip().splitlines()
+    return lines[0].strip() if result.returncode == 0 and lines else None
+
+
+
+def cpu_model(proc_root: Path = Path("/proc")) -> str | None:
+    text = _read(proc_root / "cpuinfo")
+    if text:
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() in ("model name", "Hardware", "Processor") and value.strip():
+                return value.strip()
+    if platform.system() == "Darwin":
+        return _first_line(["sysctl", "-n", "machdep.cpu.brand_string"])
+    return platform.processor() or None
+
+
+
+def ram_gb() -> float | None:
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3, 1)
+    if platform.system() == "Darwin" and (raw := _first_line(["sysctl", "-n", "hw.memsize"])):
+        with contextlib.suppress(ValueError):
+            return round(int(raw) / 1024 ** 3, 1)
+    return None
+
+
+
+IMDS_BASE = "http://169.254.169.254/latest"
+
+
+
+_INSTANCE_TYPE = re.compile(r"[a-z][a-z0-9-]*\.[a-z0-9]+")
+
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+
+
+
+def ec2_instance_type(timeout_s: float = 0.3, opener: Any = None) -> str | None:
+    """The EC2 instance type via IMDSv2, or None off AWS.
+
+    Each request has a strict timeout and bypasses proxies, so non-AWS hosts never
+    hang. BENCH_INSTANCE_TYPE overrides the probe (useful where IMDS is disabled).
+    """
+    if override := os.environ.get("BENCH_INSTANCE_TYPE", "").strip():
+        return override
+    open_url = opener or _NO_PROXY_OPENER.open
+    try:
+        token_request = urllib.request.Request(
+            f"{IMDS_BASE}/api/token", method="PUT",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"},
+        )
+        with open_url(token_request, timeout=timeout_s) as response:
+            token = response.read().decode("ascii", errors="replace").strip()
+        request = urllib.request.Request(f"{IMDS_BASE}/meta-data/instance-type",
+                                         headers={"X-aws-ec2-metadata-token": token})
+        with open_url(request, timeout=timeout_s) as response:
+            value = response.read().decode("ascii", errors="replace").strip()
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return value if _INSTANCE_TYPE.fullmatch(value) else None
+
+
+
+
+
+def client_version(binary: str | None, default: str) -> str | None:
+    """`<client> --version`, or None when the CLI is not installed."""
+    executable = shutil.which(binary or default)
+    return _first_line([executable, "--version"]) if executable else None
+
+
+
+
+
+def collect_run_metadata(hardware_profile: str | None, repeats: int,
+                         track_order: Sequence[Sequence[str]], *, claude_bin: str | None = None,
+                         codex_bin: str | None = None, claude_model: str | None = None,
+                         codex_model: str | None = None, mock: bool = False,
+                         preset: str | None = None) -> RunMetadata:
+    """Record the host, toolchains, clients, and pinned revisions behind a report.
+
+    Mock runs never invoke the agent CLIs, so their versions stay None.
+    """
+    from .repos import REPOS
+
+    root = Path(__file__).resolve().parents[2]
+    return RunMetadata(
+        hostname=socket.gethostname() or None, os=platform.system() or None,
+        kernel=platform.release() or None, cpu_model=cpu_model(), vcpus=os.cpu_count(),
+        ram_gb=ram_gb(), hardware_profile=hardware_profile, instance_type=ec2_instance_type(),
+        sace_sha=_first_line(["git", "rev-parse", "HEAD"], root),
+        axum_sha=REPOS[RepoKind.AXUM].revision, hono_sha=REPOS[RepoKind.HONO].revision,
+        rustc_version=_first_line(["rustc", "--version"]), node_version=_first_line(["node", "--version"]),
+        claude_version=None if mock else client_version(claude_bin, "claude"),
+        codex_version=None if mock else client_version(codex_bin, "codex"),
+        claude_model=claude_model, codex_model=codex_model, preset=preset,
+        repeats=repeats, track_order=[list(order) for order in track_order],
+    )
 
 def cpu_seconds() -> float | None:
     try:
@@ -444,11 +796,45 @@ def _sum_metric(sessions: Sequence[AgentResult], name: str) -> int | float | Non
         return None
     return sum(values)
 
-def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[str]) -> PillarMetrics:
-    """Run isolated Git worktrees of a temporary fixture and test the integrated branch."""
+
+
+def check_commands(check: Sequence[str] | Sequence[Sequence[str]]) -> list[tuple[str, ...]]:
+    """Normalize one command or a list of commands into a list of commands."""
+    if not check:
+        return []
+    if isinstance(check[0], str):
+        return [tuple(check)]  # type: ignore[arg-type]
+    return [tuple(command) for command in check]
+
+
+
+def link_node_modules(repo: Path, path: Path) -> None:
+    """Share the fixture's installed packages with a worktree, as worker_worktrees does.
+
+    A `node_modules/` ignore rule does not match a symlink, so exclude the link in
+    the shared info/exclude to keep `git add -A` from committing it.
+    """
+    if not (repo / "node_modules").is_dir() or (path / "node_modules").exists():
+        return
+    common = Path(_git(["rev-parse", "--git-common-dir"], repo).stdout.strip())
+    exclude = (common if common.is_absolute() else repo / common) / "info" / "exclude"
+    existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+    if "/node_modules\n" not in existing.splitlines(keepends=True):
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(existing + ("" if existing.endswith("\n") or not existing else "\n")
+                           + "/node_modules\n", encoding="utf-8")
+    (path / "node_modules").symlink_to(repo / "node_modules", target_is_directory=True)
+
+def run_worktree(context: RunContext, prompts: Sequence[str],
+                 check: Sequence[str] | Sequence[Sequence[str]]) -> PillarMetrics:
+    """Run isolated Git worktrees of a temporary fixture and test the integrated branch.
+
+    check is one command or a list of commands; every command must pass.
+    """
+    commands = check_commands(check)
     if context.workspace is None or context.track not in (TrackKind.WORKTREE, TrackKind.WORKTREE_SHARED_TARGET):
         raise ValueError("worktree coordination requires a prepared worktree-track workspace")
-    if context.runner.kind is ClientKind.MOCK or not prompts or not check:
+    if context.runner.kind is ClientKind.MOCK or not prompts or not commands:
         raise ValueError("worktree coordination requires live sessions, prompts, and a check command")
     repo = context.workspace.resolve()
     base = _git(["rev-parse", "HEAD"], repo).stdout
@@ -462,6 +848,7 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
     resolvers: list[AgentResult] = []
     conflicts = landed = 0
     notes: list[str] = []
+    phases: dict[str, float] = {}
     with tempfile.TemporaryDirectory(prefix="agents-", dir=repo.parent) as temporary:
         root = Path(temporary)
         if context.track is TrackKind.WORKTREE_SHARED_TARGET:
@@ -476,8 +863,7 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
                     path = root / f"agent-{index}"
                     _git(["worktree", "add", "-q", "-b", path.name, str(path), base], repo)
                     paths.append(path)
-                    if (repo / "node_modules").is_dir():
-                        shutil.copytree(repo / "node_modules", path / "node_modules", symlinks=True)
+                    link_node_modules(repo, path)
                     lock = repo / "Cargo.lock"
                     if lock.is_file() and not (path / lock.name).exists():
                         shutil.copy2(lock, path / lock.name)
@@ -490,8 +876,12 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
                     )
                     return context.runner.run(prompt, paths[index], env=env)
 
+                phases["setup_wall_s"] = time.monotonic() - start
+                agents_started = time.monotonic()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(prompts)) as pool:
                     sessions = list(pool.map(run_one, range(len(prompts))))
+                phases["agent_wall_s"] = time.monotonic() - agents_started
+                integration_started = time.monotonic()
                 for path, session in zip(paths, sessions, strict=True):
                     if not session.ok:
                         notes.append(f"{path.name} session failed")
@@ -528,9 +918,14 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
                         _git(["reset", "--hard", before], repo)
                         _git(["clean", "-fd"], repo)
                         notes.append(f"{path.name} merge unresolved")
-                verdict = run_process(check, repo, 900, env)
-                if verdict.exit_code:
-                    notes.append(f"merged checkout check failed (exit {verdict.exit_code})")
+                phases["integration_wall_s"] = time.monotonic() - integration_started
+                verify_started = time.monotonic()
+                for command in commands:
+                    verdict = run_process(command, repo, 900, env)
+                    if verdict.exit_code:
+                        notes.append(f"merged checkout check {command[0]} failed (exit {verdict.exit_code})")
+                        break
+                phases["verify_wall_s"] = time.monotonic() - verify_started
         finally:
             if not _git(["rev-parse", "--verify", "MERGE_HEAD"], repo, check=False).exit_code:
                 _git(["merge", "--abort"], repo)
@@ -538,6 +933,7 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
                 _git(["worktree", "remove", "--force", str(path)], repo)
                 _git(["branch", "-D", path.name], repo)
     wall_s = time.monotonic() - start
+    sampler.record_retained()
     cpu_after = cpu_seconds()
     all_sessions = [*sessions, *resolvers]
     cost = _sum_metric(all_sessions, "cost_usd")
@@ -558,7 +954,7 @@ def run_worktree(context: RunContext, prompts: Sequence[str], check: Sequence[st
         tool_search_calls=_sum_metric(all_sessions, "tool_search_calls"), tool_calls=calls, tool_errors=errors,
         first_try_valid_call_rate=first_try,
         conflicts=conflicts, resolver_turns=_sum_metric(resolvers, "turns"), resolver_cost_usd=resolver_cost,
-        coordinator_cost_usd=resolver_cost, notes=notes, **sampler.summary(),
+        coordinator_cost_usd=resolver_cost, notes=notes, **phases, **sampler.summary(),
     )
 
 def _binary(name: str, explicit: str | None, candidates: Sequence[Path]) -> str:
@@ -579,12 +975,15 @@ def _binary(name: str, explicit: str | None, candidates: Sequence[Path]) -> str:
 def boot_sace(
     workspace: Path, track: TrackKind, env: dict[str, str], *,
     server_bin: str | None = None, rust_adapter_bin: str | None = None,
-    adapter_idle_secs: int = 600,
+    adapter_idle_secs: int = 600, profile: str | None = None,
 ) -> Iterator[SaceEndpoint]:
-    """Import one fresh checkout and serve the exact requested tool profile."""
+    """Import one fresh checkout and serve the exact requested tool profile.
+
+    profile overrides the track's profile (core or sgp), e.g. full for sace-hammer.
+    """
     if track not in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
         raise ValueError("SACE server requires a SACE track")
-    profile = "core" if track is TrackKind.SACE_MCP else "sgp"
+    profile = profile or ("core" if track is TrackKind.SACE_MCP else "sgp")
     root = Path(__file__).resolve().parents[2]
     server = _binary("sace-server", server_bin or os.environ.get("SACE_BENCH_SERVER_BIN"), (
         root / "target/release/sace-server", root / "target/debug/sace-server",
@@ -646,6 +1045,7 @@ def boot_sace(
                         f"{base_url}/v1/repos/benchmark/mcp", token, data_dir=data,
                         import_s=created.wall_s, import_peak_rss_mb=import_sample.summary()["peak_rss_mb"],
                         pid=proc.pid, adapter_idle_secs=adapter_idle_secs, metrics_path=metrics_path,
+                        server_bin=server,
                         stats_bin=shutil.which(str(Path(server).with_name(
                             "sace.exe" if os.name == "nt" else "sace"
                         ))),
@@ -660,6 +1060,21 @@ def boot_sace(
                             proc.wait()
 
 
+
+
+
+def mint_agent_endpoint(endpoint: SaceEndpoint, role: str = "commit",
+                        agent: str = "benchmark-agent") -> SaceEndpoint:
+    """Mint a scoped (non-admin) token on the trial server for agent-equivalent calls."""
+    if endpoint.server_bin is None or endpoint.data_dir is None:
+        raise RuntimeError("the trial SACE server does not expose its binary and data directory")
+    minted = run_process(
+        [endpoint.server_bin, "token", "create", "--data-dir", str(endpoint.data_dir),
+         "--agent", agent, "--role", role, "--repo", "benchmark"], endpoint.data_dir, 60,
+    )
+    if minted.exit_code:
+        raise RuntimeError(f"SACE {role} token creation failed: {minted.stderr[-2000:]}")
+    return replace(endpoint, token=json.loads(minted.stdout)["token"])
 
 def strip_instruction_files(workspace: Path) -> None:
     """Remove agent scaffolding from the disposable SACE import fixture."""

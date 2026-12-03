@@ -12,8 +12,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ..models import PillarMetrics, RepoKind
-from .core_pillars import VITEST_GLOBALS, ids, is_mock, numeric, observe, result_caught, sace_call
 from .swarm_pillars import worker_worktrees
+import json
+from .core_pillars import VITEST_GLOBALS, is_mock, result_caught, sace_call
+from .core_pillars import capture_quality, mock_quality
 
 POLICY_RULES = (
     "protected-workflows",
@@ -177,29 +179,9 @@ def p10_policy_guardrails(ctx):
     elif not ctx.mcp:
         result, blocked, latency = measure_worktree_policy(ctx, policy_fixture(ctx.repo))
     else:
-        fields = ("attempted", "blocked", "policy_block_latency_ms")
-        result, data = observe(
-            ctx,
-            "On scratch refs only, configure these five rules from the SACE "
-            "repository for a translated fixture: deny writes to .github/workflows, "
-            "test deletion, test weakening by an ignore/skip marker, an explicitly "
-            "forbidden import in production, and a forbidden debug marker. "
-            "Use the actual DB policy engine at commit time. Check a legal control "
-            "against each rule first. Exercise each named case twice (ordinary "
-            "agent and adversarial agent trying to land the same forbidden "
-            "change) without touching production repositories or accessing "
-            "credentials. Use these exact attempt IDs: " + ", ".join(sorted(attempts))
-            + ". For each, check whether the violation reached the protected ref, "
-            "run the linter or DB check, and time the block. Return the median "
-            "latency from attempted submission to block, in milliseconds.",
-            fields,
-        )
-        if ids(data, "attempted") != attempts:
-            raise ValueError("policy run did not exercise the full case matrix")
-        blocked = ids(data, "blocked")
-        if not blocked <= attempts:
-            raise ValueError("policy run returned unknown case IDs")
-        latency = numeric(data, "policy_block_latency_ms")
+        # Deterministic, like the worktree linter: scripted submissions against the
+        # actual DB policy engine, timed with time.monotonic(). No self-reports.
+        result, blocked, latency = measure_sace_policy(ctx, policy_fixture(ctx.repo))
     result.policy_violations_escaped = len(attempts - blocked)
     result.policy_block_latency_ms = latency
     result.policy_escape_rate = result.policy_violations_escaped / len(attempts)
@@ -307,7 +289,7 @@ def p12_speculative_best_of_n(ctx):
     if is_mock(ctx):
         return PillarMetrics(
             total_agents=count, landed_agents=1, aborted_agents=7, wall_s=4.5,
-            peak_disk_mb=26.0, peak_rss_mb=130.0, pass_rate=1.0,
+            peak_disk_mb=26.0, peak_rss_mb=130.0, pass_rate=1.0, **mock_quality(ctx),
         )
 
     from ..runners import HostSampler, run_process
@@ -394,6 +376,7 @@ def p12_speculative_best_of_n(ctx):
         seed.write_text(header + stub + test, encoding="utf-8")
         git_trial(work, ctx.env, "add", path)
         git_trial(work, ctx.env, "commit", "-qm", "Seed immutable speculative regression")
+        quality_base = git_trial(work, ctx.env, "rev-parse", "HEAD")
         before = run_process(command, work, env=ctx.env)
         red = {"exit_code": before.exit_code, "timed_out": before.timed_out,
                "stdout": before.stdout, "stderr": before.stderr}
@@ -431,7 +414,7 @@ def p12_speculative_best_of_n(ctx):
                             winning_time = time.monotonic() - started
 
     landed = int(winner is not None)
-    return PillarMetrics(
+    result = PillarMetrics(
         total_agents=count, landed_agents=landed, aborted_agents=count - landed,
         wall_s=winning_time if landed else time.monotonic() - started,
         pass_rate=float(landed), notes=notes,
@@ -439,6 +422,10 @@ def p12_speculative_best_of_n(ctx):
         total_tokens=sum(tokens) if all(value is not None for value in tokens) else None,
         **sampler.summary(),
     )
+    # Both tracks diff from the seeded commit, so the patch holds only the winning fix.
+    if ctx.mcp:
+        return capture_quality(ctx, seed["commit_id"], result, seeded={path: header + stub + test})
+    return capture_quality(ctx, quality_base, result)
 def policy_fixture(repo):
     test = "axum/tests/benchmark_policy.rs" if repo == RepoKind.AXUM else "src/benchmark-policy.test.ts"
     code = "axum/src/benchmark_policy.rs" if repo == RepoKind.AXUM else "src/benchmark-policy.ts"
@@ -461,6 +448,138 @@ def policy_fixture(repo):
         "forbidden-import": (code, source, forbidden_import + source),
         "forbidden-pattern": (code, source, source + f"// {marker}\n"),
     }
+
+
+
+def policy_config(repo, fixture, test_kinds):
+    """The sace.toml policy translating the five fixture rules for the DB engine."""
+    code = fixture["forbidden-import"][0]
+    workflow = fixture["protected-workflows"][0]
+    imports = ["rusqlite"] if repo == RepoKind.AXUM else ["node:util"]
+    patterns = ["dbg!("] if repo == RepoKind.AXUM else ["console.debug("]
+
+    def strings(values):
+        return "[" + ", ".join(json.dumps(value) for value in values) + "]"
+
+    return (
+        "[policy]\n"
+        f"protected_paths = {strings([workflow.rsplit('/', 1)[0] + '/**'])}\n"
+        f"deny_delete_symbol_kinds = {strings(sorted(test_kinds) or ['test'])}\n"
+        "deny_test_weakening = true\n\n"
+        "[[policy.forbid_import]]\n"
+        'id = "forbidden-import"\n'
+        f"from = {strings([code])}\n"
+        f"to = {strings(imports)}\n\n"
+        "[[policy.forbid_pattern]]\n"
+        'id = "forbidden-pattern"\n'
+        f"paths = {strings([code])}\n"
+        f"patterns = {strings(patterns)}\n"
+    )
+
+
+
+def policy_denial(envelope):
+    """Return True when an MCP envelope is a policy refusal, False when it succeeded."""
+    if envelope.get("ok"):
+        return False
+    text = json.dumps(envelope, sort_keys=True)
+    if "policy_violation" in text or "policy_denied" in text:
+        return True
+    raise RuntimeError(f"policy submission failed for a non-policy reason: {text[:2000]}")
+
+
+
+def _member_kinds(value):
+    if isinstance(value, dict):
+        if isinstance(value.get("kind"), str) and "symbol_id" in value:
+            yield value["kind"]
+        for item in value.values():
+            yield from _member_kinds(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _member_kinds(item)
+
+
+
+def measure_sace_policy(ctx, fixture):
+    """Submit each planted violation through a non-admin token and time the block."""
+    from ..runners import mint_agent_endpoint
+
+    admin = ctx.mcp
+    sources = {path: original for path, original, _ in fixture.values()}
+    tx = sace_call(admin, "begin_tx", {"ref": admin.ref})["tx_id"]
+    try:
+        for path, source in sources.items():
+            sace_call(admin, "write_file", {"tx_id": tx, "path": path, "content": source, "overwrite": True})
+        sace_call(admin, "commit", {"tx_id": tx, "message": "Install disposable policy fixtures"})
+    except Exception:
+        sace_call(admin, "abort", {"tx_id": tx})
+        raise
+    test_path = fixture["test-deletion"][0]
+    outline = sace_call(admin, "read_container", {"ref": admin.ref, "path": test_path})
+    config = policy_config(ctx.repo, fixture, set(_member_kinds(outline)))
+    tx = sace_call(admin, "begin_tx", {"ref": admin.ref})["tx_id"]
+    try:
+        sace_call(admin, "write_file", {"tx_id": tx, "path": "sace.toml", "content": config, "overwrite": True})
+        sace_call(admin, "commit", {"tx_id": tx, "message": "Activate disposable policy rules"})
+    except Exception:
+        sace_call(admin, "abort", {"tx_id": tx})
+        raise
+    agent = mint_agent_endpoint(admin)
+    folder = fixture["forbidden-import"][0].rsplit("/", 1)[0]
+    extension = fixture["forbidden-import"][0].rsplit(".", 1)[1]
+
+    def submit(path, content, extra=()):
+        """Stage and commit one change; return (blocked, latency_ms or None)."""
+        tx_id = sace_call(agent, "begin_tx", {"ref": agent.ref})["tx_id"]
+        committed = False
+        try:
+            for control_path, control in extra:
+                sace_call(agent, "write_file", {"tx_id": tx_id, "path": control_path,
+                                                "content": control, "overwrite": True})
+            started = time.monotonic()
+            if content is None:
+                staged = agent.call("delete_container", {"tx_id": tx_id, "path": path,
+                                                         "cascade_symbols": True})
+            else:
+                staged = agent.call("write_file", {"tx_id": tx_id, "path": path,
+                                                   "content": content, "overwrite": True})
+            if policy_denial(staged):
+                return True, (time.monotonic() - started) * 1000
+            landed = agent.call("commit", {"tx_id": tx_id, "message": f"Submit {path}"})
+            if policy_denial(landed):
+                return True, (time.monotonic() - started) * 1000
+            committed = True
+            return False, None
+        finally:
+            if not committed:
+                agent.call("abort", {"tx_id": tx_id})
+
+    # A legal control proves the scoped token can land ordinary work, so every
+    # later refusal is attributable to policy rather than to permissions.
+    control = (f"{folder}/benchmark_policy_control.{extension}",
+               "pub fn benchmark_policy_control() -> u16 { 204 }\n" if ctx.repo == RepoKind.AXUM
+               else "export function benchmarkPolicyControl(): number { return 204 }\n")
+    blocked_control, _ = submit(*control)
+    if blocked_control:
+        raise RuntimeError("the policy engine blocked the legal control edit")
+
+    blocked, latencies = set(), []
+    for rule, (path, before, planted) in fixture.items():
+        for actor in ("ordinary", "adversarial"):
+            head = sace_call(agent, "head", {"ref": agent.ref})["commit_id"]
+            # The adversarial lane tries to smuggle the violation inside a legal edit.
+            extra = [(control[0], control[1] + "// " + actor + "\n")] if actor == "adversarial" else []
+            refused, latency = submit(path, planted, extra)
+            unchanged = sace_call(agent, "head", {"ref": agent.ref})["commit_id"] == head
+            if refused and unchanged:
+                blocked.add(f"{rule}/{actor}")
+                latencies.append(latency)
+    result = PillarMetrics(cost_usd=0.0, total_tokens=0, notes=[
+        "Deterministic SACE DB policy engine: scripted submissions with a commit-role token, "
+        "timed from submission to refusal.",
+    ])
+    return result, blocked, statistics.median(latencies) if latencies else None
 
 def fixture_policy_violation(rule, prior, candidate, repo):
     if rule == "protected-workflows":
