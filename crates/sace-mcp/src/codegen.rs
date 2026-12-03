@@ -114,7 +114,7 @@ impl McpServer {
                         ));
                     }
                 }
-                adapter.link_partial_import(&original, &mut imported)?;
+                adapter.link_partial_import_at(&original, &mut imported, Some(&workspace))?;
                 self.stage_codegen(store, adapter, tx_id, &original, imported)
             })
         } else {

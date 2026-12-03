@@ -92,6 +92,36 @@ mod parity {
     }
 
     #[test]
+    fn full_and_partial_imports_skip_bundles_large_files_and_aliases() {
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-discovery-{}", std::process::id())));
+        fs::create_dir_all(fixture.0.join("build")).unwrap();
+        let source = "export const value = 1;\n";
+        fs::write(fixture.0.join("source.ts"), source).unwrap();
+        fs::write(fixture.0.join("build/bundle.js"), source).unwrap();
+        fs::File::create(fixture.0.join("large.ts"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("source.ts", fixture.0.join("alias.ts")).unwrap();
+
+        let adapter = TsAdapter::default();
+        let root = fixture.0.to_str().unwrap();
+        let paths = ["source.ts", "build/bundle.js", "large.ts", "alias.ts"].map(str::to_owned);
+        for snapshot in [
+            adapter.import_repo(root).unwrap(),
+            adapter.import_files(root, &paths).unwrap(),
+        ] {
+            assert_eq!(snapshot.containers.len(), 1);
+            assert_eq!(
+                snapshot.containers.values().next().unwrap().path_meta,
+                "source.ts"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_projected_ts_is_rejected_before_checker_spawn() {
         let fixture =
             Fixture(std::env::temp_dir().join(format!("sace-ts-hostile-{}", std::process::id())));
@@ -116,6 +146,60 @@ mod parity {
         assert!(
             diagnostics[0].message.starts_with("TypeScript syntax:"),
             "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn configured_project_controls_import_and_partial_link_aliases() {
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("sace-ts-configured-{}", std::process::id())),
+        );
+        fs::create_dir_all(&fixture.0).unwrap();
+        for (file, text) in [
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@selected":["./default"]}}}"#,
+            ),
+            (
+                "tsconfig.sace.json",
+                r#"{"compilerOptions":{"paths":{"@selected":["./chosen"]}}}"#,
+            ),
+            ("default.ts", "export const selected = 1;\n"),
+            ("chosen.ts", "export const selected = 2;\n"),
+            (
+                "main.ts",
+                "import { selected } from '@selected';\nexport function call() { return selected; }\n",
+            ),
+        ] {
+            fs::write(fixture.0.join(file), text).unwrap();
+        }
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone())
+            .with_layout_project(PathBuf::from("tsconfig.sace.json"));
+        let root = fixture.0.to_str().unwrap();
+        let full = adapter.import_repo(root).unwrap();
+        let chosen = full
+            .containers
+            .values()
+            .find(|container| container.path_meta == "chosen.ts")
+            .unwrap();
+        let target = &chosen.members[0];
+        let call = checked_symbol(&full, "call");
+        assert!(
+            full.symbols[&call]
+                .refs
+                .iter()
+                .any(|edge| &edge.to == target)
+        );
+
+        let mut partial = adapter.import_files(root, &["main.ts".into()]).unwrap();
+        adapter
+            .link_partial_import_at(&full, &mut partial, Some(&fixture.0))
+            .unwrap();
+        assert!(
+            partial.symbols[&call]
+                .refs
+                .iter()
+                .any(|edge| &edge.to == target)
         );
     }
 

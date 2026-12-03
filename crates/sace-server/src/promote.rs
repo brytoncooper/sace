@@ -408,7 +408,7 @@ pub fn plan_promotion(
         )
     })?;
     added
-        .link_partial_import(&base_snapshot, &mut partial)
+        .link_partial_import_at(&base_snapshot, &mut partial, Some(scratch))
         .map_err(|e| {
             PromotionError::failed(
                 paths.first().map_or("", String::as_str),
@@ -890,6 +890,21 @@ pub(crate) mod tests {
                 })
                 .collect::<Result<_, _>>()?;
             Ok(opaque_snapshot(self.language, &files))
+        }
+        fn link_partial_import_at(
+            &self,
+            _: &Snapshot,
+            partial: &mut Snapshot,
+            repo_root: Option<&Path>,
+        ) -> Result<(), String> {
+            let root = repo_root.ok_or("promotion must provide its import root")?;
+            assert!(
+                partial
+                    .containers
+                    .values()
+                    .all(|c| root.join(&c.path_meta).is_file())
+            );
+            Ok(())
         }
     }
 

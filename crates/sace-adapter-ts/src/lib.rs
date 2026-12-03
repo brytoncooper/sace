@@ -229,8 +229,13 @@ impl LanguageAdapter for TsAdapter {
     ) -> Result<SymbolAnalysis, String> {
         let mut analysis = Self::analyze_declaration(snapshot, symbol)?;
         if symbol.kind != "trivia" {
-            analysis.refs =
-                resolve::symbol_edges(snapshot, symbol, self.repo_root(), &project::project)?;
+            analysis.refs = resolve::symbol_edges(
+                snapshot,
+                symbol,
+                self.repo_root(),
+                self.layout_project(),
+                &project::project,
+            )?;
         }
         Ok(analysis)
     }
@@ -245,11 +250,11 @@ impl LanguageAdapter for TsAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        project::import(Path::new(repo_root), None)
+        project::import(Path::new(repo_root), None, self.layout_project())
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        project::import(Path::new(repo_root), Some(rel_paths))
+        project::import(Path::new(repo_root), Some(rel_paths), self.layout_project())
     }
 
     fn link_partial_import(
@@ -270,6 +275,7 @@ impl LanguageAdapter for TsAdapter {
             context,
             partial,
             repo_root.or(self.repo_root()),
+            self.layout_project(),
             &project::project,
         )
     }

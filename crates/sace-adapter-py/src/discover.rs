@@ -24,7 +24,7 @@ pub(crate) fn is_python(path: &str) -> bool {
         if parts.peek().is_none() {
             return Path::new(part)
                 .extension()
-                .is_some_and(|extension| extension == "py");
+                .is_some_and(|extension| extension == "py" || extension == "pyi");
         }
         if SKIP_DIRS.contains(&part) {
             return false;
@@ -54,7 +54,6 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<String>, String> {
         .stderr(Stdio::null())
         .output()
         && result.status.success()
-        && !result.stdout.is_empty()
     {
         let paths: BTreeSet<_> = result
             .stdout

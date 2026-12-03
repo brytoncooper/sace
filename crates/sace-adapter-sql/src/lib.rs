@@ -223,7 +223,6 @@ impl SqlAdapter {
 
     fn import_paths(root: &Path, rels: &[String]) -> Result<Snapshot, String> {
         let mut snap = Snapshot::default();
-        let mut slugs: BTreeSet<String> = BTreeSet::new();
         let mut sorted: Vec<String> = rels
             .iter()
             .map(|r| r.trim_start_matches("./").replace('\\', "/"))
@@ -238,12 +237,7 @@ impl SqlAdapter {
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
-            let mut path_slug = slug(&rel);
-            if slugs.contains(&path_slug) {
-                let h = sace_model::sha256_hex(rel.as_bytes());
-                path_slug = format!("{path_slug}_{}", &h[..8]);
-            }
-            slugs.insert(path_slug.clone());
+            let path_slug = sace_model::sha256_hex(rel.as_bytes());
             let (ctr, syms) = Self::build_file(&rel, &text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
@@ -488,10 +482,21 @@ impl LanguageAdapter for SqlAdapter {
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let present: Vec<String> = rel_paths
+        let present: Vec<_> = rel_paths
             .iter()
-            .filter(|p| root.join(p).is_file())
-            .cloned()
+            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
+            .filter(|relative| {
+                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
+                    let path = root.join(path);
+                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                        if directory {
+                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
+                        } else {
+                            meta.is_file()
+                        }
+                    })
+                })
+            })
             .collect();
         Self::import_paths(root, &present)
     }

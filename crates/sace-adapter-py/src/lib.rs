@@ -232,7 +232,6 @@ impl LanguageAdapter for PyAdapter {
                     prefix.starts_with(requested.as_str()) || requested.starts_with(prefix.as_str())
                 })
             }));
-            candidates.extend(requested.iter().cloned());
         }
         let mut snapshot = discover::read_snapshot(root, &candidates)?;
         snapshot

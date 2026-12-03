@@ -328,7 +328,9 @@ impl LanguageAdapter for MarkdownOverlay {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let docs = self.scoped(self.md.import_repo(repo_root)?);
+        let paths = crate::discover(std::path::Path::new(repo_root))?;
+        let selected: Vec<_> = paths.into_iter().filter(|path| self.admits(path)).collect();
+        let docs = self.scoped(self.md.import_files(repo_root, &selected)?);
         let Some(inner) = self.inner.as_deref() else {
             return Ok(docs);
         };

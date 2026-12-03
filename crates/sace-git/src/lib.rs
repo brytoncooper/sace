@@ -104,7 +104,7 @@ fn full_projection_files(
 }
 
 fn write_file(out_dir: &Path, rel: &str, content: &str) -> Result<(), GitBridgeError> {
-    let dest = out_dir.join(rel);
+    let dest = checked_export_path(out_dir, rel)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -238,16 +238,15 @@ impl ExportLedger {
             let Some(entry) = self.paths.get(&rel).cloned() else {
                 continue;
             };
-            let inside_out_dir = Path::new(&rel)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            let Ok(dest) = checked_export_path(out_dir, &rel) else {
+                self.paths.remove(&rel);
+                continue;
+            };
             let original_sha = entry
                 .original
                 .as_deref()
                 .map(|text| sace_model::sha256_hex(text.as_bytes()));
-            let dest = out_dir.join(&rel);
-            if inside_out_dir
-                && original_sha != entry.exported_sha
+            if original_sha != entry.exported_sha
                 && disk_matches(&dest, entry.exported_sha.as_deref())
             {
                 match &entry.original {
@@ -266,7 +265,7 @@ impl ExportLedger {
         if self.paths.contains_key(rel) {
             return Ok(());
         }
-        let original = match fs::read(out_dir.join(rel)) {
+        let original = match fs::read(checked_export_path(out_dir, rel)?) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => Some(text),
                 // Not UTF-8: not recordable, so never restored (the pre-#94 behaviour).
@@ -297,7 +296,7 @@ impl ExportLedger {
 
     /// Delete `rel` (when present), recording it in the ledger.
     fn remove(&mut self, out_dir: &Path, rel: &str) -> Result<(), GitBridgeError> {
-        let dest = out_dir.join(rel);
+        let dest = checked_export_path(out_dir, rel)?;
         if dest.exists() {
             self.before_touch(out_dir, rel)?;
             fs::remove_file(&dest)?;
@@ -329,18 +328,20 @@ fn disk_matches(path: &Path, expected_sha: Option<&str>) -> bool {
     }
 }
 
-/// Where the export ledger of `out_dir` lives: inside its Git dir when `out_dir` is a Git work
-/// tree root (`.git` directory, or a linked worktree's `.git` file `gitdir: <path>`); `None`
-/// otherwise (plain directories keep no ledger).
+/// Keep the export ledger inside the worktree's Git directory. Each registration
+/// has its own ledger, since paths in the ledger are relative to that registration.
 fn export_ledger_path(out_dir: &Path) -> Option<PathBuf> {
-    let dot_git = out_dir.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
+    let git_dir = git(out_dir, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let git_dir = Path::new(git_dir.trim_end_matches(['\r', '\n']));
+    let prefix = git(out_dir, &["rev-parse", "--show-prefix"]).ok()?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
+    let filename = if prefix.is_empty() {
+        EXPORT_LEDGER_FILE.to_owned()
     } else {
-        let text = fs::read_to_string(&dot_git).ok()?;
-        out_dir.join(text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim())
+        let hash = sace_model::sha256_hex(prefix.as_bytes());
+        format!("{EXPORT_LEDGER_FILE}-{hash}")
     };
-    git_dir.is_dir().then(|| git_dir.join(EXPORT_LEDGER_FILE))
+    git_dir.is_dir().then(|| git_dir.join(filename))
 }
 
 /// Surgical, PR-ready export of `target` relative to `base`.
@@ -452,7 +453,8 @@ fn export_changed_containers(
 
         let base_file = base_ctr
             .filter(|bc| bc.path_meta == path)
-            .map(|_| base_dir.join(&path))
+            .map(|_| checked_export_path(base_dir, &path))
+            .transpose()?
             .filter(|p| p.is_file());
 
         let spliced = match base_file {
@@ -527,7 +529,12 @@ fn export_changed_containers(
             }
             None => {
                 for (rel, text) in full_projection_files(adapter, &target_idx, &cid)? {
-                    let existing = fs::read_to_string(base_dir.join(&rel)).ok();
+                    let existing = fs::read_to_string(checked_export_path(base_dir, &rel)?).ok();
+                    let text = if let Some(base_text) = existing.as_deref() {
+                        match_checkout_line_endings(text, base_text)
+                    } else {
+                        text
+                    };
                     if existing.as_deref() == Some(text.as_str()) && out_dir == base_dir {
                         report.skipped_identical.push(rel);
                         continue;
@@ -632,26 +639,12 @@ fn restorable_provenance(
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, GitBridgeError> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| GitBridgeError::Git(format!("failed to run git: {e}")))?;
-    if !out.status.success() {
-        return Err(GitBridgeError::Git(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let bytes = git_bytes(dir, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    git_command(dir)
         .args(args)
         .output()
         .is_ok_and(|o| o.status.success())
@@ -702,7 +695,12 @@ struct TempWorktree {
 }
 
 impl TempWorktree {
-    fn add(repo: &Path, tag: &str, extra: &[&str]) -> Result<Self, GitBridgeError> {
+    fn add(
+        repo: &Path,
+        tag: &str,
+        extra: &[&str],
+        autocrlf: Option<&str>,
+    ) -> Result<Self, GitBridgeError> {
         let dir = scratch_dir(tag);
         if dir.exists() {
             let _ = git(
@@ -716,7 +714,12 @@ impl TempWorktree {
             );
             let _ = fs::remove_dir_all(&dir);
         }
-        let mut args = vec!["-c", "core.autocrlf=false", "worktree", "add"];
+        let conversion = autocrlf.map(|value| format!("core.autocrlf={value}"));
+        let mut args = Vec::new();
+        if let Some(conversion) = conversion.as_deref() {
+            args.extend(["-c", conversion]);
+        }
+        args.extend(["worktree", "add"]);
         args.extend_from_slice(extra);
         let dir_s = dir.to_string_lossy().into_owned();
         // `extra` ends with the start point; the path goes right before it.
@@ -792,6 +795,8 @@ pub fn materialize_slices_git(
 ) -> Result<Vec<MaterializedSlice>, GitBridgeError> {
     ensure_plan_valid(plan)?;
     let mut start = rev_parse_commit(repo, base_rev)?;
+    let prefix = git(repo, &["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
     let ident = identity_args(repo);
     let ident_refs: Vec<&str> = ident.iter().map(String::as_str).collect();
     let n = plan.slices.len();
@@ -812,13 +817,18 @@ pub fn materialize_slices_git(
                 "branch `{branch}` already exists"
             )));
         }
-        let wt = TempWorktree::add(
-            repo,
-            &format!("slice{}{}", s.index + 1, &plan.target_snapshot_id),
-            &["-b", &branch, &start],
+        let wt = TempWorktree::add(repo, "slice", &["-b", &branch, &start], Some("false"))?;
+        let work_root = fs::canonicalize(wt.dir.join(prefix))?;
+        if !work_root.starts_with(fs::canonicalize(&wt.dir)?) {
+            return Err(GitBridgeError::Invalid(
+                "registered directory escapes the slice checkout".into(),
+            ));
+        }
+        let rep = export_surgical(adapter, &prev_snap, &s.snapshot, &work_root, &work_root)?;
+        git(
+            &work_root,
+            &["-c", "core.autocrlf=false", "add", "-A", "--", "."],
         )?;
-        let rep = export_surgical(adapter, &prev_snap, &s.snapshot, &wt.dir, &wt.dir)?;
-        git(&wt.dir, &["-c", "core.autocrlf=false", "add", "-A"])?;
         let mut names = s.symbol_names.clone();
         names.sort();
         let msg = format!(
@@ -1257,7 +1267,14 @@ pub fn sync_from_git_with_options(
                 let prefix = git(&repo, &["rev-parse", "--show-prefix"])?
                     .trim()
                     .to_string();
-                let wt = TempWorktree::add(&repo, &format!("sync{sha}"), &["--detach", sha])?;
+                // Match the registered checkout's conversion, including worktree-local config.
+                let autocrlf = git(&repo, &["config", "--get", "core.autocrlf"]).ok();
+                let wt = TempWorktree::add(
+                    &repo,
+                    "sync",
+                    &["--detach", sha],
+                    autocrlf.as_deref().map(str::trim),
+                )?;
                 let root = wt.dir.join(prefix);
                 worktree_guard = Some(wt);
                 root
@@ -1295,6 +1312,17 @@ pub fn sync_from_git_with_options(
         let mut partial = adapter
             .import_files(&import_root.to_string_lossy(), &reimport)
             .map_err(GitBridgeError::Adapter)?;
+        for container in partial.containers.values() {
+            if let Some(previous) = head_snap.containers.get(&container.container_id)
+                && previous.path_meta != container.path_meta
+                && changes.deleted.binary_search(&previous.path_meta).is_err()
+            {
+                return Err(GitBridgeError::Invalid(format!(
+                    "imported container `{}` for `{}` already belongs to `{}`",
+                    container.container_id, container.path_meta, previous.path_meta
+                )));
+            }
+        }
         // Deletions and moves must be reflected in the resolver view before linking.
         let mut context = std::borrow::Cow::Borrowed(&head_snap);
         if !changes.deleted.is_empty() {
@@ -1319,17 +1347,18 @@ pub fn sync_from_git_with_options(
         .values()
         .map(|c| (c.path_meta.as_str(), &c.container_id))
         .collect();
-    let touched_paths: BTreeSet<&str> = changes
-        .added
+    // A modified file may be absent from a sparse checkout or unsupported by its adapter.
+    // Only a Git deletion or a successfully imported replacement retires the old container.
+    let replaced_paths: BTreeSet<&str> = changes
+        .deleted
         .iter()
-        .chain(changes.modified.iter())
-        .chain(changes.deleted.iter())
         .map(String::as_str)
+        .chain(partial.containers.values().map(|c| c.path_meta.as_str()))
         .collect();
     let imported_ctrs: BTreeSet<&ContainerId> = partial.containers.keys().collect();
     let mut removed_containers: BTreeSet<ContainerId> = BTreeSet::new();
     let mut old_ctrs: BTreeSet<ContainerId> = BTreeSet::new();
-    for p in &touched_paths {
+    for p in &replaced_paths {
         if let Some(cid) = path_to_ctr.get(p) {
             old_ctrs.insert((*cid).clone());
             if !imported_ctrs.contains(cid) {
@@ -1338,16 +1367,15 @@ pub fn sync_from_git_with_options(
         }
     }
 
-    let mut writes: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
-    // Tombstone symbols of touched containers that the re-import no longer produces.
-    for sv in head_snap.symbols.values() {
-        if sv.alive
-            && old_ctrs.contains(&sv.container_id)
-            && !partial.symbols.contains_key(&sv.symbol_id)
-        {
-            writes.insert(sv.symbol_id.clone(), sv.deleted());
-        }
-    }
+    // Tombstone symbols the re-import no longer produces by visiting the affected containers.
+    let mut writes: BTreeMap<SymbolId, SymbolVersion> = old_ctrs
+        .iter()
+        .filter_map(|id| head_snap.containers.get(id))
+        .flat_map(|container| &container.members)
+        .filter_map(|id| head_snap.symbols.get(id))
+        .filter(|symbol| symbol.alive && !partial.symbols.contains_key(&symbol.symbol_id))
+        .map(|symbol| (symbol.symbol_id.clone(), symbol.deleted()))
+        .collect();
     for (sid, sv) in &partial.symbols {
         match head_snap.symbols.get(sid) {
             Some(existing) if same_record(existing, sv) => {}
@@ -1404,11 +1432,20 @@ pub fn sync_from_git_with_options(
     Ok(report)
 }
 
-/// Full SHA of `dir`'s Git `HEAD` when `dir` is inside a work tree with no tracked changes (an
-/// import of a dirty tree is not that commit, so it must not be mapped to it).
+/// Full SHA of Git `HEAD` when the registered directory has no local changes or untracked files.
 pub fn clean_head_sha(dir: &Path) -> Option<String> {
     let sha = rev_parse_commit(dir, "HEAD").ok()?;
-    let dirty = git(dir, &["status", "--porcelain", "--untracked-files=no"]).ok()?;
+    let dirty = git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ],
+    )
+    .ok()?;
     (dirty.trim().is_empty() && !sha.is_empty()).then_some(sha)
 }
 
@@ -1800,4 +1837,123 @@ fn landed_export_commits(
         })
         .map(|(_, (tip, _))| tip.clone())
         .collect())
+}
+
+/// Keep the checkout's line ending when surgical export must project the full file.
+fn match_checkout_line_endings(text: String, base: &str) -> String {
+    if !base.contains('\n') || !(base.contains('\r') || text.contains('\r')) {
+        return text;
+    }
+    let base_crlf = base.matches("\r\n").count();
+    if base.matches('\r').count() != base_crlf
+        || base_crlf > 0 && base.matches('\n').count() != base_crlf
+    {
+        return text;
+    }
+    let normalized = text.replace("\r\n", "\n");
+    if base_crlf > 0 {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    }
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitBridgeError> {
+    let out = git_command(dir)
+        .args(args)
+        .output()
+        .map_err(|e| GitBridgeError::Git(format!("failed to run git: {e}")))?;
+    if !out.status.success() {
+        return Err(GitBridgeError::Git(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// Files visible to a Git worktree import, relative to its registered root.
+/// Git's index and standard ignore rules determine the candidates. Gitlinks and
+/// symlinks are skipped even when their working-tree representation is a file.
+pub fn worktree_file_list(root: &Path) -> Result<Option<Vec<String>>, GitBridgeError> {
+    if !git(root, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|inside| inside.trim() == "true")
+    {
+        return Ok(None);
+    }
+    let tracked = git_bytes(root, &["ls-files", "-z", "--stage", "--", "."])?;
+    let untracked = git_bytes(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ],
+    )?;
+    let raw_paths = tracked
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let tab = entry.iter().position(|byte| *byte == b'\t')?;
+            let (details, path) = entry.split_at(tab);
+            details.starts_with(b"100").then_some(&path[1..])
+        })
+        .chain(untracked.split(|byte| *byte == 0));
+    let mut paths: BTreeSet<String> = raw_paths
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect();
+    paths.retain(|relative| {
+        sace_engine::adapter::check_import_path(relative, &[], |path, directory| {
+            let path = root.join(path);
+            fs::symlink_metadata(&path).is_ok_and(|meta| {
+                if directory {
+                    meta.is_dir() && fs::symlink_metadata(path.join(".git")).is_err()
+                } else {
+                    meta.is_file()
+                }
+            })
+        })
+    });
+    Ok(Some(paths.into_iter().collect()))
+}
+
+/// Reject traversal, Git metadata and symlinks before touching a checkout path.
+fn checked_export_path(root: &Path, relative: &str) -> Result<PathBuf, GitBridgeError> {
+    sace_engine::validate_container_path(relative)
+        .map_err(|error| GitBridgeError::Invalid(error.to_string()))?;
+    if relative.contains(['\\', ':']) {
+        return Err(GitBridgeError::Invalid(format!(
+            "invalid export path: {relative}"
+        )));
+    }
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        if part.eq_ignore_ascii_case(".git") {
+            return Err(GitBridgeError::Invalid(format!(
+                "Git metadata cannot be exported: {relative}"
+            )));
+        }
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GitBridgeError::Invalid(format!(
+                    "export path contains a symlink: {relative}"
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(path)
+}
+
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.args(["-c", "core.longpaths=true", "-C"]).arg(dir);
+    command
 }

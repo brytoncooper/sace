@@ -385,12 +385,13 @@ fn import_selects_skips_and_round_trips_byte_exact() {
             assert_eq!(map[0].line_offset, 1);
         }
     }
-    let notes = &snap.symbols["sym_txt_notes_txt"];
+    let path_hash = sace_model::sha256_hex(b"notes.txt");
+    let notes = &snap.symbols[&format!("sym_txt_{path_hash}")];
+    assert_eq!(notes.container_id, format!("ctr_txt_{path_hash}"));
     assert_eq!(
-        container_of(&snap, "notes.txt").container_id,
-        "ctr_txt_notes_txt"
+        notes.container_id,
+        container_of(&snap, "notes.txt").container_id
     );
-    assert_eq!(notes.container_id, "ctr_txt_notes_txt");
     assert_eq!(notes.kind, DOCUMENT_KIND);
     assert_eq!(notes.display_name, DOCUMENT_NAME);
     assert_eq!(notes.namespace, NAMESPACE);
@@ -403,7 +404,8 @@ fn import_selects_skips_and_round_trips_byte_exact() {
         SymbolVersion::compute_body_hash(LANGUAGE, &notes.body)
     );
     assert!(notes.refs.is_empty());
-    assert_eq!(snap.symbols["sym_txt_deploy_flow_txt"].doc, "step one");
+    let flow = container_of(&snap, "deploy/flow.txt");
+    assert_eq!(snap.symbols[&flow.members[0]].doc, "step one");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -464,7 +466,12 @@ fn colliding_slugs_get_distinct_ids() {
         .unwrap();
     assert_eq!(snap.containers.len(), 2);
     assert_eq!(snap.symbols.len(), 2);
-    assert!(snap.symbols.contains_key("sym_txt_a_b_txt"));
+    for path in ["a-b.txt", "a_b.txt"] {
+        let partial = TextAdapter::new()
+            .import_files(&dir.to_string_lossy(), &[path.into()])
+            .unwrap();
+        assert_eq!(container_of(&snap, path), container_of(&partial, path));
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -497,7 +504,7 @@ fn validate_accepts_edits_and_rejects_bad_bodies() {
     let dir = standard_fixture("validate");
     let a = TextAdapter::new();
     let snap = a.import_repo(&dir.to_string_lossy()).unwrap();
-    let sv = snap.symbols["sym_txt_notes_txt"].clone();
+    let sv = snap.symbols[&container_of(&snap, "notes.txt").members[0]].clone();
     let check = BTreeSet::from([sv.symbol_id.clone()]);
     assert_eq!(a.validate_scoped(&snap, &check), Ok(()));
 
@@ -539,7 +546,7 @@ fn validate_rejects_second_symbol_and_unselected_path() {
     let dir = standard_fixture("structure");
     let a = TextAdapter::new();
     let snap = a.import_repo(&dir.to_string_lossy()).unwrap();
-    let first = snap.symbols["sym_txt_notes_txt"].clone();
+    let first = snap.symbols[&container_of(&snap, "notes.txt").members[0]].clone();
     let mut second = first.clone();
     second.symbol_id = "sym_txt_notes_txt_extra".into();
     second.order_rank = 2048;
@@ -560,7 +567,7 @@ fn validate_rejects_second_symbol_and_unselected_path() {
     let mut moved = snap.clone();
     moved
         .containers
-        .get_mut("ctr_txt_notes_txt")
+        .get_mut(&first.container_id)
         .unwrap()
         .path_meta = "notes.rs".into();
     let diags = a
@@ -645,7 +652,7 @@ fn created_symbol_matches_reimport() {
     let snap = a
         .import_files(&dir.to_string_lossy(), &["tpl/new.tmpl".into()])
         .unwrap();
-    let sv = &snap.symbols["sym_txt_tpl_new_tmpl"];
+    let sv = &snap.symbols[&container_of(&snap, "tpl/new.tmpl").members[0]];
     assert_eq!(p.kind.as_deref(), Some(sv.kind.as_str()));
     assert_eq!(p.display_name.as_deref(), Some(sv.display_name.as_str()));
     assert_eq!(p.namespace.as_deref(), Some(sv.namespace.as_str()));

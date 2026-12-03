@@ -390,7 +390,6 @@ impl TextAdapter {
 
     fn import_paths(&self, root: &Path, rels: &[String]) -> Result<Snapshot, String> {
         let mut snap = Snapshot::default();
-        let mut slugs: BTreeSet<String> = BTreeSet::new();
         let mut sorted: Vec<String> = rels
             .iter()
             .map(|r| r.trim_start_matches("./").replace('\\', "/"))
@@ -421,12 +420,7 @@ impl TextAdapter {
             let Ok(text) = self.decode(bytes) else {
                 continue;
             };
-            let mut path_slug = Self::slug(&rel);
-            if slugs.contains(&path_slug) {
-                let h = sace_model::sha256_hex(rel.as_bytes());
-                path_slug = format!("{path_slug}_{}", h.get(..8).unwrap_or(&h));
-            }
-            slugs.insert(path_slug.clone());
+            let path_slug = sace_model::sha256_hex(rel.as_bytes());
             let (ctr, syms) = Self::build_file(&rel, &text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);

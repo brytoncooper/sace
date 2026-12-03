@@ -293,8 +293,16 @@ impl LanguageAdapter for WholeFileAdapter {
         Ok(Self::build(&files))
     }
 
-    fn import_files(&self, repo_root: &str, _rel_paths: &[String]) -> Result<Snapshot, String> {
-        self.import_repo(repo_root)
+    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
+        let files = rel_paths
+            .iter()
+            .filter_map(|path| {
+                fs::read_to_string(Path::new(repo_root).join(path))
+                    .ok()
+                    .map(|text| (path.clone(), text))
+            })
+            .collect::<Vec<_>>();
+        Ok(Self::build(&files))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {
@@ -584,4 +592,260 @@ fn advancing_base_to_the_last_exported_commit_still_restores_reverts() {
     let reverted = co.sace_commit(&base_files());
     co.export_from(&edited, &reverted);
     co.assert_matches_base("advancing-base revert");
+}
+
+#[test]
+fn sync_rejects_an_id_already_owned_by_another_path() {
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let checkout = Checkout::new("sync-collision");
+    let mut store = MemoryStore::new();
+    let baseline = WholeFileAdapter::build(&[("a/b.txt".into(), "original\n".into())]);
+    let snapshot = store.put_snapshot(baseline).unwrap();
+    let commit = sace_model::Commit::new(vec![], snapshot, "seed", 0, BTreeSet::new());
+    let commit_id = store.put_commit(commit).unwrap();
+    store.cas_ref("main", None, commit_id).unwrap();
+    let original = store.get_ref("main").unwrap();
+    write_files(&checkout.repo, &[("a_b.txt", "collides with a/b.txt\n")]);
+    let error = sace_git::sync_from_git(
+        &mut store,
+        &checkout.adapter,
+        &checkout.repo,
+        "HEAD",
+        None,
+        "main",
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("already belongs to `a/b.txt`"));
+    assert_eq!(store.get_ref("main").unwrap(), original);
+}
+
+#[test]
+fn sync_preserves_skipped_files_but_retires_git_deletions() {
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let checkout = Checkout::new("sync-skipped");
+    let mut store = MemoryStore::new();
+    let snapshot = store.put_snapshot(checkout.base.clone()).unwrap();
+    let commit = sace_model::Commit::new(vec![], snapshot, "seed", 0, BTreeSet::new());
+    let commit_id = store.put_commit(commit).unwrap();
+    store.cas_ref("main", None, commit_id).unwrap();
+    fs::write(checkout.repo.join("a.txt"), [0xff]).unwrap();
+    git(&checkout.repo, &["rm", "-q", "d.txt"]);
+
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &checkout.adapter,
+        &checkout.repo,
+        "HEAD",
+        None,
+        "main",
+        None,
+    )
+    .unwrap();
+    let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
+    let synced = store.get_snapshot(&commit.snapshot_id).unwrap();
+    assert_eq!(report.changes.modified, ["a.txt"]);
+    assert_eq!(report.changes.deleted, ["d.txt"]);
+    assert_eq!(
+        synced.containers["ctr_wf_a_txt"],
+        checkout.base.containers["ctr_wf_a_txt"]
+    );
+    assert_eq!(
+        synced.symbols["sym_wf_a_txt"],
+        checkout.base.symbols["sym_wf_a_txt"]
+    );
+    assert!(!synced.containers.contains_key("ctr_wf_d_txt"));
+    assert!(!synced.symbols["sym_wf_d_txt"].alive);
+}
+
+#[test]
+fn clean_head_ignores_untracked_files_outside_registration_only() {
+    let checkout = Checkout::new("clean-head");
+    let registered = checkout.repo.join("project");
+    fs::create_dir(&registered).unwrap();
+    write_files(
+        &checkout.repo,
+        &[("scratch.txt", "outside the registration\n")],
+    );
+
+    assert!(sace_git::clean_head_sha(&checkout.repo).is_none());
+    assert!(sace_git::clean_head_sha(&registered).is_some());
+    write_files(&registered, &[("notes.txt", "would be imported\n")]);
+    assert!(sace_git::clean_head_sha(&registered).is_none());
+}
+
+#[test]
+fn subdirectory_slices_and_revert_ledger_use_the_registration_prefix() {
+    let checkout = Checkout::new("subdir");
+    let registered = checkout.repo.join("project");
+    write_files(&registered, &[("a.txt", A_BASE)]);
+    git(&checkout.repo, &["add", "project/a.txt"]);
+    git(&checkout.repo, &["commit", "-qm", "subdirectory fixture"]);
+    let base = WholeFileAdapter::build(&[("a.txt".into(), A_BASE.into())]);
+    let target = WholeFileAdapter::build(&[("a.txt".into(), "changed\n".into())]);
+    let plan = sace_engine::slice::plan_slices(&checkout.adapter, &base, &target, None).unwrap();
+
+    let slices = sace_git::materialize_slices_git(
+        &checkout.adapter,
+        &plan,
+        &base,
+        &registered,
+        "HEAD",
+        "test-slice",
+        "Subdirectory",
+    )
+    .unwrap();
+    assert_eq!(slices.len(), 1);
+    assert_eq!(
+        git(&checkout.repo, &["show", "test-slice/1:project/a.txt"]),
+        "changed\n"
+    );
+    assert_eq!(git(&checkout.repo, &["show", "test-slice/1:a.txt"]), A_BASE);
+
+    export_surgical(&checkout.adapter, &base, &target, &registered, &registered).unwrap();
+    let reverted =
+        export_surgical(&checkout.adapter, &base, &base, &registered, &registered).unwrap();
+    assert_eq!(reverted.files_restored, ["a.txt"]);
+    assert_eq!(
+        fs::read_to_string(registered.join("a.txt")).unwrap(),
+        A_BASE
+    );
+}
+
+#[test]
+fn sync_uses_registration_line_endings_for_detached_commits() {
+    use sace_engine::{MemoryStore, ObjectStore};
+
+    let checkout = Checkout::new("sync-crlf");
+    git(&checkout.repo, &["config", "core.autocrlf", "true"]);
+    for text in ["first\r\n", "second\r\n"] {
+        write_files(&checkout.repo, &[("a.txt", text)]);
+        git(
+            &checkout.repo,
+            &["-c", "core.autocrlf=true", "add", "a.txt"],
+        );
+        git(&checkout.repo, &["commit", "-qm", "update CRLF file"]);
+    }
+    let (mut store, _) = MemoryStore::init_with_root(checkout.base.clone(), "main");
+    for (from, to, body) in [
+        ("HEAD~2", "HEAD~1", "first\r\n"),
+        ("HEAD~1", "HEAD", "second\r\n"),
+    ] {
+        sace_git::sync_from_git(
+            &mut store,
+            &checkout.adapter,
+            &checkout.repo,
+            from,
+            Some(to),
+            "main",
+            None,
+        )
+        .unwrap();
+        let commit = store.get_commit(&store.get_ref("main").unwrap()).unwrap();
+        let imported = store.get_snapshot(&commit.snapshot_id).unwrap();
+        assert_eq!(imported.symbols["sym_wf_a_txt"].body, body);
+    }
+}
+
+#[test]
+fn full_projection_keeps_the_base_checkout_line_endings() {
+    let checkout = Checkout::new("projection-eol");
+    let target = WholeFileAdapter::build(&[("a.txt".into(), "changed\r\nlast\r\n".into())]);
+    let base = WholeFileAdapter::build(&[("a.txt".into(), "different snapshot\r\n".into())]);
+
+    let report = checkout.export_from(&base, &target);
+    assert_eq!(report.full_projection, ["a.txt"]);
+    assert_eq!(checkout.read("a.txt"), "changed\nlast\n");
+}
+
+#[test]
+fn worktree_file_list_obeys_nested_ignore_exclude_and_repo_boundaries() {
+    let checkout = Checkout::new("file-list");
+    write_files(
+        &checkout.repo,
+        &[
+            ("pkg/.gitignore", "*.css\n!keep.css\n"),
+            ("pkg/discard.css", "ignored\n"),
+            ("pkg/keep.css", "listed\n"),
+            ("pkg/private.json", "ignored\n"),
+            ("pkg/nested/untouched.md", "# Nested\n"),
+        ],
+    );
+    fs::write(checkout.repo.join(".git/info/exclude"), "private.json\n").unwrap();
+    git(&checkout.repo.join("pkg/nested"), &["init", "-q"]);
+    let paths = sace_git::worktree_file_list(&checkout.repo.join("pkg"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(paths, [".gitignore", "keep.css"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn surgical_export_refuses_symlinks_in_the_destination() {
+    let checkout = Checkout::new("export-symlink");
+    let outside = checkout.root.join("outside.txt");
+    fs::write(&outside, A_BASE).unwrap();
+    let link = checkout.repo.join("a.txt");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut target = checkout.base.clone();
+    let changed = target.symbols.get_mut("sym_wf_a_txt").unwrap();
+    changed.body = "changed\n".into();
+    changed.rehash();
+    target.compute_id();
+
+    let result = export_surgical(
+        &checkout.adapter,
+        &checkout.base,
+        &target,
+        &checkout.repo,
+        &checkout.repo,
+    );
+    assert!(result.unwrap_err().to_string().contains("symlink"));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), A_BASE);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_slice_materialization_accepts_long_paths() {
+    let checkout = Checkout::new("long-path");
+    let path = format!("{}a.txt", "directory-with-a-long-name-segment/".repeat(8));
+    write_files(&checkout.repo, &[(&path, A_BASE)]);
+    git(
+        &checkout.repo,
+        &["-c", "core.longpaths=true", "add", "--", &path],
+    );
+    git(
+        &checkout.repo,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "commit",
+            "-qm",
+            "long path fixture",
+        ],
+    );
+    let base = WholeFileAdapter::build(&[(path.clone(), A_BASE.into())]);
+    let target = WholeFileAdapter::build(&[(path.clone(), "changed\n".into())]);
+    let plan = sace_engine::slice::plan_slices(&checkout.adapter, &base, &target, None).unwrap();
+
+    let slices = sace_git::materialize_slices_git(
+        &checkout.adapter,
+        &plan,
+        &base,
+        &checkout.repo,
+        "HEAD",
+        "test-longpath",
+        "Long path",
+    )
+    .unwrap();
+    assert_eq!(slices[0].files_written, [path]);
 }

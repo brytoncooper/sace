@@ -2165,6 +2165,7 @@ fn spawn_adapters_with_env(
                     })?;
             }
             router.register_fallback(language.clone(), Box::new(text));
+            router.set_import_path_discovery(language, sace_mcp::text_import_candidates);
             continue;
         }
         if program.starts_with("builtin:") {
@@ -2324,6 +2325,11 @@ fn spawn_adapters_with_env(
             }
         }
         router.register_with_mode(language.clone(), Box::new(child), mode);
+    }
+    for (language, command) in adapters {
+        if command.as_slice() == ["builtin"] && language != sace_adapter_text::LANGUAGE {
+            router.set_import_path_discovery(language, sace_mcp::git_import_candidates);
+        }
     }
     if enable_markdown {
         // The overlay owns `.md` / `.mdc`: the text fallback must never import them too.
