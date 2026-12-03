@@ -30,10 +30,19 @@ final class View
     /** @var array<string, array> */
     private array $parsed = [];
     private ?array $index = null;
-    /** @var array<string, ?ClassInfo> */
+    /** @var array<string, ?ClassInfo> lower-case FQCN + "\0" + declaring symbol id => ClassInfo */
     private array $classInfos = [];
     /** @var array<string, true> lower-case class names created with `class_alias()` */
     public array $aliases = [];
+
+    /** @var ?list<string> Laravel app roots of the snapshot's own paths (`RoutePrefixes::appRoots`) */
+    private ?array $snapshotApps = null;
+    /** @var array<string, string> repo-relative directory => app root it belongs to ('' = none) */
+    private array $appOfDir = [];
+    /** @var array<string, array<string, list<string>>> app root => PSR-4 map seen from inside it */
+    private array $appPsr4 = [];
+    /** Repo-relative path of the symbol being analysed: class lookups prefer its app root. */
+    private ?string $scopePath = null;
 
     /**
      * Process-wide name => symbol id knowledge per repo root, learned from every import and
@@ -41,7 +50,11 @@ final class View
      * using a class outside the slice still gets its edge (and thus `callers` / `rename_symbol`
      * coverage) from here.
      *
-     * @var array<string, array{classes: array<string, string>, functions: array<string, string>, constants: array<string, string>, methods: array<string, string>}>
+     * `alts` keeps every symbol a class / method name was seen declared by (symbol id => container
+     * path), so a monorepo with sibling Laravel apps declaring the same FQCN still resolves an
+     * out-of-slice name to the copy in the referencing file's own app root.
+     *
+     * @var array<string, array{classes: array<string, string>, functions: array<string, string>, constants: array<string, string>, methods: array<string, string>, alts?: array{classes: array<string, array<string, string>>, methods: array<string, array<string, string>>}}>
      */
     private static array $known = [];
 
@@ -99,7 +112,108 @@ final class View
         if ($ctr === null || ($ctr['external_imports'] ?? []) !== []) {
             return null;
         }
-        return Composer::namespaceForPath($this->psr4, (string) $ctr['path_meta']);
+        $path = (string) $ctr['path_meta'];
+        return Composer::namespaceForPath($this->psr4For($path), $path);
+    }
+
+    /**
+     * Laravel app root (`apps/api/`, '' for none) a repo-relative path belongs to: the deepest
+     * ancestor directory holding `bootstrap/app.php`, in this snapshot (`RoutePrefixes::appRoots`)
+     * or on disk (closure slices rarely carry `bootstrap/app.php`).
+     */
+    public function appOf(string $path): string
+    {
+        $this->snapshotApps ??= RoutePrefixes::appRoots(array_map(static fn ($c) => (string) ($c['path_meta'] ?? ''), $this->containers));
+        $dir = dirname($path);
+        $walked = [];
+        $app = '';
+        while ($dir !== '.' && $dir !== '/' && $dir !== '') {
+            if (isset($this->appOfDir[$dir])) {
+                $app = $this->appOfDir[$dir];
+                break;
+            }
+            $walked[] = $dir;
+            if (in_array($dir . '/', $this->snapshotApps, true)
+                || ($this->repoRoot !== null && $this->repoRoot !== '' && is_file($this->repoRoot . '/' . $dir . '/bootstrap/app.php'))) {
+                $app = $dir . '/';
+                break;
+            }
+            $dir = dirname($dir);
+        }
+        foreach ($walked as $d) {
+            $this->appOfDir[$d] = $app;
+        }
+        return $app;
+    }
+
+    /**
+     * PSR-4 map that applies to a repo-relative path: its app root's own `composer.json`
+     * (directories made repo-relative) ahead of the repo root's, or just the root's.
+     *
+     * @return array<string, list<string>>
+     */
+    public function psr4For(?string $path): array
+    {
+        $app = $path === null ? '' : $this->appOf($path);
+        if ($app === '' || $this->repoRoot === null || $this->repoRoot === '') {
+            return $this->psr4;
+        }
+        if (!isset($this->appPsr4[$app])) {
+            $own = [];
+            foreach (Composer::psr4(rtrim($this->repoRoot, '/') . '/' . rtrim($app, '/')) as $prefix => $dirs) {
+                $own[$prefix] = array_map(static fn ($d) => $d === '' ? rtrim($app, '/') : $app . $d, $dirs);
+            }
+            $map = $own + $this->psr4;
+            uksort($map, static fn ($a, $b) => strlen((string) $b) <=> strlen((string) $a) ?: strcmp((string) $a, (string) $b));
+            $this->appPsr4[$app] = $map;
+        }
+        return $this->appPsr4[$app];
+    }
+
+    /** PSR-4 map seen from the symbol being analysed (`scopeTo`). @return array<string, list<string>> */
+    public function scopedPsr4(): array
+    {
+        return $this->psr4For($this->scopePath);
+    }
+
+    /**
+     * Scope class / method lookups to the app root of symbol `$sid` (null: unscoped). In a
+     * monorepo whose sibling Laravel apps declare the same FQCN, the copy in the referencing
+     * file's own app root wins, then one outside any app root (a shared package), then the first.
+     */
+    public function scopeTo(?string $sid): void
+    {
+        $this->scopeToPath($sid === null ? null : ($this->containers[(string) ($this->symbols[$sid]['container_id'] ?? '')]['path_meta'] ?? null));
+    }
+
+    public function scopeToPath(?string $path): void
+    {
+        $this->scopePath = $path === null ? null : (string) $path;
+    }
+
+    /**
+     * Pick among symbols declaring the same name (symbol id => container path) for the current
+     * scope. Null when unscoped or unambiguous (the caller's default applies).
+     *
+     * @param array<string, string> $alts
+     */
+    private function pickScoped(array $alts): ?string
+    {
+        if ($this->scopePath === null || count($alts) < 2) {
+            return null;
+        }
+        $mine = $this->appOf($this->scopePath);
+        $shared = null;
+        foreach ($alts as $sid => $path) {
+            $app = $this->appOf($path);
+            if ($app === $mine) {
+                return (string) $sid;
+            }
+            if ($app === '') {
+                $shared ??= (string) $sid;
+            }
+        }
+        return $shared;
     }
 
     /** The PHP namespace declared by a container's header (or implied by PSR-4 when it has none). */
@@ -275,6 +389,7 @@ final class View
     /** CodeWalker facts of one symbol (a method is walked inside its class). */
     public function walker(string $sid): ?CodeWalker
     {
+        $this->scopeTo($sid);
         $ast = $this->symbolAst($sid);
         if ($ast === null || $ast['error'] !== null) {
             return null;
@@ -317,7 +432,7 @@ final class View
         if ($this->index !== null) {
             return $this->index;
         }
-        $idx = ['classes' => [], 'functions' => [], 'constants' => [], 'methods' => [], 'names' => []];
+        $idx = ['classes' => [], 'functions' => [], 'constants' => [], 'methods' => [], 'names' => [], 'alts' => ['classes' => [], 'methods' => []]];
         foreach ($this->containers as $cid => $ctr) {
             $cid = (string) $cid;
             if (!$this->isPhp($cid)) {
@@ -339,7 +454,7 @@ final class View
                     }
                     if ($classFq !== null) {
                         $fq = $classFq . '::' . Model::methodName($display);
-                        $idx['methods'][strtolower($fq)] ??= $sid;
+                        $this->indexName($idx, 'methods', strtolower($fq), $sid);
                         $idx['names'][$sid] = $fq;
                         $hash = (string) ($sv['body_hash'] ?? '');
                         if (count(self::$bodyHosts) > 500000) {
@@ -363,7 +478,7 @@ final class View
                 $name = Model::baseName((string) $sv['display_name']);
                 $fq = ($ns === '' ? '' : $ns . '\\') . $name;
                 if (in_array($kind, ['class', 'interface', 'trait', 'enum'], true)) {
-                    $idx['classes'][strtolower($fq)] ??= $sid;
+                    $this->indexName($idx, 'classes', strtolower($fq), $sid);
                     $idx['names'][$sid] = $fq;
                     $hostFq = $fq;
                 } elseif ($kind === 'function') {
@@ -383,21 +498,69 @@ final class View
         return $idx;
     }
 
+    /**
+     * First declarer of `$name` wins the plain index; every declarer of a name declared more
+     * than once is kept in `alts` (symbol id => container path) for `pickScoped`.
+     */
+    private function indexName(array &$idx, string $kind, string $name, string $sid): void
+    {
+        $first = $idx[$kind][$name] ??= $sid;
+        if ($first !== $sid) {
+            $idx['alts'][$kind][$name][$first] ??= $this->pathOfSymbol($first);
+            $idx['alts'][$kind][$name][$sid] = $this->pathOfSymbol($sid);
+        }
+    }
+
     private function learn(array $idx): void
     {
         $key = (string) $this->repoRoot;
         $known = self::$known[$key] ?? ['classes' => [], 'functions' => [], 'constants' => [], 'methods' => []];
+        $known['alts'] ??= ['classes' => [], 'methods' => []];
         foreach (['classes', 'functions', 'constants', 'methods'] as $kind) {
             foreach ($idx[$kind] as $name => $sid) {
                 $known[$kind][$name] = $sid;
             }
         }
+        // Declarers inside nested app roots (and, once a name has those, outside any) by app root:
+        // one per app root, the latest seen replacing an earlier one (a moved or re-created class).
+        foreach (['classes', 'methods'] as $kind) {
+            foreach ($idx[$kind] as $name => $first) {
+                foreach ($idx['alts'][$kind][$name] ?? [$first => $this->pathOfSymbol($first)] as $sid => $path) {
+                    $app = $this->appOf($path);
+                    if ($app === '' && !isset($known['alts'][$kind][$name])) {
+                        continue;
+                    }
+                    foreach ($known['alts'][$kind][$name] ?? [] as $other => $otherPath) {
+                        if ((string) $other !== (string) $sid && $this->appOf($otherPath) === $app) {
+                            unset($known['alts'][$kind][$name][$other]);
+                        }
+                    }
+                    $known['alts'][$kind][$name][(string) $sid] = $path;
+                }
+            }
+        }
         // Forget names whose symbol this snapshot shows deleted.
         foreach ($this->symbols as $sid => $sv) {
             if (!($sv['alive'] ?? true)) {
+                $sid = (string) $sid;
                 foreach (['classes', 'functions', 'constants', 'methods'] as $kind) {
-                    foreach (array_keys($known[$kind] ?? [], (string) $sid, true) as $name) {
+                    foreach (array_keys($known[$kind] ?? [], $sid, true) as $name) {
                         unset($known[$kind][$name]);
+                    }
+                }
+                foreach (['classes', 'methods'] as $kind) {
+                    foreach ($known['alts'][$kind] as $name => $alts) {
+                        if (!isset($alts[$sid])) {
+                            continue;
+                        }
+                        unset($alts[$sid]);
+                        if ($alts === []) {
+                            unset($known['alts'][$kind][$name]);
+                            continue;
+                        }
+                        $known['alts'][$kind][$name] = $alts;
+                        // Another app root's copy of the name stays reachable.
+                        $known[$kind][$name] ??= (string) array_key_first($alts);
                     }
                 }
             }
@@ -407,6 +570,21 @@ final class View
             // Persist only for the session's repo (not the temp roots of `import_files`).
             KnownNames::remember($this->repoRoot, array_keys($idx['classes']), array_keys($idx['functions']));
         }
+    }
+
+    private function pathOfSymbol(string $sid): string
+    {
+        return (string) ($this->containers[(string) ($this->symbols[$sid]['container_id'] ?? '')]['path_meta'] ?? '');
+    }
+
+    /** Learned symbol of a class / method name, scoped like `classSymbol`. */
+    private function knownScoped(string $kind, string $name): ?string
+    {
+        $known = self::$known[(string) $this->repoRoot] ?? null;
+        if ($known === null) {
+            return null;
+        }
+        return $this->pickScoped($known['alts'][$kind][$name] ?? []) ?? ($known[$kind][$name] ?? null);
     }
 
     /**
@@ -420,7 +598,7 @@ final class View
         if ($local !== null || $this->complete) {
             return $local;
         }
-        return self::$known[(string) $this->repoRoot]['classes'][strtolower(ltrim($fqcn, '\\'))] ?? null;
+        return $this->knownScoped('classes', strtolower(ltrim($fqcn, '\\')));
     }
 
     /** Learned (out-of-slice) symbol for a function / constant name. */
@@ -441,7 +619,7 @@ final class View
         $finder = new \PhpParser\NodeFinder();
         foreach ($finder->findInstanceOf($ast['nodes'], Stmt\ClassLike::class) as $cl) {
             if (isset($cl->namespacedName)) {
-                $idx['classes'][strtolower($cl->namespacedName->toString())] ??= $sid;
+                $this->indexName($idx, 'classes', strtolower($cl->namespacedName->toString()), $sid);
             }
         }
         foreach ($finder->findInstanceOf($ast['nodes'], Stmt\Function_::class) as $fn) {
@@ -475,18 +653,22 @@ final class View
 
     public function classSymbol(string $fqcn): ?string
     {
-        return $this->index()['classes'][strtolower(ltrim($fqcn, '\\'))] ?? null;
+        $key = strtolower(ltrim($fqcn, '\\'));
+        $idx = $this->index();
+        return $this->pickScoped($idx['alts']['classes'][$key] ?? []) ?? ($idx['classes'][$key] ?? null);
     }
 
     /** ClassInfo for a project class-like present in this snapshot (null when unknown). */
     public function classInfo(string $fqcn): ?ClassInfo
     {
         $key = strtolower(ltrim($fqcn, '\\'));
-        if (array_key_exists($key, $this->classInfos)) {
-            return $this->classInfos[$key];
-        }
-        $this->classInfos[$key] = null;
         $sid = $this->classSymbol($fqcn);
+        // Keyed by the declaring symbol too: sibling app roots can declare the same FQCN.
+        $memo = $key . "\0" . ($sid ?? '');
+        if (array_key_exists($memo, $this->classInfos)) {
+            return $this->classInfos[$memo];
+        }
+        $this->classInfos[$memo] = null;
         if ($sid === null) {
             return null;
         }
@@ -499,7 +681,7 @@ final class View
             if (isset($cl->namespacedName) && strtolower($cl->namespacedName->toString()) === $key) {
                 $info = ClassInfo::fromNode($cl, $cl->namespacedName->toString());
                 self::$learnedClasses[$key] = $info;
-                return $this->classInfos[$key] = $info;
+                return $this->classInfos[$memo] = $info;
             }
         }
         return null;
@@ -534,14 +716,15 @@ final class View
                 continue;
             }
             $seen[$key] = true;
-            $sid = $this->index()['methods'][$key . '::' . $lower] ?? null;
+            $idx = $this->index();
+            $sid = $this->pickScoped($idx['alts']['methods'][$key . '::' . $lower] ?? []) ?? ($idx['methods'][$key . '::' . $lower] ?? null);
             if ($sid !== null) {
                 return $sid;
             }
             $info = $this->classInfo($cls);
             if ($info === null) {
                 if ($this->classSymbol($cls) === null && !$this->complete) {
-                    $known = self::$known[(string) $this->repoRoot]['methods'][$key . '::' . $lower] ?? null;
+                    $known = $this->knownScoped('methods', $key . '::' . $lower);
                     if ($known !== null) {
                         return $known;
                     }

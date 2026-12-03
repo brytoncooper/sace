@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use Sace\PhpAdapter\Importer;
+use Sace\PhpAdapter\Model;
 use Sace\PhpAdapter\RoutePrefixes;
 use Sace\PhpAdapter\Routes;
 use Sace\PhpAdapter\Server;
+use Sace\PhpAdapter\View;
 
 /**
  * Route lines `METHOD /uri [name]` of a static route extraction from `$root`.
@@ -58,7 +60,89 @@ function monorepoLayout(): string
     ], []);
 }
 
+/**
+ * Two sibling Laravel apps (`apps/api`, `apps/api-admin`) that both declare
+ * `App\Http\Controllers\HealthController`, each with its own `composer.json` PSR-4 map (the
+ * admin app also maps `Admin\Support\` => `support/`), under a root `composer.json` that maps only
+ * a shared package.
+ */
+function siblingAppsLayout(): string
+{
+    $h = "<?php\n\nuse App\\Http\\Controllers\\HealthController;\nuse Illuminate\\Support\\Facades\\Route;\n\n";
+    $controller = static fn (string $app) => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass HealthController\n{\n    public function show()\n    {\n        return '{$app}';\n    }\n}\n";
+    $boot = "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        api: __DIR__.'/../routes/api.php',\n    )->create();\n";
+    $composer = static fn (array $psr4) => json_encode(['require' => ['laravel/framework' => '^11.0'], 'autoload' => ['psr-4' => $psr4]], JSON_UNESCAPED_SLASHES);
+    return T::repo([
+        'apps/api/composer.json' => $composer(['App\\' => 'app/']),
+        'apps/api/bootstrap/app.php' => $boot,
+        'apps/api/routes/api.php' => $h . "Route::get('/health', [HealthController::class, 'show']);\n",
+        'apps/api/app/Http/Controllers/HealthController.php' => $controller('api'),
+        'apps/api-admin/composer.json' => $composer(['App\\' => 'app/', 'Admin\\Support\\' => 'support/']),
+        'apps/api-admin/bootstrap/app.php' => $boot,
+        'apps/api-admin/routes/api.php' => $h . "Route::get('/admin-health', [HealthController::class, 'show']);\n",
+        'apps/api-admin/app/Http/Controllers/HealthController.php' => $controller('api-admin'),
+        'packages/shared/Money.php' => "<?php\n\nnamespace Shared;\n\nclass Money\n{\n}\n",
+    ], ['Shared\\' => 'packages/shared/']);
+}
+
+/**
+ * `uri => [controller container path, action container path]` of the routes `extract_routes`
+ * reports for `$params`, with symbol ids mapped back to the containers of `$snap`.
+ *
+ * @return array<string, array{0: ?string, 1: ?string}>
+ */
+function routeTargets(array $snap, array $params): array
+{
+    $path = static fn (?string $sid) => $sid === null ? null : ($snap['containers'][$snap['symbols'][$sid]['container_id'] ?? '']['path_meta'] ?? $sid);
+    $out = [];
+    foreach (Server::extractRoutes($params) as $r) {
+        $out[$r['uri']] = [$path($r['controller_symbol']), $path($r['action_symbol'])];
+    }
+    ksort($out);
+    return $out;
+}
+
 return [
+    'sibling apps declaring the same controller FQCN: each route links its own app\'s controller (#40)' => function () {
+        $root = (string) realpath(siblingAppsLayout());
+        $snap = T::import($root);
+        $api = 'apps/api/app/Http/Controllers/HealthController.php';
+        $admin = 'apps/api-admin/app/Http/Controllers/HealthController.php';
+        $want = ['/api/admin-health' => [$admin, $admin], '/api/health' => [$api, $api]];
+        T::eq($want, routeTargets($snap, ['repo_root' => $root]), 'full import');
+        $controllers = [T::sym($snap, 'HealthController', $api)['symbol_id'], T::sym($snap, 'HealthController', $admin)['symbol_id']];
+        T::eq([], T::validate($snap, $controllers, $root), 'one HealthController per app root is no duplicate declaration');
+        // Closure slices: the other app's controller is outside the slice, so the target comes
+        // from what this process learned at import, which must stay scoped per app root.
+        foreach (['apps/api/routes/api.php', 'apps/api-admin/routes/api.php'] as $routes) {
+            $part = $snap;
+            $part['containers'] = array_filter($snap['containers'], static fn ($c) => $c['path_meta'] === $routes);
+            $part['symbols'] = array_filter($snap['symbols'], static fn ($sv) => isset($part['containers'][$sv['container_id']]));
+            $uri = str_starts_with($routes, 'apps/api/') ? '/api/health' : '/api/admin-health';
+            T::eq([$uri => $want[$uri]], routeTargets($snap, ['repo_root' => $root, 'snapshot' => $part]), "slice of {$routes}");
+        }
+    },
+    'nested apps\' composer.json PSR-4 maps apply inside their own app root only (#40)' => function () {
+        $root = (string) realpath(siblingAppsLayout());
+        $ctr = static fn (string $path) => ['container_id' => 'ctr_' . md5($path), 'language' => Model::LANGUAGE, 'kind' => 'module', 'path_meta' => $path, 'external_imports' => []];
+        $paths = ['apps/api/app/Models/User.php', 'apps/api-admin/support/Clock.php', 'apps/api/support/Clock.php', 'packages/shared/Money.php'];
+        $containers = [];
+        foreach ($paths as $p) {
+            $c = $ctr($p);
+            $containers[$c['container_id']] = $c;
+        }
+        $view = new View(['snapshot_id' => '', 'symbols' => [], 'containers' => $containers], $root);
+        $ns = [];
+        foreach ($containers as $cid => $c) {
+            $ns[$c['path_meta']] = $view->namespaceOf($cid);
+        }
+        T::eq([
+            'apps/api/app/Models/User.php' => 'App\\Models',
+            'apps/api-admin/support/Clock.php' => 'Admin\\Support',
+            'apps/api/support/Clock.php' => '',
+            'packages/shared/Money.php' => 'Shared',
+        ], $ns);
+    },
     'monorepo parent import gives each nested app the prefixes of importing it directly' => function () {
         $root = monorepoLayout();
         $want = [

@@ -233,6 +233,7 @@ final class Validator
 
     private function checkSymbol(string $sid): void
     {
+        $this->view->scopeTo($sid);
         $sv = $this->view->symbols[$sid];
         $ast = $this->view->symbolAst($sid);
         if ($ast === null || $ast['error'] !== null) {
@@ -334,7 +335,10 @@ final class Validator
         }
         $ns = $this->view->namespaceOf((string) $sv['container_id']);
         $fq = ($ns === '' ? '' : $ns . '\\') . Model::baseName((string) $sv['display_name']);
-        $others = array_values(array_filter($this->declared[$group . ':' . strtolower($fq)] ?? [], static fn ($o) => $o !== $sid));
+        // Sibling Laravel apps of a monorepo each declare their own `App\...` classes.
+        $pathOf = fn (string $o) => (string) ($this->view->containers[$this->view->symbols[$o]['container_id'] ?? '']['path_meta'] ?? '');
+        $app = $this->view->appOf($pathOf($sid));
+        $others = array_values(array_filter($this->declared[$group . ':' . strtolower($fq)] ?? [], fn ($o) => $o !== $sid && $this->view->appOf($pathOf((string) $o)) === $app));
         if ($others === []) {
             return;
         }
@@ -350,10 +354,10 @@ final class Validator
     private function checkClassRef(string $sid, int $line, string $fqcn): bool
     {
         $fqcn = ltrim($fqcn, '\\');
-        if ($this->classKnown($fqcn) || !Composer::isProjectName($this->view->psr4, $fqcn)) {
+        if ($this->classKnown($fqcn) || !Composer::isProjectName($this->view->scopedPsr4(), $fqcn)) {
             return true;
         }
-        $paths = Composer::candidatePaths($this->view->psr4, $fqcn);
+        $paths = Composer::candidatePaths($this->view->scopedPsr4(), $fqcn);
         $this->diag($sid, $line, sprintf('undefined class %s: no such class in the project%s', $fqcn, $paths !== [] ? ' (PSR-4 file ' . implode(' or ', $paths) . ' does not exist)' : ''), $this->suggestClass($fqcn));
         return false;
     }
@@ -378,7 +382,7 @@ final class Validator
         }
         $namespaceOwned = false;
         $ns = strtolower((string) substr(ltrim($fqcn, '\\'), 0, max(0, (int) strrpos(ltrim($fqcn, '\\'), '\\'))));
-        foreach (Composer::candidatePaths($this->view->psr4, $fqcn) as $rel) {
+        foreach (Composer::candidatePaths($this->view->scopedPsr4(), $fqcn) as $rel) {
             if (is_file($root . '/' . $rel)) {
                 return true;
             }
@@ -590,7 +594,7 @@ final class Validator
         $target = Analyzer::functionSymbol($this->view, $f);
         if ($target === null) {
             $name = ltrim($f['name'], '\\');
-            if ($f['qualified'] && Composer::isProjectName($this->view->psr4, $name) && !function_exists($name)
+            if ($f['qualified'] && Composer::isProjectName($this->view->scopedPsr4(), $name) && !function_exists($name)
                 && $this->view->repoRoot !== null
                 && !KnownNames::has($this->view->repoRoot, 'functions', strtolower($name))
                 && !KnownNames::functionOnDisk($this->view->repoRoot, $name)) {
