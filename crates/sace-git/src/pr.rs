@@ -26,6 +26,9 @@ pub struct ExportPrRequest {
     pub target_ref: Option<String>,
     pub commits: Option<Vec<String>>,
     pub agent: Option<String>,
+    /// Ownership supplied by an authenticated host, independent of the selection filter.
+    #[serde(skip)]
+    pub authenticated_exporter: Option<String>,
     pub stack: bool,
     pub groups: Option<Vec<Vec<String>>>,
     pub branch_prefix: Option<String>,
@@ -121,20 +124,140 @@ impl Drop for PrWorkspace {
     }
 }
 
-/// Run a Git command against a remote without exposing credentials in error output.
+/// Run a non-interactive Git command with a deadline and a credential-safe diagnostic.
 fn remote_git(dir: &Path, args: &[&str], operation: &str) -> Result<String, GitBridgeError> {
-    let output = super::git_command(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|error| GitBridgeError::Git(format!("{operation}: {error}")))?;
-    if !output.status.success() {
-        return Err(GitBridgeError::Git(format!(
-            "{operation} failed ({})",
-            output.status
-        )));
+    let mut command = transport_git(dir);
+    command.args(args);
+    run_bridge_command(command, operation)
+}
+
+/// Disable hooks and LFS smudging for the bridge's internal Git operations.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut command = checkout_command(dir);
+    command
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
+    command
+}
+
+/// Keep Git's diagnostic while removing URL credentials and authorization headers.
+pub(crate) fn scrub_git_error(stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut safe = Vec::new();
+    for line in stderr
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(8)
+    {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("authorization:") || lower.contains("extraheader=") {
+            continue;
+        }
+        let words = line.split_whitespace().map(|word| {
+            if let Some((scheme, rest)) = word.split_once("://") {
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                if let Some((_, host)) = rest[..end].rsplit_once('@') {
+                    return format!("{scheme}://{host}{}", &rest[end..]);
+                }
+            }
+            word.to_owned()
+        });
+        safe.push(words.collect::<Vec<_>>().join(" "));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    safe.reverse();
+    safe.join("\n")
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .take(4096)
+        .collect()
+}
+
+/// Run a network Git or forge process with a wall-clock deadline. Capture to files so a
+/// descendant holding a pipe open cannot keep the caller blocked after a timeout.
+fn run_bridge_command(mut command: Command, operation: &str) -> Result<String, GitBridgeError> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::process::Stdio;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    const ERROR_BYTES: u64 = 8192;
+
+    let timeout = std::env::var("SACE_GIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(60_000);
+    let scratch = scratch_dir("git-output");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&scratch)?;
+    let capture = PrWorkspace(scratch);
+    let stdout = capture.0.join("stdout");
+    let stderr = capture.0.join("stderr");
+    command
+        .stdin(Stdio::null())
+        .stdout(fs::File::create_new(&stdout)?)
+        .stderr(fs::File::create_new(&stderr)?);
+
+    let (done, finished) = mpsc::channel::<()>();
+    let (expired, timeout_signal) = mpsc::channel();
+    let _timer = std::thread::Builder::new().spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) =
+            finished.recv_timeout(Duration::from_millis(timeout))
+        {
+            let _ = expired.send(());
+        }
+    })?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| GitBridgeError::Git(format!("{operation}: {error}")))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if timeout_signal.try_recv().is_err() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let detail = outcome.err().map_or_else(
+                    || format!("timed out after {timeout} ms"),
+                    |error| format!("cannot wait for command: {error}"),
+                );
+                return Err(GitBridgeError::Git(format!("{operation}: {detail}")));
+            }
+        }
+    };
+    drop(done);
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&fs::read(stdout)?).into_owned());
+    }
+
+    let mut stderr = fs::File::open(stderr)?;
+    stderr.seek(SeekFrom::Start(
+        stderr.metadata()?.len().saturating_sub(ERROR_BYTES),
+    ))?;
+    let mut bytes = Vec::new();
+    stderr.take(ERROR_BYTES).read_to_end(&mut bytes)?;
+    let mut detail = String::from_utf8_lossy(&bytes).into_owned();
+    for (key, value) in command.get_envs() {
+        if (key == "SACE_GIT_PASSWORD" || key == "GH_TOKEN" || key == "GITHUB_TOKEN")
+            && let Some(secret) = value
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+        {
+            detail = detail.replace(secret, "***");
+        }
+    }
+    let detail = scrub_git_error(detail.as_bytes());
+    Err(GitBridgeError::Git(format!(
+        "{operation} failed ({status}): {detail}"
+    )))
 }
 
 fn refresh_pr_base(
@@ -259,10 +382,28 @@ fn stack_plan(
 
 /// Parse a GitHub remote into a repository slug without carrying any credentials.
 fn github_slug(url: &str) -> Option<&str> {
-    let path = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("git@github.com:"))
-        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        rest.split_once('/')?
+    } else {
+        url.split_once(':')?
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some((host, port)) = host.split_once(':') {
+        if port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+        host
+    } else {
+        host
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, repo) = path.split_once('/')?;
@@ -277,27 +418,39 @@ fn github_slug(url: &str) -> Option<&str> {
 
 fn github_pr(
     dir: &Path,
-    slug: &str,
+    (slug, head, url): (&str, &str, &str),
     slice: &ExportedPr,
     title: &str,
     draft: bool,
     body_section: Option<&str>,
-) -> Option<String> {
+    configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
+) -> (Option<String>, Option<String>) {
     let gh = |args: &[&str]| {
-        let output = Command::new("gh")
+        let mut command = Command::new("gh");
+        command
             .current_dir(dir)
             .args(["pr"])
             .args(args)
             .args(["--repo", slug])
             .env("GH_PROMPT_DISABLED", "1")
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .env_remove("GH_DEBUG");
+        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        configure(url, &mut command)?;
+        run_bridge_command(command, "GitHub PR command").map(|output| output.trim().to_owned())
     };
-    let existing = gh(&[
+    let owner = head.split_once(':').map_or_else(
+        || slug.split('/').next().unwrap_or_default(),
+        |(owner, _)| owner,
+    );
+    let filter = format!(
+        ".[] | select((.headRepositoryOwner.login // \"\" | ascii_downcase) == \"{}\") | [.number,.url,.baseRefName] | @tsv",
+        owner.to_ascii_lowercase()
+    );
+    let existing = match gh(&[
         "list",
         "--state",
         "open",
@@ -306,24 +459,39 @@ fn github_pr(
         "--limit",
         "100",
         "--json",
-        "number,url,baseRefName,isCrossRepository",
+        "number,url,baseRefName,headRepositoryOwner",
         "--jq",
-        ".[] | select(.isCrossRepository == false) | [.number,.url,.baseRefName] | @tsv",
-    ])?;
-    if !existing.is_empty() {
-        let mut fields = existing.lines().next()?.split('\t');
-        let (number, url, base) = (fields.next()?, fields.next()?, fields.next()?);
-        if base != slice.base_branch {
-            gh(&["edit", number, "--base", &slice.base_branch])?;
-        }
-        if let Some(section) = body_section {
-            let body = gh(&["view", number, "--json", "body", "--jq", ".body"])?;
-            let updated = append_export_section(&body, section);
-            if updated != body {
-                gh(&["edit", number, "--body", &updated])?;
+        &filter,
+    ]) {
+        Ok(existing) => existing,
+        Err(error) => return (None, Some(error.to_string())),
+    };
+    if let Some(line) = existing.lines().next() {
+        let mut fields = line.split('\t');
+        let (Some(number), Some(url), Some(base)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return (
+                None,
+                Some("GitHub returned an invalid open PR entry.".into()),
+            );
+        };
+        let update = || -> Result<(), GitBridgeError> {
+            if base != slice.base_branch {
+                gh(&["edit", number, "--base", &slice.base_branch])?;
             }
-        }
-        return Some(url.to_owned());
+            if let Some(section) = body_section {
+                let body = gh(&["view", number, "--json", "body", "--jq", ".body"])?;
+                let updated = append_export_section(&body, section);
+                if updated != body {
+                    gh(&["edit", number, "--body", &updated])?;
+                }
+            }
+            Ok(())
+        };
+        return (
+            Some(url.to_owned()),
+            update().err().map(|error| error.to_string()),
+        );
     }
     let default_body = "Exported from SACE.";
     let body = body_section.map_or_else(
@@ -335,7 +503,7 @@ fn github_pr(
         "--base",
         &slice.base_branch,
         "--head",
-        &slice.branch,
+        head,
         "--title",
         title,
         "--body",
@@ -344,30 +512,45 @@ fn github_pr(
     if draft {
         args.push("--draft");
     }
-    gh(&args).filter(|url| !url.is_empty())
+    match gh(&args) {
+        Ok(url) if !url.is_empty() => (Some(url), None),
+        Ok(_) => (None, Some("GitHub did not return the new PR URL.".into())),
+        Err(error) => (None, Some(error.to_string())),
+    }
 }
 
-fn push_pr_stack(dir: &Path, slices: &[ExportedPr], marker: &str) -> Result<(), GitBridgeError> {
+fn push_pr_stack(
+    dir: &Path,
+    slices: &[ExportedPr],
+    marker: &str,
+    configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
+) -> Result<(), GitBridgeError> {
+    let push_url = git(dir, &["remote", "get-url", "--push", "origin"])?;
+    let push_url = push_url.trim_end();
     let mut args = vec!["push".to_owned(), "--atomic".to_owned()];
     let mut refspecs = Vec::new();
     for slice in slices {
         let branch = format!("refs/heads/{}", slice.branch);
-        let advertised = remote_git(
+        let advertised = authenticated_git(
             dir,
-            &["ls-remote", "--refs", "origin", &branch],
+            &["ls-remote", "--refs", "--", push_url, &branch],
             "read PR branch",
+            push_url,
+            configure,
         )?;
         let existing = advertised.split_whitespace().next().unwrap_or_default();
         if !existing.is_empty() {
             let tracking = format!("refs/remotes/origin/{}", slice.branch);
             let refspec = format!("+{branch}:{tracking}");
-            remote_git(
+            authenticated_git(
                 dir,
-                &["fetch", "--quiet", "origin", &refspec],
+                &["fetch", "--quiet", "--no-tags", "--", push_url, &refspec],
                 "fetch PR branch",
+                push_url,
+                configure,
             )?;
             let message = git(dir, &["show", "-s", "--format=%B", existing])?;
-            if !message.lines().any(|line| line == marker) {
+            if message.lines().rev().find(|line| !line.is_empty()) != Some(marker) {
                 return Err(GitBridgeError::Invalid(format!(
                     "remote branch `{}` was not created by this SACE export",
                     slice.branch
@@ -380,7 +563,74 @@ fn push_pr_stack(dir: &Path, slices: &[ExportedPr], marker: &str) -> Result<(), 
     args.push("origin".into());
     args.extend(refspecs);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    remote_git(dir, &args, "push PR branches").map(|_| ())
+    authenticated_git(dir, &args, "push PR branches", push_url, configure).map(|_| ())
+}
+
+/// Copy the objects, then atomically update the source branches with their observed tips as leases.
+fn retain_pr_stack(
+    repo: &Path,
+    work: &Path,
+    slices: &[ExportedPr],
+    marker: &str,
+) -> Result<(), GitBridgeError> {
+    let worktrees = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut updates = vec!["start".to_owned()];
+    for slice in slices {
+        let branch = format!("refs/heads/{}", slice.branch);
+        if worktrees
+            .split('\0')
+            .any(|field| field.strip_prefix("branch ") == Some(&branch))
+        {
+            return Err(GitBridgeError::Invalid(format!(
+                "local branch `{}` is checked out",
+                slice.branch
+            )));
+        }
+        if git_ok(repo, &["symbolic-ref", "--quiet", &branch]) {
+            return Err(GitBridgeError::Invalid(format!(
+                "local branch `{}` is symbolic",
+                slice.branch
+            )));
+        }
+        updates.push("option no-deref".into());
+        if let Ok(existing) = rev_parse_commit(repo, &branch) {
+            let message = git(repo, &["show", "-s", "--format=%B", &existing])?;
+            if message.lines().rev().find(|line| !line.is_empty()) != Some(marker) {
+                return Err(GitBridgeError::Invalid(format!(
+                    "local branch `{}` was not created by this SACE export",
+                    slice.branch
+                )));
+            }
+            updates.push(format!("update {branch} {} {existing}", slice.git_sha));
+        } else {
+            updates.push(format!("create {branch} {}", slice.git_sha));
+        }
+    }
+    let work_path = work.to_string_lossy();
+    let mut fetch = vec![
+        "fetch",
+        "--no-write-fetch-head",
+        "--no-tags",
+        "--",
+        &work_path,
+    ];
+    fetch.extend(slices.iter().map(|slice| slice.git_sha.as_str()));
+    remote_git(repo, &fetch, "copy local PR objects")?;
+
+    updates.extend(["prepare".into(), "commit".into(), String::new()]);
+    let input = work.join(".git/sace-export-refs");
+    fs::write(&input, updates.join("\n"))?;
+    let output = git_command(repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(fs::File::open(input)?)
+        .output()?;
+    if !output.status.success() {
+        return Err(GitBridgeError::Git(format!(
+            "retain local PR branches: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Clone `repo` into a scratch workspace whose `origin` is `repo`'s `target.remote`, checked out
@@ -389,14 +639,21 @@ fn push_pr_stack(dir: &Path, slices: &[ExportedPr], marker: &str) -> Result<(), 
 fn prepare_pr_checkout(
     repo: &Path,
     target: &GitTarget,
-) -> Result<(PrWorkspace, PathBuf, String, String), GitBridgeError> {
+    configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
+) -> Result<(PrWorkspace, PathBuf, String, (String, String)), GitBridgeError> {
     let top = git(repo, &["rev-parse", "--show-toplevel"])?;
     let subdir = git(repo, &["rev-parse", "--show-prefix"])?;
     let url = git(repo, &["remote", "get-url", "--", &target.remote])?;
     let url = url.trim();
     let push_url = git(repo, &["remote", "get-url", "--push", "--", &target.remote])?;
     let scratch = scratch_dir("export-pr");
-    fs::create_dir(&scratch)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&scratch)?;
     let workspace = PrWorkspace(scratch);
     let work = workspace.0.join("repo");
     let work_path = work.to_string_lossy();
@@ -440,8 +697,9 @@ fn prepare_pr_checkout(
         ],
         "configure origin push URL",
     )?;
+    copy_pr_config(repo, &work, &target.remote)?;
     let base = format!("refs/remotes/origin/{}", target.branch);
-    remote_git(
+    authenticated_git(
         &work,
         &[
             "fetch",
@@ -450,6 +708,8 @@ fn prepare_pr_checkout(
             &format!("+refs/heads/{}:{base}", target.branch),
         ],
         "fetch the base branch",
+        url,
+        configure,
     )?;
     let base_git_sha = rev_parse_commit(&work, &base)?;
     git(
@@ -469,7 +729,86 @@ fn prepare_pr_checkout(
             "Git checkout root escapes the export workspace".into(),
         ));
     }
-    Ok((workspace, work_root, base_git_sha, push_url))
+    Ok((
+        workspace,
+        work_root,
+        base_git_sha,
+        (url.to_owned(), push_url),
+    ))
+}
+
+/// Keep source identity, signing and repository-specific transport settings in the private
+/// scratch checkout. Write the config directly so sensitive header values stay out of process
+/// arguments.
+fn copy_pr_config(repo: &Path, work: &Path, remote: &str) -> Result<(), GitBridgeError> {
+    use std::io::Write as _;
+
+    let escaped = |text: &str| {
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+            .replace('\u{8}', "\\b")
+    };
+    let mut config = String::new();
+    let mut append = |key: &str, value: &str| {
+        let Some((section, name)) = key.split_once('.') else {
+            return;
+        };
+        config.push_str("\n[");
+        config.push_str(section);
+        let name = if let Some((subsection, name)) = name.rsplit_once('.') {
+            config.push_str(" \"");
+            config.push_str(&escaped(subsection));
+            config.push('"');
+            name
+        } else {
+            name
+        };
+        config.push_str("]\n\t");
+        config.push_str(name);
+        config.push_str(" = \"");
+        config.push_str(&escaped(value));
+        config.push_str("\"\n");
+    };
+
+    let resolved = git(repo, &["config", "--null", "--includes", "--list"])?;
+    let identity = resolved
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+        .filter(|(key, _)| {
+            matches!(
+                *key,
+                "user.name"
+                    | "user.email"
+                    | "user.signingkey"
+                    | "commit.gpgsign"
+                    | "core.sshcommand"
+            ) || key.starts_with("gpg.")
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (key, value) in identity {
+        append(key, value);
+    }
+
+    let local = git(
+        repo,
+        &["config", "--local", "--includes", "--null", "--list"],
+    )?;
+    let remote_proxy = format!("remote.{remote}.proxy");
+    for (key, value) in local.split('\0').filter_map(|entry| entry.split_once('\n')) {
+        if key.starts_with("http.") || key.starts_with("credential.") {
+            append(key, value);
+        } else if key == remote_proxy {
+            append("remote.origin.proxy", value);
+        }
+    }
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(work.join(".git/config"))?
+        .write_all(config.as_bytes())?;
+    Ok(())
 }
 
 /// Fetch and sync `git_target`'s base branch, validate the selected work, and materialize an
@@ -502,7 +841,6 @@ fn write_pr_stack(
     plan: &SlicePlan,
     (prefix, title, marker): (&str, &str, &str),
     (stack, base_branch): (bool, &str),
-    slug: Option<&str>,
 ) -> Result<(Vec<ExportedPr>, Vec<PrReceipt>), GitBridgeError> {
     let mut slices = Vec::new();
     let mut receipts = Vec::new();
@@ -517,32 +855,41 @@ fn write_pr_stack(
         };
         git(work, &["switch", "--quiet", "--create", &branch])?;
         let report = export_surgical(adapter, previous_snapshot, &slice.snapshot, work, work)?;
-        git(work, &["-c", "core.autocrlf=false", "add", "-A"])?;
+        git(work, &["-c", "core.autocrlf=false", "add", "-A", "--", "."])?;
+        let staged = git(
+            work,
+            &["diff", "--cached", "--name-only", "--relative", "-z"],
+        )?;
+        let paths: std::collections::BTreeSet<_> = staged.split_terminator('\0').collect();
+        if paths.is_empty() {
+            previous_snapshot = &slice.snapshot;
+            continue;
+        }
+        let files_written: Vec<_> = report
+            .files_written
+            .into_iter()
+            .filter(|path| paths.contains(path.as_str()))
+            .collect();
+        let files_deleted = report
+            .files_deleted
+            .into_iter()
+            .filter(|path| paths.contains(path.as_str()))
+            .collect();
         let message = format!("{title}\n\n{marker}");
         let identity = identity_args(work);
         let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
-        args.extend([
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            &message,
-        ]);
-        git(work, &args)?;
+        args.extend(["commit", "--quiet", "-m", &message]);
+        remote_git(work, &args, "commit the PR slice")?;
         let git_sha = rev_parse_commit(work, "HEAD")?;
-        let compare_url = slug.map(|slug| {
-            format!("https://github.com/{slug}/compare/{base_branch}...{branch}?expand=1")
-        });
-        receipts.extend(export_receipts(&slice.snapshot, &report.files_written));
+        receipts.extend(export_receipts(&slice.snapshot, &files_written));
         slices.push(ExportedPr {
             branch: branch.clone(),
             base_branch,
             git_sha,
             symbols: slice.symbols.iter().cloned().collect(),
-            files_written: report.files_written,
-            files_deleted: report.files_deleted,
-            compare_url,
+            files_written,
+            files_deleted,
+            compare_url: None,
             pr_url: None,
             instructions: None,
         });
@@ -558,11 +905,19 @@ fn check_pr_paths(
     base: &Snapshot,
     slice: &sace_engine::PrSlice,
 ) -> Result<(), GitBridgeError> {
+    let links = gitlinks(work, None)?;
     for id in &slice.containers {
         for container in [base.containers.get(id), slice.snapshot.containers.get(id)]
             .into_iter()
             .flatten()
         {
+            let path = Path::new(&container.path_meta);
+            if links.iter().any(|link| path.starts_with(link)) {
+                return Err(GitBridgeError::Invalid(format!(
+                    "cannot export into a Git submodule: {}",
+                    container.path_meta
+                )));
+            }
             super::checked_export_path(work, &container.path_meta)?;
         }
     }
@@ -590,6 +945,165 @@ pub fn export_pr_with_metadata<T>(
         PrExportRange<'_>,
     ) -> Result<(T, Option<String>), GitBridgeError>,
 ) -> Result<(ExportPrReport, T), GitBridgeError> {
+    export_pr_with_owner(
+        store,
+        adapter,
+        repo,
+        request,
+        git_target,
+        None,
+        prepare_metadata,
+    )
+}
+
+/// Export a PR with the authenticated caller's ownership recorded in the export marker.
+pub fn export_pr_with_owner<T>(
+    mut store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    request: &ExportPrRequest,
+    git_target: &GitTarget,
+    exporter: Option<&str>,
+    prepare_metadata: impl FnOnce(
+        &dyn ObjectStore,
+        PrExportRange<'_>,
+    ) -> Result<(T, Option<String>), GitBridgeError>,
+) -> Result<(ExportPrReport, T), GitBridgeError> {
+    export_pr_with_host(
+        &mut store,
+        adapter,
+        repo,
+        request,
+        git_target,
+        exporter,
+        prepare_metadata,
+    )
+}
+
+fn append_export_section(body: &str, section: &str) -> String {
+    const START: &str = "<!-- sace-export-metadata:start -->";
+    const END: &str = "<!-- sace-export-metadata:end -->";
+    let block = format!("{START}\n{section}\n{END}");
+    if let Some((prefix, rest)) = body.split_once(START)
+        && let Some((_, suffix)) = rest.split_once(END)
+    {
+        return format!("{prefix}{block}{suffix}");
+    }
+    if body.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{block}", body.trim_end())
+    }
+}
+
+fn transport_git(dir: &Path) -> Command {
+    let mut command = git_command(dir);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none()
+        && !git_ok(dir, &["config", "--get", "core.sshCommand"])
+    {
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    command
+}
+
+/// Fetch a configured branch into SACE's private namespace and return its commit.
+pub fn fetch_branch(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    configure_auth: impl FnOnce(&str, &mut Command) -> Result<(), GitBridgeError>,
+) -> Result<String, GitBridgeError> {
+    let source_ref = format!("refs/heads/{branch}");
+    let target_ref = format!("refs/sace/remotes/{remote}/{branch}");
+    if !git_ok(repo, &["check-ref-format", &source_ref])
+        || !git_ok(repo, &["check-ref-format", &target_ref])
+    {
+        return Err(GitBridgeError::Invalid(
+            "invalid Git remote or branch name".into(),
+        ));
+    }
+
+    let url = git(repo, &["remote", "get-url", "--", remote])?;
+    let mut command = transport_git(repo);
+    configure_auth(url.trim_end(), &mut command)?;
+    let refspec = format!("+{source_ref}:{target_ref}");
+    command.args([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "--",
+        remote,
+        &refspec,
+    ]);
+    run_bridge_command(command, "fetch the configured Git branch")?;
+    rev_parse_commit(repo, &target_ref)
+}
+
+/// Gitlinks are commit pointers. The bridge must never read or overwrite their checkout paths.
+pub(crate) fn gitlinks(
+    repo: &Path,
+    tree: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, GitBridgeError> {
+    let entries = match tree {
+        Some(tree) => git(repo, &["ls-tree", "-r", "-z", tree, "--", "."])?,
+        None => git(repo, &["ls-files", "--stage", "-z", "--", "."])?,
+    };
+    Ok(entries
+        .split('\0')
+        .filter_map(|entry| {
+            let (mode_and_object, path) = entry.split_once('\t')?;
+            mode_and_object
+                .starts_with("160000 ")
+                .then(|| path.to_owned())
+        })
+        .collect())
+}
+
+/// Host operations needed to keep network transport outside the graph writer.
+pub trait PrExportHost {
+    /// Access the object store for one synchronous phase.
+    fn with_store<R>(&mut self, operation: impl FnOnce(&mut dyn ObjectStore) -> R) -> R;
+
+    /// Supply credentials for a single remote command.
+    fn configure_git(&self, _url: &str, _command: &mut Command) -> Result<(), GitBridgeError> {
+        Ok(())
+    }
+}
+
+impl PrExportHost for &mut (dyn ObjectStore + '_) {
+    fn with_store<R>(&mut self, operation: impl FnOnce(&mut dyn ObjectStore) -> R) -> R {
+        operation(*self)
+    }
+}
+
+fn authenticated_git(
+    dir: &Path,
+    args: &[&str],
+    operation: &str,
+    url: &str,
+    configure: &impl Fn(&str, &mut Command) -> Result<(), GitBridgeError>,
+) -> Result<String, GitBridgeError> {
+    let mut command = transport_git(dir);
+    configure(url, &mut command)?;
+    command.args(args);
+    run_bridge_command(command, operation)
+}
+
+/// Export through a host that can release the graph writer while Git and GitHub run.
+pub fn export_pr_with_host<T>(
+    host: &mut impl PrExportHost,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    request: &ExportPrRequest,
+    git_target: &GitTarget,
+    exporter: Option<&str>,
+    prepare_metadata: impl FnOnce(
+        &dyn ObjectStore,
+        PrExportRange<'_>,
+    ) -> Result<(T, Option<String>), GitBridgeError>,
+) -> Result<(ExportPrReport, T), GitBridgeError> {
     git_target.check(repo)?;
     let target_ref = request.target_ref.as_deref().unwrap_or("main");
     if git_target.tracking_ref == target_ref {
@@ -598,7 +1112,23 @@ pub fn export_pr_with_metadata<T>(
         )));
     }
     let mode = if request.stack { "stack" } else { "pr" };
-    let default_prefix = format!("sace/{mode}/{target_ref}");
+    let target_commit_id = host.with_store(|store| store.get_ref(target_ref))?;
+    let exporter = exporter.or(request.agent.as_deref()).unwrap_or("local");
+    let workspace_path = fs::canonicalize(repo)?;
+    let mut owner_bytes = workspace_path.as_os_str().as_encoded_bytes().to_vec();
+    owner_bytes.push(0);
+    owner_bytes.extend_from_slice(exporter.as_bytes());
+    let owner_hash = sace_model::sha256_hex(&owner_bytes);
+    let owner = &owner_hash[..20];
+    let selection = match (&request.commits, &request.agent) {
+        (Some(commits), _) => format!("commits:{commits:?}"),
+        (_, Some(agent)) => format!("agent:{agent:?}"),
+        (None, None) => format!("head:{target_commit_id}"),
+    };
+    let selection_hash = sace_model::sha256_hex(
+        format!("{selection}:{:?}:{:?}", git_target, request.groups).as_bytes(),
+    );
+    let default_prefix = format!("sace/{mode}/{target_ref}-{owner}-{}", &selection_hash[..20]);
     let prefix = request.branch_prefix.as_deref().unwrap_or(&default_prefix);
     if prefix == "main"
         || prefix == git_target.branch
@@ -628,47 +1158,53 @@ pub fn export_pr_with_metadata<T>(
             ));
         }
     };
-    let target_commit_id = store.get_ref(target_ref)?;
-    let (workspace, work_root, base_git_sha, push_url) = prepare_pr_checkout(repo, git_target)?;
+    let (workspace, work_root, base_git_sha, (fetch_url, push_url)) =
+        prepare_pr_checkout(repo, git_target, &|url, command| {
+            host.configure_git(url, command)
+        })?;
     let work = workspace.0.join("repo");
     let local_head = rev_parse_commit(repo, "HEAD")?;
-    let base_commit_id = refresh_pr_base(
-        store,
-        adapter,
-        &work_root,
-        &base_git_sha,
-        &local_head,
-        git_target,
-    )?;
-    let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
-    let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
-    let target = match selection {
-        Some(selection) => select_pr_snapshot(
-            store,
-            &base_commit_id,
-            &target_commit_id,
-            &base,
-            &target,
-            selection,
-        )?,
-        None => target,
-    };
-    let plan = if request.stack {
-        stack_plan(
+    let (base_commit_id, base, target, plan) = host.with_store(|store| {
+        let base_commit_id = refresh_pr_base(
             store,
             adapter,
-            (&base_commit_id, &target_commit_id),
-            &base,
-            &target,
-            request.groups.as_deref(),
-        )?
-    } else {
-        plan_single_pr(adapter, &base, &target)
-    };
-    ensure_plan_valid(&plan)?;
+            &work_root,
+            &base_git_sha,
+            &local_head,
+            git_target,
+        )?;
+        let base = store.get_snapshot(&store.get_commit(&base_commit_id)?.snapshot_id)?;
+        let target = pr_target(store, adapter, &base_commit_id, &target_commit_id, &base)?;
+        let target = match selection {
+            Some(selection) => select_pr_snapshot(
+                store,
+                &base_commit_id,
+                &target_commit_id,
+                &base,
+                &target,
+                selection,
+            )?,
+            None => target,
+        };
+        let plan = if request.stack {
+            stack_plan(
+                store,
+                adapter,
+                (&base_commit_id, &target_commit_id),
+                &base,
+                &target,
+                request.groups.as_deref(),
+            )?
+        } else {
+            plan_single_pr(adapter, &base, &target)
+        };
+        ensure_plan_valid(&plan)?;
+        Ok::<_, GitBridgeError>((base_commit_id, base, target, plan))
+    })?;
     let title = request.title.as_deref().unwrap_or(target_ref);
-    let marker = format!("SACE-Export: {target_ref} {prefix}");
-    let slug = github_slug(push_url.trim());
+    let marker = format!("SACE-Export: {owner} {target_ref} {prefix}");
+    let upstream_slug = github_slug(fetch_url.trim());
+    let push_slug = github_slug(push_url.trim());
     let (mut slices, receipts) = write_pr_stack(
         adapter,
         &work_root,
@@ -676,56 +1212,71 @@ pub fn export_pr_with_metadata<T>(
         &plan,
         (prefix, title, &marker),
         (request.stack, &git_target.branch),
-        slug,
     )?;
-    let (metadata, body_section) = prepare_metadata(
-        store,
-        PrExportRange {
-            base_commit: &base_commit_id,
-            head_commit: &target_commit_id,
-            base: &base,
-            head: &target,
-        },
-    )?;
+    let (metadata, body_section) = host.with_store(|store| {
+        prepare_metadata(
+            store,
+            PrExportRange {
+                base_commit: &base_commit_id,
+                head_commit: &target_commit_id,
+                base: &base,
+                head: &target,
+            },
+        )
+    })?;
     let mut receipts_recorded = 0;
     let mut pushed = false;
     if !request.dry_run && !slices.is_empty() {
-        store.record_export_provenance(&receipts)?;
-        receipts_recorded = receipts.len();
         if request.push {
-            push_pr_stack(&work, &slices, &marker)?;
+            push_pr_stack(&work, &slices, &marker, &|url, command| {
+                host.configure_git(url, command)
+            })?;
             pushed = true;
         } else {
-            let refspecs: Vec<_> = slices
-                .iter()
-                .map(|slice| format!("refs/heads/{0}:refs/heads/{0}", slice.branch))
-                .collect();
-            let work_path = work.to_string_lossy();
-            let mut args = vec![
-                "fetch",
-                "--atomic",
-                "--no-write-fetch-head",
-                "--no-tags",
-                &work_path,
-            ];
-            args.extend(refspecs.iter().map(String::as_str));
-            git(repo, &args)?;
+            retain_pr_stack(repo, &work, &slices, &marker)?;
         }
+        host.with_store(|store| store.record_export_provenance(&receipts))?;
+        receipts_recorded = receipts.len();
     }
     for slice in &mut slices {
-        if pushed && request.open_pr {
-            slice.pr_url = slug.and_then(|slug| {
-                github_pr(
+        let base_slug = if slice.base_branch == git_target.branch {
+            upstream_slug
+        } else {
+            push_slug.or(upstream_slug)
+        };
+        let head_owner = push_slug
+            .filter(|push| base_slug.is_some_and(|base| !push.eq_ignore_ascii_case(base)))
+            .and_then(|push| push.split_once('/').map(|(owner, _)| owner));
+        let head = head_owner.map_or_else(
+            || slice.branch.clone(),
+            |owner| format!("{owner}:{}", slice.branch),
+        );
+        if let Some(slug) = base_slug {
+            slice.compare_url = Some(format!(
+                "https://github.com/{slug}/compare/{}...{head}?expand=1",
+                slice.base_branch
+            ));
+            if pushed && request.open_pr {
+                (slice.pr_url, slice.instructions) = github_pr(
                     &work,
-                    slug,
+                    (
+                        slug,
+                        &head,
+                        if base_slug == upstream_slug {
+                            fetch_url.trim_end()
+                        } else {
+                            push_url.trim_end()
+                        },
+                    ),
                     slice,
                     title,
                     request.draft,
                     body_section.as_deref(),
-                )
-            });
+                    &|url, command| host.configure_git(url, command),
+                );
+            }
         }
-        if slice.pr_url.is_none() {
+        if slice.pr_url.is_none() && slice.instructions.is_none() {
             slice.instructions = Some(if request.dry_run {
                 "Dry run. Rerun without dry_run to retain or push the listed branches.".into()
             } else if pushed {
@@ -755,20 +1306,175 @@ pub fn export_pr_with_metadata<T>(
     ))
 }
 
-fn append_export_section(body: &str, section: &str) -> String {
-    const START: &str = "<!-- sace-export-metadata:start -->";
-    const END: &str = "<!-- sace-export-metadata:end -->";
-    let block = format!("{START}\n{section}\n{END}");
-    if let Some((prefix, rest)) = body.split_once(START)
-        && let Some((_, suffix)) = rest.split_once(END)
+fn apply_pulled_tip(
+    store: &mut dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    opts: &crate::PullOptions<'_>,
+    tip: &str,
+) -> Result<crate::PullReport, GitBridgeError> {
+    let from_rev = match opts.from {
+        Some(f) => f.to_string(),
+        None => store
+            .get_git_ref_cursor(opts.tracking_ref)?
+            .map(|(sha, _)| sha)
+            .ok_or_else(|| {
+                GitBridgeError::Invalid(format!(
+                    "no Git cursor recorded for tracking ref `{}`; pass `from` (the Git commit \
+                     the SACE graph was imported / last synced from)",
+                    opts.tracking_ref
+                ))
+            })?,
+    };
+    let from_sha = rev_parse_commit(repo, &from_rev)?;
+    let tip = rev_parse_commit(repo, tip)?;
+    if opts.from.is_none()
+        && tip != from_sha
+        && git_ok(repo, &["merge-base", "--is-ancestor", &tip, &from_sha])
     {
-        return format!("{prefix}{block}{suffix}");
+        return Err(GitBridgeError::Invalid(format!(
+            "Git tip {tip} is older than the cursor {from_sha} for `{}`; fetch again",
+            opts.tracking_ref
+        )));
     }
-    if body.trim().is_empty() {
-        block
+    if store.get_ref(opts.tracking_ref).is_err() {
+        let base = match store.resolve_git_sha(&from_sha)? {
+            Some(cid) => cid,
+            None => store
+                .get_git_ref_cursor(opts.tracking_ref)?
+                .filter(|(sha, _)| *sha == from_sha)
+                .map(|(_, cid)| cid)
+                .ok_or_else(|| {
+                    GitBridgeError::Invalid(format!(
+                        "tracking ref `{}` does not exist and no SACE commit is recorded for Git \
+                         {from_sha}; sync it once with sync_from_git (parent_ref) first",
+                        opts.tracking_ref
+                    ))
+                })?,
+        };
+        store.cas_ref(opts.tracking_ref, None, base)?;
+    }
+    let sync = sync_from_git_with_options(
+        store,
+        adapter,
+        repo,
+        &from_sha,
+        Some(&tip),
+        opts.tracking_ref,
+        None,
+        SyncOptions::default(),
+    )?;
+    let tracking_commit_id = match &sync.commit {
+        Some(c) => c.commit_id.clone(),
+        None => store.get_ref(opts.tracking_ref)?,
+    };
+    store.record_git_sha(&sync.git_to, &tracking_commit_id)?;
+    store.record_git_ref_cursor(opts.tracking_ref, &sync.git_to, &tracking_commit_id)?;
+
+    let mut report = crate::PullReport {
+        fetched: opts.fetch,
+        tracking_ref: opts.tracking_ref.to_string(),
+        target_ref: opts.target_ref.to_string(),
+        sync,
+        tracking_commit_id: tracking_commit_id.clone(),
+        merged: false,
+        outcome: crate::PullOutcome::Conflicted,
+        merge_commit: None,
+        conflicts: Vec::new(),
+        cas_retries: 0,
+        worktree: None,
+    };
+    loop {
+        match crate::merge_tracking_once(store, adapter, opts, &tracking_commit_id, &mut report) {
+            Err(GitBridgeError::Store(sace_engine::StoreError::CasFailed { .. }))
+                if report.cas_retries < opts.max_cas_retries =>
+            {
+                report.cas_retries += 1;
+            }
+            other => return other.map(|()| report),
+        }
+    }
+}
+
+/// Apply a previously resolved Git tip under the host's writer. Advancing the checkout happens
+/// after the store update and only when it backs the target SACE ref.
+pub fn apply_fetched_branch(
+    host: &mut impl PrExportHost,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    opts: &crate::PullOptions<'_>,
+    tip: &str,
+    backed_ref: Option<&str>,
+) -> Result<crate::PullReport, GitBridgeError> {
+    let mut report = host.with_store(|store| apply_pulled_tip(store, adapter, repo, opts, tip))?;
+    if let Some(backed_ref) = backed_ref {
+        let worktree = match (report.merged, opts.target_ref == backed_ref) {
+            (true, true) => {
+                crate::advance_worktree(repo, &report.sync.git_to, opts.remote, opts.remote_branch)
+            }
+            (true, false) => crate::WorktreeSync::Skipped {
+                reason: format!(
+                    "pulled into `{}`, not `{backed_ref}` (the ref this checkout backs)",
+                    opts.target_ref
+                ),
+            },
+            (false, _) => crate::WorktreeSync::Skipped {
+                reason: format!(
+                    "the merge into `{}` conflicted; the checkout stays at its commit",
+                    opts.target_ref
+                ),
+            },
+        };
+        report.worktree = Some(worktree);
+    }
+    Ok(report)
+}
+
+/// Fetch outside the host's writer and then apply the fetched revision.
+pub fn pull_with_host(
+    host: &mut impl PrExportHost,
+    adapter: &dyn LanguageAdapter,
+    repo: &Path,
+    opts: &crate::PullOptions<'_>,
+    backed_ref: Option<&str>,
+) -> Result<crate::PullReport, GitBridgeError> {
+    let repo = fs::canonicalize(repo)?;
+    check_pull_target(&repo, opts)?;
+    let tip = if opts.fetch {
+        fetch_branch(&repo, opts.remote, opts.remote_branch, |url, command| {
+            host.configure_git(url, command)
+        })?
     } else {
-        format!("{}\n\n{block}", body.trim_end())
+        rev_parse_commit(
+            &repo,
+            &format!("refs/remotes/{}/{}", opts.remote, opts.remote_branch),
+        )?
+    };
+    apply_fetched_branch(host, adapter, &repo, opts, &tip, backed_ref)
+}
+
+pub(crate) fn checkout_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "protocol.ext.allow=never"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CURL_VERBOSE")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_TRACE") {
+            command.env_remove(name);
+        }
     }
+    command
 }
 
 /// Whether `name` is a plain Git remote / branch / ref name (#223): non-empty ASCII letters,

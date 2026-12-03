@@ -634,10 +634,6 @@ fn restorable_provenance(
     Ok(out)
 }
 
-// ─────────────────────────────────────────────────────────────────────────────────────────
-// Git plumbing
-// ─────────────────────────────────────────────────────────────────────────────────────────
-
 fn git(dir: &Path, args: &[&str]) -> Result<String, GitBridgeError> {
     let bytes = git_bytes(dir, args)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -647,7 +643,7 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
     git_command(dir)
         .args(args)
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|output| output.status.success())
 }
 
 fn rev_parse_commit(repo: &Path, rev: &str) -> Result<String, GitBridgeError> {
@@ -919,8 +915,8 @@ pub fn git_changed_files(
     to: Option<&str>,
 ) -> Result<GitChanges, GitBridgeError> {
     let from_sha = rev_parse_commit(repo, from)?;
-    let mut ch = if let Some(to) = to {
-        let to_sha = rev_parse_commit(repo, to)?;
+    let to_sha = to.map(|to| rev_parse_commit(repo, to)).transpose()?;
+    let mut ch = if let Some(to_sha) = &to_sha {
         parse_name_status_z(&git(
             repo,
             &[
@@ -930,7 +926,7 @@ pub fn git_changed_files(
                 "--no-renames",
                 "--relative",
                 &from_sha,
-                &to_sha,
+                to_sha,
             ],
         )?)
     } else {
@@ -954,6 +950,21 @@ pub fn git_changed_files(
         );
         ch
     };
+    if !ch.added.is_empty() || !ch.modified.is_empty() || !ch.deleted.is_empty() {
+        let old_links = pr::gitlinks(repo, Some(&from_sha))?;
+        let new_links = pr::gitlinks(repo, to_sha.as_deref())?;
+        ch.added.retain(|path| !new_links.contains(path));
+        ch.deleted.retain(|path| !old_links.contains(path));
+        ch.modified.retain(|path| {
+            if !new_links.contains(path) {
+                return true;
+            }
+            if !old_links.contains(path) {
+                ch.deleted.push(path.clone());
+            }
+            false
+        });
+    }
     ch.added.sort();
     ch.added.dedup();
     ch.modified.sort();
@@ -1157,30 +1168,13 @@ fn clobber_guard(
 ///
 /// Exactly those of [`pull_from_git`].
 pub fn pull_from_git_advancing_worktree(
-    store: &mut dyn ObjectStore,
+    mut store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     repo: &Path,
     opts: &PullOptions<'_>,
     backed_ref: &str,
 ) -> Result<PullReport, GitBridgeError> {
-    let mut report = pull_from_git(store, adapter, repo, opts)?;
-    let worktree = match (report.merged, opts.target_ref == backed_ref) {
-        (true, true) => advance_worktree(repo, &report.sync.git_to),
-        (true, false) => WorktreeSync::Skipped {
-            reason: format!(
-                "pulled into `{}`, not `{backed_ref}` (the ref this checkout backs)",
-                opts.target_ref
-            ),
-        },
-        (false, _) => WorktreeSync::Skipped {
-            reason: format!(
-                "the merge into `{}` conflicted; the checkout stays at its commit",
-                opts.target_ref
-            ),
-        },
-    };
-    report.worktree = Some(worktree);
-    Ok(report)
+    pr::pull_with_host(&mut store, adapter, repo, opts, Some(backed_ref))
 }
 
 /// One merge attempt of [`pull_from_git`] against the current HEAD of `target_ref`.
@@ -1549,98 +1543,12 @@ pub enum WorktreeSync {
 /// Conflicts are data (`merged: false`, `conflicts`), not errors: the tracking ref stays
 /// updated and `target_ref` untouched.
 pub fn pull_from_git(
-    store: &mut dyn ObjectStore,
+    mut store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
     repo: &Path,
     opts: &PullOptions<'_>,
 ) -> Result<PullReport, GitBridgeError> {
-    let repo = fs::canonicalize(repo)?;
-    pr::check_pull_target(&repo, opts)?;
-    if opts.fetch {
-        git(
-            &repo,
-            &[
-                "-c",
-                "protocol.ext.allow=never",
-                "fetch",
-                "--quiet",
-                "--",
-                opts.remote,
-            ],
-        )?;
-    }
-    let from_rev = match opts.from {
-        Some(f) => f.to_string(),
-        None => store
-            .get_git_ref_cursor(opts.tracking_ref)?
-            .map(|(sha, _)| sha)
-            .ok_or_else(|| {
-                GitBridgeError::Invalid(format!(
-                    "no Git cursor recorded for tracking ref `{}`; pass `from` (the Git commit \
-                     the SACE graph was imported / last synced from)",
-                    opts.tracking_ref
-                ))
-            })?,
-    };
-    let from_sha = rev_parse_commit(&repo, &from_rev)?;
-    if store.get_ref(opts.tracking_ref).is_err() {
-        let base = match store.resolve_git_sha(&from_sha)? {
-            Some(cid) => cid,
-            None => store
-                .get_git_ref_cursor(opts.tracking_ref)?
-                .filter(|(sha, _)| *sha == from_sha)
-                .map(|(_, cid)| cid)
-                .ok_or_else(|| {
-                    GitBridgeError::Invalid(format!(
-                        "tracking ref `{}` does not exist and no SACE commit is recorded for Git \
-                         {from_sha}; sync it once with sync_from_git (parent_ref) first",
-                        opts.tracking_ref
-                    ))
-                })?,
-        };
-        store.cas_ref(opts.tracking_ref, None, base)?;
-    }
-    let to_rev = format!("{}/{}", opts.remote, opts.remote_branch);
-    let sync = sync_from_git_with_options(
-        store,
-        adapter,
-        &repo,
-        &from_sha,
-        Some(&to_rev),
-        opts.tracking_ref,
-        None,
-        SyncOptions::default(),
-    )?;
-    let tracking_commit_id = match &sync.commit {
-        Some(c) => c.commit_id.clone(),
-        None => store.get_ref(opts.tracking_ref)?,
-    };
-    store.record_git_sha(&sync.git_to, &tracking_commit_id)?;
-    store.record_git_ref_cursor(opts.tracking_ref, &sync.git_to, &tracking_commit_id)?;
-
-    let mut report = PullReport {
-        fetched: opts.fetch,
-        tracking_ref: opts.tracking_ref.to_string(),
-        target_ref: opts.target_ref.to_string(),
-        sync,
-        tracking_commit_id: tracking_commit_id.clone(),
-        merged: false,
-        outcome: PullOutcome::Conflicted,
-        merge_commit: None,
-        conflicts: Vec::new(),
-        cas_retries: 0,
-        worktree: None,
-    };
-    loop {
-        match merge_tracking_once(store, adapter, opts, &tracking_commit_id, &mut report) {
-            Err(GitBridgeError::Store(StoreError::CasFailed { .. }))
-                if report.cas_retries < opts.max_cas_retries =>
-            {
-                report.cas_retries += 1;
-            }
-            other => return other.map(|()| report),
-        }
-    }
+    pr::pull_with_host(&mut store, adapter, repo, opts, None)
 }
 
 /// Fast-forward the checkout `repo` (its `HEAD`, index and working tree) to `to` (a commit-ish,
@@ -1653,9 +1561,31 @@ pub fn pull_from_git(
 /// tracked files, or whose `HEAD` is not an ancestor of `to`, is reported as
 /// [`WorktreeSync::Skipped`] and left untouched. Never fails: the pull itself has already
 /// landed, so every problem is reported as a skip.
+/// The checked-out branch must be `branch` or track `remote/branch`.
 #[must_use]
-pub fn advance_worktree(repo: &Path, to: &str) -> WorktreeSync {
+pub fn advance_worktree(repo: &Path, to: &str, remote: &str, branch: &str) -> WorktreeSync {
     let skipped = |reason: String| WorktreeSync::Skipped { reason };
+    let Ok(head_ref) = git(repo, &["symbolic-ref", "--quiet", "HEAD"]) else {
+        return skipped("HEAD is not on a local branch".into());
+    };
+    let Some(current) = head_ref.trim_end().strip_prefix("refs/heads/") else {
+        return skipped("HEAD does not name a local branch".into());
+    };
+    let tracks_configured_branch = || {
+        let config_matches = |key: &str, expected: &str| {
+            git(
+                repo,
+                &["config", "--get", &format!("branch.{current}.{key}")],
+            )
+            .is_ok_and(|configured| configured.trim_end() == expected)
+        };
+        config_matches("remote", remote) && config_matches("merge", &format!("refs/heads/{branch}"))
+    };
+    if current != branch && !tracks_configured_branch() {
+        return skipped(format!(
+            "branch `{current}` does not track `{remote}/{branch}`"
+        ));
+    }
     let head = match rev_parse_commit(repo, "HEAD") {
         Ok(head) => head,
         Err(e) => return skipped(format!("cannot resolve HEAD: {e}")),
@@ -1681,9 +1611,16 @@ pub fn advance_worktree(repo: &Path, to: &str) -> WorktreeSync {
         }
         Err(e) => return skipped(e.to_string()),
     }
-    match git(repo, &["merge", "--ff-only", "--quiet", &to]) {
-        Ok(_) => WorktreeSync::Advanced { from: head, to },
-        Err(e) => skipped(e.to_string()),
+    let outcome = pr::checkout_command(repo)
+        .args(["merge", "--ff-only", "--quiet", &to])
+        .output();
+    match outcome {
+        Ok(output) if output.status.success() => WorktreeSync::Advanced { from: head, to },
+        Ok(output) => skipped(format!(
+            "Git checkout merge failed: {}",
+            pr::scrub_git_error(&output.stderr)
+        )),
+        Err(error) => skipped(format!("cannot run Git checkout merge: {error}")),
     }
 }
 
@@ -1876,9 +1813,9 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitBridgeError> {
         .map_err(|e| GitBridgeError::Git(format!("failed to run git: {e}")))?;
     if !out.status.success() {
         return Err(GitBridgeError::Git(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            "git failed ({}): {}",
+            out.status,
+            pr::scrub_git_error(&out.stderr)
         )));
     }
     Ok(out.stdout)
@@ -1964,7 +1901,7 @@ fn checked_export_path(root: &Path, relative: &str) -> Result<PathBuf, GitBridge
 }
 
 fn git_command(dir: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.args(["-c", "core.longpaths=true", "-C"]).arg(dir);
+    let mut command = pr::git_command(dir);
+    command.args(["-c", "core.longpaths=true"]);
     command
 }

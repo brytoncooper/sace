@@ -33,6 +33,7 @@
 #        ./check.sh sgp_pipeline Model 32: SGP pipeline isolation, cleanup, and bounded rebase (#201)
 #        ./check.sh warm_sandbox_pool Model 33: shared warm sandbox pool and delta-reset isolation (#216)
 #        ./check.sh scratch_gc  Model 34: dead-PID & stale scratch / cargo-target GC (#231)
+#        ./check.sh git_export_safety Model 35: Git bridge export safety: receipt ordering, owner-guarded branch isolation, off-lock network Git (#219)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
@@ -952,6 +953,33 @@ check_scratch_gc() {
   echo
 }
 
+check_git_export_safety() {
+  local f=git_export_safety.qnt
+  local R="invReceiptRequiresLandedExport" O="invOwnerIsolatedForcePush" L="invOffLockNoLostCommits"
+  local W="invWorktreeAdvanceScoped" N="invNetworkOffLock"
+  echo "#### Model 35: Git bridge export safety: receipt ordering, owner-guarded branches, off-lock network Git (#219) ($f)"
+  tlc $f "real: all 5 invariants (exhaustive)"                     git_export_safety_real "invAll" ok
+  tlc $f "bug: receipt before push      -> unlanded receipt"       git_export_safety_bug_receipt_before_push "$R" violation
+  tlc $f "bug: receipt before push      -> other 4 intact"         git_export_safety_bug_receipt_before_push "$O $L $W $N" ok
+  tlc $f "bug: shared owner marker      -> peer branch clobbered"  git_export_safety_bug_shared_owner_marker "$O" violation
+  tlc $f "bug: shared owner marker      -> other 4 intact"         git_export_safety_bug_shared_owner_marker "$R $L $W $N" ok
+  tlc $f "bug: drop force-with-lease    -> human commit clobbered" git_export_safety_bug_drop_lease "$O" violation
+  tlc $f "bug: drop force-with-lease    -> other 4 intact"         git_export_safety_bug_drop_lease "$R $L $W $N" ok
+  tlc $f "bug: stale snapshot writeback -> lost commit / cursor"   git_export_safety_bug_stale_snapshot_writeback "$L" violation
+  tlc $f "bug: stale snapshot writeback -> other 4 intact"         git_export_safety_bug_stale_snapshot_writeback "$R $O $W $N" ok
+  tlc $f "bug: advance any checkout     -> non-target moved"       git_export_safety_bug_advance_any_checkout "$W" violation
+  tlc $f "bug: advance any checkout     -> other 4 intact"         git_export_safety_bug_advance_any_checkout "$R $O $L $N" ok
+  tlc $f "reachable: agent commit lands during off-lock export"    git_export_safety_real "not(obsCommitDuringExport)" violation
+  tlc $f "reachable: push landed, client timeout, no receipt"      git_export_safety_real "not(obsTimeoutLandedNoReceipt)" violation
+  tlc $f "reachable: human push mid-flight, lease rejects"         git_export_safety_real "not(obsLeaseRejectedHuman)" violation
+  tlc $f "reachable: peer-owned branch refused by marker"          git_export_safety_real "not(obsPeerBranchRefused)" violation
+  tlc $f "reachable: human-tipped branch refused by marker"        git_export_safety_real "not(obsHumanBranchRefused)" violation
+  tlc $f "reachable: auto_sync overtakes export, no regression"    git_export_safety_real "not(obsSyncOvertookExport)" violation
+  tlc $f "reachable: target checkout fast-forwarded"               git_export_safety_real "not(obsWorktreeAdvanced)" violation
+  tlc $f "reachable: receipt recorded for landed export"           git_export_safety_real "not(obsReceiptRecorded)" violation
+  echo
+}
+
 case "$which" in
   traces)    check_traces; failed=$? ;;
   gc)        check_gc ;;
@@ -988,8 +1016,9 @@ case "$which" in
   sgp_pipeline) check_sgp_pipeline ;;
   warm_sandbox_pool) check_warm_sandbox_pool ;;
   scratch_gc) check_scratch_gc ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, merge, commit, warnings, traces or all)"; exit 2 ;;
+  git_export_safety) check_git_export_safety ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_git_export_safety; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, git_export_safety, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

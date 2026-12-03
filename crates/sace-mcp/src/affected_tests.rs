@@ -3,7 +3,6 @@ use crate::{McpServer, export_pr_reply, to_json};
 use sace_engine::slice::{changed_symbols, container_meta_eq, text_changed_containers};
 use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_git::GitBridgeError;
-use sace_git::pr::{PrExportRange, export_pr_with_metadata};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -31,7 +30,10 @@ struct AffectedTestsManifest {
     reason: Option<String>,
 }
 
-fn compute(store: &dyn ObjectStore, range: &PrExportRange<'_>) -> AffectedTestsManifest {
+fn compute(
+    store: &dyn ObjectStore,
+    range: &sace_git::pr::PrExportRange<'_>,
+) -> AffectedTestsManifest {
     let (base, head) = (range.base, range.head);
     let symbols = changed_symbols(base, head);
     let containers = text_changed_containers(base, head);
@@ -267,35 +269,16 @@ fn write_artifact(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()>
 
 pub(crate) fn export_pr_tool(
     server: &McpServer,
-    store: &mut dyn ObjectStore,
+    mut store: &mut dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
-    mut params: serde_json::Map<String, Value>,
+    params: serde_json::Map<String, Value>,
+    exporter: &str,
 ) -> Result<Value, String> {
-    let artifact = take_option::<PathBuf>(&mut params, "affected_tests_file")?;
-    let include_in_body = take_option::<bool>(&mut params, "include_affected_tests_in_body")?;
-    if let Some(path) = &artifact {
-        validate_artifact_path(path)?;
-    }
-    let request = serde_json::from_value(Value::Object(params))
-        .map_err(|error| format!("invalid export_pr arguments: {error}"))?;
     let root = server
         .repo_root()
         .ok_or("export_pr requires a configured repo root")?;
-    let defaults = server.git_bridge_strict(store)?.export_target();
-    let (report, manifest) =
-        export_pr_with_metadata(store, adapter, root, &request, &defaults, |store, range| {
-            let manifest = compute(store, &range);
-            write_manifest(root, artifact.as_deref(), &manifest)
-                .map_err(GitBridgeError::Invalid)?;
-            let include = include_in_body
-                .unwrap_or(!manifest.tests.is_empty() || manifest.fallback_to_full_suite);
-            let section = include.then(|| markdown(&manifest));
-            Ok((manifest, section))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut reply = export_pr_reply(store, report)?;
-    reply["affected_tests"] = to_json(manifest)?;
-    Ok(reply)
+    let target = server.git_bridge_strict(store)?.export_target();
+    McpServer::hosted_export_pr(&mut store, adapter, root, &target, params, Some(exporter))
 }
 
 fn take_option<T: DeserializeOwned>(
@@ -304,6 +287,47 @@ fn take_option<T: DeserializeOwned>(
 ) -> Result<Option<T>, String> {
     serde_json::from_value(params.remove(key).unwrap_or(Value::Null))
         .map_err(|error| format!("invalid export_pr {key}: {error}"))
+}
+
+impl McpServer {
+    /// Run a PR export using the server's short store phases and its Git credentials.
+    pub fn hosted_export_pr(
+        host: &mut impl sace_git::pr::PrExportHost,
+        adapter: &dyn LanguageAdapter,
+        root: &Path,
+        target: &sace_git::pr::GitTarget,
+        mut params: serde_json::Map<String, Value>,
+        exporter: Option<&str>,
+    ) -> Result<Value, String> {
+        let artifact = take_option::<PathBuf>(&mut params, "affected_tests_file")?;
+        let include_in_body = take_option::<bool>(&mut params, "include_affected_tests_in_body")?;
+        if let Some(path) = &artifact {
+            validate_artifact_path(path)?;
+        }
+        let request = serde_json::from_value(Value::Object(params))
+            .map_err(|error| format!("invalid export_pr arguments: {error}"))?;
+        let (report, manifest) = sace_git::pr::export_pr_with_host(
+            host,
+            adapter,
+            root,
+            &request,
+            target,
+            exporter,
+            |store, range| {
+                let manifest = compute(store, &range);
+                write_manifest(root, artifact.as_deref(), &manifest)
+                    .map_err(GitBridgeError::Invalid)?;
+                let include = include_in_body
+                    .unwrap_or(!manifest.tests.is_empty() || manifest.fallback_to_full_suite);
+                let section = include.then(|| markdown(&manifest));
+                Ok((manifest, section))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let mut reply = host.with_store(|store| export_pr_reply(store, report))?;
+        reply["affected_tests"] = to_json(manifest)?;
+        Ok(reply)
+    }
 }
 
 #[cfg(test)]

@@ -2081,6 +2081,69 @@ impl RepoHandle {
             ("export_git", _) if call.args.get("tx_id").is_none_or(Value::is_null) => {
                 Some(self.mcp_export_git(session_key, msg, &call))
             }
+            ("export_pr" | "pull_from_git", None) => {
+                let execute = || {
+                    let entry = self.entry();
+                    let committed =
+                        sace_mcp::repo_config::snapshot::load_at_ref(self.store().as_ref(), "main")
+                            .map_err(|error| error.to_string())?
+                            .map_or_else(sace_mcp::repo_config::GitBridge::default, |config| {
+                                config.git
+                            });
+                    let local = self.mcp().local_config()?;
+                    let bridge =
+                        local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git));
+                    let mut host = crate::cli::git::RepoGitHost(self);
+                    let agent = call.claims.map(|claims| claims.agent_id.as_str());
+                    if call.tool == "pull_from_git" {
+                        return sace_mcp::repo_config::run_hosted_pull(
+                            &bridge,
+                            &mut host,
+                            self.adapter().as_ref(),
+                            entry.repo_root.as_deref(),
+                            call.args,
+                            agent.unwrap_or("git-pull"),
+                        );
+                    }
+                    let root = entry
+                        .repo_root
+                        .as_deref()
+                        .ok_or("export_pr requires a configured repo root")?;
+                    let params = call
+                        .args
+                        .as_object()
+                        .cloned()
+                        .ok_or("export_pr arguments must be an object")?;
+                    McpServer::hosted_export_pr(
+                        &mut host,
+                        self.adapter().as_ref(),
+                        root,
+                        &bridge.export_target(),
+                        params,
+                        agent,
+                    )
+                };
+                let response = match execute() {
+                    Ok(result) => ToolResponse {
+                        ok: true,
+                        result,
+                        warnings: sace_engine::WarningDelivery::default(),
+                    },
+                    Err(error) => ToolResponse {
+                        ok: false,
+                        result: json!({ "error": error }),
+                        warnings: sace_engine::WarningDelivery::default(),
+                    },
+                };
+                Some(self.reply_with_session_warnings(
+                    session_key,
+                    &call,
+                    call.args,
+                    response,
+                    &BTreeSet::new(),
+                    None,
+                ))
+            }
             ("preview_tx", Some(tx_id)) => self.mcp_preview_tx(session_key, msg, &call, tx_id),
             (tool, Some(tx_id)) => {
                 if let Err(refusal) = self.lease_check(&call.id, tx_id) {

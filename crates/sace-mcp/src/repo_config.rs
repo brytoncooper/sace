@@ -174,15 +174,20 @@ pub struct GitBridge {
 }
 
 impl GitBridge {
-    /// The `export_pr` target: each set field, else the built-in `origin` / `main` /
-    /// `origin-main`.
+    /// Resolve the Git bridge, deriving the default tracking ref from its remote and branch.
     #[must_use]
     pub fn export_target(&self) -> sace_git::pr::GitTarget {
         let builtin = sace_git::pr::GitTarget::default();
+        let remote = self.remote.clone().unwrap_or(builtin.remote);
+        let branch = self.branch.clone().unwrap_or(builtin.branch);
+        let tracking_ref = self
+            .tracking_ref
+            .clone()
+            .unwrap_or_else(|| format!("{remote}-{branch}"));
         sace_git::pr::GitTarget {
-            remote: self.remote.clone().unwrap_or(builtin.remote),
-            branch: self.branch.clone().unwrap_or(builtin.branch),
-            tracking_ref: self.tracking_ref.clone().unwrap_or(builtin.tracking_ref),
+            remote,
+            branch,
+            tracking_ref,
         }
     }
 
@@ -1510,4 +1515,71 @@ fn parse_repo_config(
         repo: config,
         codegen: generators,
     }
+}
+
+/// Resolve the MCP pull arguments and fetch outside the supplied host's store writer.
+pub fn run_hosted_pull(
+    bridge: &GitBridge,
+    host: &mut impl sace_git::pr::PrExportHost,
+    adapter: &dyn sace_engine::LanguageAdapter,
+    repo_root: Option<&std::path::Path>,
+    params: &serde_json::Value,
+    agent: &str,
+) -> Result<serde_json::Value, String> {
+    let argument = |key: &str| {
+        params
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    let repo = std::path::Path::new(argument("repo").ok_or("repo is required")?);
+    let remote = argument("remote")
+        .or(bridge.remote.as_deref())
+        .unwrap_or("origin");
+    let remote_branch = argument("remote_branch")
+        .or(bridge.branch.as_deref())
+        .unwrap_or("main");
+    let default_tracking = format!("{remote}-{remote_branch}");
+    let tracking_ref = argument("tracking_ref")
+        .or(bridge.tracking_ref.as_deref())
+        .unwrap_or(&default_tracking);
+    let opts = sace_git::PullOptions {
+        remote,
+        remote_branch,
+        tracking_ref,
+        target_ref: argument("target_ref").unwrap_or("main"),
+        from: argument("from"),
+        fetch: params
+            .get("fetch")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        agent,
+        max_cas_retries: params
+            .get("max_cas_retries")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(8),
+    };
+    let backs_run_tests = repo_root
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .is_some_and(|root| std::fs::canonicalize(repo).is_ok_and(|pulled| pulled == root));
+    // #223: a server with a registered repo_root pulls into nothing else, so `repo` never names
+    // another host path.
+    if let Some(root) = repo_root.filter(|_| !backs_run_tests) {
+        return Err(format!(
+            "repo `{}` is not this server's registered repo_root `{}`; \
+             pull_from_git only pulls into that checkout",
+            repo.display(),
+            root.display()
+        ));
+    }
+    let report = sace_git::pr::pull_with_host(
+        host,
+        adapter,
+        repo,
+        &opts,
+        backs_run_tests.then_some("main"),
+    )
+    .map_err(|error| error.to_string())?;
+    serde_json::to_value(report).map_err(|error| error.to_string())
 }
