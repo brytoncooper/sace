@@ -666,8 +666,8 @@ check_git_provenance() {
   local f=git_provenance.qnt
   local A="invNoFalseSelfConflict" H="invFailClosedOnHumanEdit" C="invNoLocalClobber"
   echo "#### Model 22: export -> GitHub squash/rebase merge -> re-import provenance continuity ($f)"
-  tlc $f "real: receipt matches exactly body and contract" git_receipt_content_real invExactContent ok
-  tlc $f "bug: body alone accepts a changed contract" git_receipt_content_bug_ignore_contract invExactContent violation
+  tlc $f "real: merge keeps inherited receipt provenance" merge_receipt_stamp_real "invInheritedReceipt invNewOutputStamped" ok
+  tlc $f "bug: merge restamps inherited receipt provenance" merge_receipt_stamp_bug_restamp_inherited invInheritedReceipt violation
   tlc $f "real: all 3 invariants (exhaustive)"                   git_provenance_real "invAll" ok
   tlc $f "bug: trust unverified receipt -> human edit dropped"  git_provenance_bug_trust_unverified_receipt "$H" violation
   tlc $f "bug: trust unverified receipt -> other 2 intact"      git_provenance_bug_trust_unverified_receipt "$A $C" ok
