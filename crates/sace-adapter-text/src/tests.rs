@@ -734,3 +734,47 @@ fn builtin_command_selects_env_defaults_or_an_explicit_pattern_list() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn import_deduplicates_case_aliases() {
+    let dir = fixture("case-aliases", &[("Notes.txt", b"one physical file")]);
+    let alias = dir.join("notes.txt");
+    if !alias.exists() {
+        fs::hard_link(dir.join("Notes.txt"), &alias).unwrap();
+    }
+    let paths = ["notes.txt".into(), "Notes.txt".into()];
+    let result = TextAdapter::new().import_files(dir.to_str().unwrap(), &paths);
+    let _ = fs::remove_dir_all(dir);
+
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.containers.len(), 1);
+    assert_eq!(container_of(&snapshot, "Notes.txt").path_meta, "Notes.txt");
+}
+
+#[test]
+fn partition_utf8_paths_keeps_valid_neighbors() {
+    let (paths, skipped) = partition_utf8_paths(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");
+    assert_eq!(paths, ["ok.txt", "also_ok.txt"]);
+    assert_eq!(skipped, 1);
+}
+
+#[test]
+fn import_preserves_distinct_case_paths() {
+    let dir = fixture("distinct-case", &[("Notes.txt", b"upper")]);
+    let lower = dir.join("notes.txt");
+    if lower.exists() {
+        let _ = fs::remove_dir_all(dir);
+        return;
+    }
+    fs::write(lower, b"lower").unwrap();
+    let result = TextAdapter::new().import_repo(dir.to_str().unwrap());
+    let _ = fs::remove_dir_all(dir);
+
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.containers.len(), 2);
+    for (path, expected) in [("Notes.txt", "upper"), ("notes.txt", "lower")] {
+        let container = container_of(&snapshot, path);
+        assert_eq!(snapshot.symbols[&container.members[0]].body, expected);
+    }
+}

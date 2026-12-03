@@ -270,3 +270,55 @@ fn symbol_map_gives_exact_1_based_source_lines() {
         assert_eq!(got, want, "{rel}");
     }
 }
+
+#[test]
+fn standalone_import_files_honours_git_excludes_like_import_repo() {
+    let root = std::env::temp_dir().join(format!("sace-md-ignore-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["docs", "sub", "tmp", "node_modules/pkg"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status();
+    assert!(git.unwrap().success());
+    let files = [
+        "README.md",
+        "docs/README.md",
+        "docs/notes.md",
+        "sub/hidden.md",
+        "sub/shown.md",
+        "excluded.md",
+        "tmp/t.md",
+        "node_modules/pkg/r.md",
+    ];
+    for file in files {
+        std::fs::write(root.join(file), "# x\n").unwrap();
+    }
+    std::fs::write(
+        root.join(".gitignore"),
+        "docs/*.md\n!docs/README.md\ntmp/\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("sub/.gitignore"), "hidden.md\n").unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "excluded.md\n").unwrap();
+    let repo = root.to_str().unwrap();
+    let paths = |snap: &Snapshot| -> BTreeSet<String> {
+        snap.containers
+            .values()
+            .map(|container| container.path_meta.clone())
+            .collect()
+    };
+    let expected: BTreeSet<String> = ["README.md", "docs/README.md", "sub/shown.md"]
+        .map(String::from)
+        .into();
+    let requested: Vec<String> = files.map(String::from).into();
+    let adapter = MarkdownAdapter::new();
+    assert_eq!(paths(&adapter.import_repo(repo).unwrap()), expected);
+    assert_eq!(
+        paths(&adapter.import_files(repo, &requested).unwrap()),
+        expected
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -906,3 +906,54 @@ fn container_ids_do_not_depend_on_import_batch() {
         );
     }
 }
+
+#[test]
+fn standalone_import_files_honours_git_excludes_like_import_repo() {
+    let root = std::env::temp_dir().join(format!("sace-css-ignore-parity-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["styles", "sub", "tmp", "node_modules/pkg"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status();
+    assert!(git.unwrap().success());
+    let files = [
+        "main.css",
+        "styles/keep.scss",
+        "styles/drop.scss",
+        "sub/hidden.less",
+        "sub/shown.less",
+        "excluded.css",
+        "tmp/t.css",
+        "node_modules/pkg/r.css",
+    ];
+    for file in files {
+        std::fs::write(root.join(file), ".a { color: red; }\n").unwrap();
+    }
+    std::fs::write(
+        root.join(".gitignore"),
+        "styles/*.scss\n!styles/keep.scss\ntmp/\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("sub/.gitignore"), "hidden.less\n").unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "excluded.css\n").unwrap();
+    let repo = root.to_str().unwrap();
+    let paths = |snap: &Snapshot| -> BTreeSet<String> {
+        snap.containers
+            .values()
+            .map(|container| container.path_meta.clone())
+            .collect()
+    };
+    let expected: BTreeSet<String> = ["main.css", "styles/keep.scss", "sub/shown.less"]
+        .map(String::from)
+        .into();
+    let requested: Vec<String> = files.map(String::from).into();
+    assert_eq!(paths(&CssAdapter.import_repo(repo).unwrap()), expected);
+    assert_eq!(
+        paths(&CssAdapter.import_files(repo, &requested).unwrap()),
+        expected
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

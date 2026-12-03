@@ -397,6 +397,7 @@ impl TextAdapter {
             .collect();
         sorted.sort();
         sorted.dedup();
+        let mut seen = BTreeMap::new();
         for rel in sorted {
             let file = root.join(&rel);
             let Ok(meta) = std::fs::symlink_metadata(&file) else {
@@ -413,6 +414,9 @@ impl TextAdapter {
                             .is_ok_and(|meta| meta.is_dir())
                     })
             {
+                continue;
+            }
+            if is_case_alias(root, &rel, &mut seen) {
                 continue;
             }
             let bytes = std::fs::read(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
@@ -580,13 +584,13 @@ fn git_visible_paths(root: &Path) -> Option<Vec<String>> {
         return None;
     }
 
-    let mut paths: Vec<String> = output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
-        .filter(|path| !path.is_empty() && !path.contains('\\'))
-        .map(str::to_owned)
-        .collect();
+    let (mut paths, skipped) = partition_utf8_paths(&output.stdout);
+    if skipped > 0 {
+        eprintln!(
+            "sace-adapter-text: warning: skipped {skipped} non-UTF-8 paths from git ls-files"
+        );
+    }
+    paths.retain(|path| !path.contains('\\'));
     paths.sort();
     paths.dedup();
     Some(paths)
@@ -737,3 +741,55 @@ impl LanguageAdapter for TextAdapter {
 
 #[cfg(test)]
 mod tests;
+
+fn partition_utf8_paths(raw: &[u8]) -> (Vec<String>, usize) {
+    let mut paths = Vec::new();
+    let mut skipped = 0;
+    for bytes in raw
+        .split(|byte| *byte == 0)
+        .filter(|bytes| !bytes.is_empty())
+    {
+        match std::str::from_utf8(bytes) {
+            Ok(path) => paths.push(path.to_owned()),
+            Err(_) => skipped += 1,
+        }
+    }
+    (paths, skipped)
+}
+
+fn same_physical_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let (Ok(left), Ok(right)) = (
+            std::fs::symlink_metadata(left),
+            std::fs::symlink_metadata(right),
+        ) else {
+            return false;
+        };
+        (left.dev(), left.ino()) == (right.dev(), right.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) else {
+            return false;
+        };
+        left == right
+    }
+}
+
+fn is_case_alias(root: &Path, relative: &str, seen: &mut BTreeMap<String, Vec<String>>) -> bool {
+    let spellings = seen.entry(relative.to_ascii_lowercase()).or_default();
+    if let Some(first) = spellings
+        .iter()
+        .find(|first| same_physical_file(&root.join(first), &root.join(relative)))
+    {
+        eprintln!(
+            "sace-adapter-text: warning: skipping case alias {relative:?}; it resolves to the same file as {first:?}"
+        );
+        return true;
+    }
+    spellings.push(relative.to_owned());
+    false
+}

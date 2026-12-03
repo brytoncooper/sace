@@ -215,6 +215,72 @@ pub fn discover(root: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The `paths` Git's exclude rules hide (nested `.gitignore` files with `!` negations,
+/// `.git/info/exclude`, `core.excludesFile`) exactly as `git ls-files --exclude-standard` omits
+/// them from [`discover`]; tracked files are never ignored. `None` outside a Git work tree.
+pub(crate) fn git_ignored(
+    root: &Path,
+    paths: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
+    if paths.is_empty() {
+        return Some(std::collections::BTreeSet::new());
+    }
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| path.bytes().chain([0]))
+        .collect();
+    // Feed stdin from another thread so a large answer cannot fill the pipe and deadlock.
+    let writer = child
+        .stdin
+        .take()
+        .map(|mut stdin| std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input)));
+    let output = child.wait_with_output().ok()?;
+    writer?.join().ok()?.ok()?;
+    // 0: some paths are ignored, 1: none are; anything else is not a usable work tree.
+    matches!(output.status.code(), Some(0 | 1)).then(|| {
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|path| std::str::from_utf8(path).ok())
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+}
+
+/// Drops the `paths` [`discover`] would never list: those Git's exclude rules hide or, outside a
+/// Git work tree, those the root `.gitignore` matches (the file or one of its directories).
+pub(crate) fn retain_unignored(root: &Path, paths: &mut Vec<String>) {
+    if let Some(ignored) = git_ignored(root, paths) {
+        paths.retain(|path| !ignored.contains(path));
+        return;
+    }
+    let ignore = GitIgnore::load(root);
+    paths.retain(|path| {
+        let mut prefix = String::new();
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if ignore.ignored(&prefix, parts.peek().is_some()) {
+                return false;
+            }
+        }
+        true
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -38,6 +38,56 @@ mod parity {
         })
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn import_deduplicates_case_aliases() {
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("sace-ts-case-aliases-{}", std::process::id())),
+        );
+        fs::create_dir(&fixture.0).unwrap();
+        let upper = fixture.0.join("App.ts");
+        let lower = fixture.0.join("app.ts");
+        fs::write(&upper, "export const value = 1;\n").unwrap();
+        if !lower.exists() {
+            fs::hard_link(&upper, &lower).unwrap();
+        }
+
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        let paths = ["app.ts".into(), "App.ts".into()];
+        let snapshot = adapter
+            .import_files(fixture.0.to_str().unwrap(), &paths)
+            .unwrap();
+        let imported: Vec<_> = snapshot
+            .containers
+            .values()
+            .map(|container| container.path_meta.as_str())
+            .collect();
+        assert_eq!(imported, ["App.ts"]);
+    }
+
+    #[test]
+    fn import_preserves_distinct_case_paths() {
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("sace-ts-distinct-case-{}", std::process::id())),
+        );
+        fs::create_dir(&fixture.0).unwrap();
+        fs::write(fixture.0.join("App.ts"), "export const upper = 1;\n").unwrap();
+        let lower = fixture.0.join("app.ts");
+        if lower.exists() {
+            return;
+        }
+        fs::write(lower, "export const lower = 2;\n").unwrap();
+
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        let snapshot = adapter.import_repo(fixture.0.to_str().unwrap()).unwrap();
+        let paths: BTreeSet<_> = snapshot
+            .containers
+            .values()
+            .map(|container| container.path_meta.as_str())
+            .collect();
+        assert_eq!(paths, BTreeSet::from(["App.ts", "app.ts"]));
+    }
+
     #[test]
     fn native_diagnostics_match_compiler_and_ignore_unchecked_siblings() {
         let Some(compiler) = available_checker() else {

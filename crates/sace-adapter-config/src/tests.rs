@@ -682,3 +682,65 @@ fn env_definitions_provide_boundary_keys() {
         let _ = env_provides(Format::Yaml, "x", hostile);
     }
 }
+
+#[test]
+fn standalone_import_files_honours_git_excludes_like_import_repo() {
+    let root =
+        std::env::temp_dir().join(format!("sace-config-ignore-parity-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for dir in ["conf", "sub", "tmp", "node_modules/pkg"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status();
+    assert!(git.unwrap().success());
+    let files = [
+        "app.json",
+        "conf/keep.yaml",
+        "conf/drop.yaml",
+        "sub/hidden.toml",
+        "sub/shown.toml",
+        "excluded.json",
+        "tmp/t.json",
+        "node_modules/pkg/package.json",
+    ];
+    for file in files {
+        fs::write(root.join(file), "{}\n").unwrap();
+    }
+    fs::write(
+        root.join(".gitignore"),
+        "conf/*.yaml\n!conf/keep.yaml\ntmp/\n",
+    )
+    .unwrap();
+    fs::write(root.join("sub/.gitignore"), "hidden.toml\n").unwrap();
+    fs::write(root.join(".git/info/exclude"), "excluded.json\n").unwrap();
+    let repo = root.to_str().unwrap();
+    let paths = |snap: &Snapshot| -> BTreeSet<String> {
+        snap.containers
+            .values()
+            .map(|container| container.path_meta.clone())
+            .collect()
+    };
+    let expected: BTreeSet<String> = [
+        ".gitignore",
+        "app.json",
+        "conf/keep.yaml",
+        "sub/.gitignore",
+        "sub/shown.toml",
+    ]
+    .map(String::from)
+    .into();
+    let requested: Vec<String> = files
+        .into_iter()
+        .chain([".gitignore", "sub/.gitignore"])
+        .map(String::from)
+        .collect();
+    assert_eq!(paths(&ConfigAdapter.import_repo(repo).unwrap()), expected);
+    assert_eq!(
+        paths(&ConfigAdapter.import_files(repo, &requested).unwrap()),
+        expected
+    );
+    let _ = fs::remove_dir_all(&root);
+}

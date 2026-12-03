@@ -6,7 +6,7 @@ use sace_model::{DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 
 fn fixture(files: &[(&str, &str)]) -> Snapshot {
     let mut snapshot = extract::import_texts(files.iter().copied());
-    resolve::link(None, &mut snapshot);
+    resolve::link(None, &mut snapshot, &std::collections::BTreeSet::new());
     snapshot
 }
 
@@ -574,4 +574,87 @@ fn empty_git_file_list_does_not_fall_back_to_a_walk() {
         .import_files(root, &["private.py".into()])
         .expect("partial Git import");
     assert!(partial.containers.is_empty());
+}
+
+#[test]
+fn pyproject_source_roots_resolve_custom_package_layouts() {
+    let directory = tempfile::tempdir().expect("temporary repository");
+    let root = directory.path();
+    for (path, text) in [
+        (
+            "pyproject.toml",
+            "[tool.setuptools.package-dir]\n\"\" = \"custom_src\"\nlegacy = \"lib/legacy_impl\"\n\n[tool.pytest.ini_options]\npythonpath = [\"testing\"]\n",
+        ),
+        ("custom_src/app/core.py", "def run(): return 1\n"),
+        ("lib/legacy_impl/api.py", "def old(): return 2\n"),
+        ("testing/support/helpers.py", "def helper(): return 3\n"),
+        (
+            "services/worker/pyproject.toml",
+            "[tool.poetry]\npackages = [{ include = \"jobs\", from = \"code\" }]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"pkgs/tasks\"]\n\n[tool.setuptools.packages.find]\nwhere = [\"found\"]\n",
+        ),
+        (
+            "services/worker/code/jobs/queue.py",
+            "def enqueue(): return 4\n",
+        ),
+        (
+            "services/worker/pkgs/tasks/beat.py",
+            "def tick(): return 5\n",
+        ),
+        (
+            "services/worker/found/extra/mod.py",
+            "def more(): return 6\n",
+        ),
+        (
+            "main.py",
+            "from app.core import run\nfrom legacy.api import old\nfrom support.helpers import helper\nfrom jobs.queue import enqueue\nfrom tasks.beat import tick\nfrom extra.mod import more\n\ndef call():\n    return run() + old() + helper() + enqueue() + tick() + more()\n",
+        ),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, text).expect("fixture file");
+    }
+    let targets = [
+        ("custom_src/app/core.py", "run"),
+        ("lib/legacy_impl/api.py", "old"),
+        ("testing/support/helpers.py", "helper"),
+        ("services/worker/code/jobs/queue.py", "enqueue"),
+        ("services/worker/pkgs/tasks/beat.py", "tick"),
+        ("services/worker/found/extra/mod.py", "more"),
+    ];
+    let root = root.to_str().expect("UTF-8 path");
+    let adapter = PyAdapter::new();
+    let full = adapter.import_repo(root).expect("full import");
+    let call = symbol(&full, "main.py", "call");
+    for (path, name) in targets {
+        let target = symbol(&full, path, name);
+        assert!(
+            call.refs.iter().any(|edge| edge.to == target.symbol_id),
+            "{path}::{name} is unresolved: {:?}",
+            call.refs
+        );
+    }
+
+    // A router snapshot carries `pyproject.toml` files as config containers instead.
+    let config = sace_adapter_config::ConfigAdapter
+        .import_files(
+            root,
+            &[
+                "pyproject.toml".into(),
+                "services/worker/pyproject.toml".into(),
+            ],
+        )
+        .expect("config import");
+    let mut view = full.clone();
+    view.containers.extend(config.containers);
+    view.symbols.extend(config.symbols);
+    let (refs, _) = adapter
+        .analyze_symbol(&view, symbol(&view, "main.py", "call"))
+        .expect("analysis");
+    for (path, name) in targets {
+        let target = symbol(&view, path, name);
+        assert!(
+            refs.iter().any(|edge| edge.to == target.symbol_id),
+            "{path}::{name} is unresolved through config containers: {refs:?}"
+        );
+    }
 }
