@@ -464,9 +464,10 @@ fn export_changed_containers(
                 let target_proj = target_idx
                     .project(adapter, &cid)
                     .map_err(GitBridgeError::Adapter)?;
-                // The adapter already reproduces every base byte. Use its target
-                // projection directly so the generic splicer cannot add separators.
-                if base_proj.files.get(&path) == Some(&base_text)
+                // Markdown section bodies own their separators. When the projection
+                // covers the exact base, let the adapter preserve those boundaries.
+                if target_ctr.language == "markdown"
+                    && base_proj.files.get(&path) == Some(&base_text)
                     && target_proj.files.len() == 1
                     && let Some(text) = target_proj.files.get(&path)
                 {
