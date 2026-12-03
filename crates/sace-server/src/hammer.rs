@@ -3789,7 +3789,22 @@ mod tests {
     /// poison, conflicts and the read-back all hold for a second language.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hammer_typescript_agents_pass_with_zero_lost_writes() {
+        let has_checker = ["tsgo", "tsc"]
+            .into_iter()
+            .any(|bin| sace_host::resolve_program(bin, None).is_some());
+        let shared_node_modules =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/node_modules");
+        if !has_checker && !shared_node_modules.is_dir() {
+            eprintln!(
+                "skipping hammer_typescript_agents_pass_with_zero_lost_writes: neither tsgo/tsc on PATH nor {}",
+                shared_node_modules.display()
+            );
+            return;
+        }
         let dir = scratch_dir();
+        if !has_checker && shared_node_modules.is_dir() {
+            sace_host::link_any(&shared_node_modules, &dir.join("node_modules")).unwrap();
+        }
         let root = dir.join("src").join("hammer");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
