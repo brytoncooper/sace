@@ -374,6 +374,23 @@ impl RepoConfig {
         name: &str,
         local: Option<&LocalConfig>,
     ) -> Result<ResolvedSuite, String> {
+        self.resolve_suite_inner(name, local, true)
+    }
+
+    pub(crate) fn resolve_suite_for_report(
+        &self,
+        name: &str,
+        local: Option<&LocalConfig>,
+    ) -> Result<ResolvedSuite, String> {
+        self.resolve_suite_inner(name, local, false)
+    }
+
+    fn resolve_suite_inner(
+        &self,
+        name: &str,
+        local: Option<&LocalConfig>,
+        require_local: bool,
+    ) -> Result<ResolvedSuite, String> {
         let committed = self.tests.get(name);
         let overrides = local.and_then(|l| l.tests.get(name));
         if committed.is_none() && overrides.is_none() {
@@ -417,7 +434,7 @@ impl RepoConfig {
             .filter(|var| !env.contains_key(*var))
             .map(String::as_str)
             .collect();
-        if !missing.is_empty() {
+        if require_local && !missing.is_empty() {
             return Err(format!(
                 "test suite `{name}` requires local value(s) {} this machine does not provide: \
                  set them under `[env]` in the repo's local.toml ({{data_dir}}/<repo>.local.toml)",
@@ -495,7 +512,7 @@ impl LocalConfig {
                     .table("env", &mut issues)
                     .map(|t| string_map(&format!("{key}.env"), t, false, &mut issues))
                     .unwrap_or_default();
-                let runner = f.string("runner", &mut issues);
+                let runner = suite_runner(&mut f, &mut issues);
                 let narrow = narrow_template(&mut f, &mut issues);
                 f.finish(
                     &["command", "cwd", "match", "env", "runner", "narrow"],
@@ -741,7 +758,7 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
             ));
         }
     }
-    let runner = f.string("runner", issues);
+    let runner = suite_runner(&mut f, issues);
     let narrow = narrow_template(&mut f, issues);
     f.finish(
         &[
@@ -771,6 +788,17 @@ fn test_suite(mut f: Fields, issues: &mut Vec<ConfigIssue>) -> TestSuite {
 pub struct NarrowTemplate {
     pub files: String,
     pub names: Vec<String>,
+}
+
+fn suite_runner(f: &mut Fields, issues: &mut Vec<ConfigIssue>) -> Option<String> {
+    let runner = f.string("runner", issues)?;
+    if !crate::runner_port::known_runner(&runner) {
+        issues.push(ConfigIssue::new(
+            format!("{}.runner", f.prefix),
+            format!("unknown test runner `{runner}`"),
+        ));
+    }
+    Some(runner)
 }
 
 fn narrow_template(f: &mut Fields, issues: &mut Vec<ConfigIssue>) -> Option<NarrowTemplate> {

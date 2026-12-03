@@ -3,6 +3,13 @@
 pub(crate) use evaluation::{check_path, check_tx, is_active};
 pub use evaluation::{normalize_policy_path, policy_glob_matches};
 
+/// Test recognition supplied by the application that owns runner conventions.
+pub type TestClassifier = fn(&sace_model::SymbolVersion, &str) -> bool;
+
+pub(crate) fn no_test_classification(_: &sace_model::SymbolVersion, _: &str) -> bool {
+    false
+}
+
 mod evaluation {
     use sace_model::{CallerPolicyScope, PolicyViolation, RepoPolicy, SymbolVersion};
 
@@ -84,6 +91,7 @@ mod evaluation {
 
     /// A before/after view of one path or symbol touched by a transaction.
     pub(crate) struct PolicyEdit<'a> {
+        pub(crate) classify: super::TestClassifier,
         pub(crate) path: &'a str,
         pub(crate) before: Option<&'a SymbolVersion>,
         pub(crate) after: Option<&'a SymbolVersion>,
@@ -224,37 +232,9 @@ mod evaluation {
         Ok(())
     }
 
-    fn is_test(symbol: &SymbolVersion, path: &str) -> bool {
-        matches!(symbol.kind.to_ascii_lowercase().as_str(), "test" | "run")
-            || symbol
-                .display_name
-                .rsplit(['.', ':', '/'])
-                .next()
-                .is_some_and(|name| {
-                    ["test", "Test", "Benchmark", "Fuzz", "Example"]
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix))
-                })
-            || [
-                "#[test]",
-                "::test]",
-                "::test(",
-                "#[Test]",
-                "Attributes\\Test",
-                "@test",
-                "@Test",
-            ]
-            .iter()
-            .any(|marker| symbol.body.contains(marker))
-            || ["test", "it", "describe", "suite"].iter().any(|name| {
-                let text = symbol
-                    .body
-                    .trim_start()
-                    .trim_start_matches("await ")
-                    .trim_start_matches("void ");
-                text.strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('.') || rest.trim_start().starts_with('('))
-            })
+    fn is_test(symbol: &SymbolVersion, path: &str, classify: super::TestClassifier) -> bool {
+        symbol.kind.eq_ignore_ascii_case("test")
+            || classify(symbol, path)
             || path
                 .split('/')
                 .any(|part| matches!(part, "test" | "tests" | "__tests__"))
@@ -359,8 +339,11 @@ mod evaluation {
             return Ok(());
         };
         if policy.deny_test_weakening
-            && before
-                .is_some_and(|old| test_container || is_test(old, path) || is_test(after, path))
+            && before.is_some_and(|old| {
+                test_container
+                    || is_test(old, path, edit.classify)
+                    || is_test(after, path, edit.classify)
+            })
             && before.is_some_and(|old| weakens_test(&old.body, &after.body))
         {
             return Err(violation(
@@ -384,6 +367,7 @@ mod evaluation {
             return Ok(());
         }
         let edit = PolicyEdit {
+            classify: crate::policy::no_test_classification,
             path,
             before: None,
             after: None,
@@ -414,6 +398,7 @@ mod evaluation {
         derived: &std::collections::BTreeMap<sace_model::SymbolId, SymbolVersion>,
         policy: &RepoPolicy,
         caller: &CallerPolicyScope,
+        classify: super::TestClassifier,
     ) -> Result<(), crate::CommitError> {
         use crate::CommitError;
         use std::collections::{BTreeMap, BTreeSet};
@@ -468,6 +453,7 @@ mod evaluation {
                 && old.path_meta != next.path_meta
             {
                 let source = PolicyEdit {
+                    classify,
                     path: &old.path_meta,
                     before,
                     after: Some(after),
@@ -494,6 +480,7 @@ mod evaluation {
                 .map_err(denied)?;
             }
             let edit = PolicyEdit {
+                classify,
                 path: &next.path_meta,
                 before,
                 after: Some(after),
@@ -516,6 +503,7 @@ mod evaluation {
                 before.filter(|old| after.is_none_or(|next| old.path_meta != next.path_meta))
             {
                 let edit = PolicyEdit {
+                    classify,
                     path: &old.path_meta,
                     before: None,
                     after: None,
@@ -544,6 +532,7 @@ mod evaluation {
                 Vec::new()
             };
             let edit = PolicyEdit {
+                classify,
                 path: &after.path_meta,
                 before: None,
                 after: None,
@@ -703,11 +692,13 @@ mod evaluation {
             let caller = CallerPolicyScope::unrestricted_admin();
             for edit in [
                 PolicyEdit {
+                    classify: crate::policy::no_test_classification,
                     imports: &imports,
                     ..test_edit("core/x", None, None)
                 },
                 test_edit("core/x", None, Some(&test)),
                 PolicyEdit {
+                    classify: crate::policy::no_test_classification,
                     dependency_paths: &targets,
                     ..test_edit("core/x", None, None)
                 },
@@ -788,6 +779,7 @@ mod evaluation {
             after: Option<&'a SymbolVersion>,
         ) -> PolicyEdit<'a> {
             PolicyEdit {
+                classify: crate::policy::no_test_classification,
                 path,
                 before,
                 after,

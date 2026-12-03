@@ -218,7 +218,8 @@ impl McpServer {
             commit_engine: CommitEngine::with_limits(max_retries, max_staged_per_tx)
                 // Pin keys must be unique across sace-mcp processes sharing one SQLite DB.
                 .with_pin_namespace(std::process::id().to_string())
-                .with_unresolved_ratchet(graph_audit::ratchet_from_env()),
+                .with_unresolved_ratchet(graph_audit::ratchet_from_env())
+                .with_test_classifier(runner_impact::is_test),
             sessions: BTreeMap::new(),
             max_warnings,
             max_sessions: max_sessions.max(1),

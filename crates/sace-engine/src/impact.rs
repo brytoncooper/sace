@@ -357,6 +357,9 @@ fn plan(
                     .entry(pkg.to_string())
                     .or_insert_with(|| sv.display_name.clone());
             }
+            if test.as_ref().is_none_or(Vec::is_empty) {
+                names.insert(sv.display_name.clone());
+            }
             if let Some(test_names) = test {
                 tests.insert(
                     id.clone(),
@@ -371,8 +374,6 @@ fn plan(
                         depth,
                     },
                 );
-            } else {
-                names.insert(sv.display_name.clone());
             }
             for n in walk.neighbours(sv, bases.get(id))? {
                 if !depth_of.contains_key(&n) {

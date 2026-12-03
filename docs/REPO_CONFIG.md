@@ -77,7 +77,7 @@ Unknown keys are refused with the list of valid ones.
 | `[repo] exclude` | The router imports no path these globs match, for every adapter it routes. Containers a sidecar imported there are dropped with their symbols and the edges into them, and no container can be created there. |
 | `[[adapters]] root` / `project` | Passed to that adapter's sidecar as absolute `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`. The TypeScript adapter then reads `compilerOptions` and `paths` from that project (default: the root's `tsconfig.base.json`, then `tsconfig.json`) instead of the nearest tsconfig it finds by walking up, and its type-check overlay stops being rebuilt per directory. Both must name something in the graph, so a commit that removes them is refused. |
 | `[[adapters]] include` / `exclude` | Scope that adapter's imports. For `lang = "text"`, `include` adds patterns to the registered `text=builtin` adapter. |
-| `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. `find_impacted_tests` adds `suites` (impacted test files grouped by `match`, with each suite's command) and `unmatched_tests`. |
+| `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. `find_impacted_tests` adds `suites` (impacted test files grouped by suite, with each suite's command) and `unmatched_tests`. |
 | `[codegen.<name>]` | `run_codegen(tx_id, name)` runs the generator listed in the transaction's committed base and stages captured outputs in the open transaction. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |
 | `[bridges.git]` | Defaults for REST `git/pull` and `git/status` (and the CLI that calls them) and the MCP `pull_from_git` tool, for the fields a request omits. `export_pr` (MCP, REST `git/pr` and `sace pr`) always uses them: it fetches `branch` from `remote`, cuts and targets its PRs at that branch, and refreshes `tracking_ref`. |
@@ -151,7 +151,7 @@ patterns = [".unwrap()", "todo!()"]
 
 `run_tests(suite: "frontend", tx_id: ?, impacted_only: true)` uses the suite's working
 directory and repo-relative `match` globs. For custom discovery, set `match` to cover
-every file the suite can run. The command receives paths relative to its working directory.
+every file the suite can run. Explicit globs scope file-based narrowing and turn off the discovery guards. Name- and module-based runners retain convention-owned tests outside these globs. The command receives paths relative to its working directory.
 SACE recognizes Cargo, pytest, Node, PHPUnit, Go, SwiftPM, Xcode, Gradle, Quint, Vitest,
 Nx, Bun, Jest, Deno and Playwright. When a suite has runner configuration with opaque
 discovery rules, use complete `match` globs to enable narrowing.
@@ -176,7 +176,6 @@ The wrapper must accept those file arguments and preserve the suite's own select
 [tests.custom]
 command = ["./tools/custom-test"]
 match = ["qa/**/*.test"]
-runner = "custom-test"
 narrow = { files = "{files}", names = ["-t", "{names_regex}"] }
 ```
 
