@@ -452,6 +452,9 @@ impl McpServer {
             .ok()?;
         let mut matches = imported.symbols.values().filter(|candidate| {
             candidate.language == symbol.language
+                // Importers can suffix duplicate names to represent existing source.
+                // A create must keep the parsed name so the scope guard can reject it.
+                && candidate.display_name == symbol.display_name
                 && candidate.body == symbol.body
                 && (candidate.symbol_id == id
                     || !overlay.symbols.contains_key(&candidate.symbol_id))

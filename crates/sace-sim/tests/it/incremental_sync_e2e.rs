@@ -506,7 +506,7 @@ fn merge_into_ref_lands_an_o_k_n_parent_delta_identical_to_the_full_snapshot_pat
         sqlite.cas_ref(&r, None, head).unwrap();
     }
 
-    let before = head_of(&sqlite, "main");
+    let (before, target_head) = sqlite.head_snapshot("main").unwrap();
     let branches = vec![
         sqlite.get_ref("feat-a").unwrap(),
         sqlite.get_ref("feat-b").unwrap(),
@@ -532,12 +532,19 @@ fn merge_into_ref_lands_an_o_k_n_parent_delta_identical_to_the_full_snapshot_pat
     assert!(!legacy_head.symbols["f000::s0"].alive);
     assert!(legacy_head.symbols["f003::s2"].body.ends_with("// a"));
     assert!(legacy_head.symbols["f020::s7"].body.ends_with("// main"));
-    let touched = BTreeSet::from([
-        "f000".to_string(),
-        "f003".into(),
-        "f005".into(),
-        "f020".into(),
-    ]);
+    // The edit already on the target parent is inherited with its provenance.
+    assert_eq!(
+        legacy_head.symbols["f020::s7"],
+        target_head.symbols["f020::s7"]
+    );
+    assert!(!merged.written_symbols.contains("f020::s7"));
+    let touched = BTreeSet::from(["f000".to_string(), "f003".into(), "f005".into()]);
+    assert_eq!(
+        sqlite
+            .changed_containers_between(&before.snapshot_id, &merged.snapshot_id)
+            .unwrap(),
+        Some(touched.clone()),
+    );
     let branch_refs: Vec<(String, Commit, Snapshot)> = ["feat-a", "feat-b"]
         .into_iter()
         .map(|b| {
