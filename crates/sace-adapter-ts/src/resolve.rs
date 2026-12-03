@@ -30,6 +30,31 @@ struct Index<'a> {
     root: PathBuf,
 }
 
+#[cfg(windows)]
+fn resolver_root(root: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::{Component, Prefix};
+
+    // Oxc returns regular Windows paths even if the import root was canonicalized to
+    // a verbatim path. Use the same spelling for the graph's file keys.
+    let mut components = root.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return root;
+    };
+    let prefix = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut path = OsString::from(r"\\");
+            path.push(server);
+            path.push(r"\");
+            path.push(share);
+            path
+        }
+        _ => return root,
+    };
+    PathBuf::from(prefix).join(components.as_path())
+}
+
 impl<'a> Index<'a> {
     fn new(
         snapshot: &'a Snapshot,
@@ -38,6 +63,8 @@ impl<'a> Index<'a> {
     ) -> Result<Self, String> {
         let root = std::path::absolute(repo_root.unwrap_or_else(|| Path::new(".")))
             .map_err(|error| format!("Cannot resolve TypeScript workspace root: {error}"))?;
+        #[cfg(windows)]
+        let root = resolver_root(root);
         let mut paths = BTreeMap::new();
         let mut known_files = BTreeSet::new();
         let mut configs = BTreeMap::new();
