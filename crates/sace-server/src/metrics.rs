@@ -481,6 +481,7 @@ pub fn rate_limit_response(retry_after_secs: u64) -> Response {
 pub const PROCESS_SAMPLE_MIN_INTERVAL_MS: u64 = 1_000;
 
 /// Linux reports `/proc/<pid>/stat` CPU times in `USER_HZ` ticks, fixed at 100 by the ABI.
+#[cfg(any(not(windows), test))]
 const PROC_STAT_TICKS_PER_SEC: u64 = 100;
 
 /// One reading of the server process tree's resident memory and cumulative CPU time.
@@ -646,6 +647,7 @@ fn adapter_dir(arg: &str) -> Option<&str> {
 
 /// Group label of a live Linux process from `/proc/<pid>/cmdline`, falling back to the
 /// `comm` field of its already-read `stat` line (kernel threads, zombies, hidden argv).
+#[cfg(not(windows))]
 fn proc_process_label(pid: u32, stat: &str) -> String {
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let cmdline = String::from_utf8_lossy(&cmdline);
@@ -666,11 +668,33 @@ fn proc_process_label(pid: u32, stat: &str) -> String {
     process_group_label(&args)
 }
 
-/// Sample server and descendant CPU and RSS without unsafe FFI.
+/// Sample server and descendant RSS, plus CPU time where available, without unsafe FFI.
 pub fn sample_process() -> Option<ProcessSample> {
-    sample_from_procfs().or_else(sample_from_ps)
+    #[cfg(windows)]
+    {
+        let (stdout, sampler_pid) = query_processes(&[])?;
+        aggregate_process_rows(
+            parse_windows_process_rows(&stdout),
+            std::process::id(),
+            sampler_pid,
+            windows_process_label,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        sample_from_procfs().or_else(|| {
+            let (stdout, sampler_pid) = query_processes()?;
+            aggregate_process_rows(
+                stdout.lines().filter_map(parse_ps_line),
+                std::process::id(),
+                sampler_pid,
+                |command| process_group_label(&command.split_whitespace().collect::<Vec<_>>()),
+            )
+        })
+    }
 }
 
+#[cfg(not(windows))]
 fn sample_from_procfs() -> Option<ProcessSample> {
     let root = std::process::id();
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -713,52 +737,98 @@ fn sample_from_procfs() -> Option<ProcessSample> {
     Some(tree.finish())
 }
 
-fn sample_from_ps() -> Option<ProcessSample> {
-    let mut command = std::process::Command::new("ps");
-    command.arg("-A");
-    if cfg!(target_os = "linux") {
-        command.arg("--cumulative");
-    } else if !cfg!(target_os = "macos") {
-        command.arg("-S");
+/// Read the native process listing and return the sampler PID for exclusion.
+fn query_processes(#[cfg(windows)] pids: &[u32]) -> Option<(String, u32)> {
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let filter = pids
+            .iter()
+            .map(|pid| format!("ProcessId = {pid}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let filter = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" -Filter '{filter}'")
+        };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Get-CimInstance -ClassName Win32_Process{filter} | \
+             Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | \
+             ConvertTo-Json -Compress"
+        );
+        let mut command = Command::new("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = sace_host::spawn_in_group(&mut command).ok()?;
+        let sampler_pid = child.id();
+        let stdout = child.stdout.take()?;
+        // Drain the pipe concurrently so a large process listing cannot block PowerShell.
+        let reader = std::thread::Builder::new().spawn(move || std::io::read_to_string(stdout));
+        let exit = sace_host::wait_bounded(&mut child, Duration::from_secs(3)).ok()?;
+        if !exit.success() {
+            return None;
+        }
+        let output = reader.ok()?.join().ok()?.ok()?;
+        Some((output, sampler_pid))
     }
-    // macOS ps can report live descendants, but its CPU column omits reaped children.
-    // `-ww` keeps the trailing command column untruncated for the group labels.
-    let child = command
-        .args(["-ww", "-o", "pid=,ppid=,rss=,cputime=,command="])
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let sampler_pid = child.id();
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new("ps");
+        command.arg("-A");
+        if cfg!(target_os = "linux") {
+            command.arg("--cumulative");
+        } else if !cfg!(target_os = "macos") {
+            command.arg("-S");
+        }
+        // macOS ps can report live descendants, but its CPU column omits reaped children.
+        // `-ww` keeps the trailing command column untruncated for the group labels.
+        let child = command
+            .args(["-ww", "-o", "pid=,ppid=,rss=,cputime=,command="])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let sampler_pid = child.id();
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            sampler_pid,
+        ))
     }
-    aggregate_ps_output(
-        &String::from_utf8_lossy(&output.stdout),
-        std::process::id(),
-        sampler_pid,
-    )
 }
 
-/// One `ps -o pid=,ppid=,rss=,cputime=,command=` row.
+/// One process from a host process listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PsRow<'a> {
+struct ProcessRow<T> {
     pid: u32,
     parent: u32,
     rss_bytes: u64,
     cpu_micros: u64,
-    command: &'a str,
+    command: T,
 }
 
-/// Fold `ps` rows into the process tree rooted at `root`, ignoring the sampler's own `ps`
-/// row (`skip_pid`). `None` when the root row is missing.
-fn aggregate_ps_output(stdout: &str, root: u32, skip_pid: u32) -> Option<ProcessSample> {
+/// Roll up the server and live descendants, excluding the sampler and its subtree.
+fn aggregate_process_rows<T: AsRef<str>>(
+    rows: impl IntoIterator<Item = ProcessRow<T>>,
+    root: u32,
+    skip_pid: u32,
+    label: impl Fn(&str) -> String,
+) -> Option<ProcessSample> {
     let mut root_usage = None;
-    let mut children: BTreeMap<u32, Vec<PsRow<'_>>> = BTreeMap::new();
-    for row in stdout.lines().filter_map(parse_ps_line) {
+    let mut children: BTreeMap<u32, Vec<ProcessRow<T>>> = BTreeMap::new();
+    for row in rows {
         if row.pid == skip_pid {
             continue;
         }
@@ -773,8 +843,7 @@ fn aggregate_ps_output(stdout: &str, root: u32, skip_pid: u32) -> Option<Process
     let mut pending = vec![root];
     while let Some(pid) = pending.pop() {
         for row in children.remove(&pid).into_iter().flatten() {
-            let args: Vec<&str> = row.command.split_whitespace().collect();
-            tree.add_descendant(process_group_label(&args), row.rss_bytes, row.cpu_micros);
+            tree.add_descendant(label(row.command.as_ref()), row.rss_bytes, row.cpu_micros);
             pending.push(row.pid);
         }
     }
@@ -782,26 +851,40 @@ fn aggregate_ps_output(stdout: &str, root: u32, skip_pid: u32) -> Option<Process
 }
 
 /// Parse one `ps -o pid=,ppid=,rss=,cputime=,command=` row; the command may contain spaces.
-fn parse_ps_line(line: &str) -> Option<PsRow<'_>> {
-    let (pid, rest) = split_ps_field(line)?;
-    let (parent, rest) = split_ps_field(rest)?;
-    let (rss_kib, rest) = split_ps_field(rest)?;
-    let (cputime, command) = split_ps_field(rest)?;
-    let (rss_bytes, cpu_micros) = parse_ps_rss_cputime(rss_kib, cputime)?;
-    Some(PsRow {
+#[cfg(any(not(windows), test))]
+fn parse_ps_line(line: &str) -> Option<ProcessRow<&str>> {
+    fn split_field(field: &str) -> Option<(&str, &str)> {
+        let field = field.trim_start();
+        let end = field.find(char::is_whitespace).unwrap_or(field.len());
+        (end > 0).then(|| field.split_at(end))
+    }
+
+    let (pid, rest) = split_field(line)?;
+    let (parent, rest) = split_field(rest)?;
+    let (rss_kib, rest) = split_field(rest)?;
+    let (cputime, command) = split_field(rest)?;
+    let rss_kib = rss_kib.parse::<u64>().ok()?;
+    Some(ProcessRow {
         pid: pid.parse().ok()?,
         parent: parent.parse().ok()?,
-        rss_bytes,
-        cpu_micros,
+        rss_bytes: rss_kib.checked_mul(1024)?,
+        cpu_micros: parse_cputime_micros(cputime)?,
         command: command.trim(),
     })
 }
 
-/// The leading whitespace-delimited field of `text` and the remainder after it.
-fn split_ps_field(text: &str) -> Option<(&str, &str)> {
-    let text = text.trim_start();
-    let end = text.find(char::is_whitespace).unwrap_or(text.len());
-    (end > 0).then(|| text.split_at(end))
+/// Preserve quoted paths containing spaces. The shared labeler accepts backslashes.
+#[cfg(any(windows, test))]
+fn windows_process_label(command: &str) -> String {
+    let mut args = Vec::new();
+    for (index, part) in command.split('"').enumerate() {
+        if index % 2 == 0 {
+            args.extend(part.split_whitespace());
+        } else if !part.is_empty() {
+            args.push(part);
+        }
+    }
+    process_group_label(&args)
 }
 
 /// Resident bytes of the given direct sidecar processes. Vanished processes contribute zero.
@@ -813,7 +896,19 @@ pub(crate) fn adapter_rss_bytes(pids: &[u32]) -> u64 {
             .filter_map(|status| parse_proc_status_rss_bytes(&status))
             .sum()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if pids.is_empty() {
+            return 0;
+        }
+        query_processes(pids).map_or(0, |(stdout, _)| {
+            parse_windows_process_rows(&stdout)
+                .into_iter()
+                .filter(|row| pids.contains(&row.pid))
+                .fold(0_u64, |total, row| total.saturating_add(row.rss_bytes))
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         if pids.is_empty() {
             return 0;
@@ -839,6 +934,7 @@ pub(crate) fn adapter_rss_bytes(pids: &[u32]) -> u64 {
 
 /// `VmRSS:  1234 kB` from `/proc/self/status`, in bytes. Read instead of `statm` resident
 /// pages because std has no safe page-size query, and pages are 16 or 64 KiB on some kernels.
+#[cfg(any(not(windows), test))]
 fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
     let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
     let mut parts = line.split_whitespace();
@@ -851,6 +947,7 @@ fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
 
 /// CPU ticks for the process and its waited-for children (fields 14 through 17).
 /// Count fields after the last `)` because `comm` may contain parentheses.
+#[cfg(any(not(windows), test))]
 fn parse_proc_stat_cpu_micros(stat: &str) -> Option<u64> {
     let (_, after_comm) = stat.rsplit_once(')')?;
     let mut fields = after_comm.split_whitespace().skip(11);
@@ -860,15 +957,46 @@ fn parse_proc_stat_cpu_micros(stat: &str) -> Option<u64> {
     ticks.checked_mul(1_000_000 / PROC_STAT_TICKS_PER_SEC)
 }
 
-/// Parse the `ps` `rss` (KiB) and `cputime` columns, such as `13856` and `0:00.08`, into
-/// `(rss_bytes, cpu_micros)` (see [`parse_cputime_micros`]).
-fn parse_ps_rss_cputime(rss_kib: &str, cputime: &str) -> Option<(u64, u64)> {
-    let rss_kib: u64 = rss_kib.parse().ok()?;
-    Some((rss_kib.checked_mul(1024)?, parse_cputime_micros(cputime)?))
+/// ConvertTo-Json emits a bare object when the process query has exactly one result.
+#[cfg(any(windows, test))]
+fn parse_windows_process_rows(stdout: &str) -> Vec<ProcessRow<String>> {
+    use serde_json::Value;
+
+    let Ok(document) = serde_json::from_str::<Value>(stdout.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let rows = match &document {
+        Value::Array(rows) => rows.as_slice(),
+        Value::Object(_) => std::slice::from_ref(&document),
+        _ => return Vec::new(),
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let pid = u32::try_from(row.get("ProcessId")?.as_u64()?).ok()?;
+            let parent = u32::try_from(row.get("ParentProcessId")?.as_u64()?).ok()?;
+            let rss_bytes = row
+                .get("WorkingSetSize")
+                .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+                .unwrap_or_default();
+            let command = row
+                .get("CommandLine")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Some(ProcessRow {
+                pid,
+                parent,
+                rss_bytes,
+                cpu_micros: 0,
+                command,
+            })
+        })
+        .collect()
 }
 
 /// `[DD-][[HH:]MM:]SS[.frac]` to microseconds. macOS lets minutes run past 59 (`125:07.50`);
 /// Linux procps prints `[DD-]HH:MM:SS`. Fractions beyond microseconds are truncated.
+#[cfg(any(not(windows), test))]
 fn parse_cputime_micros(text: &str) -> Option<u64> {
     let (days, clock) = match text.split_once('-') {
         Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
@@ -901,10 +1029,10 @@ fn parse_cputime_micros(text: &str) -> Option<u64> {
 mod tests {
     use super::{
         AgentRateLimiter, LatencyHistogram, MAX_PROCESS_GROUPS, PROMETHEUS_CONTENT_TYPE,
-        ProcessGroupUsage, ProcessTreeTotals, PsRow, ServerMetrics, aggregate_ps_output,
+        ProcessGroupUsage, ProcessRow, ProcessTreeTotals, ServerMetrics, aggregate_process_rows,
         parse_cputime_micros, parse_proc_stat_cpu_micros, parse_proc_status_rss_bytes,
-        parse_ps_line, parse_ps_rss_cputime, process_group_label, prometheus_response,
-        rate_limit_response,
+        parse_ps_line, parse_windows_process_rows, process_group_label, prometheus_response,
+        rate_limit_response, windows_process_label,
     };
     use axum::http::{StatusCode, header};
     use http_body_util::BodyExt;
@@ -1125,10 +1253,19 @@ mod tests {
         assert_eq!(families.len(), 16);
     }
 
+    fn aggregate_ps_output(stdout: &str, root: u32, skip_pid: u32) -> Option<super::ProcessSample> {
+        aggregate_process_rows(
+            stdout.lines().filter_map(parse_ps_line),
+            root,
+            skip_pid,
+            |command| process_group_label(&command.split_whitespace().collect::<Vec<_>>()),
+        )
+    }
+
     #[test]
     fn ps_output_parses_macos_and_linux_cputime_forms() {
         assert_eq!(
-            parse_ps_rss_cputime("13856", "0:00.08"),
+            parse_ps_line("4242 1 13856 0:00.08 node").map(|row| (row.rss_bytes, row.cpu_micros)),
             Some((13_856 * 1024, 80_000))
         );
         // macOS lets minutes run past 59; Linux procps prints `[DD-]HH:MM:SS`.
@@ -1139,12 +1276,12 @@ mod tests {
         for bad in ["", "1::2", "0:0x", "0:01.5e", "-1:00"] {
             assert_eq!(parse_cputime_micros(bad), None, "{bad:?}");
         }
-        assert_eq!(parse_ps_rss_cputime("", "0:00.01"), None);
-        assert_eq!(parse_ps_rss_cputime("abc", "0:00.01"), None);
-        assert_eq!(parse_ps_rss_cputime("1024", ""), None);
+        assert_eq!(parse_ps_line("7 1  0:00.01"), None);
+        assert_eq!(parse_ps_line("7 1 abc 0:00.01"), None);
+        assert_eq!(parse_ps_line("7 1 1024 invalid"), None);
         assert_eq!(
             parse_ps_line("  4242     1  13856   0:00.08 /usr/bin/node /r/adapters/ts/a b.js"),
-            Some(PsRow {
+            Some(ProcessRow {
                 pid: 4242,
                 parent: 1,
                 rss_bytes: 13_856 * 1024,
@@ -1256,6 +1393,90 @@ mod tests {
     }
 
     #[test]
+    fn windows_process_listing_accepts_one_object_or_an_array() {
+        let row = r#"{"ProcessId":100,"ParentProcessId":1,"WorkingSetSize":"8193","CommandLine":"sace.exe"}"#;
+        let sample = |output: &str| {
+            aggregate_process_rows(
+                parse_windows_process_rows(output),
+                100,
+                500,
+                windows_process_label,
+            )
+        };
+        let single = sample(row).expect("the server row is present");
+        assert_eq!(single.server_rss_bytes, 8193);
+        assert_eq!(single.rss_bytes, 8193);
+        assert_eq!(single.adapters_rss_bytes, 0);
+        assert_eq!(sample(&format!("[{row}]")), Some(single.clone()));
+        assert_eq!(sample(&format!("\u{feff}{row}")), Some(single));
+    }
+
+    #[test]
+    fn windows_process_listing_counts_only_descendants_and_groups_quoted_paths() {
+        let json = r#"[
+          {"ProcessId":301,"ParentProcessId":300,"WorkingSetSize":2048,"CommandLine":{}},
+          {"ProcessId":100,"ParentProcessId":1,"WorkingSetSize":8192,"CommandLine":"sace.exe"},
+          {"ProcessId":200,"ParentProcessId":100,"WorkingSetSize":4096,
+           "CommandLine":"\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\My Repo\\adapters\\ts\\dist\\index.js\""},
+          {"ProcessId":201,"ParentProcessId":100,"WorkingSetSize":4096,
+           "CommandLine":"node.exe C:\\repo\\adapters\\ts\\dist\\index.js"},
+          {"ProcessId":300,"ParentProcessId":201,"WorkingSetSize":null,"CommandLine":null},
+          {"ProcessId":400,"ParentProcessId":1,"WorkingSetSize":65536,"CommandLine":"unrelated.exe"},
+          {"ProcessId":500,"ParentProcessId":100,"WorkingSetSize":65536,"CommandLine":"powershell.exe"},
+          {"ProcessId":501,"ParentProcessId":500,"WorkingSetSize":65536,"CommandLine":"child.exe"},
+          {"ProcessId":"invalid","ParentProcessId":100,"WorkingSetSize":65536,"CommandLine":"invalid.exe"}
+        ]"#;
+        let sample = aggregate_process_rows(
+            parse_windows_process_rows(json),
+            100,
+            500,
+            windows_process_label,
+        )
+        .expect("the server row is present");
+        assert_eq!(sample.server_rss_bytes, 8192);
+        assert_eq!(sample.rss_bytes, 18_432);
+        assert_eq!(sample.adapters_rss_bytes, 10_240);
+        assert_eq!(sample.adapter_process_count, 4);
+        assert_eq!(
+            sample.adapter_groups,
+            [
+                ProcessGroupUsage {
+                    name: "node (adapters/ts)".to_owned(),
+                    count: 2,
+                    rss_bytes: 8192,
+                },
+                ProcessGroupUsage {
+                    name: "unknown".to_owned(),
+                    count: 2,
+                    rss_bytes: 2048,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_process_listing_fails_cleanly_for_empty_or_invalid_output() {
+        for output in [
+            "",
+            "[]",
+            "null",
+            "not JSON",
+            r#"{"ProcessId":200,"ParentProcessId":1}"#,
+        ] {
+            assert_eq!(
+                aggregate_process_rows(
+                    parse_windows_process_rows(output),
+                    100,
+                    500,
+                    windows_process_label,
+                ),
+                None,
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
     fn process_groups_are_bounded_with_an_other_bucket() {
         let mut tree = ProcessTreeTotals::new(1_000, 0);
         for i in 0..(MAX_PROCESS_GROUPS as u64 + 10) {
@@ -1292,7 +1513,7 @@ mod tests {
         assert_eq!(parse_proc_stat_cpu_micros("4242 (x) S 1 2"), None);
     }
 
-    // `sample_process` reads procfs or `ps`, so it has no source on Windows.
+    // Exercise the Unix sampler with a live `sleep` child.
     #[cfg(unix)]
     #[test]
     fn live_process_rss_and_cpu_are_exported_and_refreshes_are_time_gated() {
