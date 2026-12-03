@@ -89,7 +89,7 @@ final class Analyzer
         $unresolved = static function (string $name) use (&$edges, $view): void {
             // A project-namespace name with no known symbol: an `Unresolved` edge records it
             // (SACE reports these as `callers` coverage) without claiming a symbol id.
-            if (Composer::isProjectName($view->psr4, $name)) {
+            if (Composer::isProjectName($view->scopedPsr4(), $name)) {
                 $edges[] = ['to' => ltrim($name, '\\'), 'kind' => 'Unresolved'];
             }
         };
@@ -277,6 +277,7 @@ final class Analyzer
     /** Rows of `extract_routes` for one symbol. @return list<array> */
     public static function routeRows(View $view, string $sid): array
     {
+        $view->scopeTo($sid);
         $routes = self::routes($view, $sid);
         if ($routes === []) {
             return [];
