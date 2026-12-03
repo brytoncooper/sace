@@ -181,7 +181,7 @@ fn find<'a>(snap: &'a Snapshot, name: &str) -> &'a SymbolVersion {
 fn call(
     server: &mut McpServer,
     store: &mut SqliteStore,
-    adapter: &StdioAdapter,
+    adapter: &dyn LanguageAdapter,
     tool: &str,
     params: Value,
 ) -> Value {
@@ -1673,7 +1673,7 @@ fn squash_merge_round_trip(tag: &str, review: Option<(&str, &str)>) -> (Value, V
         .unwrap();
     assert_eq!(v1.last_commit, c1);
     let receipt = store
-        .lookup_export_provenance(&tax_id, &v1.version_hash)
+        .lookup_export_provenance(&tax_id, &sace_git::export_content_hash(&v1))
         .unwrap()
         .expect("receipt for calculateTax@v1");
     assert_eq!(receipt.last_commit, c1);
@@ -1949,4 +1949,192 @@ fn pull_from_git_links_the_exported_feature_after_a_clean_squash() {
     .unwrap();
     assert!(again.sync.commit.is_none());
     assert_eq!(store.get_ref("main").unwrap(), main);
+}
+
+/// Commit a declaration using the public authoring tool.
+fn create_declaration(
+    store: &mut SqliteStore,
+    adapter: &dyn LanguageAdapter,
+    path: &str,
+    body: &str,
+) -> String {
+    let mut server = McpServer::new(2, 10);
+    let tx = call(&mut server, store, adapter, "begin_tx", json!({}))["tx_id"]
+        .as_u64()
+        .unwrap();
+    let created = call(
+        &mut server,
+        store,
+        adapter,
+        "create_symbol",
+        json!({ "tx_id": tx, "path": path, "body": body }),
+    );
+    call(
+        &mut server,
+        store,
+        adapter,
+        "commit",
+        json!({ "tx_id": tx }),
+    );
+    created["symbol_id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn appended_declarations_round_trip_with_identical_versions() {
+    let repo = init_repo("created_declaration_round_trip");
+    let ts = spawn_tsgo(&repo);
+    let md = sace_adapter_md::MarkdownAdapter::new();
+    let cases: [(&dyn LanguageAdapter, &str, &str, &str); 2] = [
+        (
+            &md,
+            "guide.md",
+            "# Guide\n\n## Existing\n\nBody.\n\n",
+            "## Added\n\nNew body.\n",
+        ),
+        (
+            &ts,
+            "created.ts",
+            "export function existing() { return 1; }\n",
+            "export function added() { return 2; }",
+        ),
+    ];
+    for (adapter, path, base, body) in cases {
+        write(&repo, path, base);
+        let before = adapter
+            .import_files(repo.to_str().unwrap(), &[path.into()])
+            .unwrap();
+        let mut store = open_store(&format!("created_{}", adapter.language()));
+        store.ensure_root(before.clone(), "main").unwrap();
+        let id = create_declaration(&mut store, adapter, path, body);
+        let (_, authored) = store.head_snapshot("main").unwrap();
+        let projected = adapter
+            .project_container(&authored, &authored.symbols[&id].container_id)
+            .unwrap();
+        write(&repo, path, &projected.files[path]);
+        let imported = adapter
+            .import_files(repo.to_str().unwrap(), &[path.into()])
+            .unwrap();
+
+        assert_eq!(
+            authored.symbols[&id].version_hash, imported.symbols[&id].version_hash,
+            "{path}"
+        );
+        for (id, previous) in &before.symbols {
+            assert_eq!(
+                authored.symbols[id].version_hash, previous.version_hash,
+                "{path}"
+            );
+            assert_eq!(
+                imported.symbols[id].version_hash, previous.version_hash,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pull_recognizes_created_markdown_sections_after_squash_and_rebase() {
+    const BASE: &str = "# Guide\n\n## Existing\n\nBody.\n\n";
+    const ADDED: &str = "## Added\n\nNew body.\n";
+    for (tag, squash, review) in [
+        ("created_section_squash", true, false),
+        ("created_section_rebase", false, false),
+        ("created_section_reviewed", false, true),
+    ] {
+        let repo = init_repo(tag);
+        write(&repo, ".gitattributes", "guide.md text eol=lf\n");
+        write(&repo, "guide.md", BASE);
+        git(&repo, &["add", ".gitattributes", "guide.md"]);
+        git(&repo, &["commit", "-qm", "Add guide"]);
+        let origin = fresh_dir(&format!("{tag}_origin"));
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+
+        let adapter = sace_adapter_md::MarkdownAdapter::new();
+        let mut store = open_store(tag);
+        let before = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+        let root = store.ensure_root(before.clone(), "main").unwrap();
+        let sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        store.record_git_sha(&sha, &root).unwrap();
+        store.cas_ref("origin-main", None, root.clone()).unwrap();
+        store
+            .record_git_ref_cursor("origin-main", &sha, &root)
+            .unwrap();
+
+        let id = create_declaration(&mut store, &adapter, "guide.md", ADDED);
+        let report = sace_git::pr::export_pr(
+            &mut store,
+            &adapter,
+            &repo,
+            &sace_git::pr::ExportPrRequest {
+                push: true,
+                ..Default::default()
+            },
+            &sace_git::pr::GitTarget::default(),
+        )
+        .unwrap();
+        let [export] = report.slices.as_slice() else {
+            panic!("expected one exported slice: {report:?}");
+        };
+        assert!(report.pushed);
+        assert!(report.receipts_recorded > 0);
+        git(&repo, &["fetch", "-q", "origin"]);
+        let exported = format!("origin/{}", export.branch);
+        if squash {
+            git(&repo, &["merge", "--squash", "-q", &exported]);
+            git(&repo, &["commit", "-qm", "Squashed export"]);
+        } else {
+            git(&repo, &["switch", "-qc", "rebased", &exported]);
+            // Force a new commit ID while preserving the exported tree.
+            git(
+                &repo,
+                &[
+                    "rebase",
+                    "--force-rebase",
+                    "--committer-date-is-author-date",
+                    "main",
+                ],
+            );
+            if review {
+                write(
+                    &repo,
+                    "guide.md",
+                    &format!("{BASE}{}", ADDED.replace("New body.", "New body. ")),
+                );
+                git(&repo, &["commit", "-qam", "Reviewer adjusts whitespace"]);
+            } else {
+                git(&repo, &["commit", "--amend", "-qm", "Rebased export"]);
+            }
+        }
+        if !review {
+            assert_eq!(
+                fs::read_to_string(repo.join("guide.md")).unwrap(),
+                format!("{BASE}{ADDED}")
+            );
+        }
+        git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        let pull = sace_git::pull_from_git(
+            &mut store,
+            &adapter,
+            &repo,
+            &sace_git::PullOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            pull.outcome == sace_git::PullOutcome::Conflicted,
+            review,
+            "{pull:?}"
+        );
+        assert_eq!(pull.merged, !review, "{pull:?}");
+        assert_eq!(
+            pull.sync.provenance_restored.contains(&id),
+            !review,
+            "{pull:?}"
+        );
+        assert_eq!(pull.sync.symbols_written, BTreeSet::from([id]));
+    }
 }
