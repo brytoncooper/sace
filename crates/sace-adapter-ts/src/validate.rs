@@ -3,13 +3,14 @@ pub(crate) use self::pipeline::{ValidationWorkspace, auxiliary_files, validate};
 mod pipeline {
     //! Ephemeral TypeScript validation over the projected dependency closure.
     use self::compiler::{
-        collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config, run_oxlint,
-        run_type_checker,
+        collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config, project_tool,
+        run_oxlint, run_type_checker,
     };
     use self::workspace::{
         ScratchDirectory, group_targets, load_checkout_configs, materialize_overlay,
         safe_relative_path,
     };
+    use crate::lsp::{self, LspPool};
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
@@ -19,7 +20,7 @@ mod pipeline {
     use sace_model::{Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     pub(crate) fn auxiliary_files(project: Option<&Path>) -> Vec<String> {
         let mut patterns = [
@@ -58,10 +59,13 @@ mod pipeline {
         sources: BTreeMap<String, ValidationSource>,
         configs: BTreeMap<String, String>,
         known_configs: BTreeSet<String>,
+        /// Tracked sources with no live symbol: deleted in the snapshot, maybe still on disk.
+        deleted: BTreeSet<String>,
     }
 
     pub(crate) fn validate(
         adapter: &dyn LanguageAdapter,
+        lsp: &LspPool,
         workspace: &ValidationWorkspace<'_>,
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
@@ -113,6 +117,17 @@ mod pipeline {
             &auxiliary,
         )
         .map_err(|error| fail(format!("cannot load TypeScript configuration: {error}")))?;
+        let context = CheckContext {
+            overlay: &overlay,
+            to_check,
+            fallback,
+            check_all,
+        };
+        let in_place = check_in_place(lsp, workspace, &context, &targets, &mut diagnostics);
+        let lint = std::env::var_os("SACE_TS_OXLINT").is_some_and(|value| value == "1");
+        if in_place && !lint {
+            return finish(diagnostics);
+        }
         let scratch = ScratchDirectory::new().map_err(|error| {
             fail(format!(
                 "cannot create TypeScript validation workspace: {error}"
@@ -124,19 +139,29 @@ mod pipeline {
                 "cannot materialize TypeScript validation workspace: {error}"
             ))
         })?;
-        let projects = group_targets(workspace, &overlay.configs, &targets).map_err(fail)?;
+        let projects = if in_place {
+            BTreeMap::new()
+        } else {
+            group_targets(workspace, &overlay.configs, &targets).map_err(fail)?
+        };
         for (project, paths) in projects {
-            let config = compiler_config(project.as_deref(), &paths);
-            let config_path = scratch.0.join("tsconfig.json");
+            let (wrapper, config) = compiler_config(project.as_deref(), &paths);
+            if overlay.configs.contains_key(&wrapper) {
+                return Err(fail(format!(
+                    "TypeScript validation config {wrapper:?} collides with a project file"
+                )));
+            }
+            // The wrapper sits in the project's own directory (#247), so `types`, automatic
+            // `@types` and relative paths resolve from where the project's `tsc` / `tsgo` would.
+            let config_path = root.join(&wrapper);
             fs::write(&config_path, config.to_string()).map_err(|error| {
                 fail(format!(
                     "cannot write TypeScript validation config: {error}"
                 ))
             })?;
-            let project_dir = project
-                .as_deref()
-                .and_then(|config| Path::new(config).parent())
-                .map_or_else(|| root.clone(), |dir| root.join(dir));
+            let project_dir = config_path
+                .parent()
+                .map_or_else(|| root.clone(), Path::to_path_buf);
             let output =
                 run_type_checker(&root, &project_dir, &scratch.0, &config_path).map_err(fail)?;
             collect_compiler_diagnostics(
@@ -150,7 +175,7 @@ mod pipeline {
             )
             .map_err(fail)?;
         }
-        if std::env::var_os("SACE_TS_OXLINT").is_some_and(|value| value == "1") {
+        if lint {
             let output = run_oxlint(&root, &scratch.0, &targets).map_err(fail)?;
             collect_lint_diagnostics(
                 &output,
@@ -163,6 +188,10 @@ mod pipeline {
             )
             .map_err(fail)?;
         }
+        finish(diagnostics)
+    }
+
+    fn finish(mut diagnostics: Vec<Diagnostic>) -> Result<(), Vec<Diagnostic>> {
         diagnostics.sort_by(|a, b| {
             (&a.symbol_id, a.line, &a.message).cmp(&(&b.symbol_id, b.line, &b.message))
         });
@@ -209,6 +238,11 @@ mod pipeline {
                 }
             } else if container.language == adapter.language()
                 && is_source(path)
+                && !live_containers.contains(id.as_str())
+            {
+                overlay.deleted.insert(path.clone());
+            } else if container.language == adapter.language()
+                && is_source(path)
                 && live_containers.contains(id.as_str())
             {
                 let projected = adapter.project_container(snapshot, id)?;
@@ -232,7 +266,206 @@ mod pipeline {
                 }
             }
         }
+        let sources = &overlay.sources;
+        overlay.deleted.retain(|path| !sources.contains_key(path));
         Ok(overlay)
+    }
+
+    /// What every checker needs to map its findings onto the checked symbols.
+    #[derive(Debug)]
+    struct CheckContext<'a> {
+        overlay: &'a ValidationOverlay,
+        to_check: &'a BTreeSet<SymbolId>,
+        fallback: &'a SymbolId,
+        check_all: bool,
+    }
+
+    /// Check `targets` in place with the warm `tsgo --lsp` rooted at the real checkout (#247):
+    /// the project's own `include` (ambient `.d.ts`), JSON imports, `extends` from packages,
+    /// untracked generated files and linked installs all resolve exactly as on disk, and only
+    /// the staged bytes are overlaid. Returns `false` (nothing added) when the in-place check does
+    /// not apply or fails, so the scratch CLI checker runs instead:
+    /// - `SACE_TS_LSP=0`, no checkout, or a target without a natural `tsconfig.json` /
+    ///   `jsconfig.json` (the CLI's default options apply then);
+    /// - a configured project other than the one the server discovers for every target (e.g.
+    ///   `tsconfig.sace.json`, which the language server never selects);
+    /// - a staged config that differs from the checkout (or a deleted one still on disk);
+    /// - a project-local `tsc` without a project-local `tsgo` (#221: the pinned compiler wins),
+    ///   or no `tsgo` at all, or one without pull diagnostics.
+    fn check_in_place(
+        lsp: &LspPool,
+        workspace: &ValidationWorkspace<'_>,
+        context: &CheckContext<'_>,
+        targets: &[&str],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if std::env::var_os("SACE_TS_LSP").is_some_and(|value| value == "0") {
+            return false;
+        }
+        let Some(request) = in_place_request(workspace, context.overlay, targets) else {
+            return false;
+        };
+        let Ok(reports) = lsp.diagnose(&request) else {
+            return false;
+        };
+        let mut found = Vec::new();
+        for path in targets {
+            let Some(file) = context.overlay.sources.get(*path) else {
+                return false;
+            };
+            for record in reports.get(&request.root.join(path)).into_iter().flatten() {
+                let Some(byte) = compiler_byte(
+                    &file.text,
+                    record.line.saturating_add(1),
+                    record.character.saturating_add(1),
+                ) else {
+                    return false;
+                };
+                let message = format!("TS{}: {}", record.code, record.message);
+                found.extend(map_compiler_diagnostic(
+                    file,
+                    byte,
+                    &record.code,
+                    message,
+                    context,
+                ));
+            }
+        }
+        diagnostics.extend(found);
+        true
+    }
+
+    fn in_place_request<'a>(
+        workspace: &ValidationWorkspace<'_>,
+        overlay: &'a ValidationOverlay,
+        targets: &[&str],
+    ) -> Option<lsp::Request<'a>> {
+        let root = workspace.repo_root.filter(|root| root.is_dir())?;
+        let root = sace_host::canonical_plain(root).ok()?;
+        let natural = ValidationWorkspace {
+            repo_root: workspace.repo_root,
+            project: None,
+        };
+        let projects = group_targets(&natural, &overlay.configs, targets).ok()?;
+        let mut project_dirs = Vec::new();
+        for project in projects.keys() {
+            let project = project.as_deref()?;
+            if workspace
+                .project
+                .is_some_and(|explicit| explicit.to_string_lossy().replace('\\', "/") != project)
+            {
+                return None;
+            }
+            project_dirs.push(
+                Path::new(project)
+                    .parent()
+                    .map_or_else(|| root.clone(), |dir| root.join(dir)),
+            );
+        }
+        for (path, text) in &overlay.configs {
+            if !safe_relative_path(Path::new(path))
+                || fs::read_to_string(root.join(path)).ok().as_ref() != Some(text)
+            {
+                return None;
+            }
+        }
+        if overlay
+            .known_configs
+            .iter()
+            .any(|path| !overlay.configs.contains_key(path) && root.join(path).exists())
+        {
+            return None;
+        }
+        let mut executable = None;
+        for directory in &project_dirs {
+            let bins = sace_host::ProjectBins {
+                start: directory,
+                root: &root,
+            };
+            let tool = match project_tool("tsgo", bins) {
+                Some(tool) => tool,
+                None if project_tool("tsc", bins).is_some() => return None,
+                None => sace_host::resolve_program("tsgo", None)?,
+            };
+            if executable.get_or_insert_with(|| tool.clone()) != &tool {
+                return None;
+            }
+        }
+        let mut open = Vec::new();
+        let mut watched = Vec::new();
+        for (path, file) in &overlay.sources {
+            if !safe_relative_path(Path::new(path)) {
+                return None;
+            }
+            let absolute = root.join(path);
+            if targets.contains(&path.as_str())
+                || fs::read_to_string(&absolute).ok().as_ref() != Some(&file.text)
+            {
+                open.push((absolute.clone(), file.text.as_str()));
+            }
+            watched.push(absolute);
+        }
+        for path in &overlay.deleted {
+            let absolute = root.join(path);
+            if safe_relative_path(Path::new(path)) && absolute.is_file() {
+                open.push((absolute.clone(), ""));
+            }
+            watched.push(absolute);
+        }
+        watched.extend(
+            overlay
+                .known_configs
+                .iter()
+                .chain(overlay.configs.keys())
+                .filter(|path| safe_relative_path(Path::new(path)))
+                .map(|path| root.join(path)),
+        );
+        let modules: BTreeSet<PathBuf> = targets
+            .iter()
+            .flat_map(|path| Path::new(path).ancestors().skip(1))
+            .map(|directory| root.join(directory).join("node_modules"))
+            .collect();
+        Some(lsp::Request {
+            executable: executable?,
+            targets: targets.iter().map(|path| root.join(path)).collect(),
+            root,
+            open,
+            watched,
+            modules: modules.into_iter().collect(),
+        })
+    }
+
+    /// TypeScript codes of failures in the validation environment itself — module, type-root,
+    /// library and config resolution, or a missing JSX runtime — rather than in the code.
+    fn environment_failure(code: &str, message: &str) -> bool {
+        matches!(
+            code,
+            "2307" | "7016" | "2688" | "2318" | "2792" | "6053" | "7026"
+        ) || (code == "2503" && message.contains("JSX"))
+    }
+
+    /// [`map_diagnostic`] for a checker finding with TypeScript `code`. An environment failure
+    /// (e.g. TS2307 on an unchecked `__import_N` binding) is never dropped: it is reported on the
+    /// file's checked symbol, prefixed `validation environment:`, so the root resolution problem
+    /// is visible instead of only its downstream implicit-`any` (TS7006) errors (#247).
+    fn map_compiler_diagnostic(
+        file: &ValidationSource,
+        byte: usize,
+        code: &str,
+        message: String,
+        context: &CheckContext<'_>,
+    ) -> Option<Diagnostic> {
+        let environment = environment_failure(code, &message)
+            .then(|| format!("validation environment: {message}"));
+        map_diagnostic(
+            file,
+            byte,
+            message,
+            context.to_check,
+            context.fallback,
+            context.check_all,
+        )
+        .or_else(|| Some(diagnostic(file.checked.as_ref()?, 1, environment?)))
     }
 
     fn is_source(path: &str) -> bool {
@@ -488,7 +721,19 @@ mod pipeline {
                 fs::write(target, text)?;
             }
             if let Some(checkout) = workspace.repo_root {
-                for directory in source_directories(&overlay.sources) {
+                // Every ancestor of a source or a project config: package-local and hoisted
+                // installs (Bun / pnpm isolated `node_modules`, #247) resolve as on disk.
+                let directories: BTreeSet<&Path> = source_directories(&overlay.sources)
+                    .into_iter()
+                    .chain(
+                        overlay
+                            .configs
+                            .keys()
+                            .map(Path::new)
+                            .flat_map(|path| path.ancestors().skip(1)),
+                    )
+                    .collect();
+                for directory in directories {
                     let dependencies = checkout.join(directory).join("node_modules");
                     if dependencies.is_dir() {
                         let target = root.join(directory).join("node_modules");
@@ -579,7 +824,8 @@ mod pipeline {
 
     mod compiler {
         use super::{
-            ValidationOverlay, ValidationSource, compiler_byte, diagnostic, map_diagnostic,
+            CheckContext, ValidationOverlay, ValidationSource, compiler_byte, diagnostic,
+            map_compiler_diagnostic, map_diagnostic,
         };
         use sace_model::{Diagnostic, SymbolId};
         use serde_json::{Value, json};
@@ -591,13 +837,28 @@ mod pipeline {
         use std::process::{Command, ExitStatus};
         use std::time::Duration;
 
-        pub(super) fn compiler_config(project: Option<&str>, paths: &[&str]) -> Value {
+        /// File name of the synthetic validation config, written beside the project's config.
+        pub(super) const WRAPPER_CONFIG: &str = ".sace-validate.tsconfig.json";
+
+        /// The validation config for `paths` and its repository-relative location: in the
+        /// directory of `project` (the scratch root without one), extending it by file name, so
+        /// the checker resolves `compilerOptions.types`, automatic `@types` roots and relative
+        /// paths from the project's directory exactly as `tsc -p <project>` does (#247).
+        pub(super) fn compiler_config(project: Option<&str>, paths: &[&str]) -> (String, Value) {
+            let (directory, name) = match project {
+                Some(project) => project
+                    .rsplit_once('/')
+                    .map_or(("", Some(project)), |(directory, name)| {
+                        (directory, Some(name))
+                    }),
+                None => ("", None),
+            };
             let mut options = json!({
                 "allowJs": true,
                 "noCheck": false,
                 "skipLibCheck": true,
                 "emitDeclarationOnly": false,
-                "tsBuildInfoFile": "./tsbuildinfo",
+                "tsBuildInfoFile": "./.sace-validate.tsbuildinfo",
                 "incremental": true,
             });
             if project.is_none() {
@@ -610,14 +871,33 @@ mod pipeline {
             }
             let files: Vec<_> = paths
                 .iter()
-                .map(|path| format!("./sources/{path}"))
+                .map(|path| relative_to(directory, path))
                 .collect();
             let mut config =
                 json!({"compilerOptions": options, "files": files, "include": [], "exclude": []});
-            if let Some(project) = project {
-                config["extends"] = json!(format!("./sources/{project}"));
+            if let Some(name) = name {
+                config["extends"] = json!(format!("./{name}"));
             }
-            config
+            let wrapper = if directory.is_empty() {
+                WRAPPER_CONFIG.to_owned()
+            } else {
+                format!("{directory}/{WRAPPER_CONFIG}")
+            };
+            (wrapper, config)
+        }
+
+        /// Repository-relative `path` as seen from repository-relative `directory` (`/`-separated).
+        fn relative_to(directory: &str, path: &str) -> String {
+            if directory.is_empty() {
+                return format!("./{path}");
+            }
+            if let Some(rest) = path
+                .strip_prefix(directory)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                return format!("./{rest}");
+            }
+            format!("{}{path}", "../".repeat(directory.split('/').count()))
         }
 
         #[derive(Debug)]
@@ -666,7 +946,10 @@ mod pipeline {
 
         /// `program` in the project's own `node_modules/.bin` (from `bins.start` up to the
         /// scratch root), through `PATHEXT` on Windows where npm tools are `.cmd` shims.
-        fn project_tool(program: &str, bins: sace_host::ProjectBins<'_>) -> Option<PathBuf> {
+        pub(super) fn project_tool(
+            program: &str,
+            bins: sace_host::ProjectBins<'_>,
+        ) -> Option<PathBuf> {
             sace_host::find_program(
                 program,
                 Some(bins),
@@ -880,15 +1163,23 @@ mod pipeline {
                     let byte = compiler_byte(&file.text, line, column).ok_or_else(|| {
                         format!("invalid TypeScript checker location {path}({line},{column})")
                     })?;
-                    if let Some(diagnostic) =
-                        map_diagnostic(file, byte, message, to_check, fallback, check_all)
-                    {
-                        diagnostics.push(diagnostic);
-                    }
-                } else if relative
-                    .as_ref()
-                    .is_some_and(|path| overlay.configs.contains_key(path))
-                {
+                    let context = CheckContext {
+                        overlay,
+                        to_check,
+                        fallback,
+                        check_all,
+                    };
+                    diagnostics.extend(map_compiler_diagnostic(
+                        file,
+                        byte,
+                        record.code,
+                        message,
+                        &context,
+                    ));
+                } else if relative.as_ref().is_some_and(|path| {
+                    overlay.configs.contains_key(path)
+                        || path.rsplit('/').next() == Some(WRAPPER_CONFIG)
+                }) {
                     diagnostics.push(diagnostic(fallback, 1, message));
                 } else {
                     return Err(format!(
@@ -965,12 +1256,12 @@ mod pipeline {
     #[cfg(test)]
     mod tests {
         use super::compiler::{
-            ToolOutput, collect_compiler_diagnostics, collect_lint_diagnostics,
+            ToolOutput, collect_compiler_diagnostics, collect_lint_diagnostics, compiler_config,
             parse_compiler_diagnostic, select_checker,
         };
         use super::{
-            ValidationOverlay, ValidationSource, auxiliary_files, compiler_byte, map_diagnostic,
-            safe_relative_path, syntax_diagnostics,
+            CheckContext, ValidationOverlay, ValidationSource, auxiliary_files, compiler_byte,
+            map_compiler_diagnostic, map_diagnostic, safe_relative_path, syntax_diagnostics,
         };
         use sace_engine::adapter::matches_validation_auxiliary_file;
         use sace_model::SymbolMapEntry;
@@ -990,6 +1281,33 @@ mod pipeline {
                 use std::os::windows::process::ExitStatusExt;
                 ExitStatus::from_raw(u32::try_from(code).unwrap())
             }
+        }
+
+        /// #247: the wrapper lives in the project's directory, so `types` / `@types` and the
+        /// project's relative paths resolve from there, and targets are relative to it.
+        #[test]
+        fn the_validation_config_is_rooted_in_the_project_directory() {
+            let (wrapper, config) = compiler_config(
+                Some("frontend/libs/app/tsconfig.json"),
+                &["frontend/libs/app/src/App.tsx", "frontend/shared/util.ts"],
+            );
+            assert_eq!(wrapper, "frontend/libs/app/.sace-validate.tsconfig.json");
+            assert_eq!(config["extends"], "./tsconfig.json");
+            assert_eq!(
+                config["files"],
+                serde_json::json!(["./src/App.tsx", "../../../frontend/shared/util.ts"])
+            );
+            assert!(config["compilerOptions"].get("jsx").is_none());
+
+            let (wrapper, config) = compiler_config(Some("tsconfig.json"), &["src/a.ts"]);
+            assert_eq!(wrapper, ".sace-validate.tsconfig.json");
+            assert_eq!(config["extends"], "./tsconfig.json");
+            assert_eq!(config["files"], serde_json::json!(["./src/a.ts"]));
+
+            let (wrapper, config) = compiler_config(None, &["src/a.ts"]);
+            assert_eq!(wrapper, ".sace-validate.tsconfig.json");
+            assert!(config.get("extends").is_none());
+            assert_eq!(config["compilerOptions"]["jsx"], "react-jsx");
         }
 
         #[test]
@@ -1032,6 +1350,56 @@ mod pipeline {
             let byte = compiler_byte(text, 5, column).unwrap();
             assert_eq!(&text[byte..byte + 4], "nope");
             assert!(map_diagnostic(&file, byte, "error".into(), &ids, &checked, false).is_none());
+        }
+
+        /// #247: a resolution failure on an unchecked `__import_N` binding is reported on the
+        /// file's checked symbol; an ordinary error on an unchecked sibling is still ignored.
+        #[test]
+        fn environment_failures_on_unchecked_imports_are_never_dropped() {
+            let text = "import { helper } from './missing';\nexport function run() {\n    return helper();\n}\nexport function sibling(): number {\n    return 'x';\n}\n";
+            let run = text.find("export function run").unwrap();
+            let sibling = text.find("export function sibling").unwrap();
+            let entry = |start, end, id: &str| SymbolMapEntry {
+                start_byte: start,
+                end_byte: end,
+                symbol_id: Some(id.to_owned()),
+                line_offset: 1,
+            };
+            let checked = String::from("run");
+            let file = ValidationSource {
+                text: text.to_owned(),
+                map: vec![
+                    entry(0, run, "__import_0"),
+                    entry(run, sibling, "run"),
+                    entry(sibling, text.len(), "sibling"),
+                ],
+                checked: Some(checked.clone()),
+            };
+            let overlay = ValidationOverlay::default();
+            let to_check = BTreeSet::from([checked.clone()]);
+            let context = CheckContext {
+                overlay: &overlay,
+                to_check: &to_check,
+                fallback: &checked,
+                check_all: false,
+            };
+            let missing = "TS2307: Cannot find module './missing'.".to_owned();
+            let surfaced = map_compiler_diagnostic(&file, 23, "2307", missing, &context).unwrap();
+            assert_eq!(surfaced.symbol_id, checked);
+            assert_eq!(
+                surfaced.message,
+                "validation environment: TS2307: Cannot find module './missing'."
+            );
+            let jsx = "TS2503: Cannot find namespace 'JSX'.".to_owned();
+            assert!(map_compiler_diagnostic(&file, 23, "2503", jsx, &context).is_some());
+            let other = "TS2503: Cannot find namespace 'Api'.".to_owned();
+            assert!(map_compiler_diagnostic(&file, 23, "2503", other, &context).is_none());
+            let byte = text.find("'x'").unwrap();
+            let ordinary = "TS2322: Type 'string' is not assignable.".to_owned();
+            assert!(map_compiler_diagnostic(&file, byte, "2322", ordinary, &context).is_none());
+            let unresolved = "TS2307: Cannot find module 'y'.".to_owned();
+            let in_sibling = map_compiler_diagnostic(&file, byte, "2307", unresolved, &context);
+            assert_eq!(in_sibling.unwrap().symbol_id, checked);
         }
 
         #[test]

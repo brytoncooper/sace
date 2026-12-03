@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 mod extract;
+
+mod lsp;
 mod project;
 mod rename;
 mod resolve;
@@ -21,6 +23,8 @@ pub const LANGUAGE: &str = "typescript";
 pub struct TsAdapter {
     repo_root: Option<PathBuf>,
     layout_project: Option<PathBuf>,
+    /// Warm `tsgo --lsp` that validates staged sources in place against `repo_root` (#247).
+    lsp: lsp::LspPool,
 }
 
 impl TsAdapter {
@@ -29,6 +33,7 @@ impl TsAdapter {
         Self {
             repo_root: Some(root),
             layout_project: None,
+            lsp: lsp::LspPool::default(),
         }
     }
 
@@ -153,7 +158,7 @@ impl LanguageAdapter for TsAdapter {
             repo_root: self.repo_root(),
             project: self.layout_project(),
         };
-        validate::validate(self, &workspace, snapshot, to_check)
+        validate::validate(self, &self.lsp, &workspace, snapshot, to_check)
     }
 
     fn rename_symbol_body(

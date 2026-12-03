@@ -29,7 +29,14 @@ impl BoundedExit {
 /// group so [`kill_tree`] reaches every grandchild (an npm `.cmd` / `sh` shim starts the real
 /// tool as a separate process). The caller still chooses stdout / stderr and the environment.
 pub fn spawn_in_group(command: &mut Command) -> io::Result<Child> {
-    command.stdin(Stdio::null());
+    spawn_in_group_with_stdin(command, Stdio::null())
+}
+
+/// [`spawn_in_group`] with the caller's `stdin` (e.g. [`Stdio::piped`] for a long-lived language
+/// server the caller talks to over stdio); the child still leads its own process group, so
+/// [`kill_tree`] reaches every grandchild.
+pub fn spawn_in_group_with_stdin(command: &mut Command, stdin: Stdio) -> io::Result<Child> {
+    command.stdin(stdin);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

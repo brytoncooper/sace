@@ -96,6 +96,7 @@ mod corpus {
         label: &str,
         adapter_spec: &str,
         fixtures: &[(&str, &str)],
+        links: &[(&str, &str)],
         target: &str,
         old: &str,
         new: &str,
@@ -121,6 +122,11 @@ mod corpus {
             let file = root.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, bytes).unwrap();
+        }
+        for &(path, target) in links {
+            let link = root.join(path);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            sace_host::link_any(Path::new(target), &link).unwrap();
         }
         git(&root, &["init", "-q"]);
         if adapter_spec == "typescript=builtin"
@@ -280,6 +286,7 @@ mod corpus {
             label,
             &format!("typescript=node,{}", adapter.display()),
             fixtures,
+            &[],
             target,
             old,
             new,
@@ -339,12 +346,134 @@ mod corpus {
         ),
     ];
 
+    /// #247: a Bun isolated install. `feature-workspaces/node_modules/react` is a relative
+    /// symlink into `frontend/node_modules/.bun` (JavaScript only), the types are the hoisted
+    /// `frontend/node_modules/@types/react`, and the package tsconfig names them in `types`.
+    const BUN_TARGET: &str = "frontend/libs/pm/feature-workspaces/src/AutomationEditor.tsx";
+    const BUN_FIXTURES: &[(&str, &str)] = &[
+        (".gitignore", "node_modules/\n"),
+        (
+            "frontend/node_modules/.bun/react@19.2.5/node_modules/react/package.json",
+            r#"{"name":"react","version":"19.2.5","main":"index.js","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}"#,
+        ),
+        (
+            "frontend/node_modules/.bun/react@19.2.5/node_modules/react/index.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "frontend/node_modules/.bun/react@19.2.5/node_modules/react/jsx-runtime.js",
+            "module.exports = {};\n",
+        ),
+        (
+            "frontend/node_modules/@types/react/package.json",
+            r#"{"name":"@types/react","version":"19.2.7","types":"index.d.ts"}"#,
+        ),
+        (
+            "frontend/node_modules/@types/react/index.d.ts",
+            "export function useState<S>(initial: S): [S, (updater: (prev: S) => S) => void];\n",
+        ),
+        (
+            "frontend/node_modules/@types/react/jsx-runtime.d.ts",
+            concat!(
+                "export namespace JSX {\n",
+                "    interface Element {}\n",
+                "    interface IntrinsicElements { [name: string]: Record<string, unknown> }\n",
+                "}\n",
+                "export function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\n",
+                "export function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\n",
+            ),
+        ),
+        (
+            "frontend/tsconfig.base.json",
+            r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","skipLibCheck":true}}"#,
+        ),
+        (
+            "frontend/libs/pm/feature-workspaces/tsconfig.json",
+            r#"{"extends":"../../../tsconfig.base.json","compilerOptions":{"strict":true,"noImplicitAny":true,"jsx":"react-jsx","types":["react"]},"include":["src"]}"#,
+        ),
+        (
+            BUN_TARGET,
+            concat!(
+                "import { useState } from 'react';\n\n",
+                "export function AutomationEditor() {\n",
+                "    const [form, setForm] = useState(0);\n",
+                "    const bump = () => setForm((previous) => previous + 1);\n",
+                "    return <button onClick={bump}>{form}</button>;\n",
+                "}\n",
+            ),
+        ),
+    ];
+    const BUN_LINKS: &[(&str, &str)] = &[(
+        "frontend/libs/pm/feature-workspaces/node_modules/react",
+        "../../../../node_modules/.bun/react@19.2.5/node_modules/react",
+    )];
+
+    /// #247 / #137: an untracked, git-ignored generated ambient `.d.ts` reached only through
+    /// the project's `include`, plus a JSON import. Only the in-place `tsgo --lsp` check sees
+    /// the project exactly as `tsc -p` does (the scratch reconstruction used `include: []`).
+    const AMBIENT_TARGET: &str = "web/src/main.ts";
+    const AMBIENT_FIXTURES: &[(&str, &str)] = &[
+        (".gitignore", "generated/\n"),
+        (
+            "web/tsconfig.json",
+            r#"{"compilerOptions":{"strict":true,"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","resolveJsonModule":true,"noEmit":true},"include":["src","generated"]}"#,
+        ),
+        // Git-ignored, so neither tracked by Git nor imported into SACE.
+        (
+            "web/generated/env.d.ts",
+            "declare const BUILD_ID: string;\n",
+        ),
+        ("web/src/config.json", "{\"retries\": 3}\n"),
+        (
+            AMBIENT_TARGET,
+            concat!(
+                "import config from './config.json';\n\n",
+                "export function label(attempt: number): string {\n",
+                "    return `${BUILD_ID}:${attempt + config.retries}`;\n",
+                "}\n",
+            ),
+        ),
+    ];
+
+    #[tokio::test]
+    async fn untracked_ambient_include_and_json_import_resolve_in_place_builtin() {
+        if sace_host::resolve_program("tsgo", None).is_none() {
+            eprintln!("skipping ambient-builtin: the in-place check needs tsgo on PATH");
+            return;
+        }
+        round_trip_with_adapter(
+            "ambient-builtin",
+            "typescript=builtin",
+            AMBIENT_FIXTURES,
+            &[],
+            AMBIENT_TARGET,
+            "attempt + config.retries",
+            "attempt * config.retries",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bun_isolated_install_resolves_hoisted_react_types_builtin() {
+        round_trip_with_adapter(
+            "bun-builtin",
+            "typescript=builtin",
+            BUN_FIXTURES,
+            BUN_LINKS,
+            BUN_TARGET,
+            "previous + 1",
+            "previous + 2",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn nested_typescript_project_resolves_test_shim_builtin() {
         round_trip_with_adapter(
             "nested-builtin",
             "typescript=builtin",
             NESTED_FIXTURES,
+            &[],
             NESTED_TARGET,
             "identity(2)",
             "identity(7)",
@@ -358,6 +487,7 @@ mod corpus {
             "mixed-builtin",
             "typescript=builtin",
             MIXED_FIXTURES,
+            &[],
             MIXED_TARGET,
             "return 2;",
             "return 7;",
