@@ -35,7 +35,17 @@ use std::path::{Component, Path, PathBuf};
 pub type AdapterSpec = (String, Vec<String>);
 
 /// Languages that have an in-process implementation (`lang=builtin`).
-pub const BUILTIN_ADAPTERS: &[&str] = &["markdown", "css", "html", "config", "sql"];
+pub const BUILTIN_ADAPTERS: &[&str] = &[
+    "markdown",
+    "css",
+    "html",
+    "config",
+    "sql",
+    "hcl",
+    "sfc",
+    "python",
+    "typescript",
+];
 
 /// Longest accepted adapter language name.
 pub const MAX_LANGUAGE_LEN: usize = 64;
@@ -1269,10 +1279,23 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_builtin_comma_and_json_specs() {
-        assert_eq!(
-            parse_adapter_spec("sql=builtin").unwrap(),
-            spec("sql", &["builtin"])
-        );
+        for lang in [
+            "markdown",
+            "css",
+            "html",
+            "config",
+            "sql",
+            "hcl",
+            "sfc",
+            "python",
+            "typescript",
+        ] {
+            assert_eq!(
+                parse_adapter_spec(&format!("{lang}=builtin")).unwrap(),
+                spec(lang, &["builtin"])
+            );
+            assert!(!is_command_adapter(&spec(lang, &["builtin"])));
+        }
         assert_eq!(
             parse_adapter_spec("python=python3,-B,/x/sace_adapter_py.py").unwrap(),
             spec("python", &["python3", "-B", "/x/sace_adapter_py.py"])
@@ -1285,7 +1308,6 @@ pub(crate) mod tests {
             parse_adapter_spec(" swift =swift-adapter").unwrap(),
             spec("swift", &["swift-adapter"])
         );
-        assert!(!is_command_adapter(&spec("sql", &["builtin"])));
         assert!(is_command_adapter(&spec("go", &["go-adapter"])));
     }
 

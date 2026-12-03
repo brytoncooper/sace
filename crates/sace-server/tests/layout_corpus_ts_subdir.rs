@@ -86,18 +86,29 @@ mod corpus {
         }
     }
 
-    async fn round_trip(
+    fn has_ts_checker_on_path() -> bool {
+        ["tsgo", "tsc"]
+            .into_iter()
+            .any(|bin| sace_host::resolve_program(bin, None).is_some())
+    }
+
+    async fn round_trip_with_adapter(
         label: &str,
+        adapter_spec: &str,
         fixtures: &[(&str, &str)],
         target: &str,
         old: &str,
         new: &str,
     ) {
-        let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/dist/index.js");
-        if !adapter.is_file() {
+        let shared_node_modules =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/node_modules");
+        if adapter_spec == "typescript=builtin"
+            && !has_ts_checker_on_path()
+            && !shared_node_modules.is_dir()
+        {
             eprintln!(
-                "skipping {label}: TypeScript adapter not built at {}",
-                adapter.display()
+                "skipping {label}: neither tsgo/tsc on PATH nor {}",
+                shared_node_modules.display()
             );
             return;
         }
@@ -112,6 +123,16 @@ mod corpus {
             fs::write(file, bytes).unwrap();
         }
         git(&root, &["init", "-q"]);
+        if adapter_spec == "typescript=builtin"
+            && !has_ts_checker_on_path()
+            && shared_node_modules.is_dir()
+        {
+            let exclude = root.join(".git/info/exclude");
+            let mut body = fs::read_to_string(&exclude).unwrap_or_default();
+            body.push_str("\nnode_modules/\n");
+            fs::write(&exclude, body).unwrap();
+            sace_host::link_any(&shared_node_modules, &root.join("node_modules")).unwrap();
+        }
         git(&root, &["add", "--all"]);
         git(
             &root,
@@ -143,7 +164,7 @@ mod corpus {
                 .arg(&root)
                 .arg("--import")
                 .arg("--adapter")
-                .arg(format!("typescript=node,{}", adapter.display())),
+                .arg(adapter_spec),
         ))
         .unwrap();
         let base = registered["imported_commit_id"].as_str().unwrap();
@@ -207,7 +228,17 @@ mod corpus {
             )
             .await;
         assert_eq!(export["files_written"], json!([target]), "{export}");
-        assert_eq!(export["spliced"], json!([target]), "{export}");
+        if adapter_spec == "typescript=builtin" {
+            // Built-in Oxc stores lossless trivia symbols, so full projection is already
+            // byte-exact when surgical substring splicing cannot disambiguate whitespace trivia.
+            assert!(
+                export["spliced"] == json!([target])
+                    || export["full_projection"] == json!([target]),
+                "{export}"
+            );
+        } else {
+            assert_eq!(export["spliced"], json!([target]), "{export}");
+        }
         assert_eq!(git(&root, &diff_args), expected_diff);
         assert_eq!(
             git(
@@ -230,19 +261,116 @@ mod corpus {
         }
     }
 
+    async fn round_trip_stdio(
+        label: &str,
+        fixtures: &[(&str, &str)],
+        target: &str,
+        old: &str,
+        new: &str,
+    ) {
+        let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/ts/dist/index.js");
+        if !adapter.is_file() {
+            eprintln!(
+                "skipping {label}: TypeScript adapter not built at {}",
+                adapter.display()
+            );
+            return;
+        }
+        round_trip_with_adapter(
+            label,
+            &format!("typescript=node,{}", adapter.display()),
+            fixtures,
+            target,
+            old,
+            new,
+        )
+        .await;
+    }
+
+    const NESTED_TARGET: &str = "frontend/libs/a/src/math.ts";
+    const NESTED_FIXTURES: &[(&str, &str)] = &[
+        (
+            "frontend/tsconfig.base.json",
+            r#"{"compilerOptions":{"strict":true,"paths":{"@test/shim":["./tools/test-shim.d.ts"]}}}"#,
+        ),
+        (
+            "frontend/tools/test-shim.d.ts",
+            "export declare function identity(value: number): number;\n",
+        ),
+        (
+            "frontend/libs/a/tsconfig.json",
+            r#"{"extends":"../../tsconfig.base.json","include":["src"]}"#,
+        ),
+        (
+            NESTED_TARGET,
+            "import { identity } from '@test/shim';\n\nexport function total(): number {\n    return identity(2);\n}\n",
+        ),
+        (
+            "frontend/libs/a/src/caller.ts",
+            "import { total } from './math';\n\nexport function doubleTotal(): number {\n    return total() * 2;\n}\n",
+        ),
+    ];
+
+    const MIXED_TARGET: &str = "packages/web/src/value.ts";
+    const MIXED_FIXTURES: &[(&str, &str)] = &[
+        (
+            "packages/web/tsconfig.json",
+            r#"{"compilerOptions":{"strict":true,"jsx":"preserve"},"include":["src"]}"#,
+        ),
+        (
+            MIXED_TARGET,
+            "export function value(): number {\n    return 2;\n}\n",
+        ),
+        (
+            "packages/web/src/View.tsx",
+            "import { value } from './value';\n\nexport function View() {\n    return <>{value()}</>;\n}\n",
+        ),
+        (
+            "packages/legacy/tsconfig.json",
+            r#"{"compilerOptions":{"allowJs":true,"checkJs":true,"jsx":"preserve"},"include":["src"]}"#,
+        ),
+        (
+            "packages/legacy/src/label.js",
+            "export function label() {\n    return 'legacy';\n}\n",
+        ),
+        (
+            "packages/legacy/src/View.jsx",
+            "import { label } from './label';\n\nexport function LegacyView() {\n    return <>{label()}</>;\n}\n",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn nested_typescript_project_resolves_test_shim_builtin() {
+        round_trip_with_adapter(
+            "nested-builtin",
+            "typescript=builtin",
+            NESTED_FIXTURES,
+            NESTED_TARGET,
+            "identity(2)",
+            "identity(7)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_projects_keep_javascript_and_jsx_byte_exact_builtin() {
+        round_trip_with_adapter(
+            "mixed-builtin",
+            "typescript=builtin",
+            MIXED_FIXTURES,
+            MIXED_TARGET,
+            "return 2;",
+            "return 7;",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn nested_typescript_project_resolves_test_shim() {
-        let target = "frontend/libs/a/src/math.ts";
-        round_trip(
+        round_trip_stdio(
             "nested",
-            &[
-                ("frontend/tsconfig.base.json", r#"{"compilerOptions":{"strict":true,"paths":{"@test/shim":["./tools/test-shim.d.ts"]}}}"#),
-                ("frontend/tools/test-shim.d.ts", "export declare function identity(value: number): number;\n"),
-                ("frontend/libs/a/tsconfig.json", r#"{"extends":"../../tsconfig.base.json","include":["src"]}"#),
-                (target, "import { identity } from '@test/shim';\n\nexport function total(): number {\n    return identity(2);\n}\n"),
-                ("frontend/libs/a/src/caller.ts", "import { total } from './math';\n\nexport function doubleTotal(): number {\n    return total() * 2;\n}\n"),
-            ],
-            target,
+            NESTED_FIXTURES,
+            NESTED_TARGET,
             "identity(2)",
             "identity(7)",
         )
@@ -251,18 +379,10 @@ mod corpus {
 
     #[tokio::test]
     async fn mixed_projects_keep_javascript_and_jsx_byte_exact() {
-        let target = "packages/web/src/value.ts";
-        round_trip(
+        round_trip_stdio(
             "mixed",
-            &[
-                ("packages/web/tsconfig.json", r#"{"compilerOptions":{"strict":true,"jsx":"preserve"},"include":["src"]}"#),
-                (target, "export function value(): number {\n    return 2;\n}\n"),
-                ("packages/web/src/View.tsx", "import { value } from './value';\n\nexport function View() {\n    return <>{value()}</>;\n}\n"),
-                ("packages/legacy/tsconfig.json", r#"{"compilerOptions":{"allowJs":true,"checkJs":true,"jsx":"preserve"},"include":["src"]}"#),
-                ("packages/legacy/src/label.js", "export function label() {\n    return 'legacy';\n}\n"),
-                ("packages/legacy/src/View.jsx", "import { label } from './label';\n\nexport function LegacyView() {\n    return <>{label()}</>;\n}\n"),
-            ],
-            target,
+            MIXED_FIXTURES,
+            MIXED_TARGET,
             "return 2;",
             "return 7;",
         )

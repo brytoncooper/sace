@@ -42,6 +42,8 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
     }
     let mut languages = BTreeSet::new();
     let mut project_roots = BTreeSet::new();
+    let mut enable_typescript = false;
+    let mut enable_sfc = false;
     let mut enable_python = false;
     let paths = String::from_utf8_lossy(&output.stdout);
     for path in paths.split_terminator('\0').map(Path::new) {
@@ -49,13 +51,11 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
             Some("rs") => {
                 languages.insert(("rust", "sace-adapter-rs", "", ""));
             }
-            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx") => {
-                languages.insert((
-                    "typescript",
-                    "sace-adapter-ts",
-                    "node",
-                    "sace-adapter-ts.js",
-                ));
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
+                enable_typescript = true;
+            }
+            Some("vue" | "svelte" | "astro") => {
+                enable_sfc = true;
             }
             Some("py" | "pyi") => enable_python = true,
             Some("qnt") => {
@@ -94,6 +94,12 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>();
+    if enable_typescript {
+        adapters.push("typescript=builtin".into());
+    }
+    if enable_sfc {
+        adapters.push("sfc=builtin".into());
+    }
     if enable_python {
         adapters.push("python=builtin".into());
     }
@@ -140,14 +146,99 @@ fn program_in(bin: &Path, name: &str, path: &std::ffi::OsStr) -> Option<PathBuf>
         .and_then(|path| std::path::absolute(path).ok())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::program_in;
+    use super::detect;
     use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn git_init_with_files(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("sace-detect-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        for &(rel, body) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, body).unwrap();
+        }
+        let add = Command::new("git")
+            .args(["add", "--all"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        root
+    }
+
+    fn detect_with_empty_home(root: &Path) -> super::Detection {
+        let home = root.join(".empty-sace-home");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        detect(root, &home).unwrap()
+    }
+
+    #[test]
+    fn enables_builtin_ts_sfc_and_python_only_when_matching_files_exist() {
+        let ts_repo = git_init_with_files(
+            "ts-only",
+            &[
+                ("src/app.ts", "export const x = 1;\n"),
+                ("src/mod.mjs", "export default 1;\n"),
+            ],
+        );
+        let ts = detect_with_empty_home(&ts_repo);
+        assert!(ts.adapters.iter().any(|a| a == "typescript=builtin"));
+        assert!(!ts.adapters.iter().any(|a| a == "sfc=builtin"));
+        assert!(!ts.adapters.iter().any(|a| a == "python=builtin"));
+        assert!(ts.missing_adapters.is_empty(), "{:?}", ts.missing_adapters);
+        fs::remove_dir_all(&ts_repo).unwrap();
+
+        let sfc_repo = git_init_with_files(
+            "sfc-only",
+            &[("src/App.vue", "<template><div/></template>\n")],
+        );
+        let sfc = detect_with_empty_home(&sfc_repo);
+        assert!(sfc.adapters.iter().any(|a| a == "sfc=builtin"));
+        assert!(!sfc.adapters.iter().any(|a| a == "typescript=builtin"));
+        assert!(!sfc.adapters.iter().any(|a| a == "python=builtin"));
+        assert!(
+            sfc.missing_adapters.is_empty(),
+            "{:?}",
+            sfc.missing_adapters
+        );
+        fs::remove_dir_all(&sfc_repo).unwrap();
+
+        let py_repo = git_init_with_files("py-only", &[("app/main.py", "x = 1\n")]);
+        let py = detect_with_empty_home(&py_repo);
+        assert!(py.adapters.iter().any(|a| a == "python=builtin"));
+        assert!(!py.adapters.iter().any(|a| a == "typescript=builtin"));
+        assert!(!py.adapters.iter().any(|a| a == "sfc=builtin"));
+        assert!(py.missing_adapters.is_empty(), "{:?}", py.missing_adapters);
+        fs::remove_dir_all(&py_repo).unwrap();
+
+        let docs_repo = git_init_with_files("docs-only", &[("README.md", "# Hi\n")]);
+        let docs = detect_with_empty_home(&docs_repo);
+        assert!(!docs.adapters.iter().any(|a| a == "typescript=builtin"));
+        assert!(!docs.adapters.iter().any(|a| a == "sfc=builtin"));
+        assert!(!docs.adapters.iter().any(|a| a == "python=builtin"));
+        assert!(docs.missing_adapters.is_empty());
+        fs::remove_dir_all(&docs_repo).unwrap();
+    }
 
     /// #221: a PATH hit is stored as found (the Homebrew / Volta symlink), not its target.
+    #[cfg(unix)]
     #[test]
     fn detected_programs_keep_the_path_entry_they_were_found_at() {
+        use super::program_in;
+
         let root = std::env::temp_dir().join(format!("sace-detect-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cellar = root.join("Cellar/node/23.1.0/bin");
