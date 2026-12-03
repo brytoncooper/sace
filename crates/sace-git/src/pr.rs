@@ -59,13 +59,7 @@ impl GitTarget {
     /// Refuse a name that is not a plain remote / branch / ref before it reaches a refspec or ref
     /// lookup: `[bridges.git]` comes from the agent-editable `sace.toml`.
     fn check(&self, repo: &Path) -> Result<(), GitBridgeError> {
-        let plain = |name: &str| {
-            !name.is_empty()
-                && !name.starts_with('-')
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-        };
+        let plain = is_plain_git_name;
         if !plain(&self.remote) {
             return Err(GitBridgeError::Invalid(format!(
                 "invalid remote `{}`",
@@ -774,5 +768,45 @@ fn append_export_section(body: &str, section: &str) -> String {
         block
     } else {
         format!("{}\n\n{block}", body.trim_end())
+    }
+}
+
+/// Whether `name` is a plain Git remote / branch / ref name (#223): non-empty ASCII letters,
+/// digits, `.`, `_`, `/` and `-`, never starting with `-`. Such a name can never be read by `git`
+/// as an option (`--upload-pack=...`), a URL (`ext::...`, `host:path`) or a revision expression
+/// (`main^{tree}`, `@{-1}`).
+#[must_use]
+pub fn is_plain_git_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+}
+
+/// Refuse `opts`' remote, branch and tracking ref before any of them reaches `git` (#223): each
+/// must be a plain name ([`is_plain_git_name`], the same check as an `export_pr` target) and
+/// `remote` must be one the checkout already configures (`git remote`), so neither a caller nor
+/// an agent-edited `[bridges.git]` can smuggle an option, a URL or a path into `git fetch`.
+pub(crate) fn check_pull_target(
+    repo: &Path,
+    opts: &crate::PullOptions<'_>,
+) -> Result<(), GitBridgeError> {
+    GitTarget {
+        remote: opts.remote.to_string(),
+        branch: opts.remote_branch.to_string(),
+        tracking_ref: opts.tracking_ref.to_string(),
+    }
+    .check(repo)?;
+    if git(repo, &["remote"])?
+        .lines()
+        .any(|name| name == opts.remote)
+    {
+        Ok(())
+    } else {
+        Err(GitBridgeError::Invalid(format!(
+            "remote `{}` is not configured in this checkout (`git remote`)",
+            opts.remote
+        )))
     }
 }

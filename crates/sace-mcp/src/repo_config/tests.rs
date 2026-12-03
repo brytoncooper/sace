@@ -213,6 +213,38 @@ fn tracking_ref_main_and_option_like_git_names_are_refused() {
         "bridges.git.remote",
         "`-`",
     );
+    // #223: `[bridges.git]` names must be plain, so a value `git` would read as a transport or
+    // URL (`ext::`, `host:path`) or a revision expression never reaches `git fetch`.
+    for (text, key) in [
+        (
+            "[bridges.git]\nremote = \"ext::sh\"\n",
+            "bridges.git.remote",
+        ),
+        (
+            "[bridges.git]\nremote = \"evil.example:repo\"\n",
+            "bridges.git.remote",
+        ),
+        (
+            "[bridges.git]\nbranch = \"main^{tree}\"\n",
+            "bridges.git.branch",
+        ),
+        (
+            "[bridges.git]\ntracking_ref = \"origin@{1}\"\n",
+            "bridges.git.tracking_ref",
+        ),
+    ] {
+        assert_issue(text, key, "plain Git name");
+    }
+    let err = LocalConfig::parse("[bridges.git]\nremote = \"ext::sh\"\n").unwrap_err();
+    assert_eq!(err[0].key, "bridges.git.remote");
+    let c = RepoConfig::parse(
+        "[bridges.git]\nremote = \"upstream\"\nbranch = \"release/1.0\"\n\
+         tracking_ref = \"upstream-release_1.0\"\n",
+    )
+    .unwrap();
+    assert_eq!(c.git.remote.as_deref(), Some("upstream"));
+    assert_eq!(c.git.branch.as_deref(), Some("release/1.0"));
+    assert_eq!(c.git.tracking_ref.as_deref(), Some("upstream-release_1.0"));
 }
 
 #[test]
