@@ -112,11 +112,6 @@ pub struct McpServer {
     response_budget: Option<token_budget::TokenBudget>,
 }
 
-struct ImportedCreation {
-    symbol: SymbolVersion,
-    ranks: Option<BTreeMap<SymbolId, u64>>,
-}
-
 /// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
 pub type ExportReceipt = (
     SymbolId,
@@ -410,7 +405,7 @@ impl McpServer {
         mut overlay: sace_model::Snapshot,
         mut symbol: SymbolVersion,
         placement: &sace_engine::commit::SymbolPlacement,
-    ) -> Option<ImportedCreation> {
+    ) -> Option<SymbolVersion> {
         use sace_engine::commit::{SymbolPlacement, placement_ranks};
 
         let cid = &symbol.container_id;
@@ -462,31 +457,7 @@ impl McpServer {
                     || !overlay.symbols.contains_key(&candidate.symbol_id))
         });
         let candidate = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        let ranks = positioned.and_then(|_| {
-            let mut imported_order = Vec::new();
-            let mut ranks = BTreeMap::new();
-            for old_id in &overlay.containers.get(cid)?.members {
-                let next = if *old_id == id {
-                    candidate
-                } else {
-                    let next = imported.symbols.get(old_id)?;
-                    if next.body != overlay.symbols[old_id].body {
-                        return None;
-                    }
-                    next
-                };
-                imported_order.push((next.order_rank, &next.symbol_id));
-                ranks.insert(old_id.clone(), next.order_rank);
-            }
-            imported_order.is_sorted().then_some(ranks)
-        });
-        Some(ImportedCreation {
-            symbol: candidate.clone(),
-            ranks,
-        })
+        matches.next().is_none().then(|| candidate.clone())
     }
 
     /// Container `cid` at `tx.base + staged` (`None` when absent or deleted in the tx).
@@ -2845,28 +2816,21 @@ impl McpServer {
                             sym_ver: 0,
                             source_line: None,
                         };
-                        let mut canonical_ranks = None;
+                        let mut canonical_rank = None;
                         if let Ok(placement) = &placement
                             && let Ok(overlay) = self.commit_engine.tx_overlay_closure(
                                 store, tx_id, &BTreeSet::from([sv.container_id.clone()]),
                             )
-                            && let Some(ImportedCreation { symbol: imported, ranks }) = Self::imported_creation(
+                            && let Some(imported) = Self::imported_creation(
                                 adapter, overlay, sv.clone(), placement,
                             )
                         {
                             if !explicit_scope && str_param(&req.params, "symbol_id").is_none()
                                 && !taken(&imported.symbol_id)
                             {
-                                canonical_ranks = ranks.map(|mut ranks| {
-                                    if let Some(rank) = ranks.remove(&sv.symbol_id) {
-                                        ranks.insert(imported.symbol_id.clone(), rank);
-                                    }
-                                    ranks
-                                });
                                 sv.symbol_id = imported.symbol_id;
-                            } else if sv.symbol_id == imported.symbol_id {
-                                canonical_ranks = ranks;
                             }
+                            canonical_rank = Some(imported.order_rank);
                             if str_param(&req.params, "display_name").is_none() {
                                 sv.display_name = imported.display_name;
                             }
@@ -2889,9 +2853,9 @@ impl McpServer {
                             sv.contract = imported.contract;
                         }
                         sv.rehash();
-                        Ok((sv, contract_override, canonical_ranks))
+                        Ok((sv, contract_override, canonical_rank))
                     })
-                    .and_then(|(sv, contract_override, canonical_ranks)| {
+                    .and_then(|(sv, contract_override, canonical_rank)| {
                         let sid = sv.symbol_id.clone();
                         let meta = json!({
                             "symbol_id": sid,
@@ -2911,7 +2875,7 @@ impl McpServer {
                                 tx_id,
                                 sv,
                                 contract_override,
-                                (&placement, canonical_ranks.as_ref()),
+                                (&placement, canonical_rank),
                             )
                             .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))?;
                         let mut out = Self::staged_result(

@@ -3256,6 +3256,16 @@ pub fn placement_ranks(
     anchor: &str,
     after: bool,
 ) -> Result<(u64, Vec<SymbolVersion>), CommitError> {
+    placement_ranks_with_candidate(members, container_id, anchor, after, None)
+}
+
+fn placement_ranks_with_candidate(
+    members: &BTreeMap<SymbolId, SymbolVersion>,
+    container_id: &str,
+    anchor: &str,
+    after: bool,
+    candidate: Option<u64>,
+) -> Result<(u64, Vec<SymbolVersion>), CommitError> {
     let mut order: Vec<&SymbolVersion> = members.values().collect();
     order.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
     let Some(pos) = order.iter().position(|sv| sv.symbol_id == anchor) else {
@@ -3263,6 +3273,14 @@ pub fn placement_ranks(
             "anchor `{anchor}` is not a live symbol of container `{container_id}`"
         )));
     };
+    let slot = pos + usize::from(after);
+    let predecessor = slot.checked_sub(1).and_then(|i| order.get(i));
+    if let Some(rank) = candidate
+        && predecessor.is_none_or(|sv| sv.order_rank < rank)
+        && order.get(slot).is_none_or(|sv| rank < sv.order_rank)
+    {
+        return Ok((rank, Vec::new()));
+    }
     let anchor_rank = members.get(anchor).map_or(0, |sv| sv.order_rank);
     let (rank, first_follower) = if after {
         (anchor_rank.saturating_add(1), pos + 1)
@@ -3321,8 +3339,8 @@ impl CommitEngine {
         )
     }
 
-    /// Stage a positioned create with adapter-imported ranks for the same projection order.
-    /// The rank map includes the new symbol and any existing members whose ranks may change.
+    /// Use the imported rank for the new symbol when it fits strictly between its neighbors.
+    /// Otherwise use the ordinary placement plan, including any bumps it requires.
     ///
     /// # Errors
     /// See [`Self::stage_create_symbol_placed`].
@@ -3333,7 +3351,7 @@ impl CommitEngine {
         tx_id: TxId,
         mut symbol: SymbolVersion,
         contract_override: Option<Contract>,
-        order: (&SymbolPlacement, Option<&BTreeMap<SymbolId, u64>>),
+        order: (&SymbolPlacement, Option<u64>),
     ) -> Result<Vec<Diagnostic>, CommitError> {
         let (placement, canonical) = order;
         let (anchor, after) = match placement {
@@ -3349,24 +3367,8 @@ impl CommitEngine {
             return Err(CommitError::ContainerNotFound(cid));
         }
         let members = Self::staged_live_members(store, tx, &cid)?;
-        let (mut rank, mut bumped) = placement_ranks(&members, &cid, anchor, after)?;
-        if let Some(ranks) = canonical
-            && let Some(&canonical_rank) = ranks.get(&symbol.symbol_id)
-        {
-            rank = canonical_rank;
-            bumped = members
-                .into_values()
-                .filter_map(|mut member| {
-                    let &next = ranks.get(&member.symbol_id)?;
-                    if next == member.order_rank {
-                        return None;
-                    }
-                    member.order_rank = next;
-                    member.rehash();
-                    Some(member)
-                })
-                .collect();
-        }
+        let (rank, bumped) =
+            placement_ranks_with_candidate(&members, &cid, anchor, after, canonical)?;
         let extra = bumped
             .iter()
             .filter(|sv| !tx.writes.contains_key(&sv.symbol_id))
