@@ -302,6 +302,22 @@ impl MergeEngine {
         commit_ids: &[CommitId],
         resolutions: &BTreeMap<SymbolId, String>,
     ) -> Result<MergeOutcome, StoreError> {
+        Self::merge_with_synthesized(
+            store,
+            adapter,
+            commit_ids,
+            resolutions,
+            &mut BTreeSet::new(),
+        )
+    }
+
+    fn merge_with_synthesized(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        commit_ids: &[CommitId],
+        resolutions: &BTreeMap<SymbolId, String>,
+        synthesized: &mut BTreeSet<SymbolId>,
+    ) -> Result<MergeOutcome, StoreError> {
         let unique_cids: BTreeSet<CommitId> = commit_ids.iter().cloned().collect();
         if unique_cids.is_empty() {
             return Err(StoreError::Backend(
@@ -444,6 +460,7 @@ impl MergeEngine {
                 combined.meta_commit.clone_from(&mw.meta_commit);
                 combined.sym_ver = bw.sym_ver.max(mw.sym_ver);
                 combined.rehash();
+                synthesized.insert(sid.clone());
                 merged_syms.insert(sid.clone(), combined);
             } else if let Some(resolved) = resolutions
                 .get(sid)
@@ -753,7 +770,14 @@ impl MergeEngine {
         all_parents.insert(target_head.clone());
         let parents_vec: Vec<CommitId> = all_parents.into_iter().collect();
 
-        match Self::merge_commits_with_resolutions(store, adapter, &parents_vec, resolutions)? {
+        let mut synthesized = BTreeSet::new();
+        match Self::merge_with_synthesized(
+            store,
+            adapter,
+            &parents_vec,
+            resolutions,
+            &mut synthesized,
+        )? {
             MergeOutcome::Conflicts(c) => Ok(Err(c)),
             MergeOutcome::Merged(mut snap) => {
                 let mut max_seq = target_commit.seq;
@@ -761,7 +785,17 @@ impl MergeEngine {
                     max_seq = max_seq.max(store.get_commit(p)?.seq);
                 }
                 let next_seq = max_seq + 1;
-                let written: BTreeSet<SymbolId> = snap.symbols.keys().cloned().collect();
+                let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
+                let written = snap
+                    .symbols
+                    .iter()
+                    .filter(|(sid, sv)| {
+                        synthesized.contains(*sid)
+                            || resolutions.contains_key(*sid)
+                            || target_snap.symbols.get(*sid) != Some(*sv)
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
 
                 // Build deterministic N-parent merge commit and stamp synthesized symbols' `last_commit`.
                 let provisional_id = Commit::new(
@@ -769,7 +803,7 @@ impl MergeEngine {
                     snap.snapshot_id.clone(),
                     agent_id.into(),
                     next_seq,
-                    written.clone(),
+                    written,
                 );
                 for (sid, sv) in &mut snap.symbols {
                     if resolutions.contains_key(sid) {
@@ -779,7 +813,7 @@ impl MergeEngine {
                         sv.meta_commit.clone_from(&provisional_id.commit_id);
                         sv.sym_ver = next_seq;
                         sv.rehash();
-                    } else if sv.last_commit != sv.body_commit || sv.last_commit != sv.meta_commit {
+                    } else if synthesized.contains(sid) {
                         sv.last_commit.clone_from(&provisional_id.commit_id);
                         sv.sym_ver = next_seq;
                         sv.rehash();
@@ -787,7 +821,6 @@ impl MergeEngine {
                 }
                 snap.compute_id();
                 // O(k) delta commit vs the target's HEAD (#79), never a full HEAD-index rebuild.
-                let target_snap = store.get_snapshot(&target_commit.snapshot_id)?;
                 let final_commit = crate::store::commit_snapshot_onto(
                     store,
                     target_ref,
@@ -1226,6 +1259,44 @@ mod tests {
         let checked = adapter.checked.lock().unwrap();
         let last = checked.last().unwrap();
         assert!(last.contains("f") && last.contains("h"), "{last:?}");
+    }
+
+    #[test]
+    fn merge_preserves_inherited_symbols_with_split_provenance() {
+        let (mut store, root) = resolution_repo();
+        let base_commit = store.get_commit(&root).unwrap();
+        let mut base = store.get_snapshot(&base_commit.snapshot_id).unwrap();
+        let h = base.symbols.get_mut("h").unwrap();
+        h.body = "fn h() { call:f } // previously edited".into();
+        h.last_commit.clone_from(&root);
+        h.body_commit.clone_from(&root);
+        h.rehash();
+        base.compute_id();
+        let inherited = base.symbols["h"].clone();
+        let base = Commit::new(
+            vec![root.clone()],
+            store.put_snapshot(base).unwrap(),
+            "fixture",
+            base_commit.seq + 1,
+            BTreeSet::from(["h".into()]),
+        );
+        let base = store.put_commit(base).unwrap();
+        let left = branch(&mut store, &base, "left", &[("f", "fn f() { left }")]);
+        let right = branch(&mut store, &base, "right", &[("g", "fn g() { right }")]);
+        store.cas_ref("main", Some(&root), left).unwrap();
+
+        let merge = MergeEngine::merge_into_ref(
+            &mut store,
+            &BodyAdapter::default(),
+            &[right],
+            "main",
+            "merger",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(merge.written_symbols, BTreeSet::from(["g".into()]));
+        let (_, merged) = store.head_snapshot("main").unwrap();
+        assert_eq!(merged.symbols["h"], inherited);
     }
 
     #[test]
