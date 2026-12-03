@@ -32,6 +32,7 @@
 #        ./check.sh policy_gate Model 31: repository policy at commit and after rebase (#202)
 #        ./check.sh sgp_pipeline Model 32: SGP pipeline isolation, cleanup, and bounded rebase (#201)
 #        ./check.sh warm_sandbox_pool Model 33: shared warm sandbox pool and delta-reset isolation (#216)
+#        ./check.sh scratch_gc  Model 34: dead-PID & stale scratch / cargo-target GC (#231)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
@@ -933,6 +934,24 @@ check_warm_sandbox_pool() {
   echo
 }
 
+check_scratch_gc() {
+  local f=scratch_gc.qnt
+  echo "#### Model 34: dead-PID & stale scratch / cargo-target GC ($f) (#231)"
+  tlc $f "real: all five scratch GC invariants (exhaustive)" scratch_gc_real \
+    "invLivePidNeverDeleted invActiveScratchPreserved invSizeCapPreservesLive invShutdownOnlyDeletesSelf invDeadTargetsReclaimable" ok
+  tlc $f "bug: Unknown treated as Dead -> live PID dir deleted" scratch_gc_bug "invLivePidNeverDeleted" violation
+  tlc $f "bug: size cap skips liveness -> live target evicted" scratch_gc_bug_evict_live "invSizeCapPreservesLive" violation
+  tlc $f "bug: TTL ignores lease -> in-flight scratch removed" scratch_gc_bug_ttl_only "invActiveScratchPreserved" violation
+  tlc $f "bug: lease leaks on crash -> dead target stuck" scratch_gc_bug_lease_leak "invDeadTargetsReclaimable" violation
+  tlc $f "bug: shutdown prefix match -> -p12 removed by p1" scratch_gc_bug_shutdown_prefix "invShutdownOnlyDeletesSelf" violation
+  tlc $f "reachable: startup sweep reclaims a dead target" scratch_gc_real "not(obsStartupSweepReclaimsDeadTarget)" violation
+  tlc $f "reachable: periodic sweep reclaims stale scratch" scratch_gc_real "not(obsPeriodicSweepReclaimsStaleScratch)" violation
+  tlc $f "reachable: size-cap LRU evicts a dead target" scratch_gc_real "not(obsSizeCapEvicts)" violation
+  tlc $f "reachable: shutdown removes its own -p<self> dirs" scratch_gc_real "not(obsShutdownCleansSelf)" violation
+  tlc $f "reachable: restarted PID sweeps another dead PID" scratch_gc_real "not(obsRestartSweepsOtherPid)" violation
+  echo
+}
+
 case "$which" in
   traces)    check_traces; failed=$? ;;
   gc)        check_gc ;;
@@ -968,8 +987,9 @@ case "$which" in
   policy_gate) check_policy_gate ;;
   sgp_pipeline) check_sgp_pipeline ;;
   warm_sandbox_pool) check_warm_sandbox_pool ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, merge, commit, warnings, traces or all)"; exit 2 ;;
+  scratch_gc) check_scratch_gc ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

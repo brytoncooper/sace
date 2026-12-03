@@ -1762,6 +1762,14 @@ impl RepoHandle {
     /// Resolve and plan `run_tests` under the runtime's locks, then take a warm workspace slot
     /// and execute with the server and store locks released.
     fn mcp_run_tests(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
+        let Some(_target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+            return tool_reply(
+                call.id.clone(),
+                false,
+                no_warnings(),
+                json!({ "error": "server is shutting down" }),
+            );
+        };
         let pending = match self
             .mcp()
             .begin_run_tests(session_key, call.args, call.tx_id)
@@ -3252,6 +3260,14 @@ impl RepoHandle {
     /// per-slot Cargo target dirs), the command runs holding NO server or store lock; only
     /// planning and the final edge recording take them.
     fn mcp_run_tests_traced(&self, call: &ToolCall<'_>) -> Value {
+        let Some(_target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+            return tool_reply(
+                call.id.clone(),
+                false,
+                no_warnings(),
+                json!({ "error": "server is shutting down" }),
+            );
+        };
         let is_cargo = is_cargo_run(call.args);
         let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
         let adapter = self.adapter();

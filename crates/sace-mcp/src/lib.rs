@@ -2980,11 +2980,20 @@ impl McpServer {
 
             "gc_sweep" => {
                 let reclaimed = store.gc_sweep();
-                Ok(json!({
+                let mut reply = json!({
                     "reclaimed_snapshots": reclaimed,
                     "active_txs": self.commit_engine.active_tx_count(),
                     "staged_writes": self.commit_engine.total_staged_writes(),
-                }))
+                });
+                // #231: a process that opted in (`sace-server serve`) also reaps the orphaned
+                // scratch / Cargo target dirs of dead processes under its temp dir.
+                if let Some(temp_dir) = scratch_gc::gc_sweep_scratch_root() {
+                    let now = std::time::UNIX_EPOCH
+                        + std::time::Duration::from_millis(self.clock.0.now_ms());
+                    let config = scratch_gc::ScratchSweepConfig::from_env(now);
+                    reply["scratch"] = scratch_gc::sweep_stale_scratch(temp_dir, &config).to_json();
+                }
+                Ok(reply)
             }
 
             "create_branch" | "list_branches" | "delete_branch" => {
@@ -3452,6 +3461,8 @@ pub fn instructions_for_profile(profile: ToolProfile) -> &'static str {
         ToolProfile::Core | ToolProfile::Graph | ToolProfile::Full => SACE_MCP_AGENT_INSTRUCTIONS,
     }
 }
+
+pub mod scratch_gc;
 
 /// Use Git's visible path list for built-in routes when the source is a worktree.
 pub fn git_import_candidates(root: &str) -> Result<Option<Vec<String>>, String> {
