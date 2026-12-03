@@ -1957,19 +1957,17 @@ fn create_declaration(
     adapter: &dyn LanguageAdapter,
     path: &str,
     body: &str,
-    before: Option<&str>,
+    placement: Option<(&str, &str)>,
 ) -> String {
     let mut server = McpServer::new(2, 10);
     let tx = call(&mut server, store, adapter, "begin_tx", json!({}))["tx_id"]
         .as_u64()
         .unwrap();
-    let created = call(
-        &mut server,
-        store,
-        adapter,
-        "create_symbol",
-        json!({ "tx_id": tx, "path": path, "body": body, "before_symbol_id": before }),
-    );
+    let mut params = json!({ "tx_id": tx, "path": path, "body": body });
+    if let Some((key, anchor)) = placement {
+        params[key] = json!(anchor);
+    }
+    let created = call(&mut server, store, adapter, "create_symbol", params);
     call(
         &mut server,
         store,
@@ -2038,37 +2036,49 @@ const ZED: &str = "## Zed\n\nLast body.\n\n";
 const ADDED: &str = "## Added\n\nNew body.\n\n";
 
 #[test]
-fn positioned_markdown_creation_round_trips_with_identical_versions() {
-    let repo = init_repo("positioned_markdown_round_trip");
+fn positioned_markdown_creation_preserves_existing_versions() {
+    let repo = init_repo("positioned_markdown_versions");
     let path = "guide.md";
     write(&repo, path, &format!("{GUIDE}{ZED}"));
     let adapter = sace_adapter_md::MarkdownAdapter::new();
     let before = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let zed = find(&before, "Zed").symbol_id.clone();
-    let mut store = open_store("positioned_markdown_round_trip");
-    store.ensure_root(before.clone(), "main").unwrap();
-    let id = create_declaration(&mut store, &adapter, path, ADDED, Some(&zed));
-    let (_, authored) = store.head_snapshot("main").unwrap();
-    let projection = adapter
-        .project_container(&authored, &authored.symbols[&id].container_id)
-        .unwrap();
-    assert_eq!(projection.files[path], format!("{GUIDE}{ADDED}{ZED}"));
-    write(&repo, path, &projection.files[path]);
-    let imported = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    for (id, symbol) in &authored.symbols {
-        assert_eq!(
-            symbol.version_hash, imported.symbols[id].version_hash,
-            "{id}"
-        );
-    }
-    for (id, previous) in before.symbols {
-        let mut expected = previous;
-        if id == zed {
-            // One-based imported ranks shift after an insertion.
-            expected.order_rank += 1024;
-            expected.rehash();
+    let existing = find(&before, "Existing");
+    let zed = find(&before, "Zed");
+    for (tag, sparse) in [("dense_ranks", false), ("sparse_ranks", true)] {
+        let mut base = before.clone();
+        if sparse {
+            let follower = base.symbols.get_mut(&zed.symbol_id).unwrap();
+            follower.order_rank += 1024;
+            follower.rehash();
+            base.compute_id();
         }
-        assert_eq!(authored.symbols[&id].version_hash, expected.version_hash);
+        let mut store = open_store(tag);
+        store.ensure_root(base.clone(), "main").unwrap();
+        let id = create_declaration(
+            &mut store,
+            &adapter,
+            path,
+            ADDED,
+            Some(("after_symbol_id", &existing.symbol_id)),
+        );
+        let (_, authored) = store.head_snapshot("main").unwrap();
+        let added = &authored.symbols[&id];
+        let projection = adapter
+            .project_container(&authored, &added.container_id)
+            .unwrap();
+        assert_eq!(projection.files[path], format!("{GUIDE}{ADDED}{ZED}"));
+        assert_eq!(added.namespace, existing.namespace);
+        assert_eq!(
+            added.order_rank,
+            if sparse {
+                zed.order_rank
+            } else {
+                existing.order_rank + 1
+            }
+        );
+        for (id, previous) in base.symbols {
+            assert_eq!(authored.symbols[&id].version_hash, previous.version_hash);
+        }
     }
 }
 
@@ -2100,7 +2110,7 @@ enum MarkdownLanding {
     Rebase,
     WhitespaceEdit,
     Reorder,
-    Positioned,
+    TeammateEditAfterPositionedCreate,
 }
 
 #[test]
@@ -2116,22 +2126,22 @@ fn pull_conflicts_when_reviewer_reorders_the_exported_section() {
 }
 
 #[test]
-fn pull_recognizes_positioned_markdown_creation_after_squash() {
-    markdown_landing("created_section_positioned", MarkdownLanding::Positioned);
+fn pull_merges_teammate_edit_to_later_section_after_positioned_create() {
+    markdown_landing(
+        "teammate_edits_later_section",
+        MarkdownLanding::TeammateEditAfterPositionedCreate,
+    );
 }
 
 fn markdown_landing(tag: &str, landing: MarkdownLanding) {
-    let squash = matches!(
-        landing,
-        MarkdownLanding::Squash | MarkdownLanding::Positioned
-    );
+    let squash = matches!(landing, MarkdownLanding::Squash);
     let review = matches!(
         landing,
         MarkdownLanding::WhitespaceEdit | MarkdownLanding::Reorder
     );
     let with_zed = matches!(
         landing,
-        MarkdownLanding::Reorder | MarkdownLanding::Positioned
+        MarkdownLanding::Reorder | MarkdownLanding::TeammateEditAfterPositionedCreate
     );
     let base = if with_zed {
         format!("{GUIDE}{ZED}")
@@ -2162,9 +2172,40 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
         .record_git_ref_cursor("origin-main", &sha, &root)
         .unwrap();
 
-    let positioned = matches!(landing, MarkdownLanding::Positioned);
-    let anchor = positioned.then(|| find(&before, "Zed").symbol_id.as_str());
-    let id = create_declaration(&mut store, &adapter, "guide.md", ADDED, anchor);
+    if matches!(landing, MarkdownLanding::TeammateEditAfterPositionedCreate) {
+        let existing = find(&before, "Existing");
+        let zed = find(&before, "Zed");
+        let id = create_declaration(
+            &mut store,
+            &adapter,
+            "guide.md",
+            ADDED,
+            Some(("before_symbol_id", &existing.symbol_id)),
+        );
+        let teammate_body = ZED.replace("Last body.", "Teammate changed this.");
+        write(&repo, "guide.md", &format!("{GUIDE}{teammate_body}"));
+        git(&repo, &["commit", "-qam", "Teammate edits Zed"]);
+        git(&repo, &["push", "-q", "origin", "main"]);
+
+        let pull = sace_git::pull_from_git(
+            &mut store,
+            &adapter,
+            &repo,
+            &sace_git::PullOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pull.outcome, sace_git::PullOutcome::Merged, "{pull:?}");
+        assert!(pull.conflicts.is_empty(), "{pull:?}");
+        assert_eq!(
+            pull.sync.symbols_written,
+            BTreeSet::from([zed.symbol_id.clone()])
+        );
+        let (_, merged) = store.head_snapshot("main").unwrap();
+        assert_eq!(merged.symbols[&id].body, ADDED);
+        assert_eq!(merged.symbols[&zed.symbol_id].body, teammate_body);
+        return;
+    }
+    let id = create_declaration(&mut store, &adapter, "guide.md", ADDED, None);
     let report = sace_git::pr::export_pr(
         &mut store,
         &adapter,
@@ -2217,11 +2258,7 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
     if !review {
         assert_eq!(
             fs::read_to_string(repo.join("guide.md")).unwrap(),
-            if positioned {
-                format!("{GUIDE}{ADDED}{ZED}")
-            } else {
-                format!("{base}{ADDED}")
-            }
+            format!("{base}{ADDED}")
         );
     }
     git(&repo, &["push", "-q", "origin", "HEAD:main"]);
@@ -2243,7 +2280,11 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
         !review,
         "{pull:?}"
     );
-    assert!(pull.sync.symbols_written.contains(&id));
+    if matches!(landing, MarkdownLanding::Squash | MarkdownLanding::Rebase) {
+        assert_eq!(pull.sync.symbols_written, BTreeSet::from([id.clone()]));
+    } else {
+        assert!(pull.sync.symbols_written.contains(&id));
+    }
     if matches!(landing, MarkdownLanding::Reorder) {
         assert!(pull.conflicts.iter().any(|conflict| matches!(
             conflict, sace_engine::merge::MergeConflict::SymbolConflict { symbol_id, .. }
