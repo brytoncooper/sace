@@ -112,7 +112,12 @@ pub struct McpServer {
     response_budget: Option<token_budget::TokenBudget>,
 }
 
-/// One export receipt (#56): `(symbol_id, receipt_hash, provenance)`.
+struct ImportedCreation {
+    symbol: SymbolVersion,
+    ranks: Option<BTreeMap<SymbolId, u64>>,
+}
+
+/// One export receipt (#56): `(symbol_id, version_hash, provenance)`.
 pub type ExportReceipt = (
     SymbolId,
     sace_model::VersionHash,
@@ -403,18 +408,42 @@ impl McpServer {
     fn imported_creation(
         adapter: &dyn LanguageAdapter,
         mut overlay: sace_model::Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Option<SymbolVersion> {
+        mut symbol: SymbolVersion,
+        placement: &sace_engine::commit::SymbolPlacement,
+    ) -> Option<ImportedCreation> {
+        use sace_engine::commit::{SymbolPlacement, placement_ranks};
+
         let cid = &symbol.container_id;
         let container = overlay.containers.get_mut(cid)?;
         let path = container.path_meta.clone();
         if overlay.symbols.contains_key(&symbol.symbol_id) {
             return None;
         }
-        container.members.push(symbol.symbol_id.clone());
-        overlay
-            .symbols
-            .insert(symbol.symbol_id.clone(), symbol.clone());
+        let positioned = match placement {
+            SymbolPlacement::End => None,
+            SymbolPlacement::Before(anchor) => Some((anchor, false)),
+            SymbolPlacement::After(anchor) => Some((anchor, true)),
+        };
+        if let Some((anchor, after)) = positioned {
+            let members = container
+                .members
+                .iter()
+                .filter_map(|id| overlay.symbols.get(id))
+                .filter(|sv| sv.alive)
+                .map(|sv| (sv.symbol_id.clone(), sv.clone()))
+                .collect();
+            let (rank, bumped) = placement_ranks(&members, cid, anchor, after).ok()?;
+            symbol.order_rank = rank;
+            for member in bumped {
+                overlay.symbols.insert(member.symbol_id.clone(), member);
+            }
+        }
+        let id = symbol.symbol_id.clone();
+        container.members.push(id.clone());
+        overlay.symbols.insert(id.clone(), symbol.clone());
+        container.members.sort_by(|a, b| {
+            (overlay.symbols[a].order_rank, a).cmp(&(overlay.symbols[b].order_rank, b))
+        });
         let projected = adapter.project_container(&overlay, cid).ok()?;
         let scratch = test_runner::ScratchDir::create().ok()?;
         for (rel, text) in projected.files {
@@ -426,14 +455,38 @@ impl McpServer {
         let imported = adapter
             .import_files(&scratch.path().to_string_lossy(), &[path])
             .ok()?;
-        let mut matches = imported.symbols.into_values().filter(|candidate| {
+        let mut matches = imported.symbols.values().filter(|candidate| {
             candidate.language == symbol.language
                 && candidate.body == symbol.body
-                && (candidate.symbol_id == symbol.symbol_id
+                && (candidate.symbol_id == id
                     || !overlay.symbols.contains_key(&candidate.symbol_id))
         });
         let candidate = matches.next()?;
-        matches.next().is_none().then_some(candidate)
+        if matches.next().is_some() {
+            return None;
+        }
+        let ranks = positioned.and_then(|_| {
+            let mut imported_order = Vec::new();
+            let mut ranks = BTreeMap::new();
+            for old_id in &overlay.containers.get(cid)?.members {
+                let next = if *old_id == id {
+                    candidate
+                } else {
+                    let next = imported.symbols.get(old_id)?;
+                    if next.body != overlay.symbols[old_id].body {
+                        return None;
+                    }
+                    next
+                };
+                imported_order.push((next.order_rank, &next.symbol_id));
+                ranks.insert(old_id.clone(), next.order_rank);
+            }
+            imported_order.is_sorted().then_some(ranks)
+        });
+        Some(ImportedCreation {
+            symbol: candidate.clone(),
+            ranks,
+        })
     }
 
     /// Container `cid` at `tx.base + staged` (`None` when absent or deleted in the tx).
@@ -2731,22 +2784,26 @@ impl McpServer {
                             );
                             format!("sym_{}_{}", slug(&display_name), &h[..12])
                         };
+                        let explicit_scope = str_param(&req.params, "display_name").is_some()
+                            || str_param(&req.params, "namespace").is_some();
+                        let taken = |sid: &str| {
+                            tx.writes.contains_key(sid)
+                                || store
+                                    .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                        };
                         let symbol_id = if let Some(sid) = str_param(&req.params, "symbol_id") {
                             sid.to_string()
+                        } else if explicit_scope {
+                            fallback_id()
                         } else {
                             // Importer-scheme id (matches a later re-import of the file),
                             // unless that permanent id is already taken (e.g. a tombstone).
                             let path = Self::staged_container(store, tx, &cid)?
                                 .map(|c| c.path_meta)
                                 .unwrap_or_default();
-                            let taken = |sid: &str| {
-                                tx.writes.contains_key(sid)
-                                    || store
-                                        .get_symbol_in_snapshot(&tx.base_snapshot_id, sid)
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                            };
                             let parsed_meta = Some((body.as_str(), display_name.as_str(), namespace.as_str()));
                             Self::importer_ids(adapter, &path, parsed_meta)
                                 .and_then(|(_, sid)| sid)
@@ -2788,14 +2845,27 @@ impl McpServer {
                             sym_ver: 0,
                             source_line: None,
                         };
-                        if matches!(&placement, Ok(sace_engine::commit::SymbolPlacement::End))
+                        let mut canonical_ranks = None;
+                        if let Ok(placement) = &placement
                             && let Ok(overlay) = self.commit_engine.tx_overlay_closure(
                                 store, tx_id, &BTreeSet::from([sv.container_id.clone()]),
                             )
-                            && let Some(imported) = Self::imported_creation(adapter, overlay, &sv)
+                            && let Some(ImportedCreation { symbol: imported, ranks }) = Self::imported_creation(
+                                adapter, overlay, sv.clone(), placement,
+                            )
                         {
-                            if str_param(&req.params, "symbol_id").is_none() {
+                            if !explicit_scope && str_param(&req.params, "symbol_id").is_none()
+                                && !taken(&imported.symbol_id)
+                            {
+                                canonical_ranks = ranks.map(|mut ranks| {
+                                    if let Some(rank) = ranks.remove(&sv.symbol_id) {
+                                        ranks.insert(imported.symbol_id.clone(), rank);
+                                    }
+                                    ranks
+                                });
                                 sv.symbol_id = imported.symbol_id;
+                            } else if sv.symbol_id == imported.symbol_id {
+                                canonical_ranks = ranks;
                             }
                             if str_param(&req.params, "display_name").is_none() {
                                 sv.display_name = imported.display_name;
@@ -2819,9 +2889,9 @@ impl McpServer {
                             sv.contract = imported.contract;
                         }
                         sv.rehash();
-                        Ok((sv, contract_override))
+                        Ok((sv, contract_override, canonical_ranks))
                     })
-                    .and_then(|(sv, contract_override)| {
+                    .and_then(|(sv, contract_override, canonical_ranks)| {
                         let sid = sv.symbol_id.clone();
                         let meta = json!({
                             "symbol_id": sid,
@@ -2835,13 +2905,13 @@ impl McpServer {
                         let placement = placement?;
                         let diags = self
                             .commit_engine
-                            .stage_create_symbol_placed(
+                            .stage_create_symbol_with_order(
                                 store,
                                 adapter,
                                 tx_id,
                                 sv,
                                 contract_override,
-                                &placement,
+                                (&placement, canonical_ranks.as_ref()),
                             )
                             .map_err(|e| Self::policy_tool_error(&mut failure_detail, &e))?;
                         let mut out = Self::staged_result(
