@@ -252,10 +252,13 @@ export interface TsconfigChain {
   /** Absolute directory `paths` targets are relative to (`baseUrl` if set, else the defining config's dir). */
   pathsBase: string | null;
   baseUrlAbs: string | null;
+  /** Project references belong to this config alone. */
+  references?: string[];
 }
 
-function resolveExtends(fromDir: string, ext: string): string | null {
+function resolveExtends(fromDir: string, ext: string, watch?: ConfigWatch): string | null {
   const tryFile = (p: string): string | null => {
+    watch?.track(p);
     try {
       return fs.statSync(p).isFile() ? p : null;
     } catch {
@@ -295,10 +298,14 @@ export function readTsconfigChain(
   if (depth > MAX_EXTENDS_DEPTH || visited.has(abs)) return empty;
   watch?.track(abs);
   if (!fs.existsSync(abs)) return empty;
-  visited.add(abs);
   const parsed = ts.readConfigFile(abs, ts.sys.readFile);
   if (parsed.error || !parsed.config || typeof parsed.config !== "object") return empty;
-  const cfg = parsed.config as { extends?: unknown; compilerOptions?: Record<string, unknown> };
+  const cfg = parsed.config as {
+    extends?: unknown;
+    compilerOptions?: Record<string, unknown>;
+    references?: unknown;
+  };
+  visited.add(abs);
   const dir = path.dirname(abs);
 
   let merged: TsconfigChain = { options: {}, pathsBase: null, baseUrlAbs: null };
@@ -308,7 +315,7 @@ export function readTsconfigChain(
       ? [cfg.extends]
       : [];
   for (const ext of extList) {
-    const target = resolveExtends(dir, ext);
+    const target = resolveExtends(dir, ext, watch);
     if (!target) continue;
     const parent = readTsconfigChain(target, depth + 1, visited, watch);
     merged = {
@@ -325,6 +332,14 @@ export function readTsconfigChain(
   if (Array.isArray(own["rootDirs"])) {
     merged.options["rootDirs"] = own["rootDirs"].filter((r): r is string => typeof r === "string").map((r) => path.resolve(dir, r));
   }
+  if (Array.isArray(cfg.references)) {
+    merged.references = cfg.references.flatMap((reference) => {
+      if (typeof reference?.path !== "string") return [];
+      const target = path.resolve(dir, reference.path);
+      return [target.endsWith(".json") ? target : path.join(target, "tsconfig.json")];
+    });
+  }
+  visited.delete(abs);
   return merged;
 }
 
@@ -355,14 +370,12 @@ export interface WorkspacePackage {
  */
 export type ImportExtStyle = "js" | "none" | "ts";
 
-export interface WorkspaceConfig {
+export interface WorkspaceConfig extends SourceResolution {
   absRoot: string;
   hasTsconfig: boolean;
-  /** Lower-cased `compilerOptions.moduleResolution` of the nearest tsconfig chain (or null). */
-  moduleResolution: string | null;
-  pathsExact: Map<string, PathsEntry>;
-  /** Wildcard patterns, longest prefix first. */
-  pathsWildcard: PathsEntry[];
+  /** Workspace config and per-file discovery mode. */
+  searchPackageTsconfigs: boolean;
+  sourceTsconfigs: Map<string, SourceTsconfig>;
   packages: Map<string, WorkspacePackage>;
   /** Directories (repo-relative) already probed for a `package.json`. */
   probedPackageDirs: Set<string>;
@@ -375,11 +388,6 @@ export interface WorkspaceConfig {
   noImplicitAny: boolean | null;
   /** Every config file this was derived from (see `refreshWorkspaceConfigIfChanged`). */
   watch: ConfigWatch;
-  /**
-   * `compilerOptions.rootDirs` of the nearest chain that sets it, repo-relative POSIX ("" = the
-   * root): virtual directories merged for relative imports (React Router / Remix `./+types/*`).
-   */
-  rootDirs?: string[];
 }
 
 const workspaceConfigCache = new Map<string, WorkspaceConfig>();
@@ -450,6 +458,7 @@ export function getWorkspaceConfig(repoRoot: string): WorkspaceConfig {
   const candidates = tsconfigCandidates(realAbs, watch);
   let moduleResolution: string | null = null;
   let module: string | null = null;
+  let baseUrlAbs: string | null = null;
   let pathsChain: TsconfigChain | null = null;
   let allowJs: boolean | null = null;
   let checkJs: boolean | null = null;
@@ -457,6 +466,7 @@ export function getWorkspaceConfig(repoRoot: string): WorkspaceConfig {
   let rootDirs: string[] | undefined;
   for (const c of candidates) {
     const chain = readTsconfigChain(c, 0, new Set<string>(), watch);
+    baseUrlAbs ??= chain.baseUrlAbs;
     if (allowJs === null && typeof chain.options["allowJs"] === "boolean") allowJs = chain.options["allowJs"] as boolean;
     if (checkJs === null && typeof chain.options["checkJs"] === "boolean") checkJs = chain.options["checkJs"] as boolean;
     if (noImplicitAny === null) {
@@ -480,36 +490,16 @@ export function getWorkspaceConfig(repoRoot: string): WorkspaceConfig {
     moduleResolution = module;
   }
 
-  const pathsExact = new Map<string, PathsEntry>();
-  const pathsWildcard: PathsEntry[] = [];
-  if (pathsChain) {
-    const base = pathsChain.baseUrlAbs ?? pathsChain.pathsBase ?? realAbs;
-    const raw = pathsChain.options["paths"] as Record<string, unknown>;
-    for (const [pattern, targetsRaw] of Object.entries(raw)) {
-      if (!Array.isArray(targetsRaw)) continue;
-      const targets = targetsRaw
-        .filter((t): t is string => typeof t === "string")
-        .map((t) => toPosix(path.relative(realAbs, path.resolve(base, t))));
-      const star = pattern.indexOf("*");
-      const entry: PathsEntry = {
-        pattern,
-        prefix: star >= 0 ? pattern.slice(0, star) : pattern,
-        suffix: star >= 0 ? pattern.slice(star + 1) : "",
-        hasWildcard: star >= 0,
-        targets,
-      };
-      if (star >= 0) pathsWildcard.push(entry);
-      else pathsExact.set(pattern, entry);
-    }
-    pathsWildcard.sort((a, b) => b.prefix.length - a.prefix.length || a.pattern.localeCompare(b.pattern));
-  }
-
+  const layout = configuredAdapterLayout();
   const cfg: WorkspaceConfig = {
     absRoot: realAbs,
     hasTsconfig: candidates.length > 0,
     moduleResolution,
-    pathsExact,
-    pathsWildcard,
+    ...tsconfigPaths(realAbs, pathsChain),
+    baseUrlRel: baseUrlAbs === null ? null : toPosix(path.relative(realAbs, baseUrlAbs)),
+    configPath: candidates[0] ?? null,
+    searchPackageTsconfigs: layout.root === null && layout.project === null,
+    sourceTsconfigs: new Map(),
     packages: new Map(),
     probedPackageDirs: new Set(),
     extStyle: null,
@@ -744,10 +734,12 @@ function stripQueryOrHash(spec: string): string | null {
  * The one module resolver: relative specifiers, tsconfig `paths` (exact first, then longest
  * wildcard prefix — like TypeScript) and workspace packages (`exports` / `types` / `main`, with
  * `dist/` -> `src/` and `.js` -> `.ts` source mapping). Answers are over repo-relative paths in
- * `files`; non-relative answers are memoized per specifier.
+ * `files`; non-relative answers are memoized per project and specifier.
  */
 export class ModuleResolver {
-  private readonly bareCache = new Map<string, ResolveResult>();
+  private readonly tsconfigByDir = new Map<string, string | null>();
+  private readonly projectFiles = new Map<string, Set<string>>();
+  private readonly bareCache = new Map<string | null, Map<string, ResolveResult>>();
   private readonly externalSpecCache = new Map<string, ReadonlySet<string> | null>();
   private readonly externalFileCache = new Map<string, { names: Set<string>; open: boolean }>();
 
@@ -761,6 +753,77 @@ export class ModuleResolver {
     readonly cfg: WorkspaceConfig | null,
     readonly probeRoot: string | null = null,
   ) {}
+
+  private sourceResolution(fromRel: string): SourceResolution | null {
+    const workspace = this.cfg;
+    if (!workspace) return null;
+    if (!workspace.searchPackageTsconfigs) return workspace;
+    const configPath = this.nearestTsconfig(path.posix.dirname(fromRel));
+    if (!configPath) return workspace;
+    const project = loadSourceTsconfig(workspace, configPath);
+    if (project.references.length > 0) {
+      const sourcePath = toPosix(path.resolve(workspace.absRoot, fromRel));
+      if (!this.projectIncludes(configPath, sourcePath)) {
+        const referenced = this.referencedResolution(configPath, sourcePath, new Set<string>());
+        if (referenced) return referenced;
+      }
+    }
+    return configPath === workspace.configPath ? workspace : project.resolution;
+  }
+
+  private nearestTsconfig(dir: string): string | null {
+    const workspace = this.cfg;
+    if (!workspace) return null;
+    if (dir === "." || dir === ".." || dir.startsWith("../") || path.posix.isAbsolute(dir)) {
+      return workspace.configPath;
+    }
+    const cached = this.tsconfigByDir.get(dir);
+    if (cached !== undefined) return cached;
+    const configPath = path.join(workspace.absRoot, dir, "tsconfig.json");
+    workspace.watch.track(configPath);
+    const nearest = ts.sys.fileExists(configPath) ? configPath : this.nearestTsconfig(path.posix.dirname(dir));
+    this.tsconfigByDir.set(dir, nearest);
+    return nearest;
+  }
+
+  /**
+   * Solution configs can use named projects such as tsconfig.app.json and tsconfig.node.json
+   * in the same directory. Use TypeScript's file matching to select the project that owns the file.
+   */
+  private referencedResolution(
+    configPath: string,
+    sourcePath: string,
+    visited: Set<string>,
+    depth = 0,
+  ): SourceResolution | null {
+    const workspace = this.cfg;
+    if (!workspace || visited.has(configPath) || depth > 32) return null;
+    visited.add(configPath);
+    const project = loadSourceTsconfig(workspace, configPath);
+    if (this.projectIncludes(configPath, sourcePath)) return project.resolution;
+    for (const reference of project.references) {
+      const relative = path.relative(path.dirname(reference), sourcePath);
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+      workspace.watch.track(reference);
+      if (!ts.sys.fileExists(reference)) continue;
+      const resolution = this.referencedResolution(reference, sourcePath, visited, depth + 1);
+      if (resolution) return resolution;
+    }
+    return null;
+  }
+
+  private projectIncludes(configPath: string, sourcePath: string): boolean {
+    let files = this.projectFiles.get(configPath);
+    if (!files) {
+      const parsed = ts.getParsedCommandLineOfConfigFile(configPath, {}, {
+        ...ts.sys,
+        onUnRecoverableConfigFileDiagnostic: () => {},
+      });
+      files = new Set(parsed?.fileNames.map((fileName) => toPosix(path.resolve(fileName))));
+      this.projectFiles.set(configPath, files);
+    }
+    return files.has(sourcePath);
+  }
 
   private existsOnDisk(baseRel: string): boolean {
     if (!this.probeRoot) return false;
@@ -796,8 +859,8 @@ export class ModuleResolver {
    * root dir does not exist yet (typegen not run) is external too; any other miss stays
    * `Unresolved`. `null` = the path is not covered by `rootDirs`.
    */
-  private resolveViaRootDirs(baseRel: string): ResolveResult | null {
-    const roots = this.cfg?.rootDirs ?? [];
+  private resolveViaRootDirs(fromRel: string, baseRel: string): ResolveResult | null {
+    const roots = this.sourceResolution(fromRel)?.rootDirs ?? [];
     const within = (root: string): string | null =>
       root === "" ? baseRel : baseRel.startsWith(`${root}/`) ? baseRel.slice(root.length + 1) : null;
     const home = roots.filter((r) => within(r) !== null).sort((a, b) => b.length - a.length)[0];
@@ -871,7 +934,7 @@ export class ModuleResolver {
       const hit = this.resolveBase(base);
       if (hit) return { kind: "file", rel: hit };
       if (this.existsOnDisk(base)) return { kind: "external" };
-      const rootDirHit = this.resolveViaRootDirs(base);
+      const rootDirHit = this.resolveViaRootDirs(fromRel, base);
       if (rootDirHit) return rootDirHit;
       // Bundler query / fragment asset imports (`./preview.css?inline`, `./icon.svg?react`,
       // `./worker.ts?worker`): strip `?` / `#`. Internal source targets stay `{ kind: "file", queryTransform: true }`
@@ -882,7 +945,7 @@ export class ModuleResolver {
         const cleanHit = this.resolveBase(cleanBase);
         if (cleanHit) return { kind: "file", rel: cleanHit, queryTransform: true };
         if (this.existsOnDisk(cleanBase)) return { kind: "external" };
-        const cleanRootDir = this.resolveViaRootDirs(cleanBase);
+        const cleanRootDir = this.resolveViaRootDirs(fromRel, cleanBase);
         if (cleanRootDir) {
           return cleanRootDir.kind === "file"
             ? { kind: "file", rel: cleanRootDir.rel, queryTransform: true }
@@ -891,34 +954,38 @@ export class ModuleResolver {
       }
       return { kind: "unresolved" };
     }
-    const cached = this.bareCache.get(spec);
-    if (cached) return cached;
-    const res = this.resolveBare(spec);
-    this.bareCache.set(spec, res);
-    return res;
-  }
-
-  private resolveBare(spec: string): ResolveResult {
     if (spec.startsWith("node:") || spec.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(spec)) {
       return { kind: "external" };
     }
-    const cfg = this.cfg;
-    if (!cfg) return { kind: "external" };
+    const settings = this.sourceResolution(fromRel);
+    if (!settings) return { kind: "external" };
+    let cache = this.bareCache.get(settings.configPath);
+    if (!cache) {
+      cache = new Map();
+      this.bareCache.set(settings.configPath, cache);
+    }
+    const cached = cache.get(spec);
+    if (cached) return cached;
+    const result = this.resolveBare(spec, settings);
+    cache.set(spec, result);
+    return result;
+  }
 
-    const direct = this.resolveBareExact(spec, cfg, false);
+  private resolveBare(spec: string, settings: SourceResolution): ResolveResult {
+    const direct = this.resolveBareExact(spec, settings, false);
     if (direct.kind !== "unresolved") return direct;
     const stripped = stripQueryOrHash(spec);
     if (stripped) {
-      const clean = this.resolveBareExact(stripped, cfg, true);
+      const clean = this.resolveBareExact(stripped, settings, true);
       if (clean.kind === "file") return { kind: "file", rel: clean.rel, queryTransform: true };
       if (clean.kind === "external") return { kind: "external" };
     }
     return { kind: "unresolved" };
   }
 
-  private resolveBareExact(spec: string, cfg: WorkspaceConfig, allowQueryAsset: boolean): ResolveResult {
+  private resolveBareExact(spec: string, settings: SourceResolution, allowQueryAsset: boolean): ResolveResult {
     let matchedAlias = false;
-    const exact = cfg.pathsExact.get(spec);
+    const exact = settings.pathsExact.get(spec);
     const tryTargets = (entry: PathsEntry, star: string): ResolveResult | null => {
       for (const t of entry.targets) {
         const targetRel = path.posix.normalize(t.replace("*", star));
@@ -936,7 +1003,7 @@ export class ModuleResolver {
       const hit = tryTargets(exact, "");
       if (hit) return hit;
     } else {
-      for (const entry of cfg.pathsWildcard) {
+      for (const entry of settings.pathsWildcard) {
         if (spec.length < entry.prefix.length + entry.suffix.length) continue;
         if (!spec.startsWith(entry.prefix) || !spec.endsWith(entry.suffix)) continue;
         // A bare `*` catch-all (`"*": ["node_modules/*"]`) does not make every npm import "ours".
@@ -948,9 +1015,16 @@ export class ModuleResolver {
       }
     }
 
+    if (settings.baseUrlRel !== null) {
+      const target = path.posix.join(settings.baseUrlRel, spec);
+      const hit = this.resolveBase(target);
+      if (hit) return { kind: "file", rel: hit };
+      if ((allowQueryAsset || !isTsSourcePath(target)) && this.existsOnDisk(target)) return { kind: "external" };
+    }
+
     const segs = spec.split("/");
     const pkgName = spec.startsWith("@") ? segs.slice(0, 2).join("/") : segs[0]!;
-    const pkg = cfg.packages.get(pkgName);
+    const pkg = this.cfg?.packages.get(pkgName);
     if (pkg) {
       const sub = spec.length > pkgName.length ? `.${spec.slice(pkgName.length)}` : ".";
       const hit = this.resolvePackageSubpath(pkg, sub);
@@ -961,8 +1035,8 @@ export class ModuleResolver {
     return matchedAlias ? { kind: "unresolved" } : { kind: "external" };
   }
 
-  private tsResolutionOptions(): ts.CompilerOptions {
-    const mr = this.cfg?.moduleResolution;
+  private tsResolutionOptions(fromRel: string): ts.CompilerOptions {
+    const mr = this.sourceResolution(fromRel)?.moduleResolution;
     const moduleResolution =
       mr === "nodenext"
         ? ts.ModuleResolutionKind.NodeNext
@@ -993,7 +1067,7 @@ export class ModuleResolver {
     const cached = this.externalSpecCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
-    const opts = this.tsResolutionOptions();
+    const opts = this.tsResolutionOptions(fromRel);
     const fromAbs = path.join(this.probeRoot, fromRel);
     const resolved = ts.resolveModuleName(spec, fromAbs, opts, ts.sys).resolvedModule;
     if (!resolved) {
@@ -1013,7 +1087,8 @@ export class ModuleResolver {
     depth: number,
   ): { names: Set<string>; open: boolean } {
     const abs = path.resolve(absFile);
-    const cached = this.externalFileCache.get(abs);
+    const cacheKey = `${opts.moduleResolution}\0${abs}`;
+    const cached = this.externalFileCache.get(cacheKey);
     if (cached) return cached;
     if (depth > 16 || inProgress.has(abs)) return { names: new Set<string>(), open: false };
     if (!TS_SOURCE_RE.test(abs)) return { names: new Set<string>(), open: true };
@@ -1109,7 +1184,7 @@ export class ModuleResolver {
 
     const res = { names, open };
     // Only memoize complete (non-cyclic) results; root call has `inProgress.size === 0`.
-    if (inProgress.size === 0) this.externalFileCache.set(abs, res);
+    if (inProgress.size === 0) this.externalFileCache.set(cacheKey, res);
     return res;
   }
 
@@ -1694,4 +1769,83 @@ export function unresolvedBindings(
   }
   return out;
 }
+
+interface SourceResolution {
+  configPath: string | null;
+  moduleResolution: string | null;
+  pathsExact: Map<string, PathsEntry>;
+  /** Wildcard patterns, longest prefix first. */
+  pathsWildcard: PathsEntry[];
+  /** Repo-relative POSIX base for bare specifiers. */
+  baseUrlRel: string | null;
+  /** Repo-relative POSIX roots merged for relative imports. */
+  rootDirs?: string[];
+}
+
+interface SourceTsconfig {
+  resolution: SourceResolution;
+  references: string[];
+}
+
+function tsconfigPaths(
+  absRoot: string,
+  chain: TsconfigChain | null,
+): Pick<SourceResolution, "pathsExact" | "pathsWildcard"> {
+  const pathsExact = new Map<string, PathsEntry>();
+  const pathsWildcard: PathsEntry[] = [];
+  if (chain?.options["paths"] && typeof chain.options["paths"] === "object") {
+    const base = chain.baseUrlAbs ?? chain.pathsBase ?? absRoot;
+    const raw = chain.options["paths"] as Record<string, unknown>;
+    for (const [pattern, targetsRaw] of Object.entries(raw)) {
+      if (!Array.isArray(targetsRaw)) continue;
+      const targets = targetsRaw
+        .filter((t): t is string => typeof t === "string")
+        .map((t) => toPosix(path.relative(absRoot, path.resolve(base, t))));
+      const star = pattern.indexOf("*");
+      const entry: PathsEntry = {
+        pattern,
+        prefix: star >= 0 ? pattern.slice(0, star) : pattern,
+        suffix: star >= 0 ? pattern.slice(star + 1) : "",
+        hasWildcard: star >= 0,
+        targets,
+      };
+      if (star >= 0) pathsWildcard.push(entry);
+      else pathsExact.set(pattern, entry);
+    }
+    pathsWildcard.sort((a, b) => b.prefix.length - a.prefix.length || a.pattern.localeCompare(b.pattern));
+  }
+  return { pathsExact, pathsWildcard };
+}
+
+function tsconfigModuleResolution(options: TsconfigChain["options"]): string | null {
+  const resolution = options["moduleResolution"];
+  if (typeof resolution === "string") return resolution.toLowerCase();
+  const module = typeof options["module"] === "string" ? options["module"].toLowerCase() : null;
+  return module === "nodenext" || module === "node16" || module === "node18" ? module : null;
+}
+
+function loadSourceTsconfig(cfg: WorkspaceConfig, configPath: string): SourceTsconfig {
+  const cached = cfg.sourceTsconfigs.get(configPath);
+  if (cached) return cached;
+  const chain = readTsconfigChain(configPath, 0, new Set<string>(), cfg.watch);
+  const roots = chain.options["rootDirs"];
+  const project: SourceTsconfig = {
+    references: chain.references ?? [],
+    resolution: {
+      configPath,
+      ...tsconfigPaths(cfg.absRoot, chain),
+      moduleResolution: tsconfigModuleResolution(chain.options),
+      baseUrlRel: chain.baseUrlAbs === null ? null : toPosix(path.relative(cfg.absRoot, chain.baseUrlAbs)),
+      ...(Array.isArray(roots) ? { rootDirs: roots.map((root: string) => toPosix(path.relative(cfg.absRoot, root))) } : {}),
+    },
+  };
+  const maxCachedConfigs = 128;
+  if (cfg.sourceTsconfigs.size >= maxCachedConfigs) {
+    const oldest = cfg.sourceTsconfigs.keys().next().value;
+    if (oldest !== undefined) cfg.sourceTsconfigs.delete(oldest);
+  }
+  cfg.sourceTsconfigs.set(configPath, project);
+  return project;
+}
+
 

@@ -39,7 +39,12 @@ pub(crate) struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    pub(crate) fn new(snapshot: &'a Snapshot) -> Self {
+    /// Indexes `snapshot`'s Python modules under the `pyproject.toml` source roots it carries as
+    /// config containers plus `extra_roots` (read from disk by a standalone import).
+    pub(crate) fn new(
+        snapshot: &'a Snapshot,
+        extra_roots: &BTreeSet<crate::roots::SourceRoot>,
+    ) -> Self {
         let mut index = Self {
             snapshot,
             modules: BTreeMap::new(),
@@ -54,6 +59,8 @@ impl<'a> Index<'a> {
             .filter(|container| container.language == LANGUAGE)
             .map(|container| (container.path_meta.as_str(), container))
             .collect();
+        let mut roots = crate::roots::from_snapshot(snapshot);
+        roots.extend(extra_roots.iter().cloned());
         let mut module_names = Vec::new();
         for (&path, &container) in &by_path {
             let mut repo_parts: Vec<_> = path.split('/').map(ToOwned::to_owned).collect();
@@ -95,6 +102,12 @@ impl<'a> Index<'a> {
                     module_names.push((repo_parts[src + 1..].join("."), container));
                 }
             }
+            module_names.extend(
+                roots
+                    .iter()
+                    .filter_map(|root| crate::roots::module_name(root, &repo_parts))
+                    .map(|name| (name, container)),
+            );
             for symbol in project::members(snapshot, container) {
                 let name = base_name(&symbol.display_name);
                 if let Some(parent) = &symbol.parent_id {
@@ -445,7 +458,11 @@ fn static_exports(body: &str) -> Option<BTreeSet<String>> {
         .collect()
 }
 
-pub(crate) fn link(context: Option<&Snapshot>, partial: &mut Snapshot) {
+pub(crate) fn link(
+    context: Option<&Snapshot>,
+    partial: &mut Snapshot,
+    roots: &BTreeSet<crate::roots::SourceRoot>,
+) {
     let view = context.map(|context| {
         let mut view = context.clone();
         let replaced: BTreeSet<_> = partial
@@ -462,7 +479,7 @@ pub(crate) fn link(context: Option<&Snapshot>, partial: &mut Snapshot) {
         view.symbols.extend(partial.symbols.clone());
         view
     });
-    let index = Index::new(view.as_ref().unwrap_or(partial));
+    let index = Index::new(view.as_ref().unwrap_or(partial), roots);
     let refs: Vec<_> = partial
         .live_symbols()
         .filter_map(|(id, symbol)| {

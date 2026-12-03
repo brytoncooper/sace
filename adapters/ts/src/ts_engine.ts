@@ -710,10 +710,10 @@ const snapshotResolverCache = new WeakMap<
 function snapshotPathResolver(snapshot: Snapshot): { resolver: ModuleResolver; ctrByPath: Map<string, string> } {
   const count = Object.keys(snapshot.containers).length;
   const hit = snapshotResolverCache.get(snapshot.containers);
-  if (hit && hit.count === count) return hit;
+  const cfg = activeWorkspaceConfig();
+  if (hit && hit.count === count && hit.resolver.cfg === cfg) return hit;
   const ctrByPath = new Map<string, string>();
   for (const c of Object.values(snapshot.containers)) ctrByPath.set(c.path_meta, c.container_id);
-  const cfg = activeWorkspaceConfig();
   const paths = new Set(ctrByPath.keys());
   if (cfg) discoverWorkspacePackages(cfg, paths);
   const fresh = { count, resolver: new ModuleResolver(paths, cfg, configuredRepoRoot), ctrByPath };

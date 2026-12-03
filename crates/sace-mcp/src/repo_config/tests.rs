@@ -650,6 +650,33 @@ mod policy_move_adapter {
 }
 
 #[test]
+fn repo_exclude_recovery_keeps_valid_globs_in_invalid_configs() {
+    use super::extract_repo_excludes_best_effort;
+
+    for text in [
+        "[repo]\nexclude = [\"secrets/**\"]\n[tests.web]\ncommand = true\n",
+        "[bridges.git]\nremote = 123\n[repo]\nexclude = [\"secrets/**\"]\n",
+        "[tests.web]\ncommand = [\n[repo] # scope\nexclude = [\n 'secrets/**',\n]\n",
+        "[repo]\nexclude = [\"secrets/**\"]\n[tests.web]\ncommand = [\n",
+        "repo.exclude = [\"secrets/**\"]\ninvalid = 123\n",
+        "[repo]\nexclude = [\"secrets/**\"]\n[tests.web\ncommand = true\n",
+    ] {
+        assert!(RepoConfig::parse(text).is_err(), "{text}");
+        assert_eq!(
+            extract_repo_excludes_best_effort(text),
+            ["secrets/**"],
+            "{text}"
+        );
+    }
+
+    let broken_repo = "[repo]\nexclude = [\"secrets/**\"\n[tests.web]\ncommand = true\n";
+    assert!(extract_repo_excludes_best_effort(broken_repo).is_empty());
+
+    let fake_repo = "message = '''\n[repo]\nexclude = [\"secrets/**\"]\n'''\n";
+    assert!(extract_repo_excludes_best_effort(fake_repo).is_empty());
+}
+
+#[test]
 fn git_bridge_derives_tracking_ref_from_the_remote_and_branch() {
     let config =
         RepoConfig::parse("[bridges.git]\nremote = \"upstream\"\nbranch = \"develop\"\n").unwrap();

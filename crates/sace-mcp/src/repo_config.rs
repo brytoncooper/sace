@@ -1583,3 +1583,65 @@ pub fn run_hosted_pull(
     .map_err(|error| error.to_string())?;
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
+
+fn recover_repo_table(text: &str) -> Option<&str> {
+    let mut offset = 0;
+    let mut repo_start = None;
+    let mut repo_end = text.len();
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            // Stop at the next table-like line even if that header is itself malformed.
+            if repo_start.is_some() && repo_end == text.len() {
+                repo_end = offset;
+            }
+            if let Ok((statements, _)) = sace_adapter_config::toml::parse(line)
+                && let [header] = statements.as_slice()
+                && header.display == "[repo]"
+            {
+                // Duplicate candidates are ambiguous when the rest of the syntax is broken.
+                if repo_start.is_some() {
+                    return None;
+                }
+                repo_start = Some(offset);
+            }
+        }
+        offset += line.len();
+    }
+    repo_start.map(|start| &text[start..repo_end])
+}
+
+/// Recover valid repo-wide excludes from an invalid `sace.toml`.
+///
+/// Other settings still require full config validation. When the document syntax is
+/// broken, recovery is limited to a standalone `[repo]` table.
+pub fn extract_repo_excludes_best_effort(toml_text: &str) -> Vec<String> {
+    if toml_text.len() > MAX_CONFIG_BYTES {
+        return Vec::new();
+    }
+    let root = parse_root(toml_text).or_else(|_| {
+        let repo_text = match sace_adapter_config::toml::partition(toml_text) {
+            Some(parts) => parts
+                .iter()
+                .filter(|part| {
+                    (part.kind == "table" && part.path == "repo")
+                        || (part.kind == "key"
+                            && (part.path == "repo" || part.path.starts_with("repo.")))
+                })
+                .map(|part| &toml_text[part.start..part.end])
+                .collect::<String>(),
+            None => recover_repo_table(toml_text)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        parse_root(&repo_text)
+    });
+    let Ok(mut root) = root else {
+        return Vec::new();
+    };
+    let Some(Value::Table(mut repo)) = root.remove("repo") else {
+        return Vec::new();
+    };
+    repo.remove("exclude").map_or_else(Vec::new, |value| {
+        glob_list("repo.exclude", value, &mut Vec::new())
+    })
+}

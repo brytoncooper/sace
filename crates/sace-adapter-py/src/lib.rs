@@ -193,7 +193,7 @@ impl LanguageAdapter for PyAdapter {
         );
         let (_, refs_parsed, refs_offset) =
             extract::parse_body(&symbol.body).ok_or("Python symbol exceeds Ruff's byte limit")?;
-        let refs = resolve::Index::new(snapshot).refs(
+        let refs = resolve::Index::new(snapshot, &BTreeSet::new()).refs(
             symbol,
             extract::declarations(refs_parsed.syntax(), refs_offset),
         );
@@ -207,7 +207,14 @@ impl LanguageAdapter for PyAdapter {
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
         let mut snapshot = discover::read_snapshot(root, &discover::discover(root)?)?;
-        resolve::link(None, &mut snapshot);
+        let roots = roots::from_disk(
+            root,
+            snapshot
+                .containers
+                .values()
+                .map(|container| container.path_meta.as_str()),
+        );
+        resolve::link(None, &mut snapshot, &roots);
         Ok(snapshot)
     }
 
@@ -234,13 +241,20 @@ impl LanguageAdapter for PyAdapter {
             }));
         }
         let mut snapshot = discover::read_snapshot(root, &candidates)?;
+        let roots = roots::from_disk(
+            root,
+            snapshot
+                .containers
+                .values()
+                .map(|container| container.path_meta.as_str()),
+        );
         snapshot
             .containers
             .retain(|_, container| requested.contains(&container.path_meta));
         snapshot
             .symbols
             .retain(|_, symbol| snapshot.containers.contains_key(&symbol.container_id));
-        resolve::link(None, &mut snapshot);
+        resolve::link(None, &mut snapshot, &roots);
         Ok(snapshot)
     }
 
@@ -253,7 +267,7 @@ impl LanguageAdapter for PyAdapter {
         context: &Snapshot,
         partial: &mut Snapshot,
     ) -> Result<(), String> {
-        resolve::link(Some(context), partial);
+        resolve::link(Some(context), partial, &BTreeSet::new());
         Ok(())
     }
 
@@ -268,3 +282,5 @@ impl LanguageAdapter for PyAdapter {
         rename::rename(body, old_name, new_name, is_definition)
     }
 }
+
+mod roots;

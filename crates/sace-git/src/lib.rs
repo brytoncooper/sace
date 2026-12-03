@@ -1225,6 +1225,10 @@ fn merge_tracking_once(
 }
 
 /// [`sync_from_git`] with explicit [`SyncOptions`].
+///
+/// The full HEAD snapshot is loaded only once the sync is known to touch something: a diff that
+/// re-imports nothing (or only files no adapter imports) and deletes nothing returns from the
+/// commit record alone, without reading a single symbol (#220 M8).
 #[expect(
     clippy::too_many_arguments,
     reason = "sync_from_git's argument tuple plus its options; mirrors the MCP tool parameters"
@@ -1276,11 +1280,10 @@ pub fn sync_from_git_with_options(
         }
     };
 
-    // Resolve the SACE head we sync onto.
-    let (expected, head_snap) = if let Ok(cid) = store.get_ref(target_ref) {
-        let c = store.get_commit(&cid)?;
-        let s = store.get_snapshot(&c.snapshot_id)?;
-        (c, s)
+    // Resolve the SACE head we sync onto. Its snapshot must exist (checked in O(1)), but is only
+    // loaded below once the sync is known to touch something.
+    let expected = if let Ok(cid) = store.get_ref(target_ref) {
+        store.get_commit(&cid)?
     } else {
         let parent = parent_ref.ok_or_else(|| {
             GitBridgeError::Invalid(format!(
@@ -1288,10 +1291,15 @@ pub fn sync_from_git_with_options(
             ))
         })?;
         let pc = store.get_commit(&store.get_ref(parent)?)?;
-        let ps = store.get_snapshot(&pc.snapshot_id)?;
+        if !store.has_snapshot(&pc.snapshot_id) {
+            return Err(StoreError::SnapshotNotFound(pc.snapshot_id).into());
+        }
         store.cas_ref(target_ref, None, pc.commit_id.clone())?;
-        (pc, ps)
+        pc
     };
+    if !store.has_snapshot(&expected.snapshot_id) {
+        return Err(StoreError::SnapshotNotFound(expected.snapshot_id).into());
+    }
 
     let mut reimport: Vec<String> = changes
         .added
@@ -1300,12 +1308,32 @@ pub fn sync_from_git_with_options(
         .cloned()
         .collect();
     reimport.sort();
-    let partial = if reimport.is_empty() {
+    let mut partial = if reimport.is_empty() {
         Snapshot::default()
     } else {
-        let mut partial = adapter
+        adapter
             .import_files(&import_root.to_string_lossy(), &reimport)
-            .map_err(GitBridgeError::Adapter)?;
+            .map_err(GitBridgeError::Adapter)?
+    };
+    // Nothing imported and nothing deleted: no container is replaced or retired and no symbol is
+    // written, so the sync is a no-op whatever HEAD holds. Answer without loading it.
+    if partial.containers.is_empty() && partial.symbols.is_empty() && changes.deleted.is_empty() {
+        return Ok(SyncReport {
+            git_from: from_sha,
+            git_to: to_sha.unwrap_or_else(|| "WORKTREE".into()),
+            target_ref: target_ref.to_string(),
+            changes,
+            reimported_files: reimport,
+            containers_written: BTreeSet::new(),
+            containers_removed: BTreeSet::new(),
+            symbols_written: BTreeSet::new(),
+            provenance_restored: BTreeSet::new(),
+            commit: None,
+            snapshot_id: expected.snapshot_id,
+        });
+    }
+    let head_snap = store.get_snapshot(&expected.snapshot_id)?;
+    if !reimport.is_empty() {
         for container in partial.containers.values() {
             if let Some(previous) = head_snap.containers.get(&container.container_id)
                 && previous.path_meta != container.path_meta
@@ -1332,8 +1360,7 @@ pub fn sync_from_git_with_options(
         adapter
             .link_partial_import_at(&context, &mut partial, Some(&import_root))
             .map_err(GitBridgeError::Adapter)?;
-        partial
-    };
+    }
     drop(worktree_guard);
 
     let path_to_ctr: BTreeMap<&str, &ContainerId> = head_snap
@@ -1726,12 +1753,39 @@ fn export_delta_is_present(base: &Snapshot, exported: &Snapshot, incoming: &Snap
 /// A matching symbol receipt identifies a possible export, including older exports without
 /// branch metadata. Link a commit only if the incoming snapshot covers its full delta from
 /// the fork, so a selected export or a reviewer edit cannot mark missing work as merged.
+///
+/// When the store bounds the fork -> tip delta ([`ObjectStore::changed_containers_between`]),
+/// only those containers and their live members are read from both ends, never two full
+/// snapshots per candidate tip (#220 M8). This relies on the bound covering the container of
+/// every symbol or container RECORD that differs between fork and tip (refs included), as
+/// `SqliteStore`'s delta-chain walk does: records outside it are then identical at both ends
+/// and pass [`export_delta_is_present`] trivially. Stores that cannot bound the delta keep the
+/// full-snapshot comparison.
 fn landed_export_commits(
     store: &dyn ObjectStore,
     expected: &Commit,
     incoming: &Snapshot,
     restored: &BTreeMap<SymbolId, ExportProvenance>,
 ) -> Result<Vec<Commit>, StoreError> {
+    /// The live members of `changed` plus those container records, read from `snapshot_id`.
+    fn delta_slice(
+        store: &dyn ObjectStore,
+        snapshot_id: &str,
+        changed: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, StoreError> {
+        let mut slice = Snapshot {
+            snapshot_id: snapshot_id.to_owned(),
+            containers: store.get_containers_in_snapshot(snapshot_id, changed)?,
+            ..Snapshot::default()
+        };
+        for cid in changed {
+            for sv in store.container_members_in_snapshot(snapshot_id, cid)? {
+                slice.symbols.insert(sv.symbol_id.clone(), sv);
+            }
+        }
+        Ok(slice)
+    }
+
     if restored.is_empty() {
         return Ok(Vec::new());
     }
@@ -1764,12 +1818,22 @@ fn landed_export_commits(
         let Some(base) = base else {
             continue;
         };
-        let snapshot = |c: &Commit| match store.get_snapshot(&c.snapshot_id) {
+        let missing_is_none = |loaded: Result<Snapshot, StoreError>| match loaded {
             Ok(snap) => Ok(Some(snap)),
             Err(StoreError::SnapshotNotFound(_)) => Ok(None),
             Err(err) => Err(err),
         };
-        let (Some(base), Some(exported)) = (snapshot(&base)?, snapshot(&tip)?) else {
+        let pair = match store.changed_containers_between(&base.snapshot_id, &tip.snapshot_id)? {
+            Some(changed) => (
+                missing_is_none(delta_slice(store, &base.snapshot_id, &changed))?,
+                missing_is_none(delta_slice(store, &tip.snapshot_id, &changed))?,
+            ),
+            None => (
+                missing_is_none(store.get_snapshot(&base.snapshot_id))?,
+                missing_is_none(store.get_snapshot(&tip.snapshot_id))?,
+            ),
+        };
+        let (Some(base), Some(exported)) = pair else {
             continue;
         };
         if export_delta_is_present(&base, &exported, incoming) {

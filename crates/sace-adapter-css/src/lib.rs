@@ -672,7 +672,7 @@ impl LanguageAdapter for CssAdapter {
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let present: Vec<_> = rel_paths
+        let mut present: Vec<_> = rel_paths
             .iter()
             .map(|path| path.trim_start_matches("./").replace('\\', "/"))
             .filter(|relative| {
@@ -688,6 +688,7 @@ impl LanguageAdapter for CssAdapter {
                 })
             })
             .collect();
+        discover::retain_unignored(root, &mut present);
         self.import_paths(root, &present)
     }
 

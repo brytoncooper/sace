@@ -150,8 +150,51 @@ impl ConfigAdapter {
     }
 
     /// Every config file under `root` (repo-relative, `/`-separated, sorted), skipping
-    /// [`SKIP_DIRS`] and symlinks.
+    /// [`SKIP_DIRS`] and symlinks: Git's view of the work tree (tracked and untracked files
+    /// minus every exclude rule) inside one, else a plain walk.
     pub fn discover(root: &Path) -> Result<Vec<String>, String> {
+        if let Ok(listed) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+            .stderr(std::process::Stdio::null())
+            .output()
+            && listed.status.success()
+        {
+            let mut paths: Vec<_> = listed
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter_map(|path| std::str::from_utf8(path).ok())
+                .filter(|path| Format::for_path(path).is_some())
+                .filter(|relative| {
+                    sace_engine::adapter::check_import_path(
+                        relative,
+                        &SKIP_DIRS,
+                        |path, directory| {
+                            let path = root.join(path);
+                            std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+                                if directory {
+                                    meta.is_dir()
+                                        && std::fs::symlink_metadata(path.join(".git")).is_err()
+                                } else {
+                                    meta.is_file()
+                                }
+                            })
+                        },
+                    )
+                })
+                .map(str::to_owned)
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            return Ok(paths);
+        }
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -863,7 +906,7 @@ impl LanguageAdapter for ConfigAdapter {
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let present: Vec<_> = rel_paths
+        let mut present: Vec<_> = rel_paths
             .iter()
             .map(|path| path.trim_start_matches("./").replace('\\', "/"))
             .filter(|relative| {
@@ -879,6 +922,9 @@ impl LanguageAdapter for ConfigAdapter {
                 })
             })
             .collect();
+        if let Some(ignored) = git_ignored(root, &present) {
+            present.retain(|path| !ignored.contains(path));
+        }
         Self::import_paths(root, &present)
     }
 
@@ -1004,4 +1050,44 @@ fn yaml_env_names(body: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// The `paths` Git's exclude rules hide (nested `.gitignore` files with `!` negations,
+/// `.git/info/exclude`, `core.excludesFile`) exactly as `git ls-files --exclude-standard` omits
+/// them from [`ConfigAdapter::discover`]; tracked files are never ignored. `None` outside a Git
+/// work tree.
+fn git_ignored(root: &Path, paths: &[String]) -> Option<BTreeSet<String>> {
+    if paths.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let input: Vec<u8> = paths
+        .iter()
+        .flat_map(|path| path.bytes().chain([0]))
+        .collect();
+    // Feed stdin from another thread so a large answer cannot fill the pipe and deadlock.
+    let writer = child
+        .stdin
+        .take()
+        .map(|mut stdin| std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input)));
+    let output = child.wait_with_output().ok()?;
+    writer?.join().ok()?.ok()?;
+    // 0: some paths are ignored, 1: none are; anything else is not a usable work tree.
+    matches!(output.status.code(), Some(0 | 1)).then(|| {
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|path| std::str::from_utf8(path).ok())
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
 }

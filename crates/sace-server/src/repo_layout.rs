@@ -20,21 +20,30 @@ pub const ADAPTER_ROOT_ENV: &str = "SACE_ADAPTER_ROOT";
 /// (`[[adapters]].project`; TypeScript: the `tsconfig`).
 pub const ADAPTER_PROJECT_ENV: &str = "SACE_ADAPTER_PROJECT";
 
-/// The adapter-facing part of a repo's `sace.toml` (empty: no `sace.toml`).
+/// The adapter-facing part of a repo's `sace.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoLayout {
     config: Option<RepoConfig>,
+    config_error: Option<LoadError>,
 }
 
 impl RepoLayout {
     /// The layout of `config` (`None`: auto-detection).
     pub fn new(config: Option<RepoConfig>) -> Self {
-        Self { config }
+        Self {
+            config,
+            config_error: None,
+        }
     }
 
-    /// The validated `sace.toml` behind this layout.
+    /// The effective config. If loading failed, this contains only recovered repo excludes.
     pub fn config(&self) -> Option<&RepoConfig> {
         self.config.as_ref()
+    }
+
+    /// Why the committed config could not be loaded, even if its excludes were recovered.
+    pub fn config_error(&self) -> Option<&LoadError> {
+        self.config_error.as_ref()
     }
 
     /// Whether a `sace.toml` shapes the adapters at all.
@@ -42,21 +51,73 @@ impl RepoLayout {
         self.config.is_none()
     }
 
-    /// The layout at the head of `ref_name` in `store`. An invalid or unreadable `sace.toml` is
-    /// reported on stderr and ignored (the repo keeps serving with auto-detection; `doctor
-    /// --runtime` and `repo config check` show the problem, and the commit check keeps new
-    /// commits from breaking it further).
+    /// The layout at the head of `ref_name` in `store`. An invalid or unreadable config
+    /// keeps the repo-wide excludes when they can be recovered from the file or its history.
     pub fn at_ref(store: &dyn ObjectStore, ref_name: &str, repo_id: &str) -> Self {
-        match snapshot::load_at_ref(store, ref_name) {
-            Ok(config) => Self::new(config),
-            Err(e) => {
-                eprintln!(
-                    "sace-server: repo `{repo_id}`: ignoring {CONFIG_PATH} at `{ref_name}` \
-                     (adapters use auto-detection): {e}"
-                );
-                Self::default()
+        let commit = store.get_ref(ref_name).and_then(|id| store.get_commit(&id));
+        let (error, current_excludes) = match &commit {
+            Ok(commit) => match snapshot::read_text(store, &commit.snapshot_id) {
+                Ok(None) => return Self::default(),
+                Ok(Some(text)) => match RepoConfig::parse(&text) {
+                    Ok(config) => return Self::new(Some(config)),
+                    Err(issues) => (
+                        LoadError::Invalid(issues),
+                        sace_mcp::repo_config::extract_repo_excludes_best_effort(&text),
+                    ),
+                },
+                Err(error) => (LoadError::Read(error), Vec::new()),
+            },
+            Err(error) => (LoadError::Read(error.to_string()), Vec::new()),
+        };
+
+        let (exclude, source) = if current_excludes.is_empty() {
+            let first_parent = commit
+                .ok()
+                .and_then(|commit| commit.parents.into_iter().next());
+            match first_parent.and_then(|parent| Self::last_valid_repo_excludes(store, parent)) {
+                Some((ancestor, excludes)) => (
+                    excludes,
+                    format!("using repo excludes from ancestor `{ancestor}`"),
+                ),
+                None => (
+                    Vec::new(),
+                    "no repo excludes could be recovered".to_string(),
+                ),
             }
+        } else {
+            (
+                current_excludes,
+                "using repo excludes from the current file".to_string(),
+            )
+        };
+        eprintln!(
+            "sace-server: repo `{repo_id}`: {CONFIG_PATH} error at `{ref_name}`: {error}; \
+             {source} ({} rules)",
+            exclude.len()
+        );
+        let config = (!exclude.is_empty()).then_some(RepoConfig {
+            repo: sace_mcp::repo_config::RepoSection { exclude },
+            ..RepoConfig::default()
+        });
+        Self {
+            config,
+            config_error: Some(error),
         }
+    }
+
+    fn last_valid_repo_excludes(
+        store: &dyn ObjectStore,
+        mut commit_id: String,
+    ) -> Option<(String, Vec<String>)> {
+        const CONFIG_HISTORY_LIMIT: usize = 16;
+        for _ in 0..CONFIG_HISTORY_LIMIT {
+            let commit = store.get_commit(&commit_id).ok()?;
+            if let Ok(Some(config)) = snapshot::load(store, &commit.snapshot_id) {
+                return Some((commit_id, config.repo.exclude));
+            }
+            commit_id = commit.parents.into_iter().next()?;
+        }
+        None
     }
 
     /// The layout an import of `repo_root` must use: the checkout's `sace.toml` imported through
@@ -249,3 +310,73 @@ pub fn read_local_text(data_dir: &Path, repo_id: &str) -> Result<Option<String>,
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod exclude_recovery_tests {
+    use super::{CONFIG_PATH, LoadError, RepoLayout};
+    use sace_adapter_config::{ConfigAdapter, Format};
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_model::{Commit, Snapshot};
+    use std::collections::BTreeSet;
+
+    fn commit_config(store: &mut MemoryStore, text: &str, parent: Option<&str>) -> String {
+        let (container, symbols) =
+            ConfigAdapter::build_file(CONFIG_PATH, text, Format::Toml, "sace_toml");
+        let snapshot = Snapshot::from_maps(
+            symbols
+                .into_iter()
+                .map(|symbol| (symbol.symbol_id.clone(), symbol))
+                .collect(),
+            [(container.container_id.clone(), container)].into(),
+        );
+        let snapshot_id = store.put_snapshot(snapshot).unwrap();
+        store
+            .put_commit(Commit::new(
+                parent.into_iter().map(str::to_string).collect(),
+                snapshot_id,
+                "test",
+                0,
+                BTreeSet::new(),
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn invalid_tests_keep_current_excludes() {
+        let mut store = MemoryStore::new();
+        let text = "[repo]\nexclude = [\"secrets/**\"]\n[tests.web]\ncommand = true\n";
+        let head = commit_config(&mut store, text, None);
+        store.cas_ref("main", None, head).unwrap();
+
+        let layout = RepoLayout::at_ref(&store, "main", "test");
+        let filter = layout.path_filter().expect("repo exclude filter");
+        assert!(!filter("text", "secrets/key.txt"));
+        assert!(filter("text", "public/notes.txt"));
+        assert!(matches!(
+            layout.config_error(),
+            Some(LoadError::Invalid(issues))
+                if issues.iter().any(|issue| issue.key == "tests.web.command")
+        ));
+    }
+
+    #[test]
+    fn broken_repo_syntax_keeps_last_valid_ancestor_excludes() {
+        let mut store = MemoryStore::new();
+        let oldest = commit_config(&mut store, "[repo]\nexclude = [\"old/**\"]\n", None);
+        let valid = "[repo]\nexclude = [\"secrets/**\"]\n";
+        let last_good = commit_config(&mut store, valid, Some(&oldest));
+        let broken = commit_config(&mut store, "[repo]\nexclude = [\n", Some(&last_good));
+        let head = commit_config(&mut store, "[repo]\nexclude = \"\n", Some(&broken));
+        store.cas_ref("main", None, head).unwrap();
+
+        let layout = RepoLayout::at_ref(&store, "main", "test");
+        let filter = layout.path_filter().expect("ancestor repo exclude filter");
+        assert!(!filter("text", "secrets/key.txt"));
+        assert!(filter("text", "old/notes.txt"));
+        assert!(matches!(
+            layout.config_error(),
+            Some(LoadError::Invalid(issues))
+                if issues.iter().any(|issue| issue.message.contains("invalid TOML"))
+        ));
+    }
+}
