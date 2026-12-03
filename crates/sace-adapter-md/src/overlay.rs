@@ -389,9 +389,8 @@ impl LanguageAdapter for MarkdownOverlay {
             code_part.symbols.retain(|_, sv| sv.language != LANGUAGE);
             code_part.containers.retain(|_, c| c.language != LANGUAGE);
             inner.link_partial_import(&Self::code_view(context), &mut code_part)?;
-            for (sid, sv) in code_part.symbols {
-                partial.symbols.insert(sid, sv);
-            }
+            partial.containers.extend(code_part.containers);
+            partial.symbols.extend(code_part.symbols);
         }
         self.md.link_partial_import(context, partial)
     }
