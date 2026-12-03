@@ -34,11 +34,11 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | --- | --- |
 | `head` | Return the head commit and snapshot of the active or explicitly requested ref. |
 | `branch` | Use `action: "list"` to list refs or `action: "create"` with `name` and `from_ref` to create a ref. Branch creation takes effect immediately and remembers the new ref. To edit it in the same pipeline, put branch creation before the transaction opens. |
-| `list` | Canonical `list_containers` filters such as `prefix` and `paths_only`. |
+| `list` | Canonical `list_containers` filters such as `prefix` and `paths_only`. Use `limit` to cap the returned entries. |
 | `search` | Canonical `search_symbols` filters, including `query`. |
-| `grep` | Canonical `grep_graph` pattern and filters. |
+| `grep` | Canonical `grep_graph` pattern and filters. Use `prefix` to narrow by path. |
 | `callers` | Symbol `target` plus canonical caller options such as `depth`. |
-| `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Read options such as `bodies` follow the corresponding tool. |
+| `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Containers return an outline unless you pass `bodies: true`. |
 | `neighborhood` | Symbol `target` or `targets` plus the canonical neighborhood options. |
 | `edit` | Symbol `target` with replacement `body` or exact `old` and `new` text. Use `path` with `old` and `new` for file-level routing. |
 | `write_file` | Stage a whole file using `path`, `content`, and optional `overwrite`. |
@@ -48,6 +48,8 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 | `imports` | Container `target` with `add` and/or `remove`, or `external_imports` and optional `confirm_clear`. |
 | `diff` | Uses `diff_tx` for the open transaction. Explicit `from`, `to`, or `commit_id` selects `diff_refs`. |
 | `test` | `cmd` for one shell-free command, or canonical `run_tests` arguments such as `command` plus `args`, `suite`, or compound `commands` and `fail_fast`. |
+| `test_status` | Hosted SGP only. Poll the returned `job_id` with optional `wait_ms` up to 20,000. |
+| `rebase` | Refresh the open transaction against the current branch head. Inspect any rebase conflicts before retrying a test. |
 | `commit` | Optional `message`. Finishes the transaction and must be the last step. |
 | `abort` | Discards the transaction and must be the last step. |
 | `pr` | Run `export_pr` on the active ref with its canonical options, such as `dry_run`. |
@@ -73,6 +75,24 @@ A string such as `$found.symbol_ids` substitutes a complete field from an earlie
   ]
 }
 ```
+
+## Queued hosted tests
+
+If a staged test cannot get a test-lane permit, hosted SGP can queue it. The response includes a `test_barrier` with the job ID and status. The transaction stays open, and SGP defers later steps in the pipeline.
+
+Reuse the same `Mcp-Session-Id`, transaction ID, and job ID to wait for the result and commit.
+
+```json
+{
+  "tx": {"tx_id": 42},
+  "steps": [
+    {"op": "test_status", "job_id": "returned-job-id", "wait_ms": 10000},
+    {"op": "commit", "message": "Land the tested change"}
+  ]
+}
+```
+
+A passing result must match the staged revision and its branch base. For a stale result, rebase and test the retained transaction again. If the test fails, fix the staged code and submit a fresh test before committing.
 
 ## Compound test runs
 

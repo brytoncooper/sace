@@ -46,7 +46,7 @@ fn mcp(repo: &RepoHandle, name: &str, arguments: Value) -> Value {
     request["params"]["arguments"] = arguments;
     let (response, _, _) =
         repo.mcp()
-            .handle_jsonrpc(repo.adapter().as_ref(), "crlf-corpus", &request);
+            .dispatch_runtime_rpc(repo.adapter().as_ref(), "crlf-corpus", &request);
     let response = response.unwrap();
     let content = response
         .pointer("/result/content/0/text")

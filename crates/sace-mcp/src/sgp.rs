@@ -66,6 +66,8 @@ pub(crate) enum Op {
     Rename,
     Imports,
     Test,
+    TestStatus,
+    Rebase,
     Commit,
     Abort,
     WriteFile,
@@ -74,7 +76,7 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 20] = [
+    pub(crate) const NAMES: [&str; 22] = [
         "list",
         "head",
         "branch",
@@ -90,6 +92,8 @@ impl Op {
         "rename",
         "imports",
         "test",
+        "test_status",
+        "rebase",
         "commit",
         "abort",
         "write_file",
@@ -105,6 +109,7 @@ impl Op {
                 | Self::Delete
                 | Self::Rename
                 | Self::Imports
+                | Self::Rebase
                 | Self::Commit
                 | Self::Abort
                 | Self::WriteFile
@@ -145,6 +150,8 @@ impl Op {
             Self::Rename => "rename_symbol",
             Self::Imports => "update_container_imports",
             Self::Test => "run_tests",
+            Self::TestStatus => "test_status",
+            Self::Rebase => "rebase_tx",
             Self::Commit => "commit",
             Self::Abort => "abort",
             Self::WriteFile => "write_file",
@@ -197,6 +204,26 @@ impl Failure {
                 "needs_rebase",
                 "Refresh the transaction base and retry commit.",
             ),
+            Some("test_pending") => (
+                "test_pending",
+                "Poll the queued test with test_status before committing this transaction.",
+            ),
+            Some("test_gate_failed") => (
+                "test_gate_failed",
+                "Fix the failure and run tests again in the retained transaction.",
+            ),
+            Some("test_stale") => (
+                "test_stale",
+                "Rebase the retained transaction and rerun tests before committing.",
+            ),
+            Some("test_job_not_found") => (
+                "test_job_not_found",
+                "Run tests again in the retained transaction if this job cannot be resumed.",
+            ),
+            Some("test_queue_full") => (
+                "test_queue_full",
+                "Retry the test later in the retained transaction.",
+            ),
             Some("forbidden") => (
                 "forbidden",
                 "Use credentials with the required role and a transaction owned by your session.",
@@ -208,6 +235,10 @@ impl Failure {
             Some("write_conflict" | "stale_read_conflict") => (
                 "conflict",
                 "Read the fresh symbols in detail, resolve the conflicting changes and retry.",
+            ),
+            _ if tool == "run_tests" && reason.starts_with("no test suite `") => (
+                "unknown_test_suite",
+                "Use a configured suite name or supply command: cargo with args: [test, -p, crate].",
             ),
             _ if tool == "run_tests" && detail["passed"] == false => (
                 "test_failed",
@@ -280,6 +311,7 @@ fn valid_id(id: &str) -> bool {
 
 struct Pipeline<'session, D> {
     dispatch: D,
+    hosted_test_queue: bool,
     tx: TxOptions,
     warnings: WarningDelivery,
     active_siblings: Option<Value>,
@@ -327,6 +359,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
     ) -> Result<(&'static str, Value), Failure> {
         if op == Op::Test {
             normalize_test_cmd(&mut args)?;
+            normalize_test_args(&mut args)?;
         }
         if op == Op::Merge && crate::branches::validate_branch_name(&self.active_ref).is_ok() {
             args.entry("target_ref".to_owned())
@@ -343,9 +376,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             }
             Some(Value::String(scope)) if matches!(op, Op::Read | Op::Create | Op::Delete) => {
                 match scope.as_str() {
-                    "container" => true,
+                    "container" | "file" => true,
                     "symbol" => false,
-                    _ => return Err(Failure::input("scope must be symbol or container")),
+                    _ => return Err(Failure::input("scope must be symbol, container or file")),
                 }
             }
             Some(_) => {
@@ -367,6 +400,23 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         if args.contains_key("tx_id") || args.contains_key("ref") {
             return Err(Failure::input("set tx_id and ref under tx, not on a step"));
         }
+        match tool {
+            "search_symbols" | "grep_graph" => {
+                if let Some(prefix) = args.remove("prefix")
+                    && args.insert("path_prefix".into(), prefix).is_some()
+                {
+                    return Err(Failure::input("use prefix or path_prefix"));
+                }
+            }
+            "create_container" if args.contains_key("body") => {
+                return Err(Failure::new(
+                    "invalid_arguments",
+                    "a container has no body",
+                    "Create the container first. Then create one symbol per declaration with scope: symbol, the same path, display_name, kind and body.",
+                ));
+            }
+            _ => {}
+        }
         normalize_targets(self, op, tool, &mut args)?;
         let schema = canonical_schema(&self.schemas, tool)?;
         let tx_scoped = op.needs_tx()
@@ -386,8 +436,12 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         Ok((tool, Value::Object(args)))
     }
 
-    fn execute(&mut self, step: Step) -> Result<Value, Failure> {
+    fn execute(&mut self, mut step: Step) -> Result<Value, Failure> {
         let op = step.op;
+        if op == Op::TestStatus {
+            return poll_hosted_test(self, step.args);
+        }
+        let list_limit = take_list_limit(op, &mut step.args)?;
         let routed = op == Op::Edit
             && step.args.contains_key("path")
             && !step.args.contains_key("target")
@@ -397,6 +451,12 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         } else {
             self.prepare(op, step.args)?
         };
+        if op == Op::Test && params.get("suite").is_some() {
+            params["sgp_cargo_suite_fallback"] = json!(true);
+        }
+        if op == Op::Test && self.hosted_test_queue && self.tx.tx_id.is_some() {
+            params["queue_on_busy"] = json!(true);
+        }
         let routed_id = routed
             .then(|| params["symbol_id"].as_str().map(str::to_owned))
             .flatten();
@@ -419,6 +479,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             let reply = self.invoke(tool, params);
             check_reply(tool, reply)?
         };
+        limit_list_reply(&mut result, list_limit);
         if let Some(id) = routed_id {
             result["handle"] = json!(self.session.insert_handle(&id));
             result["routed_symbol_id"] = json!(id);
@@ -505,7 +566,12 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 "valid_ops": Op::NAMES, "detail": failure.detail,
             });
             if self.tx.auto_abort_on_error
+                && op != "test_status"
                 && !self.tx.keep_tx_on_error
+                && !matches!(
+                    failure.code,
+                    "test_pending" | "test_gate_failed" | "test_stale" | "test_queue_full"
+                )
                 && let Some(id) = self.tx.tx_id
             {
                 let reply = self.invoke("abort", json!({ "tx_id": id }));
@@ -654,6 +720,15 @@ fn value_matches(value: &Value, schema: &Value) -> bool {
 
 fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Result<(), Failure> {
     for (key, value) in args {
+        if let Some(max) = schema["properties"][key]["maxItems"].as_u64()
+            && value
+                .as_array()
+                .is_some_and(|items| items.len() as u64 > max)
+        {
+            return Err(Failure::input(format!(
+                "{tool}: {key} accepts at most {max} items"
+            )));
+        }
         if tool == "read_symbols" && key == "bodies" {
             if !value.is_boolean() {
                 return Err(Failure::input("bodies must be boolean"));
@@ -714,7 +789,9 @@ pub fn clean_base_drift(result: &Value) -> bool {
 }
 
 fn check_reply(tool: &str, reply: ToolResponse) -> Result<Value, Failure> {
-    if !reply.ok || tool == "run_tests" && reply.result["passed"] != true {
+    let queued = matches!(reply.result["status"].as_str(), Some("queued" | "running"))
+        && reply.result["job_id"].is_string();
+    if !reply.ok || tool == "run_tests" && reply.result["passed"] != true && !queued {
         return Err(Failure::from_tool(tool, reply.result));
     }
     for key in ["symbols", "containers", "targets"] {
@@ -763,93 +840,7 @@ pub fn run_with_session(
     session: &mut SgpSessionState,
     dispatch: impl FnMut(&str, Value) -> ToolResponse,
 ) -> ToolResponse {
-    let active_ref = session.active_ref().unwrap_or("main").to_owned();
-    let mut pipeline = Pipeline {
-        dispatch,
-        tx: TxOptions::default(),
-        warnings: WarningDelivery::default(),
-        active_siblings: None,
-        session,
-        active_ref,
-        created_branch: false,
-        prior: BTreeMap::new(),
-        schemas: McpServer::tool_schemas(),
-        results: Vec::new(),
-    };
-    let request = match serde_json::from_value::<Request>(params.clone()) {
-        Ok(request) if !request.steps.is_empty() => request,
-        Ok(_) => {
-            return pipeline.finish(Some((
-                0,
-                "pipeline",
-                Failure::input("steps must be non-empty"),
-            )));
-        }
-        Err(error) => {
-            return pipeline.finish(Some((0, "pipeline", Failure::input(error.to_string()))));
-        }
-    };
-    pipeline.tx = request.tx;
-    if let Some(ref_name) = &pipeline.tx.ref_name {
-        pipeline.active_ref.clone_from(ref_name);
-    }
-    let mut open_tx = pipeline.tx.tx_id.is_none()
-        && request
-            .steps
-            .iter()
-            .any(|step| serde_json::from_value::<Op>(step["op"].clone()).is_ok_and(Op::needs_tx));
-    let step_count = request.steps.len();
-    for (index, mut raw) in request.steps.into_iter().enumerate() {
-        let op = raw["op"].as_str().unwrap_or("").to_owned();
-        let outcome = (|| {
-            if serde_json::from_value::<Op>(raw["op"].clone()).is_err() {
-                return Err(Failure::new(
-                    "invalid_op",
-                    format!("unknown SGP operation: {op:?}"),
-                    "Choose an op from valid_ops.",
-                ));
-            }
-            if let Some(fields) = raw.as_object_mut() {
-                for (key, value) in fields {
-                    if key != "op" && key != "id" {
-                        resolve_refs(value, &pipeline.prior, &pipeline.results)?;
-                    }
-                }
-            }
-            let step: Step =
-                serde_json::from_value(raw).map_err(|error| Failure::input(error.to_string()))?;
-            if matches!(step.op, Op::Commit | Op::Abort) && index + 1 != step_count {
-                return Err(Failure::input("commit and abort must be the last step"));
-            }
-            if let Some(id) = &step.id
-                && (!valid_id(id) || pipeline.prior.contains_key(id))
-            {
-                return Err(Failure::input(
-                    "step IDs must be unique and contain only letters, digits, underscores or hyphens",
-                ));
-            }
-            if open_tx && !matches!(step.op, Op::Head | Op::Branch) {
-                begin_pipeline_tx(&mut pipeline)?;
-                open_tx = false;
-            }
-            let id = step.id.clone();
-            let result = pipeline.execute(step)?;
-            if let Some(id) = &id {
-                pipeline.prior.insert(id.clone(), index);
-            }
-            Ok(json!({ "id": id, "op": op, "result": result }))
-        })();
-        match outcome {
-            Ok(result) => pipeline.results.push(result),
-            Err(failure) => return pipeline.finish(Some((index, &op, failure))),
-        }
-    }
-    if !pipeline.created_branch
-        && let Some(ref_name) = pipeline.tx.ref_name.take()
-    {
-        pipeline.session.set_active_ref(ref_name);
-    }
-    pipeline.finish(None)
+    run_pipeline(params, session, false, dispatch)
 }
 
 fn annotate_result(
@@ -1812,6 +1803,133 @@ mod tests {
     }
 
     #[test]
+    fn file_scope_and_path_prefix_aliases_keep_reads_focused() {
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [
+                    {"op": "read", "scope": "file", "target": "target.txt", "bodies": true},
+                    {"op": "search", "query": "down", "prefix": "target"},
+                    {"op": "grep", "pattern": "initial", "prefix": "target"}
+                ],
+            }),
+        ));
+        assert_eq!(
+            result["steps"][0]["result"]["files"]["target.txt"],
+            "initial down\n"
+        );
+        assert_eq!(
+            result["steps"][1]["result"]["symbol_ids"],
+            json!(["sym_target"])
+        );
+        assert_eq!(
+            result["steps"][2]["result"]["symbol_ids"],
+            json!(["sym_target"])
+        );
+    }
+
+    #[test]
+    fn normalize_test_shorthands_without_interpreting_shell_syntax() {
+        let mut compound = json!({
+            "commands": ["cargo test -p fixture", ["node", "build.mjs"]],
+        });
+        assert!(super::normalize_test_args(compound.as_object_mut().expect("args")).is_ok());
+        assert_eq!(
+            compound["commands"],
+            json!([["cargo", "test", "-p", "fixture"], ["node", "build.mjs"]])
+        );
+        for command in [
+            json!("cargo test -p fixture"),
+            json!(["cargo", "test", "-p", "fixture"]),
+        ] {
+            let mut single = json!({"command": command});
+            assert!(super::normalize_test_args(single.as_object_mut().expect("args")).is_ok());
+            assert_eq!(
+                single,
+                json!({"command": "cargo", "args": ["test", "-p", "fixture"]})
+            );
+        }
+
+        let mut literal =
+            json!({"command": "/a folder/test program", "args": ["literal argument"]});
+        let before = literal.clone();
+        assert!(super::normalize_test_args(literal.as_object_mut().expect("args")).is_ok());
+        assert_eq!(literal, before);
+
+        let mut named = json!({"suite": "cargo test -p suite name"});
+        let before = named.clone();
+        assert!(super::normalize_test_args(named.as_object_mut().expect("args")).is_ok());
+        assert_eq!(named, before);
+
+        let mut with_shell = json!({"commands": ["cargo test && touch marker"]});
+        let result = super::normalize_test_args(with_shell.as_object_mut().expect("args"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn list_limit_truncates_paths_before_handle_annotation() {
+        let mut args = json!({"limit": 1, "paths_only": true});
+        let Ok(limit) =
+            super::take_list_limit(super::Op::List, args.as_object_mut().expect("args"))
+        else {
+            panic!("valid limit");
+        };
+        assert_eq!(args, json!({"paths_only": true}));
+        let mut result = json!({"containers": ["alpha.rs", "beta.rs"]});
+        super::limit_list_reply(&mut result, limit);
+        assert_eq!(
+            result,
+            json!({"containers": ["alpha.rs"], "truncated": true})
+        );
+    }
+
+    #[test]
+    fn static_layout_preflight_checks_duplicate_ids_and_terminal_ops() {
+        for (steps, expected_index) in [
+            (
+                json!([{"op": "head", "id": "once"}, {"op": "head", "id": "once"}]),
+                1,
+            ),
+            (json!([{"op": "commit"}, {"op": "head"}]), 0),
+            (json!([{"op": "abort"}, {"op": "head"}]), 0),
+        ] {
+            let result = super::preflight_step_layout(steps.as_array().expect("steps"));
+            let Err((index, _, failure)) = result else {
+                panic!("invalid layout");
+            };
+            assert_eq!(index, expected_index);
+            assert_eq!(failure.code, "invalid_arguments");
+        }
+    }
+
+    #[test]
+    fn container_create_with_body_explains_the_two_steps() {
+        let (mut server, mut store) = fixture(false);
+        let reply = call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [
+                    {"op": "create", "scope": "container", "path": "new.rs", "body": "fn first() {}"}
+                ],
+            }),
+        );
+        assert!(!reply.ok);
+        assert_eq!(reply.result["error"]["code"], "invalid_arguments");
+        assert!(
+            reply.result["error"]["fix_hint"]
+                .as_str()
+                .expect("actionable hint")
+                .contains("one symbol per declaration")
+        );
+        assert_eq!(server.commit_engine.active_tx_count(), 0);
+    }
+
+    #[test]
     fn hosted_raw_dispatch_cannot_run_nested_operations() {
         let (_, mut store) = fixture(false);
         let mut server = McpServer::with_limits(2, 10, 16, 64);
@@ -2163,6 +2281,7 @@ mod tests {
     fn write_file_dispatches_and_annotates_symbols() {
         let mut session = SgpSessionState::default();
         let mut pipeline = super::Pipeline {
+            hosted_test_queue: false,
             dispatch: |tool: &str, params: Value| {
                 assert_eq!(tool, "write_file");
                 assert_eq!(
@@ -2288,5 +2407,529 @@ mod tests {
             json!({"prefix": "notes/", "paths_only": true}),
         ));
         assert!(listed.to_string().contains("notes/new.txt"), "{listed}");
+    }
+}
+
+/// Execute an SGP pipeline with the hosted test queue available for staged transactions.
+///
+/// The host must authorize canonical calls and enforce transaction ownership before dispatch.
+#[must_use]
+pub fn run_hosted(
+    params: &Value,
+    session: &mut SgpSessionState,
+    dispatch: impl FnMut(&str, Value) -> ToolResponse,
+) -> ToolResponse {
+    run_pipeline(params, session, true, dispatch)
+}
+
+fn run_pipeline(
+    params: &Value,
+    session: &mut SgpSessionState,
+    hosted_test_queue: bool,
+    dispatch: impl FnMut(&str, Value) -> ToolResponse,
+) -> ToolResponse {
+    let active_ref = session.active_ref().unwrap_or("main").to_owned();
+    let mut pipeline = Pipeline {
+        dispatch,
+        hosted_test_queue,
+        tx: TxOptions::default(),
+        warnings: WarningDelivery::default(),
+        active_siblings: None,
+        session,
+        active_ref,
+        created_branch: false,
+        prior: BTreeMap::new(),
+        schemas: McpServer::tool_schemas(),
+        results: Vec::new(),
+    };
+    let request = match serde_json::from_value::<Request>(params.clone()) {
+        Ok(request) if !request.steps.is_empty() => request,
+        Ok(_) => {
+            return pipeline.finish(Some((
+                0,
+                "pipeline",
+                Failure::input("steps must be non-empty"),
+            )));
+        }
+        Err(error) => {
+            return pipeline.finish(Some((0, "pipeline", Failure::input(error.to_string()))));
+        }
+    };
+    pipeline.tx = request.tx;
+    if let Err((index, op, failure)) = preflight_step_layout(&request.steps) {
+        pipeline.tx.auto_abort_on_error = false;
+        return pipeline.finish(Some((index, op, failure)));
+    }
+    if let Some(ref_name) = &pipeline.tx.ref_name {
+        pipeline.active_ref.clone_from(ref_name);
+    }
+    let mut open_tx = pipeline.tx.tx_id.is_none()
+        && request
+            .steps
+            .iter()
+            .any(|step| serde_json::from_value::<Op>(step["op"].clone()).is_ok_and(Op::needs_tx));
+    let step_count = request.steps.len();
+    let mut barrier = None;
+    for (index, mut raw) in request.steps.into_iter().enumerate() {
+        let op = raw["op"].as_str().unwrap_or("").to_owned();
+        let outcome = (|| {
+            if let Some(fields) = raw.as_object_mut() {
+                for (key, value) in fields {
+                    if key != "op" && key != "id" {
+                        resolve_refs(value, &pipeline.prior, &pipeline.results)?;
+                    }
+                }
+            }
+            let step: Step =
+                serde_json::from_value(raw).map_err(|error| Failure::input(error.to_string()))?;
+            if open_tx && !matches!(step.op, Op::Head | Op::Branch) {
+                begin_pipeline_tx(&mut pipeline)?;
+                open_tx = false;
+            }
+            let id = step.id.clone();
+            let result = pipeline.execute(step)?;
+            if let Some(id) = &id {
+                pipeline.prior.insert(id.clone(), index);
+            }
+            Ok(json!({ "id": id, "op": op, "result": result }))
+        })();
+        match outcome {
+            Ok(result) => {
+                barrier = pause_for_test(&op, &result["result"], step_count - index - 1);
+                pipeline.results.push(result);
+                if barrier.is_some() {
+                    break;
+                }
+            }
+            Err(failure) => return pipeline.finish(Some((index, &op, failure))),
+        }
+    }
+    if !pipeline.created_branch
+        && let Some(ref_name) = pipeline.tx.ref_name.take()
+    {
+        pipeline.session.set_active_ref(ref_name);
+    }
+    let mut response = pipeline.finish(None);
+    if let Some(barrier) = barrier {
+        response.result["test_barrier"] = barrier;
+    }
+    response
+}
+
+fn pause_for_test(op: &str, result: &Value, remaining_steps: usize) -> Option<Value> {
+    let status = result["status"].as_str();
+    let in_progress = matches!(status, Some("queued" | "running"));
+    if !(op == "test" && in_progress || op == "test_status" && status != Some("passed")) {
+        return None;
+    }
+    let hint = if in_progress {
+        "Poll test_status with job_id. Resume deferred steps once it passes."
+    } else {
+        "Inspect the test result and rerun the test before committing."
+    };
+    Some(json!({
+        "job_id": result["job_id"],
+        "status": status,
+        "remaining_steps": remaining_steps,
+        "hint": hint,
+    }))
+}
+
+fn poll_hosted_test<D: FnMut(&str, Value) -> ToolResponse>(
+    pipeline: &mut Pipeline<'_, D>,
+    args: Map<String, Value>,
+) -> Result<Value, Failure> {
+    if !pipeline.hosted_test_queue {
+        return Err(Failure::input(
+            "test_status is available on hosted SGP sessions",
+        ));
+    }
+    let params = test_status_params(args)?;
+    let result = check_reply("test_status", pipeline.invoke("test_status", params))?;
+    if let Some(id) = pipeline.tx.tx_id
+        && result["tx_id"].as_u64() != Some(id)
+    {
+        return Err(Failure::new(
+            "test_stale",
+            "the test job belongs to a different transaction",
+            "Poll with the transaction returned in the queued test response.",
+        ));
+    }
+    Ok(result)
+}
+
+/// Convert the command shorthands accepted by SGP into the canonical argv forms.
+fn normalize_test_args(args: &mut Map<String, Value>) -> Result<(), Failure> {
+    if let Some(Value::Array(words)) = args.get("command") {
+        if args.contains_key("args") {
+            return Err(Failure::input("use command argv or command plus args"));
+        }
+        let Some((program, operands)) = words.split_first() else {
+            return Err(Failure::input("command argv must contain a program"));
+        };
+        if program.as_str().is_none_or(str::is_empty) || operands.iter().any(|arg| !arg.is_string())
+        {
+            return Err(Failure::input("command argv must contain strings"));
+        }
+        let operands = json!(operands);
+        let program = program.clone();
+        args.insert("command".into(), program);
+        args.insert("args".into(), operands);
+    } else if !args.contains_key("args")
+        && let Some(command) = args.get("command").and_then(Value::as_str)
+        && command.split_ascii_whitespace().next() == Some("cargo")
+        && command.split_ascii_whitespace().count() > 1
+    {
+        // Preserve explicitly named executables, including paths containing spaces. Only
+        // recognize an accidental Cargo command line when there is no explicit args field.
+        let words = split_test_argv(command)?;
+        let params = json!(words[1..]);
+        args.insert("command".into(), json!("cargo"));
+        args.insert("args".into(), params);
+    }
+    if let Some(Value::Array(commands)) = args.get_mut("commands") {
+        for command in commands {
+            if let Some(line) = command.as_str() {
+                *command = json!(split_test_argv(line)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split simple argv text. Quoted arguments and shell syntax require explicit argv arrays.
+fn split_test_argv(line: &str) -> Result<Vec<&str>, Failure> {
+    const SHELL_SYNTAX: &[u8] = b"|&;<>()$\x60\\\"'{}*?[]~#\n\r\0";
+    let words: Vec<_> = line.split_ascii_whitespace().collect();
+    if words.is_empty() || line.bytes().any(|b| SHELL_SYNTAX.contains(&b)) {
+        return Err(Failure::new(
+            "invalid_arguments",
+            "test command must be an argv array when it contains quoting or shell syntax",
+            "Use commands: [[\"cargo\", \"test\"]] or pass command and args separately. SGP does not invoke a shell.",
+        ));
+    }
+    Ok(words)
+}
+
+/// SGP list supports a result limit even on hosts whose canonical list cannot take one.
+fn take_list_limit(op: Op, args: &mut Map<String, Value>) -> Result<Option<usize>, Failure> {
+    if op != Op::List {
+        return Ok(None);
+    }
+    args.remove("limit")
+        .map(|limit| {
+            limit
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or_else(|| Failure::input("list limit must be a positive integer"))
+        })
+        .transpose()
+}
+
+fn limit_list_reply(result: &mut Value, limit: Option<usize>) {
+    if let Some(limit) = limit
+        && let Some(containers) = result["containers"].as_array_mut()
+        && containers.len() > limit
+    {
+        containers.truncate(limit);
+        result["truncated"] = json!(true);
+    }
+}
+
+/// Validate the static structure before opening a transaction or dispatching any step.
+fn preflight_step_layout(steps: &[Value]) -> Result<(), (usize, &str, Failure)> {
+    let mut ids = BTreeSet::new();
+    for (index, step) in steps.iter().enumerate() {
+        let op = step["op"].as_str().unwrap_or("");
+        let parsed = serde_json::from_value::<Op>(step["op"].clone()).map_err(|_| {
+            (
+                index,
+                op,
+                Failure::new(
+                    "invalid_op",
+                    format!("unknown SGP operation: {op:?}"),
+                    "Choose an op from valid_ops.",
+                ),
+            )
+        })?;
+        if matches!(parsed, Op::Commit | Op::Abort) && index + 1 != steps.len() {
+            return Err((
+                index,
+                op,
+                Failure::input("commit and abort must be the last step"),
+            ));
+        }
+        if let Some(id) = step.get("id").filter(|id| !id.is_null())
+            && !id.as_str().is_some_and(|id| valid_id(id) && ids.insert(id))
+        {
+            return Err((
+                index,
+                op,
+                Failure::input(
+                    "step IDs must be unique and contain only letters, digits, underscores or hyphens",
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Interpret a missing SGP suite name as an obvious shell-free Cargo test command.
+pub(crate) fn cargo_suite_fallback(name: &str) -> Option<Vec<&str>> {
+    let argv = split_test_argv(name).ok()?;
+    matches!(argv.as_slice(), ["cargo", "test", ..]).then_some(argv)
+}
+
+fn test_status_params(args: Map<String, Value>) -> Result<Value, Failure> {
+    if args
+        .keys()
+        .any(|key| !matches!(key.as_str(), "job_id" | "wait_ms"))
+    {
+        return Err(Failure::input("test_status takes only job_id and wait_ms"));
+    }
+    if args
+        .get("job_id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(Failure::input("test_status requires a non-empty job_id"));
+    }
+    if args.get("wait_ms").is_some_and(|wait| !wait.is_u64()) {
+        return Err(Failure::input(
+            "test_status wait_ms must be an unsigned integer",
+        ));
+    }
+    Ok(Value::Object(args))
+}
+
+#[cfg(test)]
+mod hosted_queue_tests {
+    use super::*;
+
+    fn hosted(params: &Value, dispatch: impl FnMut(&str, Value) -> ToolResponse) -> ToolResponse {
+        run_hosted(params, &mut SgpSessionState::default(), dispatch)
+    }
+
+    fn reply(ok: bool, result: Value) -> ToolResponse {
+        ToolResponse {
+            ok,
+            warnings: WarningDelivery::default(),
+            result,
+        }
+    }
+
+    #[test]
+    fn queue_admission_defers_commit_without_aborting_staged_edits() {
+        let response = hosted(
+            &json!({
+                "tx": {"tx_id": 7},
+                "steps": [
+                    {"op": "edit", "target": "sym_demo", "old": "old", "new": "new"},
+                    {"op": "test", "command": "cargo", "args": ["test"]},
+                    {"op": "commit"}
+                ]
+            }),
+            |tool, args| match tool {
+                "replace_in_symbol" => reply(true, json!({"staged": true})),
+                "run_tests" => {
+                    assert_eq!(args["queue_on_busy"], true);
+                    assert_eq!(args["tx_id"], 7);
+                    reply(
+                        true,
+                        json!({"status": "queued", "job_id": "job-7", "tx_id": 7}),
+                    )
+                }
+                unexpected => panic!("queued pipeline dispatched {unexpected}"),
+            },
+        );
+        assert!(response.ok, "{:?}", response.result);
+        assert_eq!(response.result["tx_id"], 7);
+        assert_eq!(response.result["steps"].as_array().map(Vec::len), Some(2));
+        assert_eq!(response.result["test_barrier"]["status"], "queued");
+        assert_eq!(response.result["test_barrier"]["remaining_steps"], 1);
+    }
+
+    #[test]
+    fn status_allows_commit_only_after_a_passing_result() {
+        for status in ["running", "failed", "passed"] {
+            let mut committed = false;
+            let response = hosted(
+                &json!({
+                    "tx": {"tx_id": 7},
+                    "steps": [
+                        {"op": "test_status", "job_id": "job-7", "wait_ms": 100},
+                        {"op": "commit"}
+                    ]
+                }),
+                |tool, args| match tool {
+                    "test_status" => {
+                        assert_eq!(args["job_id"], "job-7");
+                        assert_eq!(args["wait_ms"], 100);
+                        reply(
+                            true,
+                            json!({"status": status, "job_id": "job-7", "tx_id": 7}),
+                        )
+                    }
+                    "commit" => {
+                        committed = true;
+                        reply(true, json!({"commit_id": "c1"}))
+                    }
+                    unexpected => panic!("polling dispatched {unexpected}"),
+                },
+            );
+            assert!(response.ok, "{:?}", response.result);
+            assert_eq!(committed, status == "passed");
+            assert_eq!(response.result["tx_alive"], status != "passed");
+        }
+    }
+
+    #[test]
+    fn pending_commit_error_keeps_staged_edits_without_opt_in() {
+        let response = hosted(
+            &json!({"tx": {"tx_id": 7}, "steps": [{"op": "commit"}]}),
+            |tool, _| {
+                assert_eq!(tool, "commit");
+                reply(false, json!({"code": "test_pending", "job_id": "job-7"}))
+            },
+        );
+        assert!(!response.ok);
+        assert_eq!(response.result["error"]["code"], "test_pending");
+        assert_eq!(response.result["tx_id"], 7);
+        assert_eq!(response.result["tx_alive"], true);
+    }
+
+    #[test]
+    fn a_missing_job_does_not_discard_the_staged_transaction() {
+        let response = hosted(
+            &json!({
+                "tx": {"tx_id": 7},
+                "steps": [{"op": "test_status", "job_id": "missing"}]
+            }),
+            |tool, _| {
+                assert_eq!(tool, "test_status");
+                reply(false, json!({"code": "test_job_not_found"}))
+            },
+        );
+        assert!(!response.ok);
+        assert_eq!(response.result["error"]["code"], "test_job_not_found");
+        assert_eq!(response.result["tx_id"], 7);
+    }
+
+    #[test]
+    fn stdio_tests_use_the_existing_synchronous_dispatch() {
+        let response = run(
+            &json!({
+                "tx": {"tx_id": 7},
+                "steps": [{"op": "test", "command": "cargo", "args": ["test"]}]
+            }),
+            |tool, args| {
+                assert_eq!(tool, "run_tests");
+                assert!(args.get("queue_on_busy").is_none());
+                reply(true, json!({"passed": true}))
+            },
+        );
+        assert!(response.ok, "{:?}", response.result);
+    }
+
+    #[test]
+    fn invalid_pipeline_layout_leaves_a_staged_transaction_untouched() {
+        let response = hosted(
+            &json!({
+                "tx": {"tx_id": 7},
+                "steps": [
+                    {"op": "test", "id": "same", "command": "cargo", "args": ["test"]},
+                    {"op": "commit", "id": "same"}
+                ]
+            }),
+            |tool, _| panic!("invalid pipeline dispatched {tool}"),
+        );
+        assert!(!response.ok);
+        assert_eq!(response.result["error"]["step_index"], 1);
+        assert_eq!(response.result["tx_id"], 7);
+    }
+
+    #[test]
+    fn list_limits_paths_before_exposing_bindings() {
+        let response = run(
+            &json!({"steps": [{"op": "list", "paths_only": true, "limit": 1}]}),
+            |tool, params| {
+                assert_eq!(tool, "list_containers");
+                assert!(params.get("limit").is_none());
+                reply(true, json!({"containers": ["a.rs", "b.rs"]}))
+            },
+        );
+        assert!(response.ok, "{:?}", response.result);
+        let list = &response.result["steps"][0]["result"];
+        assert_eq!(list["paths"], json!(["a.rs"]));
+        assert_eq!(list["truncated"], true);
+    }
+
+    #[test]
+    fn only_shell_free_cargo_tests_are_suite_fallbacks() {
+        assert_eq!(
+            cargo_suite_fallback("cargo test -p sace-mcp"),
+            Some(vec!["cargo", "test", "-p", "sace-mcp"])
+        );
+        assert!(cargo_suite_fallback("cargo test; echo wrong").is_none());
+        assert!(cargo_suite_fallback("cargo build").is_none());
+        assert!(cargo_suite_fallback("release suite").is_none());
+    }
+
+    #[test]
+    fn handles_survive_the_hosted_test_barrier() {
+        let mut session = SgpSessionState::default();
+        let queued = run_hosted(
+            &json!({"tx": {"tx_id": 7}, "steps": [
+                {"op": "read", "target": "sym_demo"},
+                {"op": "test", "cmd": "cargo test"},
+                {"op": "commit"}
+            ]}),
+            &mut session,
+            |tool, _| match tool {
+                "read_symbols" => reply(
+                    true,
+                    json!({"symbols": [
+                        {"symbol": {"symbol_id": "sym_demo"}}
+                    ]}),
+                ),
+                "run_tests" => reply(
+                    true,
+                    json!({
+                        "status": "queued", "job_id": "job-7", "tx_id": 7
+                    }),
+                ),
+                unexpected => panic!("queued pipeline dispatched {unexpected}"),
+            },
+        );
+        assert!(queued.ok, "{:?}", queued.result);
+        assert_eq!(queued.result["test_barrier"]["job_id"], "job-7");
+        let handle = &queued.result["steps"][0]["result"]["symbols"][0]["symbol"]["handle"];
+        assert_eq!(handle.as_str(), Some("@s1"));
+
+        let resumed = run_hosted(
+            &json!({"tx": {"tx_id": 7}, "steps": [
+                {"op": "test_status", "job_id": "job-7"},
+                {"op": "read", "target": handle},
+                {"op": "commit"}
+            ]}),
+            &mut session,
+            |tool, args| match tool {
+                "test_status" => reply(
+                    true,
+                    json!({
+                        "status": "passed", "job_id": "job-7", "tx_id": 7
+                    }),
+                ),
+                "read_symbols" => {
+                    assert_eq!(args["symbol_ids"], json!(["sym_demo"]));
+                    reply(true, json!({"symbols": []}))
+                }
+                "commit" => reply(true, json!({"commit_id": "c1"})),
+                unexpected => panic!("resuming dispatched {unexpected}"),
+            },
+        );
+        assert!(resumed.ok, "{:?}", resumed.result);
+        assert_eq!(resumed.result["tx_alive"], false);
     }
 }

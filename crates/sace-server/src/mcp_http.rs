@@ -170,6 +170,16 @@ pub trait McpBackend: Send + Sync {
     fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
         None
     }
+
+    /// Hosted dispatch may retain an owned backend for an admitted deferred test.
+    fn handle_hosted_jsonrpc(
+        self: Arc<Self>,
+        session_key: &str,
+        msg: &Value,
+        claims: &AgentClaims,
+    ) -> Option<Value> {
+        self.handle_authenticated_jsonrpc(session_key, msg, claims)
+    }
 }
 
 /// A crash-durable `Idempotency-Key` log (Model 20 `idemLog`): a recorded reply survives a
@@ -339,6 +349,7 @@ pub fn required_role(tool: &str) -> Role {
         | "diff_tx"
         | "preview_tx"
         | "run_tests"
+        | "test_status"
         | "export_pr" => Role::Commit,
         _ => Role::Admin,
     }
@@ -1681,7 +1692,7 @@ fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> 
         // Serialize only this session's pipelines. The session table stays available while a
         // pipeline runs, and removing the entry detaches its state from future requests.
         let mut sgp_state = session_state.lock().unwrap_or_else(PoisonError::into_inner);
-        let response = sace_mcp::sgp::run_with_session(args, &mut sgp_state, |tool, args| {
+        let response = sace_mcp::sgp::run_hosted(args, &mut sgp_state, |tool, args| {
             run_sgp_step(ctx, tool, &args)
         });
         let ref_name = tx_ref
@@ -4568,9 +4579,8 @@ fn branch_context<E>(ctx: &CallCtx<E>, ref_name: &str, first_sgp: bool) -> Optio
 }
 
 fn execute_backend_tool<E>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> {
-    let mut reply = ctx
-        .backend
-        .handle_authenticated_jsonrpc(&ctx.session_id, msg, &ctx.claims)?;
+    let mut reply =
+        Arc::clone(&ctx.backend).handle_hosted_jsonrpc(&ctx.session_id, msg, &ctx.claims)?;
     let args = &msg["params"]["arguments"];
     let ref_name = match msg["params"]["name"].as_str() {
         Some("begin_tx") => Some(args["ref"].as_str().unwrap_or("main")),

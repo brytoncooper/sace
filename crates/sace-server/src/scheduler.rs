@@ -361,7 +361,7 @@ impl LaneScheduler {
 
     /// `Compile`: [`COMPILE_WEIGHT_MB`] and a free exclusive slot, atomically, or `429` at once.
     pub fn try_admit_compile(self: &Arc<Self>) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Compile, COMPILE_WEIGHT_MB)
+        self.try_admit_heavy(JobLane::Compile, COMPILE_WEIGHT_MB, true)
     }
 
     /// `Test`: the class weight within the budget, or `429` at once.
@@ -369,7 +369,7 @@ impl LaneScheduler {
         self: &Arc<Self>,
         class: TestClass,
     ) -> Result<BudgetPermit, AdmissionRejected> {
-        self.try_admit_heavy(JobLane::Test, class.weight_mb())
+        self.try_admit_heavy(JobLane::Test, class.weight_mb(), true)
     }
 
     /// Admit `lane` with an explicit weight (`FastAst` ignores it and is never refused).
@@ -380,7 +380,7 @@ impl LaneScheduler {
     ) -> Result<BudgetPermit, AdmissionRejected> {
         match lane {
             JobLane::FastAst => Ok(self.admit_fast()),
-            JobLane::Compile | JobLane::Test => self.try_admit_heavy(lane, weight_mb),
+            JobLane::Compile | JobLane::Test => self.try_admit_heavy(lane, weight_mb, true),
         }
     }
 
@@ -391,6 +391,7 @@ impl LaneScheduler {
         self: &Arc<Self>,
         lane: JobLane,
         requested_mb: u64,
+        record_refusal: bool,
     ) -> Result<BudgetPermit, AdmissionRejected> {
         let weight_mb = requested_mb.clamp(1, self.static_budget_mb);
         let mut state = self.state();
@@ -417,10 +418,16 @@ impl LaneScheduler {
         if let Some(reason) = reason {
             let used_mb = state.used_mb;
             drop(state);
-            self.rejected[lane.index()].fetch_add(1, Ordering::Relaxed);
+            if record_refusal {
+                self.rejected[lane.index()].fetch_add(1, Ordering::Relaxed);
+            }
             return Err(AdmissionRejected {
                 lane,
-                retry_after_secs: self.retry_after_secs(reason),
+                retry_after_secs: if record_refusal {
+                    self.retry_after_secs(reason)
+                } else {
+                    1
+                },
                 used_mb,
                 limit_mb,
                 reason,
@@ -1095,4 +1102,14 @@ mod tests {
         assert!(!cgroup_scope_enabled(Some("1"), None));
         assert_eq!(CGROUP_SCOPE_ENV, "SACE_RUN_TESTS_CGROUP_SCOPE");
     }
+}
+
+/// A queued test's internal probe preserves the same memory limits without counting a refusal.
+pub(crate) fn try_admit_queued_test(
+    scheduler: &Arc<LaneScheduler>,
+    class: TestClass,
+) -> Option<BudgetPermit> {
+    scheduler
+        .try_admit_heavy(JobLane::Test, class.weight_mb(), false)
+        .ok()
 }

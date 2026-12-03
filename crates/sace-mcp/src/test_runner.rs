@@ -756,13 +756,27 @@ impl McpServer {
                 return Err("`run_tests`: pass `suite` or `command`, not both".into());
             }
             Some(name) => {
-                let resolved = self.resolve_test_suite(store, tx_id, ref_name, name)?;
-                let mut words = resolved.command.clone().into_iter();
+                let (resolved, command_words) =
+                    match self.resolve_test_suite(store, tx_id, ref_name, name) {
+                        Ok(suite) => {
+                            let words = suite.command.clone();
+                            (Some(suite), words)
+                        }
+                        Err(error)
+                            if params["sgp_cargo_suite_fallback"] == true
+                                && error.starts_with("no test suite `") =>
+                        {
+                            let fallback = crate::sgp::cargo_suite_fallback(name).ok_or(error)?;
+                            (None, fallback.into_iter().map(str::to_owned).collect())
+                        }
+                        Err(error) => return Err(error),
+                    };
+                let mut words = command_words.into_iter();
                 command = words.next().unwrap_or_default();
                 let mut full: Vec<String> = words.collect();
                 full.append(&mut args);
                 args = full;
-                Some(resolved)
+                resolved
             }
         };
         if let Some(first) = batch.as_ref().and_then(|batch| batch.commands.first()) {
@@ -1228,6 +1242,8 @@ struct Overlay {
     prebuilt_packages: BTreeSet<String>,
     /// Output trees eligible for a bounded, independent copy after the ordinary overlay.
     prebuilt_dirs: Vec<(PathBuf, PathBuf)>,
+    /// Build trees seeded exclusively from tracked Git inputs.
+    tracked_build_dirs: BTreeSet<String>,
 }
 
 fn is_store_file(name: &str) -> bool {
@@ -1271,6 +1287,10 @@ impl Overlay {
                 fs::symlink_metadata(&src).map_err(|e| format!("stat {}: {e}", src.display()))?;
             if meta.is_dir() {
                 if SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
+                }
+                if self.tracked_build_dirs.contains(&child) {
+                    self.isolated_build_dirs += 1;
                     continue;
                 }
                 if touched.contains(&child) || (is_composer_pkg && name == "bin") {
@@ -1345,7 +1365,7 @@ impl Overlay {
                 self.copied_files += files;
                 self.copied_bytes += bytes;
                 self.isolated_build_dirs -= 1;
-                self.placed(&dst, SlotWant::Prebuilt);
+                self.record_slot_entry(&dst, SlotWant::Prebuilt);
             }
         }
         Ok(())
@@ -1399,7 +1419,7 @@ impl Overlay {
         let want = SlotWant::Scaffold(FileStamp::of(meta), link);
         let same_bytes =
             || fs::symlink_metadata(dst).is_ok_and(|now| same_file_bytes(src, meta, dst, &now));
-        if self.reuse(dst, &want, same_bytes)? {
+        if self.reuse_slot_entry(dst, &want, same_bytes)? {
             if link {
                 self.hardlinked_files += 1;
             } else {
@@ -1421,7 +1441,7 @@ impl Overlay {
             // could reuse the link.
             let linked = fs::symlink_metadata(src)
                 .map_or(want, |now| SlotWant::Scaffold(FileStamp::of(&now), true));
-            self.placed(dst, linked);
+            self.record_slot_entry(dst, linked);
             return Ok(());
         }
         self.copy_file(src, dst, meta)?;
@@ -1435,7 +1455,7 @@ impl Overlay {
             self.copied_files += 1;
             self.copied_bytes += len;
         }
-        self.placed(dst, want);
+        self.record_slot_entry(dst, want);
         Ok(())
     }
 
@@ -1841,8 +1861,9 @@ const SECRET_ENV_KEYS: &[&str] = &[
 /// Mutable build-output / tool-cache directory names (`cargo`, `tsc`, bundlers, Next / Nuxt,
 /// Turborepo, Parcel, coverage reporters, `CPython`, `pytest`, the Nx cache, Gradle's project
 /// cache, `SwiftPM` / Xcode build products, test-result reporters). In a mirrored directory,
-/// an untracked build-output tree is isolated from `repo_root`. Delta mode can seed a small
-/// independent copy in an unchanged package. Other trees are omitted so tools build afresh.
+/// a build-output tree is isolated from `repo_root`. Committed regular inputs below these
+/// directories are copied from Git. Delta mode can also seed a small independent copy of an
+/// output tree in an unchanged package when that tree has no committed inputs.
 pub const BUILD_OUTPUT_DIRS: &[&str] = &[
     "target",
     "dist",
@@ -2531,6 +2552,176 @@ mod isolation_tests {
         assert!(
             big.iter().all(|b| *b == 0),
             "big.bin was rewritten in place"
+        );
+    }
+
+    #[test]
+    fn tracked_build_inputs_are_isolated_in_full_delta_and_stable_overlays() {
+        use super::{
+            Materialization, ScaffoldCaps, Snapshot, WarmSlot, materialize, materialize_slot,
+        };
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::process::Command;
+
+        let repo = ScratchDir::create().unwrap();
+        let root = repo.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        put(root, "pkg/Cargo.toml", "[package]\nname = \"fixture\"\n").unwrap();
+        put(root, "pkg/src/lib.rs", "pub const A: i32 = 1;\n").unwrap();
+        put(root, "pkg/ui/dist/app.js", "pinned asset\n").unwrap();
+        put(
+            root,
+            "pkg/dist/default.js",
+            "a tracked asset in an untouched build directory\n",
+        )
+        .unwrap();
+        put(root, "pkg/ui/dist/staged.js", "checkout version\n").unwrap();
+        put(root, "pkg/ui/dist/deleted.js", "obsolete asset\n").unwrap();
+        let binary = root.join("pkg/ui/dist/image.bin");
+        fs::write(&binary, b"\0\xff\x42").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("app.js", root.join("pkg/ui/dist/linked.js")).unwrap();
+        git(&["-c", "core.filemode=true", "add", "pkg"]);
+        git(&[
+            "-c",
+            "user.name=Workspace Test",
+            "-c",
+            "user.email=workspace@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Tracked fixture",
+        ]);
+        put(root, "pkg/ui/dist/app.js", "working-tree artifact\n").unwrap();
+        put(root, "pkg/ui/dist/index-only.js", "user staged artifact\n").unwrap();
+        git(&["add", "pkg/ui/dist/app.js", "pkg/ui/dist/index-only.js"]);
+        put(root, "pkg/ui/dist/untracked.js", "generated output\n").unwrap();
+
+        let files = BTreeMap::from([
+            (
+                "pkg/src/lib.rs".to_string(),
+                "pub const A: i32 = 2;\n".to_string(),
+            ),
+            (
+                "pkg/ui/dist/staged.js".to_string(),
+                "staged version\n".to_string(),
+            ),
+        ]);
+        let deleted = BTreeSet::from(["pkg/ui/dist/deleted.js"]);
+        let sources = BTreeSet::from(["pkg/src/lib.rs".to_string()]);
+        let assert_workspace = |ws: &Path| {
+            assert_eq!(
+                fs::read(ws.join("pkg/dist/default.js")).unwrap(),
+                b"a tracked asset in an untouched build directory\n"
+            );
+            assert_eq!(
+                fs::read(ws.join("pkg/ui/dist/app.js")).unwrap(),
+                b"pinned asset\n"
+            );
+            assert_eq!(
+                fs::read(ws.join("pkg/ui/dist/staged.js")).unwrap(),
+                b"staged version\n"
+            );
+            assert_eq!(
+                fs::read(ws.join("pkg/ui/dist/image.bin")).unwrap(),
+                b"\0\xff\x42"
+            );
+            assert_ne!(
+                fs::metadata(ws.join("pkg/ui/dist/image.bin"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+            for absent in ["deleted.js", "untracked.js", "linked.js", "index-only.js"] {
+                assert!(
+                    fs::symlink_metadata(ws.join("pkg/ui/dist").join(absent)).is_err(),
+                    "{absent} leaked into projection"
+                );
+            }
+            assert!(
+                fs::symlink_metadata(ws.join("pkg/ui/dist"))
+                    .unwrap()
+                    .is_dir()
+            );
+        };
+        for delta in [false, true] {
+            let plan = Materialization {
+                snapshot: Snapshot::default(),
+                project: None,
+                deleted_paths: BTreeSet::new(),
+                source_paths: sources.clone(),
+                delta,
+                note: None,
+            };
+            let scratch = ScratchDir::create().unwrap();
+            materialize(
+                Some(root),
+                &plan,
+                &files,
+                &deleted,
+                scratch.path(),
+                &BTreeSet::new(),
+                Overlay::default(),
+            )
+            .unwrap();
+            assert_workspace(scratch.path());
+
+            let slot = ScratchDir::create().unwrap();
+            let warm = WarmSlot::default();
+            let run = |warm: Option<&WarmSlot>| {
+                materialize_slot(
+                    slot.path(),
+                    Some(root),
+                    &plan,
+                    &files,
+                    &deleted,
+                    ScaffoldCaps::default(),
+                    warm,
+                )
+                .unwrap()
+            };
+            let cold = run(Some(&warm));
+            assert_eq!(cold.sync.state, "cold");
+            assert_workspace(&cold.workspace);
+            let repeated = run(Some(&warm));
+            assert_eq!(repeated.sync.state, "warm");
+            assert_workspace(&repeated.workspace);
+
+            let dist = slot.path().join("pkg/ui/dist");
+            fs::write(dist.join("app.js"), "modified in test\n").unwrap();
+            put(slot.path(), "pkg/ui/dist/untracked.js", "from old run\n").unwrap();
+            assert_workspace(&run(Some(&warm)).workspace);
+
+            // A test can replace a build directory with a link. Repair the directory
+            // before writing any asset, then sweep stale entries inside it.
+            fs::remove_dir_all(&dist).unwrap();
+            symlink(root.join("pkg/ui/dist"), &dist).unwrap();
+            assert_workspace(&run(Some(&warm)).workspace);
+
+            // A cold resync must also restore executable mode when bytes are unchanged.
+            let binary = dist.join("image.bin");
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_workspace(&run(None).workspace);
+        }
+        assert_eq!(
+            fs::read(root.join("pkg/ui/dist/app.js")).unwrap(),
+            b"working-tree artifact\n"
         );
     }
 
@@ -5197,13 +5388,24 @@ fn materialize(
             overlay.prebuilt_packages =
                 prebuilt_package_roots(root, &plan.source_paths, &owned, &mut touched);
         }
+        let tracked_inputs = tracked_build_inputs(root);
+        for input in &tracked_inputs {
+            overlay.tracked_build_dirs.insert(input.output_dir.clone());
+            touched.extend(
+                input
+                    .output_dir
+                    .match_indices('/')
+                    .map(|(end, _)| input.output_dir[..end].to_owned()),
+            );
+        }
         overlay.walk(root, "", ws, &touched, &owned, &mirrored)?;
+        copy_tracked_build_inputs(root, ws, &tracked_inputs, &owned, &mut overlay)?;
         overlay.copy_prebuilt_dirs()?;
     }
     for (rel, text) in files {
         overlay.write_projected(ws, rel, text)?;
     }
-    overlay.sweep(ws)?;
+    overlay.sweep_warm_slot(ws)?;
     Ok(overlay)
 }
 
@@ -5453,9 +5655,16 @@ impl SlotSync {
                     self.relinked += 1;
                 }
             } else if meta.is_file() {
-                let unchanged = have
-                    .as_ref()
-                    .is_some_and(|h| h.is_file() && same_file_bytes(&src, meta, &dst, h));
+                let unchanged = have.as_ref().is_some_and(|h| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        if ((h.permissions().mode() ^ meta.permissions().mode()) & 0o111) != 0 {
+                            return false;
+                        }
+                    }
+                    h.is_file() && same_file_bytes(&src, meta, &dst, h)
+                });
                 if unchanged {
                     self.unchanged_files += 1;
                 } else {
@@ -5848,6 +6057,8 @@ enum SlotWant {
     Scaffold(FileStamp, bool),
     /// A projected file with this sha256 of its text.
     Projected(String),
+    /// A Git build input identified by blob object ID and executable mode.
+    BuildInput(String, bool),
     /// A small prebuilt output tree copied whole: re-copied every run, never swept into.
     Prebuilt,
 }
@@ -5942,7 +6153,10 @@ impl SlotRecorder {
             && !matches!(&entry.placed, Some(Placed::File(stamp)) if racy_from
                 .is_none_or(|from| stamp.modified.is_none_or(|at| at >= from)) && !same_bytes())
         {
-            if matches!(want, SlotWant::Scaffold(..) | SlotWant::Projected(_)) {
+            if matches!(
+                want,
+                SlotWant::Scaffold(..) | SlotWant::Projected(_) | SlotWant::BuildInput(..)
+            ) {
                 self.sync.unchanged_files += 1;
             }
             self.next.insert(rel, entry);
@@ -5961,7 +6175,9 @@ impl SlotRecorder {
         let placed = if self.warm() {
             match want {
                 SlotWant::Link(_) | SlotWant::DirLink(_) => self.sync.relinked += 1,
-                SlotWant::Scaffold(..) | SlotWant::Projected(_) => self.sync.written_files += 1,
+                SlotWant::Scaffold(..) | SlotWant::Projected(_) | SlotWant::BuildInput(..) => {
+                    self.sync.written_files += 1;
+                }
                 SlotWant::Dir(_) | SlotWant::Prebuilt => {}
             }
             placed_state(dst)
@@ -6013,7 +6229,7 @@ impl SlotPlacement {
     }
 
     /// [`SlotRecorder::reuse`]; `same_bytes` confirms a racy entry's content.
-    fn reuse(
+    fn reuse_slot_entry(
         &mut self,
         dst: &Path,
         want: &SlotWant,
@@ -6025,7 +6241,7 @@ impl SlotPlacement {
         }
     }
 
-    fn placed(&mut self, dst: &Path, want: SlotWant) {
+    fn record_slot_entry(&mut self, dst: &Path, want: SlotWant) {
         if let Some(slot) = self.slot.as_mut() {
             slot.placed(dst, want);
         }
@@ -6072,12 +6288,12 @@ impl SlotPlacement {
         make: impl FnOnce() -> Result<(), String>,
     ) -> Result<bool, String> {
         // A link is only ever reused with the exact target it was read back with.
-        if self.reuse(dst, &want, || true)? {
+        if self.reuse_slot_entry(dst, &want, || true)? {
             self.reused_links += 1;
             return Ok(false);
         }
         make()?;
-        self.placed(dst, want);
+        self.record_slot_entry(dst, want);
         Ok(true)
     }
 
@@ -6102,7 +6318,7 @@ impl SlotPlacement {
         let want = SlotWant::Scaffold(FileStamp::of(meta), false);
         let same_bytes =
             || fs::symlink_metadata(dst).is_ok_and(|now| same_file_bytes(src, meta, dst, &now));
-        if self.reuse(dst, &want, same_bytes)? {
+        if self.reuse_slot_entry(dst, &want, same_bytes)? {
             self.reused_files += 1;
             self.reused_bytes += len;
             return Ok(());
@@ -6110,7 +6326,7 @@ impl SlotPlacement {
         self.copy_file(src, dst, meta)?;
         self.copied_files += 1;
         self.copied_bytes += len;
-        self.placed(dst, want);
+        self.record_slot_entry(dst, want);
         Ok(())
     }
 
@@ -6143,17 +6359,17 @@ impl SlotPlacement {
         let same_bytes =
             || fs::read(&dst).is_ok_and(|bytes| sace_model::sha256_hex(&bytes) == hash);
         let want = SlotWant::Projected(hash.clone());
-        if self.reuse(&dst, &want, same_bytes)? {
+        if self.reuse_slot_entry(&dst, &want, same_bytes)? {
             return Ok(());
         }
         write_new_file(ws, rel, text)?;
-        self.placed(&dst, want);
+        self.record_slot_entry(&dst, want);
         Ok(())
     }
 
     /// Warm slot only: remove every entry of the workspace `ws` this run did not place
     /// ([`SlotRecorder::sweep`]).
-    fn sweep(&mut self, ws: &Path) -> Result<(), String> {
+    fn sweep_warm_slot(&mut self, ws: &Path) -> Result<(), String> {
         match self.slot.as_mut() {
             Some(slot) if slot.warm() => slot.sweep(ws),
             _ => Ok(()),
@@ -6561,4 +6777,195 @@ fn applied_at(parent: &Path, name: &std::ffi::OsStr) -> Option<std::time::System
         .and_then(|file| file.metadata())
         .and_then(|meta| meta.modified())
         .ok()
+}
+
+/// A committed Git artifact below an otherwise isolated build-output directory.
+struct TrackedBuildInput {
+    path: String,
+    output_dir: String,
+    oid: String,
+    executable: bool,
+}
+
+/// Read the backing checkout's committed tree and objects without inheriting a client Git override.
+fn build_input_git(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        git.env_remove(key);
+    }
+    git.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    git
+}
+
+/// Find regular assets committed below build-output paths. Read HEAD, rather than the index
+/// or checkout, so staged and local generated artifacts do not become test inputs.
+fn tracked_build_inputs(root: &Path) -> Vec<TrackedBuildInput> {
+    let Ok(output) = build_input_git(root)
+        .args(["ls-tree", "-rz", "HEAD", "--", "."])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+            if validate_container_path(path).is_err()
+                || path.split('/').any(|name| SKIP_DIRS.contains(&name))
+                || path.rsplit('/').next().is_some_and(is_store_file)
+            {
+                return None;
+            }
+            let mut fields = meta.split_ascii_whitespace();
+            let (mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+            if !matches!(mode, "100644" | "100755")
+                || kind != "blob"
+                || !matches!(oid.len(), 40 | 64)
+                || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let output_dir = Path::new(path)
+                .ancestors()
+                .skip(1)
+                .filter(|dir| {
+                    dir.file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|name| BUILD_OUTPUT_DIRS.contains(&name))
+                })
+                .last()?;
+            Some(TrackedBuildInput {
+                path: path.to_owned(),
+                output_dir: output_dir.to_str()?.to_owned(),
+                oid: oid.to_owned(),
+                executable: mode == "100755",
+            })
+        })
+        .collect()
+}
+
+/// Record committed inputs in the slot manifest and stream only the blobs that need copying.
+/// Every copy is independent of the checkout and consumes the normal scaffold budget.
+fn copy_tracked_build_inputs(
+    root: &Path,
+    ws: &Path,
+    inputs: &[TrackedBuildInput],
+    owned: &BTreeSet<&str>,
+    overlay: &mut Overlay,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read as _};
+    use std::process::Stdio;
+
+    let mut missing = Vec::new();
+    for input in inputs
+        .iter()
+        .filter(|input| !owned.contains(input.path.as_str()))
+    {
+        let parents: Vec<&Path> = Path::new(&input.path)
+            .ancestors()
+            .skip(1)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect();
+        for dir in parents.into_iter().rev() {
+            let known = overlay.slot.as_ref().is_some_and(|slot| {
+                slot.next
+                    .get(dir)
+                    .is_some_and(|entry| matches!(entry.want, SlotWant::Dir(_)))
+            });
+            if !known {
+                overlay.real_dir(&ws.join(dir), false)?;
+            }
+        }
+        let dest = ws.join(&input.path);
+        let want = SlotWant::BuildInput(input.oid.clone(), input.executable);
+        // A timestamp-racy copy is refreshed from the blob instead of trusting its stamp.
+        if overlay.reuse_slot_entry(&dest, &want, || false)? {
+            let len = fs::symlink_metadata(&dest)
+                .map_err(|e| format!("stat tracked build input {}: {e}", input.path))?
+                .len();
+            overlay.admit(len)?;
+            overlay.reused_files += 1;
+            overlay.reused_bytes += len;
+        } else {
+            missing.push((input, dest, want));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut git = build_input_git(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("read tracked build inputs: {e}"))?;
+    let mut input_pipe = git.stdin.take().ok_or("missing Git input pipe")?;
+    let mut output = BufReader::new(git.stdout.take().ok_or("missing Git output pipe")?);
+    let result: Result<(), String> = (|| {
+        for (input, dest, want) in missing {
+            let copy = || -> Result<(), String> {
+                writeln!(input_pipe, "{}", input.oid).map_err(|e| e.to_string())?;
+                let mut header = String::new();
+                output.read_line(&mut header).map_err(|e| e.to_string())?;
+                let mut fields = header.split_ascii_whitespace();
+                if fields.next() != Some(input.oid.as_str()) || fields.next() != Some("blob") {
+                    return Err("Git did not return the committed blob".into());
+                }
+                let len = fields
+                    .next()
+                    .and_then(|field| field.parse::<u64>().ok())
+                    .ok_or("Git did not return a valid blob size")?;
+                overlay.admit(len)?;
+
+                let mut file = fs::File::create_new(&dest).map_err(|e| e.to_string())?;
+                let copied = std::io::copy(&mut output.by_ref().take(len), &mut file)
+                    .map_err(|e| e.to_string())?;
+                let mut separator = [0];
+                if copied != len
+                    || output.read_exact(&mut separator).is_err()
+                    || separator != [b'\n']
+                {
+                    return Err("Git returned an incomplete blob".into());
+                }
+                #[cfg(unix)]
+                if input.executable {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(fs::Permissions::from_mode(0o755))
+                        .map_err(|e| e.to_string())?;
+                }
+                overlay.copied_files += 1;
+                overlay.copied_bytes += len;
+                overlay.record_slot_entry(&dest, want);
+                Ok(())
+            };
+            copy().map_err(|e| format!("copy tracked build input {}: {e}", input.path))?;
+        }
+        Ok(())
+    })();
+    drop(input_pipe);
+    if result.is_err() {
+        let _ = git.kill();
+    }
+    let status = git
+        .wait()
+        .map_err(|e| format!("wait for Git build inputs: {e}"));
+    result?;
+    if !status?.success() {
+        return Err("Git failed while reading tracked build inputs".into());
+    }
+    Ok(())
 }
