@@ -595,6 +595,522 @@ fn advancing_base_to_the_last_exported_commit_still_restores_reverts() {
 }
 
 #[test]
+fn pull_only_advances_the_configured_git_checkout() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::{PullOptions, WorktreeSync, pull_from_git_advancing_worktree};
+
+    let co = Checkout::new("pull-branch");
+    git(&co.repo, &["branch", "-M", "main"]);
+    git(
+        &co.repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/repo.git",
+        ],
+    );
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(&co.repo, &["commit", "--allow-empty", "-qm", "upstream"]);
+    let upstream = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(
+        &co.repo,
+        &["update-ref", "refs/remotes/origin/main", upstream.trim()],
+    );
+    git(&co.repo, &["reset", "--hard", base.trim()]);
+    git(&co.repo, &["switch", "-qc", "feature"]);
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(sace_model::Commit::new(
+            vec![],
+            snapshot,
+            "import",
+            0,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let opts = PullOptions {
+        from: Some(base.trim()),
+        fetch: false,
+        ..PullOptions::default()
+    };
+    let pull =
+        pull_from_git_advancing_worktree(&mut store, &co.adapter, &co.repo, &opts, "main").unwrap();
+    assert!(pull.merged);
+    assert!(matches!(pull.worktree, Some(WorktreeSync::Skipped { .. })));
+    assert_eq!(git(&co.repo, &["rev-parse", "HEAD"]), base);
+
+    git(&co.repo, &["tag", "main", base.trim()]);
+    git(&co.repo, &["switch", "-q", "main"]);
+    let pull =
+        pull_from_git_advancing_worktree(&mut store, &co.adapter, &co.repo, &opts, "main").unwrap();
+    assert!(matches!(pull.worktree, Some(WorktreeSync::Advanced { .. })));
+    assert_eq!(git(&co.repo, &["rev-parse", "HEAD"]), upstream);
+}
+
+#[test]
+fn local_pr_reexport_replaces_only_its_own_branch() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let mut co = Checkout::new("local-pr");
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(&co.repo, &["branch", "-M", "main"]);
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    let branch = "sace/test-pr";
+    let request = ExportPrRequest {
+        branch_prefix: Some(branch.into()),
+        ..ExportPrRequest::default()
+    };
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let mut last = root;
+    let mut default_branches = BTreeSet::new();
+    for (sequence, text) in ["first export\n", "second export\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let selected = co.sace_commit(&tree(&[("a.txt", text)], &[]));
+        let symbol = selected.symbols.get("sym_wf_a_txt").unwrap().clone();
+        let snapshot = store.put_snapshot(selected).unwrap();
+        let next = store
+            .put_commit(Commit::new(
+                vec![last.clone()],
+                snapshot,
+                "agent",
+                u64::try_from(sequence).unwrap() + 1,
+                BTreeSet::from([symbol.symbol_id.clone()]),
+            ))
+            .unwrap();
+        store.cas_ref("main", Some(&last), next.clone()).unwrap();
+        last = next;
+        if sequence == 0 {
+            git(&co.repo, &["switch", "-qc", branch]);
+            git(
+                &co.repo,
+                &["commit", "--allow-empty", "-qm", "foreign branch"],
+            );
+            let foreign = git(&co.repo, &["rev-parse", "HEAD"]);
+            git(&co.repo, &["switch", "-q", "main"]);
+            assert!(
+                export_pr(
+                    &mut store,
+                    &co.adapter,
+                    &co.repo,
+                    &request,
+                    &GitTarget::default()
+                )
+                .is_err()
+            );
+            assert!(
+                store
+                    .lookup_export_provenance(&symbol.symbol_id, &symbol.version_hash)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(git(&co.repo, &["rev-parse", branch]), foreign);
+            git(&co.repo, &["branch", "-D", branch]);
+        }
+        let report = export_pr(
+            &mut store,
+            &co.adapter,
+            &co.repo,
+            &request,
+            &GitTarget::default(),
+        )
+        .unwrap();
+        assert_eq!(report.slices.len(), 1);
+        let dry_run = ExportPrRequest {
+            dry_run: true,
+            ..ExportPrRequest::default()
+        };
+        let default = export_pr(
+            &mut store,
+            &co.adapter,
+            &co.repo,
+            &dry_run,
+            &GitTarget::default(),
+        )
+        .unwrap();
+        assert!(default_branches.insert(default.slices[0].branch.clone()));
+        assert_eq!(git(&co.repo, &["show", &format!("{branch}:a.txt")]), text);
+        assert!(report.receipts_recorded > 0);
+        assert_eq!(git(&co.repo, &["rev-parse", "HEAD"]), base);
+    }
+}
+
+#[test]
+fn bridge_git_ignores_inherited_checkout_environment() {
+    const TEST_ROOT: &str = "SACE_TEST_219_GIT_ENV_ROOT";
+    if let Some(root) = std::env::var_os(TEST_ROOT) {
+        let changes = sace_git::git_changed_files(Path::new(&root), "HEAD", None).unwrap();
+        assert_eq!(changes.modified, ["a.txt"]);
+        return;
+    }
+
+    let co = Checkout::new("hostile-git-env");
+    write_files(&co.repo, &[("a.txt", "modified\n")]);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bridge_git_ignores_inherited_checkout_environment",
+            "--nocapture",
+        ])
+        .env(TEST_ROOT, &co.repo)
+        .env("GIT_DIR", co.root.join("missing-git-dir"))
+        .env("GIT_WORK_TREE", &co.root)
+        .env("GIT_INDEX_FILE", co.root.join("outer-index"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn export_honors_the_source_identity_and_signing_config() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let mut co = Checkout::new("source-config");
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(&co.repo, &["config", "user.name", "Source Identity"]);
+    git(
+        &co.repo,
+        &["config", "user.email", "source@example.invalid"],
+    );
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let snapshot = co.sace_commit(&tree(&[("a.txt", "exported change\n")], &[]));
+    let id = store.put_snapshot(snapshot).unwrap();
+    let head = store
+        .put_commit(Commit::new(vec![root], id, "agent", 1, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+
+    let request = ExportPrRequest::default();
+    let target = GitTarget::default();
+    let export = export_pr(&mut store, &co.adapter, &co.repo, &request, &target).unwrap();
+    assert_eq!(
+        git(
+            &co.repo,
+            &[
+                "show",
+                "-s",
+                "--format=%an <%ae>",
+                &export.slices[0].git_sha
+            ]
+        )
+        .trim(),
+        "Source Identity <source@example.invalid>"
+    );
+
+    git(&co.repo, &["config", "commit.gpgSign", "true"]);
+    git(
+        &co.repo,
+        &["config", "gpg.program", "nonexistent-test-signer"],
+    );
+    let error = export_pr(&mut store, &co.adapter, &co.repo, &request, &target)
+        .expect_err("the configured signer could not sign");
+    assert!(
+        error.to_string().contains("nonexistent-test-signer"),
+        "{error}"
+    );
+}
+
+#[test]
+fn pull_fetches_the_exact_branch_without_rewriting_remote_tracking_refs() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::{PullOptions, pull_from_git};
+
+    let co = Checkout::new("narrow-fetch");
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(
+        &co.repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            "HEAD:refs/heads/main",
+            "HEAD:refs/heads/other",
+        ],
+    );
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    git(
+        &co.repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/other:refs/remotes/origin/other",
+        ],
+    );
+    git(&co.repo, &["commit", "--allow-empty", "-qm", "teammate"]);
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let upstream = git(&co.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&co.repo, &["rev-parse", "origin/main"]), base);
+
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(sace_model::Commit::new(
+            vec![],
+            snapshot,
+            "import",
+            0,
+            BTreeSet::new(),
+        ))
+        .unwrap();
+    store.cas_ref("main", None, root.clone()).unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let opts = PullOptions {
+        from: Some(base.trim()),
+        ..PullOptions::default()
+    };
+
+    let report = pull_from_git(&mut store, &co.adapter, &co.repo, &opts).unwrap();
+    assert_eq!(report.sync.git_to, upstream.trim());
+    assert_eq!(git(&co.repo, &["rev-parse", "origin/main"]), base);
+
+    let stale = PullOptions {
+        from: None,
+        fetch: false,
+        ..opts
+    };
+    let error = pull_from_git(&mut store, &co.adapter, &co.repo, &stale).unwrap_err();
+    assert!(
+        error.to_string().contains("older than the cursor"),
+        "{error}"
+    );
+}
+
+#[test]
+fn git_changes_exclude_submodule_pointers_and_tombstone_replaced_files() {
+    let co = Checkout::new("gitlink-diff");
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    for path in ["submodule", "a.txt"] {
+        git(
+            &co.repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},{}", base.trim(), path),
+            ],
+        );
+    }
+    git(&co.repo, &["commit", "-qm", "record gitlinks"]);
+    let changes = sace_git::git_changed_files(&co.repo, base.trim(), Some("HEAD")).unwrap();
+    assert!(changes.added.is_empty());
+    assert!(changes.modified.is_empty());
+    assert_eq!(changes.deleted, ["a.txt"]);
+}
+
+#[test]
+fn pr_reexport_checks_the_push_url_when_it_differs_from_fetch() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::GitBridgeError;
+    use sace_git::pr::{ExportPrRequest, GitTarget, PrExportHost, export_pr_with_host};
+    use std::cell::RefCell;
+
+    struct Host {
+        store: MemoryStore,
+        in_store: bool,
+        credentials_requested: RefCell<Vec<String>>,
+    }
+    impl PrExportHost for Host {
+        fn with_store<R>(&mut self, operation: impl FnOnce(&mut dyn ObjectStore) -> R) -> R {
+            assert!(!self.in_store);
+            self.in_store = true;
+            let result = operation(&mut self.store);
+            self.in_store = false;
+            result
+        }
+
+        fn configure_git(&self, url: &str, _command: &mut Command) -> Result<(), GitBridgeError> {
+            assert!(
+                !self.in_store,
+                "transport for {url} ran while the store was held"
+            );
+            self.credentials_requested.borrow_mut().push(url.to_owned());
+            Ok(())
+        }
+    }
+    use sace_model::Commit;
+
+    let mut co = Checkout::new("triangular-export");
+    let remote = co.root.join("remote.git");
+    let fork = co.root.join("fork.git");
+    for bare in [&remote, &fork] {
+        fs::create_dir(bare).unwrap();
+        git(bare, &["init", "-q", "--bare"]);
+    }
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(
+        &co.repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            fork.to_str().unwrap(),
+        ],
+    );
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+    let mut store = MemoryStore::default();
+    let snapshot = store.put_snapshot(co.base.clone()).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let snapshot = co.sace_commit(&tree(&[("a.txt", "exported change\n")], &[]));
+    let id = store.put_snapshot(snapshot).unwrap();
+    let head = store
+        .put_commit(Commit::new(vec![root], id, "agent", 1, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+
+    let request = ExportPrRequest {
+        push: true,
+        ..ExportPrRequest::default()
+    };
+    let target = GitTarget::default();
+    let mut host = Host {
+        store,
+        in_store: false,
+        credentials_requested: RefCell::new(Vec::new()),
+    };
+    let (first, ()) = export_pr_with_host(
+        &mut host,
+        &co.adapter,
+        &co.repo,
+        &request,
+        &target,
+        None,
+        |_, _| Ok(((), None)),
+    )
+    .unwrap();
+    let update = ExportPrRequest {
+        title: Some("Updated export".into()),
+        ..request
+    };
+    let (second, ()) = export_pr_with_host(
+        &mut host,
+        &co.adapter,
+        &co.repo,
+        &update,
+        &target,
+        None,
+        |_, _| Ok(((), None)),
+    )
+    .unwrap();
+    let urls = host.credentials_requested.into_inner();
+    assert!(urls.iter().any(|url| Path::new(url) == remote));
+    assert!(urls.iter().any(|url| Path::new(url) == fork));
+    let branch = &second.slices[0].branch;
+    assert_eq!(&first.slices[0].branch, branch);
+    assert_ne!(first.slices[0].git_sha, second.slices[0].git_sha);
+    assert_eq!(
+        git(&fork, &["rev-parse", branch]).trim(),
+        second.slices[0].git_sha
+    );
+    assert!(!git(&remote, &["show-ref", "--heads"]).contains(branch));
+}
+
+#[test]
+fn git_normalized_pr_export_reports_no_slices_or_receipts() {
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_git::pr::{ExportPrRequest, GitTarget, export_pr};
+    use sace_model::Commit;
+
+    let mut co = Checkout::new("normalized-export");
+    write_files(
+        &co.repo,
+        &[(".gitattributes", "a.txt ident\n"), ("a.txt", "$Id$\n")],
+    );
+    git(&co.repo, &["add", "-A"]);
+    git(&co.repo, &["commit", "-qm", "set ident attributes"]);
+    let remote = co.root.join("remote.git");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare"]);
+    git(
+        &co.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git(&co.repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let base = git(&co.repo, &["rev-parse", "HEAD"]);
+
+    let mut store = MemoryStore::default();
+    let imported = co.adapter.import_repo(co.repo.to_str().unwrap()).unwrap();
+    let snapshot = store.put_snapshot(imported).unwrap();
+    let root = store
+        .put_commit(Commit::new(vec![], snapshot, "import", 0, BTreeSet::new()))
+        .unwrap();
+    store.record_git_sha(base.trim(), &root).unwrap();
+    let snapshot = co.sace_commit(&tree(&[("a.txt", "$Id: exported $\n")], &[]));
+    let id = store.put_snapshot(snapshot).unwrap();
+    let head = store
+        .put_commit(Commit::new(vec![root], id, "agent", 1, BTreeSet::new()))
+        .unwrap();
+    store.cas_ref("main", None, head).unwrap();
+
+    let export = export_pr(
+        &mut store,
+        &co.adapter,
+        &co.repo,
+        &ExportPrRequest::default(),
+        &GitTarget::default(),
+    )
+    .unwrap();
+    assert!(export.slices.is_empty());
+    assert_eq!(export.receipts_recorded, 0);
+}
+
+#[test]
 fn sync_rejects_an_id_already_owned_by_another_path() {
     use sace_engine::{MemoryStore, ObjectStore};
 
@@ -779,6 +1295,45 @@ fn worktree_file_list_obeys_nested_ignore_exclude_and_repo_boundaries() {
         .unwrap()
         .unwrap();
     assert_eq!(paths, [".gitignore", "keep.css"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn network_git_enforces_the_configured_deadline() {
+    const TEST_ROOT: &str = "SACE_TEST_219_GIT_TIMEOUT_ROOT";
+    if let Some(root) = std::env::var_os(TEST_ROOT) {
+        let error = sace_git::pr::fetch_branch(Path::new(&root), "origin", "main", |_, _| Ok(()))
+            .expect_err("the test SSH process does not finish by the deadline");
+        assert!(
+            error.to_string().contains("timed out after 35 ms"),
+            "{error}"
+        );
+        return;
+    }
+
+    let co = Checkout::new("git-timeout");
+    git(
+        &co.repo,
+        &["remote", "add", "origin", "ssh://example.invalid/repo"],
+    );
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "network_git_enforces_the_configured_deadline",
+            "--nocapture",
+        ])
+        .env(TEST_ROOT, &co.repo)
+        .env("SACE_GIT_TIMEOUT_MS", "35")
+        .env("GIT_SSH_COMMAND", "sleep 2 #")
+        .env("GIT_SSH_VARIANT", "simple")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]

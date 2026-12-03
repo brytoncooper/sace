@@ -198,6 +198,10 @@ fn prompt_credential(url: &str, username: Option<&str>) -> super::Result<Credent
 }
 
 pub(crate) fn configure_auth(home: &Path, url: &str, command: &mut Command) -> super::Result<()> {
+    // Git executes this helper under its own shell on every platform. Values
+    // go through the child's environment, separate from the command and config.
+    const HELPER: &str = "!f() { if test \"$1\" = get; then printf '%s\\n' \"username=$SACE_GIT_USERNAME\" \"password=$SACE_GIT_PASSWORD\"; fi; }; f";
+
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_CURL_VERBOSE");
@@ -207,9 +211,19 @@ pub(crate) fn configure_auth(home: &Path, url: &str, command: &mut Command) -> s
         }
     }
     if let Some(credential) = credentials(home)?.get(url) {
-        // Git executes this helper under its own shell on every platform. Values
-        // go through the child's environment, separate from the command and config.
-        const HELPER: &str = "!f() { if test \"$1\" = get; then printf '%s\\n' \"username=$SACE_GIT_USERNAME\" \"password=$SACE_GIT_PASSWORD\"; fi; }; f";
+        if command.get_program() == "gh" {
+            let github = url
+                .strip_prefix("https://")
+                .and_then(|url| url.split(['/', ':']).next())
+                .is_some_and(|host| host.eq_ignore_ascii_case("github.com"));
+            if github
+                && std::env::var_os("GH_TOKEN").is_none()
+                && std::env::var_os("GITHUB_TOKEN").is_none()
+            {
+                command.env("GH_TOKEN", &credential.password);
+            }
+            return Ok(());
+        }
         let slot = std::env::var("GIT_CONFIG_COUNT")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
@@ -231,6 +245,39 @@ pub(crate) fn configure_auth(home: &Path, url: &str, command: &mut Command) -> s
             .env("SACE_GIT_PASSWORD", &credential.password);
     }
     Ok(())
+}
+
+/// Apply credentials saved by the managed daemon's CLI to one network command.
+pub(crate) fn configure_daemon_git(
+    url: &str,
+    command: &mut Command,
+) -> Result<(), sace_git::GitBridgeError> {
+    let stop = std::env::var_os("SACE_MANAGED_STOP").map(PathBuf::from);
+    if let Some(home) = stop.as_deref().and_then(Path::parent) {
+        configure_auth(home, url, command).map_err(|error| {
+            sace_git::GitBridgeError::Git(format!("configure saved Git credentials: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) struct RepoGitHost<'a>(pub &'a crate::registry::RepoHandle);
+
+impl sace_git::pr::PrExportHost for RepoGitHost<'_> {
+    fn with_store<R>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn sace_engine::ObjectStore) -> R,
+    ) -> R {
+        self.0.mcp().with_writer_store(|store| operation(store))
+    }
+
+    fn configure_git(
+        &self,
+        url: &str,
+        command: &mut Command,
+    ) -> Result<(), sace_git::GitBridgeError> {
+        configure_daemon_git(url, command)
+    }
 }
 
 #[cfg(test)]

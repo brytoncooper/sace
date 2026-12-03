@@ -444,9 +444,11 @@ fn ten_agents_and_a_teammate_pr_in_the_same_file_merge_with_nothing_lost() {
     assert_eq!(fx.head("main"), head);
 
     // A surgical PR export against origin-main is the ten agent edits and nothing else.
+    // #219: `pull_from_git` fetches into SACE's private tracking ref instead of mutating `origin/main`.
+    let fetched_ref = "refs/sace/remotes/origin/main";
     git(
         &fx.repo,
-        &["switch", "-q", "-c", "agents/swarm", "origin/main"],
+        &["switch", "-q", "-c", "agents/swarm", fetched_ref],
     );
     let out = fx.repo.to_str().unwrap().to_string();
     let exported = fx.ok(
@@ -456,7 +458,7 @@ fn ten_agents_and_a_teammate_pr_in_the_same_file_merge_with_nothing_lost() {
     );
     assert_eq!(exported["files_written"], json!([SWARM_TS]), "{exported:#}");
     assert_eq!(
-        numstat(&fx.repo, "origin/main"),
+        numstat(&fx.repo, fetched_ref),
         [format!("{AGENTS}\t{AGENTS}\t{SWARM_TS}")]
     );
     let text = fs::read_to_string(fx.repo.join(SWARM_TS)).unwrap();
@@ -623,10 +625,12 @@ fn reviewer_edit_conflict_resolves_in_one_merge_and_exports_a_minimal_diff() {
     let again = fx.pull();
     assert_eq!(again["outcome"], json!("up_to_date"), "{again:#}");
 
-    // Surgical export against origin-main: only X and f2 change vs origin/main.
+    // Surgical export against origin-main: only X and f2 change vs the fetched remote tip.
+    // #219: `pull_from_git` fetches into SACE's private tracking ref instead of mutating `origin/main`.
+    let fetched_ref = "refs/sace/remotes/origin/main";
     git(
         &fx.repo,
-        &["switch", "-q", "-c", "agents/resolved", "origin/main"],
+        &["switch", "-q", "-c", "agents/resolved", fetched_ref],
     );
     let out = fx.repo.to_str().unwrap().to_string();
     let exported = fx.ok(
@@ -636,10 +640,10 @@ fn reviewer_edit_conflict_resolves_in_one_merge_and_exports_a_minimal_diff() {
     );
     assert_eq!(exported["files_written"], json!([SWARM_TS]), "{exported:#}");
     assert_eq!(
-        numstat(&fx.repo, "origin/main"),
+        numstat(&fx.repo, fetched_ref),
         [format!("2\t2\t{SWARM_TS}")]
     );
-    let diff = git(&fx.repo, &["diff", "origin/main"]);
+    let diff = git(&fx.repo, &["diff", fetched_ref]);
     assert!(
         diff.contains("-  return x + 1500;") && diff.contains("+  return x + 1500 + 2000;"),
         "{diff}"

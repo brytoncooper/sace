@@ -2207,7 +2207,15 @@ impl McpServer {
                 .as_object()
                 .cloned()
                 .ok_or_else(|| "export_pr arguments must be an object".into())
-                .and_then(|params| affected_tests::export_pr_tool(self, store, adapter, params)),
+                .and_then(|params| {
+                    affected_tests::export_pr_tool(
+                        self,
+                        store,
+                        adapter,
+                        params,
+                        &self.author_for(&req.session_id),
+                    )
+                }),
 
             "export_git" => {
                 let out_dir = req
@@ -2488,80 +2496,15 @@ impl McpServer {
             }
 
             "pull_from_git" => {
-                let p = &req.params;
-                let s = |k: &str, d: &'static str| -> String {
-                    p.get(k)
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or(d)
-                        .to_string()
-                };
-                let repo = s("repo", "");
-                // `sace.toml` `[bridges.git]` (#142, overlaid by local.toml) replaces the
-                // built-in defaults; explicit arguments still win.
                 let bridge = self.git_bridge_defaults(store);
-                let d = |v: &Option<String>, builtin: &str| {
-                    v.clone().unwrap_or_else(|| builtin.to_string())
-                };
-                let pick = |k: &str, default: String| -> String {
-                    p.get(k)
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                        .map_or(default, ToString::to_string)
-                };
-                let remote = pick("remote", d(&bridge.remote, "origin"));
-                let remote_branch = pick("remote_branch", d(&bridge.branch, "main"));
-                let tracking_ref = pick("tracking_ref", d(&bridge.tracking_ref, "origin-main"));
-                let target_ref = s("target_ref", "main");
-                let from = p
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty());
-                let agent = self.author_for(&req.session_id);
-                let opts = sace_git::PullOptions {
-                    remote: &remote,
-                    remote_branch: &remote_branch,
-                    tracking_ref: &tracking_ref,
-                    target_ref: &target_ref,
-                    from,
-                    fetch: p.get("fetch").and_then(Value::as_bool).unwrap_or(true),
-                    agent: &agent,
-                    max_cas_retries: p
-                        .get("max_cas_retries")
-                        .and_then(Value::as_u64)
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(8),
-                };
-                // #95: when `repo` IS this server's repo_root (the checkout run_tests overlays),
-                // fast-forward it to the pulled commit. #223: a server with a registered
-                // repo_root pulls into nothing else, so `repo` never names another host path.
-                let backs_run_tests = self
-                    .repo_root()
-                    .and_then(|root| fs::canonicalize(root).ok())
-                    .is_some_and(|root| fs::canonicalize(&repo).is_ok_and(|pulled| pulled == root));
-                if repo.is_empty() {
-                    Err("repo is required".into())
-                } else if let Some(root) = self.repo_root().filter(|_| !backs_run_tests) {
-                    Err(format!(
-                        "repo `{repo}` is not this server's registered repo_root `{}`; \
-                         pull_from_git only pulls into that checkout",
-                        root.display()
-                    ))
-                } else if backs_run_tests {
-                    sace_git::pull_from_git_advancing_worktree(
-                        store,
-                        adapter,
-                        Path::new(&repo),
-                        &opts,
-                        "main",
-                    )
-                    .map_err(|e| e.to_string())
-                    .and_then(to_json)
-                } else {
-                    sace_git::pull_from_git(store, adapter, Path::new(&repo), &opts)
-                        .map_err(|e| e.to_string())
-                        .and_then(to_json)
-                }
+                repo_config::run_hosted_pull(
+                    &bridge,
+                    &mut &mut *store,
+                    adapter,
+                    self.repo_root(),
+                    &req.params,
+                    &self.author_for(&req.session_id),
+                )
             }
 
             "move_containers" => self

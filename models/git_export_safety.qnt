@@ -1,0 +1,542 @@
+// -*- mode: Bluespec; -*-
+// SACE — Model 33: Git bridge export safety — receipt ordering, owner-guarded branch
+//                  isolation and off-lock network Git (issue #219)
+//
+// Scenario:
+//   * Several exporters (agents running `export_git` / `export_pr`) share one SACE store and
+//     one Git remote. Each export:
+//       1. takes the repo writer lock, snapshots the store (commits + tracking cursor), and
+//          reserves a unique export attempt id, then RELEASES the lock;
+//       2. off-lock: `ls-remote` + `fetch` the PR branch and the target branch, and refuses
+//          a PR branch whose remote tip does not carry its own owner marker (#1);
+//       3. off-lock: `git push --force-with-lease=<branch>:<observed tip>` (or, for a local
+//          export, a local `update-ref`), which may fail, be rejected, or time out AFTER the
+//          remote already moved;
+//       4. re-takes the writer lock only for a CAS-guarded store commit: the export receipt
+//          (only for an attempt whose push / ref update was acknowledged, #2 #23) and the
+//          tracking cursor (only ever advanced, never regressed, #3 #12).
+//   * Concurrently: agents commit to SACE `main`, `auto_sync` fetches and advances the
+//     tracking cursor, humans push foreign commits onto PR branches and merge into the
+//     remote target branch, and the user switches the local checkout between branches.
+//   * `advance_worktree` fast-forwards the local checkout to the pulled commit, but ONLY when
+//     the checked-out branch is the configured target branch (#19).
+//
+// Ghost truth the guards never read: the real author of every remote tip (the guard only
+// sees the commit-message marker), which attempts really landed, which commits agents made.
+//
+// Planted bugs (each violates exactly its own invariant):
+//   BUG_RECEIPT_BEFORE_PUSH     : receipt recorded with the snapshot, before the push
+//                                 -> violates invReceiptRequiresLandedExport
+//   BUG_SHARED_OWNER_MARKER     : every exporter stamps the same marker
+//                                 -> violates invOwnerIsolatedForcePush (peer branch clobbered)
+//   BUG_DROP_LEASE              : plain `--force` instead of `--force-with-lease`
+//                                 -> violates invOwnerIsolatedForcePush (human commit clobbered)
+//   BUG_STALE_SNAPSHOT_WRITEBACK: the post-network commit writes back the pre-network
+//                                 snapshot instead of CAS-merging into the current store
+//                                 -> violates invOffLockNoLostCommits
+//   BUG_ADVANCE_ANY_CHECKOUT    : `advance_worktree` fast-forwards whatever branch is checked out
+//                                 -> violates invWorktreeAdvanceScoped
+//
+// Designed for fast exhaustive TLC checking.
+
+module git_export_safety_core {
+  const EXPORTERS: Set[str]
+  const BRANCHES: Set[str]
+  const LOCAL_BRANCHES: Set[str]
+  const TARGET: str
+  const MAX_ATTEMPTS: int
+  const MAX_COMMITS: int
+  const MAX_SHA: int
+  const BUG_RECEIPT_BEFORE_PUSH: bool
+  const BUG_SHARED_OWNER_MARKER: bool
+  const BUG_DROP_LEASE: bool
+  const BUG_STALE_SNAPSHOT_WRITEBACK: bool
+  const BUG_ADVANCE_ANY_CHECKOUT: bool
+
+  pure val NOBODY = ""
+  pure val HUMAN = "human"
+  pure val NO_MARKER = ""
+  pure val SHARED_MARKER = "sace-export"
+  pure val HUMAN_TIP_ID = -1
+
+  // Owner marker an exporter writes into (and requires on) its PR branch tip commits.
+  pure def markerOf(e: str): str = if (BUG_SHARED_OWNER_MARKER) SHARED_MARKER else e
+
+  pure def maxInt(a: int, b: int): int = if (a >= b) a else b
+
+  // A remote branch tip: `id == 0` means the branch does not exist. `author` is ghost truth.
+  type Tip = { marker: str, author: str, id: int }
+  pure val NO_TIP: Tip = { marker: NO_MARKER, author: NOBODY, id: 0 }
+
+  // One exporter's in-flight export.
+  //   phase: "idle" | "snapped" | "ready" | "landed" | "failed" | "commit_landed" | "commit_failed"
+  //   mode:  "push" (network push of a PR branch) | "local" (local ref update)
+  //   reason (why a "failed" export failed): "" | "marker" | "lease" | "network" | "timeout"
+  type Exp = {
+    phase: str,
+    mode: str,
+    branch: str,
+    attempt: int,
+    snapCommits: Set[int],
+    observed: Tip,
+    fetched: int,
+    reason: str,
+  }
+  pure val IDLE: Exp = {
+    phase: "idle", mode: "push", branch: "", attempt: 0,
+    snapCommits: Set(), observed: NO_TIP, fetched: 0, reason: "",
+  }
+
+  type Store = { commits: Set[int], receipts: Set[int], cursor: int }
+  type Remote = { tips: str -> Tip, localRefs: str -> int, sha: int }
+  type Sync = { phase: str, fetched: int }
+  type Worktree = { checkedOut: str, heads: str -> int }
+  type Ghost = {
+    landed: Set[int],
+    clobbered: Set[(str, str)],
+    agentCommits: Set[int],
+    cursorPeak: int,
+    advanced: Set[str],
+  }
+
+  // ── State ───────────────────────────────────────────────────────────────
+  var store: Store          // SACE store: commits on `main`, export receipts, tracking cursor
+  var exps: str -> Exp      // per-exporter export state machine
+  var remote: Remote        // Git: remote PR branch tips, local export refs, remote target sha
+  var lock: str             // repo writer lock holder (NOBODY when free)
+  var sync: Sync            // `auto_sync` fetch-then-commit state
+  var wt: Worktree          // local Git checkout
+  var nextAttempt: int
+  var nextCommit: int
+  var ghost: Ghost
+
+  action init = all {
+    store' = { commits: Set(), receipts: Set(), cursor: 0 },
+    exps' = EXPORTERS.mapBy(_ => IDLE),
+    remote' = { tips: BRANCHES.mapBy(_ => NO_TIP), localRefs: BRANCHES.mapBy(_ => 0), sha: 0 },
+    lock' = NOBODY,
+    sync' = { phase: "idle", fetched: 0 },
+    wt' = { checkedOut: TARGET, heads: LOCAL_BRANCHES.mapBy(_ => 0) },
+    nextAttempt' = 1,
+    nextCommit' = 1,
+    ghost' = { landed: Set(), clobbered: Set(), agentCommits: Set(), cursorPeak: 0, advanced: Set() },
+  }
+
+  // ── Exporter (export_git / export_pr) ─────────────────────────────────────
+
+  // Under the writer lock: snapshot the store and reserve a unique attempt id; release.
+  action beginExport(e: str, b: str, mode: str): bool = all {
+    lock == NOBODY,
+    exps.get(e).phase == "idle",
+    nextAttempt <= MAX_ATTEMPTS,
+    val a = nextAttempt
+    all {
+      exps' = exps.set(e, {
+        phase: "snapped", mode: mode, branch: b, attempt: a,
+        snapCommits: store.commits, observed: NO_TIP, fetched: store.cursor, reason: "",
+      }),
+      // BUG: the receipt is written together with the snapshot, before any Git I/O.
+      store' = if (BUG_RECEIPT_BEFORE_PUSH) store.with("receipts", store.receipts.union(Set(a)))
+               else store,
+    },
+    nextAttempt' = nextAttempt + 1,
+    remote' = remote, lock' = lock, sync' = sync, wt' = wt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  // Off-lock: ls-remote + fetch. Refuse a branch whose tip lacks this exporter's marker.
+  action observeRemote(e: str): bool = all {
+    lock != e,
+    val x = exps.get(e)
+    val tip = remote.tips.get(x.branch)
+    all {
+      x.phase == "snapped",
+      x.mode == "push",
+      exps' = exps.set(e,
+        if (tip.id == 0 or tip.marker == markerOf(e))
+          x.with("phase", "ready").with("observed", tip).with("fetched", remote.sha)
+        else
+          x.with("phase", "failed").with("reason", "marker")),
+    },
+    store' = store, remote' = remote, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  // Off-lock: `git push --force-with-lease=<b>:<observed>`. The network may reject, fail, or
+  // time out after the remote already accepted the push (client sees an error).
+  action pushBranch(e: str, outcome: str): bool = all {
+    lock != e,
+    val x = exps.get(e)
+    val cur = remote.tips.get(x.branch)
+    val leaseOk = BUG_DROP_LEASE or cur == x.observed
+    val lands = leaseOk and outcome != "error"
+    all {
+      x.phase == "ready",
+      x.mode == "push",
+      remote' = if (lands)
+                  remote.with("tips", remote.tips.set(x.branch,
+                    { marker: markerOf(e), author: e, id: x.attempt }))
+                else remote,
+      ghost' = if (lands) ghost
+                 .with("landed", ghost.landed.union(Set(x.attempt)))
+                 .with("clobbered",
+                   if (cur.id != 0 and cur.author != e)
+                     ghost.clobbered.union(Set((e, cur.author)))
+                   else ghost.clobbered)
+               else ghost,
+      exps' = exps.set(e,
+        if (lands and outcome == "ok") x.with("phase", "landed")
+        else x.with("phase", "failed").with("reason",
+          if (not(leaseOk)) "lease" else if (lands) "timeout" else "network")),
+    },
+    store' = store, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit,
+  }
+
+  // Off-lock: local export branch `update-ref` (may fail).
+  action updateLocalRef(e: str, outcome: str): bool = all {
+    lock != e,
+    val x = exps.get(e)
+    val lands = outcome == "ok"
+    all {
+      x.phase == "snapped",
+      x.mode == "local",
+      remote' = if (lands) remote.with("localRefs", remote.localRefs.set(x.branch, x.attempt))
+                else remote,
+      ghost' = if (lands) ghost.with("landed", ghost.landed.union(Set(x.attempt))) else ghost,
+      exps' = exps.set(e,
+        if (lands) x.with("phase", "landed") else x.with("phase", "failed").with("reason", "network")),
+    },
+    store' = store, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit,
+  }
+
+  // Re-take the writer lock for the post-network store commit.
+  action acquireForCommit(e: str): bool = all {
+    lock == NOBODY,
+    val x = exps.get(e)
+    all {
+      x.phase == "landed" or x.phase == "failed",
+      exps' = exps.set(e, x.with("phase", if (x.phase == "landed") "commit_landed" else "commit_failed")),
+    },
+    lock' = e,
+    store' = store, remote' = remote, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  // Under the lock: CAS-guarded receipt + cursor commit, then release.
+  action commitExport(e: str): bool = all {
+    lock == e,
+    val x = exps.get(e)
+    val ok = x.phase == "commit_landed"
+    val newCursor =
+      if (not(ok)) store.cursor
+      else if (BUG_STALE_SNAPSHOT_WRITEBACK) x.fetched   // BUG: blind write of the stale value
+      else maxInt(store.cursor, x.fetched)                // CAS: advance only, never regress
+    all {
+      x.phase == "commit_landed" or x.phase == "commit_failed",
+      store' = {
+        // BUG: write back the pre-network snapshot, dropping concurrent commits.
+        commits: if (BUG_STALE_SNAPSHOT_WRITEBACK) x.snapCommits else store.commits,
+        receipts: if (ok) store.receipts.union(Set(x.attempt)) else store.receipts,
+        cursor: newCursor,
+      },
+      ghost' = ghost.with("cursorPeak", maxInt(ghost.cursorPeak, newCursor)),
+      exps' = exps.set(e, IDLE),
+    },
+    lock' = NOBODY,
+    remote' = remote, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit,
+  }
+
+  // ── Concurrent SACE agents ────────────────────────────────────────────────
+
+  action agentCommit: bool = all {
+    lock == NOBODY,
+    nextCommit <= MAX_COMMITS,
+    store' = store.with("commits", store.commits.union(Set(nextCommit))),
+    ghost' = ghost.with("agentCommits", ghost.agentCommits.union(Set(nextCommit))),
+    nextCommit' = nextCommit + 1,
+    exps' = exps, remote' = remote, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt,
+  }
+
+  // ── auto_sync: off-lock fetch, then a locked CAS cursor advance ────────────
+
+  action syncFetch: bool = all {
+    sync.phase == "idle",
+    sync' = { phase: "fetched", fetched: remote.sha },
+    store' = store, exps' = exps, remote' = remote, lock' = lock, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  action syncCommit: bool = all {
+    lock == NOBODY,
+    sync.phase == "fetched",
+    val c = maxInt(store.cursor, sync.fetched)
+    all {
+      store' = store.with("cursor", c),
+      ghost' = ghost.with("cursorPeak", maxInt(ghost.cursorPeak, c)),
+    },
+    sync' = { phase: "idle", fetched: 0 },
+    exps' = exps, remote' = remote, lock' = lock, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit,
+  }
+
+  // ── advance_worktree after a pull ──────────────────────────────────────────
+
+  // Fast-forward the checkout to the pulled commit (the tracking cursor), only when the
+  // checked-out branch IS the configured target branch.
+  action advanceWorktree: bool = all {
+    val b = wt.checkedOut
+    val pulled = store.cursor
+    all {
+      BUG_ADVANCE_ANY_CHECKOUT or b == TARGET,
+      wt.heads.get(b) < pulled,
+      wt' = wt.with("heads", wt.heads.set(b, pulled)),
+      ghost' = ghost.with("advanced", ghost.advanced.union(Set(b))),
+    },
+    store' = store, exps' = exps, remote' = remote, lock' = lock, sync' = sync,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit,
+  }
+
+  action checkout(b: str): bool = all {
+    wt.checkedOut != b,
+    wt' = wt.with("checkedOut", b),
+    store' = store, exps' = exps, remote' = remote, lock' = lock, sync' = sync,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  // ── Humans on the remote ──────────────────────────────────────────────────
+
+  // A human pushes a foreign commit (no SACE marker) onto a PR branch.
+  action humanPush(b: str): bool = all {
+    remote.tips.get(b).author != HUMAN,
+    remote' = remote.with("tips", remote.tips.set(b,
+      { marker: NO_MARKER, author: HUMAN, id: HUMAN_TIP_ID })),
+    store' = store, exps' = exps, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  // A PR merges into the remote target branch.
+  action humanMerge: bool = all {
+    remote.sha < MAX_SHA,
+    remote' = remote.with("sha", remote.sha + 1),
+    store' = store, exps' = exps, lock' = lock, sync' = sync, wt' = wt,
+    nextAttempt' = nextAttempt, nextCommit' = nextCommit, ghost' = ghost,
+  }
+
+  action step = any {
+    nondet e = EXPORTERS.oneOf()
+    nondet b = BRANCHES.oneOf()
+    nondet mode = Set("push", "local").oneOf()
+    nondet pushOutcome = Set("ok", "error", "timeout_landed").oneOf()
+    nondet refOutcome = Set("ok", "error").oneOf()
+    any {
+      beginExport(e, b, mode),
+      observeRemote(e),
+      pushBranch(e, pushOutcome),
+      updateLocalRef(e, refOutcome),
+      acquireForCommit(e),
+      commitExport(e),
+      humanPush(b),
+    },
+    agentCommit,
+    syncFetch,
+    syncCommit,
+    advanceWorktree,
+    nondet lb = LOCAL_BRANCHES.oneOf()
+    checkout(lb),
+    humanMerge,
+  }
+
+  // ── Invariants ──────────────────────────────────────────────────────────
+
+  // #2 #23: a receipt exists only for an attempt whose push / local ref update really landed.
+  val invReceiptRequiresLandedExport: bool =
+    store.receipts.subseteq(ghost.landed)
+
+  // #1: no exporter ever overwrites a remote tip authored by anyone else (peer or human).
+  val invOwnerIsolatedForcePush: bool =
+    ghost.clobbered == Set()
+
+  // #3 #12: the off-lock window never loses a concurrent SACE commit, and the tracking cursor
+  // never regresses (it always equals the highest value ever recorded) nor runs ahead of Git.
+  val invOffLockNoLostCommits: bool = all {
+    ghost.agentCommits.subseteq(store.commits),
+    store.cursor == ghost.cursorPeak,
+    store.cursor <= remote.sha,
+  }
+
+  // #19: `advance_worktree` only ever moves the configured target branch.
+  val invWorktreeAdvanceScoped: bool = all {
+    ghost.advanced.subseteq(Set(TARGET)),
+    LOCAL_BRANCHES.forall(lb => lb != TARGET implies wt.heads.get(lb) == 0),
+  }
+
+  // Structural: no exporter holds the writer lock while doing network Git.
+  val invNetworkOffLock: bool =
+    EXPORTERS.forall(e =>
+      Set("snapped", "ready", "landed", "failed").contains(exps.get(e).phase) implies lock != e)
+
+  val invAll: bool = all {
+    invReceiptRequiresLandedExport,
+    invOwnerIsolatedForcePush,
+    invOffLockNoLostCommits,
+    invWorktreeAdvanceScoped,
+    invNetworkOffLock,
+  }
+
+  // ── Reachability witnesses ──────────────────────────────────────────────
+
+  // An agent commit landed while an export was in its off-lock network window, and the
+  // export later committed its receipt without losing it.
+  val obsCommitDuringExport: bool =
+    EXPORTERS.exists(e => {
+      val x = exps.get(e)
+      x.phase == "commit_landed" and store.commits != x.snapCommits
+    })
+
+  // The push landed but the client saw a timeout: no receipt, the safe direction.
+  val obsTimeoutLandedNoReceipt: bool =
+    ghost.landed.exists(a => not(store.receipts.contains(a))) and
+    EXPORTERS.forall(e => exps.get(e).phase == "idle")
+
+  // A human pushed between observe and push; the lease rejected the exporter's push.
+  val obsLeaseRejectedHuman: bool =
+    EXPORTERS.exists(e => {
+      val x = exps.get(e)
+      x.phase == "failed" and x.reason == "lease" and x.observed.author != HUMAN and
+        remote.tips.get(x.branch).author == HUMAN
+    })
+
+  // An exporter refused (by owner marker) a PR branch whose tip a peer exporter owns.
+  val obsPeerBranchRefused: bool =
+    EXPORTERS.exists(e => {
+      val x = exps.get(e)
+      x.phase == "failed" and x.reason == "marker" and
+        EXPORTERS.exists(o => o != e and remote.tips.get(x.branch).author == o)
+    })
+
+  // An exporter refused (by owner marker) a PR branch carrying a foreign human commit.
+  val obsHumanBranchRefused: bool =
+    EXPORTERS.exists(e => {
+      val x = exps.get(e)
+      x.phase == "failed" and x.reason == "marker" and remote.tips.get(x.branch).author == HUMAN
+    })
+
+  // auto_sync advanced the cursor past an in-flight export's fetched sha; the export still
+  // committed without regressing it.
+  val obsSyncOvertookExport: bool =
+    EXPORTERS.exists(e => {
+      val x = exps.get(e)
+      x.phase == "commit_landed" and store.cursor > x.fetched
+    })
+
+  val obsWorktreeAdvanced: bool =
+    ghost.advanced.contains(TARGET)
+
+  val obsReceiptRecorded: bool =
+    store.receipts != Set()
+}
+
+module git_export_safety_real {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+  ).*
+}
+
+module git_export_safety_bug_receipt_before_push {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = true,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+  ).*
+}
+
+module git_export_safety_bug_shared_owner_marker {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = true,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+  ).*
+}
+
+module git_export_safety_bug_drop_lease {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = true,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+  ).*
+}
+
+module git_export_safety_bug_stale_snapshot_writeback {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = true,
+    BUG_ADVANCE_ANY_CHECKOUT = false,
+  ).*
+}
+
+module git_export_safety_bug_advance_any_checkout {
+  import git_export_safety_core(
+    EXPORTERS = Set("e1", "e2"),
+    BRANCHES = Set("b1"),
+    LOCAL_BRANCHES = Set("main", "feature"),
+    TARGET = "main",
+    MAX_ATTEMPTS = 2,
+    MAX_COMMITS = 1,
+    MAX_SHA = 1,
+    BUG_RECEIPT_BEFORE_PUSH = false,
+    BUG_SHARED_OWNER_MARKER = false,
+    BUG_DROP_LEASE = false,
+    BUG_STALE_SNAPSHOT_WRITEBACK = false,
+    BUG_ADVANCE_ANY_CHECKOUT = true,
+  ).*
+}

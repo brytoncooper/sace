@@ -103,14 +103,19 @@ impl GitPullRequest {
     /// of the fields the request omits.
     pub fn resolve_with(self, bridge: &GitBridge) -> Result<GitPullParams, RestError> {
         let or = |v: &Option<String>, builtin: &str| v.clone().unwrap_or_else(|| builtin.into());
+        let remote = name_param(self.remote, "remote", &or(&bridge.remote, DEFAULT_REMOTE))?;
+        let branch = name_param(self.branch, "branch", &or(&bridge.branch, DEFAULT_BRANCH))?;
+        let default_tracking = bridge.tracking_ref.clone().unwrap_or_else(|| {
+            if remote == DEFAULT_REMOTE && branch == DEFAULT_BRANCH {
+                DEFAULT_TRACKING_REF.into()
+            } else {
+                format!("{remote}-{branch}")
+            }
+        });
         let params = GitPullParams {
-            remote: name_param(self.remote, "remote", &or(&bridge.remote, DEFAULT_REMOTE))?,
-            branch: name_param(self.branch, "branch", &or(&bridge.branch, DEFAULT_BRANCH))?,
-            tracking_ref: name_param(
-                self.tracking_ref,
-                "tracking_ref",
-                &or(&bridge.tracking_ref, DEFAULT_TRACKING_REF),
-            )?,
+            remote,
+            branch,
+            tracking_ref: name_param(self.tracking_ref, "tracking_ref", &default_tracking)?,
             target_ref: name_param(self.target_ref, "target_ref", DEFAULT_TARGET_REF)?,
             from: self
                 .from
@@ -215,9 +220,7 @@ pub(super) async fn git_status<B: RestBackend>(
     let repo = repo_id.clone();
     let status = blocking(backend, move |b| {
         let bridge = b.git_defaults(&repo)?;
-        let default_tracking = bridge
-            .tracking_ref
-            .unwrap_or_else(|| DEFAULT_TRACKING_REF.to_string());
+        let default_tracking = bridge.export_target().tracking_ref;
         let tracking_ref = name_param(query.tracking_ref, "tracking_ref", &default_tracking)?;
         b.git_status(&repo, &target_ref, &tracking_ref)
     })
@@ -260,10 +263,12 @@ pub(super) async fn git_pr<B: RestBackend>(
     body: Bytes,
 ) -> RestResult {
     let Path(repo_id) = path.map_err(|e| path_error(&e))?;
-    authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
+    let claims = authorize(&backend, &headers, Role::Commit, Some(&repo_id))?;
     let params = parse_body::<serde_json::Map<String, Value>>(&body, true)?;
-    let request = serde_json::from_value::<sace_git::pr::ExportPrRequest>(Value::Object(params))
-        .map_err(|e| RestError::bad_request(format!("invalid JSON body: {e}")))?;
+    let mut request =
+        serde_json::from_value::<sace_git::pr::ExportPrRequest>(Value::Object(params))
+            .map_err(|e| RestError::bad_request(format!("invalid JSON body: {e}")))?;
+    request.authenticated_exporter = Some(claims.agent_id);
     let repo = repo_id.clone();
     let report = blocking(backend, move |b| b.git_pr(&repo, &request)).await?;
     Ok(ok_json(
@@ -345,9 +350,9 @@ pub(super) fn pull_on_runtime(
         ))
     })?;
     let fetch = if params.fetch {
-        git_fetch(&repo_root, &params.remote)
+        git_fetch(&repo_root, &params.remote, &params.branch).map(Some)
     } else {
-        Ok(())
+        Ok(None)
     };
     let opts = sace_git::PullOptions {
         remote: &params.remote,
@@ -355,18 +360,27 @@ pub(super) fn pull_on_runtime(
         tracking_ref: &params.tracking_ref,
         target_ref: &params.target_ref,
         from: params.from.as_deref(),
-        fetch: false,
+        fetch: params.fetch,
         agent: &claims.agent_id,
         max_cas_retries: PULL_MAX_CAS_RETRIES,
     };
     let adapter = Arc::clone(handle.adapter());
-    let pull = fetch.and_then(|()| {
-        handle
-            .mcp()
-            .with_writer_store(|store| {
+    let pull = fetch.and_then(|tip| {
+        let report = if let Some(tip) = tip {
+            sace_git::pr::apply_fetched_branch(
+                &mut crate::cli::git::RepoGitHost(&handle),
+                adapter.as_ref(),
+                &repo_root,
+                &opts,
+                &tip,
+                Some(DEFAULT_TARGET_REF),
+            )
+        } else {
+            handle.mcp().with_writer_store(|store| {
                 pull_into_repo_root(store, adapter.as_ref(), &repo_root, &opts)
             })
-            .map_err(|e| git_bridge_error(&e))
+        };
+        report.map_err(|error| git_bridge_error(&error))
     });
     let now_ms = sace_engine::Clock::now_ms(&sace_mcp::SystemClock);
     state.status.record_git_pull(repo_id, now_ms);
@@ -392,28 +406,21 @@ pub(super) fn pull_on_runtime(
         .map_err(|e| RestError::internal(format!("cannot encode pull report: {e}")))
 }
 
-/// `git fetch --quiet <remote>` in `repo_root` (working tree untouched, never prompts for
-/// credentials). A failure is `502`: the remote, not the request, is at fault.
-fn git_fetch(repo_root: &std::path::Path, remote: &str) -> Result<(), RestError> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["fetch", "--quiet", remote])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| RestError::internal(format!("cannot run git fetch: {e}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(RestError::new(
+/// Fetch the configured branch without the writer. A remote transport failure is a 502.
+fn git_fetch(repo_root: &std::path::Path, remote: &str, branch: &str) -> Result<String, RestError> {
+    sace_git::pr::fetch_branch(
+        repo_root,
+        remote,
+        branch,
+        crate::cli::git::configure_daemon_git,
+    )
+    .map_err(|error| {
+        RestError::new(
             StatusCode::BAD_GATEWAY,
             "git_fetch_failed",
-            format!(
-                "git fetch {remote} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ))
-    }
+            error.to_string(),
+        )
+    })
 }
 
 /// `pull_from_git` failures: bad input / Git state (unknown revision, missing cursor, clobber
@@ -446,10 +453,16 @@ pub(super) fn export_pr_on_runtime(
     // `[bridges.git]` (#142, overlaid by local.toml); an invalid local.toml refuses the export
     // rather than pushing to the built-in branch.
     let defaults = state.git_defaults(repo_id)?.export_target();
-    let report = handle.mcp().with_writer_store(|store| {
-        sace_git::pr::export_pr(store, handle.adapter().as_ref(), root, request, &defaults)
-    });
-    report.map_err(|error| {
+    let report = sace_git::pr::export_pr_with_host(
+        &mut crate::cli::git::RepoGitHost(&handle),
+        handle.adapter().as_ref(),
+        root,
+        request,
+        &defaults,
+        request.authenticated_exporter.as_deref(),
+        |_, _| Ok(((), None)),
+    );
+    report.map(|(report, ())| report).map_err(|error| {
         let message = error.to_string();
         match error {
             GitBridgeError::Invalid(_) | GitBridgeError::Adapter(_) => RestError::new(
@@ -631,7 +644,7 @@ mod tests {
     fn commit(store: &mut MemoryStore, parents: &[&str], seq: u64) -> String {
         let parents = parents.iter().map(ToString::to_string).collect();
         let commit = Commit::new(parents, format!("snap{seq}"), "agent", seq, BTreeSet::new());
-        store.put_commit(commit).unwrap()
+        ObjectStore::put_commit(store, commit).unwrap()
     }
 
     /// `c1 <- c2 <- c3` on `main`, `origin-main` at `c1`, `diverged` at `side` (child of `c1`).
@@ -695,7 +708,11 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        for invalid in [r#"{"repo":"/tmp"}"#, "[]"] {
+        for invalid in [
+            r#"{"repo":"/tmp"}"#,
+            r#"{"authenticated_exporter":"admin"}"#,
+            "[]",
+        ] {
             let (status, _) = send(&app, "POST", uri, Some("committer-tok"), Some(invalid)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
@@ -704,7 +721,7 @@ mod tests {
         let request = json!({
             "ref": "feature",
             "commits": ["c1"],
-            "agent": null,
+            "agent": "selected-author",
             "stack": true,
             "groups": [["src/lib.rs"]],
             "branch_prefix": "sace/example",
@@ -745,7 +762,11 @@ mod tests {
         let exports = fake.exports.lock().unwrap();
         assert_eq!(exports.len(), 2);
         assert_eq!(serde_json::to_value(&exports[0]).unwrap(), request);
-        assert_eq!(exports[1], sace_git::pr::ExportPrRequest::default());
+        assert_eq!(
+            exports[0].authenticated_exporter.as_deref(),
+            Some("agent-a")
+        );
+        assert_eq!(exports[1].authenticated_exporter.as_deref(), Some("admin"));
     }
 
     #[test]
@@ -799,7 +820,7 @@ mod tests {
         let params = GitPullRequest::default().resolve_with(&bridge).unwrap();
         assert_eq!(params.remote, "upstream");
         assert_eq!(params.branch, "master");
-        assert_eq!(params.tracking_ref, "origin-main");
+        assert_eq!(params.tracking_ref, "upstream-master");
         let explicit = GitPullRequest {
             branch: Some("release".to_string()),
             ..GitPullRequest::default()
@@ -807,6 +828,14 @@ mod tests {
         .resolve_with(&bridge)
         .unwrap();
         assert_eq!(explicit.branch, "release");
+        assert_eq!(explicit.tracking_ref, "upstream-release");
+        let pinned = GitPullRequest {
+            tracking_ref: Some("manual-cursor".into()),
+            ..GitPullRequest::default()
+        }
+        .resolve_with(&bridge)
+        .unwrap();
+        assert_eq!(pinned.tracking_ref, "manual-cursor");
     }
 
     #[test]
@@ -1056,19 +1085,15 @@ mod tests {
             git_in(&root, &["clone", "--quiet", origin_s, mirror_s]);
             let sha_a = git_in(&mirror, &["rev-parse", "HEAD"]);
 
-            let adapter = sace_adapter_md::MarkdownAdapter::new();
+            let adapter = <sace_adapter_md::MarkdownAdapter as Default>::default();
             let mut store = MemoryStore::default();
             let snapshot = adapter.import_repo(mirror_s).unwrap();
             let snapshot_id = store.put_snapshot(snapshot).unwrap();
-            let commit_a = store
-                .put_commit(Commit::new(
-                    Vec::new(),
-                    snapshot_id,
-                    "seed",
-                    1,
-                    BTreeSet::new(),
-                ))
-                .unwrap();
+            let commit_a = ObjectStore::put_commit(
+                &mut store,
+                Commit::new(Vec::new(), snapshot_id, "seed", 1, BTreeSet::new()),
+            )
+            .unwrap();
             store.cas_ref("main", None, commit_a.clone()).unwrap();
             store
                 .cas_ref("origin-main", None, commit_a.clone())

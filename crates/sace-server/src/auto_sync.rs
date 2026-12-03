@@ -4,7 +4,6 @@ use crate::registry::{RepoEntry, RepoRegistry};
 use crate::repo_layout::RepoLayout;
 use sace_engine::Clock;
 use sace_mcp::repo_config::{GitBridge, LocalConfig};
-use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,7 +80,9 @@ fn sync_and_record(state: &AppState, entry: &RepoEntry, cancel: &watch::Receiver
                 "conflicts": report.conflicts,
             })
         }
-        Err(step) => json!({ "last_attempt_ms": now, "outcome": "error", "stage": step }),
+        Err((step, error)) => {
+            json!({ "last_attempt_ms": now, "outcome": "error", "stage": step, "error": error })
+        }
     };
     if let Ok(bytes) = serde_json::to_vec(&status)
         && let Err(error) = crate::registry::write_atomic(&status_path(entry), &bytes)
@@ -94,91 +95,100 @@ fn sync_one(
     registry: &RepoRegistry,
     entry: &RepoEntry,
     cancel: &watch::Receiver<bool>,
-) -> Result<sace_git::PullReport, &'static str> {
-    let root = entry.repo_root.as_deref().ok_or("checkout unavailable")?;
-    // Open a separate connection and parser so network I/O, diffing and importing
-    // never occupy the repository's active commit writer or adapter workers.
-    let mut store = SqliteStore::open(&entry.db_path, registry.config().store_cache_cap)
-        .map_err(|_| "open sync store")?;
-    // `sace.toml` (#142) at `main`: the same adapter layout and path scope the repo's live
-    // routers use (so `[repo] exclude` paths are never re-imported), and `[bridges.git]`
-    // overlaid by `local.toml` in place of the built-in remote / branch / tracking ref.
-    let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
-    let bridge = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?;
-    let remote = bridge.remote.as_deref().unwrap_or("origin");
-    // `sace.toml` is agent-editable: only a remote the checkout already configures is fetched,
-    // never a URL or path written into `[bridges.git] remote`.
-    crate::cli::git::origin_url(root, remote).map_err(|_| "unknown git remote")?;
-    fetch(root, remote, registry.clock().as_ref(), cancel)?;
-    let router = crate::registry::spawn_adapters_with_layout(&entry.adapters, Some(root), &layout)
-        .map_err(|_| "load sync adapters")?;
-    let defaults = sace_git::PullOptions::default();
-    sace_git::pull_from_git(
-        &mut store,
-        router.as_ref(),
+) -> Result<sace_git::PullReport, (&'static str, String)> {
+    let root = entry
+        .repo_root
+        .as_deref()
+        .ok_or(("checkout", "registered checkout unavailable".into()))?;
+    let handle = registry
+        .open_or_get(&entry.repo_id)
+        .map_err(|error| ("open repo", error.to_string()))?;
+    let layout = RepoLayout::at_ref(handle.store().as_ref(), "main", &entry.repo_id);
+    let target = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?.export_target();
+    let tip = fetch(root, &target, registry.clock().as_ref(), cancel)
+        .map_err(|error| ("fetch", error))?;
+    let opts = sace_git::PullOptions {
+        remote: &target.remote,
+        remote_branch: &target.branch,
+        tracking_ref: &target.tracking_ref,
+        agent: "sace-auto-sync",
+        ..sace_git::PullOptions::default()
+    };
+    sace_git::pr::apply_fetched_branch(
+        &mut crate::cli::git::RepoGitHost(&handle),
+        handle.adapter().as_ref(),
         root,
-        &sace_git::PullOptions {
-            remote,
-            remote_branch: bridge.branch.as_deref().unwrap_or(defaults.remote_branch),
-            tracking_ref: bridge
-                .tracking_ref
-                .as_deref()
-                .unwrap_or(defaults.tracking_ref),
-            fetch: false,
-            agent: "sace-auto-sync",
-            ..defaults
-        },
+        &opts,
+        &tip,
+        None,
     )
-    .map_err(|_| "pull and merge")
+    .map_err(|error| ("pull and merge", error.to_string()))
 }
 
-/// `[bridges.git]` of `layout` overlaid by the repo's `local.toml` (an unreadable or invalid
-/// `local.toml` fails the sync rather than silently pulling the wrong branch).
+/// Apply the local bridge overlay and keep configuration errors in automatic sync status.
 fn git_bridge(
     layout: &RepoLayout,
     data_dir: &Path,
     repo_id: &str,
-) -> Result<GitBridge, &'static str> {
+) -> Result<GitBridge, (&'static str, String)> {
     let committed = layout.config().map(|c| c.git.clone()).unwrap_or_default();
     let local = crate::repo_layout::read_local_text(data_dir, repo_id)
-        .map_err(|_| "read local.toml")?
+        .map_err(|error| ("read local.toml", error))?
         .map(|text| LocalConfig::parse(&text))
         .transpose()
-        .map_err(|_| "invalid local.toml")?;
+        .map_err(|issues| {
+            let detail = issues
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            ("parse local.toml", detail)
+        })?;
     Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
 }
 
 fn fetch(
     root: &Path,
-    remote: &str,
+    target: &sace_git::pr::GitTarget,
     clock: &dyn Clock,
     cancel: &watch::Receiver<bool>,
-) -> Result<(), &'static str> {
+) -> Result<String, String> {
+    let source_ref = format!("refs/heads/{}", target.branch);
+    let target_ref = format!("refs/sace/remotes/{}/{}", target.remote, target.branch);
+    let url = crate::cli::git::origin_url(root, &target.remote)
+        .map_err(|error| format!("unknown git remote `{}`: {error}", target.remote))?;
     let mut command = Command::new("git");
     command
-        .args([
-            "-c",
-            "protocol.ext.allow=never",
-            "fetch",
-            "--quiet",
-            "--",
-            remote,
-        ])
         .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         // Never a Git Credential Manager GUI prompt on a background fetch.
         .env("GCM_INTERACTIVE", "never")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(stop) = std::env::var_os("SACE_MANAGED_STOP").map(PathBuf::from)
-        && let Some(home) = stop.parent()
-        && let Ok(url) = crate::cli::git::origin_url(root, remote)
-    {
-        crate::cli::git::configure_auth(home, &url, &mut command)
-            .map_err(|_| "configure Git credentials")?;
+        .args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null"]);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
+    crate::cli::git::configure_daemon_git(url.trim_end(), &mut command)
+        .map_err(|error| error.to_string())?;
+    let refspec = format!("+{source_ref}:{target_ref}");
+    command
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--",
+            &target.remote,
+            &refspec,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     // Its own process group, so a timeout also ends `git-remote-https` / `ssh` children.
-    let mut child = sace_host::spawn_in_group(&mut command).map_err(|_| "start git fetch")?;
+    let mut child = sace_host::spawn_in_group(&mut command)
+        .map_err(|error| format!("start git fetch: {error}"))?;
     let timeout = fetch_timeout_ms(
         std::env::var("SACE_AUTO_SYNC_FETCH_TIMEOUT_MS")
             .ok()
@@ -186,12 +196,41 @@ fn fetch(
     );
     let deadline = clock.now_ms().saturating_add(timeout);
     loop {
-        if let Some(status) = child.try_wait().map_err(|_| "wait for git fetch")? {
-            return if status.success() {
-                Ok(())
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("wait for git fetch: {error}"))?
+        {
+            if status.success() {
+                let rev = Command::new("git")
+                    .current_dir(root)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .args(["rev-parse", "--verify", &format!("{target_ref}^{{commit}}")])
+                    .output()
+                    .map_err(|error| format!("resolve fetched commit: {error}"))?;
+                if !rev.status.success() {
+                    return Err(format!(
+                        "resolve fetched commit failed: {}",
+                        String::from_utf8_lossy(&rev.stderr).trim()
+                    ));
+                }
+                return Ok(String::from_utf8_lossy(&rev.stdout).trim().to_owned());
+            }
+            let stderr = child
+                .stderr
+                .take()
+                .map(|mut err| {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+                    String::from_utf8_lossy(&buf).trim().to_owned()
+                })
+                .unwrap_or_default();
+            return Err(if stderr.is_empty() {
+                format!("git fetch failed ({status})")
             } else {
-                Err("git fetch failed")
-            };
+                format!("git fetch failed ({status}): {stderr}")
+            });
         }
         // `serve` awaits this worker on shutdown: a stop request (or a dropped sender) ends the
         // fetch now instead of after its deadline.
@@ -200,9 +239,9 @@ fn fetch(
             sace_host::kill_tree(&mut child);
             let _ = child.wait();
             return Err(if stopping {
-                "git fetch cancelled: server stopping"
+                "git fetch cancelled: server stopping".into()
             } else {
-                "git fetch timed out"
+                format!("git fetch timed out after {timeout} ms")
             });
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -320,6 +359,12 @@ mod tests {
         )?;
         entry.auto_sync_secs = Some(1);
         registry.import_configured_repo(entry.clone(), &checkout, "test")?;
+        {
+            use sace_engine::ObjectStore as _;
+            let store = sace_store_sqlite::SqliteStore::open(&entry.db_path, 16)?;
+            let cursor = store.get_git_ref_cursor("upstream-main")?;
+            assert_eq!(cursor.as_ref().map(|(sha, _)| sha), Some(&baseline));
+        }
         let registry = Arc::new(RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock))?);
         assert_eq!(
             registry
@@ -341,7 +386,7 @@ mod tests {
             Arc::new(ServerMetrics::new()),
         );
         let (stop, watch) = watch::channel(false);
-        let task = tokio::spawn(run(state, watch));
+        let task = tokio::spawn(run(state.clone(), watch));
         let updated = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let found = fs::read(status_path(&entry))
@@ -364,6 +409,20 @@ mod tests {
         assert!(
             !paths.contains("vendor/notes.md"),
             "an excluded path was imported: {paths:?}"
+        );
+        git(
+            &checkout,
+            &["remote", "set-url", "upstream", "./missing-origin"],
+        )?;
+        let (_stop2, watch2) = watch::channel(false);
+        super::sync_and_record(&state, &entry, &watch2);
+        let failed = super::status(&entry).ok_or("missing automatic sync error")?;
+        assert_eq!(failed["last"]["stage"], "fetch");
+        assert!(
+            failed["last"]["error"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("missing-origin")),
+            "{failed}"
         );
         Ok(())
     }

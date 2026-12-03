@@ -648,3 +648,14 @@ mod policy_move_adapter {
         }
     }
 }
+
+#[test]
+fn git_bridge_derives_tracking_ref_from_the_remote_and_branch() {
+    let config =
+        RepoConfig::parse("[bridges.git]\nremote = \"upstream\"\nbranch = \"develop\"\n").unwrap();
+    let target = config.git.export_target();
+    assert_eq!(target.tracking_ref, "upstream-develop");
+
+    let custom = RepoConfig::parse("[bridges.git]\ntracking_ref = \"my-cursor\"\n").unwrap();
+    assert_eq!(custom.git.export_target().tracking_ref, "my-cursor");
+}

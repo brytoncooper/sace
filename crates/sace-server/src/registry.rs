@@ -613,21 +613,26 @@ impl RepoRegistry {
         store
             .cas_ref("main", None, commit_id.clone())
             .map_err(store_err)?;
-        // A clean Git checkout maps HEAD to the root commit and seeds the `origin-main` tracking
-        // ref + its Git cursor, so `pull_from_git` works right after `--import` (#55).
+        // Associate a clean Git import with its configured tracking ref and cursor.
+        let layout = RepoLayout::at_ref(&store, "main", &entry.repo_id);
+        let target = layout
+            .config()
+            .map_or_else(sace_git::pr::GitTarget::default, |config| {
+                config.git.export_target()
+            });
         if let Some(sha) = entry
             .repo_root
             .as_deref()
             .and_then(sace_git::clean_head_sha)
         {
             store.record_git_sha(&sha, &commit_id).map_err(store_err)?;
-            if store.get_ref(TRACKING_REF).is_err() {
+            if store.get_ref(&target.tracking_ref).is_err() {
                 store
-                    .cas_ref(TRACKING_REF, None, commit_id.clone())
+                    .cas_ref(&target.tracking_ref, None, commit_id.clone())
                     .map_err(store_err)?;
             }
             store
-                .record_git_ref_cursor(TRACKING_REF, &sha, &commit_id)
+                .record_git_ref_cursor(&target.tracking_ref, &sha, &commit_id)
                 .map_err(store_err)?;
         }
         drop(store);
