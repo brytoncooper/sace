@@ -4526,7 +4526,7 @@ mod read_pool_tests {
             fn open_with_adapter(
                 name: &str,
                 compiler: CompilerPoolConfig,
-                commit_validation: Option<mpsc::Sender<CommitValidation>>,
+                commit_validation: Option<&mpsc::Sender<CommitValidation>>,
             ) -> Self {
                 let dir = std::env::temp_dir()
                     .join("sace-detached-tx-tests")
@@ -4552,7 +4552,7 @@ mod read_pool_tests {
                         gate: Arc::clone(&gate),
                         entered: Mutex::new(sent.clone()),
                         pipe: Mutex::new(()),
-                        commit_validation: commit_validation.clone(),
+                        commit_validation: commit_validation.cloned(),
                     })
                 };
                 let workers = (0..h.worker_count())
@@ -4951,7 +4951,7 @@ mod read_pool_tests {
                     max_workers: 2,
                     ..CompilerPoolConfig::default()
                 },
-                Some(sent.clone()),
+                Some(&sent),
             );
             let _ctx = g.rt.enter();
             ok_response(
