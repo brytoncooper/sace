@@ -739,6 +739,8 @@ impl ObjectStore for MemoryStore {
     }
 
     fn put_commit(&mut self, commit: Commit) -> Result<CommitId, StoreError> {
+        // `seq` is the commit generation number the bounded DAG walks rely on (#26).
+        crate::dag::check_commit_seq(self, &commit)?;
         Ok(self.insert_commit(commit))
     }
 

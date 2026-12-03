@@ -1670,12 +1670,13 @@ fn stacked_pr_branch_names_survive_insertions_and_reordering() {
         |checkout: &mut Checkout, store: &mut MemoryStore, edits: &[(&str, &str)], parent: &str| {
             let changed = checkout.sace_commit(&tree(edits, &[]));
             let snapshot = store.put_snapshot(changed).unwrap();
+            let seq = store.get_commit(parent).unwrap().seq + 1;
             let next = store
                 .put_commit(Commit::new(
                     vec![parent.to_owned()],
                     snapshot,
                     "agent",
-                    1,
+                    seq,
                     BTreeSet::new(),
                 ))
                 .unwrap();

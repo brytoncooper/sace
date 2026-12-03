@@ -32,12 +32,13 @@ pub use commit::{phase2_cas_delta_with_policy, reanalyze_tx_delta};
 pub use cross_lang::{
     CanonicalField, CanonicalSchema, CanonicalType, ContractBinding, ContractRole,
 };
+pub use dag::{CommitGraph, check_commit_seq};
 pub use graph_audit::{
     Completeness, ContainerTally, GraphHealth, UnresolvedCategory, UnresolvedEdge,
     UnresolvedRatchet,
 };
 pub use impact::{ImpactTestPlan, ImpactedTest, find_impacted_tests, find_impacted_tests_in_tx};
-pub use merge::{MergeConflict, MergeEngine, MergeOutcome};
+pub use merge::{FastForward, MergeConflict, MergeEngine, MergeOutcome, classify_fast_forward};
 pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
@@ -49,6 +50,7 @@ pub mod adapter;
 pub mod bridges;
 pub mod commit;
 pub mod cross_lang;
+pub mod dag;
 pub mod graph_audit;
 pub mod impact;
 pub mod merge;

@@ -1958,6 +1958,8 @@ fn new_mock_symbol(sid: &str, cid: &str, rank: u64) -> SymbolVersion {
     )
 }
 
+/// N-way container merge suite: created containers, concurrent import edits and a deleted
+/// container, merged through `merge_into_ref` (target HEAD first, every merge base agreeing).
 fn merge_suite(kind: StoreKind) {
     let ad = MockAdapter::sound();
 

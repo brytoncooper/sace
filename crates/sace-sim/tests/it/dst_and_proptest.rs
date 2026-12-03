@@ -1243,7 +1243,7 @@ fn dst_overlay_head_indexes_match_oracles_on_every_read() {
             vec![parent.to_string()],
             new.snapshot_id.clone(),
             r,
-            step as u64,
+            step as u64 + 1,
             delta_symbols.keys().cloned().collect(),
         );
         store

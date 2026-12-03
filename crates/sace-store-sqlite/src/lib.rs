@@ -3096,6 +3096,8 @@ impl ObjectStore for SqliteStore {
     }
 
     fn put_commit(&mut self, commit: Commit) -> Result<CommitId, StoreError> {
+        // `seq` is the commit generation number the bounded DAG walks rely on (#26).
+        sace_engine::dag::check_commit_seq(self, &commit)?;
         let cid = commit.commit_id.clone();
         let json = serde_json::to_string(&commit).map_err(codec_err)?;
         let conn = self.conn();
@@ -4852,6 +4854,8 @@ impl ObjectStore for SqliteStore {
             delta_containers,
             deleted_containers,
         } = delta;
+        // `seq` is the commit generation number the bounded DAG walks rely on (#26).
+        sace_engine::dag::check_commit_seq(self, commit)?;
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -5822,7 +5826,7 @@ mod shared_head_index_tests {
             vec![parent.to_string()],
             new.snapshot_id.clone(),
             ref_name,
-            1,
+            store.get_commit(parent).map_or(1, |p| p.seq + 1),
             delta_symbols.keys().cloned().collect(),
         );
         store
@@ -6425,7 +6429,7 @@ mod overlay_head_index_tests {
             vec![parent.to_string()],
             new.snapshot_id.clone(),
             ref_name,
-            1,
+            store.get_commit(parent).map_or(1, |p| p.seq + 1),
             delta_symbols.keys().cloned().collect(),
         );
         store
