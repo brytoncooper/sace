@@ -2883,6 +2883,144 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+struct PartialLinkFixture {
+    language: &'static str,
+    caller_path: &'static str,
+    base_caller: &'static str,
+    edited_caller: &'static str,
+    target_path: &'static str,
+    target: &'static str,
+}
+
+const PARTIAL_LINK_PY: PartialLinkFixture = PartialLinkFixture {
+    language: "python",
+    caller_path: "a.py",
+    base_caller: "from b import callee\n\ndef caller():\n    return callee()\n",
+    edited_caller: "from b import callee\n\ndef caller():\n    return callee() + 1\n",
+    target_path: "b.py",
+    target: "def callee():\n    return 1\n",
+};
+
+const PARTIAL_LINK_TS: PartialLinkFixture = PartialLinkFixture {
+    language: "typescript",
+    caller_path: "a.ts",
+    base_caller: "import { callee } from './b';\nexport function caller() { return callee(); }\n",
+    edited_caller: "import { callee } from './b';\nexport function caller() { return callee() + 1; }\n",
+    target_path: "b.ts",
+    target: "export function callee() { return 1; }\n",
+};
+
+fn sync_edit_and_compare_with_full_import(fixtures: &[PartialLinkFixture]) {
+    use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
+    use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter};
+    use sace_model::{DependencyEdge, EdgeKind, Snapshot};
+    use sace_store_sqlite::SqliteStore;
+
+    fn graph(snapshot: &Snapshot) -> BTreeMap<String, BTreeSet<DependencyEdge>> {
+        snapshot
+            .live_symbols()
+            .map(|(id, symbol)| (id.clone(), symbol.refs.clone()))
+            .collect()
+    }
+
+    let dir = scratch_dir("partial-links");
+    let repo = dir.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    for fixture in fixtures {
+        std::fs::write(repo.join(fixture.caller_path), fixture.base_caller).unwrap();
+        std::fs::write(repo.join(fixture.target_path), fixture.target).unwrap();
+    }
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-qm", "base"]);
+
+    let router = RouterAdapter::new()
+        .with("python", Box::new(sace_adapter_py::PyAdapter::new()))
+        .with(
+            "typescript",
+            Box::new(sace_adapter_ts::TsAdapter::with_repo_root(repo.clone())),
+        );
+    let adapter = MarkdownOverlay::new(Box::new(router), MarkdownAdapter::new());
+    let base = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let mut store = SqliteStore::open(dir.join("sace.db"), 8).unwrap();
+    store.ensure_root(base, "main").unwrap();
+
+    for fixture in fixtures {
+        std::fs::write(repo.join(fixture.caller_path), fixture.edited_caller).unwrap();
+    }
+    run_git(&repo, &["commit", "-qam", "edit callers only"]);
+
+    let report = sace_git::sync_from_git(
+        &mut store,
+        &adapter,
+        &repo,
+        "HEAD~1",
+        Some("HEAD"),
+        "main",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        report
+            .reimported_files
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        fixtures.iter().map(|fixture| fixture.caller_path).collect()
+    );
+    assert!(report.commit.is_some());
+    let (_, synced) = store.head_snapshot("main").unwrap();
+    for fixture in fixtures {
+        let symbol = |name: &str| {
+            synced
+                .live_symbols()
+                .find(|(_, sv)| sv.language == fixture.language && sv.display_name == name)
+                .unwrap()
+                .1
+        };
+        let caller = symbol("caller");
+        let target = symbol("callee");
+        assert!(
+            caller.refs.contains(&DependencyEdge {
+                to: target.symbol_id.clone(),
+                kind: EdgeKind::Calls,
+            }),
+            "{} caller refs: {:?}",
+            fixture.language,
+            caller.refs
+        );
+        assert!(
+            store
+                .reverse_callers_in_snapshot(&synced.snapshot_id, &target.symbol_id)
+                .unwrap()
+                .contains(&caller.symbol_id)
+        );
+    }
+
+    let full = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    assert_eq!(graph(&synced), graph(&full));
+    for (id, container) in &full.containers {
+        assert_eq!(synced.containers[id].dep_order, container.dep_order, "{id}");
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn git_sync_preserves_python_calls_to_an_unchanged_file() {
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY]);
+}
+
+#[test]
+fn git_sync_preserves_typescript_calls_to_an_unchanged_file() {
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_TS]);
+}
+
+#[test]
+fn git_sync_refs_match_full_import_in_a_python_and_typescript_repo() {
+    sync_edit_and_compare_with_full_import(&[PARTIAL_LINK_PY, PARTIAL_LINK_TS]);
+}
+
 /// A teammate's merged GitHub PR: in their own clone, rewrite `sym_NN` of `app.py` to return
 /// `value`, commit and push to the bare `origin`. Returns the pushed SHA.
 fn teammate_push(clone: &Path, i: usize, value: usize) -> String {
