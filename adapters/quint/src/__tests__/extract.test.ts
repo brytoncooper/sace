@@ -192,7 +192,7 @@ test("commit.qnt: module docs, namespaces, kinds, trailing comments and instance
   const bugImport = sym(x, "bugBlindReorder::import/commit.*");
   assert.equal(bugImport.source_line, 603);
   assert.equal(bugImport.indent, "");
-  assert.equal(x.modules.length, 16);
+  assert.equal(x.modules.length, 17);
   assert.equal(x.trailer, "\n");
 });
 

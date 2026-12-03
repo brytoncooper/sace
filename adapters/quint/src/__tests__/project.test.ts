@@ -420,12 +420,12 @@ test("edited projections stay valid Quint", { skip: quintBin() === null }, () =>
   assert.ok(init);
   symbols.push(sym("new.1", "pure_def", init.order_rank - 0.5, "\n/// Helper.\npure def twice(x: int): int =\n  x + x", gcId));
   symbols.push(sym("new.2", "module", 1e9, "module extra {\n}"));
-  symbols.push(sym("new.3", "instance", 1e9 + 1, 'import gc(AGENTS = Set("A"), MAX_SNAPS = 2, BUG = "none").*', "new.2"));
+  symbols.push(sym("new.3", "instance", 1e9 + 1, 'import gc(AGENTS = Set("A"), REFS = Set("main"), MAX_SNAPS = 2, BUG = "none").*', "new.2"));
   const p = projectQuintMembers("gc.qnt", symbols);
   const r = quintParses(p.text);
   assert.ok(r.ok, r.stderr);
   assert.deepEqual(
     splitQuintSource(p.text).modules.map((m) => m.name),
-    ["gc", "real", "bugNoTxPin", "bugUnpinFirst", "extra"],
+    ["gc", "real", "bugNoTxPin", "bugUnpinFirst", "bugDeleteRefWithOpenTx", "bugDeleteMain", "extra"],
   );
 });
