@@ -4,15 +4,15 @@
 //
 // Scenario:
 //   * Local SACE `main` sits at commit C_EXP. `export_git` writes symbols X, Y with
-//     content fingerprints h(X)=hx1, h(Y)=hy1 and records an export receipt
-//     (sym, body and contract fingerprint) -> P_EXP for each exported symbol.
+//     version hashes h(X)=hx1, h(Y)=hy1 and records an export receipt
+//     (sym, version_hash) -> P_EXP for each exported symbol.
 //   * Before GitHub merges the PR, local agents keep advancing symbols on `main`
 //     (fresh local commits L1 < L2, both descending from C_EXP).
 //   * A human reviewer MAY edit any symbol on GitHub before the merge.
 //   * GitHub merges (squash / rebase / merge commit — the tree is what matters, the
 //     GitHub commit graph is unrelated to SACE's DAG).
 //   * `sync_from_git` re-imports the GitHub tree onto the tracking ref `origin-main`:
-//       - re-imported content fingerprint == receipt hash  ->  restore receipt provenance P_EXP
+//       - re-imported version_hash == receipt hash  ->  restore receipt provenance P_EXP
 //       - otherwise (receipt miss, fail-closed)     ->  mint fresh provenance C_SYNC,
 //         causally incomparable with every local commit after C_EXP.
 //   * `MergeEngine` causally merges `main` ⊔ `origin-main` (per-symbol dominance):
@@ -286,33 +286,36 @@ module git_provenance_bug_direct_sync_clobber {
   ).*
 }
 
-// Refine the abstract receipt hash above into its two Git-carried fields.
-// Version bookkeeping can change independently on import.
-module git_receipt_content {
-  const IGNORE_CONTRACT: bool
-  type Version = { body: int, contract: int, metadata: int }
-  pure val exported: Version = { body: 0, contract: 0, metadata: 0 }
-  var imported: Version
+// A merge with an unrelated branch inherits the symbol's exact version and provenance.
+// An older export can then still be recognized as causally prior to the inherited version.
+module merge_receipt_stamp {
+  const RESTAMP_INHERITED: bool
+  pure val exportCommit = 1
+  pure val inheritedCommit = 2
+  pure val mergeCommit = 3
+  var merged: { kind: str, version: int, last: int }
 
-  action init = imported' = exported
+  action init = merged' = { kind: "pending", version: 2, last: inheritedCommit }
   action step = {
-    nondet body = Set(0, 1).oneOf()
-    nondet contract = Set(0, 1).oneOf()
-    nondet metadata = Set(0, 1).oneOf()
-    imported' = { body: body, contract: contract, metadata: metadata }
+    nondet kind = Set("inherited", "synthesized", "resolved").oneOf()
+    val last =
+      if (kind == "inherited" and not(RESTAMP_INHERITED)) inheritedCommit else mergeCommit
+    merged' = { kind: kind, version: 2, last: last }
   }
 
-  val matchesReceipt =
-    imported.body == exported.body and
-      (IGNORE_CONTRACT or imported.contract == exported.contract)
-  val invExactContent =
-    matchesReceipt == (imported.body == exported.body and imported.contract == exported.contract)
+  // When re-import restores the exact pre-merge receipt, its provenance is the
+  // original inherited commit. An unchanged merge output must agree with it.
+  val invInheritedReceipt =
+    merged.kind != "inherited" or
+      (merged.version == 2 and merged.last == inheritedCommit and exportCommit < merged.last)
+  val invNewOutputStamped =
+    (merged.kind == "synthesized" or merged.kind == "resolved") implies merged.last == mergeCommit
 }
 
-module git_receipt_content_real {
-  import git_receipt_content(IGNORE_CONTRACT = false).*
+module merge_receipt_stamp_real {
+  import merge_receipt_stamp(RESTAMP_INHERITED = false).*
 }
 
-module git_receipt_content_bug_ignore_contract {
-  import git_receipt_content(IGNORE_CONTRACT = true).*
+module merge_receipt_stamp_bug_restamp_inherited {
+  import merge_receipt_stamp(RESTAMP_INHERITED = true).*
 }
