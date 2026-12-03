@@ -287,7 +287,7 @@ impl McpServer {
     pub(crate) fn preview_tx_tool_schema() -> Value {
         json!({
             "name": "preview_tx",
-            "description": "Dry-run YOUR open tx's full pre-commit validation without committing or closing it: Phase 1 (diagnostics, scope uniqueness, adapter + cross-language contract checks) at tx.base; if the ref moved (base_stale), Phase 2 vs HEAD (conflicts -> needs_rebase, scope collisions, stale_contracts) + Phase 1 at HEAD (head_diagnostics). Returns would_commit, base_stale, diagnostics, scope_collisions, stale_contracts, impacted_tests_count (+ fallback_to_full), staged summary",
+            "description": "Dry-run YOUR open tx's full pre-commit validation without committing or closing it: Phase 1 (diagnostics, scope uniqueness, contract checks) at tx.base; if the ref moved (base_stale), Phase 2 vs HEAD (conflicts -> needs_rebase, scope collisions, stale_contracts) + Phase 1 at HEAD (head_diagnostics). Returns would_commit, base_stale, diagnostics, scope_collisions, stale_contracts, impacted_tests_count, staged summary",
             "inputSchema": { "type": "object", "required": ["tx_id"], "properties": {
                 "tx_id": { "type": "integer" }
             } }

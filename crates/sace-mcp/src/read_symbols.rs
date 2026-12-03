@@ -66,7 +66,7 @@ pub(crate) fn slim_symbol_value(sv: &SymbolVersion, include_metadata: bool) -> V
 pub(crate) fn read_symbols_tool_schema() -> Value {
     json!({
         "name": "read_symbols",
-        "description": "Batch read_symbol in id order: containers deduplicated (path; imports / outline on request), include_deps contracts deduplicated across the batch; include_* flags as in read_symbol",
+        "description": "Batch read_symbol in id order; containers and include_deps contracts deduplicated across the batch; include_* flags as in read_symbol",
         "inputSchema": {
             "type": "object",
             "required": ["symbol_ids"],

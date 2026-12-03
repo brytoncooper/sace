@@ -28,6 +28,7 @@ pub const CORE_PROFILE_TOOLS: &[&str] = &[
     "begin_tx",
     "stage_batch",
     "apply_edits",
+    "write_file",
     "replace_in_symbol",
     "rename_symbol",
     "preview_tx",
@@ -288,7 +289,7 @@ mod tests {
                 "unknown tool in allowlist: {tool}"
             );
         }
-        assert_eq!(CORE_PROFILE_TOOLS.len(), 20);
+        assert_eq!(CORE_PROFILE_TOOLS.len(), 21);
         assert!(CORE_PROFILE_TOOLS.contains(&"export_pr"));
         assert_eq!(McpServer::tool_schemas_for(ToolProfile::Full), all);
         for profile in [ToolProfile::Core, ToolProfile::Graph] {
@@ -340,11 +341,12 @@ mod tests {
     /// Hard per-profile byte budgets of the `{"tools": [...]}` result (#72). Raising one is a
     /// deliberate, reviewed decision: every byte is paid by every MCP session.
     /// Wave 1 adds `apply_edits`, `read_neighborhood`, `diff_refs` and `export_pr`; #160 adds
-    /// `install_packages` (`full` only, ~820 bytes).
+    /// `install_packages` (`full` only, ~820 bytes); #240 adds `write_file` (core + full, ~390
+    /// bytes).
     fn byte_budget(profile: ToolProfile) -> usize {
         match profile {
-            ToolProfile::Full => 28_300,
-            ToolProfile::Core => 13_000,
+            ToolProfile::Full => 28_700,
+            ToolProfile::Core => 13_400,
             ToolProfile::Graph => 7_700,
             ToolProfile::Sgp => 2_000,
         }

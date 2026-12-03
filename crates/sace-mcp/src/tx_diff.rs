@@ -180,7 +180,7 @@ impl McpServer {
     pub(crate) fn diff_tx_tool_schema() -> Value {
         json!({
             "name": "diff_tx",
-            "description": "Read-only diff of YOUR open tx vs its base: per-symbol changes (created / modified / deleted; changed fields body, contract, moved, renamed, meta; re-rank-only and identical writes omitted) with body diffs, plus every touched container diffed per file (base vs base + staged). unified_diff = all file diffs (git format)",
+            "description": "Read-only diff of YOUR open tx vs its base: per-symbol changes (created / modified / deleted; fields body, contract, moved, renamed, meta; re-rank-only writes omitted) with body diffs, plus each touched container diffed per file. unified_diff = all file diffs (git format)",
             "inputSchema": { "type": "object", "required": ["tx_id"], "properties": {
                 "tx_id": { "type": "integer" },
                 "path": { "type": "string", "description": "Container path prefix" },

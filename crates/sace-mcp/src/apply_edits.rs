@@ -35,6 +35,8 @@ pub struct ApplyConflict {
 pub struct SessionCursor {
     pub(crate) warnings: WarningCursor,
     observations: BTreeMap<String, ApplyReadSet>,
+    /// Standalone `sgp` handles and active ref of this session (#240).
+    pub(crate) sgp: crate::sgp_session::SgpSessionState,
 }
 
 fn apply_error(error: impl Into<String>) -> ToolResponse {
@@ -198,6 +200,7 @@ impl SessionCursor {
         Self {
             warnings: WarningCursor::new(max_warnings),
             observations: BTreeMap::new(),
+            sgp: crate::sgp_session::SgpSessionState::default(),
         }
     }
 

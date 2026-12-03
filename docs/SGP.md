@@ -24,7 +24,7 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 
 | `tx` field | Meaning |
 | --- | --- |
-| `ref` | Target ref, defaults to `main`. |
+| `ref` | Target ref. If omitted, use the session’s active ref, initially `main`. |
 | `tx_id` | Reuse an open transaction owned by the caller. |
 | `auto_rebase` | Defaults to `true`. Lets SGP use `rebase_tx` to recover from a commit conflict when the transaction can be rebased. |
 | `auto_abort_on_error` | Defaults to `true`. Requests cleanup when the pipeline stops on an error. |
@@ -32,25 +32,38 @@ An input object contains `steps` and optionally `tx`. Steps execute in the order
 
 | `op` | Arguments and behavior |
 | --- | --- |
-| `head` | Return the head commit and snapshot of `tx.ref`. |
-| `branch` | Use `action: "list"` to list refs or `action: "create"` with `name` and `from_ref` to create a ref. Branch creation takes effect immediately. Create the branch before sending a pipeline that edits it. |
+| `head` | Return the head commit and snapshot of the active or explicitly requested ref. |
+| `branch` | Use `action: "list"` to list refs or `action: "create"` with `name` and `from_ref` to create a ref. Branch creation takes effect immediately and remembers the new ref. To edit it in the same pipeline, put branch creation before the transaction opens. |
 | `list` | Canonical `list_containers` filters such as `prefix` and `paths_only`. |
 | `search` | Canonical `search_symbols` filters, including `query`. |
 | `grep` | Canonical `grep_graph` pattern and filters. |
 | `callers` | Symbol `target` plus canonical caller options such as `depth`. |
 | `read` | `target` or `targets` for symbols. For `scope: "container"`, use `path` or `paths`, `container_id` or `container_ids`, or `target` or `targets`. Read options such as `bodies` follow the corresponding tool. |
 | `neighborhood` | Symbol `target` or `targets` plus the canonical neighborhood options. |
-| `edit` | Symbol `target` and replacement `body`, or exact `old` and `new` text. |
+| `edit` | Symbol `target` with replacement `body` or exact `old` and `new` text. Use `path` with `old` and `new` for file-level routing. |
+| `write_file` | Stage a whole file using `path`, `content`, and optional `overwrite`. |
 | `create` | Symbol scope takes `path` or `container_id` and `body`. Container scope uses `scope: "container"` and a `path`. Remaining fields follow the corresponding create tool. |
 | `delete` | `target` with symbol or container `scope`. Symbol scope is the default. |
 | `rename` | Symbol `target` and `new_name`. |
 | `imports` | Container `target` with `add` and/or `remove`, or `external_imports` and optional `confirm_clear`. |
 | `diff` | Uses `diff_tx` for the open transaction. Explicit `from`, `to`, or `commit_id` selects `diff_refs`. |
-| `test` | Canonical `run_tests` arguments, including `command` plus `args`, `suite`, or compound `commands` and `fail_fast`. |
+| `test` | `cmd` for one shell-free command, or canonical `run_tests` arguments such as `command` plus `args`, `suite`, or compound `commands` and `fail_fast`. |
 | `commit` | Optional `message`. Finishes the transaction and must be the last step. |
 | `abort` | Discards the transaction and must be the last step. |
+| `pr` | Run `export_pr` on the active ref with its canonical options, such as `dry_run`. |
+| `merge` | Run `merge_branches` with source `commits`. Pass `target_ref` to override the active branch. |
 
-Symbol targets accept raw `symbol_id` values, a `path::SymbolName` selector, and short `@sN` handles such as `@s1`. Handles refer to symbols discovered within the same pipeline and are scoped to that request. If a path and name resolve ambiguously, use the symbol ID. A string such as `$found.symbol_ids` substitutes the complete earlier named result field, preserving its JSON type. For example, a search can feed all its matched IDs to a read.
+File-level `edit(path, old, new)` stages a replacement in the one symbol containing the exact `old` text, preserving symbol-level MVCC. When no symbol matches, it can replace a unique slice of the import header. If multiple symbols match, SGP returns `ambiguous_edit_target`. If neither a symbol nor a unique import slice matches, it returns `edit_target_not_found`. Both errors stop the step before it stages a change.
+
+`write_file(path, content, overwrite)` parses the complete content through the canonical language adapter. `overwrite` defaults to `false`, so an existing path is refused unless you opt in. With `overwrite: true`, SACE diffs the parsed file against the staged view and applies the changes through MVCC, preserving untouched symbols. Hosted calls require the Commit role.
+
+Symbol targets accept raw `symbol_id` values, `path::SymbolName`, `path::Type::method`, `path::namespace::name`, and `@sN` handles such as `@s1`. Ambiguous selectors return up to three candidates. Missing names can return up to three fuzzy suggestions. Use a returned selector, handle, or symbol ID to retry.
+
+On hosted HTTP, reuse the same `Mcp-Session-Id` across calls to retain handles and the active ref. The session remembers a successfully selected `tx.ref` or a branch created by SGP. It retains up to 256 handles and evicts the least recently used handle when full. Handle indices increase monotonically and are never reused within the live cache. An evicted handle returns `stale_handle`. Re-read the symbol to get a new handle. The in-memory state resets when the session ends or is rehydrated after cache eviction or server restart.
+
+`test` accepts `cmd: "cargo test -p sace-server"` as shorthand for one executable and its arguments. The parser supports quoting and backslash escapes. It rejects unquoted shell operators and command substitution and executes the resulting arguments directly. Use `commands` to run more than one executable.
+
+A string such as `$found.symbol_ids` substitutes a complete field from an earlier named step and preserves its JSON type. A search can feed all its matched IDs to a read.
 
 ```json
 {
@@ -84,4 +97,4 @@ SGP dispatches steps through the canonical SACE operations. The hosted dispatche
 
 ## Layer 2 roadmap
 
-The proposed `sgp/v1` transport uses a persistent bidirectional WebSocket or HTTP/2 session. Cross-turn handles would be tied to a session and snapshot, and delta frames would carry changed data and handle updates. The server could push contention alerts while transactions are open and stream test output as it arrives. The session design will need explicit rules for handle expiry, frame ordering, reconnection, cancellation, and authorization. Layer 1 keeps request-local handles and returns completed step results in one reply.
+The proposed `sgp/v1` transport uses a persistent bidirectional WebSocket or HTTP/2 session. Delta frames could carry changed data and handle updates, the server could push contention alerts while transactions are open, and tests could stream output as they run. Layer 1 returns completed step results in one reply.

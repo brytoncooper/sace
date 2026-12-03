@@ -317,6 +317,7 @@ pub fn required_role(tool: &str) -> Role {
         | "list_branches" => Role::Read,
         "begin_tx"
         | "write_symbol"
+        | "write_file"
         | "replace_in_symbol"
         | "rename_symbol"
         | "move_symbol"
@@ -420,6 +421,7 @@ struct McpSession {
     client_name: Option<String>,
     /// Observed branch refs. The flag records whether SGP has already received its context.
     branches: BTreeMap<String, bool>,
+    sgp_state: Arc<Mutex<sace_mcp::sgp_session::SgpSessionState>>,
 }
 
 /// Recorded state of one `Idempotency-Key`.
@@ -574,6 +576,7 @@ impl SessionTable {
                 notify,
                 client_name: None,
                 branches: BTreeMap::new(),
+                sgp_state: Arc::default(),
             },
         );
         t.session_order.push_back(session_id.to_string());
@@ -1659,25 +1662,40 @@ fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> 
     }
     let args = &msg["params"]["arguments"];
     let requested_ref = args.pointer("/tx/ref").and_then(Value::as_str);
+    let tx_id = args.pointer("/tx/tx_id").and_then(Value::as_u64);
     // A tx-only pipeline can commit or abort and release its ownership during execution.
-    let ref_name = match args.pointer("/tx/tx_id").and_then(Value::as_u64) {
-        Some(tx_id) => ctx
-            .table
-            .tx_owner(&ctx.repo_id, tx_id)
-            .and_then(|owner| owner.ref_name)
-            .or_else(|| requested_ref.map(str::to_owned)),
-        None => Some(requested_ref.unwrap_or("main").to_owned()),
-    };
+    let tx_ref = tx_id
+        .and_then(|id| ctx.table.tx_owner(&ctx.repo_id, id))
+        .and_then(|owner| owner.ref_name);
     // Preparation already checked ownership of any transaction supplied by the caller.
-    let siblings = args["tx"]["tx_id"].as_u64().map_or_else(Vec::new, |tx_id| {
-        ctx.env.active_tx_siblings(&ctx.repo_id, tx_id)
-    });
-    let mut response = sace_mcp::sgp::run(args, |tool, args| run_sgp_step(ctx, tool, &args));
+    let siblings = tx_id.map_or_else(Vec::new, |id| ctx.env.active_tx_siblings(&ctx.repo_id, id));
+    let session_state = ctx
+        .table
+        .lock()
+        .sessions
+        .get(&ctx.session_id)
+        .filter(|s| s.repo_id == ctx.repo_id && s.agent_id == ctx.claims.agent_id)
+        .map(|s| Arc::clone(&s.sgp_state))
+        .unwrap_or_default();
+    let (mut response, ref_name) = {
+        // Serialize only this session's pipelines. The session table stays available while a
+        // pipeline runs, and removing the entry detaches its state from future requests.
+        let mut sgp_state = session_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let response = sace_mcp::sgp::run_with_session(args, &mut sgp_state, |tool, args| {
+            run_sgp_step(ctx, tool, &args)
+        });
+        let ref_name = tx_ref
+            .as_deref()
+            .or(requested_ref)
+            .or_else(|| sgp_state.active_ref())
+            .unwrap_or("main")
+            .to_owned();
+        (response, ref_name)
+    };
     if !siblings.is_empty() {
         response.result["active_siblings"] = json!(siblings);
     }
     if response.ok
-        && let Some(ref_name) = ref_name
         && let Some(context) = branch_context(ctx, &ref_name, true)
     {
         response.result["branch_context"] = context;
@@ -2266,6 +2284,7 @@ impl McpEnv for AppState {
                     | "update_container_imports"
                     | "move_containers"
                     | "stage_batch"
+                    | "write_file"
             )
         {
             ServerMetrics::inc(&metrics.writes_total);
@@ -3122,6 +3141,134 @@ protected_paths = ["src/api.rs"]
                 .iter()
                 .any(|branch| branch["name"] == "shared")
         );
+    }
+
+    #[tokio::test]
+    async fn sgp_handles_persist_only_in_the_session_that_created_them() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let second_alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+
+        let first = call(
+            &app,
+            "t-alice",
+            &alice,
+            "sgp",
+            json!({ "steps": [{ "op": "read", "target": SYM }] }),
+        )
+        .await
+        .tool();
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(
+            first["result"]["steps"][0]["result"]["symbols"][0]["symbol"]["handle"], "@s1",
+            "{first}"
+        );
+
+        let read_handle = json!({ "steps": [{ "op": "read", "target": "@s1" }] });
+        let followup = call(&app, "t-alice", &alice, "sgp", read_handle.clone())
+            .await
+            .tool();
+        assert_eq!(followup["ok"], true, "{followup}");
+        assert_eq!(
+            followup["result"]["steps"][0]["result"]["symbol_ids"],
+            json!([SYM])
+        );
+
+        for (token, session) in [("t-alice", &second_alice), ("t-bob", &bob)] {
+            let denied = call(&app, token, session, "sgp", read_handle.clone())
+                .await
+                .tool();
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(
+                denied["result"]["error"]["code"], "unknown_handle",
+                "{denied}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sgp_remembers_a_created_or_explicit_ref_across_calls() {
+        let app = app();
+        let alice = initialize(&app, "t-alice").await;
+        let second_alice = initialize(&app, "t-alice").await;
+        let created = call(
+            &app,
+            "t-alice",
+            &alice,
+            "sgp",
+            json!({
+                "steps": [{ "op": "branch", "action": "create", "name": "shared", "from_ref": "main" }],
+            }),
+        )
+        .await
+        .tool();
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(
+            created["result"]["branch_context"]["ref"], "shared",
+            "{created}"
+        );
+
+        let head = json!({ "steps": [{ "op": "head" }] });
+        let untouched = call(&app, "t-alice", &second_alice, "sgp", head.clone())
+            .await
+            .tool();
+        assert_eq!(
+            untouched["result"]["steps"][0]["result"]["ref"], "main",
+            "{untouched}"
+        );
+
+        let mut explicit = head.clone();
+        explicit["tx"] = json!({ "ref": "shared" });
+        let selected = call(&app, "t-alice", &second_alice, "sgp", explicit)
+            .await
+            .tool();
+        assert_eq!(
+            selected["result"]["branch_context"]["ref"], "shared",
+            "{selected}"
+        );
+
+        for session in [&alice, &second_alice] {
+            let followup = call(&app, "t-alice", session, "sgp", head.clone())
+                .await
+                .tool();
+            assert_eq!(followup["ok"], true, "{followup}");
+            assert_eq!(
+                followup["result"]["steps"][0]["result"]["ref"], "shared",
+                "{followup}"
+            );
+            assert!(
+                followup["result"].get("branch_context").is_none(),
+                "{followup}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_file_requires_commit_role_for_direct_and_sgp_calls() {
+        assert_eq!(super::required_role("write_file"), Role::Commit);
+
+        let app = app();
+        let reader = initialize(&app, "t-reader").await;
+        let mut file = json!({ "path": "src/new.mock", "content": "fn new() {}" });
+        let mut direct = file.clone();
+        direct["tx_id"] = json!(1);
+        let denied = call(&app, "t-reader", &reader, "write_file", direct).await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text);
+        assert!(
+            denied.json()["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("requires role Commit")),
+            "{}",
+            denied.text
+        );
+
+        file["op"] = json!("write_file");
+        let denied = call(&app, "t-reader", &reader, "sgp", json!({ "steps": [file] }))
+            .await
+            .tool();
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
     }
 
     #[tokio::test]
@@ -4094,6 +4241,73 @@ protected_paths = ["src/api.rs"]
             .await
             .tool();
         assert_eq!(committed["ok"], true, "{committed}");
+    }
+
+    /// A real `McpServer` whose text adapter imports whole files, so `write_file` really runs.
+    struct TextBackend {
+        state: Mutex<(McpServer, MemoryStore)>,
+    }
+
+    impl McpBackend for TextBackend {
+        fn handle_jsonrpc(&self, session_key: &str, msg: &Value) -> Option<Value> {
+            let mut guard = self.state.lock().unwrap();
+            let (server, store) = &mut *guard;
+            let adapter = sace_adapter_text::TextAdapter::new();
+            server.handle_jsonrpc(store, &adapter, session_key, msg)
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_write_file_commits_a_real_file_and_refuses_foreign_txs() {
+        let snapshot = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
+        let (store, _root) = MemoryStore::init_with_root(snapshot, "main");
+        let app = app_with(Arc::new(TextBackend {
+            state: Mutex::new((McpServer::with_limits(2, 10, 16, 512), store)),
+        }));
+        let alice = initialize(&app, "t-alice").await;
+        let bob = initialize(&app, "t-bob").await;
+
+        let steps = json!({ "steps": [
+            { "op": "write_file", "path": "notes/new.txt", "content": "fresh notes\n" },
+            { "op": "commit", "message": "Add notes" },
+        ] });
+        let written = call(&app, "t-alice", &alice, "sgp", steps).await;
+        assert_eq!(written.status, StatusCode::OK, "{}", written.text);
+        let written = written.tool();
+        assert_eq!(written["ok"], true, "{written}");
+        let step = &written["result"]["steps"][0]["result"];
+        assert_eq!(step["symbols"][0]["handle"], "@s1", "{written}");
+        assert_eq!(step["paths"], json!(["notes/new.txt"]), "{written}");
+        assert!(
+            written["result"]["steps"][1]["result"]["commit_id"].is_string(),
+            "{written}"
+        );
+        // The committed file reads back through the session's persistent handle.
+        let read = json!({ "steps": [{ "op": "read", "target": "@s1" }] });
+        let read = call(&app, "t-alice", &alice, "sgp", read).await.tool();
+        let symbol = &read["result"]["steps"][0]["result"]["symbols"][0]["symbol"];
+        assert_eq!(symbol["body"], "fresh notes\n", "{read}");
+
+        // Another agent's tx, or the same agent's tx from another session, is refused.
+        let begun = call(&app, "t-bob", &bob, "begin_tx", json!({}))
+            .await
+            .tool();
+        let tx_id = begun["result"]["tx_id"].as_u64().unwrap();
+        let file = json!({ "tx_id": tx_id, "path": "notes/stolen.txt", "content": "stolen\n" });
+        let second_bob = initialize(&app, "t-bob").await;
+        for (token, session) in [("t-alice", &alice), ("t-bob", &second_bob)] {
+            let stolen = call(&app, token, session, "write_file", file.clone()).await;
+            assert_eq!(stolen.status, StatusCode::FORBIDDEN, "{}", stolen.text);
+            assert_eq!(stolen.json()["error"]["code"], super::rpc_code::FORBIDDEN);
+        }
+        let via_sgp = json!({ "tx": { "tx_id": tx_id }, "steps": [
+            { "op": "write_file", "path": "notes/stolen.txt", "content": "stolen\n" },
+        ] });
+        let stolen = call(&app, "t-alice", &alice, "sgp", via_sgp).await;
+        assert_eq!(stolen.status, StatusCode::FORBIDDEN, "{}", stolen.text);
+        // The owning session still stages into its own tx.
+        let owned = call(&app, "t-bob", &bob, "write_file", file).await.tool();
+        assert_eq!(owned["ok"], true, "{owned}");
     }
 }
 

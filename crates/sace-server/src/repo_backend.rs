@@ -130,7 +130,7 @@ const TX_READ_TOOLS: [&str; 18] = [
 /// lock and NO writer connection; Phase 3 installs the staged copy over the still-open tx and
 /// clears the mark in ONE microsecond critical section. Every one of them only READS the store
 /// (a write through the detached path is refused by `PooledReads`, failing closed).
-const TX_STAGE_TOOLS: [&str; 11] = [
+const TX_STAGE_TOOLS: [&str; 12] = [
     "write_symbol",
     "replace_in_symbol",
     "create_symbol",
@@ -142,6 +142,7 @@ const TX_STAGE_TOOLS: [&str; 11] = [
     "delete_container",
     "update_container_imports",
     "move_containers",
+    "write_file",
 ];
 
 /// Non-Cargo `run_tests` commands (`vitest`, `pytest`, `go test`, `sh -c "echo ok"`, ...) of one
@@ -4577,6 +4578,27 @@ mod read_pool_tests {
                 };
                 Ok((symbol.refs.clone(), contract))
             }
+            /// One whole-file symbol per path, so `write_file` stages on the detached path.
+            fn import_files(
+                &self,
+                repo_root: &str,
+                rel_paths: &[String],
+            ) -> Result<Snapshot, String> {
+                let mut symbols = BTreeMap::new();
+                let mut containers = BTreeMap::new();
+                for path in rel_paths {
+                    let file = std::path::Path::new(repo_root).join(path);
+                    let body = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                    let slug = path.replace(['/', '.'], "_");
+                    let (cid, sid) = (format!("ctr_{slug}"), format!("sym_{slug}"));
+                    let mut ctr = sace_model::Container::new(&cid, "test", "module", path, false);
+                    ctr.members = vec![sid.clone()];
+                    ctr.rehash();
+                    symbols.insert(sid.clone(), super::sym(&sid, &cid, &body, &[]));
+                    containers.insert(cid, ctr);
+                }
+                Ok(Snapshot::from_maps(symbols, containers))
+            }
         }
 
         /// A seeded repo whose guard and pool workers are distinct [`GatedAdapter`]s sharing
@@ -5219,6 +5241,10 @@ mod read_pool_tests {
                     "stage_batch",
                     json!({ "ops": [{ "op": "write_symbol", "symbol_id": "alpha", "body": "fn alpha() { 4 }" }] }),
                 ),
+                (
+                    "write_file",
+                    json!({ "path": "src/whole.test", "content": "fn whole() {}" }),
+                ),
                 ("delete_container", json!({ "path": "src/new_mod.test" })),
                 ("move_containers", json!({ "moves": [] })),
             ];
@@ -5234,6 +5260,9 @@ mod read_pool_tests {
                     "{tool}: {reply}"
                 );
                 assert!(!text.contains("tx not found"), "{tool}: {reply}");
+                if tool == "write_file" {
+                    ok_response(tool, &reply);
+                }
             }
             assert_eq!(
                 seen.len(),
@@ -5250,6 +5279,16 @@ mod read_pool_tests {
                 ),
             );
             assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() { 4 }"));
+            let whole = ok_response(
+                "read_symbol",
+                &call_as(
+                    &g.h,
+                    "agent-a",
+                    "read_symbol",
+                    &json!({ "symbol_id": "sym_src_whole_test", "tx_id": tx }),
+                ),
+            );
+            assert_eq!(whole["result"]["symbol"]["body"], json!("fn whole() {}"));
         }
 
         #[test]

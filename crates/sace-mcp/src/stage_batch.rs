@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 pub const DEFAULT_TX_WARN_THRESHOLD: usize = 20;
 
 /// Tools that stage into an open tx, and so carry the soft tx-size advisory.
-pub const STAGING_TOOLS: [&str; 10] = [
+pub const STAGING_TOOLS: [&str; 11] = [
     "write_symbol",
     "replace_in_symbol",
     "rename_symbol",
@@ -23,6 +23,7 @@ pub const STAGING_TOOLS: [&str; 10] = [
     "delete_container",
     "update_container_imports",
     "stage_batch",
+    "write_file",
 ];
 
 /// Op kinds `stage_batch` accepts. Each op takes exactly the arguments of the tool of that name,
@@ -93,7 +94,7 @@ impl McpServer {
     pub(crate) fn stage_batch_tool_schema() -> Value {
         json!({
             "name": "stage_batch",
-            "description": "Stage several ops into ONE open tx, in order, all-or-nothing. Each op has an `op` from the schema and that tool's arguments minus tx_id. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
+            "description": "Stage ops into ONE open tx, in order, all-or-nothing. Each op: `op` + that tool's arguments minus tx_id. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id", "ops"],
