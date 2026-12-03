@@ -1,21 +1,24 @@
-//! `sace-hammer` (issue #110): a zero-LLM, real-machine synthetic load and chaos harness.
+//! `sace-hammer` (#110, #67): a zero-LLM, real-machine synthetic load, chaos and soak harness.
 //!
-//! Drives 1..2,000+ concurrent virtual agents (plain Tokio tasks, no model in the loop) against a
-//! live `sace-server` over the real MCP Streamable HTTP transport (hyper HTTP/1.1 keep-alive,
-//! `tokio-rustls` for `https://`). Every agent runs the whole agent loop: `initialize`, fast AST
-//! reads (`list_containers`, `read_symbols`, `grep_graph`), `begin_tx`, `stage_batch` (its own
-//! valid edits plus a configured share of deliberately broken poison edits and of shared-symbol
-//! conflicts), `preview_tx` / `diff_tx`, `commit` under an `Idempotency-Key` (periodically
-//! replayed) and optionally `run_tests`. Replies may be JSON or SSE; `429` / `503` honor
-//! `Retry-After`.
-//!
-//! Built-in invariant checkers feed a [`HammerReport`]: tx aliasing across live agents, poison
-//! edits that landed, duplicate commits on an idempotent replay, adapter broken pipes, and
-//! sessions that survived or were lost across a server restart, plus per-lane latency
-//! percentiles, commits per minute, estimated lines per hour and an HTTP status breakdown.
-//!
-//! Agent edits are Python (`<scratch-dir>/agent_NNNN.py` and `<scratch-dir>/shared.py`), so the
-//! target repo must route `.py` files to SACE's Python adapter.
+//! - **Load:** 1..2,000+ concurrent virtual agents (plain Tokio tasks, no model in the loop) drive
+//!   a live `sace-server` over the real MCP Streamable HTTP transport (hyper HTTP/1.1
+//!   keep-alive, `tokio-rustls` for `https://`). Every agent runs the whole agent loop:
+//!   `initialize`, fast AST reads (`list_containers`, `search_symbols`, `read_symbol`,
+//!   `read_symbols`, `grep_graph`), `begin_tx`, `stage_batch` (its own valid edits, a periodic
+//!   mid-file `create_symbol`, plus a configured share of deliberately broken poison edits and
+//!   of shared-symbol conflicts), `preview_tx` / `diff_tx`, `commit` under an `Idempotency-Key`
+//!   (periodically replayed) and optionally `run_tests`. Replies may be JSON or SSE; `429` /
+//!   `503` honor `Retry-After`.
+//! - **Invariants:** tx aliasing across live agents, poison edits that landed, duplicate commits
+//!   on an idempotent replay, adapter broken pipes and landed writes missing on the post-run
+//!   read-back (lost writes), plus sessions that survived or were lost across a server restart.
+//! - **Scorecard:** a [`HammerReport`] with per-lane latency percentiles (`commit` isolated from
+//!   the rest of the tx), commits per minute, estimated lines per hour, the server's peak RSS
+//!   and disk bytes written per commit, an HTTP status breakdown and optional regression
+//!   thresholds.
+//! - **Languages:** agent edits are Python, Rust or TypeScript (`--lang`:
+//!   `<scratch-dir>/agent_NNNN.<ext>` and `<scratch-dir>/shared.<ext>`), so the target repo
+//!   must route that extension to an adapter.
 
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
@@ -25,7 +28,7 @@ use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -92,6 +95,18 @@ const SHARED_SYMBOL: &str = "hammer_shared";
 /// Prefix of every per-agent symbol name (`hammer_a0007`).
 const AGENT_PREFIX: &str = "hammer_a";
 
+/// Commit cycles stage one mid-file `create_symbol` when `iteration % HELPER_EVERY == 1`.
+const HELPER_EVERY: u64 = 4;
+
+/// Mid-file helpers one agent creates at most (bounds file growth over a long soak).
+const MAX_HELPERS_PER_AGENT: u64 = 32;
+
+/// Spacing of the `/metrics` RSS samples (the server refreshes them at most once a second).
+const METRICS_SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
+/// Symbols per `read_symbols` call of the post-run read-back.
+const READBACK_CHUNK: usize = 64;
+
 /// Placeholder for absent JSON fields.
 static NULL: Value = Value::Null;
 
@@ -150,6 +165,88 @@ impl FromStr for HammerMode {
     }
 }
 
+/// Language of the agents' scratch files (`--lang`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HammerLang {
+    /// `.py` files, routed to SACE's built-in Python adapter.
+    Python,
+    /// `.rs` files, routed to the Rust adapter sidecar (`adapters/rs`).
+    Rust,
+    /// `.ts` files, routed to the built-in Oxc TypeScript adapter.
+    TypeScript,
+}
+
+impl HammerLang {
+    /// The `--lang` spelling, also the adapter language passed to `create_container`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+        }
+    }
+
+    /// File extension of the agents' scratch files.
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Python => "py",
+            Self::Rust => "rs",
+            Self::TypeScript => "ts",
+        }
+    }
+
+    /// A valid function `name` returning `value`; a non-empty `note` becomes a trailing comment.
+    fn function(self, name: &str, value: u64, note: &str) -> String {
+        let note = match (self, note.is_empty()) {
+            (_, true) => String::new(),
+            (Self::Python, false) => format!("  # {note}"),
+            (Self::Rust | Self::TypeScript, false) => format!(" // {note}"),
+        };
+        match self {
+            Self::Python => format!("def {name}():\n    return {value}{note}\n"),
+            Self::Rust => format!("pub fn {name}() -> u64 {{\n    return {value};{note}\n}}\n"),
+            Self::TypeScript => {
+                format!("export function {name}(): number {{\n  return {value};{note}\n}}\n")
+            }
+        }
+    }
+
+    /// A deliberately broken body for `name` (a malformed signature, a missing colon or an
+    /// unclosed block, or a mis-indented body or dangling operator), chosen by `roll`.
+    fn poison(self, name: &str, roll: u64) -> String {
+        match (self, roll % 3) {
+            (Self::Python, 0) => format!("def {name}(:\n    return 1\n"),
+            (Self::Python, 1) => format!("def {name}()\n    return 1\n"),
+            (Self::Python, _) => format!("def {name}():\nreturn 1\n"),
+            (Self::Rust, 0) => format!("pub fn {name}( -> u64 {{\n    return 1;\n}}\n"),
+            (Self::Rust, 1) => format!("pub fn {name}() -> u64 {{\n    return 1;\n"),
+            (Self::Rust, _) => format!("pub fn {name}() -> u64 {{\n    return 1 +;\n}}\n"),
+            (Self::TypeScript, 0) => {
+                format!("export function {name}(: number {{\n  return 1;\n}}\n")
+            }
+            (Self::TypeScript, 1) => format!("export function {name}(): number {{\n  return 1;\n"),
+            (Self::TypeScript, _) => {
+                format!("export function {name}(): number {{\n  return 1 +;\n}}\n")
+            }
+        }
+    }
+}
+
+impl FromStr for HammerLang {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => Ok(Self::Python),
+            "rust" | "rs" => Ok(Self::Rust),
+            "typescript" | "ts" => Ok(Self::TypeScript),
+            other => Err(format!(
+                "unknown --lang `{other}` (python | rust | typescript)"
+            )),
+        }
+    }
+}
+
 /// One hammer run's configuration (the parsed `sace-hammer` command line).
 #[derive(Clone)]
 pub struct HammerConfig {
@@ -185,14 +282,30 @@ pub struct HammerConfig {
     pub test_cmd: Option<Vec<String>>,
     /// Replay every n-th landed commit of an agent with its `Idempotency-Key` (`0` = never).
     pub replay_every: u64,
-    /// Repo directory the agents' Python files live in.
+    /// Repo directory the agents' scratch files live in.
     pub scratch_dir: String,
+    /// Language of the agents' scratch files (`.py`, `.rs` or `.ts`).
+    pub lang: HammerLang,
     /// Per-request timeout.
     pub request_timeout: Duration,
     /// Seed of the per-agent dice (poison / conflict rolls).
     pub seed: u64,
     /// Print the report as JSON instead of the human scorecard.
     pub json: bool,
+    /// Print the report as a Markdown scorecard instead of the human one.
+    pub markdown: bool,
+    /// `sace-server` process id: peak RSS from `/proc/<pid>/status` `VmHWM` and bytes written
+    /// from `/proc/<pid>/io` `write_bytes` (Linux).
+    pub server_pid: Option<u32>,
+    /// Server data directory: `SQLite` (`*.db`, `*.db-wal`, ...) growth stands in for bytes
+    /// written when `/proc/<pid>/io` is unavailable.
+    pub data_dir: Option<PathBuf>,
+    /// FAIL when the `commit` lane's p95 latency exceeds this many milliseconds.
+    pub max_commit_p95_ms: Option<f64>,
+    /// FAIL when the server's peak RSS exceeds this many MiB.
+    pub max_rss_mb: Option<f64>,
+    /// FAIL when the server's disk bytes written per landed commit exceed this many KiB.
+    pub max_disk_kb_per_commit: Option<f64>,
 }
 
 impl Default for HammerConfig {
@@ -214,9 +327,16 @@ impl Default for HammerConfig {
             test_cmd: None,
             replay_every: 4,
             scratch_dir: "hammer".to_string(),
+            lang: HammerLang::Python,
             request_timeout: Duration::from_mins(5),
             seed: 0x5ACE,
             json: false,
+            markdown: false,
+            server_pid: None,
+            data_dir: None,
+            max_commit_p95_ms: None,
+            max_rss_mb: None,
+            max_disk_kb_per_commit: None,
         }
     }
 }
@@ -232,6 +352,7 @@ impl fmt::Debug for HammerConfig {
             .field("max_iterations", &self.max_iterations)
             .field("branch", &self.branch)
             .field("mode", &self.mode)
+            .field("lang", &self.lang)
             .field("poison_pct", &self.poison_pct)
             .field("conflict_pct", &self.conflict_pct)
             .finish_non_exhaustive()
@@ -260,12 +381,24 @@ Zero-LLM synthetic load and chaos harness for a live sace-server (MCP Streamable
   --conflict-pct <0..100> share of commits also writing the shared symbol (default 10)
   --test-cmd <cmd>       run_tests command, e.g. 'cargo test -p sace-model'
   --replay-every <n>     replay every n-th landed commit's Idempotency-Key (default 4, 0 = off)
-  --scratch-dir <dir>    repo directory for the agents' Python files (default hammer)
+  --lang <lang>          python | rust | typescript agent files (default python)
+  --scratch-dir <dir>    repo directory for the agents' files (default hammer)
   --timeout-secs <s>     per-request timeout (default 300)
   --seed <n>             dice seed (default 23246)
   --json                 print the report as JSON
+  --markdown             print the report as a Markdown scorecard
 
-Exit status: 0 = PASS, 1 = FAIL (an invariant was violated or nothing landed), 2 = usage error."
+Soak measurements and regression thresholds:
+  --server-pid <pid>     server process: peak RSS (VmHWM) and bytes written (/proc, Linux);
+                         without it peak RSS is the max sampled /metrics sace_process_rss_bytes
+  --data-dir <dir>       server data dir: SQLite file growth when /proc/<pid>/io is unreadable
+  --max-commit-p95-ms <ms>       FAIL when the commit p95 latency exceeds <ms>
+  --max-rss-mb <mb>              FAIL when the server's peak RSS exceeds <mb> MiB
+  --max-disk-kb-per-commit <kb>  FAIL when disk bytes written per landed commit exceed <kb> KiB
+  (a threshold whose value could not be measured FAILs too)
+
+Exit status: 0 = PASS, 1 = FAIL (an invariant was violated, a landed write was lost on the
+read-back, a regression threshold was breached or nothing landed), 2 = usage error."
 }
 
 /// Parse `sace-hammer` arguments (program name excluded). `env_token` is `SACE_TOKEN`, used when
@@ -331,7 +464,16 @@ fn apply_flag(
             cfg.request_timeout = Duration::from_secs(parse_number(flag, &value()?)?);
         }
         "--seed" => cfg.seed = parse_number(flag, &value()?)?,
+        "--lang" => cfg.lang = value()?.parse()?,
         "--json" => cfg.json = true,
+        "--markdown" => cfg.markdown = true,
+        "--server-pid" => cfg.server_pid = Some(parse_number(flag, &value()?)?),
+        "--data-dir" => cfg.data_dir = Some(PathBuf::from(value()?)),
+        "--max-commit-p95-ms" => cfg.max_commit_p95_ms = Some(parse_limit(flag, &value()?)?),
+        "--max-rss-mb" => cfg.max_rss_mb = Some(parse_limit(flag, &value()?)?),
+        "--max-disk-kb-per-commit" => {
+            cfg.max_disk_kb_per_commit = Some(parse_limit(flag, &value()?)?);
+        }
         "-h" | "--help" => return Err(usage().to_string()),
         other => return Err(format!("unknown argument `{other}` (see --help)")),
     }
@@ -363,6 +505,9 @@ fn finish_config(mut cfg: HammerConfig, env_token: Option<String>) -> Result<Ham
     if cfg.duration.is_zero() && cfg.max_iterations.is_none() {
         return Err("--duration-secs must be > 0 unless --iterations is given".to_string());
     }
+    if cfg.json && cfg.markdown {
+        return Err("--json and --markdown are mutually exclusive".to_string());
+    }
     if cfg.request_timeout.is_zero() {
         return Err("--timeout-secs must be > 0".to_string());
     }
@@ -385,6 +530,16 @@ fn parse_pct(flag: &str, raw: &str) -> Result<u8, String> {
         return Err(format!("`{flag}` must be within 0..=100, got {pct}"));
     }
     Ok(pct)
+}
+
+/// Parse a regression threshold (a finite, non-negative number).
+fn parse_limit(flag: &str, raw: &str) -> Result<f64, String> {
+    match raw.trim().parse::<f64>() {
+        Ok(limit) if limit.is_finite() && limit >= 0.0 => Ok(limit),
+        _ => Err(format!(
+            "`{flag}` expects a non-negative number, got `{raw}`"
+        )),
+    }
 }
 
 /// Split a comma-separated list, dropping blanks.
@@ -415,6 +570,8 @@ struct Endpoint {
     authority: String,
     /// `/v1/repos/{repo}/mcp` (plus any base path of the URL).
     mcp_path: String,
+    /// `/metrics` (plus any base path of the URL).
+    metrics_path: String,
 }
 
 impl Endpoint {
@@ -445,12 +602,18 @@ impl Endpoint {
         } else {
             format!("{path}/v1/repos/{repo}/mcp")
         };
+        let base = mcp_path
+            .find("/v1/repos/")
+            .and_then(|at| mcp_path.get(..at))
+            .unwrap_or_default();
+        let metrics_path = format!("{base}/metrics");
         Ok(Self {
             tls,
             host,
             port,
             authority: authority.to_string(),
             mcp_path,
+            metrics_path,
         })
     }
 }
@@ -660,12 +823,18 @@ fn short(value: &Value) -> String {
 /// Latency lane of a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Lane {
-    /// Graph reads (`list_containers`, `read_symbols`, `grep_graph`, `read_container`).
+    /// Graph reads (`list_containers`, `search_symbols`, `read_symbol`, `read_symbols`,
+    /// `grep_graph`, `read_container`).
     FastAst,
-    /// Transaction and compile-gated calls (`begin_tx` .. `commit`).
+    /// Transaction and compile-gated calls other than `commit` (`begin_tx`, `stage_batch`,
+    /// `preview_tx`, `diff_tx`, `rebase_tx`, `abort`) plus idempotent `commit` replays.
     Compile,
+    /// First-attempt and post-rebase `commit` calls, isolated from the rest of the tx.
+    Commit,
     /// `run_tests`.
     Test,
+    /// The post-run read-back of every agent's landed writes.
+    Readback,
 }
 
 impl Lane {
@@ -673,7 +842,9 @@ impl Lane {
         match self {
             Self::FastAst => "fast_ast",
             Self::Compile => "compile",
+            Self::Commit => "commit",
             Self::Test => "test",
+            Self::Readback => "readback",
         }
     }
 }
@@ -779,6 +950,9 @@ struct Counters {
     agents_failed: AtomicU64,
     cycle_errors: AtomicU64,
     lines_committed: AtomicU64,
+    helpers_created: AtomicU64,
+    readback_checked: AtomicU64,
+    lost_writes: AtomicU64,
 }
 
 /// Shared measurement and invariant state of one run.
@@ -791,6 +965,14 @@ struct Recorder {
     live_txs: Mutex<BTreeMap<u64, usize>>,
     violations: Mutex<Vec<String>>,
     errors: Mutex<Vec<String>>,
+    /// Agent index -> what its landed commits must leave on the branch (read-back invariant).
+    expected: Mutex<BTreeMap<usize, ExpectedWrites>>,
+    /// Highest `sace_process_rss_bytes` sampled from `/metrics`.
+    metrics_rss_max: AtomicU64,
+    /// Why the post-run read-back could not run.
+    readback_error: Mutex<Option<String>>,
+    /// Server footprint measured around the run.
+    resources: Mutex<ResourceUsage>,
 }
 
 impl Recorder {
@@ -841,6 +1023,64 @@ impl Recorder {
         if live.get(&tx_id) == Some(&agent) {
             live.remove(&tx_id);
         }
+    }
+
+    /// Agent `idx` is about to commit `value` into its function `name` in `path`; until the
+    /// commit is answered the branch may hold either value.
+    fn expect_pending(&self, idx: usize, path: &str, name: &str, value: u64) {
+        lock(&self.expected)
+            .entry(idx)
+            .or_insert_with(|| ExpectedWrites::new(path, name))
+            .pending
+            .insert(value);
+    }
+
+    /// The commit of agent `idx`'s `value` was answered: it `landed` (with its mid-file
+    /// `helper`) or was refused.
+    fn expect_settled(&self, idx: usize, value: u64, landed: bool, helper: Option<&str>) {
+        if let Some(want) = lock(&self.expected).get_mut(&idx) {
+            want.pending.remove(&value);
+            if landed {
+                want.confirmed = Some(want.confirmed.map_or(value, |old| old.max(value)));
+                want.helpers.extend(helper.map(str::to_string));
+            }
+        }
+    }
+}
+
+/// What one agent's landed commits must leave on the branch, checked by the post-run read-back.
+#[derive(Debug, Clone, Default)]
+struct ExpectedWrites {
+    /// The agent's file.
+    path: String,
+    /// The agent's function.
+    name: String,
+    /// Highest value a commit acknowledged as landed wrote into the function.
+    confirmed: Option<u64>,
+    /// Values of commits whose answer was lost (they may or may not have landed).
+    pending: BTreeSet<u64>,
+    /// Mid-file helpers whose commit landed.
+    helpers: Vec<String>,
+}
+
+impl ExpectedWrites {
+    fn new(path: &str, name: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            name: name.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `read` (the value the function returns on the branch now) is a legal final
+    /// state: the last acknowledged write, or a newer write whose answer was lost.
+    fn accepts(&self, read: Option<u64>) -> bool {
+        let Some(confirmed) = self.confirmed else {
+            return true;
+        };
+        read.is_some_and(|read| {
+            read == confirmed || (read > confirmed && self.pending.contains(&read))
+        })
     }
 }
 
@@ -1168,7 +1408,13 @@ impl McpConn {
         let response = self
             .send(rec, &Method::POST, Some(&message), opts.idempotency_key)
             .await?;
-        let envelope = tool_envelope(&rpc_reply(&response)?)?;
+        let envelope = match tool_envelope(&rpc_reply(&response)?) {
+            Err(busy @ HammerError::Http { .. }) => {
+                Recorder::bump(&rec.c.rate_limited);
+                return Err(busy);
+            }
+            other => other?,
+        };
         let ok = envelope.get("ok").and_then(Value::as_bool).unwrap_or(false);
         if !ok {
             let error = envelope
@@ -1278,9 +1524,27 @@ fn sse_messages(text: &str) -> Vec<Value> {
     messages
 }
 
-/// The SACE tool envelope carried as `result.content[0].text` of a `tools/call` reply.
+/// The SACE tool envelope carried as `result.content[0].text` of a `tools/call` reply. A
+/// JSON-RPC error that carries `data.http_status` 429 / 503 (a full compile or test lane) maps
+/// to [`HammerError::Http`] with its `data.retry_after_secs`, so it is retried like the HTTP
+/// answer it stands for.
 fn tool_envelope(reply: &Value) -> Result<Value, HammerError> {
     if let Some(error) = reply.get("error") {
+        let busy = error
+            .pointer("/data/http_status")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| matches!(status, 429 | 503));
+        if let Some(status) = busy {
+            return Err(HammerError::Http {
+                status,
+                retry_after: error
+                    .pointer("/data/retry_after_secs")
+                    .and_then(Value::as_u64)
+                    .map(Duration::from_secs),
+                body: short(error),
+            });
+        }
         return Err(HammerError::Protocol(format!(
             "JSON-RPC error: {}",
             short(error)
@@ -1312,13 +1576,13 @@ struct RunCtx {
     connect_gate: Semaphore,
 }
 
-/// One virtual agent: its own Python file and function, its session and its dice.
+/// One virtual agent: its own scratch file and function, its session and its dice.
 struct Agent {
     ctx: Arc<RunCtx>,
     idx: usize,
     /// `hammer_aNNNN`.
     name: String,
-    /// `<scratch-dir>/agent_NNNN.py`.
+    /// `<scratch-dir>/agent_NNNN.<ext>`.
     path: String,
     /// Symbol id of `name` once it exists on the branch.
     symbol_id: Option<String>,
@@ -1326,6 +1590,8 @@ struct Agent {
     rng: SplitMix,
     iteration: u64,
     landed: u64,
+    /// Mid-file helpers this agent created that landed.
+    helpers: u64,
 }
 
 impl Agent {
@@ -1339,7 +1605,11 @@ impl Agent {
         let salt = u64::try_from(idx).unwrap_or(u64::MAX).wrapping_add(1);
         let rng = SplitMix(ctx.cfg.seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let name = agent_symbol_name(idx);
-        let path = format!("{}/agent_{idx:04}.py", ctx.cfg.scratch_dir);
+        let path = format!(
+            "{}/agent_{idx:04}.{}",
+            ctx.cfg.scratch_dir,
+            ctx.cfg.lang.extension()
+        );
         Self {
             ctx,
             idx,
@@ -1350,6 +1620,7 @@ impl Agent {
             rng,
             iteration: 0,
             landed: 0,
+            helpers: 0,
         }
     }
 
@@ -1434,7 +1705,8 @@ impl Agent {
         self.commit_cycle(false).await
     }
 
-    /// Fast AST lane: `list_containers`, `read_symbols` and `grep_graph` on the branch.
+    /// Fast AST lane: `list_containers`, `search_symbols`, `read_symbol`, `read_symbols` and
+    /// `grep_graph` on the branch.
     async fn fast_ops(&mut self) -> Result<(), HammerError> {
         let ctx = Arc::clone(&self.ctx);
         let (rec, branch) = (&ctx.rec, ctx.cfg.branch.as_str());
@@ -1443,7 +1715,23 @@ impl Agent {
         self.conn
             .call(rec, Lane::FastAst, "list_containers", &list, plain)
             .await?;
-        let mut ops = 2;
+        let query = if self.symbol_id.is_some() {
+            self.name.as_str()
+        } else {
+            SHARED_SYMBOL
+        };
+        let search = json!({ "query": query, "ref": branch, "path_prefix": ctx.cfg.scratch_dir, "limit": 10 });
+        self.conn
+            .call(rec, Lane::FastAst, "search_symbols", &search, plain)
+            .await?;
+        let mut ops = 3;
+        if let Some(id) = self.symbol_id.as_ref().or(ctx.shared.as_ref()) {
+            let read = json!({ "symbol_id": id, "ref": branch });
+            self.conn
+                .call(rec, Lane::FastAst, "read_symbol", &read, plain)
+                .await?;
+            ops += 1;
+        }
         let ids: Vec<&String> = self.symbol_id.iter().chain(ctx.shared.iter()).collect();
         if !ids.is_empty() {
             let read = json!({ "symbol_ids": ids, "ref": branch });
@@ -1553,7 +1841,7 @@ impl Agent {
         };
         match self
             .conn
-            .call(&ctx.rec, Lane::Compile, "commit", args, opts)
+            .call(&ctx.rec, Lane::Commit, "commit", args, opts)
             .await
         {
             Ok(out) => Ok((out.ok, out.envelope)),
@@ -1576,19 +1864,38 @@ impl Agent {
     async fn commit_in_tx(&mut self, tx: u64, conflict: bool) -> Result<bool, HammerError> {
         let ctx = Arc::clone(&self.ctx);
         let rec = &ctx.rec;
+        let lang = ctx.cfg.lang;
         let value = self.iteration.wrapping_add(1);
-        let body = agent_body(&self.name, value);
+        let body = lang.function(&self.name, value, "");
         let mut lines = line_count(&body);
         let creating = self.symbol_id.is_none();
+        let mut helper = None;
         let mut ops = Vec::new();
         if let Some(id) = &self.symbol_id {
             ops.push(json!({ "op": "write_symbol", "symbol_id": id, "body": body }));
+            if self.iteration % HELPER_EVERY == 1 && self.helpers < MAX_HELPERS_PER_AGENT {
+                let name = helper_name(&self.name, &ctx.run_id, self.iteration);
+                let helper_body = lang.function(&name, value, "");
+                lines += line_count(&helper_body);
+                // Placed right after the agent's function, so above its `_tail`: mid-file.
+                ops.push(json!({ "op": "create_symbol", "path": self.path, "after_symbol_id": id, "body": helper_body }));
+                helper = Some(name);
+            }
         } else {
-            ops.push(json!({ "op": "create_container", "path": self.path, "language": "python" }));
+            let tail = lang.function(&format!("{}_tail", self.name), 0, "");
+            lines += line_count(&tail);
+            ops.push(
+                json!({ "op": "create_container", "path": self.path, "language": lang.as_str() }),
+            );
             ops.push(json!({ "op": "create_symbol", "path": self.path, "body": body }));
+            ops.push(json!({ "op": "create_symbol", "path": self.path, "body": tail }));
         }
         if conflict && let Some(shared) = &ctx.shared {
-            let shared_body = shared_symbol_body(self.idx, value);
+            let shared_body = lang.function(
+                SHARED_SYMBOL,
+                value,
+                &format!("last writer: agent {}", self.idx),
+            );
             lines += line_count(&shared_body);
             ops.push(json!({ "op": "write_symbol", "symbol_id": shared, "body": shared_body }));
         }
@@ -1634,13 +1941,16 @@ impl Agent {
         let key = self.idempotency_key("c");
         let stream = self.iteration.is_multiple_of(2);
         Recorder::bump(&rec.c.commits_attempted);
+        rec.expect_pending(self.idx, &self.path, &self.name, value);
         let (ok, envelope) = self.commit(&args, &key, stream).await?;
         if ok {
+            self.settle(value, true, helper.as_deref());
             self.on_landed(lines, creating, &args, &key, &envelope)
                 .await?;
             return Ok(true);
         }
         if !is_conflict(&envelope) {
+            self.settle(value, false, None);
             Recorder::bump(&rec.c.commits_rejected);
             rec.error(format!(
                 "agent {}: valid commit refused: {}",
@@ -1655,6 +1965,7 @@ impl Agent {
             .call(rec, Lane::Compile, "rebase_tx", &tx_args, plain)
             .await?;
         if !rebased.ok {
+            self.settle(value, false, None);
             Recorder::bump(&rec.c.commits_rejected);
             return Ok(false);
         }
@@ -1662,12 +1973,25 @@ impl Agent {
         let (ok, envelope) = self.commit(&args, &retry_key, false).await?;
         if ok {
             Recorder::bump(&rec.c.conflicts_recovered);
+            self.settle(value, true, helper.as_deref());
             self.on_landed(lines, creating, &args, &retry_key, &envelope)
                 .await?;
             return Ok(true);
         }
+        self.settle(value, false, None);
         Recorder::bump(&rec.c.commits_rejected);
         Ok(false)
+    }
+
+    /// Settle this agent's pending write of `value` for the read-back invariant: it `landed`
+    /// (with its optional mid-file `helper`) or was refused.
+    fn settle(&mut self, value: u64, landed: bool, helper: Option<&str>) {
+        let rec = &self.ctx.rec;
+        if landed && helper.is_some() {
+            self.helpers += 1;
+            Recorder::bump(&rec.c.helpers_created);
+        }
+        rec.expect_settled(self.idx, value, landed, helper);
     }
 
     /// Bookkeeping of a landed valid commit, plus the periodic idempotent replay.
@@ -1758,7 +2082,7 @@ impl Agent {
         let ctx = Arc::clone(&self.ctx);
         let rec = &ctx.rec;
         let plain = CallOpts::default();
-        let body = poison_body(name, self.rng.next_u64());
+        let body = ctx.cfg.lang.poison(name, self.rng.next_u64());
         let stage = json!({ "tx_id": tx, "ops": [{ "op": "write_symbol", "symbol_id": target, "body": body }] });
         match self
             .conn
@@ -1849,6 +2173,42 @@ async fn run_agent(ctx: Arc<RunCtx>, idx: usize) {
     agent.conn.close(&ctx.rec).await;
 }
 
+/// `name -> symbol_id` of every member of container `path` on `branch` (`None` when the
+/// container is missing or unreadable).
+async fn container_outline(
+    conn: &mut McpConn,
+    rec: &Recorder,
+    lane: Lane,
+    branch: &str,
+    path: &str,
+) -> Result<Option<BTreeMap<String, String>>, HammerError> {
+    let args = json!({ "path": path, "ref": branch });
+    let out = match conn
+        .call(rec, lane, "read_container", &args, CallOpts::default())
+        .await
+    {
+        Ok(out) if out.ok => out,
+        Ok(_) | Err(HammerError::Http { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let members = out
+        .result()
+        .get("outline")
+        .and_then(Value::as_array)
+        .map(|outline| {
+            outline
+                .iter()
+                .filter_map(|member| {
+                    let name = member.get("name").and_then(Value::as_str)?;
+                    let id = member.get("symbol_id").and_then(Value::as_str)?;
+                    Some((name.to_string(), id.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(members))
+}
+
 /// The live symbol id of `name` in container `path` on `branch` (`None` when either is missing).
 async fn resolve_symbol(
     conn: &mut McpConn,
@@ -1857,33 +2217,8 @@ async fn resolve_symbol(
     path: &str,
     name: &str,
 ) -> Result<Option<String>, HammerError> {
-    let args = json!({ "path": path, "ref": branch });
-    let out = match conn
-        .call(
-            rec,
-            Lane::FastAst,
-            "read_container",
-            &args,
-            CallOpts::default(),
-        )
-        .await
-    {
-        Ok(out) if out.ok => out,
-        Ok(_) | Err(HammerError::Http { .. }) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(out
-        .result()
-        .get("outline")
-        .and_then(Value::as_array)
-        .and_then(|outline| {
-            outline
-                .iter()
-                .find(|member| member.get("name").and_then(Value::as_str) == Some(name))
-        })
-        .and_then(|member| member.get("symbol_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string))
+    let outline = container_outline(conn, rec, Lane::FastAst, branch, path).await?;
+    Ok(outline.and_then(|mut members| members.remove(name)))
 }
 
 /// Prepare the run: optionally fork the scratch branch, then find (or seed) the shared symbol.
@@ -1913,7 +2248,7 @@ async fn setup_with(
     if cfg.create_branch {
         create_branch(conn, cfg, rec).await?;
     }
-    let shared_path = format!("{}/shared.py", cfg.scratch_dir);
+    let shared_path = format!("{}/shared.{}", cfg.scratch_dir, cfg.lang.extension());
     if let Some(id) = resolve_symbol(conn, rec, &cfg.branch, &shared_path, SHARED_SYMBOL).await? {
         return Ok(Some(id));
     }
@@ -1937,9 +2272,10 @@ async fn setup_with(
         .ok_or_else(|| {
             HammerError::Protocol(format!("setup begin_tx failed: {}", short(&begun.envelope)))
         })?;
+    let seed = cfg.lang.function(SHARED_SYMBOL, 0, "last writer: agent 0");
     let ops = json!([
-        { "op": "create_container", "path": shared_path, "language": "python" },
-        { "op": "create_symbol", "path": shared_path, "body": shared_symbol_body(0, 0) },
+        { "op": "create_container", "path": shared_path, "language": cfg.lang.as_str() },
+        { "op": "create_symbol", "path": shared_path, "body": seed },
     ]);
     let staged = conn
         .call(
@@ -1953,7 +2289,7 @@ async fn setup_with(
     let committed = if staged.ok {
         let commit =
             json!({ "tx_id": tx, "message": "sace-hammer: seed the shared conflict symbol" });
-        conn.call(rec, Lane::Compile, "commit", &commit, plain)
+        conn.call(rec, Lane::Commit, "commit", &commit, plain)
             .await?
     } else {
         staged
@@ -2008,24 +2344,10 @@ fn agent_symbol_name(idx: usize) -> String {
     format!("{AGENT_PREFIX}{idx:04}")
 }
 
-/// A valid body of agent function `name`.
-fn agent_body(name: &str, value: u64) -> String {
-    format!("def {name}():\n    return {value}\n")
-}
-
-/// A valid body of the shared conflict symbol, as last written by agent `idx`.
-fn shared_symbol_body(idx: usize, value: u64) -> String {
-    format!("def {SHARED_SYMBOL}():\n    return {value}  # last writer: agent {idx}\n")
-}
-
-/// A deliberately broken Python body for `name` (unbalanced paren, missing colon or a
-/// mis-indented body), chosen by `roll`.
-fn poison_body(name: &str, roll: u64) -> String {
-    match roll % 3 {
-        0 => format!("def {name}(:\n    return 1\n"),
-        1 => format!("def {name}()\n    return 1\n"),
-        _ => format!("def {name}():\nreturn 1\n"),
-    }
+/// `<agent>_r<run>_i<iteration>`: a mid-file helper name unique across runs and iterations.
+fn helper_name(agent: &str, run_id: &str, iteration: u64) -> String {
+    let run: String = run_id.chars().take(8).collect();
+    format!("{agent}_r{run}_i{iteration}")
 }
 
 fn line_count(body: &str) -> u64 {
@@ -2071,8 +2393,394 @@ fn new_run_id(seed: u64) -> String {
     format!("{mixed:x}")
 }
 
+/// Server footprint measured around one run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceUsage {
+    /// Peak resident set size of the server in bytes.
+    pub peak_rss_bytes: Option<u64>,
+    /// `vmhwm` (`/proc/<pid>/status`, the server's lifetime peak) or `metrics` (the highest
+    /// `sace_process_rss_bytes` sampled during the run: server plus adapter processes).
+    pub peak_rss_source: Option<String>,
+    /// Highest `sace_process_rss_bytes` sampled on `/metrics` during the run.
+    pub metrics_rss_max_bytes: Option<u64>,
+    /// Bytes the server wrote to disk between setup and the end of the run.
+    pub disk_bytes_written: Option<u64>,
+    /// `proc_io` (`/proc/<pid>/io` `write_bytes`) or `data_dir` (`SQLite` file growth).
+    pub disk_source: Option<String>,
+}
+
+/// Disk counters read before the agents start, subtracted at the end of the run.
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskBaseline {
+    proc_write_bytes: Option<u64>,
+    data_dir_bytes: Option<u64>,
+}
+
+impl DiskBaseline {
+    fn read(cfg: &HammerConfig) -> Self {
+        Self {
+            proc_write_bytes: cfg.server_pid.and_then(proc_write_bytes),
+            data_dir_bytes: cfg.data_dir.as_deref().map(sqlite_bytes),
+        }
+    }
+}
+
+/// Peak RSS and disk bytes written of the run that started at `before`. `VmHWM` wins over the
+/// sampled `/metrics` maximum; `/proc/<pid>/io` wins over `SQLite` file growth.
+fn measure_resources(
+    cfg: &HammerConfig,
+    before: DiskBaseline,
+    metrics_rss_max: u64,
+) -> ResourceUsage {
+    let metrics = (metrics_rss_max > 0).then_some(metrics_rss_max);
+    let (peak_rss_bytes, peak_rss_source) =
+        match (cfg.server_pid.and_then(proc_vmhwm_bytes), metrics) {
+            (Some(bytes), _) => (Some(bytes), Some("vmhwm")),
+            (None, Some(bytes)) => (Some(bytes), Some("metrics")),
+            (None, None) => (None, None),
+        };
+    let io_after = cfg.server_pid.and_then(proc_write_bytes);
+    let dir_after = cfg.data_dir.as_deref().map(sqlite_bytes);
+    let (disk_bytes_written, disk_source) = match (before.proc_write_bytes, io_after) {
+        (Some(start), Some(end)) => (Some(end.saturating_sub(start)), Some("proc_io")),
+        _ => match (before.data_dir_bytes, dir_after) {
+            (Some(start), Some(end)) => (Some(end.saturating_sub(start)), Some("data_dir")),
+            _ => (None, None),
+        },
+    };
+    ResourceUsage {
+        peak_rss_bytes,
+        peak_rss_source: peak_rss_source.map(str::to_string),
+        metrics_rss_max_bytes: metrics,
+        disk_bytes_written,
+        disk_source: disk_source.map(str::to_string),
+    }
+}
+
+/// `VmHWM` (peak resident set size) of process `pid` in bytes (Linux `/proc` only).
+fn proc_vmhwm_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    proc_field(&status, "VmHWM:").map(|kib| kib.saturating_mul(1024))
+}
+
+/// `write_bytes` of process `pid` (Linux `/proc` only; needs the server's user or root).
+fn proc_write_bytes(pid: u32) -> Option<u64> {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    proc_field(&io, "write_bytes:")
+}
+
+/// The leading integer after `key` at the start of a line of a `/proc` key-value file.
+fn proc_field(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+}
+
+/// Bytes of every `SQLite` file (`*.db`, `*.db-wal`, `*.db-shm`, `*.db-journal`) under `dir`,
+/// recursively (symlinks are not followed; unreadable entries count as 0).
+fn sqlite_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        if meta.is_dir() {
+            total = total.saturating_add(sqlite_bytes(&path));
+        } else if meta.is_file() && is_sqlite_file(&path) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Whether `path` names an `SQLite` database or one of its WAL / shared-memory / journal files.
+fn is_sqlite_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [".db", ".db-wal", ".db-shm", ".db-journal"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        })
+}
+
+/// Sample `sace_process_rss_bytes` from `GET /metrics` every [`METRICS_SAMPLE_EVERY`] until
+/// aborted, keeping the maximum in `rec.metrics_rss_max`.
+async fn sample_metrics(transport: Arc<Transport>, token: String, rec: Arc<Recorder>) {
+    let mut sender = None;
+    loop {
+        if let Some(rss) = scrape_rss(&transport, &token, &mut sender).await {
+            rec.metrics_rss_max.fetch_max(rss, Ordering::Relaxed);
+        }
+        tokio::time::sleep(METRICS_SAMPLE_EVERY).await;
+    }
+}
+
+/// One `GET /metrics` on a kept-alive connection: its `sace_process_rss_bytes` sample. Any
+/// failure only skips this sample.
+async fn scrape_rss(
+    transport: &Transport,
+    token: &str,
+    sender: &mut Option<SendRequest<Full<Bytes>>>,
+) -> Option<u64> {
+    let mut conn = match sender.take() {
+        Some(conn) => conn,
+        None => transport.connect().await.ok()?,
+    };
+    conn.ready().await.ok()?;
+    let endpoint = &transport.endpoint;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(endpoint.metrics_path.as_str())
+        .header(HOST, endpoint.authority.as_str())
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let response = tokio::time::timeout(transport.timeout, send_and_read(&mut conn, request))
+        .await
+        .ok()?
+        .ok()?;
+    *sender = Some(conn);
+    if !response.status.is_success() {
+        return None;
+    }
+    metrics_rss(&String::from_utf8_lossy(&response.body))
+}
+
+/// The `sace_process_rss_bytes` sample of a Prometheus text exposition.
+fn metrics_rss(text: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("sace_process_rss_bytes "))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// The integer a hammer function body returns (`return N`), if any.
+fn returned_value(body: &str) -> Option<u64> {
+    let (_, after) = body.split_once("return ")?;
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// The post-run read-back invariant: every agent's function must still return the value of
+/// its last acknowledged commit (or of a newer commit whose answer was lost), and every
+/// mid-file helper that landed must still exist. Each miss counts as a lost write.
+async fn verify_readback(
+    cfg: &HammerConfig,
+    transport: &Arc<Transport>,
+    rec: &Recorder,
+) -> Result<(), HammerError> {
+    let expected: Vec<ExpectedWrites> = lock(&rec.expected)
+        .values()
+        .filter(|want| want.confirmed.is_some())
+        .cloned()
+        .collect();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let token = cfg
+        .tokens
+        .first()
+        .cloned()
+        .ok_or_else(|| HammerError::Protocol("no bearer token".to_string()))?;
+    let mut conn = McpConn::new(Arc::clone(transport), token);
+    conn.ensure_session(rec).await?;
+    let outcome = readback_with(&mut conn, cfg, rec, &expected).await;
+    conn.close(rec).await;
+    outcome
+}
+
+async fn readback_with(
+    conn: &mut McpConn,
+    cfg: &HammerConfig,
+    rec: &Recorder,
+    expected: &[ExpectedWrites],
+) -> Result<(), HammerError> {
+    let mut found = Vec::with_capacity(expected.len());
+    for want in expected {
+        Recorder::bump(&rec.c.readback_checked);
+        let members = container_outline(conn, rec, Lane::Readback, &cfg.branch, &want.path)
+            .await?
+            .unwrap_or_default();
+        let missing: Vec<&str> = want
+            .helpers
+            .iter()
+            .map(String::as_str)
+            .filter(|helper| !members.contains_key(*helper))
+            .collect();
+        if !missing.is_empty() {
+            rec.violation(
+                &rec.c.lost_writes,
+                format!(
+                    "read-back: landed mid-file helper(s) {} missing from {}",
+                    missing.join(", "),
+                    want.path
+                ),
+            );
+        }
+        match members.get(&want.name) {
+            Some(id) => found.push((id.clone(), want)),
+            None => rec.violation(
+                &rec.c.lost_writes,
+                format!(
+                    "read-back: landed function `{}` is missing from {}",
+                    want.name, want.path
+                ),
+            ),
+        }
+    }
+    for chunk in found.chunks(READBACK_CHUNK) {
+        let ids: Vec<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+        let args = json!({ "symbol_ids": ids, "ref": cfg.branch });
+        let out = conn
+            .call(
+                rec,
+                Lane::Readback,
+                "read_symbols",
+                &args,
+                CallOpts::default(),
+            )
+            .await?;
+        if !out.ok {
+            return Err(HammerError::Protocol(format!(
+                "read-back read_symbols failed: {}",
+                short(&out.envelope)
+            )));
+        }
+        let bodies = symbol_bodies(out.result());
+        for (id, want) in chunk {
+            let read = bodies.get(id).and_then(|body| returned_value(body));
+            if !want.accepts(read) {
+                rec.violation(
+                    &rec.c.lost_writes,
+                    format!(
+                        "read-back: `{}` returns {} but its last landed commit wrote {}",
+                        want.name,
+                        read.map_or_else(|| "nothing".to_string(), |value| value.to_string()),
+                        want.confirmed.unwrap_or_default()
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `symbol_id -> body` of a `read_symbols` result.
+fn symbol_bodies(result: &Value) -> BTreeMap<String, String> {
+    result
+        .get("symbols")
+        .and_then(Value::as_array)
+        .map(|symbols| {
+            symbols
+                .iter()
+                .filter_map(|entry| {
+                    let symbol = entry.get("symbol")?;
+                    let id = symbol.get("symbol_id").and_then(Value::as_str)?;
+                    let body = symbol.get("body").and_then(Value::as_str)?;
+                    Some((id.to_string(), body.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One configured regression threshold and how the run measured against it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThresholdCheck {
+    /// The flag that set it (`--max-commit-p95-ms`, `--max-rss-mb`, `--max-disk-kb-per-commit`).
+    pub flag: &'static str,
+    /// The configured ceiling, in the flag's unit.
+    pub limit: f64,
+    /// The measured value in the flag's unit (`None` = not measured, which fails).
+    pub observed: Option<f64>,
+}
+
+impl ThresholdCheck {
+    /// Measured and within the limit.
+    pub fn passed(&self) -> bool {
+        self.observed.is_some_and(|observed| observed <= self.limit)
+    }
+
+    /// `ok`, `BREACH` or `FAIL (not measured)`.
+    pub fn result(&self) -> &'static str {
+        match (self.observed, self.passed()) {
+            (None, _) => "FAIL (not measured)",
+            (Some(_), true) => "ok",
+            (Some(_), false) => "BREACH",
+        }
+    }
+}
+
+/// The regression thresholds of `cfg`, measured against a finished run.
+fn threshold_checks(
+    cfg: &HammerConfig,
+    commit: Option<&LaneStats>,
+    resources: &ResourceUsage,
+    commits_landed: u64,
+) -> Vec<ThresholdCheck> {
+    let measured = [
+        (
+            "--max-commit-p95-ms",
+            cfg.max_commit_p95_ms,
+            commit
+                .filter(|stats| stats.count > 0)
+                .map(|stats| stats.p95_ms),
+        ),
+        (
+            "--max-rss-mb",
+            cfg.max_rss_mb,
+            resources
+                .peak_rss_bytes
+                .map(|bytes| bytes_to_unit(bytes, MIB)),
+        ),
+        (
+            "--max-disk-kb-per-commit",
+            cfg.max_disk_kb_per_commit,
+            disk_per_commit(resources, commits_landed).map(|bytes| bytes / 1024.0),
+        ),
+    ];
+    measured
+        .into_iter()
+        .filter_map(|(flag, limit, observed)| {
+            limit.map(|limit| ThresholdCheck {
+                flag,
+                limit,
+                observed,
+            })
+        })
+        .collect()
+}
+
+/// Bytes per MiB.
+const MIB: u64 = 1024 * 1024;
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "report sizes are approximate by design"
+)]
+fn bytes_to_unit(bytes: u64, unit: u64) -> f64 {
+    bytes as f64 / unit.max(1) as f64
+}
+
+/// Disk bytes written per landed commit (`None` when unmeasured or nothing landed).
+fn disk_per_commit(resources: &ResourceUsage, commits_landed: u64) -> Option<f64> {
+    let written = resources.disk_bytes_written?;
+    (commits_landed > 0).then(|| bytes_to_unit(written, commits_landed))
+}
+
+/// `value` with `decimals` fraction digits, or `n/a`.
+fn fmt_opt(value: Option<f64>, decimals: usize) -> String {
+    value.map_or_else(|| "n/a".to_string(), |value| format!("{value:.decimals$}"))
+}
+
 /// Run one hammer: set up the scratch branch and shared symbol, drive `agents` concurrent
-/// virtual agents until the deadline / iteration budget, then report. Never panics: a setup
+/// virtual agents until the deadline / iteration budget (sampling the server's RSS on
+/// `/metrics` meanwhile), read every landed write back, then report. Never panics: a setup
 /// failure is reported in [`HammerReport::setup_error`] (and fails the verdict).
 #[expect(
     clippy::disallowed_methods,
@@ -2095,6 +2803,14 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
             return HammerReport::from_run(&config, &run_id, &rec, started.elapsed(), error);
         }
     };
+    let baseline = DiskBaseline::read(&config);
+    let sampler = config.tokens.first().map(|token| {
+        tokio::spawn(sample_metrics(
+            Arc::clone(&transport),
+            token.clone(),
+            Arc::clone(&rec),
+        ))
+    });
     let deadline = if config.duration.is_zero() {
         None
     } else {
@@ -2105,7 +2821,7 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
     let ctx = Arc::new(RunCtx {
         cfg: Arc::clone(&cfg),
         rec: Arc::clone(&rec),
-        transport,
+        transport: Arc::clone(&transport),
         shared,
         run_id: run_id.clone(),
         deadline,
@@ -2143,7 +2859,33 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
             None => break,
         }
     }
+    if let Some(sampler) = sampler {
+        sampler.abort();
+    }
+    finish_run(&cfg, &transport, &rec, baseline).await;
     HammerReport::from_run(&cfg, &run_id, &rec, started.elapsed(), None)
+}
+
+/// After the agents stopped: one last RSS sample, the server footprint against `baseline`
+/// and (for committing modes) the read-back of every landed write.
+async fn finish_run(
+    cfg: &HammerConfig,
+    transport: &Arc<Transport>,
+    rec: &Recorder,
+    baseline: DiskBaseline,
+) {
+    if let Some(token) = cfg.tokens.first()
+        && let Some(rss) = scrape_rss(transport, token, &mut None).await
+    {
+        rec.metrics_rss_max.fetch_max(rss, Ordering::Relaxed);
+    }
+    let peak = rec.metrics_rss_max.load(Ordering::Relaxed);
+    *lock(&rec.resources) = measure_resources(cfg, baseline, peak);
+    if cfg.mode.commits()
+        && let Err(e) = verify_readback(cfg, transport, rec).await
+    {
+        *lock(&rec.readback_error) = Some(format!("read-back failed: {e}"));
+    }
 }
 
 /// Outcome of one hammer run: invariant checkers, throughput, latency and HTTP statistics.
@@ -2151,6 +2893,7 @@ pub async fn run_hammer(config: HammerConfig) -> HammerReport {
 pub struct HammerReport {
     pub run_id: String,
     pub mode: HammerMode,
+    pub lang: HammerLang,
     pub agents: usize,
     pub branch: String,
     pub elapsed: Duration,
@@ -2166,6 +2909,9 @@ pub struct HammerReport {
     pub idempotency_violations: u64,
     /// `Broken pipe` / `adapter write error` answers.
     pub broken_pipe_errors: u64,
+    /// Landed writes (a function's last value or a mid-file helper) missing on the post-run
+    /// read-back.
+    pub lost_writes: u64,
     // Restart tracking.
     pub sessions_initialized: u64,
     pub sessions_survived_restart: u64,
@@ -2190,7 +2936,17 @@ pub struct HammerReport {
     pub agents_failed: u64,
     pub cycle_errors: u64,
     pub lines_committed: u64,
-    /// Latency per lane (`fast_ast`, `compile`, `test`).
+    /// Mid-file `create_symbol` helpers that landed.
+    pub helpers_created: u64,
+    /// Agents whose landed writes the post-run read-back checked.
+    pub readback_checked: u64,
+    /// Why the post-run read-back could not run (fails the verdict).
+    pub readback_error: Option<String>,
+    /// Server peak RSS and disk bytes written.
+    pub resources: ResourceUsage,
+    /// Configured regression thresholds and how the run measured against them.
+    pub thresholds: Vec<ThresholdCheck>,
+    /// Latency per lane (`fast_ast`, `compile`, `commit`, `test`, `readback`).
     pub lanes: BTreeMap<String, LaneStats>,
     /// Answers per HTTP status (plus `transport_error` / `timeout`).
     pub http_status: BTreeMap<String, u64>,
@@ -2210,13 +2966,22 @@ impl HammerReport {
     ) -> Self {
         let c = &rec.c;
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let lanes = lock(&rec.lanes)
+        let lanes: BTreeMap<String, LaneStats> = lock(&rec.lanes)
             .iter()
             .map(|(lane, samples)| (lane.name().to_string(), samples.stats()))
             .collect();
+        let resources = lock(&rec.resources).clone();
+        let commits_landed = get(&c.commits_landed);
+        let thresholds = threshold_checks(
+            cfg,
+            lanes.get(Lane::Commit.name()),
+            &resources,
+            commits_landed,
+        );
         Self {
             run_id: run_id.to_string(),
             mode: cfg.mode,
+            lang: cfg.lang,
             agents: cfg.agents,
             branch: cfg.branch.clone(),
             elapsed,
@@ -2225,6 +2990,7 @@ impl HammerReport {
             poison_commit_accepted: get(&c.poison_commit_accepted),
             idempotency_violations: get(&c.idempotency_violations),
             broken_pipe_errors: get(&c.broken_pipe_errors),
+            lost_writes: get(&c.lost_writes),
             sessions_initialized: get(&c.sessions_initialized),
             sessions_survived_restart: get(&c.sessions_survived_restart),
             sessions_lost_on_restart: get(&c.sessions_lost_on_restart),
@@ -2232,7 +2998,7 @@ impl HammerReport {
             requests: get(&c.requests),
             fast_ops: get(&c.fast_ops),
             commits_attempted: get(&c.commits_attempted),
-            commits_landed: get(&c.commits_landed),
+            commits_landed,
             commits_rejected: get(&c.commits_rejected),
             conflicts: get(&c.conflicts),
             conflicts_recovered: get(&c.conflicts_recovered),
@@ -2247,6 +3013,11 @@ impl HammerReport {
             agents_failed: get(&c.agents_failed),
             cycle_errors: get(&c.cycle_errors),
             lines_committed: get(&c.lines_committed),
+            helpers_created: get(&c.helpers_created),
+            readback_checked: get(&c.readback_checked),
+            readback_error: lock(&rec.readback_error).clone(),
+            resources,
+            thresholds,
             lanes,
             http_status: lock(&rec.http_status).clone(),
             violations: lock(&rec.violations).clone(),
@@ -2254,16 +3025,32 @@ impl HammerReport {
         }
     }
 
-    /// Sum of every invariant counter (must be 0).
-    pub fn invariant_violations(&self) -> u64 {
-        self.tx_aliasing_violations
-            .saturating_add(self.poison_commit_accepted)
-            .saturating_add(self.idempotency_violations)
-            .saturating_add(self.broken_pipe_errors)
+    /// Every invariant counter (each must stay 0).
+    fn invariant_rows(&self) -> [(&'static str, u64); 5] {
+        [
+            ("tx_aliasing_violations", self.tx_aliasing_violations),
+            ("poison_commit_accepted", self.poison_commit_accepted),
+            ("idempotency_violations", self.idempotency_violations),
+            ("broken_pipe_errors", self.broken_pipe_errors),
+            ("lost_writes", self.lost_writes),
+        ]
     }
 
-    /// `PASS`: setup succeeded, every agent started, no invariant was violated and the mode's
-    /// workload actually ran (commits landed, reads or tests ran, poison was attempted).
+    /// Sum of every invariant counter (must be 0).
+    pub fn invariant_violations(&self) -> u64 {
+        self.invariant_rows()
+            .iter()
+            .fold(0, |sum, (_, count)| sum.saturating_add(*count))
+    }
+
+    /// Every configured regression threshold was measured and held.
+    pub fn thresholds_passed(&self) -> bool {
+        self.thresholds.iter().all(ThresholdCheck::passed)
+    }
+
+    /// `PASS`: setup succeeded, every agent started, no invariant was violated, the read-back
+    /// ran, every regression threshold held and the mode's workload actually ran (commits
+    /// landed, reads or tests ran, poison was attempted).
     pub fn passed(&self) -> bool {
         let workload_ran = match self.mode {
             HammerMode::Mixed | HammerMode::CommitStorm | HammerMode::RestartCheck => {
@@ -2274,13 +3061,25 @@ impl HammerReport {
             HammerMode::PoisonCommits => self.poison_attempts > 0,
         };
         self.setup_error.is_none()
+            && self.readback_error.is_none()
             && self.agents_failed == 0
             && self.invariant_violations() == 0
+            && self.thresholds_passed()
             && workload_ran
     }
 
     pub fn verdict(&self) -> &'static str {
         if self.passed() { "PASS" } else { "FAIL" }
+    }
+
+    /// Latency of the isolated `commit` lane (first attempts and post-rebase retries).
+    pub fn commit_latency(&self) -> Option<&LaneStats> {
+        self.lanes.get(Lane::Commit.name())
+    }
+
+    /// Server disk bytes written per landed commit.
+    pub fn disk_bytes_per_commit(&self) -> Option<f64> {
+        disk_per_commit(&self.resources, self.commits_landed)
     }
 
     pub fn commits_per_minute(&self) -> f64 {
@@ -2303,12 +3102,11 @@ impl HammerReport {
                 (name.clone(), stats)
             })
             .collect();
-        let invariants = json!({
-            "tx_aliasing_violations": self.tx_aliasing_violations,
-            "poison_commit_accepted": self.poison_commit_accepted,
-            "idempotency_violations": self.idempotency_violations,
-            "broken_pipe_errors": self.broken_pipe_errors,
-        });
+        let invariants: Map<String, Value> = self
+            .invariant_rows()
+            .iter()
+            .map(|(name, count)| ((*name).to_string(), json!(count)))
+            .collect();
         let restart = json!({
             "sessions_initialized": self.sessions_initialized,
             "sessions_survived_restart": self.sessions_survived_restart,
@@ -2327,10 +3125,35 @@ impl HammerReport {
             "estimated_lines_per_hour".to_string(),
             json!(self.estimated_lines_per_hour()),
         );
+        let commit = self.commit_latency();
+        let soak = json!({
+            "commit_count": commit.map(|s| s.count),
+            "commit_p50_ms": commit.map(|s| s.p50_ms),
+            "commit_p95_ms": commit.map(|s| s.p95_ms),
+            "commit_p99_ms": commit.map(|s| s.p99_ms),
+            "readback_checked": self.readback_checked,
+            "readback_error": self.readback_error,
+            "helpers_created": self.helpers_created,
+            "peak_rss_bytes": self.resources.peak_rss_bytes,
+            "peak_rss_source": self.resources.peak_rss_source,
+            "metrics_rss_max_bytes": self.resources.metrics_rss_max_bytes,
+            "disk_bytes_written": self.resources.disk_bytes_written,
+            "disk_source": self.resources.disk_source,
+            "disk_bytes_per_commit": self.disk_bytes_per_commit(),
+        });
+        let thresholds: Vec<Value> = self
+            .thresholds
+            .iter()
+            .map(|t| {
+                json!({ "flag": t.flag, "limit": t.limit, "observed": t.observed,
+                        "passed": t.passed(), "result": t.result() })
+            })
+            .collect();
         json!({
             "verdict": self.verdict(),
             "run_id": self.run_id,
             "mode": self.mode.as_str(),
+            "lang": self.lang.as_str(),
             "agents": self.agents,
             "branch": self.branch,
             "elapsed_secs": self.elapsed.as_secs_f64(),
@@ -2338,6 +3161,8 @@ impl HammerReport {
             "invariants": invariants,
             "restart": restart,
             "throughput": throughput,
+            "soak": soak,
+            "thresholds": thresholds,
             "latency_ms": lanes,
             "http_status": self.http_status,
             "violations": self.violations,
@@ -2345,7 +3170,7 @@ impl HammerReport {
         })
     }
 
-    fn throughput_rows(&self) -> [(&'static str, u64); 19] {
+    fn throughput_rows(&self) -> [(&'static str, u64); 21] {
         [
             ("requests", self.requests),
             ("fast_ops", self.fast_ops),
@@ -2365,7 +3190,37 @@ impl HammerReport {
             ("agents_failed", self.agents_failed),
             ("cycle_errors", self.cycle_errors),
             ("lines_committed", self.lines_committed),
+            ("helpers_created", self.helpers_created),
+            ("readback_checked", self.readback_checked),
             ("transport_errors", self.transport_errors),
+        ]
+    }
+
+    /// Soak rows shared by both scorecards: `(name, value, source)`.
+    fn soak_rows(&self) -> [(&'static str, String, &str); 6] {
+        let commit = self.commit_latency();
+        let res = &self.resources;
+        let rss_source = res.peak_rss_source.as_deref().unwrap_or("");
+        let disk_source = res.disk_source.as_deref().unwrap_or("");
+        [
+            ("commit_p50_ms", fmt_opt(commit.map(|s| s.p50_ms), 1), ""),
+            ("commit_p95_ms", fmt_opt(commit.map(|s| s.p95_ms), 1), ""),
+            ("commit_p99_ms", fmt_opt(commit.map(|s| s.p99_ms), 1), ""),
+            (
+                "peak_rss_mib",
+                fmt_opt(res.peak_rss_bytes.map(|b| bytes_to_unit(b, MIB)), 1),
+                rss_source,
+            ),
+            (
+                "disk_kib_written",
+                fmt_opt(res.disk_bytes_written.map(|b| bytes_to_unit(b, 1024)), 1),
+                disk_source,
+            ),
+            (
+                "disk_kib_per_commit",
+                fmt_opt(self.disk_bytes_per_commit().map(|b| b / 1024.0), 2),
+                disk_source,
+            ),
         ]
     }
 
@@ -2374,9 +3229,10 @@ impl HammerReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "sace-hammer run {} | mode {} | {} agents | branch {} | {:.1}s",
+            "sace-hammer run {} | mode {} | lang {} | {} agents | branch {} | {:.1}s",
             self.run_id,
             self.mode.as_str(),
+            self.lang.as_str(),
             self.agents,
             self.branch,
             self.elapsed.as_secs_f64()
@@ -2385,14 +3241,11 @@ impl HammerReport {
         if let Some(error) = &self.setup_error {
             let _ = writeln!(out, "setup error: {error}");
         }
+        if let Some(error) = &self.readback_error {
+            let _ = writeln!(out, "{error}");
+        }
         let _ = writeln!(out, "\ninvariants (all must be 0)");
-        let invariants = [
-            ("tx_aliasing_violations", self.tx_aliasing_violations),
-            ("poison_commit_accepted", self.poison_commit_accepted),
-            ("idempotency_violations", self.idempotency_violations),
-            ("broken_pipe_errors", self.broken_pipe_errors),
-        ];
-        for (name, value) in invariants {
+        for (name, value) in self.invariant_rows() {
             let _ = writeln!(out, "  {name:<28}{value:>12}");
         }
         let _ = writeln!(out, "\nrestart tracking");
@@ -2432,6 +3285,24 @@ impl HammerReport {
                 s.count, s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms
             );
         }
+        let _ = writeln!(out, "\nsoak");
+        for (name, value, source) in self.soak_rows() {
+            let row = format!("  {name:<28}{value:>12}  {source}");
+            let _ = writeln!(out, "{}", row.trim_end());
+        }
+        if !self.thresholds.is_empty() {
+            let _ = writeln!(out, "\nregression thresholds");
+            for t in &self.thresholds {
+                let _ = writeln!(
+                    out,
+                    "  {:<28}{:>12} <= {:<10} {}",
+                    t.flag,
+                    fmt_opt(t.observed, 2),
+                    t.limit,
+                    t.result()
+                );
+            }
+        }
         let statuses: Vec<String> = self
             .http_status
             .iter()
@@ -2446,6 +3317,96 @@ impl HammerReport {
         }
         out
     }
+
+    /// The `--markdown` scorecard (paste-ready for a PR or issue comment).
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "# sace-hammer scorecard: {}\n", self.verdict());
+        let _ = writeln!(
+            out,
+            "| run | mode | lang | agents | branch | elapsed |\n|---|---|---|---:|---|---:|\n\
+             | `{}` | {} | {} | {} | `{}` | {:.1} s |\n",
+            self.run_id,
+            self.mode.as_str(),
+            self.lang.as_str(),
+            self.agents,
+            self.branch,
+            self.elapsed.as_secs_f64()
+        );
+        for error in self.setup_error.iter().chain(&self.readback_error) {
+            let _ = writeln!(out, "**Error:** {error}\n");
+        }
+        let _ = writeln!(
+            out,
+            "## Invariants (all must be 0)\n\n| invariant | count |\n|---|---:|"
+        );
+        for (name, value) in self.invariant_rows() {
+            let _ = writeln!(out, "| {name} | {value} |");
+        }
+        let _ = writeln!(
+            out,
+            "\n## Soak\n\n| metric | value | source |\n|---|---:|---|"
+        );
+        for (name, value, source) in self.soak_rows() {
+            let _ = writeln!(out, "| {name} | {value} | {source} |");
+        }
+        let _ = writeln!(out, "| readback_checked | {} | |", self.readback_checked);
+        if !self.thresholds.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n## Regression thresholds\n\n| flag | limit | observed | result |\n|---|---:|---:|---|"
+            );
+            for t in &self.thresholds {
+                let _ = writeln!(
+                    out,
+                    "| `{}` | {} | {} | {} |",
+                    t.flag,
+                    t.limit,
+                    fmt_opt(t.observed, 2),
+                    t.result()
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "\n## Latency (ms)\n\n| lane | count | p50 | p95 | p99 | max |\n|---|---:|---:|---:|---:|---:|"
+        );
+        for (name, s) in &self.lanes {
+            let _ = writeln!(
+                out,
+                "| {name} | {} | {:.1} | {:.1} | {:.1} | {:.1} |",
+                s.count, s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms
+            );
+        }
+        let _ = writeln!(out, "\n## Throughput\n\n| counter | value |\n|---|---:|");
+        for (name, value) in self.throughput_rows() {
+            let _ = writeln!(out, "| {name} | {value} |");
+        }
+        let _ = writeln!(
+            out,
+            "| commits_per_minute | {:.1} |\n| estimated_lines_per_hour | {:.0} |",
+            self.commits_per_minute(),
+            self.estimated_lines_per_hour()
+        );
+        let statuses: Vec<String> = self
+            .http_status
+            .iter()
+            .map(|(status, n)| format!("`{status}`={n}"))
+            .collect();
+        let _ = writeln!(out, "\nHTTP status: {}", statuses.join(" "));
+        for (title, list) in [
+            ("Violations", &self.violations),
+            ("Error samples", &self.error_samples),
+        ] {
+            if !list.is_empty() {
+                let _ = writeln!(out, "\n## {title}\n");
+                for item in list {
+                    let _ = writeln!(out, "- {}", item.replace('\n', " "));
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -2457,10 +3418,13 @@ impl HammerReport {
 )]
 mod tests {
     use super::{
-        Endpoint, HammerConfig, HammerMode, foreign_agent, parse_args, percentile, poison_body,
-        run_hammer, sse_messages,
+        Endpoint, ExpectedWrites, HammerConfig, HammerError, HammerLang, HammerMode, LaneStats,
+        ResourceUsage, ThresholdCheck, foreign_agent, helper_name, is_sqlite_file, metrics_rss,
+        parse_args, percentile, proc_field, retry_delay, returned_value, run_hammer, sse_messages,
+        threshold_checks, tool_envelope,
     };
     use crate::{AppState, ServerConfig, auth, build_router, metrics, registry};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2494,6 +3458,17 @@ mod tests {
                 "--test-cmd",
                 "cargo test -p sace-model",
                 "--json",
+                "--lang",
+                "ts",
+                "--server-pid",
+                "4242",
+                "--data-dir",
+                "/var/lib/sace",
+                "--max-commit-p95-ms",
+                "250.5",
+                "--max-rss-mb=512",
+                "--max-disk-kb-per-commit",
+                "64",
             ]),
             Some("t1, t2,".to_string()),
         )
@@ -2507,11 +3482,30 @@ mod tests {
         assert_eq!(cfg.mode, HammerMode::CommitStorm);
         assert_eq!((cfg.poison_pct, cfg.conflict_pct), (20, 5));
         assert_eq!(cfg.test_cmd.unwrap().join(" "), "cargo test -p sace-model");
+        assert_eq!(cfg.lang, HammerLang::TypeScript);
+        assert_eq!(cfg.server_pid, Some(4242));
+        assert_eq!(cfg.data_dir.unwrap().display().to_string(), "/var/lib/sace");
+        let limits = [
+            cfg.max_commit_p95_ms,
+            cfg.max_rss_mb,
+            cfg.max_disk_kb_per_commit,
+        ];
+        assert_eq!(
+            limits.map(|l| l.map(|v| v.to_string())),
+            [
+                Some("250.5".to_string()),
+                Some("512".to_string()),
+                Some("64".to_string())
+            ]
+        );
         let explicit = parse_args(
-            args(&["--repo", "r", "--token", "secret-cli"]),
+            args(&["--repo", "r", "--token", "secret-cli", "--markdown"]),
             Some("env".to_string()),
         )
         .unwrap();
+        assert!(explicit.markdown && !explicit.json);
+        assert_eq!(explicit.lang, HammerLang::Python);
+        assert!(explicit.max_commit_p95_ms.is_none() && explicit.server_pid.is_none());
         assert_eq!(explicit.tokens, ["secret-cli"]);
         assert_eq!(explicit.branch, "hammer-bench");
         assert_eq!((explicit.poison_pct, explicit.conflict_pct), (15, 10));
@@ -2533,7 +3527,12 @@ mod tests {
                 .unwrap_err()
                 .contains("--repo")
         );
-        let bad: [&[&str]; 8] = [
+        let bad: [&[&str]; 13] = [
+            &["--lang", "cobol"],
+            &["--max-rss-mb", "-1"],
+            &["--max-commit-p95-ms", "NaN"],
+            &["--max-disk-kb-per-commit", "inf"],
+            &["--json", "--markdown"],
             &["--poison-pct", "101"],
             &["--mode", "test-storm"],
             &["--mode", "chaos"],
@@ -2557,9 +3556,14 @@ mod tests {
         assert_eq!((e.host.as_str(), e.port), ("sace.example", 8443));
         assert_eq!(e.authority, "sace.example:8443");
         assert_eq!(e.mcp_path, "/v1/repos/sace/mcp");
+        assert_eq!(e.metrics_path, "/metrics");
         let e = Endpoint::parse("http://127.0.0.1:9000/v1/repos/other/mcp/", "ignored").unwrap();
         assert!(!e.tls);
         assert_eq!(e.mcp_path, "/v1/repos/other/mcp");
+        assert_eq!(e.metrics_path, "/metrics");
+        let e = Endpoint::parse("http://proxy:8080/sace/", "r").unwrap();
+        assert_eq!(e.mcp_path, "/sace/v1/repos/r/mcp");
+        assert_eq!(e.metrics_path, "/sace/metrics");
         let e = Endpoint::parse("http://[::1]", "r").unwrap();
         assert_eq!((e.host.as_str(), e.port), ("::1", 80));
         assert!(Endpoint::parse("http://host:notaport", "r").is_err());
@@ -2578,10 +3582,22 @@ mod tests {
         );
         assert_eq!(foreign_agent("hammer_a0003 then hammer_a0012", 3), Some(12));
         assert_eq!(foreign_agent("hammer_shared hammer_a12", 3), None);
-        for roll in 0..3 {
-            let body = poison_body("hammer_a0001", roll);
-            assert!(body.starts_with("def hammer_a0001"), "{body}");
+        for lang in [HammerLang::Python, HammerLang::Rust, HammerLang::TypeScript] {
+            for roll in 0..3 {
+                let body = lang.poison("hammer_a0001", roll);
+                assert!(body.contains("hammer_a0001"), "{body}");
+                assert_ne!(body, lang.function("hammer_a0001", 1, ""), "{body}");
+            }
+            let body = lang.function("hammer_a0001", 42, "last writer: agent 7");
+            assert_eq!(returned_value(&body), Some(42), "{body}");
+            assert!(body.contains("last writer: agent 7"), "{body}");
+            assert_eq!(foreign_agent(&body, 1), None, "{body}");
         }
+        assert_eq!(returned_value("def f():\n    pass\n"), None);
+        let helper = helper_name("hammer_a0003", "1a2b3c4d5e6f", 5);
+        assert_eq!(helper, "hammer_a0003_r1a2b3c4d_i5");
+        assert_eq!(foreign_agent(&helper, 3), None);
+        assert_eq!(foreign_agent(&helper, 4), Some(3));
         let sorted: Vec<u64> = (1..=100).collect();
         assert_eq!((percentile(&sorted, 50), percentile(&sorted, 99)), (50, 99));
         assert_eq!(percentile(&[], 50), 0);
@@ -2618,42 +3634,12 @@ mod tests {
         let root = dir.join("src").join("hammer");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("app.py"), "def seed():\n    return 1\n").unwrap();
-        let mut config = registry::RegistryConfig::new(dir.join("data"));
-        config.compiler.max_workers = 2;
-        let registry =
-            registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
-        registry
-            .import_repo_with_adapters("hammer", &root, "seed", python_adapters())
-            .unwrap();
-        let state = AppState::new(
-            ServerConfig {
-                data_dir: dir.join("data"),
-                ..ServerConfig::default()
-            },
-            Arc::new(auth::TokenStore::new()),
-            Arc::new(registry),
-            Arc::new(metrics::ServerMetrics::new()),
-        );
-        let mint = |agent: &str, role: auth::Role| {
-            state
-                .auth
-                .mint_token(agent, role, vec!["hammer".to_string()])
-                .unwrap()
-                .token
-        };
-        let writer = mint("hammer-swarm", auth::Role::Admin);
-        let reader = mint("hammer-reader", auth::Role::Read);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_router(state.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let (addr, writer, reader) = serve_repo(&dir, "hammer", python_adapters()).await;
 
         let report = run_hammer(HammerConfig {
             url: format!("http://{addr}"),
             repo: "hammer".to_string(),
-            tokens: vec![writer],
+            tokens: vec![writer.clone()],
             agents: 16,
             duration: Duration::from_mins(4),
             max_iterations: Some(3),
@@ -2663,6 +3649,12 @@ mod tests {
             conflict_pct: 25,
             replay_every: 1,
             request_timeout: Duration::from_mins(2),
+            // The server runs in this process: its VmHWM / write_bytes are ours.
+            server_pid: Some(std::process::id()),
+            data_dir: Some(dir.join("data")),
+            max_commit_p95_ms: Some(120_000.0),
+            max_rss_mb: cfg!(target_os = "linux").then_some(1_048_576.0),
+            max_disk_kb_per_commit: Some(1_048_576.0),
             ..HammerConfig::default()
         })
         .await;
@@ -2682,7 +3674,34 @@ mod tests {
         assert_eq!(report.tx_aliasing_violations, 0, "{scorecard}");
         assert!(report.fast_ops >= 16, "{scorecard}");
         assert!(report.lanes.contains_key("fast_ast") && report.lanes.contains_key("compile"));
-        assert_eq!(report.to_json()["verdict"], "PASS");
+        // Soak measurements: isolated commit lane, zero lost writes, footprint and thresholds.
+        assert_eq!(report.lost_writes, 0, "{scorecard}");
+        assert!(report.readback_error.is_none(), "{scorecard}");
+        assert!(report.readback_checked >= 1, "{scorecard}");
+        assert!(report.helpers_created >= 1, "{scorecard}");
+        let commit = report.commit_latency().expect("commit lane");
+        assert!(commit.count >= report.commits_landed, "{scorecard}");
+        assert!(report.lanes.contains_key("readback"), "{scorecard}");
+        assert!(report.thresholds.len() >= 2, "{scorecard}");
+        assert!(report.thresholds_passed(), "{scorecard}");
+        assert!(report.resources.disk_bytes_written.is_some(), "{scorecard}");
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                report.resources.peak_rss_source.as_deref(),
+                Some("vmhwm"),
+                "{scorecard}"
+            );
+        }
+        let json = report.to_json();
+        assert_eq!(json["verdict"], "PASS");
+        assert_eq!(json["invariants"]["lost_writes"], 0);
+        assert!(json["soak"]["commit_p95_ms"].is_number(), "{json}");
+        let markdown = report.render_markdown();
+        assert!(
+            markdown.starts_with("# sace-hammer scorecard: PASS"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("| lost_writes | 0 |"), "{markdown}");
 
         // A read-only swarm on the same branch: the shared symbol the run seeded is live.
         let readers = run_hammer(HammerConfig {
@@ -2698,6 +3717,210 @@ mod tests {
         .await;
         assert!(readers.passed(), "{}", readers.render_scorecard());
         assert!(readers.fast_ops >= 12, "{}", readers.render_scorecard());
+
+        // The same commit workload with an impossible commit-latency budget FAILs on the
+        // regression threshold alone.
+        let breach = run_hammer(HammerConfig {
+            url: format!("http://{addr}"),
+            repo: "hammer".to_string(),
+            tokens: vec![writer],
+            agents: 2,
+            duration: Duration::ZERO,
+            max_iterations: Some(1),
+            mode: HammerMode::CommitStorm,
+            conflict_pct: 0,
+            request_timeout: Duration::from_mins(2),
+            max_commit_p95_ms: Some(0.0),
+            ..HammerConfig::default()
+        })
+        .await;
+        let card = breach.render_scorecard();
+        assert!(breach.commits_landed >= 1, "{card}");
+        assert_eq!(breach.invariant_violations(), 0, "{card}");
+        assert!(!breach.thresholds_passed() && !breach.passed(), "{card}");
+        assert!(card.contains("BREACH"), "{card}");
+        assert_eq!(breach.to_json()["verdict"], "FAIL");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real in-process `sace-server` (registry + `adapters` + full router) serving `repo`,
+    /// imported from `<dir>/src/hammer`, on an ephemeral port: `(address, admin, reader)`.
+    async fn serve_repo(
+        dir: &Path,
+        repo: &str,
+        adapters: Vec<(String, Vec<String>)>,
+    ) -> (std::net::SocketAddr, String, String) {
+        let root = dir.join("src").join("hammer");
+        let mut config = registry::RegistryConfig::new(dir.join("data"));
+        config.compiler.max_workers = 2;
+        let registry =
+            registry::RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
+        registry
+            .import_repo_with_adapters(repo, &root, "seed", adapters)
+            .unwrap();
+        let state = AppState::new(
+            ServerConfig {
+                data_dir: dir.join("data"),
+                ..ServerConfig::default()
+            },
+            Arc::new(auth::TokenStore::new()),
+            Arc::new(registry),
+            Arc::new(metrics::ServerMetrics::new()),
+        );
+        let mint = |agent: &str, role: auth::Role| {
+            state
+                .auth
+                .mint_token(agent, role, vec![repo.to_string()])
+                .unwrap()
+                .token
+        };
+        let writer = mint("hammer-swarm", auth::Role::Admin);
+        let reader = mint("hammer-reader", auth::Role::Read);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, writer, reader)
+    }
+
+    /// The soak loop on TypeScript agent files (built-in Oxc adapter): mid-file creates,
+    /// poison, conflicts and the read-back all hold for a second language.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hammer_typescript_agents_pass_with_zero_lost_writes() {
+        let dir = scratch_dir();
+        let root = dir.join("src").join("hammer");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("app.ts"),
+            "export function seed(): number {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        let adapters = registry::parse_adapter_specs(&["typescript=builtin"]).unwrap();
+        let (addr, writer, _reader) = serve_repo(&dir, "hammer-ts", adapters).await;
+        let report = run_hammer(HammerConfig {
+            url: format!("http://{addr}"),
+            repo: "hammer-ts".to_string(),
+            tokens: vec![writer],
+            agents: 4,
+            duration: Duration::from_mins(4),
+            max_iterations: Some(3),
+            create_branch: true,
+            mode: HammerMode::Mixed,
+            lang: HammerLang::TypeScript,
+            poison_pct: 25,
+            conflict_pct: 25,
+            replay_every: 1,
+            request_timeout: Duration::from_mins(2),
+            ..HammerConfig::default()
+        })
+        .await;
+        let scorecard = report.render_scorecard();
+        println!("{scorecard}");
+        assert!(report.passed(), "{scorecard}");
+        assert!(report.commits_landed >= 1, "{scorecard}");
+        assert_eq!(report.lost_writes, 0, "{scorecard}");
+        assert!(report.readback_checked >= 1, "{scorecard}");
+        assert_eq!(report.poison_commit_accepted, 0, "{scorecard}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hammer_soak_measurement_helpers() {
+        let status =
+            "Name:\tsace-server\nVmPeak:\t  20000 kB\nVmHWM:\t  12345 kB\nVmRSS:\t   1000 kB\n";
+        assert_eq!(proc_field(status, "VmHWM:"), Some(12345));
+        let io = "rchar: 10\nwchar: 20\nwrite_bytes: 8192\ncancelled_write_bytes: 4096\n";
+        assert_eq!(proc_field(io, "write_bytes:"), Some(8192));
+        assert_eq!(proc_field(io, "missing:"), None);
+        let metrics = "# HELP sace_process_rss_bytes Resident set size.\n\
+                       # TYPE sace_process_rss_bytes gauge\n\
+                       sace_process_rss_bytes 73400320\n";
+        assert_eq!(metrics_rss(metrics), Some(73_400_320));
+        assert_eq!(metrics_rss("sace_active_txs 3\n"), None);
+
+        // A full compile lane answers a JSON-RPC error carrying its HTTP status: retried.
+        let busy = json!({ "jsonrpc": "2.0", "id": 3, "error": { "code": -32029,
+            "message": "compile lane over its memory budget",
+            "data": { "http_status": 429, "retry_after_secs": 2 } } });
+        let error = tool_envelope(&busy).unwrap_err();
+        assert!(
+            matches!(error, HammerError::Http { status: 429, retry_after: Some(d), .. } if d.as_secs() == 2),
+            "{error}"
+        );
+        assert_eq!(retry_delay(&error, 1).map(|d| d.as_secs()), Some(2));
+        let plain =
+            json!({ "jsonrpc": "2.0", "id": 4, "error": { "code": -32602, "message": "bad" } });
+        let error = tool_envelope(&plain).unwrap_err();
+        assert!(matches!(error, HammerError::Protocol(_)), "{error}");
+        assert_eq!(retry_delay(&error, 1), None);
+        for name in [
+            "r.sace.db",
+            "r.sace.db-wal",
+            "r.sace.db-shm",
+            "deps-a.sace-deps.db",
+        ] {
+            assert!(is_sqlite_file(Path::new(name)), "{name}");
+        }
+        for name in ["tokens.json", "blob.zst", "db"] {
+            assert!(!is_sqlite_file(Path::new(name)), "{name}");
+        }
+
+        let mut want = ExpectedWrites::new("hammer/agent_0001.py", "hammer_a0001");
+        assert!(want.accepts(None), "nothing landed: nothing to check");
+        want.confirmed = Some(4);
+        want.pending.insert(6);
+        assert!(want.accepts(Some(4)));
+        assert!(
+            want.accepts(Some(6)),
+            "a newer write whose answer was lost may have landed"
+        );
+        assert!(!want.accepts(Some(3)), "an older value is a lost write");
+        assert!(!want.accepts(Some(5)), "a value never written");
+        assert!(!want.accepts(None), "a vanished body is a lost write");
+
+        let commit = LaneStats {
+            count: 10,
+            p50_ms: 4.0,
+            p95_ms: 40.0,
+            p99_ms: 90.0,
+            max_ms: 120.0,
+        };
+        let resources = ResourceUsage {
+            peak_rss_bytes: Some(300 * 1024 * 1024),
+            disk_bytes_written: Some(400 * 1024),
+            ..ResourceUsage::default()
+        };
+        let cfg = HammerConfig {
+            max_commit_p95_ms: Some(50.0),
+            max_rss_mb: Some(256.0),
+            max_disk_kb_per_commit: Some(40.0),
+            ..HammerConfig::default()
+        };
+        let checks = threshold_checks(&cfg, Some(&commit), &resources, 10);
+        let results: Vec<(&str, &str)> = checks.iter().map(|t| (t.flag, t.result())).collect();
+        assert_eq!(
+            results,
+            [
+                ("--max-commit-p95-ms", "ok"),
+                ("--max-rss-mb", "BREACH"),
+                ("--max-disk-kb-per-commit", "ok"),
+            ]
+        );
+        let unmeasured = threshold_checks(&cfg, None, &ResourceUsage::default(), 0);
+        assert_eq!(unmeasured.len(), 3);
+        assert!(
+            unmeasured
+                .iter()
+                .all(|t| !t.passed() && t.result() == "FAIL (not measured)")
+        );
+        assert!(threshold_checks(&HammerConfig::default(), None, &resources, 1).is_empty());
+        let edge = ThresholdCheck {
+            flag: "--max-rss-mb",
+            limit: 1.0,
+            observed: Some(1.0),
+        };
+        assert!(edge.passed(), "the limit itself passes");
     }
 }

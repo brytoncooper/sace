@@ -232,6 +232,67 @@ code is involved. If sampling fails, the last good values stay (zero before the 
 so the counter never goes backwards. The A/B bench scrapes both metrics every second and
 reports them for the `sace-server` track.
 
+
+
+## `sace-hammer`: 50-agent soak benchmark with regression thresholds
+
+[`sace-hammer`](../crates/sace-server/src/bin/sace_hammer.rs) is a zero-LLM load, chaos and
+soak harness ([`hammer.rs`](../crates/sace-server/src/hammer.rs)). It drives N virtual agents
+(plain Tokio tasks) against a live `sace-server` over the real MCP Streamable HTTP transport.
+Each agent owns `<scratch-dir>/agent_NNNN.<ext>` and loops through:
+
+- **Fast reads:** `list_containers`, `search_symbols`, `read_symbol`, `read_symbols` and
+  `grep_graph`.
+- **Commit cycle:** `begin_tx`, `stage_batch`, `preview_tx` / `diff_tx`, then `commit` under
+  an `Idempotency-Key`, with `rebase_tx` and a retry on a conflict. Each commit rewrites the
+  agent's function. Every fourth iteration, a mid-file `create_symbol` inserts a helper
+  between the function and its `_tail` (up to 32 helpers per agent).
+- **Chaos:** `--poison-pct` stages deliberately broken edits and `--conflict-pct` writes a
+  shared symbol. Landed commits are periodically replayed with their `Idempotency-Key`.
+
+`--lang python|rust|typescript` picks the language of the agent files. The target repo must
+route that extension to an adapter: Python and TypeScript are built in, and Rust needs the
+`adapters/rs` sidecar.
+
+```bash
+cargo build --release -p sace-server --bins
+# Soak: 50 agents for 10 minutes, with regression thresholds (exit 1 on any breach).
+SACE_TOKEN=<admin token> target/release/sace-hammer \
+    --url http://127.0.0.1:8443 --repo <repo> --agents 50 --duration-secs 600 \
+    --mode mixed --lang python --branch hammer-soak --create-branch --base-ref main \
+    --server-pid "$(pgrep -f 'sace-server serve')" --data-dir <server data dir> \
+    --max-commit-p95-ms 5000 --max-rss-mb 1024 --max-disk-kb-per-commit 1024 \
+    --markdown > soak.md
+```
+
+The report is a text scorecard by default, or `--json` / `--markdown`. It carries:
+
+- **Invariants (all must be 0):** tx aliasing, poison commits that landed, idempotent replays
+  that committed again, adapter broken pipes, and `lost_writes`. After the agents stop, a
+  read-back checks that every agent's function still returns the value of its last
+  acknowledged commit (or of a newer commit whose answer was lost). It also checks that every
+  landed mid-file helper still exists. Each miss counts as a lost write.
+- **Latency per lane:** `fast_ast`, `compile` (`begin_tx`, `stage_batch`, `preview_tx`,
+  `diff_tx`, `rebase_tx`, `abort`, idempotent replays), `commit` (first attempts and post-rebase
+  retries only), `test` and `readback`. JSON has `soak.commit_p50_ms`, `soak.commit_p95_ms` and
+  `soak.commit_p99_ms`. Latencies are client-side and include `Retry-After` waits on `429` /
+  `503`, including JSON-RPC lane-full errors that carry `data.http_status`.
+- **Server footprint:**
+  - `peak_rss_bytes` is `VmHWM` from `/proc/<pid>/status` when `--server-pid` is given. That
+    is the server's lifetime peak, server process only. Otherwise it is the highest
+    `sace_process_rss_bytes` sampled from `GET /metrics` once a second (server plus adapter
+    processes).
+  - `disk_bytes_written` is the `/proc/<pid>/io` `write_bytes` delta over the run (Linux, same
+    user as the server). Otherwise it is the growth of the `SQLite` files (`*.db`, `*.db-wal`,
+    `*.db-shm`) under `--data-dir`. `disk_bytes_per_commit` divides it by the landed commits.
+- **Regression thresholds:** `--max-commit-p95-ms`, `--max-rss-mb` and
+  `--max-disk-kb-per-commit`. A breach fails the run. A threshold whose value could not be
+  measured also fails the run, so a missing `--server-pid` cannot pass silently.
+
+Exit status: `0` = PASS, `1` = FAIL (an invariant, a lost write, a failed read-back or a
+regression threshold, or nothing landed), `2` = usage error. The in-process smoke tests run
+with `cargo test -p sace-server --lib hammer`.
+
 ## Impact-scoped `run_tests` and fast Rust link/codegen
 
 Two MCP controls cut test turnaround on edited symbols without changing default test runs:
