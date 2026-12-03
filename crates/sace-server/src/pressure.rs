@@ -187,14 +187,16 @@ pub fn auto_static_budget_mb(
     budget.max(1)
 }
 
-/// [`auto_static_budget_mb`] of THIS host: `/proc/meminfo` and `/sys/fs/cgroup/memory.max` on
-/// Linux, `sysctl -n hw.memsize` where there is no `/proc` (macOS / BSD), else the fallback.
+/// [`auto_static_budget_mb`] of THIS host: `/proc/meminfo` and this process's cgroup memory
+/// limit on Linux ([`SystemPressureSampler::read_cgroup_max`]), `sysctl -n hw.memsize` where
+/// there is no `/proc` (macOS / BSD), the physical RAM Windows reports, else the fallback.
 pub fn detect_static_budget_mb() -> u64 {
     let sampler = SystemPressureSampler::default();
     let host_total_mb = sampler
         .read_meminfo()
         .map(|mem| mem.total_mb)
-        .or_else(host_total_mb_from_sysctl);
+        .or_else(host_total_mb_from_sysctl)
+        .or_else(host_total_mb_from_windows);
     auto_static_budget_mb(host_total_mb, sampler.read_cgroup_max())
 }
 
@@ -219,10 +221,13 @@ pub trait PressureSampler: Send + Sync {
     fn sample(&self) -> Option<PressureSample>;
 }
 
-/// Production sampler: `<proc_root>/meminfo`, `<proc_root>/pressure/{memory,cpu}` and
-/// `<cgroup_root>/memory.{max,current}` (defaults `/proc` and `/sys/fs/cgroup`). Yields `None`
-/// where `meminfo` is unreadable (macOS, Windows); missing PSI or cgroup files read as "no
-/// pressure" / "no limit".
+/// Production sampler: `<proc_root>/meminfo`, `<proc_root>/pressure/{memory,cpu}` and this
+/// process's cgroup memory limit (defaults `/proc` and `/sys/fs/cgroup`), found through
+/// `<proc_root>/self/cgroup`: cgroup v2 `memory.{max,current}` in the process's own cgroup or an
+/// ancestor (a systemd `MemoryMax=` sits on the service's unit cgroup, not the root), else
+/// cgroup v1 `memory/<path>/memory.{limit,usage}_in_bytes` (Ubuntu 20.04, Amazon Linux 2, a
+/// `CentOS` 7 container). Yields `None` where `meminfo` is unreadable (macOS, Windows); missing PSI
+/// or cgroup files read as "no pressure" / "no limit".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPressureSampler {
     proc_root: PathBuf,
@@ -248,12 +253,36 @@ impl SystemPressureSampler {
         parse_meminfo(&read_text(&self.proc_root.join("meminfo"))?)
     }
 
+    /// The memory limit binding this process (the tightest of its cgroup and ancestors).
     pub fn read_cgroup_max(&self) -> Option<CgroupMemoryMax> {
-        parse_cgroup_memory_max(&read_text(&self.cgroup_root.join("memory.max"))?)
+        self.read_cgroup_memory().map(|(max, _)| max)
     }
 
-    fn read_cgroup_current(&self) -> Option<u64> {
-        parse_cgroup_memory_current(&read_text(&self.cgroup_root.join("memory.current"))?)
+    /// `(limit, bytes in use)` of the cgroup whose limit binds this process: the tightest byte
+    /// limit among its cgroup v2 dir and ancestors, else among the v1 `memory` ones; `Unlimited`
+    /// when the files exist but set no limit; `None` without any cgroup memory file.
+    fn read_cgroup_memory(&self) -> Option<(CgroupMemoryMax, Option<u64>)> {
+        let cgroups = read_text(&self.proc_root.join("self").join("cgroup"))
+            .map(|text| parse_proc_self_cgroup(&text))
+            .unwrap_or_default();
+        let v2 = cgroup_dirs(&self.cgroup_root, cgroups.v2.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let max = parse_cgroup_memory_max(&read_text(&dir.join("memory.max"))?)?;
+                let current = read_text(&dir.join("memory.current"))
+                    .and_then(|text| parse_cgroup_memory_current(&text));
+                Some((max, current))
+            });
+        let v1_mount = self.cgroup_root.join("memory");
+        let v1 = cgroup_dirs(&v1_mount, cgroups.v1_memory.as_deref())
+            .into_iter()
+            .filter_map(|dir| {
+                let max = parse_cgroup_v1_limit(&read_text(&dir.join("memory.limit_in_bytes"))?)?;
+                let current = read_text(&dir.join("memory.usage_in_bytes"))
+                    .and_then(|text| parse_cgroup_memory_current(&text));
+                Some((max, current))
+            });
+        tightest(v2).or_else(|| tightest(v1))
     }
 
     fn read_psi(&self, resource: &str) -> u32 {
@@ -266,10 +295,13 @@ impl SystemPressureSampler {
 impl PressureSampler for SystemPressureSampler {
     fn sample(&self) -> Option<PressureSample> {
         let host = self.read_meminfo()?;
+        let (max, current) = self
+            .read_cgroup_memory()
+            .map_or((None, None), |(max, current)| (Some(max), current));
         Some(combine_sample(
             host,
-            self.read_cgroup_max(),
-            self.read_cgroup_current(),
+            max,
+            current,
             self.read_psi("memory"),
             self.read_psi("cpu"),
         ))
@@ -499,6 +531,99 @@ pub async fn run_pressure_loop(
     }
 }
 
+/// A cgroup v1 `memory.limit_in_bytes` at or above this is the kernel's "no limit"
+/// (`PAGE_COUNTER_MAX` rounded to the page size, e.g. `9223372036854771712`).
+const CGROUP_V1_UNLIMITED: u64 = 1 << 60;
+
+/// Parse a cgroup v1 `memory.limit_in_bytes` file; a huge value means unlimited.
+pub fn parse_cgroup_v1_limit(text: &str) -> Option<CgroupMemoryMax> {
+    let bytes = text.trim().parse::<u64>().ok()?;
+    Some(if bytes >= CGROUP_V1_UNLIMITED {
+        CgroupMemoryMax::Unlimited
+    } else {
+        CgroupMemoryMax::Bytes(bytes)
+    })
+}
+
+/// This process's cgroups, from `/proc/self/cgroup`: the v2 path (`0::/system.slice/x.service`)
+/// and the v1 `memory` controller's path (`4:memory:/docker/<id>`), each without the leading `/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcCgroups {
+    /// cgroup v2 (unified hierarchy) path.
+    pub v2: Option<String>,
+    /// cgroup v1 `memory` controller path.
+    pub v1_memory: Option<String>,
+}
+
+/// Parse `/proc/self/cgroup` (`<id>:<controllers>:<path>` lines).
+pub fn parse_proc_self_cgroup(text: &str) -> ProcCgroups {
+    let mut cgroups = ProcCgroups::default();
+    for line in text.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = path.trim().trim_start_matches('/').to_string();
+        if id == "0" && controllers.is_empty() {
+            cgroups.v2 = Some(path);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            cgroups.v1_memory = Some(path);
+        }
+    }
+    cgroups
+}
+
+/// The directories whose memory limit binds a process in cgroup `relative` of the hierarchy
+/// mounted at `mount`: its own cgroup, then each ancestor up to `mount` itself (a cgroup
+/// namespace shows the process at `/`, so `mount` alone is checked then).
+fn cgroup_dirs(mount: &Path, relative: Option<&str>) -> Vec<PathBuf> {
+    let relative = Path::new(relative.unwrap_or_default());
+    relative
+        .ancestors()
+        .map(|dir| mount.join(dir))
+        .filter(|dir| dir.starts_with(mount))
+        .collect()
+}
+
+/// The reading with the lowest byte limit, else the first (unlimited) one.
+fn tightest(
+    readings: impl Iterator<Item = (CgroupMemoryMax, Option<u64>)>,
+) -> Option<(CgroupMemoryMax, Option<u64>)> {
+    readings.reduce(|best, next| match (best.0, next.0) {
+        (CgroupMemoryMax::Unlimited, CgroupMemoryMax::Bytes(_)) => next,
+        (CgroupMemoryMax::Bytes(a), CgroupMemoryMax::Bytes(b)) if b < a => next,
+        _ => best,
+    })
+}
+
+/// Host RAM on Windows (bytes from CIM's `Win32_ComputerSystem`), read once at startup through
+/// PowerShell, so the budget is not the static fallback there. `None` elsewhere.
+fn host_total_mb_from_windows() -> Option<u64> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(bytes / MIB).filter(|mb| *mb > 0)
+}
+
 #[cfg(test)]
 mod loop_tests {
     use super::{FakePressureSampler, PressureLevel, PressureSample, run_pressure_loop};
@@ -538,8 +663,9 @@ mod tests {
     use super::{
         CgroupMemoryMax, FALLBACK_STATIC_BUDGET_MB, FakePressureSampler, MIB, MemInfo,
         PressureController, PressureLevel, PressureSample, PressureSampler, PressureThresholds,
-        SystemPressureSampler, auto_static_budget_mb, combine_sample, detect_static_budget_mb,
-        parse_cgroup_memory_current, parse_cgroup_memory_max, parse_meminfo, parse_psi_some_avg10,
+        ProcCgroups, SystemPressureSampler, auto_static_budget_mb, combine_sample,
+        detect_static_budget_mb, parse_cgroup_memory_current, parse_cgroup_memory_max,
+        parse_cgroup_v1_limit, parse_meminfo, parse_proc_self_cgroup, parse_psi_some_avg10,
     };
     use crate::scheduler::{LaneScheduler, TestClass};
     use std::sync::Arc;
@@ -649,6 +775,85 @@ mod tests {
         );
         assert_eq!(auto_static_budget_mb(None, None), FALLBACK_STATIC_BUDGET_MB);
         assert!(detect_static_budget_mb() >= 1);
+    }
+
+    #[test]
+    fn proc_self_cgroup_names_the_v2_and_v1_memory_paths() {
+        assert_eq!(
+            parse_proc_self_cgroup("0::/system.slice/sace.service\n"),
+            ProcCgroups {
+                v2: Some("system.slice/sace.service".into()),
+                v1_memory: None,
+            }
+        );
+        assert_eq!(
+            parse_proc_self_cgroup(
+                "12:pids:/docker/abc\n4:cpuacct,memory:/docker/abc\n1:name=systemd:/docker/abc\n"
+            ),
+            ProcCgroups {
+                v2: None,
+                v1_memory: Some("docker/abc".into()),
+            }
+        );
+        assert_eq!(parse_proc_self_cgroup("0::/\n").v2, Some(String::new()));
+        assert_eq!(parse_proc_self_cgroup("garbage"), ProcCgroups::default());
+        assert_eq!(
+            parse_cgroup_v1_limit("536870912\n"),
+            Some(CgroupMemoryMax::Bytes(536_870_912))
+        );
+        assert_eq!(
+            parse_cgroup_v1_limit("9223372036854771712\n"),
+            Some(CgroupMemoryMax::Unlimited)
+        );
+        assert_eq!(parse_cgroup_v1_limit("max"), None);
+    }
+
+    /// #221: a systemd `MemoryMax=` on the service's own (non-root) cgroup, and a cgroup v1
+    /// container limit, both bind the budget.
+    #[test]
+    fn pressure_system_sampler_finds_non_root_v2_and_v1_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "sace-pressure-cgroups-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        let service = cgroup_root.join("system.slice/sace.service");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(proc_root.join("meminfo"), MEMINFO).unwrap();
+        std::fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/system.slice/sace.service\n",
+        )
+        .unwrap();
+        std::fs::write(cgroup_root.join("system.slice/memory.max"), "max\n").unwrap();
+        std::fs::write(service.join("memory.max"), "1073741824\n").unwrap();
+        std::fs::write(service.join("memory.current"), "104857600\n").unwrap();
+        let sampler = SystemPressureSampler::with_roots(&proc_root, &cgroup_root);
+        assert_eq!(
+            sampler.read_cgroup_max(),
+            Some(CgroupMemoryMax::Bytes(1_073_741_824))
+        );
+        let got = sampler.sample().unwrap();
+        assert_eq!(got.mem_total_mb, 1024);
+        assert_eq!(got.mem_available_mb, 924);
+
+        // cgroup v1 inside a container: `/proc/self/cgroup` names the host-side path, the
+        // namespaced mount shows the container's own cgroup at the controller root.
+        let v1_root = root.join("cgroup-v1");
+        std::fs::create_dir_all(v1_root.join("memory")).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "4:memory:/docker/abc\n").unwrap();
+        std::fs::write(v1_root.join("memory/memory.limit_in_bytes"), "536870912\n").unwrap();
+        std::fs::write(v1_root.join("memory/memory.usage_in_bytes"), "0\n").unwrap();
+        let v1 = SystemPressureSampler::with_roots(&proc_root, &v1_root);
+        assert_eq!(
+            v1.read_cgroup_max(),
+            Some(CgroupMemoryMax::Bytes(536_870_912))
+        );
+        assert_eq!(v1.sample().unwrap().mem_total_mb, 512);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

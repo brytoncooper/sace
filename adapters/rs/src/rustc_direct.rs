@@ -249,9 +249,7 @@ pub fn wrapper_main(capture_dir: &Path, args: &[OsString]) -> i32 {
 
 fn invocation_from_env(rustc: &OsString, rest: &[OsString]) -> Option<Invocation> {
     let args: Option<Vec<String>> = rest.iter().map(|a| a.to_str().map(String::from)).collect();
-    let env = std::env::vars()
-        .filter(|(k, _)| !STRIPPED_ENV.contains(&k.as_str()))
-        .collect();
+    let env = captured_env(std::env::vars_os())?;
     Some(Invocation {
         rustc: rustc.to_str()?.to_string(),
         args: args?,
@@ -770,6 +768,20 @@ impl FlagCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_environment_disables_exact_capture() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let invalid = OsString::from_vec(vec![0xff]);
+        assert!(captured_env([(OsString::from("INPUT"), invalid.clone())]).is_none());
+        assert!(captured_env([(invalid.clone(), OsString::from("input"))]).is_none());
+        assert_eq!(
+            captured_env([(OsString::from("MFLAGS"), invalid)]),
+            Some(BTreeMap::new())
+        );
+    }
 
     fn inv(name: &str, extra: &str, externs: &[&str]) -> Invocation {
         let mut args: Vec<String> = vec![
@@ -1365,4 +1377,15 @@ fn windows_artifact_paths_match_captured_externs_on_every_host() {
             .direct_args(Path::new("direct"), &remap)
             .contains(&"dep=direct/libdep.rmeta".into())
     );
+}
+
+// The capture format stores Unicode strings. Fall back to Cargo when the inherited
+// environment cannot be replayed exactly.
+fn captured_env(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Option<BTreeMap<String, String>> {
+    vars.into_iter()
+        .filter(|(key, _)| !key.to_str().is_some_and(|key| STRIPPED_ENV.contains(&key)))
+        .map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
 }

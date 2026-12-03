@@ -91,6 +91,47 @@ mod parity {
         assert_eq!(projected.line, 2);
     }
 
+    /// #221: the project's own `node_modules/.bin/tsc` is the checker, before any `tsgo` / `tsc`
+    /// on `PATH` (a project pinned to an older TypeScript is checked by that version).
+    #[cfg(unix)]
+    #[test]
+    fn the_project_local_compiler_wins_over_any_global_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("sace-ts-pinned-{}", std::process::id())));
+        let bin = fixture.0.join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            fixture.0.join("fixture.ts"),
+            "export function checked(): number {\n    return 1;\n}\n",
+        )
+        .unwrap();
+        let tsc = bin.join("tsc");
+        fs::write(
+            &tsc,
+            "#!/bin/sh\necho 'fixture.ts(2,5): error TS9999: pinned project compiler'\nexit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        let snapshot = adapter
+            .import_files(&fixture.0.to_string_lossy(), &["fixture.ts".to_owned()])
+            .unwrap();
+        let checked = checked_symbol(&snapshot, "checked");
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].symbol_id, checked);
+        assert_eq!(diagnostics[0].line, 2);
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("TS9999: pinned project compiler"),
+            "{diagnostics:?}"
+        );
+    }
+
     #[test]
     fn malformed_projected_ts_is_rejected_before_checker_spawn() {
         let fixture =

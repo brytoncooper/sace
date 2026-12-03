@@ -22,7 +22,8 @@ read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For the formal models read
 
 Edges point downward. The graph is acyclic and flat: every I/O crate depends only on
 `sace-model` and `sace-engine`, never on another I/O crate. `sace-mcp` is the only crate that
-wires concrete implementations together.
+wires concrete implementations together. `sace-host` is a std-only leaf with no SACE
+dependencies, shared by the adapters, `sace-mcp` and `sace-server` for host OS quirks.
 
 | Crate | Owns | May NOT |
 |---|---|---|
@@ -31,6 +32,7 @@ wires concrete implementations together.
 | `sace-store-sqlite` | `SqliteStore` (WAL, O(k) deltas, FTS5, reverse edges, delta-safe GC), `StoreStats` | be depended on by the engine |
 | `sace-adapter-stdio` | `StdioAdapter`: JSON-RPC stdio client for any language sidecar | know any language's semantics |
 | `sace-git` | `export_surgical`, `export_full`, `materialize_slices_{git,dir}`, `sync_from_git` | contain logic that does not need `git` or the filesystem (that goes in `sace_engine::slice`) |
+| `sace-host` | `plain_path`, `canonical_plain`, `link_any`, `resolve_program` / `find_program`, `spawn_bounded` / `wait_bounded` / `kill_tree`: `PATHEXT` `.cmd` shims, verbatim `\\?\` paths, symlink privilege and process-tree kill handled once | be depended on by `sace-model` or `sace-engine`; hold logic that never touches the host |
 | `sace-mcp` | MCP JSON-RPC 2.0 dispatcher (`McpServer`) + `sace-mcp` binary + the sandboxed `run_tests` runner (`test_runner`: scratch workspace, no-shell test subprocess, timeout + process-group kill, bounded output, RAII cleanup and GC pin) | hold protocol logic (it only routes tools to engine calls; `CommitEngine::tx_overlay_snapshot` builds what a staged tx would commit) |
 | `sace-sim` | `SplitMix64`, `MockAdapter`, `SimConfig`/`SimSummary`/`run_seeded_dst`, and the one integration-test binary `tests/it/` | be depended on by production crates |
 
@@ -74,6 +76,9 @@ wires concrete implementations together.
 
 - **Pure logic** (diffing, slicing, merging, validation orchestration) goes in `sace-engine`,
   with a Quint model in `models/` and, where it matters, a Lean proof in `proofs/`.
+- **Starting an external tool** (finding its program, its working directory, linking its
+  dependencies, its deadline) goes through `sace-host`, never a bare `Command::new("tool")`:
+  npm and pip tools are `.cmd` shims on Windows, and a timed-out shim leaves its child running.
 - **A new storage backend** is a new `sace-store-*` crate implementing `ObjectStore`.
 - **A new language** is a stdio sidecar under `adapters/`, needing zero Rust changes. A
   non-stdio transport would be a new `sace-adapter-*` crate.

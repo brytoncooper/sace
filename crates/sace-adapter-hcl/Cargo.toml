@@ -12,6 +12,7 @@ doctest = false
 test = true
 
 [dependencies]
+sace-host.workspace = true
 sace-model.workspace = true
 sace-engine.workspace = true
 serde_json.workspace = true

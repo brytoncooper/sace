@@ -109,9 +109,9 @@ impl Ci {
     fn run(&mut self, label: &str, dir: &str, program: &str, args: &[&str]) -> Result {
         println!("\n==> [{label}] {program} {}", args.join(" "));
         let started = timer();
-        let status = Command::new(program)
+        let status = sace_host::program_command(program, None)
             .args(args)
-            .current_dir(self.root.join(dir))
+            .current_dir(sace_host::plain_path(&self.root.join(dir)))
             .status()
             .map_err(|e| format!("[{label}] failed to start `{program}`: {e}"))?;
         self.timings.push((label.to_string(), started.elapsed()));
@@ -250,7 +250,7 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
         println!("check-sorry: OK ({files} .lean files, zero sorry/admit/axiom)");
     }
     if has("--quint") {
-        ci.run("quint", "models", "./check.sh", &["all"])?;
+        ci.run("quint", "models", "bash", &["check.sh", "all"])?;
     }
     Ok(())
 }

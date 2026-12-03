@@ -133,7 +133,12 @@ mod pipeline {
                     "cannot write TypeScript validation config: {error}"
                 ))
             })?;
-            let output = run_type_checker(&root, &scratch.0, &config_path).map_err(fail)?;
+            let project_dir = project
+                .as_deref()
+                .and_then(|config| Path::new(config).parent())
+                .map_or_else(|| root.clone(), |dir| root.join(dir));
+            let output =
+                run_type_checker(&root, &project_dir, &scratch.0, &config_path).map_err(fail)?;
             collect_compiler_diagnostics(
                 &output,
                 &root,
@@ -487,22 +492,11 @@ mod pipeline {
                     let dependencies = checkout.join(directory).join("node_modules");
                     if dependencies.is_dir() {
                         let target = root.join(directory).join("node_modules");
-                        link_dependencies(&dependencies.canonicalize()?, &target)?;
+                        sace_host::link_any(&sace_host::canonical_plain(&dependencies)?, &target)?;
                     }
                 }
             }
             Ok(())
-        }
-
-        fn link_dependencies(source: &Path, target: &Path) -> io::Result<()> {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(source, target)
-            }
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_dir(source, target)
-            }
         }
 
         pub(super) fn group_targets<'a>(
@@ -549,10 +543,14 @@ mod pipeline {
         impl ScratchDirectory {
             pub(super) fn new() -> io::Result<Self> {
                 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-                let base = std::env::temp_dir().canonicalize()?;
+                let base = sace_host::canonical_plain(&std::env::temp_dir())?;
                 for _ in 0..128 {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     let path = base.join(format!("sace-ts-{}-{id}", std::process::id()));
+                    #[cfg_attr(
+                        not(unix),
+                        expect(unused_mut, reason = "only Unix sets the 0o700 mode")
+                    )]
                     let mut builder = fs::DirBuilder::new();
                     #[cfg(unix)]
                     {
@@ -589,9 +587,8 @@ mod pipeline {
         use std::ffi::OsString;
         use std::fs::File;
         use std::io::{self, Read};
-        use std::path::{Component, Path};
-        use std::process::{Child, Command, ExitStatus, Stdio};
-        use std::thread;
+        use std::path::{Component, Path, PathBuf};
+        use std::process::{Command, ExitStatus};
         use std::time::Duration;
 
         pub(super) fn compiler_config(project: Option<&str>, paths: &[&str]) -> Value {
@@ -632,6 +629,7 @@ mod pipeline {
 
         pub(super) fn run_type_checker(
             root: &Path,
+            project_dir: &Path,
             scratch: &Path,
             config_path: &Path,
         ) -> Result<ToolOutput, String> {
@@ -642,7 +640,42 @@ mod pipeline {
                 OsString::from("--project"),
                 config_path.as_os_str().to_owned(),
             ];
-            select_checker(|tool| run_tool(tool, &args, root, scratch))
+            // The project's own compiler (pinned in its `node_modules`) wins over any global one,
+            // so a project on TypeScript 5.4 is checked by 5.4.
+            let bins = sace_host::ProjectBins {
+                start: project_dir,
+                root,
+            };
+            if let Some((tool, executable)) = ["tsgo", "tsc"]
+                .into_iter()
+                .find_map(|tool| project_tool(tool, bins).map(|executable| (tool, executable)))
+            {
+                return run_tool(tool, Some(executable), &args, root, scratch)
+                    .map_err(|error| format!("could not run project {tool}: {error}"));
+            }
+            select_checker(|tool| {
+                run_tool(
+                    tool,
+                    sace_host::resolve_program(tool, None),
+                    &args,
+                    root,
+                    scratch,
+                )
+            })
+        }
+
+        /// `program` in the project's own `node_modules/.bin` (from `bins.start` up to the
+        /// scratch root), through `PATHEXT` on Windows where npm tools are `.cmd` shims.
+        fn project_tool(program: &str, bins: sace_host::ProjectBins<'_>) -> Option<PathBuf> {
+            sace_host::find_program(
+                program,
+                Some(bins),
+                None,
+                std::env::var("PATHEXT").ok().as_deref(),
+                cfg!(windows),
+                Path::is_file,
+            )
+            .map(|path| sace_host::plain_path(&path))
         }
 
         pub(super) fn select_checker(
@@ -670,30 +703,49 @@ mod pipeline {
                     .iter()
                     .map(|path| OsString::from(format!("./{path}"))),
             );
-            run_tool("oxlint", &args, root, scratch)
+            let executable =
+                sace_host::resolve_program("oxlint", Some(sace_host::ProjectBins::only(root)));
+            run_tool("oxlint", executable, &args, root, scratch)
                 .map_err(|error| format!("could not run enabled TypeScript linter oxlint: {error}"))
         }
 
+        /// Default deadline of one external TypeScript tool run; `SACE_TS_EXTERNAL_TIMEOUT_MS`
+        /// overrides it (a cold `tsc` on a large monorepo can need longer).
+        const TOOL_TIMEOUT: Duration = Duration::from_mins(1);
+
+        /// Run `program` from `executable` (resolved through `PATHEXT` by the caller) in the
+        /// plain scratch `root`. A tool found nowhere (`None`) is `NotFound`, so
+        /// [`select_checker`] still falls back from `tsgo` to `tsc`. Past its deadline the tool's
+        /// whole process tree is killed (an npm shim starts the compiler as a separate process).
         fn run_tool(
             program: &str,
+            executable: Option<PathBuf>,
             args: &[OsString],
             root: &Path,
             scratch: &Path,
         ) -> io::Result<ToolOutput> {
+            let Some(executable) = executable else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{program} is not in node_modules/.bin or PATH"),
+                ));
+            };
             let out = scratch.join("tool.stdout");
             let err = scratch.join("tool.stderr");
-            let mut command = Command::new(program);
+            let mut command = Command::new(executable);
             command
                 .args(args)
-                .current_dir(root)
+                .current_dir(sace_host::plain_path(root))
                 .env_clear()
-                .stdin(Stdio::null())
                 .stdout(File::create(&out)?)
                 .stderr(File::create(&err)?);
             for key in [
                 "PATH",
                 "HOME",
+                "USERPROFILE",
                 "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
                 "PATHEXT",
                 "TEMP",
                 "TMP",
@@ -703,57 +755,23 @@ mod pipeline {
                     command.env(key, value);
                 }
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt as _;
-                command.process_group(0);
+            let timeout = sace_host::timeout_from_env("SACE_TS_EXTERNAL_TIMEOUT_MS", TOOL_TIMEOUT);
+            let mut child = sace_host::spawn_in_group(&mut command)?;
+            let exit = sace_host::wait_bounded(&mut child, timeout)?;
+            if exit.timed_out {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "{program} exceeded its {} ms timeout (SACE_TS_EXTERNAL_TIMEOUT_MS)",
+                        timeout.as_millis()
+                    ),
+                ));
             }
-            let mut child = command.spawn()?;
-            for _ in 0..6_000 {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        return Ok(ToolOutput {
-                            status,
-                            stdout: read_tool_output(&out).map_err(io::Error::other)?,
-                            stderr: read_tool_output(&err).map_err(io::Error::other)?,
-                        });
-                    }
-                    Ok(None) => thread::sleep(Duration::from_millis(10)),
-                    Err(error) => {
-                        stop_tool(&mut child);
-                        return Err(io::Error::other(error));
-                    }
-                }
-            }
-            stop_tool(&mut child);
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program} exceeded its 60 second timeout"),
-            ))
-        }
-
-        fn stop_tool(child: &mut Child) {
-            // An npm shim can start the compiler as a separate process.
-            #[cfg(unix)]
-            let mut kill = {
-                let mut command = Command::new("kill");
-                command.args(["-s", "KILL", "--", &format!("-{}", child.id())]);
-                command
-            };
-            #[cfg(windows)]
-            let mut kill = {
-                let mut command = Command::new("taskkill");
-                command.args(["/T", "/F", "/PID", &child.id().to_string()]);
-                command
-            };
-            #[cfg(any(unix, windows))]
-            let _ = kill
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
+            Ok(ToolOutput {
+                status: exit.status,
+                stdout: read_tool_output(&out).map_err(io::Error::other)?,
+                stderr: read_tool_output(&err).map_err(io::Error::other)?,
+            })
         }
 
         fn read_tool_output(path: &Path) -> io::Result<String> {

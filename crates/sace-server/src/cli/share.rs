@@ -102,13 +102,19 @@ fn parse_fingerprint(hex: &str) -> Result<[u8; 32]> {
 }
 
 fn host() -> Result<String> {
-    let tailscale = Command::new("tailscale").args(["ip", "-4"]).output();
-    if let Ok(output) = tailscale
-        && output.status.success()
-        && let Ok(payload) = String::from_utf8(output.stdout)
-        && let Ok(ip) = payload.trim().parse::<IpAddr>()
-    {
-        return Ok(ip.to_string());
+    // `tailscale` on PATH, then the CLI bundled in the macOS app: the App Store and standalone
+    // app installs put no `tailscale` on PATH (#221).
+    for cli in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        if let Ok(output) = Command::new(cli).args(["ip", "-4"]).output()
+            && output.status.success()
+            && let Ok(payload) = String::from_utf8(output.stdout)
+            && let Ok(ip) = payload.trim().parse::<IpAddr>()
+        {
+            return Ok(ip.to_string());
+        }
     }
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket

@@ -20,12 +20,13 @@
 //! * **Optional `terraform validate` / `tofu validate`** behind the opt-in [`VALIDATE_ENV`] flag.
 //!   It never fails a commit because the tool is not installed unless explicitly `require`d.
 
+use sace_host::spawn_bounded;
 use sace_model::{Diagnostic, EdgeKind, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -74,8 +75,6 @@ const NON_REF_ATTRS: &[&str] = &["ignore_changes", "provider", "providers"];
 
 /// Top-level blocks whose bodies name addresses that no longer (or not yet) exist.
 const NON_REF_BLOCKS: &[&str] = &["moved", "removed"];
-
-const POLL_MS: u64 = 10;
 
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -1635,7 +1634,7 @@ fn scratch_dir() -> io::Result<PathBuf> {
 }
 
 /// Run `bin args` in `cwd` with output captured to files in `scratch` (no pipe deadlocks) and a
-/// polling timeout (no clock reads).
+/// timeout that kills the child process tree, including provider plugins.
 fn run_cmd(
     bin: &str,
     args: &[&str],
@@ -1645,33 +1644,23 @@ fn run_cmd(
 ) -> io::Result<(ExitStatus, String, String)> {
     let out_p = scratch.join("stdout.txt");
     let err_p = scratch.join("stderr.txt");
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .current_dir(cwd)
         .env("TF_IN_AUTOMATION", "1")
         .env("TF_INPUT", "0")
-        .stdin(Stdio::null())
         .stdout(fs::File::create(&out_p)?)
-        .stderr(fs::File::create(&err_p)?)
-        .spawn()?;
-    let mut waited = 0u64;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if waited >= timeout_ms {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out after {timeout_ms} ms"),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(POLL_MS));
-        waited = waited.saturating_add(POLL_MS);
-    };
+        .stderr(fs::File::create(&err_p)?);
+    let exit = spawn_bounded(&mut command, Duration::from_millis(timeout_ms))?;
+    if exit.timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out after {timeout_ms} ms"),
+        ));
+    }
     Ok((
-        status,
+        exit.status,
         fs::read_to_string(&out_p).unwrap_or_default(),
         fs::read_to_string(&err_p).unwrap_or_default(),
     ))
@@ -1812,6 +1801,33 @@ mod tests {
     };
     use sace_model::{Container, DependencyEdge, Diagnostic, EdgeKind, Snapshot, SymbolVersion};
     use std::collections::BTreeSet;
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_validator_cannot_leave_a_plugin_running() {
+        use super::{run_cmd, scratch_dir};
+        use std::io;
+        use std::time::Duration;
+
+        let scratch = scratch_dir().expect("scratch directory");
+        let result = run_cmd(
+            "sh",
+            &["-c", "(sleep 1; touch leaked) & echo ready > started; wait"],
+            &scratch,
+            &scratch,
+            400,
+        );
+        let started = scratch.join("started").is_file();
+        std::thread::sleep(Duration::from_secs(1));
+        let leaked = scratch.join("leaked").exists();
+        std::fs::remove_dir_all(scratch).expect("remove scratch directory");
+        assert_eq!(
+            result.expect_err("validator should time out").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(started);
+        assert!(!leaked);
+    }
 
     const MAIN: &str = r#"terraform {
   required_version = ">= 1.6"

@@ -204,8 +204,39 @@ struct SpawnConfig {
 
 impl SpawnConfig {
     /// Start one child as `generation`, with a dedicated thread draining its stdout.
-    fn spawn(&self, generation: u64) -> Result<ProcessPipe, String> {
-        let mut cmd = Command::new(&self.program);
+    fn spawn_child(&self, generation: u64) -> Result<ProcessPipe, String> {
+        let program = if cfg!(windows) {
+            if let Some((_, path)) = self
+                .envs
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            {
+                sace_host::find_program(
+                    &self.program,
+                    None,
+                    Some(std::ffi::OsStr::new(path)),
+                    self.envs
+                        .iter()
+                        .rev()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+                        .map(|(_, value)| value.clone())
+                        .or_else(|| std::env::var("PATHEXT").ok())
+                        .as_deref(),
+                    true,
+                    std::path::Path::is_file,
+                )
+            } else {
+                sace_host::resolve_program(&self.program, None)
+            }
+        } else {
+            None
+        };
+        let mut cmd = Command::new(
+            program
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(&self.program)),
+        );
         cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -390,7 +421,7 @@ impl StdioAdapter {
         envs: &[(&str, &str)],
     ) -> Result<Self, String> {
         let mut adapter = Self::lazy_with_env(language, mode, program, args, envs);
-        let pipe = adapter.config.spawn(0)?;
+        let pipe = adapter.config.spawn_child(0)?;
         let pid = pipe.child.id();
         adapter.state = Mutex::new(Supervised {
             pipe: Some(pipe),
@@ -546,7 +577,7 @@ impl StdioAdapter {
                 std::thread::sleep(delay);
             }
             let generation = st.generation.saturating_add(u64::from(st.started));
-            match self.config.spawn(generation) {
+            match self.config.spawn_child(generation) {
                 Ok(pipe) => {
                     self.child_pid.store(pipe.child.id(), Ordering::Release);
                     st.pipe = Some(pipe);
@@ -1561,5 +1592,39 @@ mod tests {
             "an `ok: false` reply is not a stall"
         );
         assert_eq!(adapter.health().status(), StdioHealthState::Healthy);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::SpawnConfig;
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn starts_a_cmd_shim_on_the_sidecar_path() {
+        let dir = std::env::temp_dir().join(format!("sace-stdio-shim-{}", std::process::id()));
+        fs::create_dir(&dir).expect("create shim directory");
+        fs::write(
+            dir.join("sace-stdio-test.cmd"),
+            "@echo off\r\necho ready\r\n",
+        )
+        .expect("write sidecar shim");
+        let result = SpawnConfig {
+            program: "sace-stdio-test".into(),
+            args: Vec::new(),
+            envs: vec![("PATH".into(), dir.to_string_lossy().into_owned())],
+        }
+        .spawn_child(0);
+        let reply = result.map(|pipe| pipe.replies.recv_timeout(Duration::from_secs(2)));
+        fs::remove_dir_all(dir).expect("remove shim directory");
+        assert_eq!(
+            reply
+                .expect("spawn sidecar shim")
+                .expect("read a reply before the deadline")
+                .expect("read reply from stdout")
+                .trim(),
+            "ready"
+        );
     }
 }

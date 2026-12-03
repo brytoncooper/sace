@@ -2,6 +2,7 @@
 
 use sace_adapter_config::ConfigAdapter;
 use sace_engine::LanguageAdapter;
+use sace_host::{ProjectBins, plain_path, resolve_program, spawn_bounded, timeout_from_env};
 use sace_model::{Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,9 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -132,7 +131,11 @@ pub(crate) fn validate_scoped(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    let checks = checkers().map_err(on_error)?;
+    let root = std::env::var_os("SACE_REPO_ROOT")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let checks = checkers(root.as_deref().map(ProjectBins::only)).map_err(on_error)?;
     if checks.is_empty() {
         return Ok(());
     }
@@ -168,10 +171,11 @@ pub(crate) fn validate_scoped(
         write_input(&scratch, path, contents).map_err(on_error)?;
     }
     let canonical_root = scratch.path().canonicalize().ok();
+    let timeout = timeout_from_env("SACE_PY_EXTERNAL_TIMEOUT_MS", CHECK_TIMEOUT);
     let mut last_failure = None;
     for (checker, program) in checks {
         let result = check_config_safety(checker, &configs)
-            .and_then(|()| check_project(&scratch, checker, &program, &inputs));
+            .and_then(|()| check_project(&scratch, checker, &program, &inputs, timeout));
         match result {
             Ok((status, findings))
                 if status.success() || (status.code() == Some(1) && !findings.is_empty()) =>
@@ -320,7 +324,7 @@ fn lines_before(source: &str, offset: usize) -> u32 {
 }
 
 fn projected_configs(snapshot: &Snapshot) -> Result<BTreeMap<String, String>, String> {
-    let config = ConfigAdapter::new();
+    let config = ConfigAdapter;
     let mut files = BTreeMap::new();
     for container in snapshot.containers.values() {
         let path = Path::new(&container.path_meta);
@@ -358,7 +362,7 @@ fn write_input(scratch: &TempDir, path: &str, source: &str) -> Result<(), String
     result.map_err(|error| format!("could not materialize Python checker input {path:?}: {error}"))
 }
 
-fn checkers() -> Result<Vec<(Checker, OsString)>, String> {
+fn checkers(project: Option<ProjectBins<'_>>) -> Result<Vec<(Checker, OsString)>, String> {
     let mut candidates = vec![
         (Checker::Ty, OsString::from("ty")),
         (Checker::Pyrefly, OsString::from("pyrefly")),
@@ -372,12 +376,12 @@ fn checkers() -> Result<Vec<(Checker, OsString)>, String> {
             Some("mypy") => Checker::Mypy,
             _ => Checker::Pyright,
         };
-        if let Some(program) = find_executable(&configured) {
+        if let Some(program) = find_executable(&configured, project) {
             candidates.retain(|(checker, _)| *checker != parser);
             candidates.push((parser, program.into_os_string()));
         } else if !candidates
             .iter()
-            .any(|(_, name)| find_executable(name).is_some())
+            .any(|(_, name)| find_executable(name, project).is_some())
         {
             return Err(format!(
                 "SACE_PY_CHECKER executable {} was not found",
@@ -393,25 +397,25 @@ fn checkers() -> Result<Vec<(Checker, OsString)>, String> {
     Ok(candidates
         .into_iter()
         .filter_map(|(checker, name)| {
-            find_executable(&name).map(|program| (checker, program.into_os_string()))
+            find_executable(&name, project).map(|program| (checker, program.into_os_string()))
         })
         .collect())
 }
 
-fn find_executable(name: &OsStr) -> Option<PathBuf> {
-    let path = Path::new(name);
-    if path.components().count() > 1 {
-        return path
-            .is_file()
-            .then(|| std::path::absolute(path).ok())
-            .flatten();
-    }
-    let path_env = std::env::var_os("PATH")?;
-    let name_with_extension = path.with_extension(std::env::consts::EXE_EXTENSION);
-    std::env::split_paths(&path_env)
-        .flat_map(|dir| [dir.join(name), dir.join(&name_with_extension)])
-        .find(|path| path.is_file())
-        .and_then(|path| std::path::absolute(path).ok())
+fn find_executable(name: &OsStr, project: Option<ProjectBins<'_>>) -> Option<PathBuf> {
+    let path = if let Some(name) = name.to_str() {
+        resolve_program(name, project)
+    } else {
+        let path = Path::new(name);
+        if path.components().count() > 1 || path.is_absolute() {
+            path.is_file().then(|| path.to_path_buf())
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(path))
+                .find(|candidate| candidate.is_file())
+        }
+    }?;
+    std::path::absolute(path).ok()
 }
 
 fn check_project(
@@ -419,25 +423,33 @@ fn check_project(
     checker: Checker,
     program: &OsStr,
     targets: &[String],
+    timeout: Duration,
 ) -> Result<(ExitStatus, Vec<Finding>), String> {
     let program_name = Path::new(program).display();
     let run = || -> io::Result<_> {
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut child = Command::new(program)
-            .current_dir(scratch.path())
+        let workdir = plain_path(scratch.path());
+        let mut command = Command::new(program);
+        command
+            .current_dir(&workdir)
             .args(checker.flags())
-            .args(targets.iter().map(|path| scratch.path().join(path)))
+            .args(targets.iter().map(|path| workdir.join(path)))
             .env("TY_UV", "off")
             .env("PYTHONSAFEPATH", "1")
             .env_remove("PYTHONPATH")
             .env_remove("PYTHONHOME")
-            .stdin(Stdio::null())
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?;
-        let status = wait_for_checker(&mut child)?;
-        Ok((status, read_output(&mut stdout)?, read_output(&mut stderr)?))
+            .stderr(stderr.try_clone()?);
+        let exit = spawn_bounded(&mut command, timeout)?;
+        if exit.timed_out {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "checker timed out"));
+        }
+        Ok((
+            exit.status,
+            read_output(&mut stdout)?,
+            read_output(&mut stderr)?,
+        ))
     };
     let (status, stdout, stderr) =
         run().map_err(|error| format!("Python checker {program_name}: {error}"))?;
@@ -454,37 +466,6 @@ fn check_project(
         ));
     }
     Ok((status, findings))
-}
-
-fn wait_for_checker(child: &mut Child) -> io::Result<ExitStatus> {
-    let (cancel, cancellation) = mpsc::channel::<()>();
-    let (expired, deadline) = mpsc::channel::<()>();
-    let result = thread::scope(|scope| {
-        thread::Builder::new().spawn_scoped(scope, move || {
-            if cancellation.recv_timeout(CHECK_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let _ = expired.send(());
-            }
-        })?;
-        let result = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {}
-                Err(error) => break Err(error),
-            }
-            if deadline.recv_timeout(Duration::from_millis(10))
-                != Err(mpsc::RecvTimeoutError::Timeout)
-            {
-                break Err(io::Error::new(io::ErrorKind::TimedOut, "checker timed out"));
-            }
-        };
-        drop(cancel);
-        result
-    });
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
 }
 
 fn read_output(file: &mut File) -> io::Result<String> {
@@ -656,6 +637,59 @@ fn check_config_safety(checker: Checker, configs: &BTreeMap<String, String>) -> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn resolves_a_project_pyright_shim() {
+        use super::{ProjectBins, find_executable};
+        use std::ffi::OsStr;
+
+        let repo = tempfile::tempdir().expect("scratch project");
+        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+        let venv = repo.path().join(".venv").join(bin);
+        std::fs::create_dir_all(&venv).expect("venv bin directory");
+        let name = if cfg!(windows) {
+            "pyright.cmd"
+        } else {
+            "pyright"
+        };
+        let shim = venv.join(name);
+        std::fs::write(&shim, "").expect("write checker shim");
+        assert_eq!(
+            find_executable(OsStr::new("pyright"), Some(ProjectBins::only(repo.path()))),
+            Some(shim)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_checker_cannot_leave_a_grandchild_running() {
+        use super::{Checker, check_project};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let scratch = tempfile::tempdir().expect("scratch project");
+        let script = scratch.path().join("checker");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n(sleep 1; touch leaked) &\necho ready > started\nwait\n",
+        )
+        .expect("write checker");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("make checker executable");
+        let failure = check_project(
+            &scratch,
+            Checker::Pyright,
+            script.as_os_str(),
+            &[],
+            Duration::from_millis(400),
+        )
+        .expect_err("checker should time out");
+        assert!(failure.contains("checker timed out"), "{failure}");
+        assert!(scratch.path().join("started").is_file());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!scratch.path().join("leaked").exists());
+    }
+
     use super::{
         Checker, FileProjection, Finding, check_config_safety, parse_mypy, parse_pyrefly,
         parse_pyright, parse_ty, write_input,

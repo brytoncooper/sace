@@ -221,7 +221,7 @@ impl Scratch {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
-        let root = fs::canonicalize(std::env::temp_dir())?;
+        let root = sace_host::canonical_plain(&std::env::temp_dir())?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -312,14 +312,7 @@ fn link_dependencies(source: &Path, target: &Path) -> io::Result<()> {
         }
         let source = entry.path();
         let target = target.join(name);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(source, target)?;
-        #[cfg(windows)]
-        if source.is_dir() {
-            std::os::windows::fs::symlink_dir(source, target)?;
-        } else {
-            std::os::windows::fs::symlink_file(source, target)?;
-        }
+        sace_host::link_any(&source, &target)?;
     }
     Ok(())
 }
@@ -359,14 +352,11 @@ fn stage_project(
     Ok(())
 }
 
-fn find_checker(root: &Path, tool: Checker) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let executable = format!("{}.cmd", tool.executable());
-    #[cfg(not(windows))]
-    let executable = tool.executable().to_owned();
-    root.ancestors()
-        .map(|dir| dir.join("node_modules").join(".bin").join(&executable))
-        .find(|path| path.is_file())
+fn find_checker(start: &Path, root: &Path, tool: Checker) -> Option<PathBuf> {
+    sace_host::resolve_program(
+        tool.executable(),
+        Some(sace_host::ProjectBins { start, root }),
+    )
 }
 
 fn run_checker(
@@ -378,10 +368,11 @@ fn run_checker(
     let output = scratch.join("checker-output");
     let stdout = fs::File::create(&output)?;
     let stderr = stdout.try_clone()?;
+    let home = sace_host::plain_path(scratch);
     let mut command = Command::new(executable);
     command
         .args(tool.args())
-        .current_dir(workdir)
+        .current_dir(sace_host::plain_path(workdir))
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
@@ -390,49 +381,24 @@ fn run_checker(
         .env("NO_COLOR", "1")
         .env("FORCE_COLOR", "0")
         .env("ASTRO_TELEMETRY_DISABLED", "1")
-        .env("HOME", scratch)
-        .env("USERPROFILE", scratch);
+        .env("HOME", &home)
+        .env("USERPROFILE", &home);
     for key in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
     }
-    let timeout = std::env::var("SACE_SFC_EXTERNAL_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map_or(Duration::from_mins(2), Duration::from_millis);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+    let timeout =
+        sace_host::timeout_from_env("SACE_SFC_EXTERNAL_TIMEOUT_MS", Duration::from_mins(2));
+    let exit = sace_host::spawn_bounded(&mut command, timeout)?;
+    if exit.timed_out {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "checker timed out"));
     }
-    let mut child = command.spawn()?;
-    let poll = Duration::from_millis(20);
-    let mut remaining_polls = timeout.as_millis().div_ceil(poll.as_millis());
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if remaining_polls == 0 {
-            #[cfg(unix)]
-            let _ = Command::new("/bin/kill")
-                .args(["-s", "KILL", "--", &format!("-{}", child.id())])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "checker timed out"));
-        }
-        remaining_polls -= 1;
-        std::thread::sleep(poll);
-    };
     let mut bytes = Vec::new();
     fs::File::open(output)?
         .take(8 * 1024 * 1024)
         .read_to_end(&mut bytes)?;
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    Ok((exit.status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn checker_workdir<'a>(
@@ -457,13 +423,13 @@ fn external_diagnostics(
     paths: &BTreeSet<&str>,
     to_check: &BTreeSet<SymbolId>,
 ) -> io::Result<Vec<Diagnostic>> {
-    let root = fs::canonicalize(root)?;
+    let root = sace_host::canonical_plain(root)?;
     let checkers: BTreeMap<_, _> = paths
         .iter()
         .filter_map(|path| {
             let checker = Checker::for_path(path)?;
             let workdir = checker_workdir(Path::new(path), &root, files);
-            let executable = find_checker(&root.join(workdir), checker)?;
+            let executable = find_checker(&root.join(workdir), &root, checker)?;
             Some(((checker, workdir), executable))
         })
         .collect();
@@ -511,7 +477,7 @@ fn external_diagnostics(
 }
 
 fn checker_path(project: &Path, workdir: &Path, path: &str) -> Option<String> {
-    let path = Path::new(path);
+    let path = sace_host::plain_path(Path::new(path));
     let relative = if path.is_absolute() {
         path.strip_prefix(project).ok()?.to_path_buf()
     } else {
@@ -813,6 +779,32 @@ fn external_enabled() -> bool {
 mod tests {
     use super::{Checker, ExternalIssue, diagnostic_at, fast_syntax, source_offset};
     use sace_model::SymbolMapEntry;
+
+    #[cfg(windows)]
+    #[test]
+    fn checker_shim_runs_from_the_project_overlay() {
+        use super::{Scratch, find_checker, run_checker};
+        use std::fs;
+
+        let repo = Scratch::new().expect("scratch repo");
+        let binaries = repo.0.join("node_modules/.bin");
+        fs::create_dir_all(&binaries).expect("checker bin directory");
+        fs::write(
+            binaries.join("vue-tsc.cmd"),
+            "@echo off\r\nif not exist marker exit /b 2\r\necho checked\r\n",
+        )
+        .expect("write fake checker shim");
+        let executable = find_checker(&repo.0, &repo.0, Checker::Vue).expect("resolve shim");
+        let scratch = Scratch::new().expect("scratch workspace");
+        let workdir = scratch.0.join("project");
+        fs::create_dir(&workdir).expect("create project directory");
+        fs::write(workdir.join("marker"), "").expect("write marker");
+        let verbatim = fs::canonicalize(&workdir).expect("canonical working directory");
+        let (status, output) =
+            run_checker(Checker::Vue, &executable, &verbatim, &scratch.0).expect("run checker");
+        assert!(status.success(), "{status}: {output}");
+        assert_eq!(output.trim(), "checked");
+    }
 
     #[test]
     fn vue_tsc_diagnostics() {

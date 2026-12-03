@@ -429,9 +429,12 @@ mod macos {
 
         let plist = plist_path(home);
         let uid = checked(Command::new("/usr/bin/id").arg("-u"))?;
-        let uid = String::from_utf8_lossy(&uid.stdout);
-        let domain = format!("gui/{}", uid.trim());
-        let target = format!("{domain}/{LABEL}");
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+        // An Aqua login has `gui/<uid>`; an SSH-only or headless session does not, and the agent
+        // lives in `user/<uid>` there. Status and stop search both, so an agent bootstrapped
+        // over SSH is still found (and never loaded twice) from a later GUI login.
+        let gui = domain_exists(&format!("gui/{uid}"))?;
+        let domains = launchd_domains(&uid, gui);
 
         match action {
             Action::Install => {
@@ -440,28 +443,28 @@ mod macos {
                     &plist,
                     &render(argv, path_text(&stdout)?, path_text(&stderr)?),
                 )?;
-                start(&domain, &target, &plist)?;
+                start(&domains, &plist)?;
             }
             Action::Uninstall => {
                 if require_managed(&plist)? {
-                    stop(&target)?;
+                    stop(&domains)?;
                     fs::remove_file(plist)?;
                 }
             }
-            Action::Start => start(&domain, &target, &plist)?,
+            Action::Start => start(&domains, &plist)?,
             Action::Stop => {
                 if require_managed(&plist)? {
-                    stop(&target)?;
+                    stop(&domains)?;
                 }
             }
             Action::Restart => {
                 if require_managed(&plist)? {
-                    stop(&target)?;
+                    stop(&domains)?;
                 }
-                start(&domain, &target, &plist)?;
+                start(&domains, &plist)?;
             }
             Action::Status => {
-                if let Some(output) = status(&target)? {
+                if let Some(output) = loaded(&domains)? {
                     let raw = String::from_utf8_lossy(&output.stdout);
                     let state = parse_status(&raw).ok_or_else(|| {
                         io::Error::other("launchctl did not report a service state")
@@ -478,14 +481,35 @@ mod macos {
         Ok(())
     }
 
-    fn start(domain: &str, target: &str, plist: &Path) -> io::Result<()> {
+    /// The launchd domains that may hold the agent, the one a new agent is bootstrapped into
+    /// first: `gui/<uid>` when that domain exists, then `user/<uid>`.
+    pub(super) fn launchd_domains(uid: &str, gui_exists: bool) -> Vec<String> {
+        let user = format!("user/{uid}");
+        if gui_exists {
+            vec![format!("gui/{uid}"), user]
+        } else {
+            vec![user]
+        }
+    }
+
+    /// `launchctl print <domain>` succeeds (it exits `112` for a domain that does not exist).
+    fn domain_exists(domain: &str) -> io::Result<bool> {
+        let output = Command::new("/bin/launchctl")
+            .args(["print", domain])
+            .output()?;
+        Ok(output.status.success())
+    }
+
+    fn start(domains: &[String], plist: &Path) -> io::Result<()> {
         if !require_managed(plist)? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "run sace service install first",
             ));
         }
-        if status(target)?.is_none() {
+        if loaded(domains)?.is_none()
+            && let Some(domain) = domains.first()
+        {
             checked(
                 Command::new("/bin/launchctl")
                     .args(["bootstrap", domain])
@@ -495,11 +519,24 @@ mod macos {
         Ok(())
     }
 
-    fn stop(target: &str) -> io::Result<()> {
-        if status(target)?.is_some() {
-            checked(Command::new("/bin/launchctl").args(["bootout", target]))?;
+    fn stop(domains: &[String]) -> io::Result<()> {
+        for domain in domains {
+            let target = format!("{domain}/{LABEL}");
+            if status(&target)?.is_some() {
+                checked(Command::new("/bin/launchctl").args(["bootout", &target]))?;
+            }
         }
         Ok(())
+    }
+
+    /// `launchctl print` of the agent in the first of `domains` that holds it.
+    fn loaded(domains: &[String]) -> io::Result<Option<std::process::Output>> {
+        for domain in domains {
+            if let Some(output) = status(&format!("{domain}/{LABEL}"))? {
+                return Ok(Some(output));
+            }
+        }
+        Ok(None)
     }
 
     fn status(target: &str) -> io::Result<Option<std::process::Output>> {
@@ -508,14 +545,23 @@ mod macos {
         let output = command.output()?;
         if output.status.success() {
             Ok(Some(output))
-        } else if String::from_utf8_lossy(&output.stderr)
-            .to_ascii_lowercase()
-            .contains("could not find service")
-        {
+        } else if is_missing(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        ) {
             Ok(None)
         } else {
             Err(command_error(&command, &output))
         }
+    }
+
+    /// A failed `launchctl print` that means "not loaded": exit `113` (no such service) or `112`
+    /// (no such domain, e.g. `gui/<uid>` over SSH), or older releases' stderr saying so.
+    pub(super) fn is_missing(code: Option<i32>, stderr: &str) -> bool {
+        let stderr = stderr.to_ascii_lowercase();
+        matches!(code, Some(112 | 113))
+            || stderr.contains("could not find service")
+            || stderr.contains("could not find domain")
     }
 
     pub(super) fn render(argv: &[&str], stdout: &str, stderr: &str) -> String {
@@ -844,5 +890,27 @@ mod tests {
             Some("stopped")
         );
         assert_eq!(macos::parse_status("Could not find service"), None);
+    }
+
+    /// #221: an SSH or headless session has no `gui/<uid>` domain, so the agent goes to
+    /// `user/<uid>`; `launchctl print` reports a missing service or domain by exit status.
+    #[test]
+    fn launchd_falls_back_to_the_user_domain_and_reads_missing_from_exit_codes() {
+        assert_eq!(macos::launchd_domains("501", true), ["gui/501", "user/501"]);
+        assert_eq!(macos::launchd_domains("501", false), ["user/501"]);
+        assert!(macos::is_missing(Some(113), ""));
+        assert!(macos::is_missing(
+            Some(112),
+            "Bad request.\nCould not find domain for user gui: 501"
+        ));
+        assert!(macos::is_missing(
+            Some(1),
+            "Could not find service \"com.sace.server\" in domain for uid: 501"
+        ));
+        assert!(!macos::is_missing(
+            Some(1),
+            "Could not print domain: 1: Operation not permitted"
+        ));
+        assert!(!macos::is_missing(None, ""));
     }
 }

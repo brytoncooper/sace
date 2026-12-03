@@ -635,10 +635,13 @@ mod lean_sidecar {
         use sace_model::{Diagnostic, ProjectedContainer, Snapshot};
         use std::collections::{BTreeMap, BTreeSet};
         use std::ffi::OsStr;
-        use std::fs;
         use std::path::{Path, PathBuf};
-        use std::process::{Command, Output};
+        use std::process::{Command, Output, Stdio};
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        use std::{fs, io};
+
+        const CHECK_TIMEOUT: Duration = Duration::from_mins(2);
 
         const SKIP: &[&str] = &[
             ".git",
@@ -692,10 +695,12 @@ mod lean_sidecar {
         }
 
         pub(crate) fn source_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-            let listing = Command::new("git")
-                .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
-                .current_dir(root)
-                .output();
+            let listing = bounded_output(
+                Command::new("git")
+                    .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
+                    .current_dir(root),
+                Duration::from_secs(10),
+            );
             if let Ok(listing) = listing
                 && listing.status.success()
             {
@@ -807,14 +812,74 @@ mod lean_sidecar {
 
         fn lean_tool(executable: &str) -> PathBuf {
             std::env::var_os("ELAN_HOME")
+                .filter(|home| !home.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan")))
+                .or_else(|| {
+                    ["HOME", "USERPROFILE"]
+                        .into_iter()
+                        .filter_map(std::env::var_os)
+                        .find(|home| !home.is_empty())
+                        .map(|home| PathBuf::from(home).join(".elan"))
+                })
                 .map(|home| {
                     home.join("bin")
                         .join(format!("{executable}{}", std::env::consts::EXE_SUFFIX))
                 })
                 .filter(|tool| tool.is_file())
                 .unwrap_or_else(|| PathBuf::from(executable))
+        }
+
+        fn bounded_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+            // Files keep the wait independent of stdout/stderr capacity and inherited pipes.
+            let capture = Mirror::new().map_err(io::Error::other)?;
+            let stdout = capture.path.join("stdout");
+            let stderr = capture.path.join("stderr");
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(fs::File::create(&stdout)?)
+                .stderr(fs::File::create(&stderr)?)
+                .spawn()?;
+            let poll = Duration::from_millis(10);
+            let mut remaining = timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if !remaining.is_zero() => {
+                        let delay = remaining.min(poll);
+                        std::thread::sleep(delay);
+                        remaining -= delay;
+                    }
+                    result => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(result.err().unwrap_or_else(|| {
+                            io::Error::new(io::ErrorKind::TimedOut, "command timed out")
+                        }));
+                    }
+                }
+            };
+            Ok(Output {
+                status,
+                stdout: fs::read(stdout)?,
+                stderr: fs::read(stderr)?,
+            })
+        }
+
+        #[cfg(all(test, unix))]
+        mod tests {
+            use super::bounded_output;
+            use std::io;
+            use std::process::Command;
+            use std::time::Duration;
+
+            #[test]
+            fn terminates_a_stalled_validation_command() {
+                let mut command = Command::new("sh");
+                command.args(["-c", "exec sleep 15"]);
+                let error = bounded_output(&mut command, Duration::from_millis(50))
+                    .expect_err("command should time out");
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
         }
 
         fn output_diagnostics(
@@ -984,9 +1049,7 @@ mod lean_sidecar {
                         command.arg("-DwarningAsError=true").arg(relative);
                         (self.path.as_path(), command)
                     };
-                    let output = command
-                        .current_dir(cwd)
-                        .output()
+                    let output = bounded_output(command.current_dir(cwd), CHECK_TIMEOUT)
                         .map_err(|error| format!("could not check {target}: {error}"))?;
                     diagnostics.extend(output_diagnostics(&output, &self.path, cwd, &projected));
                 }
