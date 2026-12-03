@@ -1,4 +1,4 @@
-use super::{BoundedSnapshotCache, MASK_SYM, ReadPool, SqliteStore, backend};
+use super::{BoundedSnapshotCache, MASK_SYM, ReadPool, SqliteStore, backend, check_schema_version};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sace_engine::{ObjectStore, StoreError};
 use std::path::Path;
@@ -15,6 +15,7 @@ impl SqliteStore {
             .map_err(backend)?;
         // Pin one WAL read snapshot for the lifetime of this short-lived reader.
         conn.execute_batch("BEGIN DEFERRED").map_err(backend)?;
+        check_schema_version(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             cache: Mutex::new(BoundedSnapshotCache::new(1)),

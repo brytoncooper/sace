@@ -22,6 +22,38 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+/// Current `SQLite` `PRAGMA user_version` for the main SACE repository store ([`SqliteStore`]).
+///
+/// Governs the repository store only; the separate external dependency cache ([`dep_index`])
+/// versions its own cache files via [`dep_index::DEP_INDEX_FORMAT`].
+///
+/// - `0`: legacy pre-versioning databases (upgraded in place to `1` on writer open).
+/// - `1`: baseline schema version covering all tables initialized by [`SqliteStore`] and
+///   [`durable_tx`].
+/// - `> SCHEMA_VERSION`: created by a newer version of SACE; refused fail-closed without
+///   mutating the database.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Read `PRAGMA user_version` from `conn` and fail closed if the database was created by a newer
+/// (or invalid negative) schema version. Returns the validated version (`0..=SCHEMA_VERSION`)
+/// without mutating the database.
+pub(crate) fn check_schema_version(conn: &Connection) -> Result<u32, StoreError> {
+    let raw: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(backend)?;
+    if raw < 0 {
+        return Err(StoreError::Backend(format!(
+            "invalid SACE database schema version {raw} (this binary supports up to v{SCHEMA_VERSION}); database header may be corrupted"
+        )));
+    }
+    if raw > i64::from(SCHEMA_VERSION) {
+        return Err(StoreError::Backend(format!(
+            "database was created by a newer version of SACE (schema v{raw}, this binary supports up to v{SCHEMA_VERSION}); upgrade SACE to open this database"
+        )));
+    }
+    u32::try_from(raw).map_err(backend)
+}
+
 // ── Blob codec ──────────────────────────────────────────────────────────────
 //
 // `symbol_blobs.payload` / `container_blobs.payload` are stored as `b"ZSTD"` + a zstd frame of the
@@ -365,6 +397,10 @@ impl SqliteStore {
     }
 
     fn init_conn(conn: Connection, cache_cap: usize) -> Result<Self, StoreError> {
+        // Fail closed BEFORE `PRAGMA journal_mode = WAL` or any DDL so a database created by a
+        // newer version of SACE is never mutated on disk.
+        let existing_version = check_schema_version(&conn)?;
+
         conn.execute_batch(
             r"
             PRAGMA journal_mode = WAL;
@@ -632,6 +668,10 @@ impl SqliteStore {
         )
         .map_err(|e| StoreError::SnapshotNotFound(format!("sqlite schema init failed: {e}")))?;
         durable_tx::init_schema(&conn)?;
+        if existing_version < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+                .map_err(backend)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -5095,6 +5135,7 @@ impl ReadPool {
                 ",
             )
             .map_err(backend)?;
+            check_schema_version(&conn)?;
             slots.push(Mutex::new(conn));
         }
         Ok(Self {
@@ -7003,6 +7044,291 @@ mod overlay_head_index_tests {
                 "{table}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_version_tests {
+    use super::{ReadPool, SCHEMA_VERSION, SqliteStore};
+    use rusqlite::{Connection, OpenFlags};
+    use sace_engine::StoreError;
+    use sace_model::{Container, Contract, Snapshot, SymbolVersion};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDb(PathBuf);
+
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!(
+                "sace-schema-version-{label}-{}-{seq}.db",
+                std::process::id()
+            )))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn sidecar(&self, suffix: &str) -> PathBuf {
+            let mut p = self.0.clone().into_os_string();
+            p.push(suffix);
+            PathBuf::from(p)
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(self.sidecar(suffix));
+            }
+        }
+    }
+
+    fn read_user_version(path: &Path) -> i64 {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn sample_snapshot() -> Snapshot {
+        let mut sv = SymbolVersion {
+            symbol_id: "sym_greet".into(),
+            alive: true,
+            language: "rust".into(),
+            kind: "function".into(),
+            display_name: "greet".into(),
+            namespace: "value".into(),
+            container_id: "ctr_lib".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: "pub fn greet() -> &'static str { \"hello\" }".into(),
+            doc: String::new(),
+            contract: Contract::new("rust", "pub fn greet() -> &'static str;"),
+            refs: BTreeSet::new(),
+            order_rank: 1,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        let mut syms = BTreeMap::new();
+        syms.insert(sv.symbol_id.clone(), sv);
+        let mut ctrs = BTreeMap::new();
+        ctrs.insert(
+            "ctr_lib".into(),
+            Container::new("ctr_lib", "rust", "module", "src/lib.rs", false),
+        );
+        Snapshot::from_maps(syms, ctrs)
+    }
+
+    #[test]
+    fn new_db_stamps_schema_version_and_reopens_cleanly() {
+        assert_eq!(SCHEMA_VERSION, 1);
+
+        // In-memory store stamps SCHEMA_VERSION.
+        let mem = SqliteStore::open_in_memory(4).unwrap();
+        let mem_ver: i64 = mem
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mem_ver, i64::from(SCHEMA_VERSION));
+
+        // File-backed store stamps SCHEMA_VERSION and reopens cleanly across all openers.
+        let tmp = TempDb::new("fresh");
+        let snap = sample_snapshot();
+        let root_cid = {
+            let mut store = SqliteStore::open(tmp.path(), 4).unwrap();
+            store.ensure_root(snap.clone(), "main").unwrap()
+        };
+        assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
+
+        let reopened = SqliteStore::open(tmp.path(), 4).unwrap();
+        let (commit, got) = reopened.head_snapshot("main").unwrap();
+        assert_eq!(commit.commit_id, root_cid);
+        assert_eq!(got.snapshot_id, snap.snapshot_id);
+        drop(reopened);
+
+        let reader = SqliteStore::open_status_reader(tmp.path()).unwrap();
+        assert_eq!(reader.status_ref_head("main").unwrap(), Some(root_cid));
+        drop(reader);
+
+        let pool = ReadPool::open(tmp.path(), 2).unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn legacy_v0_db_upgrades_in_place_and_readers_accept_v0_and_v1() {
+        let tmp = TempDb::new("legacy_v0");
+        let snap = sample_snapshot();
+        let root_cid = {
+            let mut store = SqliteStore::open(tmp.path(), 4).unwrap();
+            store.ensure_root(snap.clone(), "main").unwrap()
+        };
+
+        // Simulate a legacy pre-versioning database (`PRAGMA user_version = 0`).
+        {
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.execute_batch("PRAGMA user_version = 0; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        assert_eq!(read_user_version(tmp.path()), 0);
+
+        // Read-only openers accept v0 without modifying `PRAGMA user_version`.
+        {
+            let reader = SqliteStore::open_status_reader(tmp.path()).unwrap();
+            assert_eq!(
+                reader.status_ref_head("main").unwrap(),
+                Some(root_cid.clone())
+            );
+            assert_eq!(reader.status_symbol_count(&snap.snapshot_id).unwrap(), 1);
+        }
+        {
+            let pool = ReadPool::open(tmp.path(), 2).unwrap();
+            assert_eq!(pool.len(), 2);
+        }
+        assert_eq!(
+            read_user_version(tmp.path()),
+            0,
+            "read-only openers must not write PRAGMA user_version"
+        );
+
+        // Writer open upgrades 0 -> 1 in place with zero data loss.
+        {
+            let store = SqliteStore::open(tmp.path(), 4).unwrap();
+            let (commit, got) = store.head_snapshot("main").unwrap();
+            assert_eq!(commit.commit_id, root_cid);
+            assert_eq!(got.snapshot_id, snap.snapshot_id);
+            assert_eq!(
+                got.symbols.get("sym_greet").unwrap().body,
+                "pub fn greet() -> &'static str { \"hello\" }"
+            );
+            assert_eq!(
+                got.containers.get("ctr_lib").unwrap().path_meta,
+                "src/lib.rs"
+            );
+        }
+        assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
+
+        // Read-only openers also open the upgraded v1 DB cleanly.
+        {
+            let reader = SqliteStore::open_status_reader(tmp.path()).unwrap();
+            assert_eq!(reader.status_ref_head("main").unwrap(), Some(root_cid));
+            assert_eq!(reader.status_symbol_count(&snap.snapshot_id).unwrap(), 1);
+        }
+        {
+            let pool = ReadPool::open(tmp.path(), 2).unwrap();
+            assert_eq!(pool.len(), 2);
+        }
+    }
+
+    #[test]
+    fn future_schema_version_refused_by_writer_and_readers_without_mutation() {
+        let tmp = TempDb::new("future_v99");
+        {
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE future_sentinel (k TEXT PRIMARY KEY);
+                 INSERT INTO future_sentinel VALUES ('untouched');
+                 PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(tmp.path()).unwrap();
+
+        let assert_future_err = |err: StoreError, label: &str| {
+            assert!(
+                matches!(err, StoreError::Backend(_)),
+                "{label}: expected StoreError::Backend, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("v99") && msg.contains(&format!("v{SCHEMA_VERSION}")),
+                "{label}: expected version numbers in error, got: {msg}"
+            );
+            assert!(
+                msg.to_ascii_lowercase().contains("upgrade"),
+                "{label}: expected upgrade guidance in error, got: {msg}"
+            );
+        };
+
+        assert_future_err(
+            SqliteStore::open(tmp.path(), 4).unwrap_err(),
+            "SqliteStore::open",
+        );
+        assert_future_err(
+            SqliteStore::open_with_pool(tmp.path(), 4, 2).unwrap_err(),
+            "SqliteStore::open_with_pool",
+        );
+        assert_future_err(
+            SqliteStore::open_status_reader(tmp.path()).unwrap_err(),
+            "SqliteStore::open_status_reader",
+        );
+        assert_future_err(
+            ReadPool::open(tmp.path(), 2).err().unwrap(),
+            "ReadPool::open",
+        );
+
+        assert_eq!(
+            std::fs::read(tmp.path()).unwrap(),
+            before,
+            "refused future DB must not be modified on disk"
+        );
+        assert!(
+            !tmp.sidecar("-wal").exists() && !tmp.sidecar("-shm").exists(),
+            "refused future DB must not have WAL sidecar files created"
+        );
+        assert_eq!(read_user_version(tmp.path()), 99);
+    }
+
+    #[test]
+    fn negative_schema_version_refused_without_mutation() {
+        let tmp = TempDb::new("negative_v");
+        {
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.execute_batch("CREATE TABLE sentinel (x INTEGER); PRAGMA user_version = -1;")
+                .unwrap();
+        }
+        let before = std::fs::read(tmp.path()).unwrap();
+
+        for (label, err) in [
+            (
+                "SqliteStore::open",
+                SqliteStore::open(tmp.path(), 4).unwrap_err(),
+            ),
+            (
+                "SqliteStore::open_status_reader",
+                SqliteStore::open_status_reader(tmp.path()).unwrap_err(),
+            ),
+            (
+                "ReadPool::open",
+                ReadPool::open(tmp.path(), 2).err().unwrap(),
+            ),
+        ] {
+            assert!(
+                matches!(err, StoreError::Backend(_)),
+                "{label}: expected StoreError::Backend, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("-1"),
+                "{label}: expected invalid version in error, got: {msg}"
+            );
+        }
+
+        assert_eq!(
+            std::fs::read(tmp.path()).unwrap(),
+            before,
+            "refused negative-version DB must not be modified on disk"
+        );
     }
 }
 
