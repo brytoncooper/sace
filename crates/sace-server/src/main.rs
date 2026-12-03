@@ -109,6 +109,10 @@ Commands:
                <spec> = lang=builtin | lang=program[,arg...] | lang=[\"program\",\"arg\",...]
   proxy        Stdio-to-HTTPS MCP bridge for local clients
                  proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
+                       [--call-timeout-secs <s> (4200; 0 = none)]
+                   fails fast on a server protocol/minor-version mismatch, answers a call that
+                   gets no reply or progress within the timeout with an error, and transparently
+                   re-initializes after SESSION_NOT_FOUND (server restarted with a new key)
   apply-delta  Fetch and overlay a tx/snapshot delta inside a VM
                  apply-delta --url <https://.../delta> (--token <tok> | $SACE_TOKEN) --out <dir>
                              [--ca <pem>] [--max-retries <n>]
@@ -1191,7 +1195,13 @@ const RESTART_NOTE_ADAPTERS: &str = "sace-server: note: a running `serve` hot-sw
      adapters within a few seconds (or at once via `POST /v1/admin/reload`); no restart needed";
 
 async fn cmd_proxy(raw: &[String]) -> Result<(), CliError> {
-    let args = Args::parse(raw, &[], &["url", "token", "ca", "max-retries"])?;
+    /// Upper bound of `--call-timeout-secs` (one week).
+    const MAX_CALL_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+    let args = Args::parse(
+        raw,
+        &[],
+        &["url", "token", "ca", "max-retries", "call-timeout-secs"],
+    )?;
     args.no_positional("proxy")?;
     let cfg = sace_server::proxy::ProxyConfig {
         endpoint_url: args.required("url")?.to_string(),
@@ -1199,8 +1209,19 @@ async fn cmd_proxy(raw: &[String]) -> Result<(), CliError> {
         ca_pem: args.opt("ca").map(PathBuf::from),
         max_retries: args.parsed("max-retries", 3)?,
     };
+    let call_timeout_secs: u64 = args.parsed(
+        "call-timeout-secs",
+        sace_server::proxy::DEFAULT_CALL_TIMEOUT.as_secs(),
+    )?;
+    if call_timeout_secs > MAX_CALL_TIMEOUT_SECS {
+        return err(format!(
+            "--call-timeout-secs must be at most {MAX_CALL_TIMEOUT_SECS} (0 disables the deadline)"
+        ));
+    }
+    let call_timeout = (call_timeout_secs > 0).then(|| Duration::from_secs(call_timeout_secs));
+    let client = sace_server::proxy::HttpMcpClient::new(&cfg)?;
     // stdout carries only JSON-RPC replies; diagnostics go to stderr.
-    sace_server::proxy::run_stdio_proxy(cfg).await?;
+    sace_server::proxy::run_stdio_client_with(client, call_timeout).await?;
     Ok(())
 }
 

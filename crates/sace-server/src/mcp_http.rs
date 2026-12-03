@@ -123,6 +123,11 @@ pub mod rpc_code {
     pub const OVERLOADED: i64 = -32029;
     /// The authenticated caller or repository policy forbids the write.
     pub const POLICY_DENIED: i64 = -32030;
+    /// `sace-server proxy` only: the server's protocol or minor version differs from the
+    /// proxy's, so the proxy refuses to forward calls until the MCP client restarts it.
+    pub const PROXY_VERSION_MISMATCH: i64 = -32012;
+    /// `sace-server proxy` only: neither a reply nor progress arrived within the call deadline.
+    pub const PROXY_CALL_TIMEOUT: i64 = -32013;
 }
 
 /// HTTP status a single-message `POST` answers with for a backend JSON-RPC error `code`.
@@ -1131,6 +1136,10 @@ async fn initialize<E>(ctx: &CallCtx<E>, id: Value, params: &Value) -> Value {
             "protocolVersion": negotiated,
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "sace-server", "version": env!("CARGO_PKG_VERSION") },
+            "_meta": {
+                (META_SACE_PROTOCOL): SACE_PROTOCOL_VERSION,
+                (META_SACE_BUILD): env!("CARGO_PKG_VERSION"),
+            },
             "instructions": instructions,
         }),
     )
@@ -4598,3 +4607,15 @@ fn execute_backend_tool<E>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> {
     }
     Some(reply)
 }
+
+/// Generation of SACE's own MCP wire contract (session ids, `Idempotency-Key`, streamed
+/// progress, error codes) on top of [`PROTOCOL_VERSION`], reported in the `initialize` result's
+/// `_meta` under [`META_SACE_PROTOCOL`]. Bump it whenever an older `sace-server proxy` could no
+/// longer talk to this server correctly: a proxy fails fast on `initialize` when it differs.
+pub const SACE_PROTOCOL_VERSION: u64 = 1;
+
+/// `initialize` result `_meta` key carrying [`SACE_PROTOCOL_VERSION`].
+pub const META_SACE_PROTOCOL: &str = "dev.sace/protocol";
+
+/// `initialize` result `_meta` key carrying the server's build version (`CARGO_PKG_VERSION`).
+pub const META_SACE_BUILD: &str = "dev.sace/build";

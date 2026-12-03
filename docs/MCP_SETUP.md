@@ -118,6 +118,20 @@ SACE_TOKEN="<YOUR_TOKEN>" ~/.sace/bin/sace-server proxy \
   --url http://127.0.0.1:8443/v1/repos/myrepo/mcp
 ```
 
+The proxy guards against going stale under a long-lived MCP client:
+
+- **Version handshake:** if the server's SACE protocol or `major.minor` version differs from the
+  proxy binary's, `initialize` (and every later request) fails at once with JSON-RPC error
+  `-32012` and a diagnostic telling you to restart the MCP client so it relaunches the current
+  `sace-server proxy`. A patch-level difference is accepted.
+- **Call deadline:** a request that gets neither a reply nor a progress notification within
+  `--call-timeout-secs` (default 4200 s, longer than the longest `run_tests`; `0` disables it)
+  is answered with error `-32013` instead of hanging. Every `notifications/progress` restarts
+  the deadline, so a long call that keeps streaming progress is never cut off.
+- **Re-initialize:** when the server answers `-32002` (`SESSION_NOT_FOUND`, e.g. it restarted
+  with a new session key), the proxy replays the client's original `initialize`, adopts the new
+  session and retries the request once, transparently to the client.
+
 ## 4. Onboard Repositories Dynamically over HTTPS
 
 A running `sace-server` onboards new repositories over `POST /v1/repos`, with no CLI access to its data dir and **no restart or reload**. This is the HTTPS equivalent of `sace-server repo register --adapter ... --import` from [§1](#1-build--register-a-repository): the repo is served by the very next request, over REST and Streamable HTTP MCP alike.
@@ -303,7 +317,7 @@ sace doctor --runtime: `myrepo` is healthy
 | Check | Passes when | Fails when |
 |---|---|---|
 | `server` | `GET /healthz` and `/readyz` answer | the server is down, or `--url` / `--ca` is wrong |
-| `mcp` | a **fresh** `sace-server proxy` child completes `initialize` + `list_branches` | the token is bad or revoked, the repo is unknown, or the tool call errors (a version mismatch between this binary and the server is a `warn`) |
+| `mcp` | a **fresh** `sace-server proxy` child completes `initialize` + `list_branches` | the token is bad or revoked, the repo is unknown, or the tool call errors (a patch-level version difference between this binary and the server is a `warn`; a protocol or minor-version mismatch fails the proxy's `initialize`) |
 | `token` | `tools/list` (full profile) shows a role at least `--min-role` (default `read`) | the role is lower |
 | `git` | `origin-main` exists, `main` contains it, and it matches the remote's `HEAD` (`git ls-remote` in `repo_root`) | `main` lost `origin-main` (a pull did not merge), or a Git checkout was never pulled (a remote that moved, or no remote / an unreachable one, is a `warn`) |
 | `repo_root` | the host checkout is at the last pulled Git commit (what `run_tests` scaffolds from) | it is elsewhere or missing (tracked host edits are a `warn`) |

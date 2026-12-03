@@ -261,13 +261,7 @@ async fn requests_without_a_progress_token_keep_the_plain_json_reply() {
 #[tokio::test]
 async fn the_proxy_relays_progress_to_stdout_while_the_server_works() {
     let (addr, backend) = serve().await;
-    let mut client = HttpMcpClient::new(&ProxyConfig {
-        endpoint_url: format!("http://{addr}/v1/repos/{REPO}/mcp"),
-        bearer_token: TOKEN.to_string(),
-        ca_pem: None,
-        max_retries: 0,
-    })
-    .unwrap();
+    let mut client = proxy_client(addr);
     let token = json!(7);
     let input = format!(
         "{}\n{}\n{}\n",
@@ -353,4 +347,159 @@ async fn one_hundred_fifty_concurrent_sessions_for_one_agent_never_evict_the_fir
                        "params": { "name": "head", "arguments": {} } });
     let resp = post(addr, Some(&first), "application/json", &head).await;
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// Serve the MCP router (with a fresh ephemeral session key) for `backend` on `listener`.
+fn serve_on(listener: TcpListener, backend: Arc<SlowBackend>) -> tokio::task::JoinHandle<()> {
+    let app = router::<Env>().with_state(Env { backend });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    })
+}
+
+fn proxy_client(addr: SocketAddr) -> HttpMcpClient {
+    HttpMcpClient::new(&ProxyConfig {
+        endpoint_url: format!("http://{addr}/v1/repos/{REPO}/mcp"),
+        bearer_token: TOKEN.to_string(),
+        ca_pem: None,
+        max_retries: 0,
+    })
+    .unwrap()
+}
+
+fn client_initialize(id: u64) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": { "name": "claude", "version": "1" } } })
+}
+
+#[tokio::test]
+async fn the_proxy_reinitializes_transparently_after_a_restart_with_a_new_session_key() {
+    use tokio::io::AsyncWriteExt as _;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = Arc::new(SlowBackend::default());
+    let first_server = serve_on(listener, backend.clone());
+    let stale_session = initialize(addr).await;
+
+    let mut client = proxy_client(addr);
+    let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64 * 1024);
+    let (stdout_writer, stdout_reader) = tokio::io::duplex(64 * 1024);
+    let proxy = tokio::spawn(async move {
+        let mut stdout_writer = stdout_writer;
+        proxy_lines(
+            &mut client,
+            BufReader::new(stdin_reader),
+            &mut stdout_writer,
+        )
+        .await
+    });
+    let mut lines = BufReader::new(stdout_reader).lines();
+    let mut next_line = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("proxy output timed out")
+            .unwrap()
+            .expect("proxy output ended early");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let handshake = format!(
+        "{}\n{}\n",
+        client_initialize(1),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    );
+    stdin_writer.write_all(handshake.as_bytes()).await.unwrap();
+    let init = next_line().await;
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "sace-server");
+
+    // Restart the server on the same address: the new router signs sessions with a new key.
+    first_server.abort();
+    let _ = first_server.await;
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let _second_server = serve_on(listener, backend.clone());
+    let resp = post(
+        addr,
+        Some(&stale_session),
+        "application/json",
+        &run_tests_call(9, None),
+    )
+    .await;
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let stale: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        stale["error"]["code"],
+        sace_server::mcp_http::rpc_code::SESSION_NOT_FOUND,
+        "{stale}"
+    );
+
+    stdin_writer
+        .write_all(format!("{}\n", run_tests_call(3, None)).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        next_line().await,
+        run_tests_reply(&json!(3)),
+        "the call succeeds through the proxy after the restart"
+    );
+    drop(stdin_writer);
+    proxy.await.unwrap().unwrap();
+    assert_eq!(lines.next_line().await.unwrap(), None);
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_call_deadline_restarts_on_progress_and_fails_a_silent_call() {
+    let deadline = Duration::from_millis(200);
+    assert!(RUN_DELAY > deadline && PROGRESS_INTERVAL < deadline / 2);
+    let (addr, backend) = serve().await;
+    let mut client = proxy_client(addr);
+    let input = format!(
+        "{}\n{}\n{}\n{}\n",
+        client_initialize(1),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        run_tests_call(2, Some(json!("p"))),
+        run_tests_call(3, None),
+    );
+    let mut output = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sace_server::proxy::proxy_lines_with(
+            &mut client,
+            input.as_bytes(),
+            &mut output,
+            Some(deadline),
+        ),
+    )
+    .await
+    .expect("the proxy must not hang")
+    .unwrap();
+
+    let messages: Vec<Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let finals: Vec<&Value> = messages.iter().filter(|m| m.get("id").is_some()).collect();
+    assert_eq!(finals.len(), 3, "{messages:#?}");
+    assert_eq!(finals[0]["id"], 1);
+    assert_eq!(
+        *finals[1],
+        run_tests_reply(&json!(2)),
+        "progress kept restarting the deadline of the {RUN_DELAY:?} call"
+    );
+    assert_eq!(finals[2]["id"], 3);
+    assert_eq!(
+        finals[2]["error"]["code"],
+        sace_server::mcp_http::rpc_code::PROXY_CALL_TIMEOUT,
+        "a call without progress outlived the deadline: {}",
+        finals[2]
+    );
+    let progress = messages
+        .iter()
+        .filter(|m| m["method"] == "notifications/progress")
+        .count();
+    assert!(progress >= 2, "{messages:#?}");
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }
