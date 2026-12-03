@@ -3805,7 +3805,7 @@ mod tests {
         let root = dir.join("src").join("hammer");
         std::fs::create_dir_all(&root).unwrap();
         if !has_checker && shared_node_modules.is_dir() {
-            sace_host::link_any(&shared_node_modules, &dir.join("node_modules")).unwrap();
+            sace_host::link_any(&shared_node_modules, &root.join("node_modules")).unwrap();
         }
         std::fs::write(
             root.join("app.ts"),
