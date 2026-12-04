@@ -1327,27 +1327,10 @@ fn reap_in_background(mut child: std::process::Child) -> u32 {
     pid
 }
 
-/// `true` while `pid` is running.
+/// `true` while `pid` is running (or a not-yet-reaped zombie): the ONE portable probe,
+/// [`sace_host::pid_alive`].
 pub fn process_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")))
-    }
-    #[cfg(unix)]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
+    sace_host::pid_alive(pid)
 }
 
 fn wait_exit(pid: u32, timeout: Duration) -> bool {

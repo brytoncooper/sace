@@ -1,11 +1,9 @@
-//! `gc_sweep` runs the opt-in scratch / Cargo target sweep (#231) over a fake temp root. This
-//! test binary is its own process, so the process-wide opt-in never leaks into other tests.
+//! `gc_sweep` runs the opt-in scratch / Cargo target sweep (#231) over a fake temp root. The
+//! opt-in is per-server instance state, so it never leaks into other servers or tests.
 
 use sace_adapter_text::TextAdapter;
 use sace_engine::MemoryStore;
-use sace_mcp::scratch_gc::{
-    TARGET_ROOT, enable_gc_sweep_scratch, gc_sweep_scratch_root, remove_dir_all_forced,
-};
+use sace_mcp::scratch_gc::{ScratchGcConfig, TARGET_ROOT, remove_dir_all_forced};
 use sace_mcp::tool_profiles::ToolProfile;
 use sace_mcp::{McpServer, ToolRequest, ToolResponse};
 use serde_json::json;
@@ -59,8 +57,19 @@ fn gc_sweep_reaps_dead_owner_targets_only_once_opted_in() {
     assert!(off.result.get("scratch").is_none(), "{}", off.result);
     assert!(dead.is_dir());
 
-    enable_gc_sweep_scratch(root.clone());
-    assert_eq!(gc_sweep_scratch_root(), Some(root.as_path()));
+    let mut server = server.with_scratch_gc(Some(ScratchGcConfig::new(root.clone())));
+    assert_eq!(
+        server.scratch_gc().map(ScratchGcConfig::temp_dir),
+        Some(root.as_path())
+    );
+    // Another server in the same process is unaffected.
+    let mut other = McpServer::new(2, 10).with_tool_profile(ToolProfile::Full);
+    assert!(
+        gc_sweep(&mut other, &mut store)
+            .result
+            .get("scratch")
+            .is_none()
+    );
     let on = gc_sweep(&mut server, &mut store);
     assert!(on.ok, "{}", on.result);
     let scratch = &on.result["scratch"];

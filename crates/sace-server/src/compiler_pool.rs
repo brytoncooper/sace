@@ -448,6 +448,47 @@ pub enum Phase2Path {
     Revalidated,
 }
 
+/// Explicit conditions a two-phase commit must still satisfy at its Phase 2 CAS, checked under
+/// the commit lock against the head it would land on (Model `test_gate.qnt`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitPreconditions {
+    /// A queued test passed on exactly this snapshot (the tx's base): the commit may only land
+    /// on it, i.e. while the branch head is still that snapshot. Never auto-rebased past.
+    pub required_tested_snapshot: Option<String>,
+}
+
+/// Why [`CommitPreconditions`] refused a commit; nothing was written and the tx stays open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreconditionFailed {
+    /// The branch moved after the passing test: landing would ship an untested merge.
+    TestedSnapshotMoved {
+        tested_snapshot: String,
+        head_snapshot: String,
+        head_commit: CommitId,
+    },
+}
+
+impl CommitPreconditions {
+    /// `Err` when `head_snapshot` (at `head_commit`) is not the snapshot these preconditions
+    /// require the commit to land on.
+    pub fn check(
+        &self,
+        head_commit: &CommitId,
+        head_snapshot: &str,
+    ) -> Result<(), PreconditionFailed> {
+        match &self.required_tested_snapshot {
+            Some(tested) if tested != head_snapshot => {
+                Err(PreconditionFailed::TestedSnapshotMoved {
+                    tested_snapshot: tested.clone(),
+                    head_snapshot: head_snapshot.to_owned(),
+                    head_commit: head_commit.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Result of [`RepoCommitter::two_phase_commit`]. The caller's transaction stays open on every
 /// outcome but `Committed` (where its owner closes it and releases its GC pin).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +514,9 @@ pub enum CommitOutcome {
     /// checked under the writer lock against the head the commit would land on. Nothing was
     /// written; the tx stays open.
     ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
+    /// The caller's [`CommitPreconditions`] do not hold at the head the commit would land on
+    /// (checked under the commit lock). Nothing was written; the tx stays open.
+    PreconditionFailed(PreconditionFailed),
     /// The base snapshot of a FULL-snapshot store exceeds [`RepoCommitter::with_max_symbols`]:
     /// nothing was validated or written; commit through the engine instead. Never returned by a
     /// delta store (`SqliteStore`), whose two-phase commit is `O(k)`.
@@ -497,6 +541,7 @@ enum Checked {
 enum Landing {
     ReadConflict(sace_mcp::apply_edits::ApplyConflict),
     ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
+    PreconditionFailed(PreconditionFailed),
     Landed {
         commit: Commit,
         fast_forward: bool,
@@ -655,7 +700,7 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        self.two_phase_commit_mode(tx, meta, false, None, None)
+        self.two_phase_commit_mode(tx, meta, false, None, None, &CommitPreconditions::default())
             .await
     }
 
@@ -671,10 +716,18 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, None, None))
+        runtime.block_on(self.two_phase_commit_mode(
+            tx,
+            meta,
+            true,
+            None,
+            None,
+            &CommitPreconditions::default(),
+        ))
     }
 
-    /// Evaluate the authenticated caller's policy under the Phase 2 writer lock.
+    /// Evaluate the authenticated caller's policy and `preconditions` under the Phase 2 writer
+    /// lock.
     pub(crate) fn two_phase_commit_scoped(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -684,10 +737,17 @@ impl RepoCommitter {
         policy: (
             &sace_model::policy::CallerPolicyScope,
             &crate::registry::RepoEntry,
-            Option<&str>,
         ),
+        preconditions: &CommitPreconditions,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, reads, Some(policy)))
+        runtime.block_on(self.two_phase_commit_mode(
+            tx,
+            meta,
+            true,
+            reads,
+            Some(policy),
+            preconditions,
+        ))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -722,12 +782,11 @@ impl RepoCommitter {
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
             Option<&std::path::Path>,
-            Option<&str>,
         )>,
     ) -> Result<Landing, CommitError> {
         let adapter = self.guard_adapter.as_ref();
         let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
-            if let Some((caller, repo_root, tested_snapshot)) = policy {
+            if let Some((caller, repo_root)) = policy {
                 sace_engine::phase2_cas_delta_with_policy(
                     store,
                     adapter,
@@ -736,14 +795,6 @@ impl RepoCommitter {
                     meta,
                     caller,
                     |store, snapshot_id| {
-                        if tested_snapshot.is_some_and(|tested| tested != snapshot_id) {
-                            return Err(StoreError::CasFailed {
-                                ref_name: tx.target_ref.clone(),
-                                expected: Some(tx.base_commit.clone()),
-                                actual: Some(store.get_ref(&tx.target_ref)?),
-                            }
-                            .into());
-                        }
                         sace_mcp::McpServer::load_repo_policy_at_snapshot(
                             store,
                             snapshot_id,
@@ -761,14 +812,7 @@ impl RepoCommitter {
                 phase2_cas_delta(store, adapter, tx, checked, meta)
             }
         };
-        if let (Some((caller, repo_root, tested_snapshot)), Checked::Full(checked)) =
-            (policy, checked)
-        {
-            if tested_snapshot.is_some() {
-                return Err(CommitError::PolicyUnavailable(
-                    "queued test snapshots require an atomic delta store".into(),
-                ));
-            }
+        if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
             let head = store.get_ref(&tx.target_ref)?;
             let snapshot_id = store.get_commit(&head)?.snapshot_id;
             let repo_policy =
@@ -830,8 +874,8 @@ impl RepoCommitter {
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
             &crate::registry::RepoEntry,
-            Option<&str>,
         )>,
+        preconditions: &CommitPreconditions,
     ) -> Result<CommitOutcome, CompilerPoolError> {
         /// Run one slice load in a committed WAL view, then close it before compiler validation.
         fn read_phase1_snapshot<T>(
@@ -856,10 +900,8 @@ impl RepoCommitter {
         // closure slice staged bodies are re-extracted against, Phase 1 validates an `O(k)`
         // slice of the checked snapshot and Phase 2 lands an `O(k)` delta commit. Full-snapshot
         // stores (`MemoryStore`) keep the whole base (Phase 2's write-conflict yardstick).
-        let db_path = policy.map(|(_, entry, _)| entry.db_path.as_path());
-        let policy = policy.map(|(caller, entry, tested_snapshot)| {
-            (caller, entry.repo_root.as_deref(), tested_snapshot)
-        });
+        let db_path = policy.map(|(_, entry)| entry.db_path.as_path());
+        let policy = policy.map(|(caller, entry)| (caller, entry.repo_root.as_deref()));
         let delta = db_path.is_some() || self.with_store(|s| s.supports_delta_commit())?;
         let (base, mut check) = if delta {
             let slice = read_phase1_snapshot(self, db_path, |s| {
@@ -979,6 +1021,15 @@ impl RepoCommitter {
                     {
                         return Ok(Landing::ConfigRefused(issues));
                     }
+                    // Explicit preconditions (a passing queued test's snapshot) against the head
+                    // this lands on, under the same lock as the CAS: nothing can move it between.
+                    if preconditions.required_tested_snapshot.is_some() {
+                        let landing = store.get_ref(&reanalyzed.target_ref)?;
+                        let landing_snapshot = store.get_commit(&landing)?.snapshot_id;
+                        if let Err(failed) = preconditions.check(&landing, &landing_snapshot) {
+                            return Ok(Landing::PreconditionFailed(failed));
+                        }
+                    }
                     self.phase2(store, &reanalyzed, &base, &checked, meta, policy)
                 })?;
                 match &landed {
@@ -1001,6 +1052,9 @@ impl RepoCommitter {
             match landed {
                 Ok(Landing::ConfigRefused(issues)) => {
                     return Ok(CommitOutcome::ConfigRefused(issues));
+                }
+                Ok(Landing::PreconditionFailed(failed)) => {
+                    return Ok(CommitOutcome::PreconditionFailed(failed));
                 }
                 Ok(Landing::ReadConflict(conflict)) => {
                     return Ok(CommitOutcome::ReadConflict(conflict));
@@ -1364,8 +1418,8 @@ mod tests {
                 (
                     &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
                     &entry,
-                    None,
                 ),
+                &super::CommitPreconditions::default(),
             )
         })
         .await
@@ -1373,6 +1427,78 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, CommitOutcome::Committed { .. }));
         assert_eq!(probe.phase1_checks.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tested_snapshot_precondition_refuses_a_moved_tip_and_writes_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("sace-tested-precondition-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock: Arc<dyn sace_engine::Clock> = Arc::new(sace_engine::SimClock::new(1));
+        let registry = crate::registry::RepoRegistry::open(
+            crate::registry::RegistryConfig::new(&dir),
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let entry = registry
+            .new_entry("precondition", None, Vec::new())
+            .unwrap();
+        let seed = repo(&["c"], vec![sym("f", "c", "old", "fn()", &[])]);
+        let mut sqlite = sace_store_sqlite::SqliteStore::open(&entry.db_path, 1).unwrap();
+        sqlite.ensure_root(head_snapshot(&seed).1, "main").unwrap();
+        drop(sqlite);
+        let worker: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
+        let pool = CompilerPool::with_shared_adapter(CompilerPoolConfig::default(), &worker);
+        let guard: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
+        let runtime =
+            crate::repo_backend::McpRuntime::open(&entry, &pool, &guard, &clock, 60_000, 100, 0)
+                .unwrap();
+        let tx = tx_on_head(
+            runtime.committer().store(),
+            1,
+            vec![sym("f", "c", "new", "fn()", &[])],
+        );
+        let tested = tx.base_snapshot_id.clone();
+        let tip = tested.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (moved, landed) = tokio::task::spawn_blocking(move || {
+            let admin = sace_model::policy::CallerPolicyScope::unrestricted_admin();
+            let commit = |required: &str| {
+                runtime.committer().two_phase_commit_scoped(
+                    &handle,
+                    &tx,
+                    &CommitMeta::default(),
+                    None,
+                    (&admin, &entry),
+                    &super::CommitPreconditions {
+                        required_tested_snapshot: Some(required.to_owned()),
+                    },
+                )
+            };
+            // The test passed on another snapshot than the tip: refused, nothing written.
+            (
+                commit("snapshot-the-test-ran-on").unwrap(),
+                commit(&tested).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        match moved {
+            CommitOutcome::PreconditionFailed(super::PreconditionFailed::TestedSnapshotMoved {
+                tested_snapshot,
+                head_snapshot,
+                ..
+            }) => {
+                assert_eq!(tested_snapshot, "snapshot-the-test-ran-on");
+                assert_eq!(head_snapshot, tip);
+            }
+            other => panic!("expected a precondition refusal, got {other:?}"),
+        }
+        assert!(
+            matches!(landed, CommitOutcome::Committed { .. }),
+            "{landed:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

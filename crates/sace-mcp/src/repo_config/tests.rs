@@ -327,7 +327,7 @@ fn suites_for_path_follows_match_globs_and_local_overrides() {
 #[test]
 fn resolve_suite_takes_local_values_only_and_names_what_is_missing() {
     let c = RepoConfig::parse(WORKPLACE).unwrap();
-    let err = c.resolve_suite("backend", None).unwrap_err();
+    let err = c.resolve_suite("backend", None).unwrap_err().to_string();
     assert!(err.contains("DJANGO_LOCAL_TEST_PG_PORT"), "{err}");
     assert_eq!(c.missing_local_values(None).len(), 1);
 
@@ -347,6 +347,11 @@ fn resolve_suite_takes_local_values_only_and_names_what_is_missing() {
     assert!(c.missing_local_values(Some(&local)).is_empty());
 
     let unknown = c.resolve_suite("e2e", None).unwrap_err();
+    assert!(
+        matches!(&unknown, super::SuiteError::Unknown { name, .. } if name == "e2e"),
+        "{unknown}"
+    );
+    let unknown = unknown.to_string();
     assert!(unknown.contains("backend, frontend"), "{unknown}");
 }
 

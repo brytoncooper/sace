@@ -34,6 +34,7 @@
 #        ./check.sh warm_sandbox_pool Model 33: shared warm sandbox pool and delta-reset isolation (#216)
 #        ./check.sh scratch_gc  Model 34: dead-PID & stale scratch / cargo-target GC (#231)
 #        ./check.sh git_export_safety Model 35: Git bridge export safety: receipt ordering, owner-guarded branch isolation, off-lock network Git (#219)
+#        ./check.sh test_gate   Model 36: fail-closed transactional test gate for queued run_tests (durable gate, tested-snapshot precondition, atomic clear) (#241)
 #        ./check.sh traces     regenerate ITF fixtures and replay them in Rust
 #
 # Check kinds:
@@ -958,6 +959,19 @@ check_warm_sandbox_pool() {
   echo
 }
 
+check_test_gate() {
+  local f=test_gate.qnt
+  echo "#### Model 36: fail-closed transactional test gate ($f)"
+  tlc "$f" "real: all three test gate invariants" test_gate_real "invAll" ok
+  tlc "$f" "bug: commit auto-rebases past the tested snapshot" test_gate_bug_ignores_head "invGatedCommitIsTested" violation
+  tlc "$f" "bug: in-memory gate lost on restart" test_gate_bug_memory_gate "invGatedCommitIsTested" violation
+  tlc "$f" "bug: abort leaves the gate row behind" test_gate_bug_abort_keeps_gate "invClosedTxHasNoGate" violation
+  tlc "$f" "reachable: a queued, passing test commits" test_gate_real "not(obsGatedCommit)" violation
+  tlc "$f" "reachable: restart keeps an open tx gated" test_gate_real "not(obsRestartKeepsGate)" violation
+  tlc "$f" "reachable: head moves after a passing test" test_gate_real "not(obsPassThenHeadMoved)" violation
+  echo
+}
+
 check_scratch_gc() {
   local f=scratch_gc.qnt
   echo "#### Model 34: dead-PID & stale scratch / cargo-target GC ($f) (#231)"
@@ -1040,9 +1054,10 @@ case "$which" in
   sgp_pipeline) check_sgp_pipeline ;;
   warm_sandbox_pool) check_warm_sandbox_pool ;;
   scratch_gc) check_scratch_gc ;;
+  test_gate) check_test_gate ;;
   git_export_safety) check_git_export_safety ;;
-  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_git_export_safety; check_merge; check_commit; check_warnings ;;
-  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, git_export_safety, merge, commit, warnings, traces or all)"; exit 2 ;;
+  all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_test_gate; check_git_export_safety; check_merge; check_commit; check_warnings ;;
+  *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, test_gate, git_export_safety, merge, commit, warnings, traces or all)"; exit 2 ;;
 esac
 
 end_all=$(date +%s)

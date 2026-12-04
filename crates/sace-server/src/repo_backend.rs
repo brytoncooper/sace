@@ -30,7 +30,8 @@
 use crate::AppState;
 use crate::auth::AgentClaims;
 use crate::compiler_pool::{
-    CommitOutcome, CompilerPool, CompilerPoolError, Phase2Path, RepoCommitter, SharedStore,
+    CommitOutcome, CommitPreconditions, CompilerPool, CompilerPoolError, Phase2Path,
+    PreconditionFailed, RepoCommitter, SharedStore,
 };
 use crate::delta::{self, DeltaBackend, DeltaBundle, DeltaError};
 use crate::mcp_http::{
@@ -38,6 +39,7 @@ use crate::mcp_http::{
     tool_response,
 };
 use crate::registry::{RegistryError, RepoEntry, RepoHandle};
+use crate::scheduler::CapacitySignal;
 use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
 use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
 use sace_mcp::test_runner::RunTestsCall;
@@ -152,24 +154,60 @@ const MCP_MAX_NON_CARGO_RUNS: usize = 16;
 
 /// Bounded pool of `run_tests` slots `0..capacity` (stdlib `Mutex` + `Condvar`, no `unsafe`):
 /// [`Self::acquire`] hands out the LOWEST free index and blocks while every slot is taken; the
-/// [`TestSlot`] guard gives its index back on drop (every exit path, panic unwind included) and
-/// wakes one waiter.
+/// [`TestSlot`] guard gives its index back on drop (every exit path, panic unwind included),
+/// wakes one waiter and raises the shared [`CapacitySignal`] for queued-test dispatchers.
+///
+/// The pool OWNS its warm-workspace state: a process-unique `workspace_id` naming its slot
+/// workspaces and each used slot's [`sace_mcp::test_runner::WarmSlot`] manifest. Both live and
+/// die with the pool (no side table keyed by its address), so two pools never share a workspace
+/// and a dropped pool leaves nothing behind.
 #[derive(Debug)]
 pub struct TestSlotPool {
     free: Mutex<BTreeSet<usize>>,
     returned: Condvar,
     capacity: usize,
+    workspace_id: u64,
+    slots: Mutex<BTreeMap<usize, sace_mcp::test_runner::WarmSlot>>,
+    released: Arc<CapacitySignal>,
 }
 
 impl TestSlotPool {
     /// A pool of `capacity` slots (`0` behaves as `1`).
     pub fn new(capacity: usize) -> Self {
+        /// Monotonic pool id allocator (never reused within the process).
+        static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         let capacity = capacity.max(1);
         Self {
             free: Mutex::new((0..capacity).collect()),
             returned: Condvar::new(),
             capacity,
+            workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed),
+            slots: Mutex::new(BTreeMap::new()),
+            released: Arc::new(CapacitySignal::default()),
         }
+    }
+
+    /// Raise `signal` (normally the lane scheduler's) whenever a slot comes back.
+    #[must_use]
+    pub fn with_release_signal(mut self, signal: Arc<CapacitySignal>) -> Self {
+        self.released = signal;
+        self
+    }
+
+    /// This pool's process-unique workspace id (`<repo>-pool-<id>` workspace owners).
+    pub fn workspace_id(&self) -> u64 {
+        self.workspace_id
+    }
+
+    /// The warm manifest of slot `index` (created empty on first use).
+    fn warm_state(&self, index: usize) -> sace_mcp::test_runner::WarmSlot {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(index)
+            .or_default()
+            .clone()
     }
 
     /// Slots in the pool.
@@ -220,6 +258,7 @@ impl Drop for TestSlot<'_> {
     fn drop(&mut self) {
         self.pool.free_slots().insert(self.index);
         self.pool.returned.notify_one();
+        self.pool.released.notify();
     }
 }
 
@@ -230,14 +269,129 @@ pub fn slot_target_dir(repo_root: Option<&std::path::Path>, index: usize) -> std
     sace_mcp::test_runner::isolated_cargo_target_dir(repo_root).join(format!("slot-{index}"))
 }
 
-/// Recognize Cargo programs by file name, including words inside shell arguments.
+/// Shells whose `-c` / `/C` / `-Command` argument is a script of further commands.
+const SHELL_PROGRAMS: [&str; 9] = [
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
+/// Programs that run one of their own arguments as the next command (`env K=V cargo`,
+/// `xargs -n1 cargo`, `timeout 60 cargo`, `command -v cargo`).
+const COMMAND_WRAPPERS: [&str; 11] = [
+    "env", "xargs", "nice", "nohup", "time", "timeout", "command", "exec", "stdbuf", "ionice",
+    "sudo",
+];
+
+/// Shell keywords that may precede a command word.
+const SHELL_KEYWORDS: [&str; 9] = [
+    "if", "then", "else", "elif", "do", "while", "until", "!", "{",
+];
+
+/// A program word's file name without directory or `.exe` (`/usr/bin/cargo.exe` -> `cargo`).
+fn program_name(word: &str) -> &str {
+    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    file.strip_suffix(".exe").unwrap_or(file)
+}
+
+/// `cargo`, `rustc`, `rustup` or a `cargo-<subcommand>` binary.
 fn is_cargo_program(word: &str) -> bool {
-    word.split(|c: char| c.is_whitespace() || ";&|(){}<>`$'\"=".contains(c))
-        .any(|candidate| {
-            let file = candidate.rsplit(['/', '\\']).next().unwrap_or(candidate);
-            let file = file.strip_suffix(".exe").unwrap_or(file);
-            matches!(file, "cargo" | "rustc" | "rustup") || file.starts_with("cargo-")
-        })
+    let name = program_name(word);
+    matches!(name, "cargo" | "rustc" | "rustup") || name.starts_with("cargo-")
+}
+
+/// `NAME=value` shell assignment prefix.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// `true` when the command line `words` (program first) runs Cargo: the program itself, the
+/// command a wrapper runs, or a command of a shell's `-c` script ([`shell_commands`]). Only
+/// command positions count: a `cargo` argument of `pytest` or `echo` is not a Cargo run.
+fn runs_cargo(words: &[&str]) -> bool {
+    let start = words
+        .iter()
+        .position(|word| !is_assignment(word) && !SHELL_KEYWORDS.contains(word));
+    let Some((program, rest)) = start.and_then(|i| words.get(i..)?.split_first()) else {
+        return false;
+    };
+    let name = program_name(program);
+    if is_cargo_program(name) {
+        return true;
+    }
+    if SHELL_PROGRAMS.contains(&name.to_ascii_lowercase().as_str()) {
+        return rest
+            .iter()
+            .skip_while(|word| {
+                !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "-c" | "-lc" | "-ec" | "-xc" | "/c" | "/k" | "-command"
+                )
+            })
+            .nth(1)
+            .is_some_and(|script| {
+                shell_commands(script).iter().any(|command| {
+                    let words: Vec<&str> = command.iter().map(String::as_str).collect();
+                    runs_cargo(&words)
+                })
+            });
+    }
+    // A wrapper runs the command starting at one of its later arguments (after its own options
+    // and their values): any such suffix that runs Cargo counts.
+    COMMAND_WRAPPERS.contains(&name)
+        && (0..rest.len()).any(|i| rest.get(i..).is_some_and(runs_cargo))
+}
+
+/// The simple commands of a shell script, each as its words (quotes removed). Commands end at
+/// `;`, `&`, `|`, newlines, parentheses, braces, backticks and `$(`, so `cd x && cargo test`,
+/// `(cargo build)|tail` and `X=$(cargo metadata)` each expose `cargo` in command position.
+fn shell_commands(script: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut command: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = script.chars().peekable();
+    let end_word = |word: &mut String, command: &mut Vec<String>| {
+        if !word.is_empty() {
+            command.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                end_word(&mut word, &mut command);
+                commands.push(std::mem::take(&mut command));
+            }
+            ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}' | '`' => {
+                end_word(&mut word, &mut command);
+                commands.push(std::mem::take(&mut command));
+            }
+            c if c.is_whitespace() => end_word(&mut word, &mut command),
+            c => word.push(c),
+        }
+    }
+    end_word(&mut word, &mut command);
+    commands.push(command);
+    commands.retain(|command| !command.is_empty());
+    commands
 }
 
 /// `true` when a `run_tests` call (its MCP `command` / `args`) is a Cargo / Rust build: the
@@ -247,35 +401,39 @@ fn is_cargo_program(word: &str) -> bool {
 /// hide their cargo call (`make test`, `npm run test`) count as non-Cargo runs and keep the
 /// shared default target dir.
 fn is_cargo_run(args: &Value) -> bool {
-    let command = args
+    fn strings(value: Option<&Value>) -> Vec<&str> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+    let mut single: Vec<&str> = args
         .get("command")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let words = args
-        .get("args")
-        .and_then(Value::as_array)
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_str);
-    let compound_words = args
+        .collect();
+    single.extend(strings(args.get("args")));
+    let compound = args
         .get("commands")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(Value::as_str);
-    let cargo_suite = args
-        .get("sgp_cargo_suite_fallback")
-        .and_then(Value::as_bool)
-        .filter(|enabled| *enabled)
-        .and_then(|_| args.get("suite"))
-        .and_then(Value::as_str);
-    std::iter::once(command)
-        .chain(words)
-        .chain(compound_words)
-        .chain(cargo_suite)
-        .any(is_cargo_program)
+        .any(|command| runs_cargo(&strings(Some(command))));
+    // `sgp`'s unresolved suite falls back to `cargo test ...` (`sgp::cargo_suite_fallback`).
+    let cargo_suite = args.get("sgp_cargo_suite_fallback") == Some(&Value::Bool(true))
+        && args
+            .get("suite")
+            .and_then(Value::as_str)
+            .and_then(sace_mcp::sgp::cargo_suite_fallback)
+            .is_some_and(|words| runs_cargo(&words));
+    runs_cargo(&single) || compound || cargo_suite
+}
+
+/// [`runs_cargo`] over a planned run's command words (one command, or a compound batch).
+fn planned_run_is_cargo(pending: &RunTestsCall) -> bool {
+    runs_cargo(&pending.command_words().collect::<Vec<_>>())
 }
 
 /// The durable lease backing one open MCP transaction.
@@ -344,6 +502,11 @@ pub struct McpRuntime {
     repo_root: Option<std::path::PathBuf>,
     /// Soft tx-size advisory threshold, also given to every reader server.
     tx_warn_threshold: usize,
+    /// Opt-in `gc_sweep` scratch sweep, also given to every reader server.
+    scratch_gc: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
+    /// Shutdown admission gate of the test target dirs (shared with the server's
+    /// `ScratchMaintenance`): every `run_tests` holds a reservation while it may write one.
+    test_targets: Arc<crate::scratch_maintenance::TestTargetGate>,
     /// Two-phase committer: Phase 1 on the pool with no runtime / store lock, Phase 2 under its
     /// commit lock + the store mutex only (never the `inner` server lock).
     committer: RepoCommitter,
@@ -515,6 +678,8 @@ impl McpRuntime {
             export_slot: Mutex::new(()),
             repo_root: entry.repo_root.clone(),
             tx_warn_threshold,
+            scratch_gc: None,
+            test_targets: Arc::new(crate::scratch_maintenance::TestTargetGate::new()),
             committer,
             clock: Arc::clone(clock),
             default_lease_ms,
@@ -523,6 +688,48 @@ impl McpRuntime {
             scheduler: Arc::new(crate::scheduler::LaneScheduler::unbounded()),
             hot_symbols: Mutex::new(hot_symbol::HotSymbolTracker::default()),
         })
+    }
+
+    /// Guard this repo's test target dirs with `gate` (the registry's shutdown gate).
+    #[must_use]
+    pub fn with_test_targets(
+        mut self,
+        gate: Arc<crate::scratch_maintenance::TestTargetGate>,
+    ) -> Self {
+        self.test_targets = gate;
+        self
+    }
+
+    /// Opt this repo's MCP servers (the stateful one and every reader) in to the `gc_sweep`
+    /// scratch sweep; `None` keeps it off.
+    #[must_use]
+    pub fn with_scratch_gc(
+        mut self,
+        config: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
+    ) -> Self {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .server
+            .set_scratch_gc(config.clone());
+        self.scratch_gc = config;
+        self
+    }
+
+    /// Raise `signal` whenever one of this repo's test slots comes back (the lane scheduler's
+    /// [`CapacitySignal`], so queued tests of every repo wake on any released capacity).
+    pub(crate) fn attach_capacity_signal(&mut self, signal: &Arc<CapacitySignal>) {
+        for pool in [&mut self.cargo_slots, &mut self.other_slots] {
+            pool.released = Arc::clone(signal);
+        }
+    }
+
+    /// Keep shutdown cleanup out of the test target dirs while a test may write them; `None`
+    /// once the server is shutting down.
+    pub(crate) fn reserve_test_target(
+        &self,
+    ) -> Option<crate::scratch_maintenance::TestTargetReservation<'_>> {
+        self.test_targets.reserve()
     }
 
     /// Read the repo's per-machine `local.toml` (#142) from `path` on every `run_tests(suite)`.
@@ -778,7 +985,8 @@ impl McpRuntime {
     /// Allow `slots` concurrent Cargo `run_tests` on this repo (`0` behaves as `1`;
     /// `RegistryConfig::test_slots_per_repo`). Call it before the runtime serves any call.
     pub fn with_test_slots(mut self, slots: usize) -> Self {
-        self.cargo_slots = TestSlotPool::new(slots);
+        let signal = Arc::clone(&self.cargo_slots.released);
+        self.cargo_slots = TestSlotPool::new(slots).with_release_signal(signal);
         self
     }
 
@@ -872,6 +1080,7 @@ impl McpRuntime {
                 self.tx_warn_threshold,
                 &self.dep_cache,
             )
+            .with_scratch_gc(self.scratch_gc.clone())
         })
     }
 
@@ -1453,16 +1662,15 @@ impl RepoHandle {
         let queued_test = match tx
             .as_ref()
             .map(|tx| {
-                let queue = queued_tests::for_repo(self);
-                if queue.has_gate(tx_id) {
-                    queue.commit_gate(tx_id, &sace_model::content_hash(tx))
-                } else {
-                    Ok(None)
-                }
+                self.test_queue().commit_gate(
+                    tx_id,
+                    &sace_model::content_hash(tx),
+                    &tx.base_snapshot_id,
+                )
             })
             .transpose()
         {
-            Ok(job_id) => job_id.flatten(),
+            Ok(pass) => pass.flatten(),
             Err(refusal) => {
                 return Some(tool_reply(call.id.clone(), false, no_warnings(), refusal));
             }
@@ -1490,19 +1698,14 @@ impl RepoHandle {
                 || (mcp.two_phase_max_symbols > 0 && !mcp.large_repo.load(Ordering::Relaxed))
         });
         let pooled = match (runtime, &tx) {
-            (Some(runtime), Some(tx)) => self.two_phase_commit(
-                &runtime,
-                session_key,
-                call,
-                tx,
-                reads,
-                queued_test.as_deref(),
-            ),
+            (Some(runtime), Some(tx)) => {
+                self.two_phase_commit(&runtime, session_key, call, tx, reads, queued_test.as_ref())
+            }
             _ => None,
         };
         let reply = if let Some(reply) = pooled {
             Some(reply)
-        } else if let Some(job_id) = queued_test {
+        } else if let Some(queued_tests::GatePass { job_id, .. }) = queued_test {
             Some(tool_reply(
                 call.id.clone(),
                 false,
@@ -1567,7 +1770,7 @@ impl RepoHandle {
         call: &ToolCall<'_>,
         tx: &TxHandle,
         reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
-        queued_test: Option<&str>,
+        queued_test: Option<&queued_tests::GatePass>,
     ) -> Option<Value> {
         let tx_id = tx.tx_id;
         let meta = CommitMeta {
@@ -1580,16 +1783,16 @@ impl RepoHandle {
         };
         let id = call.id.clone();
         let committer = self.mcp().committer();
+        let preconditions = CommitPreconditions {
+            required_tested_snapshot: queued_test.map(|pass| pass.tested_snapshot.clone()),
+        };
         let outcome = committer.two_phase_commit_scoped(
             runtime,
             tx,
             &meta,
             reads,
-            (
-                &call.policy_scope(),
-                &self.entry(),
-                queued_test.map(|_| tx.base_snapshot_id.as_str()),
-            ),
+            (&call.policy_scope(), &self.entry()),
+            &preconditions,
         );
         Some(match outcome {
             Ok(CommitOutcome::TooLarge { .. }) => {
@@ -1641,6 +1844,35 @@ impl RepoHandle {
                     obj.insert("hot_symbol".into(), hot);
                 }
                 tool_reply(id, false, no_warnings(), result)
+            }
+            Ok(CommitOutcome::PreconditionFailed(PreconditionFailed::TestedSnapshotMoved {
+                tested_snapshot,
+                head_snapshot,
+                head_commit,
+            })) => {
+                // Checked under the commit lock (Model `test_gate.qnt`): the branch moved since
+                // the passing queued test, so landing would ship an untested merge.
+                let mut extra = Map::new();
+                extra.insert("code".into(), Value::from("test_stale"));
+                if let Some(pass) = queued_test {
+                    extra.insert("job_id".into(), Value::from(pass.job_id.as_str()));
+                }
+                extra.insert("tested_snapshot".into(), Value::from(tested_snapshot));
+                extra.insert("head_snapshot".into(), Value::from(head_snapshot));
+                extra.insert("head_commit".into(), Value::from(head_commit));
+                extra.insert("needs_rebase".into(), Value::Bool(true));
+                tool_reply(
+                    id,
+                    false,
+                    no_warnings(),
+                    commit_failure(
+                        tx_id,
+                        "the branch moved since the passing queued test; rebase_tx, re-run the \
+                         test and retry commit",
+                        true,
+                        extra,
+                    ),
+                )
             }
             Ok(CommitOutcome::ConfigRefused(issues)) => {
                 // Checked under the writer lock (#142): nothing landed, the tx stays open.
@@ -1711,9 +1943,9 @@ impl RepoHandle {
                 {
                     extra.insert("hot_symbol".into(), hot);
                 }
-                if let Some(job_id) = queued_test {
+                if let Some(pass) = queued_test {
                     extra.insert("code".into(), Value::from("test_stale"));
-                    extra.insert("job_id".into(), Value::from(job_id));
+                    extra.insert("job_id".into(), Value::from(pass.job_id.as_str()));
                 }
                 extra.insert("needs_rebase".into(), Value::Bool(true));
                 extra.insert("head_commit".into(), Value::from(head_commit));
@@ -1801,7 +2033,7 @@ impl RepoHandle {
     /// Resolve and plan `run_tests` under the runtime's locks, then take a warm workspace slot
     /// and execute with the server and store locks released.
     fn mcp_run_tests(&self, session_key: &str, call: &ToolCall<'_>) -> Value {
-        let Some(_target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+        let Some(_target_reservation) = self.mcp().reserve_test_target() else {
             return tool_reply(
                 call.id.clone(),
                 false,
@@ -1816,7 +2048,7 @@ impl RepoHandle {
             Ok(pending) => pending,
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
-        let is_cargo = pending.command_words().any(is_cargo_program);
+        let is_cargo = planned_run_is_cargo(&pending);
         let slot = self.mcp().test_slot(self.repo_id(), is_cargo);
         if let Some(tx_id) = call.tx_id
             && let Err(refusal) = self.lease_check(&call.id, tx_id)
@@ -2097,12 +2329,12 @@ impl RepoHandle {
         if call.tool == "commit"
             && let Some(tx_id) = call.tx_id
         {
-            let queue = queued_tests::for_repo(self);
+            let queue = self.test_queue();
             let runtime = self.mcp();
             let inner = runtime.lock();
-            if queue.has_gate(tx_id)
-                && let Some(tx) = inner.server.commit_engine().active_tx(tx_id)
-                && let Err(refusal) = queue.commit_gate(tx_id, &sace_model::content_hash(tx))
+            if let Some(tx) = inner.server.commit_engine().active_tx(tx_id)
+                && let Err(refusal) =
+                    queue.commit_gate(tx_id, &sace_model::content_hash(tx), &tx.base_snapshot_id)
             {
                 return Some(tool_reply(call.id.clone(), false, no_warnings(), refusal));
             }
@@ -3365,7 +3597,7 @@ impl RepoHandle {
     /// per-slot Cargo target dirs), the command runs holding NO server or store lock; only
     /// planning and the final edge recording take them.
     fn mcp_run_tests_traced(&self, call: &ToolCall<'_>) -> Value {
-        let Some(_target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+        let Some(_target_reservation) = self.mcp().reserve_test_target() else {
             return tool_reply(
                 call.id.clone(),
                 false,
@@ -3467,7 +3699,7 @@ impl RepoHandle {
                 self.repo_id()
             );
         } else {
-            queued_tests::for_repo(self).close(tx_id);
+            self.test_queue().close(tx_id);
         }
     }
 
@@ -3497,6 +3729,9 @@ impl RepoHandle {
     pub(crate) fn hydrate_mcp_txs(&self) -> Result<usize, TxStoreError> {
         let store = self.tx_store().store();
         let now = self.durable_now_ms();
+        // Gates of txs that can never commit again (no live binding row) are dead weight; a
+        // live tx's gate survives so its recovered commit fails closed until re-tested.
+        store.prune_orphan_tx_test_gates()?;
         for row in store.list_mcp_txs(Some(McpTxState::Committing))? {
             store.close_mcp_tx(row.engine_tx_id, McpTxState::Expired, now)?;
             self.mcp().release_tx_pin(row.engine_tx_id);
@@ -5572,10 +5807,14 @@ mod test_slot_tests {
     }
 
     /// Record the target dir, then hold the slot until the test writes a release marker.
-    /// The `: cargo` no-op selects the Cargo pool without starting a build.
+    /// The `command -v cargo` probe selects the Cargo pool without starting a build.
     fn held_script(dir: &Path, tag: &str, cargo: bool) -> String {
         let d = dir.display();
-        let prefix = if cargo { ": cargo; " } else { "" };
+        let prefix = if cargo {
+            "command -v cargo >/dev/null; "
+        } else {
+            ""
+        };
         format!(
             "{prefix}echo \"$CARGO_TARGET_DIR\" > '{d}/started-{tag}'; i=0; \
              while [ ! -f '{d}/release' ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; \
@@ -5637,6 +5876,30 @@ mod test_slot_tests {
     }
 
     #[test]
+    fn pools_own_their_warm_state_and_signal_every_release() {
+        let signal = Arc::new(crate::scheduler::CapacitySignal::default());
+        let pool = TestSlotPool::new(1).with_release_signal(Arc::clone(&signal));
+        let other = TestSlotPool::new(1);
+        assert_ne!(
+            pool.workspace_id(),
+            other.workspace_id(),
+            "no shared workspaces"
+        );
+        let seen = signal.generation();
+        let slot = pool.acquire();
+        assert_eq!(signal.generation(), seen, "acquiring is silent");
+        drop(slot);
+        assert_ne!(
+            signal.generation(),
+            seen,
+            "a returned slot wakes queued tests"
+        );
+        // Dropping a pool drops its warm manifests with it: nothing is keyed by its address.
+        drop(pool);
+        drop(other);
+    }
+
+    #[test]
     fn a_panicking_holder_still_returns_its_slot() {
         let pool = Arc::new(TestSlotPool::new(1));
         let holder = {
@@ -5649,6 +5912,32 @@ mod test_slot_tests {
         assert!(holder.join().is_err());
         assert_eq!(pool.available(), 1);
         assert_eq!(pool.acquire().index(), 0);
+    }
+
+    #[test]
+    fn cargo_detection_only_counts_command_positions() {
+        let run = |command: &str, args: &[&str]| json!({ "command": command, "args": args });
+        for cargo in [
+            run("sh", &["-c", "command -v cargo >/dev/null; echo ok"]),
+            run("xargs", &["-n1", "cargo"]),
+            run("timeout", &["60", "cargo", "test"]),
+            run(
+                "sh",
+                &["-c", "if true; then RUSTFLAGS='-D warnings' cargo test; fi"],
+            ),
+            run("cmd.exe", &["/D", "/C", "cargo --version & echo done"]),
+        ] {
+            assert!(is_cargo_run(&cargo), "{cargo}");
+        }
+        for other in [
+            run("echo", &["cargo"]),
+            run("sh", &["-c", "echo cargo; printf 'cargo test'"]),
+            run("sh", &["-c", ": cargo"]),
+            run("grep", &["-r", "cargo", "."]),
+            run("python3", &["-m", "pytest", "-k", "cargo"]),
+        ] {
+            assert!(!is_cargo_run(&other), "{other}");
+        }
     }
 
     #[test]
@@ -5715,10 +6004,20 @@ mod test_slot_tests {
         std::fs::create_dir_all(&root).unwrap();
 
         #[cfg(not(windows))]
-        let rust_command = ["sh", "-c", r#": cargo; printf '%s' "$CARGO_TARGET_DIR""#].as_slice();
+        let rust_command = [
+            "sh",
+            "-c",
+            r#"command -v cargo >/dev/null; printf '%s' "$CARGO_TARGET_DIR""#,
+        ]
+        .as_slice();
         #[cfg(windows)]
-        let rust_command =
-            ["cmd.exe", "/D", "/C", "rem cargo & echo %CARGO_TARGET_DIR%"].as_slice();
+        let rust_command = [
+            "cmd.exe",
+            "/D",
+            "/C",
+            "cargo --version >NUL 2>&1 & echo %CARGO_TARGET_DIR%",
+        ]
+        .as_slice();
         let test_exe = std::env::current_exe().unwrap();
         #[cfg(not(windows))]
         let web_command = ["sh", "-c", "true"].as_slice();
@@ -5876,7 +6175,11 @@ mod test_slot_tests {
             format!("ok\n[{}]\n", default_dir.display()),
             "non-Cargo runs keep the default target dir"
         );
-        let cargo = spawn_run(&h, "c1", ": cargo; echo \"$CARGO_TARGET_DIR\"".to_string());
+        let cargo = spawn_run(
+            &h,
+            "c1",
+            "command -v cargo >/dev/null; echo \"$CARGO_TARGET_DIR\"".to_string(),
+        );
         assert!(
             cargo.recv_timeout(Duration::from_millis(300)).is_err(),
             "a Cargo run finished while every Cargo slot was held"
@@ -6589,16 +6892,6 @@ mod hot_symbol {
     }
 }
 
-/// One live test pool's workspace identity and the manifests for slots it has used.
-struct WarmTestPoolState {
-    workspace_id: u64,
-    slots: BTreeMap<usize, sace_mcp::test_runner::WarmSlot>,
-}
-
-/// The served repo handle keeps each pool at a stable address until its drop removes this entry.
-static WARM_TEST_POOL_STATES: Mutex<BTreeMap<usize, WarmTestPoolState>> =
-    Mutex::new(BTreeMap::new());
-
 /// A checked-out workspace and its runner state. Keep the lease across command execution.
 struct WarmTestSlot<'a> {
     _lease: TestSlot<'a>,
@@ -6607,54 +6900,35 @@ struct WarmTestSlot<'a> {
     cargo_target: Option<std::path::PathBuf>,
 }
 
-fn warm_test_slot_state(
-    pool: &TestSlotPool,
-    index: usize,
-) -> (u64, sace_mcp::test_runner::WarmSlot) {
-    static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) mod queued_tests {
+    //! Hosted `run_tests { queue_on_busy: true }` (Model `test_gate.qnt`): a staged tx's test
+    //! waits in this repo's FIFO instead of failing on a busy lane, and its commit is gated on a
+    //! passing result for exactly the staged revision and base snapshot.
+    //!
+    //! - The queue is owned by the [`crate::registry::RepoHandle`] (no process-global map) and
+    //!   dropped with it.
+    //! - The fail-closed gate is a row of the repo DB's `tx_test_gates`, written before the job
+    //!   is acknowledged and deleted in the same `SQLite` transaction that closes the tx: a
+    //!   restart loses the in-memory result but never the gate.
+    //! - ONE dispatcher thread per busy repo starts waiting jobs in FIFO order as capacity
+    //!   frees up. It sleeps on the lane scheduler's [`crate::scheduler::CapacitySignal`]
+    //!   (raised by every released test slot, budget permit, pressure change and enqueue), never
+    //!   on a polling timer, and runs each admitted job on a scoped thread that holds its slot.
 
-    let mut pools = WARM_TEST_POOL_STATES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let key = std::ptr::from_ref(pool).addr();
-    let state = pools.entry(key).or_insert_with(|| WarmTestPoolState {
-        workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed),
-        slots: BTreeMap::new(),
-    });
-    (
-        state.workspace_id,
-        state.slots.entry(index).or_default().clone(),
-    )
-}
-
-impl Drop for TestSlotPool {
-    fn drop(&mut self) {
-        let key = std::ptr::from_ref(self).addr();
-        WARM_TEST_POOL_STATES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-    }
-}
-
-mod queued_tests {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::io;
-    use std::path::{Path, PathBuf};
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
     use sace_engine::{Clock, ObjectStore};
+    use sace_store_sqlite::SqliteStore;
     use serde_json::{Value, json};
 
-    const MAX_WORKERS: usize = 64;
+    /// Jobs of one repo waiting for capacity at once; more get `test_queue_full`.
+    const MAX_WAITING: usize = 64;
     const MAX_PENDING_AGE: Duration = Duration::from_mins(15);
     const MAX_RESULT_AGE: Duration = Duration::from_mins(15);
     const MAX_WAIT_MS: u64 = 20_000;
-    pub(super) const ADMISSION_WAIT: Duration = Duration::from_millis(200);
-    static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
     #[expect(
         clippy::disallowed_methods,
@@ -6662,25 +6936,6 @@ mod queued_tests {
     )]
     fn monotonic_now() -> Instant {
         Instant::now()
-    }
-
-    pub(super) struct WorkerSlot;
-
-    impl WorkerSlot {
-        pub(super) fn reserve() -> Option<Self> {
-            ACTIVE_WORKERS
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < MAX_WORKERS).then_some(count + 1)
-                })
-                .ok()
-                .map(|_| Self)
-        }
-    }
-
-    impl Drop for WorkerSlot {
-        fn drop(&mut self) {
-            ACTIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6755,25 +7010,48 @@ mod queued_tests {
         }
     }
 
+    /// A registered job waiting in the FIFO for a test slot and an admission permit.
+    #[derive(Debug)]
+    struct Waiting {
+        key: JobKey,
+        args: Value,
+        class: crate::scheduler::TestClass,
+        is_cargo: bool,
+    }
+
     #[derive(Debug, Default)]
     struct State {
         next_id: u64,
         jobs_by_tx: BTreeMap<u64, Job>,
+        /// FIFO of registered jobs not yet started.
+        waiting: VecDeque<Waiting>,
+        /// A dispatcher thread is alive and will look at `waiting` again.
+        dispatching: bool,
     }
 
+    /// A passing queued test a commit may rely on: the job and the snapshot it tested, which
+    /// becomes the commit's [`crate::compiler_pool::CommitPreconditions`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct GatePass {
+        pub(crate) job_id: String,
+        pub(crate) tested_snapshot: String,
+    }
+
+    /// One repo's queued test jobs plus its durable gates (`tx_test_gates` in the repo DB).
     #[derive(Debug)]
-    pub(super) struct Queue {
+    pub(crate) struct Queue {
         state: Mutex<State>,
         changed: Condvar,
-        gate_dir: PathBuf,
+        gates: Arc<SqliteStore>,
     }
 
     impl Queue {
-        pub(super) fn new(db_path: &Path) -> Self {
+        /// A queue whose gates live in `gates` (the repo DB's durable-tx connection).
+        pub(crate) fn new(gates: Arc<SqliteStore>) -> Self {
             Self {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
-                gate_dir: db_path.with_extension("test-gates"),
+                gates,
             }
         }
 
@@ -6781,13 +7059,12 @@ mod queued_tests {
             self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        fn gate_path(&self, tx_id: u64) -> PathBuf {
-            self.gate_dir.join(tx_id.to_string())
-        }
-
+        /// `true` while `tx_id` holds a durable gate. An unreadable gate table counts as gated
+        /// (fail closed): the commit then needs a fresh passing test.
         pub(super) fn has_gate(&self, tx_id: u64) -> bool {
-            // Existence means a lost queue (including a restart) requires a fresh test.
-            self.gate_path(tx_id).try_exists().unwrap_or(true)
+            self.gates
+                .get_tx_test_gate(tx_id)
+                .map_or(true, |gate| gate.is_some())
         }
 
         pub(super) fn existing(
@@ -6807,21 +7084,19 @@ mod queued_tests {
             .then(|| job.result())
         }
 
+        /// Register a job for `tx_id`'s staged `revision` on `base_snapshot`. The durable gate
+        /// is written BEFORE the job is acknowledged: a process restart loses its in-flight
+        /// work, but a recovered durable tx can never land it untested.
         pub(super) fn register(
             &self,
             tx_id: u64,
             owner: &str,
             revision: String,
+            base_snapshot: &str,
             request: String,
-        ) -> io::Result<JobKey> {
+        ) -> Result<JobKey, sace_engine::StoreError> {
             let mut state = self.lock();
-            // Create the fail-closed gate before acknowledging the job. A process restart
-            // loses its in-flight work, but a recovered durable tx cannot land it untested.
-            fs::create_dir_all(&self.gate_dir)?;
-            let path = self.gate_path(tx_id);
-            if !path.try_exists()? {
-                fs::File::create(path)?.sync_all()?;
-            }
+            self.gates.set_tx_test_gate(tx_id, base_snapshot)?;
             state.jobs_by_tx.retain(|_, job| !job.expired());
             state.next_id += 1;
             let id = sace_model::content_hash(&(
@@ -6838,6 +7113,7 @@ mod queued_tests {
                 request,
                 created: monotonic_now(),
             };
+            state.waiting.retain(|waiting| waiting.key.tx_id != tx_id);
             state.jobs_by_tx.insert(
                 tx_id,
                 Job {
@@ -6883,7 +7159,11 @@ mod queued_tests {
         }
 
         pub(super) fn is_current(&self, key: &JobKey) -> bool {
-            self.lock()
+            Self::current(&self.lock(), key)
+        }
+
+        fn current(state: &State, key: &JobKey) -> bool {
+            state
                 .jobs_by_tx
                 .get(&key.tx_id)
                 .is_some_and(|job| job.key.id == key.id && job.status.pending() && !job.expired())
@@ -6912,28 +7192,48 @@ mod queued_tests {
             }
         }
 
+        /// May `tx_id` (staged `revision` on `base_snapshot`) commit? `Ok(None)`: ungated.
+        /// `Ok(Some(pass))`: gated and its passing test covers exactly this revision and base;
+        /// the commit must then land on `pass.tested_snapshot` (checked atomically in Phase 2).
+        /// `Err`: a `test_pending` / `test_stale` / `test_gate_failed` refusal.
         pub(super) fn commit_gate(
             &self,
             tx_id: u64,
             revision: &str,
-        ) -> Result<Option<String>, Value> {
+            base_snapshot: &str,
+        ) -> Result<Option<GatePass>, Value> {
             let state = self.lock();
-            let job = match state.jobs_by_tx.get(&tx_id) {
-                Some(job) => job,
-                None if self.has_gate(tx_id) => {
+            let gate = self.gates.get_tx_test_gate(tx_id).map_err(|error| {
+                json!({
+                    "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
+                    "error":format!("Could not read the test gate: {error}")
+                })
+            })?;
+            let job = match (state.jobs_by_tx.get(&tx_id), &gate) {
+                (Some(job), _) => job,
+                (None, Some(_)) => {
                     return Err(json!({
                         "code":"test_stale", "tx_id":tx_id, "tx_alive":true,
                         "error":"The queued test result expired or the server restarted. Re-run the test before committing."
                     }));
                 }
-                None => return Ok(None),
+                (None, None) => return Ok(None),
             };
             let code = if job.key.revision != revision || job.expired() {
                 "test_stale"
             } else if job.status.pending() {
                 "test_pending"
             } else if job.status == Status::Passed {
-                return Ok(Some(job.key.id.clone()));
+                match gate {
+                    Some(tested_snapshot) if tested_snapshot == base_snapshot => {
+                        return Ok(Some(GatePass {
+                            job_id: job.key.id.clone(),
+                            tested_snapshot,
+                        }));
+                    }
+                    // A gate for another base (or none left): fail closed.
+                    _ => "test_stale",
+                }
             } else if job.status == Status::Stale || job.status == Status::Expired {
                 "test_stale"
             } else {
@@ -6945,30 +7245,118 @@ mod queued_tests {
             }))
         }
 
+        /// `tx_id` ended (commit, abort, expiry): forget its job and clear its gate.
         pub(super) fn close(&self, tx_id: u64) {
-            self.lock().jobs_by_tx.remove(&tx_id);
-            let _ = fs::remove_file(self.gate_path(tx_id));
+            let mut state = self.lock();
+            state.jobs_by_tx.remove(&tx_id);
+            state.waiting.retain(|waiting| waiting.key.tx_id != tx_id);
+            if let Err(error) = self.gates.clear_tx_test_gate(tx_id) {
+                // Fail closed: a leftover gate only ever refuses a commit, and the tx row's
+                // close (or the next repo open) prunes it.
+                eprintln!("sace-server: clearing the test gate of tx {tx_id} failed: {error}");
+            }
             self.changed.notify_all();
         }
-    }
 
-    pub(super) fn for_repo(handle: &crate::registry::RepoHandle) -> Arc<Queue> {
-        static QUEUES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Queue>>>> = OnceLock::new();
-        let mut queues = QUEUES
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let path = &handle.entry().db_path;
-        if let Some(queue) = queues.get(path) {
-            return Arc::clone(queue);
+        /// `false` once [`MAX_WAITING`] jobs wait for capacity.
+        fn has_room(&self) -> bool {
+            self.lock().waiting.len() < MAX_WAITING
         }
-        queues
-            .retain(|_, queue| Arc::strong_count(queue) > 1 || !queue.lock().jobs_by_tx.is_empty());
-        let queue = Arc::new(Queue::new(path));
-        queues.insert(path.clone(), Arc::clone(&queue));
-        queue
+
+        /// Append `waiting` to the FIFO; `None` when [`MAX_WAITING`] jobs already wait.
+        /// `Some(true)` when the caller must start a dispatcher (none is alive).
+        fn enqueue(&self, waiting: Waiting) -> Option<bool> {
+            let mut state = self.lock();
+            if state.waiting.len() >= MAX_WAITING {
+                return None;
+            }
+            state.waiting.push_back(waiting);
+            let start = !state.dispatching;
+            state.dispatching = true;
+            Some(start)
+        }
+
+        /// Drop waiting jobs that no longer cover their tx (expired, superseded, closed),
+        /// marking expired ones. Returns the FIFO's jobs in order, or `None` (and retires the
+        /// dispatcher) once nothing waits and nothing runs.
+        fn plan(&self, running: usize) -> Option<Vec<(JobKey, bool, crate::scheduler::TestClass)>> {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            let mut expired = Vec::new();
+            let jobs = &mut state.jobs_by_tx;
+            state.waiting.retain(|waiting| {
+                let Some(job) = jobs.get_mut(&waiting.key.tx_id) else {
+                    return false;
+                };
+                if job.key.id != waiting.key.id || job.status != Status::Queued {
+                    return false;
+                }
+                if job.expired() {
+                    job.status = Status::Expired;
+                    job.updated = monotonic_now();
+                    expired.push(waiting.key.id.clone());
+                    return false;
+                }
+                true
+            });
+            if !expired.is_empty() {
+                self.changed.notify_all();
+            }
+            if state.waiting.is_empty() && running == 0 {
+                state.dispatching = false;
+                return None;
+            }
+            Some(
+                state
+                    .waiting
+                    .iter()
+                    .map(|waiting| (waiting.key.clone(), waiting.is_cargo, waiting.class))
+                    .collect(),
+            )
+        }
+
+        /// Remove job `key` from the FIFO for starting; `None` when it is no longer waiting.
+        fn take_waiting(&self, key: &JobKey) -> Option<Value> {
+            let mut state = self.lock();
+            let index = state
+                .waiting
+                .iter()
+                .position(|waiting| waiting.key.id == key.id)?;
+            state.waiting.remove(index).map(|waiting| waiting.args)
+        }
+
+        /// Expire every waiting job (the server is shutting down).
+        fn expire_waiting(&self) {
+            let mut state = self.lock();
+            let keys: Vec<JobKey> = state.waiting.drain(..).map(|w| w.key).collect();
+            for key in keys {
+                if let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id)
+                    && job.key.id == key.id
+                {
+                    job.status = Status::Expired;
+                    job.updated = monotonic_now();
+                }
+            }
+            self.changed.notify_all();
+        }
+
+        /// How long the dispatcher may sleep without a capacity event: until the oldest
+        /// waiting job would expire (so it is reported `expired` on time).
+        fn idle_timeout(&self) -> Duration {
+            let now = monotonic_now();
+            self.lock()
+                .waiting
+                .iter()
+                .map(|waiting| {
+                    (waiting.key.created + MAX_PENDING_AGE).saturating_duration_since(now)
+                })
+                .min()
+                .unwrap_or(MAX_PENDING_AGE)
+                .max(Duration::from_millis(1))
+        }
     }
 
+    /// A free slot of the lane `is_cargo` selects, when one is free right now.
     fn try_test_slot(
         handle: &crate::registry::RepoHandle,
         is_cargo: bool,
@@ -6987,6 +7375,92 @@ mod queued_tests {
             is_cargo,
             lease,
         ))
+    }
+
+    /// The dispatcher of `handle`'s FIFO: starts every waiting job capacity admits, in order,
+    /// then sleeps on the capacity signal until something is released (or the oldest waiting
+    /// job is due to expire). Exits once nothing waits and nothing runs.
+    fn dispatch(handle: &crate::registry::RepoHandle) {
+        let queue = handle.test_queue();
+        let runtime = handle.mcp();
+        let signal = Arc::clone(runtime.scheduler().capacity_signal());
+        let running = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            loop {
+                // Read the generation BEFORE probing: a release in between is never lost.
+                let seen = signal.generation();
+                let Some(fifo) = queue.plan(running.load(Ordering::Acquire)) else {
+                    return;
+                };
+                for (key, is_cargo, class) in fifo {
+                    let Some(reservation) = runtime.reserve_test_target() else {
+                        queue.expire_waiting();
+                        break;
+                    };
+                    let pool = if is_cargo {
+                        &runtime.cargo_slots
+                    } else {
+                        &runtime.other_slots
+                    };
+                    // Probe without side effects first, so a lane that cannot run never takes
+                    // (and re-releases, re-signalling) the other resource.
+                    if pool.available() == 0 {
+                        continue;
+                    }
+                    let Some(permit) =
+                        crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                    else {
+                        continue;
+                    };
+                    let Some(slot) = try_test_slot(handle, is_cargo) else {
+                        continue;
+                    };
+                    let Some(args) = queue.take_waiting(&key) else {
+                        continue;
+                    };
+                    running.fetch_add(1, Ordering::AcqRel);
+                    let (running, signal, failed_key) = (&running, &signal, key.clone());
+                    let spawned = std::thread::Builder::new()
+                        .name("sace-test-run".into())
+                        .spawn_scoped(scope, move || {
+                            let _reservation = reservation;
+                            let _permit = permit;
+                            let _ = run(handle, queue, &args, &key, slot);
+                            running.fetch_sub(1, Ordering::AcqRel);
+                            signal.notify();
+                        });
+                    if spawned.is_err() {
+                        running.fetch_sub(1, Ordering::AcqRel);
+                        queue.update(&failed_key, Status::Expired, None);
+                    }
+                }
+                signal.wait_past(seen, queue.idle_timeout());
+            }
+        });
+    }
+
+    /// Hand `waiting` to the FIFO, starting a dispatcher when none is alive.
+    fn enqueue(handle: &Arc<crate::registry::RepoHandle>, waiting: Waiting) -> Result<(), JobKey> {
+        let queue = handle.test_queue();
+        let key = waiting.key.clone();
+        match queue.enqueue(waiting) {
+            None => return Err(key),
+            Some(false) => {}
+            Some(true) => {
+                let retained = Arc::clone(handle);
+                let spawned = std::thread::Builder::new()
+                    .name("sace-test-queue".into())
+                    .spawn(move || dispatch(&retained));
+                if spawned.is_err() {
+                    queue.lock().dispatching = false;
+                    queue.take_waiting(&key);
+                    return Err(key);
+                }
+            }
+        }
+        // Wake a sleeping dispatcher: the new job may fit capacity that is already free.
+        handle.mcp().scheduler().capacity_signal().notify();
+        Ok(())
     }
 
     fn run(
@@ -7072,7 +7546,8 @@ mod queued_tests {
         call: &super::ToolCall<'_>,
         tx_id: u64,
     ) -> Value {
-        let Some(target_reservation) = crate::scratch_maintenance::reserve_test_target() else {
+        let runtime = handle.mcp();
+        let Some(target_reservation) = runtime.reserve_test_target() else {
             return super::tool_reply(
                 call.id.clone(),
                 false,
@@ -7080,10 +7555,9 @@ mod queued_tests {
                 json!({ "error": "server is shutting down" }),
             );
         };
-        let runtime = handle.mcp();
-        let queue = for_repo(handle);
+        let queue = handle.test_queue();
         let request = sace_model::content_hash(call.args);
-        let (key, worker, immediate, class, is_cargo) = {
+        let (key, immediate, class, is_cargo) = {
             // Keep planning, the staged revision, and gate registration on the same
             // transaction view. Pending jobs only retain their arguments and revision.
             let mut inner = runtime.lock();
@@ -7099,6 +7573,7 @@ mod queued_tests {
                 );
             };
             let revision = sace_model::content_hash(tx);
+            let base_snapshot = tx.base_snapshot_id.clone();
             if let Some(job) = queue.existing(tx_id, session, &revision, &request) {
                 return super::tool_reply(call.id.clone(), true, super::no_warnings(), job);
             }
@@ -7112,7 +7587,7 @@ mod queued_tests {
                     }
                     let pending = server.begin_run_tests(&mut *store, session, call.args);
                     // Resolved suites use the same Cargo lane and workspace as direct commands.
-                    let is_cargo = pending.command_words().any(super::is_cargo_program);
+                    let is_cargo = super::planned_run_is_cargo(&pending);
                     let class = crate::scheduler::run_tests_class(call.args, is_cargo);
                     let immediate =
                         crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
@@ -7134,14 +7609,10 @@ mod queued_tests {
                 let response = super::finish_warm_test(handle, pending, &slot);
                 return reply(call, response);
             }
-            let worker = if immediate.is_some() {
-                None
-            } else if let Some(worker) = WorkerSlot::reserve() {
-                Some(worker)
-            } else {
+            if immediate.is_none() && !queue.has_room() {
                 return queue_full(call, tx_id);
-            };
-            let key = match queue.register(tx_id, session, revision, request) {
+            }
+            let key = match queue.register(tx_id, session, revision, &base_snapshot, request) {
                 Ok(key) => key,
                 Err(error) => {
                     return super::tool_reply(
@@ -7155,42 +7626,21 @@ mod queued_tests {
                     );
                 }
             };
-            (key, worker, immediate, class, is_cargo)
+            (key, immediate, class, is_cargo)
         };
         if let Some((_permit, slot)) = immediate {
-            return reply(call, run(handle, &queue, call.args, &key, slot));
+            return reply(call, run(handle, queue, call.args, &key, slot));
         }
         drop(target_reservation);
-        let retained = Arc::clone(handle);
-        let worker_queue = Arc::clone(&queue);
-        let args = call.args.clone();
         let job_id = key.id.clone();
-        let queued = key.clone();
-        let thread = std::thread::Builder::new()
-            .name("sace-test-queue".into())
-            .spawn(move || {
-                let _worker = worker;
-                let runtime = retained.mcp();
-                while worker_queue.is_current(&key) {
-                    let Some(target_reservation) =
-                        crate::scratch_maintenance::reserve_test_target()
-                    else {
-                        break;
-                    };
-                    if let Some(slot) = try_test_slot(&retained, is_cargo)
-                        && let Some(_permit) =
-                            crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
-                    {
-                        let _ = run(&retained, &worker_queue, &args, &key, slot);
-                        return;
-                    }
-                    drop(target_reservation);
-                    std::thread::sleep(ADMISSION_WAIT);
-                }
-                worker_queue.update(&key, Status::Expired, None);
-            });
-        if thread.is_err() {
-            queue.update(&queued, Status::Expired, None);
+        let waiting = Waiting {
+            key,
+            args: call.args.clone(),
+            class,
+            is_cargo,
+        };
+        if let Err(key) = enqueue(handle, waiting) {
+            queue.update(&key, Status::Expired, None);
             return queue_full(call, tx_id);
         }
         super::tool_reply(
@@ -7226,7 +7676,7 @@ mod queued_tests {
     ) -> Value {
         let id = call.args["job_id"].as_str().unwrap_or_default();
         let wait_ms = call.args["wait_ms"].as_u64().unwrap_or_default();
-        let queue = for_repo(handle);
+        let queue = handle.test_queue();
         match queue.status(session, id, wait_ms) {
             Some(status) => super::tool_reply(call.id.clone(), true, super::no_warnings(), status),
             None => super::tool_reply(
@@ -7243,6 +7693,7 @@ mod queued_tests {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::fs;
 
         #[test]
         fn cargo_suite_fallback_reserves_a_cargo_slot() {
@@ -7260,17 +7711,23 @@ mod queued_tests {
                 std::process::id(),
                 sace_mcp::SystemClock.now_ms()
             ));
+            fs::create_dir_all(&root)?;
             let db = root.join("repo.sqlite");
-            let queue = Queue::new(&db);
-            assert_eq!(queue.commit_gate(7, "same"), Ok(None));
-            let job = queue.register(7, "owner", "same".into(), "request".into())?;
+            let queue = Queue::new(Arc::new(SqliteStore::open(&db, 4)?));
+            assert_eq!(queue.commit_gate(7, "same", "base"), Ok(None));
+            assert!(!queue.has_gate(7));
+            let job = queue.register(7, "owner", "same".into(), "base", "request".into())?;
+            assert!(
+                queue.has_gate(7),
+                "the durable gate is written before the ack"
+            );
             assert!(queue.status("other", &job.id, 0).is_none());
             assert_eq!(
                 queue.status("owner", &job.id, 0).ok_or("missing job")?["status"],
                 "queued"
             );
             assert_eq!(
-                queue.commit_gate(7, "same").unwrap_err()["code"],
+                queue.commit_gate(7, "same", "base").unwrap_err()["code"],
                 "test_pending"
             );
             assert_eq!(
@@ -7281,7 +7738,7 @@ mod queued_tests {
             );
             queue.update(&job, Status::Failed, Some(json!({"passed":false})));
             assert_eq!(
-                queue.commit_gate(7, "same").unwrap_err()["code"],
+                queue.commit_gate(7, "same", "base").unwrap_err()["code"],
                 "test_gate_failed"
             );
             queue.update(
@@ -7289,21 +7746,36 @@ mod queued_tests {
                 Status::Passed,
                 Some(json!({"passed":true,"snapshot_id":"tested"})),
             );
-            assert_eq!(queue.commit_gate(7, "same"), Ok(Some(job.id.clone())));
+            assert_eq!(
+                queue.commit_gate(7, "same", "base"),
+                Ok(Some(GatePass {
+                    job_id: job.id.clone(),
+                    tested_snapshot: "base".into(),
+                }))
+            );
+            // Same revision but another base (a rebase without re-testing): fail closed.
+            assert_eq!(
+                queue.commit_gate(7, "same", "moved").unwrap_err()["code"],
+                "test_stale"
+            );
             assert_eq!(
                 queue.status("owner", &job.id, 0).ok_or("missing result")?["snapshot_id"],
                 "tested"
             );
             assert_eq!(
-                queue.commit_gate(7, "edited").unwrap_err()["code"],
+                queue.commit_gate(7, "edited", "base").unwrap_err()["code"],
                 "test_stale"
             );
+            // A restart (a fresh queue over the same DB) keeps the gate: fail closed.
+            let restarted = Queue::new(Arc::new(SqliteStore::open(&db, 4)?));
             assert_eq!(
-                Queue::new(&db).commit_gate(7, "same").unwrap_err()["code"],
+                restarted.commit_gate(7, "same", "base").unwrap_err()["code"],
                 "test_stale"
             );
             queue.close(7);
-            assert_eq!(queue.commit_gate(7, "same"), Ok(None));
+            assert_eq!(queue.commit_gate(7, "same", "base"), Ok(None));
+            assert_eq!(restarted.commit_gate(7, "same", "base"), Ok(None));
+            drop((queue, restarted));
             fs::remove_dir_all(root)?;
             Ok(())
         }
@@ -7409,7 +7881,7 @@ mod queued_tests {
                 "run_tests",
                 json!({
                     "tx_id":tx_id, "queue_on_busy":true, "command":"sh",
-                    "args":["-c",": cargo; printf slot-done"]
+                    "args":["-c","command -v cargo >/dev/null; printf slot-done"]
                 }),
             )?;
             assert_eq!(queued["result"]["status"], "queued", "{queued}");
@@ -7461,8 +7933,8 @@ fn warm_test_slot<'a>(
     lease: TestSlot<'a>,
 ) -> WarmTestSlot<'a> {
     let index = lease.index();
-    let (pool_id, state) = warm_test_slot_state(lease.pool, index);
-    let workspace_owner = format!("{repo_id}-pool-{pool_id}");
+    let state = lease.pool.warm_state(index);
+    let workspace_owner = format!("{repo_id}-pool-{}", lease.pool.workspace_id());
     WarmTestSlot {
         _lease: lease,
         workspace: slot_workspace_dir(root, &workspace_owner, index),

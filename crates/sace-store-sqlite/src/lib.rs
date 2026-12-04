@@ -658,6 +658,14 @@ impl SqliteStore {
                 PRIMARY KEY (symbol_id, version_hash)
             ) WITHOUT ROWID;
 
+            -- Fail-closed `run_tests` gates of open MCP txs (`queue_on_busy`): a row means the
+            -- tx may only commit after a passing test of exactly `tested_snapshot` (its base).
+            -- Cleared in the same SQLite transaction that closes the tx's `mcp_txs` row.
+            CREATE TABLE IF NOT EXISTS tx_test_gates (
+                tx_id           INTEGER PRIMARY KEY,
+                tested_snapshot TEXT NOT NULL
+            );
+
             -- Active GC pins
             CREATE TABLE IF NOT EXISTS gc_pins (
                 pin_id      TEXT NOT NULL,
@@ -5572,6 +5580,8 @@ mod read_pool_tests {
 pub mod dep_index;
 pub mod durable_tx;
 mod graph_health;
+mod test_gate;
+pub use test_gate::TestGateCheck;
 
 #[cfg(test)]
 mod delete_ref_tests {

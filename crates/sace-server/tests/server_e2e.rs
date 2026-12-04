@@ -2035,7 +2035,7 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
         runs.push(tokio::spawn(async move {
             mcp.tool(
                 "run_tests",
-                json!({ "command": "sh", "args": ["-c", ": cargo; sleep 1"], "timeout_ms": 30_000 }),
+                json!({ "command": "sh", "args": ["-c", "command -v cargo >/dev/null; sleep 1"], "timeout_ms": 30_000 }),
             )
             .await
         }));

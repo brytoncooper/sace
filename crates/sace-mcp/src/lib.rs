@@ -95,6 +95,9 @@ pub struct McpServer {
     /// Soft tx-size advisory threshold (`--tx-warn-threshold`, `0` = off): staging calls on a tx
     /// holding at least this many staged items attach a non-blocking `result.warnings` advisory.
     tx_warn_threshold: usize,
+    /// Opt-in sweep of orphaned scratch / Cargo target dirs on `gc_sweep` (#231): instance
+    /// state ([`Self::with_scratch_gc`]), `None` for embedded and test servers.
+    scratch_gc: Option<scratch_gc::ScratchGcConfig>,
     /// Export receipts (#56) of the last `export_git` / `slice_pr` export whose store refused to
     /// record them (the server's read-only pooled export path): the host drains them with
     /// [`Self::take_pending_export_receipts`] and records them on its writer.
@@ -229,12 +232,32 @@ impl McpServer {
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
             deps: SharedDepCache::new(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
+            scratch_gc: None,
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
             tool_profile: ToolProfile::default(),
             standalone_sgp: false,
             local_config_path: None,
         }
+    }
+
+    /// Opt this server in to sweeping `config`'s temp dir on every `gc_sweep` call (the
+    /// `scratch` section of its reply); `None` turns it off.
+    #[must_use]
+    pub fn with_scratch_gc(mut self, config: Option<scratch_gc::ScratchGcConfig>) -> Self {
+        self.set_scratch_gc(config);
+        self
+    }
+
+    /// In-place [`Self::with_scratch_gc`] for a server already owned by a host.
+    pub fn set_scratch_gc(&mut self, config: Option<scratch_gc::ScratchGcConfig>) {
+        self.scratch_gc = config;
+    }
+
+    /// The scratch sweep this server runs on `gc_sweep`, if it opted in.
+    #[must_use]
+    pub fn scratch_gc(&self) -> Option<&scratch_gc::ScratchGcConfig> {
+        self.scratch_gc.as_ref()
     }
 
     /// Read machine values and overrides from `path` (the repo's `local.toml`, #142).
@@ -2938,11 +2961,10 @@ impl McpServer {
                 });
                 // #231: a process that opted in (`sace-server serve`) also reaps the orphaned
                 // scratch / Cargo target dirs of dead processes under its temp dir.
-                if let Some(temp_dir) = scratch_gc::gc_sweep_scratch_root() {
+                if let Some(scratch) = &self.scratch_gc {
                     let now = std::time::UNIX_EPOCH
                         + std::time::Duration::from_millis(self.clock.0.now_ms());
-                    let config = scratch_gc::ScratchSweepConfig::from_env(now);
-                    reply["scratch"] = scratch_gc::sweep_stale_scratch(temp_dir, &config).to_json();
+                    reply["scratch"] = scratch.sweep(now).to_json();
                 }
                 Ok(reply)
             }

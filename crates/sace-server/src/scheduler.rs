@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// `Compile` (`commit` / `preview_tx`) reservation, MiB.
 pub const COMPILE_WEIGHT_MB: u64 = 1536;
@@ -265,6 +266,54 @@ pub struct LaneScheduler {
     admitted: [AtomicU64; 3],
     rejected: [AtomicU64; 3],
     retry_seq: AtomicU64,
+    /// Raised whenever test capacity may have been freed: a heavy job's release, a pressure
+    /// change, a repo's test slot coming back ([`crate::repo_backend::TestSlotPool`]) or a test
+    /// job being queued. Queued `run_tests` dispatchers sleep on it instead of polling.
+    capacity: Arc<CapacitySignal>,
+}
+
+/// Edge-triggered "capacity may have changed" broadcast (stdlib `Mutex` + `Condvar`, no
+/// `unsafe`). A waiter reads [`Self::generation`] BEFORE probing for capacity and then
+/// [`Self::wait_past`] that generation, so a release between the probe and the wait is never
+/// lost.
+#[derive(Debug, Default)]
+pub struct CapacitySignal {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl CapacitySignal {
+    /// The current generation (bumped by every [`Self::notify`]).
+    pub fn generation(&self) -> u64 {
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wake every waiter.
+    pub fn notify(&self) {
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    /// Block until the generation moves past `seen` or `timeout` elapses; returns the
+    /// generation observed on wake-up.
+    pub fn wait_past(&self, seen: u64, timeout: Duration) -> u64 {
+        let generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (generation, _timed_out) = self
+            .changed
+            .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+            .unwrap_or_else(PoisonError::into_inner);
+        *generation
+    }
 }
 
 /// Point-in-time view of a [`LaneScheduler`].
@@ -309,7 +358,13 @@ impl LaneScheduler {
             admitted: Default::default(),
             rejected: Default::default(),
             retry_seq: AtomicU64::new(0),
+            capacity: Arc::new(CapacitySignal::default()),
         }
+    }
+
+    /// The signal raised whenever test capacity may have been freed (see the field docs).
+    pub fn capacity_signal(&self) -> &Arc<CapacitySignal> {
+        &self.capacity
     }
 
     /// A scheduler that never binds ([`UNBOUNDED_BUDGET_MB`], [`UNBOUNDED_COMPILE_SLOTS`]): the
@@ -343,6 +398,8 @@ impl LaneScheduler {
         let mut state = self.state();
         state.level = level;
         state.effective_budget_mb = effective_budget_mb.min(self.static_budget_mb);
+        drop(state);
+        self.capacity.notify();
     }
 
     /// `FastAst`: always admitted at once, weight `0`, no slot (`admitFast` has no precondition).
@@ -469,6 +526,8 @@ impl LaneScheduler {
         if let Some(slot) = slot {
             state.free_slots.insert(slot);
         }
+        drop(state);
+        self.capacity.notify();
     }
 
     pub fn snapshot(&self) -> SchedulerSnapshot {
@@ -743,6 +802,7 @@ impl crate::repo_backend::McpRuntime {
     /// Share the process-wide lane scheduler (`RegistryConfig::scheduler`). Call it before the
     /// runtime serves any call.
     pub fn with_scheduler(mut self, scheduler: Arc<LaneScheduler>) -> Self {
+        self.attach_capacity_signal(scheduler.capacity_signal());
         self.scheduler = scheduler;
         self
     }
@@ -832,16 +892,48 @@ mod admission_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdmissionRejected, CGROUP_SCOPE_ENV, COMPILE_WEIGHT_MB, JobLane, LaneScheduler,
-        RejectReason, ScopeLimits, TestClass, cgroup_scope_enabled, classify_test_command,
-        default_child_env, systemd_scope_argv,
+        AdmissionRejected, CGROUP_SCOPE_ENV, COMPILE_WEIGHT_MB, CapacitySignal, JobLane,
+        LaneScheduler, RejectReason, ScopeLimits, TestClass, cgroup_scope_enabled,
+        classify_test_command, default_child_env, systemd_scope_argv,
     };
     use crate::pressure::PressureLevel;
     use std::ffi::OsStr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn capacity_signal_wakes_waiters_and_never_loses_a_release() {
+        let signal = Arc::new(CapacitySignal::default());
+        // A release between the probe and the wait is not lost: the wait returns at once.
+        let seen = signal.generation();
+        signal.notify();
+        assert_ne!(signal.wait_past(seen, Duration::from_mins(1)), seen);
+        // A sleeping waiter wakes on the next release (bounded only by a generous timeout).
+        let seen = signal.generation();
+        let waiter = {
+            let signal = Arc::clone(&signal);
+            std::thread::spawn(move || signal.wait_past(seen, Duration::from_mins(1)))
+        };
+        signal.notify();
+        assert_ne!(waiter.join().expect("waiter"), seen);
+        // Releasing a permit and changing pressure both raise the scheduler's signal.
+        let lanes = Arc::new(LaneScheduler::new(COMPILE_WEIGHT_MB, 1));
+        let seen = lanes.capacity_signal().generation();
+        let permit = lanes.try_admit_compile().expect("admit");
+        assert_eq!(
+            lanes.capacity_signal().generation(),
+            seen,
+            "admission is silent"
+        );
+        drop(permit);
+        let released = lanes.capacity_signal().generation();
+        assert_ne!(released, seen);
+        lanes.set_pressure(PressureLevel::Green, COMPILE_WEIGHT_MB);
+        assert_ne!(lanes.capacity_signal().generation(), released);
     }
 
     /// `invNoFastHolBlocking` / `scheduler_fast_lane_nonblocking_saturated`: budget exactly full
