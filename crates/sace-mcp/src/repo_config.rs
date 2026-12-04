@@ -392,7 +392,7 @@ impl RepoConfig {
         &self,
         name: &str,
         local: Option<&LocalConfig>,
-    ) -> Result<ResolvedSuite, String> {
+    ) -> Result<ResolvedSuite, SuiteError> {
         self.resolve_suite_inner(name, local, true)
     }
 
@@ -400,7 +400,7 @@ impl RepoConfig {
         &self,
         name: &str,
         local: Option<&LocalConfig>,
-    ) -> Result<ResolvedSuite, String> {
+    ) -> Result<ResolvedSuite, SuiteError> {
         self.resolve_suite_inner(name, local, false)
     }
 
@@ -409,35 +409,27 @@ impl RepoConfig {
         name: &str,
         local: Option<&LocalConfig>,
         require_local: bool,
-    ) -> Result<ResolvedSuite, String> {
+    ) -> Result<ResolvedSuite, SuiteError> {
         let committed = self.tests.get(name);
         let overrides = local.and_then(|l| l.tests.get(name));
         if committed.is_none() && overrides.is_none() {
-            let mut known: Vec<&String> = self.tests.keys().collect();
+            let mut known: Vec<String> = self.tests.keys().cloned().collect();
             if let Some(l) = local {
-                known.extend(l.tests.keys());
+                known.extend(l.tests.keys().cloned());
             }
-            return Err(format!(
-                "no test suite `{name}` in `{CONFIG_PATH}` or local.toml (known: {})",
-                if known.is_empty() {
-                    "none".to_string()
-                } else {
-                    known
-                        .iter()
-                        .map(|k| k.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            ));
+            return Err(SuiteError::Unknown {
+                name: name.to_string(),
+                known,
+            });
         }
         let base = committed.cloned().unwrap_or_default();
         let command = overrides
             .and_then(|o| o.command.clone())
             .unwrap_or(base.command);
         if command.is_empty() {
-            return Err(format!(
+            return Err(SuiteError::Invalid(format!(
                 "test suite `{name}` has no `command` (set one in `{CONFIG_PATH}` or local.toml)"
-            ));
+            )));
         }
         let cwd = overrides.and_then(|o| o.cwd.clone()).or(base.cwd);
         let mut env: BTreeMap<String, String> = base.env;
@@ -454,11 +446,11 @@ impl RepoConfig {
             .map(String::as_str)
             .collect();
         if require_local && !missing.is_empty() {
-            return Err(format!(
+            return Err(SuiteError::Invalid(format!(
                 "test suite `{name}` requires local value(s) {} this machine does not provide: \
                  set them under `[env]` in the repo's local.toml ({{data_dir}}/<repo>.local.toml)",
                 missing.join(", ")
-            ));
+            )));
         }
         Ok(ResolvedSuite {
             name: name.to_string(),
@@ -489,6 +481,46 @@ impl RepoConfig {
             }
         }
         out
+    }
+}
+
+/// Why a `run_tests(suite)` name did not resolve ([`RepoConfig::resolve_suite`]). Callers branch
+/// on the variant (e.g. the `sgp` Cargo fallback for [`SuiteError::Unknown`]), never on the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuiteError {
+    /// No committed or local suite has this name.
+    Unknown {
+        /// The requested suite.
+        name: String,
+        /// Every configured suite name (committed, then local).
+        known: Vec<String>,
+    },
+    /// The configuration (or reading it) is broken: no command, missing local values, ...
+    Invalid(String),
+}
+
+impl fmt::Display for SuiteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { name, known } => write!(
+                f,
+                "no test suite `{name}` in `{CONFIG_PATH}` or local.toml (known: {})",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ),
+            Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SuiteError {}
+
+impl From<String> for SuiteError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
     }
 }
 

@@ -3,8 +3,13 @@
 //! `run_tests` builds into `<temp>/sace-test-target/<hash>-p<pid>`
 //! ([`crate::test_runner::per_process_target_dir`]) and stages every run in
 //! `<temp>/sace-run-tests-<pid>-<seq>`; `export_pr` clones into `<temp>/sace-exportpr-<pid>-<seq>`
-//! (`sace-git` strips the `-` from its `export-pr` tag). A crashed, killed or restarted process
-//! never removes its own, so [`sweep_stale_scratch`] reaps the ones whose owner is gone.
+//! (`sace-git` strips the `-` from its `export-pr` tag); Git sync and PR slicing stage in
+//! `<temp>/sace-sync-<pid>-<seq>` / `<temp>/sace-slice-<pid>-<seq>`; `sace-server` test slots sync
+//! into `<warm target>/workspace-<repo key>-p<pid>-slot-<n>`. Every name is recognized by ONE
+//! table ([`SCRATCH_PREFIXES`], [`classify_scratch`], [`parse_slot_workspace_pid`]). A crashed,
+//! killed or restarted process never removes its own, so [`sweep_stale_scratch`] reaps the ones
+//! whose owner is gone. Opting a server in is explicit instance state ([`ScratchGcConfig`] on
+//! [`crate::McpServer`]), never a process global.
 //!
 //! Safety rules, in order:
 //! - only exact SACE names are touched (strict `<16 hex>-p<pid>` / `<prefix><pid>-<seq>`), never a
@@ -18,7 +23,6 @@ use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -30,12 +34,21 @@ pub const TARGET_ROOT: &str = "sace-test-target";
 /// removed, whatever its age, and the size cap never overrides that.
 pub const DEFAULT_MAX_AGE_SECS: u64 = 3_600;
 
-/// `<temp>/sace-run-tests-<pid>-<seq>` (`test_runner::ScratchDir::create`).
-const RUN_TESTS_PREFIX: &str = "sace-run-tests-";
+/// Every top-level `<temp>/<prefix><pid>-<seq>` SACE scratch name and its kind: the ONE list
+/// [`classify_scratch`] (and so every sweep) recognizes.
+pub const SCRATCH_PREFIXES: [(&str, ScratchKind); 5] = [
+    // `test_runner::ScratchDir::create`.
+    ("sace-run-tests-", ScratchKind::RunTests),
+    // `sace-git`'s `scratch_dir("export-pr")` (the `-` is stripped) and the hyphenated spelling.
+    ("sace-exportpr-", ScratchKind::ExportPr),
+    ("sace-export-pr-", ScratchKind::ExportPr),
+    ("sace-sync-", ScratchKind::Sync),
+    ("sace-slice-", ScratchKind::Slice),
+];
 
-/// `<temp>/sace-exportpr-<pid>-<seq>` (what `sace-git`'s `scratch_dir("export-pr")` creates) and
-/// the hyphenated spelling.
-const EXPORT_PR_PREFIXES: [&str; 2] = ["sace-exportpr-", "sace-export-pr-"];
+/// `workspace-<repo key>-p<pid>-slot-<index>`: a `sace-server` test slot's synced workspace
+/// directly under a warm `CARGO_TARGET_DIR` (`slot_workspace_dir_in`).
+const SLOT_WORKSPACE_PREFIX: &str = "workspace-";
 
 const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
 
@@ -49,6 +62,12 @@ pub enum ScratchKind {
     RunTests,
     /// `<temp>/sace-exportpr-<pid>-<seq>` (or `sace-export-pr-<pid>-<seq>`).
     ExportPr,
+    /// `<temp>/sace-sync-<pid>-<seq>`.
+    Sync,
+    /// `<temp>/sace-slice-<pid>-<seq>`.
+    Slice,
+    /// `<warm target>/workspace-<repo key>-p<pid>-slot-<index>`.
+    SlotWorkspace,
 }
 
 /// Why a directory was removed.
@@ -61,23 +80,16 @@ pub enum RemovalReason {
     OwnerExit,
 }
 
-/// Result of a portable "is this PID running?" probe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PidLiveness {
-    /// The process exists (possibly owned by another user).
-    Alive,
-    /// The process definitely does not exist.
-    Dead,
-    /// The probe could not decide: callers must treat it like `Alive` (never delete).
-    Unknown,
-}
+/// Result of the portable `sace-host` PID probe (`Unknown` must be treated like `Alive`).
+pub use sace_host::PidLiveness;
 
 /// Decides whether a PID is running. [`SystemPidProbe`] asks the OS; tests inject fakes.
 pub trait PidProbe {
     fn liveness(&self, pid: u32) -> PidLiveness;
 }
 
-/// The OS probe: `/proc/<pid>` on Linux, `ps -p` on other Unixes, `tasklist` on Windows.
+/// The OS probe ([`sace_host::pid_liveness`]: `/proc/<pid>` on Linux, `ps -p` on other Unixes,
+/// `tasklist` on Windows).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemPidProbe;
 
@@ -98,6 +110,9 @@ pub struct ScratchSweepConfig {
     pub target_cache_max_bytes: Option<u64>,
     /// This process: its directories are never swept.
     pub self_pid: u32,
+    /// Warm `CARGO_TARGET_DIR`s shared across processes (`SACE_CARGO_TARGET_DIR`,
+    /// `SACE_TEST_TARGET_DIR`), swept for dead owners' `workspace-*-p<pid>-slot-<n>` dirs.
+    pub workspace_roots: Vec<PathBuf>,
 }
 
 impl ScratchSweepConfig {
@@ -108,6 +123,7 @@ impl ScratchSweepConfig {
             max_age: Duration::from_secs(DEFAULT_MAX_AGE_SECS),
             target_cache_max_bytes: None,
             self_pid: std::process::id(),
+            workspace_roots: Vec::new(),
         }
     }
 
@@ -121,6 +137,13 @@ impl ScratchSweepConfig {
         config.target_cache_max_bytes = env_u64("SACE_TARGET_CACHE_MAX_GB")
             .filter(|gb| *gb > 0)
             .map(|gb| gb.saturating_mul(BYTES_PER_GB));
+        config.workspace_roots = ["SACE_CARGO_TARGET_DIR", "SACE_TEST_TARGET_DIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .filter(|raw| !raw.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .collect();
         config
     }
 }
@@ -203,18 +226,31 @@ impl ScratchSweepReport {
     }
 }
 
-static GC_SWEEP_SCRATCH_ROOT: OnceLock<PathBuf> = OnceLock::new();
-
-/// Opt this process in to sweeping `temp_dir` on every `gc_sweep` tool call (the `scratch`
-/// section of its reply). Off by default so embedded and test servers never touch the shared temp
-/// dir; `sace-server serve` turns it on. The first call wins.
-pub fn enable_gc_sweep_scratch(temp_dir: PathBuf) {
-    let _first_wins = GC_SWEEP_SCRATCH_ROOT.set(temp_dir);
+/// A server's opt-in to sweeping `temp_dir` on every `gc_sweep` tool call (the `scratch`
+/// section of its reply), held by the [`crate::McpServer`] instance
+/// ([`crate::McpServer::with_scratch_gc`]). Off by default so embedded and test servers never
+/// touch the shared temp dir; `sace-server serve` turns it on for its repos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScratchGcConfig {
+    temp_dir: PathBuf,
 }
 
-/// The temp dir [`enable_gc_sweep_scratch`] opted in, if any.
-pub fn gc_sweep_scratch_root() -> Option<&'static Path> {
-    GC_SWEEP_SCRATCH_ROOT.get().map(PathBuf::as_path)
+impl ScratchGcConfig {
+    /// Sweep `temp_dir` (normally [`std::env::temp_dir`]).
+    pub fn new(temp_dir: PathBuf) -> Self {
+        Self { temp_dir }
+    }
+
+    /// The swept temp dir.
+    pub fn temp_dir(&self) -> &Path {
+        &self.temp_dir
+    }
+
+    /// One sweep at wall-clock `now` with the environment's tunables
+    /// ([`ScratchSweepConfig::from_env`]) and the OS PID probe.
+    pub fn sweep(&self, now: SystemTime) -> ScratchSweepReport {
+        sweep_stale_scratch(&self.temp_dir, &ScratchSweepConfig::from_env(now))
+    }
 }
 
 /// Reap orphaned SACE scratch and Cargo target directories directly under `temp_dir`, with the
@@ -260,7 +296,42 @@ pub fn sweep_stale_scratch_with(
         cancel,
         &mut report,
     );
+    for root in &config.workspace_roots {
+        sweep_slot_workspaces(root, config, probe, cancel, &mut report);
+    }
     report
+}
+
+/// Dead owners' `workspace-*-p<pid>-slot-<n>` dirs directly under the shared warm target `root`
+/// (the per-slot `slot-<n>` target dirs there are shared and warm: never touched).
+fn sweep_slot_workspaces(
+    root: &Path,
+    config: &ScratchSweepConfig,
+    probe: &dyn PidProbe,
+    cancel: &AtomicBool,
+    report: &mut ScratchSweepReport,
+) {
+    if !is_real_dir(root) {
+        return;
+    }
+    for (name, path) in sorted_entries(root, report) {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return;
+        }
+        let Some(pid) = parse_slot_workspace_pid(&name) else {
+            continue;
+        };
+        if !is_real_dir(&path) {
+            continue;
+        }
+        let reap = pid != config.self_pid && probe.liveness(pid) == PidLiveness::Dead;
+        let still_dead = || probe.liveness(pid) == PidLiveness::Dead;
+        let kind = ScratchKind::SlotWorkspace;
+        if !(reap && report.remove(kind, &path, RemovalReason::DeadOwner, still_dead)) {
+            report.kept += 1;
+        }
+    }
 }
 
 /// Remove this process's (`pid`) own `<temp_dir>/sace-test-target/*-p<pid>` dirs: the graceful
@@ -300,15 +371,10 @@ pub fn remove_dir_all_forced(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Liveness of `pid` on this host. `0` is never a real owner (`Unknown`); this process is `Alive`.
+/// Liveness of `pid` on this host ([`sace_host::pid_liveness`]). `0` is never a real owner
+/// (`Unknown`); this process is `Alive`.
 pub fn probe_pid(pid: u32) -> PidLiveness {
-    if pid == 0 {
-        return PidLiveness::Unknown;
-    }
-    if pid == std::process::id() {
-        return PidLiveness::Alive;
-    }
-    platform::probe_other_pid(pid)
+    sace_host::pid_liveness(pid)
 }
 
 /// `<hash>-p<pid>` where `<hash>` is exactly 16 lowercase hex digits (`per_process_target_dir`).
@@ -320,14 +386,23 @@ pub fn parse_target_pid(name: &str) -> Option<u32> {
 
 /// The kind and owner PID of a top-level temp-dir entry, for exact SACE scratch names only.
 pub fn classify_scratch(name: &str) -> Option<(ScratchKind, u32)> {
-    if let Some(rest) = name.strip_prefix(RUN_TESTS_PREFIX) {
-        return parse_pid_seq(rest).map(|pid| (ScratchKind::RunTests, pid));
+    SCRATCH_PREFIXES.iter().find_map(|(prefix, kind)| {
+        let pid = parse_pid_seq(name.strip_prefix(prefix)?)?;
+        Some((*kind, pid))
+    })
+}
+
+/// The owner PID of a `workspace-<repo key>-p<pid>-slot-<index>` name (`<repo key>` non-empty,
+/// `<pid>` and `<index>` all-digit). The repo key is percent-encoded, so the LAST `-p` before
+/// `-slot-` is the PID's.
+pub fn parse_slot_workspace_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(SLOT_WORKSPACE_PREFIX)?;
+    let (owner, index) = rest.rsplit_once("-slot-")?;
+    if !all_digits(index) {
+        return None;
     }
-    EXPORT_PR_PREFIXES
-        .iter()
-        .find_map(|prefix| name.strip_prefix(prefix))
-        .and_then(parse_pid_seq)
-        .map(|pid| (ScratchKind::ExportPr, pid))
+    let (key, pid) = owner.rsplit_once("-p")?;
+    if key.is_empty() { None } else { parse_pid(pid) }
 }
 
 /// Dead-owner target dirs under `root`, then the (reporting-only) size cap over the survivors.
@@ -493,13 +568,10 @@ fn make_tree_writable(root: &Path) {
     }
 }
 
-/// Platform-specific permission fix-ups and PID probes (one item per platform).
+/// Platform-specific permission fix-ups (one item per platform).
 mod platform {
     use std::fs;
     use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    use super::PidLiveness;
 
     #[cfg(unix)]
     pub(super) fn make_writable(path: &Path, meta: &fs::Metadata) {
@@ -529,83 +601,6 @@ mod platform {
             let _best_effort = fs::set_permissions(path, permissions);
         }
     }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn probe_other_pid(pid: u32) -> PidLiveness {
-        if !Path::new("/proc/self").exists() {
-            return probe_with_ps(pid);
-        }
-        match fs::symlink_metadata(format!("/proc/{pid}")) {
-            Ok(_) => PidLiveness::Alive,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PidLiveness::Dead,
-            Err(_) => PidLiveness::Unknown,
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    pub(super) fn probe_other_pid(pid: u32) -> PidLiveness {
-        probe_with_ps(pid)
-    }
-
-    /// `ps -p <pid> -o pid=` lists the PID when it exists (any owner) and prints nothing with exit
-    /// status 1 when it does not; anything else (spawn failure, stderr, other status) is `Unknown`.
-    #[cfg(unix)]
-    fn probe_with_ps(pid: u32) -> PidLiveness {
-        let pid_text = pid.to_string();
-        let Ok(output) = Command::new("ps")
-            .args(["-p", pid_text.as_str(), "-o", "pid="])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return PidLiveness::Unknown;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.split_whitespace().any(|field| field == pid_text) {
-            PidLiveness::Alive
-        } else if output.status.code() == Some(1)
-            && stdout.trim().is_empty()
-            && output.stderr.is_empty()
-        {
-            PidLiveness::Dead
-        } else {
-            PidLiveness::Unknown
-        }
-    }
-
-    /// `tasklist /FI "PID eq <pid>" /NH /FO CSV` prints a quoted CSV row whose second field is the
-    /// PID when it exists, and an unquoted (localized) notice when it does not.
-    #[cfg(windows)]
-    pub(super) fn probe_other_pid(pid: u32) -> PidLiveness {
-        let filter = format!("PID eq {pid}");
-        let Ok(output) = Command::new("tasklist")
-            .args(["/FI", filter.as_str(), "/NH", "/FO", "CSV"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return PidLiveness::Unknown;
-        };
-        if !output.status.success() {
-            return PidLiveness::Unknown;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let quoted = format!(r#""{pid}""#);
-        if stdout
-            .lines()
-            .any(|line| line.split(',').nth(1) == Some(quoted.as_str()))
-        {
-            PidLiveness::Alive
-        } else if stdout.contains('"') {
-            PidLiveness::Unknown
-        } else {
-            PidLiveness::Dead
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    pub(super) fn probe_other_pid(_pid: u32) -> PidLiveness {
-        PidLiveness::Unknown
-    }
 }
 
 #[cfg(test)]
@@ -618,9 +613,10 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        PidLiveness, PidProbe, RemovalReason, ScratchKind, ScratchSweepConfig, ScratchSweepReport,
-        TARGET_ROOT, classify_scratch, cleanup_own_targets, parse_target_pid, probe_pid,
-        remove_dir_all_forced, sweep_stale_scratch, sweep_stale_scratch_with,
+        PidLiveness, PidProbe, RemovalReason, SCRATCH_PREFIXES, ScratchGcConfig, ScratchKind,
+        ScratchSweepConfig, ScratchSweepReport, TARGET_ROOT, classify_scratch, cleanup_own_targets,
+        parse_slot_workspace_pid, parse_target_pid, probe_pid, remove_dir_all_forced,
+        sweep_stale_scratch, sweep_stale_scratch_with,
     };
 
     const DEAD: u32 = 999_999;
@@ -776,6 +772,74 @@ mod tests {
             temp.0.join(TARGET_ROOT).is_dir(),
             "only the entry is removed"
         );
+    }
+
+    #[test]
+    fn every_scratch_prefix_is_classified_by_the_one_table() {
+        for (prefix, kind) in SCRATCH_PREFIXES {
+            assert_eq!(classify_scratch(&format!("{prefix}12-3")), Some((kind, 12)));
+            assert_eq!(classify_scratch(&format!("{prefix}12")), None);
+        }
+        assert_eq!(
+            classify_scratch("sace-sync-7-0"),
+            Some((ScratchKind::Sync, 7))
+        );
+        assert_eq!(
+            classify_scratch("sace-slice-7-0"),
+            Some((ScratchKind::Slice, 7))
+        );
+        assert_eq!(classify_scratch("sace-syncgit-7-0"), None);
+        assert_eq!(parse_slot_workspace_pid("workspace-r-p42-slot-0"), Some(42));
+        assert_eq!(
+            parse_slot_workspace_pid("workspace-my%2Drepo-p1-p42-slot-13"),
+            Some(42)
+        );
+        for bad in [
+            "workspace--p42-slot-0",
+            "workspace-r-p42-slot-",
+            "workspace-r-p42-slot-x",
+            "workspace-r-p0-slot-1",
+            "workspace-r-42-slot-1",
+            "workspaces-r-p42-slot-1",
+            "slot-3",
+        ] {
+            assert_eq!(parse_slot_workspace_pid(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn dead_owners_slot_workspaces_under_warm_roots_are_reaped() {
+        let temp = FakeTemp::new();
+        let warm = temp.0.join("warm");
+        let dead = temp.dir(&format!("warm/workspace-repo-p{DEAD}-slot-0"));
+        let alive = temp.dir(&format!("warm/workspace-repo-p{ALIVE}-slot-0"));
+        let shared_target = temp.dir("warm/slot-0");
+        let sync = temp.dir(&format!("sace-sync-{DEAD}-1"));
+        let slice = temp.dir(&format!("sace-slice-{DEAD}-2"));
+        let mut config = config(temp.clock() + HOUR * 2);
+        config.workspace_roots = vec![warm];
+
+        let report =
+            sweep_stale_scratch_with(&temp.0, &config, &standard_probe(), &AtomicBool::new(false));
+
+        assert!(!dead.exists(), "{report:?}");
+        assert!(!sync.exists(), "{report:?}");
+        assert!(!slice.exists(), "{report:?}");
+        assert!(alive.join("payload.bin").is_file());
+        assert!(shared_target.join("payload.bin").is_file());
+        let kinds: Vec<ScratchKind> = report.removed.iter().map(|r| r.kind).collect();
+        assert!(kinds.contains(&ScratchKind::SlotWorkspace), "{kinds:?}");
+        assert!(kinds.contains(&ScratchKind::Sync), "{kinds:?}");
+        assert!(kinds.contains(&ScratchKind::Slice), "{kinds:?}");
+    }
+
+    #[test]
+    fn scratch_gc_config_is_instance_state() {
+        let temp = FakeTemp::new();
+        let gc = ScratchGcConfig::new(temp.0.clone());
+        assert_eq!(gc.temp_dir(), temp.0.as_path());
+        let report = gc.sweep(temp.clock());
+        assert!(report.errors.is_empty(), "{report:?}");
     }
 
     #[test]

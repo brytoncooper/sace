@@ -1390,6 +1390,12 @@ pub struct RegistryConfig {
     /// test registries; `sace-server serve` and `repo register|add-adapter` turn it on unless
     /// `--no-pin` is given.
     pub pin_adapters: bool,
+    /// Shutdown admission gate of every repo's test target directories, shared with the
+    /// server's [`crate::scratch_maintenance::ScratchMaintenance`] (a fresh open gate by default).
+    pub test_targets: Arc<crate::scratch_maintenance::TestTargetGate>,
+    /// Opt every repo's MCP servers in to sweeping orphaned scratch dirs on `gc_sweep`
+    /// (`sace-server serve`); `None` (the default) for library and test registries.
+    pub scratch_gc: Option<sace_mcp::scratch_gc::ScratchGcConfig>,
 }
 
 /// Default idle sidecar lifetime in seconds.
@@ -1419,6 +1425,8 @@ impl RegistryConfig {
             group_commit_max_batch: crate::group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
             remote_workers: None,
             pin_adapters: false,
+            test_targets: Arc::new(crate::scratch_maintenance::TestTargetGate::new()),
+            scratch_gc: None,
         }
     }
 
@@ -1489,6 +1497,9 @@ pub struct RepoHandle {
     active_txs: AtomicUsize,
     /// MCP JSON-RPC runtime (open MCP txs, warning cursors) over its own writer connection.
     mcp: crate::repo_backend::McpRuntime,
+    /// This repo's queued `run_tests` jobs (`queue_on_busy`) and their FIFO dispatcher; the
+    /// durable gates live in the repo DB (`tx_test_gates`). Dropped with the handle.
+    test_queue: Arc<crate::repo_backend::queued_tests::Queue>,
 }
 
 impl std::fmt::Debug for RepoHandle {
@@ -1564,6 +1575,8 @@ impl RepoHandle {
         )?
         .with_test_slots(config.test_slots_per_repo)
         .with_scheduler(Arc::clone(&config.scheduler))
+        .with_test_targets(Arc::clone(&config.test_targets))
+        .with_scratch_gc(config.scratch_gc.clone())
         .with_local_config_path(
             config
                 .data_dir
@@ -1576,6 +1589,9 @@ impl RepoHandle {
             config.default_lease_ms,
         )
         .with_idempotency_ttl(crate::tx_store::DURABLE_RECORD_TTL_MS);
+        let test_queue = Arc::new(crate::repo_backend::queued_tests::Queue::new(Arc::clone(
+            tx_store.store(),
+        )));
         let handle = Self {
             entry,
             store,
@@ -1596,6 +1612,7 @@ impl RepoHandle {
             events,
             active_txs: AtomicUsize::new(0),
             mcp,
+            test_queue,
         };
         // Crash recovery (Model 20 `invAckedStageDurable`): a fresh runtime re-opens every live
         // durable MCP tx under its own id with its last acknowledged staged state.
@@ -1609,6 +1626,11 @@ impl RepoHandle {
     /// This repo's MCP JSON-RPC runtime (see [`crate::repo_backend`]).
     pub fn mcp(&self) -> &crate::repo_backend::McpRuntime {
         &self.mcp
+    }
+
+    /// This repo's queued `run_tests` jobs ([`crate::repo_backend::queued_tests::Queue`]).
+    pub(crate) fn test_queue(&self) -> &Arc<crate::repo_backend::queued_tests::Queue> {
+        &self.test_queue
     }
 
     pub fn repo_id(&self) -> &str {

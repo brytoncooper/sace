@@ -694,8 +694,10 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         reaper_stopped.clone(),
     ));
     let temp_root = std::env::temp_dir();
-    sace_mcp::scratch_gc::enable_gc_sweep_scratch(temp_root.clone());
-    let scratch = sace_server::scratch_maintenance::ScratchMaintenance::from_env(temp_root);
+    // The repos' `gc_sweep` opt-in and test-target gate are registry instance state
+    // (`open_serve_registry`); shutdown cleanup closes that same gate.
+    let scratch = sace_server::scratch_maintenance::ScratchMaintenance::from_env(temp_root)
+        .with_test_targets(Arc::clone(&state.registry.config().test_targets));
     let (stop_scratch, scratch_stopped) = watch::channel(false);
     let scratch_clock = Arc::clone(state.registry.clock());
     let scratch_task = tokio::spawn(scratch.clone().run(scratch_stopped, scratch_clock));
@@ -1659,6 +1661,10 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
         .clone_from(&config.remote_workers);
     // Repos registered or extended over REST pin their stdio adapters too (#139).
     registry_config.pin_adapters = true;
+    // `serve` opts its repos' `gc_sweep` in to reaping dead processes' scratch dirs (#231).
+    registry_config.scratch_gc = Some(sace_mcp::scratch_gc::ScratchGcConfig::new(
+        std::env::temp_dir(),
+    ));
     Ok(RepoRegistry::open(
         registry_config,
         Arc::new(sace_mcp::SystemClock),

@@ -132,11 +132,11 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     .map_err(|e| StoreError::Backend(format!("durable tx schema init failed: {e}")))
 }
 
-fn to_sql_int(v: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_sql_int(v: u64) -> Result<i64, StoreError> {
     i64::try_from(v).map_err(|_| StoreError::Backend(format!("value {v} exceeds SQLite INTEGER")))
 }
 
-fn from_sql_int(v: i64) -> Result<u64, StoreError> {
+pub(crate) fn from_sql_int(v: i64) -> Result<u64, StoreError> {
     u64::try_from(v).map_err(|_| StoreError::Backend(format!("negative stored value {v}")))
 }
 
@@ -882,8 +882,11 @@ impl SqliteStore {
                 "close_mcp_tx needs a terminal state".into(),
             ));
         }
-        let changed = self
-            .conn()
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let changed = tx
             .execute(
                 "UPDATE mcp_txs SET state = ?1, updated_at_ms = ?2 \
                  WHERE engine_tx_id = ?3 AND state IN ('open', 'committing')",
@@ -894,6 +897,13 @@ impl SqliteStore {
                 ],
             )
             .map_err(backend)?;
+        // A closed tx can never commit again: its test gate goes in the same transaction.
+        tx.execute(
+            "DELETE FROM tx_test_gates WHERE tx_id = ?1",
+            params![to_sql_int(engine_tx_id)?],
+        )
+        .map_err(backend)?;
+        tx.commit().map_err(backend)?;
         Ok(changed == 1)
     }
 

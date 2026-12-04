@@ -12,12 +12,15 @@
 //!   `PATH`, through `PATHEXT` on Windows (`npm`, `tsc`, `pyright` are `.cmd` shims there).
 //! - [`spawn_bounded`]: a non-interactive child with a deadline whose whole process tree is
 //!   killed on expiry (POSIX `kill -s KILL -- -<pgid>`, Windows `taskkill /T /F`).
+//! - [`pid_liveness`]: whether a PID is running (`/proc`, `ps -p`, `tasklist`), with an explicit
+//!   `Unknown` so destructive callers fail safe.
 //!
 //! Std-only and `unsafe`-free. Unlike `sace-engine`, this crate exists to touch the host: it is
 //! never a dependency of `sace-model` or `sace-engine`.
 
 pub use link::{junction, link_any};
 pub use path::{canonical_plain, home_dir, home_dir_from, plain_path, strip_verbatim_drive};
+pub use process::{PidLiveness, pid_alive, pid_liveness};
 pub use program::{ProjectBins, find_program, program_command, resolve_program};
 pub use spawn::{
     BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group,
@@ -26,5 +29,6 @@ pub use spawn::{
 
 mod link;
 mod path;
+mod process;
 mod program;
 mod spawn;

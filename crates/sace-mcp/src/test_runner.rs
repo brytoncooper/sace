@@ -762,14 +762,14 @@ impl McpServer {
                             let words = suite.command.clone();
                             (Some(suite), words)
                         }
-                        Err(error)
-                            if params["sgp_cargo_suite_fallback"] == true
-                                && error.starts_with("no test suite `") =>
+                        Err(error @ crate::repo_config::SuiteError::Unknown { .. })
+                            if params["sgp_cargo_suite_fallback"] == true =>
                         {
-                            let fallback = crate::sgp::cargo_suite_fallback(name).ok_or(error)?;
+                            let fallback = crate::sgp::cargo_suite_fallback(name)
+                                .ok_or_else(|| error.to_string())?;
                             (None, fallback.into_iter().map(str::to_owned).collect())
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(error.to_string()),
                     };
                 let mut words = command_words.into_iter();
                 command = words.next().unwrap_or_default();
@@ -818,7 +818,7 @@ impl McpServer {
         tx_id: Option<u64>,
         ref_name: &str,
         name: &str,
-    ) -> Result<crate::repo_config::ResolvedSuite, String> {
+    ) -> Result<crate::repo_config::ResolvedSuite, crate::repo_config::SuiteError> {
         use crate::repo_config::snapshot;
         let config = if let Some(tx_id) = tx_id {
             let tx = self

@@ -2675,8 +2675,9 @@ fn preflight_step_layout(steps: &[Value]) -> Result<(), (usize, &str, Failure)> 
     Ok(())
 }
 
-/// Interpret a missing SGP suite name as an obvious shell-free Cargo test command.
-pub(crate) fn cargo_suite_fallback(name: &str) -> Option<Vec<&str>> {
+/// Interpret a missing SGP suite name as an obvious shell-free Cargo test command: the
+/// `cargo test ...` argv it stands for (`None` unless it is one).
+pub fn cargo_suite_fallback(name: &str) -> Option<Vec<&str>> {
     let argv = split_test_argv(name).ok()?;
     matches!(argv.as_slice(), ["cargo", "test", ..]).then_some(argv)
 }

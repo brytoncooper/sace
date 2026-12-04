@@ -5,12 +5,77 @@ use sace_mcp::scratch_gc::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::watch;
 
-/// Set only during shutdown once no test call can still be using a target directory.
-static TEST_TARGETS_CLOSED: RwLock<bool> = RwLock::new(false);
+/// Admission gate of the server's test target directories: every `run_tests` holds a
+/// [`Self::reserve`] guard while it may write into one, and shutdown cleanup
+/// ([`ScratchMaintenance::cleanup_on_exit`]) closes it only once no guard is held. Instance
+/// state shared (`Arc`) by the registry's repos and the server's [`ScratchMaintenance`], never a
+/// process global, so embedded servers and tests never see each other's shutdown.
+#[derive(Debug, Default)]
+pub struct TestTargetGate {
+    state: Mutex<GateState>,
+}
+
+#[derive(Debug, Default)]
+struct GateState {
+    closed: bool,
+    reservations: usize,
+}
+
+/// One test's hold on [`TestTargetGate`]; released on drop. `Send`, so a queued test's
+/// dispatcher can hand it to the thread that runs the test.
+#[derive(Debug)]
+#[must_use = "the reservation ends when dropped"]
+pub struct TestTargetReservation<'a> {
+    gate: &'a TestTargetGate,
+}
+
+impl Drop for TestTargetReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.reservations = state.reservations.saturating_sub(1);
+    }
+}
+
+impl TestTargetGate {
+    /// An open gate.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep shutdown cleanup out of the target directories until the guard drops; `None` once
+    /// the gate is closed (the server is shutting down).
+    pub fn reserve(&self) -> Option<TestTargetReservation<'_>> {
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        state.reservations += 1;
+        Some(TestTargetReservation { gate: self })
+    }
+
+    /// Close admission for good: `false` (still open) while any test holds a reservation.
+    pub fn close(&self) -> bool {
+        let mut state = self.lock();
+        if state.reservations > 0 {
+            return false;
+        }
+        state.closed = true;
+        true
+    }
+
+    /// `true` once [`Self::close`] succeeded.
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+}
 
 /// Lifecycle settings for the server process's scratch directories.
 #[derive(Clone, Debug)]
@@ -18,6 +83,7 @@ pub struct ScratchMaintenance {
     temp_root: PathBuf,
     interval: Option<Duration>,
     keep_targets: bool,
+    test_targets: Arc<TestTargetGate>,
 }
 
 impl ScratchMaintenance {
@@ -37,7 +103,15 @@ impl ScratchMaintenance {
             temp_root,
             interval: (seconds != 0).then(|| Duration::from_secs(seconds)),
             keep_targets: keep_targets.is_some_and(|value| value.trim() == "1"),
+            test_targets: Arc::new(TestTargetGate::new()),
         }
+    }
+
+    /// Guard `gate` (the registry's [`crate::registry::RegistryConfig::test_targets`]) on exit.
+    #[must_use]
+    pub fn with_test_targets(mut self, gate: Arc<TestTargetGate>) -> Self {
+        self.test_targets = gate;
+        self
     }
 
     /// Sweep at startup, then wait between sweeps. A stop signal cancels the scan
@@ -100,15 +174,11 @@ impl ScratchMaintenance {
 
     /// Reclaim this process's build directories after both listeners have drained.
     pub async fn cleanup_on_exit(self) {
-        self.cleanup_after_tests(&TEST_TARGETS_CLOSED).await;
-    }
-
-    async fn cleanup_after_tests(self, targets_closed: &RwLock<bool>) {
         if self.keep_targets {
             return;
         }
         // An HTTP client can disconnect while its blocking test command still runs.
-        if !close_test_target_admission(targets_closed) {
+        if !self.test_targets.close() {
             eprintln!("sace-server: skipping scratch shutdown cleanup while tests are active");
             return;
         }
@@ -121,20 +191,6 @@ impl ScratchMaintenance {
             eprintln!("sace-server: scratch shutdown cleanup task failed: {error}");
         }
     }
-}
-
-/// Keep shutdown cleanup out of a target directory until its test call finishes.
-pub(crate) fn reserve_test_target() -> Option<RwLockReadGuard<'static, bool>> {
-    let closed = TEST_TARGETS_CLOSED.read().ok()?;
-    (!*closed).then_some(closed)
-}
-
-fn close_test_target_admission(targets_closed: &RwLock<bool>) -> bool {
-    let Ok(mut closed) = targets_closed.try_write() else {
-        return false;
-    };
-    *closed = true;
-    true
 }
 
 fn log_report(trigger: &str, report: &ScratchSweepReport) {
@@ -154,14 +210,14 @@ fn log_report(trigger: &str, report: &ScratchSweepReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScratchMaintenance, close_test_target_admission};
+    use super::{ScratchMaintenance, TestTargetGate};
     use sace_engine::{Clock, SimClock};
     use sace_mcp::SystemClock;
     use sace_mcp::scratch_gc::{PidLiveness, PidProbe, ScratchSweepConfig, TARGET_ROOT};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, RwLock};
     use std::time::{Duration, UNIX_EPOCH};
     use tokio::sync::watch;
 
@@ -292,31 +348,36 @@ mod tests {
             .join(TARGET_ROOT)
             .join(format!("0000000000000000-p{}2", std::process::id()));
         fs::create_dir(&same_prefix).expect("create target fixture with a longer PID");
-        let gate = RwLock::new(false);
+        let gate = Arc::new(TestTargetGate::new());
 
         ScratchMaintenance::new(root.path().to_owned(), None, Some("1"))
-            .cleanup_after_tests(&gate)
+            .with_test_targets(Arc::clone(&gate))
+            .cleanup_on_exit()
             .await;
         assert!(own.is_dir());
+        assert!(!gate.is_closed());
 
         ScratchMaintenance::new(root.path().to_owned(), None, None)
-            .cleanup_after_tests(&gate)
+            .with_test_targets(Arc::clone(&gate))
+            .cleanup_on_exit()
             .await;
         assert!(!own.exists());
         assert!(other.is_dir());
         assert!(same_prefix.is_dir());
-        assert!(*gate.read().expect("read shutdown admission gate"));
+        assert!(gate.is_closed());
+        assert!(gate.reserve().is_none(), "no test starts after shutdown");
     }
 
     #[test]
     fn target_admission_stays_open_while_a_test_can_still_write() {
-        let gate = RwLock::new(false);
-        let reservation = gate.read().expect("reserve target");
-        assert!(!close_test_target_admission(&gate));
-        assert!(!*reservation);
+        let gate = TestTargetGate::new();
+        let reservation = gate.reserve().expect("reserve target");
+        assert!(!gate.close());
         drop(reservation);
 
-        assert!(close_test_target_admission(&gate));
-        assert!(*gate.read().expect("read shutdown admission gate"));
+        assert!(gate.close());
+        assert!(gate.is_closed());
+        // Instances are independent: another server's gate is still open.
+        assert!(TestTargetGate::new().reserve().is_some());
     }
 }
