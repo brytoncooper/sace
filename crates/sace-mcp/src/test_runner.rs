@@ -472,7 +472,7 @@ impl ScratchDir {
     }
 
     pub(crate) fn create() -> Result<Self, String> {
-        Self::create_in(&std::env::temp_dir(), "sace-run-tests")
+        Self::create_in(&scratch_base_dir(), "sace-run-tests")
     }
 
     /// A fresh, uniquely named directory `<base>/<prefix>-<pid>-<seq>` (canonicalized), removed
@@ -494,10 +494,199 @@ impl ScratchDir {
                     return Ok(guard);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("create scratch dir {}: {e}", dir.display())),
+                Err(e) => return Err(path_error("create scratch dir", &dir, &e)),
             }
         }
         Err("could not allocate a unique scratch dir".into())
+    }
+}
+
+/// Environment variables naming the scratch root every `run_tests` projection, per-process
+/// Cargo target dir and test-slot workspace lives under (issue #282), in priority order: the
+/// first non-empty ABSOLUTE value wins. Point it at a short path (e.g. `C:\.sace\t`) on Windows
+/// so deep repository paths stay under the 260-char `MAX_PATH`.
+pub const SCRATCH_ROOT_ENV_VARS: [&str; 2] = ["SACE_SCRATCH_ROOT", "SACE_SCRATCH_DIR"];
+
+/// The scratch root pinned for this process by `sace-server serve --scratch-root`.
+static SCRATCH_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Pin this process's scratch root (`sace-server serve --scratch-root <dir>`): `root` must be
+/// absolute and is created if missing. It wins over [`SCRATCH_ROOT_ENV_VARS`]. Pinning the same
+/// root twice is a no-op; pinning a different one once a root is pinned is an error.
+pub fn set_scratch_root(root: PathBuf) -> Result<(), String> {
+    if !root.is_absolute() {
+        return Err(format!(
+            "--scratch-root {} must be an absolute path",
+            root.display()
+        ));
+    }
+    fs::create_dir_all(&root).map_err(|e| path_error("create scratch root", &root, &e))?;
+    match SCRATCH_ROOT_OVERRIDE.set(root) {
+        Ok(()) => Ok(()),
+        Err(root) if SCRATCH_ROOT_OVERRIDE.get() == Some(&root) => Ok(()),
+        Err(root) => Err(format!(
+            "scratch root already pinned; cannot repin it to {}",
+            root.display()
+        )),
+    }
+}
+
+/// The directory `run_tests` stages its scratch projections (`sace-run-tests-<pid>-<seq>`) and
+/// per-process Cargo target dirs (`sace-t/<hash>-p<pid>`, test-slot workspaces inside) under:
+/// - the `--scratch-root` pinned by [`set_scratch_root`], else
+/// - the first absolute [`SCRATCH_ROOT_ENV_VARS`] value (created if missing), else
+/// - on Windows, the short `<drive>:\.sace\t` when it can be created and written (issue #282:
+///   `C:\Users\<user>\AppData\Local\Temp\...` alone eats ~40 of the 260 `MAX_PATH` chars), else
+/// - [`std::env::temp_dir`].
+#[must_use]
+pub fn scratch_base_dir() -> PathBuf {
+    if let Some(root) = SCRATCH_ROOT_OVERRIDE.get() {
+        return root.clone();
+    }
+    if let Some(root) = configured_scratch_root(|key| std::env::var_os(key))
+        && fs::create_dir_all(&root).is_ok()
+    {
+        return root;
+    }
+    default_scratch_base_dir()
+}
+
+/// [`scratch_base_dir`] as this process would resolve it, WITHOUT creating or probing anything
+/// (for reports such as `sace-server doctor`): the pinned root, else the first absolute
+/// [`SCRATCH_ROOT_ENV_VARS`] value, else (on Windows) the short `<drive>:\.sace\t` when it
+/// already exists, else [`std::env::temp_dir`].
+#[must_use]
+pub fn scratch_base_dir_for_report() -> PathBuf {
+    if let Some(root) = SCRATCH_ROOT_OVERRIDE.get() {
+        return root.clone();
+    }
+    if let Some(root) = configured_scratch_root(|key| std::env::var_os(key)) {
+        return root;
+    }
+    #[cfg(windows)]
+    {
+        let system_drive = std::env::var_os("SystemDrive");
+        if let Some(root) = short_scratch_root_candidate(
+            &std::env::temp_dir().to_string_lossy(),
+            system_drive
+                .as_deref()
+                .map(|d| d.to_string_lossy())
+                .as_deref(),
+        )
+        .filter(|root| root.is_dir())
+        {
+            return root;
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// The first non-empty absolute [`SCRATCH_ROOT_ENV_VARS`] value `get` returns.
+#[must_use]
+pub fn configured_scratch_root(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    SCRATCH_ROOT_ENV_VARS
+        .iter()
+        .filter_map(|key| get(key))
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .find(|root| root.is_absolute())
+}
+
+/// [`scratch_base_dir`] without an explicit root: the probed Windows short root, else the temp
+/// dir.
+fn default_scratch_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        static SHORT_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let short = SHORT_ROOT.get_or_init(|| {
+            let system_drive = std::env::var_os("SystemDrive");
+            short_scratch_root_candidate(
+                &std::env::temp_dir().to_string_lossy(),
+                system_drive
+                    .as_deref()
+                    .map(|d| d.to_string_lossy())
+                    .as_deref(),
+            )
+            .filter(|root| is_writable_dir(root))
+        });
+        if let Some(root) = short {
+            return root.clone();
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// The short Windows scratch root `<drive>:\.sace\t` on the drive of `temp_dir` (a `C:\...` or
+/// `\\?\C:\...` path), else of `system_drive` (`%SystemDrive%`, e.g. `C:`); `None` when neither
+/// names a drive letter (e.g. a UNC temp dir).
+#[cfg(any(windows, test))]
+fn short_scratch_root_candidate(temp_dir: &str, system_drive: Option<&str>) -> Option<PathBuf> {
+    let drive_of = |raw: &str| {
+        let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let mut chars = raw.chars();
+        match (chars.next(), chars.next()) {
+            (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+                Some(letter.to_ascii_uppercase())
+            }
+            _ => None,
+        }
+    };
+    let drive = drive_of(temp_dir).or_else(|| system_drive.and_then(drive_of))?;
+    Some(PathBuf::from(format!(r"{drive}:\.sace\t")))
+}
+
+/// Whether `root` exists (created if missing) and a file can be created in it.
+#[cfg(windows)]
+fn is_writable_dir(root: &Path) -> bool {
+    if fs::create_dir_all(root).is_err() {
+        return false;
+    }
+    let probe = root.join(format!(".probe-{}", std::process::id()));
+    let created = fs::File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    created
+}
+
+/// Windows' classic `MAX_PATH` (260 UTF-16 units including the terminating NUL).
+pub const WINDOWS_MAX_PATH: usize = 260;
+
+/// A Windows path this long (or longer) is within reach of `MAX_PATH`: `CreateDirectory` refuses
+/// anything over 248 chars even before the file name is appended.
+pub const WINDOWS_MAX_PATH_HINT_LEN: usize = 248;
+
+/// The actionable hint for a filesystem failure on a `path_len`-char path with OS error code
+/// `raw_os_error`, when it looks like Windows' `MAX_PATH` limit (issue #282): a path of at least
+/// [`WINDOWS_MAX_PATH_HINT_LEN`] chars, or `ERROR_FILENAME_EXCED_RANGE` (206). `None` elsewhere
+/// (and never off Windows, where `PATH_MAX` is far larger).
+#[must_use]
+pub fn max_path_hint(
+    path_len: usize,
+    raw_os_error: Option<i32>,
+    is_windows: bool,
+) -> Option<String> {
+    const ERROR_FILENAME_EXCED_RANGE: i32 = 206;
+    let suspicious =
+        path_len >= WINDOWS_MAX_PATH_HINT_LEN || raw_os_error == Some(ERROR_FILENAME_EXCED_RANGE);
+    (is_windows && suspicious).then(|| {
+        format!(
+            "the path is {path_len} chars, near or over Windows' {WINDOWS_MAX_PATH}-char \
+             MAX_PATH: set SACE_SCRATCH_ROOT (or `sace-server serve --scratch-root`) to a short \
+             directory such as C:\\.sace\\t, or enable long paths (registry \
+             HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem LongPathsEnabled=1); \
+             `sace-server doctor --runtime` reports the headroom (path_headroom)"
+        )
+    })
+}
+
+/// `"<action> <path>: <error>"`, plus the [`max_path_hint`] when the failure looks like Windows'
+/// `MAX_PATH`.
+pub(crate) fn path_error(action: &str, path: &Path, error: &std::io::Error) -> String {
+    let message = format!("{action} {}: {error}", path.display());
+    match max_path_hint(path.as_os_str().len(), error.raw_os_error(), cfg!(windows)) {
+        Some(hint) => format!("{message} (hint: {hint})"),
+        None => message,
     }
 }
 
@@ -1161,13 +1350,12 @@ fn elapsed_ms(started: Instant) -> u64 {
 fn write_new_file(ws: &Path, rel: &str, text: &str) -> Result<(), String> {
     let dest = ws.join(rel);
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| path_error("mkdir", parent, &e))?;
     }
     if fs::symlink_metadata(&dest).is_ok() {
         fs::remove_file(&dest).map_err(|e| format!("unlink {}: {e}", dest.display()))?;
     }
-    let mut f =
-        fs::File::create_new(&dest).map_err(|e| format!("write {}: {e}", dest.display()))?;
+    let mut f = fs::File::create_new(&dest).map_err(|e| path_error("write", &dest, &e))?;
     f.write_all(text.as_bytes())
         .map_err(|e| format!("write {}: {e}", dest.display()))
 }
@@ -3921,19 +4109,32 @@ impl TestRunConfig {
 }
 
 /// The default isolated target dir of `repo_root` for process `pid`:
-/// `<temp>/sace-test-target/<sha256(repo_root)[..16]>-p<pid>`.
+/// `<scratch>/sace-t/<sha256(repo_root)[..8]>-p<pid>` under [`scratch_base_dir`]. Compact
+/// (issue #282: it prefixes every test-slot workspace, so it counts against Windows' `MAX_PATH`);
+/// [`crate::scratch_gc`] also still reaps the legacy `sace-test-target/<16 hex>-p<pid>` dirs.
 #[must_use]
 pub fn per_process_target_dir(repo_root: Option<&Path>, pid: u32) -> PathBuf {
+    per_process_target_dir_in(&scratch_base_dir(), repo_root, pid)
+}
+
+/// [`per_process_target_dir`] under an explicit scratch `base`.
+#[must_use]
+pub fn per_process_target_dir_in(base: &Path, repo_root: Option<&Path>, pid: u32) -> PathBuf {
     let key = repo_root.map_or_else(
         || "no-repo-root".to_string(),
         |r| r.to_string_lossy().to_string(),
     );
     let hash = sace_model::sha256_hex(key.as_bytes());
-    let short = hash.get(..16).unwrap_or(hash.as_str());
-    std::env::temp_dir()
-        .join("sace-test-target")
+    let short = hash.get(..TARGET_HASH_LEN).unwrap_or(hash.as_str());
+    base.join(crate::scratch_gc::TARGET_ROOT)
         .join(format!("{short}-p{pid}"))
 }
+
+/// Hex digits of the repo hash in a [`per_process_target_dir`] name.
+pub const TARGET_HASH_LEN: usize = 8;
+
+/// Prefix of a cold test slot's staging sibling (`<slot parent>/.st-<pid>-<seq>`).
+pub const SLOT_STAGING_PREFIX: &str = ".st";
 
 /// A configured warm `CARGO_TARGET_DIR` (`raw`, e.g. `SACE_CARGO_TARGET_DIR`) when it is safe to
 /// build into: non-empty and [`target_dir_outside_repo`]. `None` (fall back to the isolated
@@ -4046,12 +4247,15 @@ mod warm_target_and_caps_tests {
         DEFAULT_MAX_SCAFFOLD_BYTES, DEFAULT_MAX_SCAFFOLD_FILES, DEFAULT_TIMEOUT_MS,
         HARD_MAX_SCAFFOLD_BYTES, HARD_MAX_SCAFFOLD_FILES, HARD_MAX_TIMEOUT_MS, MAX_TIMEOUT_MS,
         MIN_TIMEOUT_MS, Overlay, RustcWrapper, ScaffoldCaps, ScratchDir, TestRunConfig,
-        TestRunSpec, WrapperAction, cargo_target_dir, per_process_target_dir, rustc_wrapper_action,
-        safe_rustc_wrapper, spawn_and_wait, target_dir_outside_repo, warm_cargo_target_dir,
+        TestRunSpec, WrapperAction, cargo_target_dir, configured_scratch_root, max_path_hint,
+        path_error, per_process_target_dir, per_process_target_dir_in, rustc_wrapper_action,
+        safe_rustc_wrapper, short_scratch_root_candidate, spawn_and_wait, target_dir_outside_repo,
+        warm_cargo_target_dir,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::fs;
+    use std::path::{Path, PathBuf};
 
     fn config_of(pairs: &[(&str, &str)]) -> TestRunConfig {
         let map: BTreeMap<String, String> = pairs
@@ -4186,6 +4390,122 @@ mod warm_target_and_caps_tests {
             ..TestRunConfig::default()
         };
         assert_eq!(spec(wild, None), MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn scratch_root_env_picks_the_first_absolute_non_empty_value() {
+        let abs = if cfg!(windows) { r"C:\.sace\t" } else { "/s" };
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(*v))
+            }
+        };
+        assert_eq!(configured_scratch_root(env(&[])), None);
+        assert_eq!(
+            configured_scratch_root(env(&[
+                ("SACE_SCRATCH_ROOT", ""),
+                ("SACE_SCRATCH_DIR", "rel")
+            ])),
+            None
+        );
+        let pairs: &'static [(&'static str, &'static str)] = if cfg!(windows) {
+            &[
+                ("SACE_SCRATCH_ROOT", r"C:\.sace\t"),
+                ("SACE_SCRATCH_DIR", r"D:\x"),
+            ]
+        } else {
+            &[("SACE_SCRATCH_ROOT", "/s"), ("SACE_SCRATCH_DIR", "/x")]
+        };
+        assert_eq!(
+            configured_scratch_root(env(pairs)),
+            Some(PathBuf::from(abs))
+        );
+        let fallback: &'static [(&'static str, &'static str)] = if cfg!(windows) {
+            &[
+                ("SACE_SCRATCH_ROOT", "rel"),
+                ("SACE_SCRATCH_DIR", r"C:\.sace\t"),
+            ]
+        } else {
+            &[("SACE_SCRATCH_ROOT", "rel"), ("SACE_SCRATCH_DIR", "/s")]
+        };
+        assert_eq!(
+            configured_scratch_root(env(fallback)),
+            Some(PathBuf::from(abs))
+        );
+    }
+
+    #[test]
+    fn windows_short_scratch_root_uses_the_temp_or_system_drive() {
+        let short = |temp: &str, drive: Option<&str>| {
+            short_scratch_root_candidate(temp, drive).map(|p| p.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            short(r"C:\Users\someone\AppData\Local\Temp\", None).as_deref(),
+            Some(r"C:\.sace\t")
+        );
+        assert_eq!(
+            short(r"\\?\d:\Temp", Some("C:")).as_deref(),
+            Some(r"D:\.sace\t")
+        );
+        assert_eq!(
+            short(r"\\server\share\temp", Some("E:")).as_deref(),
+            Some(r"E:\.sace\t")
+        );
+        assert_eq!(short(r"\\server\share\temp", None), None);
+        assert_eq!(short("/tmp", Some("")), None);
+    }
+
+    #[test]
+    fn max_path_failures_carry_an_actionable_windows_hint() {
+        // Issue #282: long projected paths failed with bare "path not found" errors.
+        let hint = max_path_hint(260, Some(3), true).unwrap();
+        for needle in [
+            "MAX_PATH",
+            "SACE_SCRATCH_ROOT",
+            "LongPathsEnabled",
+            "260 chars",
+        ] {
+            assert!(hint.contains(needle), "{needle}: {hint}");
+        }
+        assert!(max_path_hint(247, Some(3), true).is_none());
+        assert!(max_path_hint(248, None, true).is_some());
+        assert!(max_path_hint(30, Some(206), true).is_some());
+        assert!(
+            max_path_hint(4_000, Some(36), false).is_none(),
+            "never off Windows"
+        );
+        let short = Path::new("/no/such/dir");
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let message = path_error("mkdir", short, &error);
+        assert!(message.starts_with("mkdir /no/such/dir: "), "{message}");
+        assert!(!message.contains("MAX_PATH"), "{message}");
+    }
+
+    #[test]
+    fn per_process_target_dirs_are_compact_under_the_scratch_root() {
+        let base = Path::new("/scratch");
+        let dir = per_process_target_dir_in(base, Some(Path::new("/work/repo")), 4_242);
+        let rel = dir
+            .strip_prefix(base)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(rel.starts_with(crate::scratch_gc::TARGET_ROOT), "{rel}");
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            crate::scratch_gc::parse_target_pid(&name),
+            Some(4_242),
+            "{name}"
+        );
+        // `sace-t/<8 hex>-p<pid>`: 18 chars shorter than `sace-test-target/<16 hex>-p<pid>`.
+        assert_eq!(rel.len(), "sace-t/".len() + 8 + "-p4242".len(), "{rel}");
+        assert_ne!(
+            dir,
+            per_process_target_dir_in(base, Some(Path::new("/work/other")), 4_242)
+        );
     }
 
     #[test]
@@ -5466,7 +5786,7 @@ fn materialize_slot(
             slot.display()
         ));
     }
-    fs::create_dir_all(slot).map_err(|e| format!("mkdir {}: {e}", slot.display()))?;
+    fs::create_dir_all(slot).map_err(|e| path_error("mkdir", slot, &e))?;
     let workspace = fs::canonicalize(slot)
         .map(plain_path)
         .map_err(|e| format!("canonicalize {}: {e}", slot.display()))?;
@@ -5517,7 +5837,10 @@ fn materialize_slot(
             sync,
         });
     }
-    let staging = ScratchDir::create_in(parent, &format!(".{}.staging", name.to_string_lossy()))?;
+    // A compact sibling (`.st-<pid>-<seq>`), never `.<slot name>.staging-<pid>-<seq>`: the
+    // staging copy holds the whole projection, so every char of its name counts against
+    // Windows' `MAX_PATH` on deep repositories (issue #282).
+    let staging = ScratchDir::create_in(parent, SLOT_STAGING_PREFIX)?;
     let mut keep_real = BTreeSet::new();
     slot_real_dirs(&workspace, "", &mut keep_real);
     let overlay = Overlay {
@@ -5645,7 +5968,7 @@ impl SlotSync {
                         remove_entry(&dst)?;
                         self.removed_entries += 1;
                     }
-                    fs::create_dir(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+                    fs::create_dir(&dst).map_err(|e| path_error("mkdir", &dst, &e))?;
                 }
                 self.sync_dir(&src, &dst)?;
             } else if meta.file_type().is_symlink() {
@@ -5657,7 +5980,7 @@ impl SlotSync {
                     if have.is_some() {
                         remove_entry(&dst)?;
                     }
-                    fs::rename(&src, &dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
+                    fs::rename(&src, &dst).map_err(|e| path_error("rename", &dst, &e))?;
                     self.relinked += 1;
                 }
             } else if meta.is_file() {

@@ -12,10 +12,12 @@
 //! | `adapters` | every stdio adapter is pinned (#139), its bundle is intact and it starts       |
 //! | `repo_config` | `main`'s `sace.toml` (#142) and the repo's `local.toml` are valid, no path is |
 //! |            | stale, and every `requires_local` value and `sandbox.reuse` dir is present      |
+//! | `path_headroom` | the longest repo path under the `run_tests` test-slot scratch prefix stays |
+//! |            | under Windows' 260-char `MAX_PATH` (#282; `LongPathsEnabled` lifts it)          |
 //! | `run_tests`| a trivial command runs in the `run_tests` sandbox                              |
 //!
-//! `repo_root`, `adapters` and `repo_config` read the server's `--data-dir` (the doctor runs on the server
-//! host); without it they are skipped. The token role is read from `tools/list` with the `full`
+//! `repo_root`, `adapters`, `repo_config` and `path_headroom` read the server's `--data-dir` (the
+//! doctor runs on the server host); without it they are skipped. The token role is read from `tools/list` with the `full`
 //! profile, which lists exactly the tools the caller's role may call.
 
 use crate::adapter_pin::{PinState, entry_pin_reports};
@@ -238,6 +240,11 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
         (Some(Err(e)), _) => Check::fail("repo_config", e.clone())
             .hint("pass the data dir the server runs with (`serve --data-dir`)"),
         _ => Check::skip("repo_config", "needs --data-dir <server data dir>"),
+    });
+    checks.push(match &entry {
+        None => Check::skip(PATH_HEADROOM, "needs --data-dir <server data dir>"),
+        Some(Err(_)) => Check::skip(PATH_HEADROOM, "the repo entry could not be read"),
+        Some(Ok(entry)) => check_path_headroom(entry, cfg.step_timeout),
     });
     // Keep the documented order: run_tests last.
     if let Some(pos) = checks.iter().position(|c| c.name == "run_tests") {
@@ -605,6 +612,163 @@ pub fn evaluate_repo_config(report: &crate::repo_layout::ConfigReport) -> Check 
                 config.tests.len()
             ),
         ),
+    }
+}
+
+/// Name of the `path_headroom` check (issue #282).
+const PATH_HEADROOM: &str = "path_headroom";
+
+/// Fail when a projected path leaves less than this many chars below `MAX_PATH`: build tools
+/// append their own suffixes (`.pyc`, `__pycache__/`, `.o`, temp names) to repo paths.
+pub const PATH_HEADROOM_FAIL_BELOW: usize = 16;
+
+/// Warn when a projected path leaves less than this many chars below `MAX_PATH`.
+pub const PATH_HEADROOM_WARN_BELOW: usize = 40;
+
+/// The `path_headroom` check of the repo `entry`: the test-slot workspace prefix `run_tests`
+/// projects it under (on this host, with this process's scratch settings), its longest tracked
+/// or untracked-but-not-ignored path, and (on Windows) the `LongPathsEnabled` registry value.
+fn check_path_headroom(entry: &RepoEntry, timeout: Duration) -> Check {
+    let Some(root) = entry.repo_root.as_deref() else {
+        return Check::skip(PATH_HEADROOM, "repo has no repo_root");
+    };
+    let prefix = projected_scratch_prefix(root, &entry.repo_id);
+    let listing = sace_host::git_ls_files(
+        root,
+        &["--cached", "--others", "--exclude-standard"],
+        timeout,
+    );
+    let longest = listing.as_ref().and_then(|listing| {
+        listing
+            .paths
+            .iter()
+            .map(|path| (path.as_str(), path.chars().count()))
+            .max_by_key(|(_, len)| *len)
+    });
+    let long_paths = if cfg!(windows) {
+        windows_long_paths_enabled(timeout)
+    } else {
+        None
+    };
+    evaluate_path_headroom(&prefix, longest, long_paths, cfg!(windows))
+}
+
+/// The deepest directory `run_tests` projects the repo `repo_id` at `root` into: a server test
+/// slot's workspace ([`crate::repo_backend::slot_workspace_dir_in`]) under the warm
+/// `SACE_CARGO_TARGET_DIR` / `SACE_TEST_TARGET_DIR` when set, else under the per-process target
+/// dir of the scratch root ([`sace_mcp::test_runner::scratch_base_dir_for_report`]; nothing is
+/// created). Its cold-sync staging sibling and the plain `sace-run-tests-<pid>-<seq>` scratch
+/// dir are never longer.
+pub fn projected_scratch_prefix(root: &Path, repo_id: &str) -> PathBuf {
+    use sace_mcp::test_runner::{
+        per_process_target_dir_in, scratch_base_dir_for_report, warm_cargo_target_dir,
+    };
+    let pid = std::process::id();
+    let target = ["SACE_CARGO_TARGET_DIR", "SACE_TEST_TARGET_DIR"]
+        .into_iter()
+        .find_map(|key| warm_cargo_target_dir(std::env::var_os(key).as_deref(), Some(root)))
+        .unwrap_or_else(|| {
+            per_process_target_dir_in(&scratch_base_dir_for_report(), Some(root), pid)
+        });
+    crate::repo_backend::slot_workspace_dir_in(&target, &format!("{repo_id}-pool-0"), pid, 0)
+}
+
+/// `reg query` the Windows `LongPathsEnabled` value: `Some(true)` when set to 1, `Some(false)`
+/// when 0 or absent, `None` when `reg` cannot run or its answer is unrecognized.
+fn windows_long_paths_enabled(timeout: Duration) -> Option<bool> {
+    let mut cmd = sace_host::command("reg");
+    cmd.args([
+        "query",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "/v",
+        "LongPathsEnabled",
+    ])
+    .stdin(Stdio::null());
+    let out = run_with_timeout(cmd, timeout).ok()?;
+    if !out.status.success() {
+        // `reg` exits 1 when the value does not exist: long paths are off.
+        return out.status.code().filter(|code| *code == 1).map(|_| false);
+    }
+    parse_long_paths_enabled(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse `reg query ... /v LongPathsEnabled` output (`LongPathsEnabled    REG_DWORD    0x1`).
+pub fn parse_long_paths_enabled(stdout: &str) -> Option<bool> {
+    let line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("LongPathsEnabled"))?;
+    let value = line.split_whitespace().last()?;
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))?;
+    u32::from_str_radix(digits, 16).ok().map(|value| value != 0)
+}
+
+/// The `path_headroom` check (issue #282): the worst-case path `run_tests` projects is the
+/// `scratch_prefix` (a test-slot workspace) + a separator + the repo's longest relative path
+/// (`(path, chars)`; `None` when no file could be listed). On Windows without
+/// `LongPathsEnabled`, `Fail` once that reaches 260 chars (or leaves less than
+/// [`PATH_HEADROOM_FAIL_BELOW`] chars), `Warn` below [`PATH_HEADROOM_WARN_BELOW`]; elsewhere it
+/// only reports the numbers.
+pub fn evaluate_path_headroom(
+    scratch_prefix: &Path,
+    longest_rel_path: Option<(&str, usize)>,
+    long_paths_enabled: Option<bool>,
+    is_windows: bool,
+) -> Check {
+    let max_path = sace_mcp::test_runner::WINDOWS_MAX_PATH;
+    let prefix_len = scratch_prefix.to_string_lossy().chars().count();
+    let (rel, rel_len) = longest_rel_path.unwrap_or(("", 0));
+    let worst = prefix_len + 1 + rel_len;
+    let headroom = max_path.saturating_sub(worst);
+    let longest = if rel.is_empty() {
+        "no repo file could be listed".to_string()
+    } else {
+        format!("longest repo path `{rel}` ({rel_len} chars)")
+    };
+    let detail = format!(
+        "worst-case projected path {worst} chars: {prefix_len}-char scratch prefix {} + {longest}",
+        scratch_prefix.display()
+    );
+    if !is_windows {
+        return Check::ok(
+            PATH_HEADROOM,
+            format!("{detail}; no {max_path}-char MAX_PATH limit on this OS"),
+        );
+    }
+    if long_paths_enabled == Some(true) {
+        return Check::ok(
+            PATH_HEADROOM,
+            format!("{detail}; Windows LongPathsEnabled=1 lifts the {max_path}-char MAX_PATH"),
+        );
+    }
+    let fix = "set SACE_SCRATCH_ROOT (or `sace-server serve --scratch-root`) to a short directory \
+               such as C:\\.sace\\t and restart the server, or enable Windows long paths \
+               (HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem LongPathsEnabled=1)";
+    let state = match long_paths_enabled {
+        Some(false) => "LongPathsEnabled is off",
+        _ => "LongPathsEnabled is unknown",
+    };
+    if worst >= max_path || headroom < PATH_HEADROOM_FAIL_BELOW {
+        Check::fail(
+            PATH_HEADROOM,
+            format!(
+                "{detail}; only {headroom} of {max_path} MAX_PATH chars left ({state}): tools \
+                 run by run_tests will report false missing files"
+            ),
+        )
+        .hint(fix)
+    } else if headroom < PATH_HEADROOM_WARN_BELOW {
+        Check::warn(
+            PATH_HEADROOM,
+            format!("{detail}; {headroom} of {max_path} MAX_PATH chars left ({state})"),
+        )
+        .hint(fix)
+    } else {
+        Check::ok(
+            PATH_HEADROOM,
+            format!("{detail}; {headroom} of {max_path} MAX_PATH chars left ({state})"),
+        )
     }
 }
 
@@ -1196,6 +1360,91 @@ mod tests {
         let low = evaluate_role(Role::Read, Role::Commit, "r");
         assert_eq!(low.status, CheckStatus::Fail);
         assert!(low.hint.unwrap().contains("--role commit"));
+    }
+
+    #[test]
+    fn path_headroom_fails_warns_or_passes_on_windows_without_long_paths() {
+        // Issue #282: a ~273-char projected path failed with false missing-file errors.
+        let prefix = Path::new(
+            r"C:\Users\someone\AppData\Local\Temp\sace-test-target\0123456789abcdef-p12345\workspace-worth-pool-1-p12345-slot-0",
+        );
+        let prefix_len = prefix.to_string_lossy().chars().count();
+        let rel_for = |headroom: usize| {
+            let len = 260 - headroom - prefix_len - 1;
+            ("x".repeat(len), len)
+        };
+        for (headroom, long_paths, want) in [
+            (0, Some(false), CheckStatus::Fail),
+            (15, None, CheckStatus::Fail),
+            (16, Some(false), CheckStatus::Warn),
+            (39, Some(false), CheckStatus::Warn),
+            (40, Some(false), CheckStatus::Ok),
+            (0, Some(true), CheckStatus::Ok),
+        ] {
+            let (rel, len) = rel_for(headroom);
+            let check = evaluate_path_headroom(prefix, Some((&rel, len)), long_paths, true);
+            assert_eq!(check.name, "path_headroom");
+            assert_eq!(check.status, want, "headroom {headroom}: {check:?}");
+            if want == CheckStatus::Ok {
+                assert!(check.hint.is_none(), "{check:?}");
+            } else {
+                let hint = check.hint.unwrap();
+                assert!(hint.contains("SACE_SCRATCH_ROOT"), "{hint}");
+                assert!(hint.contains("LongPathsEnabled"), "{hint}");
+            }
+        }
+        // Over the limit outright.
+        let check = evaluate_path_headroom(prefix, Some(("a/b.py", 300)), Some(false), true);
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.detail.contains("only 0 of 260"), "{}", check.detail);
+        // A short scratch root restores the headroom for the same repo path.
+        let (rel, len) = rel_for(10);
+        let short = Path::new(r"C:\.sace\t\sace-t\01234567-p12345\w-89abcdef-p12345-s0");
+        let check = evaluate_path_headroom(short, Some((&rel, len)), Some(false), true);
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+    }
+
+    #[test]
+    fn path_headroom_only_reports_off_windows_and_without_files() {
+        let prefix = Path::new("/tmp/sace-t/01234567-p1/w-89abcdef-p1-s0");
+        let long = "d/".repeat(200);
+        let check = evaluate_path_headroom(prefix, Some((&long, 400)), None, false);
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert!(
+            check.detail.contains("no 260-char MAX_PATH limit"),
+            "{}",
+            check.detail
+        );
+        let check = evaluate_path_headroom(prefix, None, None, true);
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+        assert!(check.detail.contains("no repo file could be listed"));
+    }
+
+    #[test]
+    fn long_paths_registry_value_is_parsed() {
+        let on = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\FileSystem\r\n    LongPathsEnabled    REG_DWORD    0x1\r\n\r\n";
+        assert_eq!(parse_long_paths_enabled(on), Some(true));
+        let off = "    LongPathsEnabled    REG_DWORD    0x0\n";
+        assert_eq!(parse_long_paths_enabled(off), Some(false));
+        assert_eq!(parse_long_paths_enabled("ERROR: not found"), None);
+        assert_eq!(
+            parse_long_paths_enabled("LongPathsEnabled REG_DWORD zz"),
+            None
+        );
+    }
+
+    #[test]
+    fn projected_scratch_prefix_is_the_compact_slot_workspace_outside_the_repo() {
+        let root = Path::new("/work/some/deep/repo");
+        let prefix = projected_scratch_prefix(root, "repo-with-a-long-identifier");
+        assert!(!prefix.starts_with(root), "{}", prefix.display());
+        let name = prefix.file_name().and_then(|n| n.to_str()).unwrap();
+        assert_eq!(
+            sace_mcp::scratch_gc::parse_slot_workspace_pid(name),
+            Some(std::process::id()),
+            "{name}"
+        );
+        assert!(!name.contains("repo-with"), "{name}");
     }
 
     #[test]

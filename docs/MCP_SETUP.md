@@ -310,6 +310,7 @@ warn git       `main` contains `origin-main` (git 80905207aa08), 0 SACE commit(s
                fix: sace-server git pull --url <url> --repo myrepo (or check the scheduled sync job)
 ok   repo_root clean at the last pulled commit 80905207aa08
 ok   adapters  all start; text=builtin, typescript=pinned
+ok   path_headroom worst-case projected path 103 chars: 46-char scratch prefix /tmp/sace-t/1a2b3c4d-p4242/w-5e6f7a8b-p4242-s0 + longest repo path `crates/sace-mcp/tests/run_tests_env_scrub_and_timeout.rs` (56 chars); no 260-char MAX_PATH limit on this OS
 ok   run_tests `git --version` passed in the sandbox (71 ms)
 sace doctor --runtime: `myrepo` is healthy
 ```
@@ -323,9 +324,12 @@ sace doctor --runtime: `myrepo` is healthy
 | `repo_root` | the host checkout is at the last pulled Git commit (what `run_tests` scaffolds from) | it is elsewhere or missing (tracked host edits are a `warn`) |
 | `adapters` | every adapter starts and answers its probe; stdio adapters are pinned ([§1](#pinned-adapter-bundles)) | a pinned bundle is missing or edited, or an adapter does not start (`unpinned` / `source-changed` are a `warn`) |
 | `repo_config` | `main`'s `sace.toml` and the repo's `local.toml` are valid and no path in them is stale ([repo facts](./REPO_CONFIG.md)); no `sace.toml` is `ok` | either file is invalid or names a missing path (a missing `requires_local` value or `sandbox.reuse` directory, or an `[[adapters]]` language with no registered adapter, is a `warn`) |
+| `path_headroom` | the worst-case projected path (`run_tests` test-slot workspace prefix + the repo's longest path) stays under Windows' 260-char `MAX_PATH`; always `ok` off Windows or with `LongPathsEnabled=1` | on Windows it leaves fewer than 16 chars (fewer than 40 is a `warn`): set `SACE_SCRATCH_ROOT` (or `serve --scratch-root`) to a short directory such as `C:\.sace\t`, or enable `LongPathsEnabled` |
 | `run_tests` | `--test-command` (default `git --version`; add args with `--test-arg`) passes in the `run_tests` sandbox on `--target-ref` | it fails or times out (skipped for a read token or with `--no-run-tests`) |
 
-`repo_root`, `adapters` and `repo_config` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000), except the `run_tests` reply, which waits up to `--run-tests-timeout-ms` (default 300000): the first run after a server restart builds the sandbox before the command starts, which can take minutes on a large repo. The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
+`repo_root`, `adapters`, `repo_config` and `path_headroom` read `--data-dir` (run the doctor on the server host); without it they are skipped. Each network or subprocess step is bounded by `--timeout-ms` (default 30000), except the `run_tests` reply, which waits up to `--run-tests-timeout-ms` (default 300000): the first run after a server restart builds the sandbox before the command starts, which can take minutes on a large repo. The doctor never writes anything: the proxy it spawns calls only `initialize`, `tools/list`, `list_branches` and the one `run_tests` command.
+
+**Scratch root (Windows `MAX_PATH`, #282):** `run_tests` projects every repo file under `<scratch root>/sace-t/<8 hex>-p<pid>/w-<8 hex>-p<pid>-s<slot>/`. The scratch root is `serve --scratch-root <abs dir>`, else `$SACE_SCRATCH_ROOT` (or `$SACE_SCRATCH_DIR`), else on Windows the short `<drive>:\.sace\t` when it can be created, else the system temp dir. A path past `MAX_PATH` fails with a hint naming these settings; the scratch sweep reaps both this layout and the pre-#282 `sace-test-target/` and `workspace-*-slot-*` dirs.
 
 **Exit code:** `0` when no check is `FAIL` (`warn` and `skip` pass), `1` otherwise, including bad arguments.
 

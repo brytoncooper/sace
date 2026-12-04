@@ -175,6 +175,7 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
             "repo_root",
             "adapters",
             "repo_config",
+            "path_headroom",
             "run_tests"
         ]
     );
@@ -186,10 +187,22 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
         "repo_root",
         "adapters",
         "repo_config",
+        "path_headroom",
         "run_tests",
     ] {
         assert_eq!(status_of(&report, name), "ok", "{name}: {report:#}");
     }
+    // Issue #282: the headroom check reports the projected test-slot prefix and the repo's
+    // longest path (`notes.txt` here), never a failure for a shallow repo.
+    let headroom = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "path_headroom")
+        .and_then(|c| c["detail"].as_str())
+        .unwrap();
+    assert!(headroom.contains("scratch prefix"), "{headroom}");
+    assert!(headroom.contains("notes.txt"), "{headroom}");
     // The checkout has no `origin` remote to compare against: a warning, never a failure.
     assert_eq!(status_of(&report, "git"), "warn", "{report:#}");
 }

@@ -81,6 +81,9 @@ impl TestTargetGate {
 #[derive(Clone, Debug)]
 pub struct ScratchMaintenance {
     temp_root: PathBuf,
+    /// Further roots swept alongside `temp_root` (a short `--scratch-root` /
+    /// `SACE_SCRATCH_ROOT`, issue #282).
+    extra_roots: Vec<PathBuf>,
     interval: Option<Duration>,
     keep_targets: bool,
     test_targets: Arc<TestTargetGate>,
@@ -101,10 +104,28 @@ impl ScratchMaintenance {
             .unwrap_or(900);
         Self {
             temp_root,
+            extra_roots: Vec::new(),
             interval: (seconds != 0).then(|| Duration::from_secs(seconds)),
             keep_targets: keep_targets.is_some_and(|value| value.trim() == "1"),
             test_targets: Arc::new(TestTargetGate::new()),
         }
+    }
+
+    /// Also sweep (and clean this process's targets under) `root`; a root already covered is
+    /// ignored.
+    #[must_use]
+    pub fn with_extra_root(mut self, root: PathBuf) -> Self {
+        if root != self.temp_root && !self.extra_roots.contains(&root) {
+            self.extra_roots.push(root);
+        }
+        self
+    }
+
+    /// Every root this maintenance covers: the temp root, then each extra root.
+    fn roots(&self) -> Vec<PathBuf> {
+        std::iter::once(self.temp_root.clone())
+            .chain(self.extra_roots.iter().cloned())
+            .collect()
     }
 
     /// Guard `gate` (the registry's [`crate::registry::RegistryConfig::test_targets`]) on exit.
@@ -133,7 +154,7 @@ impl ScratchMaintenance {
         while !*stop.borrow() {
             let cancel = Arc::new(AtomicBool::new(false));
             let worker_cancel = Arc::clone(&cancel);
-            let temp_root = self.temp_root.clone();
+            let roots = self.roots();
             let probe = probe.clone();
             let clock = Arc::clone(&clock);
             let mut sweep_config = config.clone();
@@ -142,8 +163,15 @@ impl ScratchMaintenance {
                     .checked_add(Duration::from_millis(clock.now_ms()))
                     .unwrap_or(UNIX_EPOCH);
                 sweep_config.now = now;
-                let report =
-                    sweep_stale_scratch_with(&temp_root, &sweep_config, &probe, &worker_cancel);
+                let mut report = ScratchSweepReport::default();
+                for root in &roots {
+                    report.merge(sweep_stale_scratch_with(
+                        root,
+                        &sweep_config,
+                        &probe,
+                        &worker_cancel,
+                    ));
+                }
                 log_report(trigger, &report);
             });
 
@@ -182,8 +210,12 @@ impl ScratchMaintenance {
             eprintln!("sace-server: skipping scratch shutdown cleanup while tests are active");
             return;
         }
+        let roots = self.roots();
         let result = tokio::task::spawn_blocking(move || {
-            let report = cleanup_own_targets(&self.temp_root, std::process::id());
+            let mut report = ScratchSweepReport::default();
+            for root in &roots {
+                report.merge(cleanup_own_targets(root, std::process::id()));
+            }
             log_report("shutdown", &report);
         })
         .await;
@@ -336,6 +368,39 @@ mod tests {
             .await
             .expect("scratch maintenance should stop")
             .expect("maintenance task should succeed");
+    }
+
+    #[tokio::test]
+    async fn extra_scratch_root_is_swept_and_cleaned_alongside_the_temp_root() {
+        // Issue #282: a short `--scratch-root` holds run_tests targets while sace-git and
+        // pre-#282 processes still write under the temp dir; both must be reaped.
+        let temp = TempRoot::new();
+        let short = TempRoot::new();
+        let dead_temp = target(temp.path(), OTHER_PID);
+        let dead_short = target(short.path(), OTHER_PID);
+        let (_stop, stop_receiver) = watch::channel(false);
+        ScratchMaintenance::new(temp.path().to_owned(), Some("0"), None)
+            .with_extra_root(short.path().to_owned())
+            .with_extra_root(temp.path().to_owned())
+            .run_with_probe(
+                stop_receiver,
+                Arc::new(SystemClock),
+                ScratchSweepConfig::new(UNIX_EPOCH),
+                DeadOwner,
+            )
+            .await;
+        assert!(!dead_temp.exists());
+        assert!(!dead_short.exists());
+
+        let own = target(short.path(), std::process::id());
+        ScratchMaintenance::new(temp.path().to_owned(), None, None)
+            .with_extra_root(short.path().to_owned())
+            .cleanup_on_exit()
+            .await;
+        assert!(
+            !own.exists(),
+            "own targets under the extra root are cleaned on exit"
+        );
     }
 
     #[tokio::test]

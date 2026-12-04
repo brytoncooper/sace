@@ -3,7 +3,9 @@
 
 use sace_adapter_text::TextAdapter;
 use sace_engine::MemoryStore;
-use sace_mcp::scratch_gc::{ScratchGcConfig, TARGET_ROOT, remove_dir_all_forced};
+use sace_mcp::scratch_gc::{
+    LEGACY_TARGET_ROOT, ScratchGcConfig, TARGET_ROOT, remove_dir_all_forced,
+};
 use sace_mcp::tool_profiles::ToolProfile;
 use sace_mcp::{McpServer, ToolRequest, ToolResponse};
 use serde_json::json;
@@ -89,4 +91,63 @@ fn gc_sweep_reaps_dead_owner_targets_only_once_opted_in() {
     );
 
     remove_dir_all_forced(&root).unwrap();
+}
+
+/// Issue #282: `run_tests` now builds into the compact `sace-t/<8 hex>-p<pid>` under a (possibly
+/// short) scratch root, while older processes left `sace-test-target/<16 hex>-p<pid>` under the
+/// temp dir: one `gc_sweep` reaps dead owners' dirs of both layouts across both roots.
+#[test]
+fn gc_sweep_reaps_compact_and_legacy_targets_across_the_scratch_and_temp_roots() {
+    let base = std::env::temp_dir().join(format!("sace-scratch-gc-roots-{}", std::process::id()));
+    remove_dir_all_forced(&base).unwrap();
+    let temp = base.join("temp");
+    let short = base.join("short");
+    let dead_pid = exited_child_pid().unwrap();
+    let make = |dir: PathBuf| -> PathBuf {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("payload.bin"), b"abcd").unwrap();
+        dir
+    };
+    let legacy = make(
+        temp.join(LEGACY_TARGET_ROOT)
+            .join(format!("0123456789abcdef-p{dead_pid}")),
+    );
+    let compact = make(
+        short
+            .join(TARGET_ROOT)
+            .join(format!("01234567-p{dead_pid}")),
+    );
+    let own = make(
+        short
+            .join(TARGET_ROOT)
+            .join(format!("01234567-p{}", std::process::id())),
+    );
+    let gc = ScratchGcConfig::new(temp.clone()).with_extra_root(short.clone());
+    let mut server = McpServer::new(2, 10)
+        .with_tool_profile(ToolProfile::Full)
+        .with_scratch_gc(Some(gc));
+    let mut store = MemoryStore::new();
+
+    let reply = gc_sweep(&mut server, &mut store);
+    assert!(reply.ok, "{}", reply.result);
+    let scratch = &reply.result["scratch"];
+    assert_eq!(
+        scratch["removed"].as_array().map(Vec::len),
+        Some(2),
+        "{scratch}"
+    );
+    assert!(
+        !legacy.exists(),
+        "the legacy target dir is reaped: {scratch}"
+    );
+    assert!(
+        !compact.exists(),
+        "the compact target dir is reaped: {scratch}"
+    );
+    assert!(
+        own.join("payload.bin").is_file(),
+        "the live owner's dir is kept"
+    );
+
+    remove_dir_all_forced(&base).unwrap();
 }

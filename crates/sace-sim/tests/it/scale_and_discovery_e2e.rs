@@ -1041,12 +1041,10 @@ fn rename_symbol_refactors_definition_and_all_callers_atomically() {
             ],
         },
     );
-    let key = sace_model::sha256_hex(repo.to_string_lossy().as_bytes());
-    let _ = fs::remove_dir_all(
-        std::env::temp_dir()
-            .join("sace-test-target")
-            .join(&key[..16]),
-    );
+    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+        Some(Path::new(&repo)),
+        std::process::id(),
+    ));
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&scratch);
 }
