@@ -195,37 +195,23 @@ pub fn merge3<T: PartialEq + Clone>(
 /// Line-level 3-way merge of a text (`git merge-file` semantics without markers): `None` when
 /// both sides changed overlapping lines differently. Line endings are kept exactly.
 ///
-/// Blank-line spacing is layout, not content (issue #280): when both sides only INSERTED
-/// whitespace-only lines at the same point (e.g. the member slots of a reduced parent shell,
-/// one per child each side added), both insertions are kept (the smaller block first, so the
-/// merge stays commutative). Any other overlap still fails.
+/// Every line is content, blank ones included (issue #296): the engine cannot tell a Markdown
+/// paragraph break or a line of a multi-line string literal from layout, so two different
+/// blank-line edits at one point conflict like any other overlap. Member layout that must merge
+/// structurally is kept out of parent bodies by the adapters (`sace_host::cut_children` moves a
+/// run's separators into the children's slot ranks).
 pub fn merge_text(base: &str, a: &str, b: &str) -> Option<String> {
     let lines = |s: &str| -> Vec<String> { s.split_inclusive('\n').map(str::to_owned).collect() };
-    let blank = |chunk: &[String]| chunk.iter().all(|l| l.trim().is_empty());
-    merge3(
-        &lines(base),
-        &lines(a),
-        &lines(b),
-        |chunk_b, chunk_l, chunk_r| {
-            (chunk_b.is_empty() && blank(chunk_l) && blank(chunk_r)).then(|| {
-                let (first, second) = if chunk_l <= chunk_r {
-                    (chunk_l, chunk_r)
-                } else {
-                    (chunk_r, chunk_l)
-                };
-                first.iter().chain(second).cloned().collect()
-            })
-        },
-    )
-    .map(|v| v.concat())
+    merge3(&lines(base), &lines(a), &lines(b), |_, _, _| None).map(|v| v.concat())
 }
 
 /// `on_conflict` for order-insensitive lists (container imports, dependency entries): the
 /// chunk keeps the base entries neither side removed, then each side's additions (the smaller
-/// block by `key` first, never an entry twice). It still fails when both sides REPLACED the same
-/// base entry differently (both removed it and each added something else): keeping both
-/// rewrites would silently emit e.g. two versions of one `use` line. Symmetric in `a` / `b`, so
-/// [`merge3`] with it stays commutative.
+/// block by `key` first, never an entry twice). It fails closed whenever a base entry BOTH sides
+/// removed was not replaced identically by both (issue #296): one side deleting it while the
+/// other rewrote it (keeping the rewrite silently drops the deletion; dropping it silently loses
+/// the edit), or both rewriting it differently (keeping both would emit e.g. two versions of one
+/// `use` line). Symmetric in `a` / `b`, so [`merge3`] with it stays commutative.
 pub fn unordered_chunk_merge<T: Clone + PartialEq, K: Ord>(
     key: impl Fn(&T) -> K,
 ) -> impl Fn(&[T], &[T], &[T]) -> Option<Vec<T>> {
@@ -238,11 +224,7 @@ pub fn unordered_chunk_merge<T: Clone + PartialEq, K: Ord>(
         let (added_a, added_b) = (added(a), added(b));
         let same_additions = added_a.iter().all(|x| added_b.contains(x))
             && added_b.iter().all(|x| added_a.contains(x));
-        if removed_a.iter().any(|x| removed_b.contains(x))
-            && !added_a.is_empty()
-            && !added_b.is_empty()
-            && !same_additions
-        {
+        if removed_a.iter().any(|x| removed_b.contains(x)) && !same_additions {
             return None;
         }
         let mut out: Vec<T> = base
@@ -264,12 +246,6 @@ pub fn unordered_chunk_merge<T: Clone + PartialEq, K: Ord>(
         }
         Some(out)
     }
-}
-
-/// `text` without its whitespace-only lines: two texts with the same squeeze differ only in
-/// blank-line spacing.
-pub fn squeeze_blank_lines(text: &str) -> Vec<&str> {
-    text.lines().filter(|l| !l.trim().is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -374,28 +350,82 @@ mod tests {
         );
     }
 
+    /// Issue #296, failing before the fix: two different blank-line insertions at one point were
+    /// both kept, silently rewriting text whose blank lines are content (a Markdown section, a
+    /// multi-line string literal). They conflict now, in either order; blank-line edits away
+    /// from the other side's edit still merge.
     #[test]
-    fn concurrent_blank_slot_insertions_are_both_kept() {
-        let base = "impl A {\n    \n    \n}\n";
-        let left = "impl A {\n    \n    \n    \n}\n";
-        let right = "impl A {\n    \n    \n    \n    \n}\n";
-        let merged = merge_text(base, left, right).unwrap();
-        assert_eq!(merged, "impl A {\n    \n    \n    \n    \n    \n}\n");
-        assert_eq!(merge_text(base, right, left).unwrap(), merged);
-        // A non-blank insertion at the same point is still a conflict.
-        let code = "impl A {\n    \n    \n    fn x() {}\n}\n";
-        assert_eq!(merge_text(base, left, code), None);
+    fn concurrent_blank_line_edits_at_one_point_conflict() {
+        let cases = [
+            // Markdown: one side adds a paragraph break, the other two.
+            (
+                "# T\npara1\n\npara2\n",
+                "# T\npara1\n\n\npara2\n",
+                "# T\npara1\n\n\n\npara2\n",
+            ),
+            // A string literal's blank line: each side widens it differently.
+            (
+                "let s = \"x\n\ny\";\n",
+                "let s = \"x\n\n\ny\";\n",
+                "let s = \"x\n\n\n\ny\";\n",
+            ),
+            // Whitespace-only lines (the pre-#296 member-slot shape) are not special either.
+            (
+                "impl A {\n    \n    \n}\n",
+                "impl A {\n    \n    \n    \n}\n",
+                "impl A {\n    \n    \n    \n    \n}\n",
+            ),
+            // One side joins two paragraphs, the other keeps them apart.
+            ("para1\n\n\npara2\n", "para1\n\npara2\n", "para1\npara2\n"),
+        ];
+        for (base, left, right) in cases {
+            assert_eq!(merge_text(base, left, right), None, "{base:?}");
+            assert_eq!(merge_text(base, right, left), None, "{base:?}");
+        }
+        let base = "a\n\nb\n\nc\n";
+        let left = "a\n\n\nb\n\nc\n";
+        let right = "a\n\nb\n\nc\nd\n";
+        assert_eq!(
+            merge_text(base, left, right).as_deref(),
+            Some("a\n\n\nb\n\nc\nd\n")
+        );
+        assert_eq!(
+            merge_text(base, right, left).as_deref(),
+            Some("a\n\n\nb\n\nc\nd\n")
+        );
     }
 
+    /// Issue #296, failing before the fix: one side edits an import line, the other deletes it.
+    /// Only the side with an addition was checked, so the merge silently kept the edit and
+    /// dropped the deletion. Delete vs. modify now conflicts in either order; agreeing
+    /// deletions and identical rewrites still merge.
     #[test]
-    fn blank_line_squeeze() {
+    fn unordered_chunks_conflict_on_delete_vs_modify() {
+        let v = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| (*x).to_string()).collect() };
+        let u = unordered_chunk_merge(String::clone);
+        let base = v(&["use a;", "use z;"]);
+        let edited = v(&["use a::{x};", "use z;"]);
+        let deleted = v(&["use z;"]);
+        assert_eq!(merge3(&base, &edited, &deleted, &u), None);
+        assert_eq!(merge3(&base, &deleted, &edited, &u), None);
+        // Straight on the chunk too (both sides removed `use a;`, only one replaced it).
+        assert_eq!(u(&base[..1], &edited[..1], &[]), None);
+        assert_eq!(u(&base[..1], &[], &edited[..1]), None);
+        // Deleting while the other side also adds an unrelated line in the same chunk fails
+        // closed as well: the chunk cannot tell an addition from a rewrite.
+        let rewritten_and_added = v(&["use b;", "use z;"]);
+        assert_eq!(merge3(&base, &deleted, &rewritten_and_added, &u), None);
+        // Both delete: deleted. Both rewrite identically: one rewrite.
+        assert_eq!(merge3(&base, &deleted, &deleted, &u).unwrap(), deleted);
         assert_eq!(
-            squeeze_blank_lines("impl A {\n\n\n}\n"),
-            squeeze_blank_lines("impl A {\n}\n")
+            u(&base[..1], &edited[..1], &edited[..1]).unwrap(),
+            edited[..1].to_vec()
         );
-        assert_ne!(
-            squeeze_blank_lines("impl A {\n x\n}"),
-            squeeze_blank_lines("impl A {\n}")
+        // One side edits a line the other kept: the edit wins.
+        let added = v(&["use a;", "use b;", "use z;"]);
+        assert_eq!(
+            merge3(&base, &edited, &added, &u).unwrap(),
+            v(&["use a::{x};", "use b;", "use z;"])
         );
     }
 

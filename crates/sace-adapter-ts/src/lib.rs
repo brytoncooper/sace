@@ -600,7 +600,7 @@ mod tests {
         let content = &projected.files["edit.ts"];
         assert_eq!(
             content,
-            "import 'setup';\r\nclass Box {\r\n  first(): string { return '👋'; }\r\n  \r\n}\r\nexport const after = 3;\nexport const fresh = 4;"
+            "import 'setup';\r\nclass Box {\r\n  first(): string { return '👋'; }\r\n}\r\nexport const after = 3;\nexport const fresh = 4;"
         );
         let mut cursor = 0;
         let mut method_range = None;
@@ -786,8 +786,6 @@ mod tests {
                 "\n",
                 "  // between\n",
                 "  label = 'x';\n",
-                "  \n",
-                "  \n",
                 "  \n",
                 "}",
             )

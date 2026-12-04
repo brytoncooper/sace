@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+mod discover;
 mod files;
 mod gradle;
 mod names;
@@ -73,6 +74,12 @@ trait RunnerBackend: Sync {
     /// Extension of the single input module a `test` action takes (Quint's `.qnt`).
     fn local_module_ext(&self) -> Option<&'static str> {
         None
+    }
+
+    /// The root-level suites this runner obviously has in a checkout without `sace.toml`
+    /// `[tests.*]` (#298, [`discover_test_suites`]); none by default.
+    fn detect(&self, _root: &Path) -> Vec<ResolvedSuite> {
+        Vec::new()
     }
 
     /// `spec` narrowed to the impacted tests of `plan` (`Ok(None)`: none of them is ours).
@@ -416,6 +423,7 @@ fn relative_to<'a>(cwd: &str, path: &'a str) -> Option<&'a str> {
     }
 }
 
+pub use discover::{discover_test_suites, suite_program_available};
 pub use nextest::{cargo_package_of, scope_to_packages};
 
 pub fn apply_impact_plan(spec: TestRunSpec, plan: &ImpactTestPlan) -> (TestRunSpec, ImpactRun) {

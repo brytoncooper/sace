@@ -40,49 +40,56 @@ impl McpServer {
             .collect();
         let local = self.local_config();
         let local_suites = local.as_ref().ok().and_then(Option::as_ref);
-        let (plan, config, suites) = if let Some(tx_id) =
-            params.get("tx_id").and_then(Value::as_u64)
-        {
-            if params.get("ref").is_some_and(|r| !r.is_null()) {
-                return Err(
-                    "`find_impacted_tests`: `tx_id` and `ref` are mutually exclusive".into(),
+        let (plan, config, suites) =
+            if let Some(tx_id) = params.get("tx_id").and_then(Value::as_u64) {
+                if params.get("ref").is_some_and(|r| !r.is_null()) {
+                    return Err(
+                        "`find_impacted_tests`: `tx_id` and `ref` are mutually exclusive".into(),
+                    );
+                }
+                let tx = self
+                    .commit_engine
+                    .active_tx(tx_id)
+                    .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+                let config = repo_config::snapshot::load_in_tx(store, tx);
+                let suites = report_suites(
+                    config.as_ref().ok().and_then(Option::as_ref),
+                    local_suites,
+                    self.repo_root(),
                 );
-            }
-            let tx = self
-                .commit_engine
-                .active_tx(tx_id)
-                .ok_or_else(|| format!("tx not found: {tx_id}"))?;
-            let config = repo_config::snapshot::load_in_tx(store, tx);
-            let suites = report_suites(config.as_ref().ok().and_then(Option::as_ref), local_suites);
-            let scopes: Vec<_> = suites
-                .values()
-                .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
-                .collect();
-            let plan = find_impacted_tests_in_tx(store, adapter, tx, &symbols, &scopes);
-            (plan, config, suites)
-        } else {
-            if symbols.is_empty() {
-                return Err(
-                    "`find_impacted_tests` needs `tx_id` or a non-empty `symbol_ids`".into(),
+                let scopes: Vec<_> = suites
+                    .values()
+                    .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
+                    .collect();
+                let plan = find_impacted_tests_in_tx(store, adapter, tx, &symbols, &scopes);
+                (plan, config, suites)
+            } else {
+                if symbols.is_empty() {
+                    return Err(
+                        "`find_impacted_tests` needs `tx_id` or a non-empty `symbol_ids`".into(),
+                    );
+                }
+                let snapshot_id = Self::head_snapshot_id(store, ref_name)?;
+                let config = repo_config::snapshot::load(store, &snapshot_id);
+                let suites = report_suites(
+                    config.as_ref().ok().and_then(Option::as_ref),
+                    local_suites,
+                    self.repo_root(),
                 );
-            }
-            let snapshot_id = Self::head_snapshot_id(store, ref_name)?;
-            let config = repo_config::snapshot::load(store, &snapshot_id);
-            let suites = report_suites(config.as_ref().ok().and_then(Option::as_ref), local_suites);
-            let scopes: Vec<_> = suites
-                .values()
-                .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
-                .collect();
-            let plan = find_with_suites(
-                store,
-                adapter,
-                &snapshot_id,
-                &symbols,
-                &BTreeSet::new(),
-                &scopes,
-            );
-            (plan, config, suites)
-        };
+                let scopes: Vec<_> = suites
+                    .values()
+                    .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
+                    .collect();
+                let plan = find_with_suites(
+                    store,
+                    adapter,
+                    &snapshot_id,
+                    &symbols,
+                    &BTreeSet::new(),
+                    &scopes,
+                );
+                (plan, config, suites)
+            };
         let plan = plan.map_err(|e| e.to_string())?;
         let mut out = to_json(&plan)?;
         if let Value::Object(fields) = &mut out {
@@ -191,9 +198,12 @@ fn suite_owns(
         && (!suite.matches.is_empty() || runner_port::suite_runner_owns(suite, test, root))
 }
 
+/// The suites `find_impacted_tests` groups by: the `sace.toml` / `local.toml` `[tests.*]`, else
+/// (#298) the suites discovered in the checkout at `root`.
 fn report_suites(
     config: Option<&repo_config::RepoConfig>,
     local: Option<&repo_config::LocalConfig>,
+    root: Option<&Path>,
 ) -> BTreeMap<String, ResolvedSuite> {
     let empty = repo_config::RepoConfig::default();
     let config = config.unwrap_or(&empty);
@@ -202,6 +212,14 @@ fn report_suites(
         .keys()
         .chain(local.into_iter().flat_map(|local| local.tests.keys()))
         .collect();
+    if names.is_empty() {
+        return root
+            .map(|root| runner_port::discover_test_suites(root, None))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|suite| (suite.name.clone(), suite))
+            .collect();
+    }
     names
         .into_iter()
         .filter_map(|name| {

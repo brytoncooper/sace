@@ -27,6 +27,7 @@ sace-adapter-hcl.workspace = true
 sace-git.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [[bin]]
 name = "sace-mcp"

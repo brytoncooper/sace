@@ -1,6 +1,7 @@
 //! Runners narrowed by appending test-name filters: cargo, pytest, `node --test`, `PHPUnit`, Go
 //! and `SwiftPM`.
 use super::{Narrowed, RunnerBackend, ToolCall, flag_value, has_ext, leading_action};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::{ImpactTestPlan, ImpactedTest, regex_escape, runner_filter_args};
 use crate::test_runner::TestRunSpec;
 use std::collections::BTreeSet;
@@ -102,6 +103,9 @@ name_runner!(Cargo, "cargo", programs: &["cargo"], action: &["test", "t"],
             || path == ".cargo/config.toml"
             || path.ends_with("/.cargo/config")
             || path.ends_with("/.cargo/config.toml")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::cargo(root, false)
     }
 );
 
@@ -153,6 +157,9 @@ name_runner!(Pytest, "pytest", programs: &["pytest", "py.test"], action: &[],
                     .iter()
                     .any(|key| text.contains(key))
             })
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::python(root)
     }
 );
 
@@ -192,6 +199,9 @@ name_runner!(Node, "node", programs: &["node"], action: &["--test"],
                 .iter()
                 .take_while(|arg| *arg != "--")
                 .any(|arg| self.action().contains(&arg.as_str()))
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::package_script(root)
     }
 );
 
@@ -204,6 +214,9 @@ impl NameRunner for Node {
 name_runner!(Phpunit, "phpunit", programs: &["phpunit"], action: &[],
     fn global_input(&self, _path: &str, file: &str) -> bool {
         matches!(file, "composer.json" | "phpunit.xml" | "phpunit.xml.dist")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::phpunit(root)
     }
 );
 
@@ -237,6 +250,9 @@ impl NameRunner for Phpunit {
 name_runner!(Go, "go", programs: &["go"], action: &["test"],
     fn global_input(&self, _path: &str, file: &str) -> bool {
         matches!(file, "go.mod" | "go.sum" | "go.work" | "go.work.sum")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::go(root)
     }
 );
 
@@ -262,6 +278,9 @@ name_runner!(Swift, "swift", programs: &["swift", "swift-test"], action: &["test
     },
     fn global_input(&self, _path: &str, file: &str) -> bool {
         matches!(file, "Package.swift" | "Package.resolved")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::swift(root)
     }
 );
 

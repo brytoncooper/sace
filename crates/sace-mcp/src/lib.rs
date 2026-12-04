@@ -7,6 +7,7 @@ pub use tool_profiles::ToolProfile;
 
 pub mod adapter_catalog;
 pub mod branches;
+pub mod cargo_manifest;
 pub mod deps;
 mod diff_refs;
 pub mod graph_audit;
@@ -103,9 +104,6 @@ pub struct McpServer {
     /// Soft tx-size advisory threshold (`--tx-warn-threshold`, `0` = off): staging calls on a tx
     /// holding at least this many staged items attach a non-blocking `result.warnings` advisory.
     tx_warn_threshold: usize,
-    /// The repository policy last loaded into `commit_engine` for a policy-checked tool call,
-    /// so a multi-step tool (`write_file`, #279) can pre-flight its whole write set against it.
-    repo_policy: sace_model::RepoPolicy,
     /// Opt-in sweep of orphaned scratch / Cargo target dirs on `gc_sweep` (#231): instance
     /// state ([`Self::with_scratch_gc`]), `None` for embedded and test servers.
     scratch_gc: Option<scratch_gc::ScratchGcConfig>,
@@ -252,7 +250,6 @@ impl McpServer {
             clock: ClockHandle(std::sync::Arc::new(SystemClock)),
             deps: SharedDepCache::new(),
             tx_warn_threshold: stage_batch::DEFAULT_TX_WARN_THRESHOLD,
-            repo_policy: sace_model::RepoPolicy::default(),
             scratch_gc: None,
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
@@ -603,6 +600,10 @@ impl McpServer {
 
     /// Refactoring `rename_symbol` (`update_references: true`): all-or-nothing. On any failure
     /// the tx is restored to its exact pre-call state.
+    ///
+    /// One deferred unit (#296): the definition, every caller and every import line are staged
+    /// without a per-step check (each would see a half-applied rename), then the repository
+    /// policy admits the whole rename ONCE and the tx is validated ONCE.
     fn rename_refactor(
         &mut self,
         store: &dyn ObjectStore,
@@ -612,16 +613,34 @@ impl McpServer {
         new_name: &str,
         failure_detail: &mut Option<Value>,
     ) -> Result<Value, String> {
-        let checkpoint = self
+        let stage = self
             .commit_engine
-            .checkpoint_tx(tx_id)
+            .begin_deferred(tx_id)
             .map_err(|e| e.to_string())?;
-        let result =
-            self.rename_refactor_inner(store, adapter, tx_id, sid, new_name, failure_detail);
-        if result.is_err() {
-            let _ = self.commit_engine.restore_tx(checkpoint);
-        }
-        result
+        let mut report = match self.rename_refactor_inner(
+            store,
+            adapter,
+            tx_id,
+            sid,
+            new_name,
+            failure_detail,
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(match self.commit_engine.abandon_deferred(stage) {
+                    Ok(()) => error,
+                    Err(restore) => {
+                        format!("{error} (the tx could not be restored: {restore})")
+                    }
+                });
+            }
+        };
+        let diags = self
+            .commit_engine
+            .finish_deferred(store, adapter, stage, true)
+            .map_err(|e| Self::policy_tool_error(failure_detail, &e))?;
+        report["advisory_diagnostics"] = json!(diags.unwrap_or_default());
+        Ok(report)
     }
 
     fn rename_refactor_inner(
@@ -786,13 +805,8 @@ impl McpServer {
                 "external_imports": imports,
             }));
         }
-        // Per-step diagnostics saw half-applied edits (e.g. the renamed definition before its
-        // callers): report a validation of the tx as a whole instead.
-        let step_diagnostics = diags.len();
-        let diags = self
-            .commit_engine
-            .validate_staged(store, adapter, tx_id)
-            .map_err(|e| e.to_string())?;
+        // Per-step diagnostics would see half-applied edits (e.g. the renamed definition before
+        // its callers): `rename_refactor` reports one validation of the tx as a whole instead.
         Ok(json!({
             "staged": true,
             "renamed_symbol": sid,
@@ -803,8 +817,7 @@ impl McpServer {
             "updated_callers": updated_callers,
             "unchanged_callers": unchanged_callers,
             "updated_imports": updated_imports,
-            "intermediate_step_diagnostics": step_diagnostics,
-            "advisory_diagnostics": diags,
+            "intermediate_step_diagnostics": diags.len(),
         }))
     }
 
@@ -1643,10 +1656,7 @@ impl McpServer {
         {
             match Self::load_repo_policy_with_root(store, &tx.target_ref, self.repo_root.as_deref())
             {
-                Ok(policy) => {
-                    self.repo_policy.clone_from(&policy);
-                    self.commit_engine.set_policy(policy);
-                }
+                Ok(policy) => self.commit_engine.set_policy(policy),
                 Err(error) => {
                     return ToolResponse {
                         ok: false,

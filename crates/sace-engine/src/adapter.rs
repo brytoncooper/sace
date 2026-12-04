@@ -105,532 +105,477 @@ pub struct SyntaxError {
     pub message: String,
 }
 
+/// Every [`LanguageAdapter`] method, written ONCE (#296). The trait below and
+/// [`delegate_language_adapter!`](crate::delegate_language_adapter) both expand this list, so a
+/// wrapper built with that macro forwards a method added here at COMPILE time; a hand-written
+/// wrapper would silently inherit the new method's default instead of its inner adapter's answer.
+///
+/// `$callback` receives `{ $args } required { .. } provided { .. }`: every required method
+/// ends in `;`, every provided one has a default body, and every receiver is `&self`. Signature
+/// types resolve against [`delegate_prelude`] at a delegation site, so keep them in it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __language_adapter_methods {
+    ($callback:ident { $($args:tt)* }) => {
+        $crate::$callback! {
+            { $($args)* }
+            required {
+                /// Language identifier (e.g., `"typescript"`, `"go"`, `"python"`, `"mock"`).
+                fn language(&self) -> &str;
+
+                /// Whether this adapter provides sound static verification or dynamic/partial checking.
+                fn soundness_mode(&self) -> SoundnessMode;
+
+                /// Compute intra-scope derived contract updates triggered by `writes` (e.g. non-exported
+                /// inferred return types in the same module).
+                fn compute_derived_writes(
+                    &self,
+                    snapshot: &Snapshot,
+                    writes: &BTreeMap<SymbolId, SymbolVersion>,
+                ) -> BTreeMap<SymbolId, SymbolVersion>;
+
+                /// Classify contract compatibility between `old` and `new`.
+                fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass;
+
+                /// Exact reverse-impact query: every live symbol in `snapshot` whose validity can be
+                /// invalidated when `target`'s public face changes (direct callers, structural parents/children,
+                /// implicit interface/trait impls, derived contract consumers, cross-language consumers).
+                fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId>;
+
+                /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
+                /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
+                /// type, shadowing, structural, derived-contract, or container-ordering rules.
+                fn validate_scoped(
+                    &self,
+                    overlay_snapshot: &Snapshot,
+                    to_check: &BTreeSet<SymbolId>,
+                ) -> Result<(), Vec<Diagnostic>>;
+
+                /// Pure deterministic one-way projection of a container into source files + `SymbolMap`.
+                fn project_container(
+                    &self,
+                    snapshot: &Snapshot,
+                    container_id: &ContainerId,
+                ) -> Result<ProjectedContainer, String>;
+            }
+            provided {
+                /// Repo-relative file names or path suffixes read as auxiliary validation inputs.
+                /// An empty list preserves the normal language-only validation view.
+                fn validation_auxiliary_files(&self) -> Vec<String> {
+                    Vec::new()
+                }
+
+                /// Auxiliary inputs already known without negotiating with a sidecar. Routers use
+                /// this for languages that are not the direct targets of the operation.
+                fn known_validation_auxiliary_files(&self) -> Vec<String> {
+                    self.validation_auxiliary_files()
+                }
+
+                /// Repo-relative paths of files in OTHER languages that the symbols under validation (and
+                /// the rest of `snapshot` the validator compiles with them) read at compile time, e.g. Rust
+                /// `include_str!` / `include_bytes!` / `include!` targets. The polyglot router projects each
+                /// such SACE-tracked file through ITS OWN adapter and hands it to [`Self::validate_scoped`]
+                /// as a synthetic `text` container ([`materialize_validation_inputs`]), so an asset created
+                /// or edited only in SACE validates before it is exported. Over-reporting is harmless; the
+                /// default reports nothing.
+                fn validation_referenced_paths(
+                    &self,
+                    _snapshot: &Snapshot,
+                    _to_check: &BTreeSet<SymbolId>,
+                ) -> BTreeSet<String> {
+                    BTreeSet::new()
+                }
+
+                /// [`Self::validate_scoped`] with trusted engine-computed [`ValidationHints`].
+                ///
+                /// Adapters that do not inspect hints inherit the default, which delegates verbatim to
+                /// [`Self::validate_scoped`] (fail-closed).
+                fn validate_scoped_with_hints(
+                    &self,
+                    overlay_snapshot: &Snapshot,
+                    to_check: &BTreeSet<SymbolId>,
+                    _hints: ValidationHints,
+                ) -> Result<(), Vec<Diagnostic>> {
+                    self.validate_scoped(overlay_snapshot, to_check)
+                }
+
+                /// How surgical export (`sace-git::export_surgical`) writes a changed `language` container
+                /// back over its human-authored file (#230). The default, [`SplicePolicy::MemberSplice`],
+                /// splices the target projection's segments into the human file and keeps every untouched
+                /// byte; an adapter whose segments own their separators (Markdown sections) opts into
+                /// [`SplicePolicy::WholeProjection`]. Routers and wrappers forward it by language.
+                fn splice_policy(&self, _language: &str) -> SplicePolicy {
+                    SplicePolicy::MemberSplice
+                }
+
+                /// Re-extract `symbol`'s outgoing dependency edges (`refs`) and public `contract` from its
+                /// current body (`resolve_and_extract` + `extract_contract`, spec §3.1), resolved against its
+                /// container in `overlay_snapshot` (the tx base + every staged write, including `symbol` itself
+                /// with its new body and its previous `refs`).
+                ///
+                /// `CommitEngine::stage_write` calls this on every staged body edit before rehashing, so the
+                /// Phase 2 dependency guards and reverse-impact queries read edges and faces that match the body
+                /// actually being committed (`proofs/SACE/Extract.lean`, `models/extract.qnt`). Must fail
+                /// (`Err`) rather than guess: a dropped edge or stale contract is a soundness hole.
+                ///
+                /// The default keeps the stored values, which is correct ONLY for adapters whose `refs` and
+                /// `contract` are not derived from the body.
+                fn analyze_symbol(
+                    &self,
+                    _overlay_snapshot: &Snapshot,
+                    symbol: &SymbolVersion,
+                ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+                    Ok((symbol.refs.clone(), symbol.contract.clone()))
+                }
+
+                /// [`Self::analyze_symbol`] plus the symbol's `doc` re-extracted from its current body (the
+                /// doc comment / docstring rule `import_repo` uses), so a body edit that adds, changes or
+                /// removes a doc comment keeps `SymbolVersion::doc` (and the BM25 doc column) in sync.
+                ///
+                /// `doc: None` means "the adapter does not report docs": the stored `doc` is kept.
+                /// `Some(String::new())` means the body has no doc comment and clears it. The default wraps
+                /// [`Self::analyze_symbol`] with `doc: None`.
+                fn analyze_symbol_with_doc(
+                    &self,
+                    overlay_snapshot: &Snapshot,
+                    symbol: &SymbolVersion,
+                ) -> Result<SymbolAnalysis, String> {
+                    let (refs, contract) = self.analyze_symbol(overlay_snapshot, symbol)?;
+                    Ok(SymbolAnalysis {
+                        refs,
+                        contract,
+                        doc: None,
+                    })
+                }
+
+                /// Parse ONE declaration's source text (`create_symbol`) into its kind, namespace, name,
+                /// visibility and contract, using the same extraction rules as `import_repo`. The default
+                /// reports the capability as unsupported; callers then require explicit metadata.
+                fn parse_symbol(&self, _body: &str) -> Result<ParsedSymbol, String> {
+                    Err(format!(
+                        "adapter `{}` does not support parse_symbol",
+                        self.language()
+                    ))
+                }
+
+                /// [`Self::parse_symbol`] for a declaration destined for a container of `language`
+                /// (`create_symbol` knows the target container). Multi-language routers dispatch on it; the
+                /// default ignores `language`.
+                fn parse_symbol_in_language(
+                    &self,
+                    _language: &str,
+                    body: &str,
+                ) -> Result<ParsedSymbol, String> {
+                    self.parse_symbol(body)
+                }
+
+                /// One-time import of a whole repository on disk. The default reports it as unsupported.
+                fn import_repo(&self, _repo_root: &str) -> Result<Snapshot, String> {
+                    Err(format!(
+                        "adapter `{}` does not support import_repo",
+                        self.language()
+                    ))
+                }
+
+                /// Language of a new container at relative `path` (e.g. by file extension), when this adapter
+                /// can tell. `None` means "use [`Self::language`]".
+                fn language_for_path(&self, _path: &str) -> Option<String> {
+                    None
+                }
+
+                /// Final form of an explicitly overridden contract (`contract_surface`) for `symbol`. The
+                /// default keeps the override verbatim; the polyglot router appends the cross-language schema
+                /// of contract-tagged symbols so an override can never hide a wire-shape change from the
+                /// engine's face-based guards.
+                fn finalize_contract(&self, _symbol: &SymbolVersion, contract: &Contract) -> Contract {
+                    contract.clone()
+                }
+
+                /// Body substrings whose matching live symbols must be part of the analysis / validation
+                /// slice of `symbol` even though no stored edge leads to them yet (e.g. the producer of a
+                /// cross-language contract a brand-new consumer binds to). `CommitEngine` resolves them with
+                /// `ObjectStore::grep_in_snapshot` and adds their containers to the closure seeds.
+                fn analysis_seed_patterns(&self, _symbol: &SymbolVersion) -> Vec<String> {
+                    Vec::new()
+                }
+
+                /// Additional inputs for a symbol's file-local analysis and advisory validation.
+                /// Adapters opt in only if they can work with local members, direct dependency containers,
+                /// and the named inputs below. Commit-time analysis and validation use the full closure.
+                fn local_analysis(
+                    &self,
+                    _symbol: &SymbolVersion,
+                    _container: &Container,
+                ) -> Option<LocalAnalysis> {
+                    None
+                }
+
+                /// Module specifiers (import sources, e.g. `node:util` or `lodash/fp`) that `symbol`'s
+                /// body requests, for languages whose imports are symbols rather than container
+                /// `external_imports`. Repository `forbid_import` rules match them like container import
+                /// lines, at stage time and again at commit. Over-reporting only makes the policy stricter;
+                /// the default reports nothing.
+                fn module_requests(&self, _symbol: &SymbolVersion) -> Vec<String> {
+                    Vec::new()
+                }
+
+                /// Finish a partial import (`import_files`) against the full `context` snapshot it will be
+                /// merged into, e.g. re-link edges that point outside the partial. Default: nothing to do.
+                fn link_partial_import(
+                    &self,
+                    _context: &Snapshot,
+                    _partial: &mut Snapshot,
+                ) -> Result<(), String> {
+                    Ok(())
+                }
+
+                /// Finish a partial import with the same checkout used by `import_files`.
+                /// Adapters that resolve from the snapshot alone can use `link_partial_import`.
+                fn link_partial_import_at(
+                    &self,
+                    context: &Snapshot,
+                    partial: &mut Snapshot,
+                    _repo_root: Option<&std::path::Path>,
+                ) -> Result<(), String> {
+                    self.link_partial_import(context, partial)
+                }
+
+                /// Incremental import (`git_bridge::sync_from_git`): parse ONLY `rel_paths` (relative to
+                /// `repo_root`) and return a partial `Snapshot` holding just their containers + symbols, with
+                /// ids identical to a full import of the same root. Adapters without incremental import keep
+                /// this default and `sync_from_git` reports it as unsupported.
+                fn import_files(&self, _repo_root: &str, _rel_paths: &[String]) -> Result<Snapshot, String> {
+                    Err(format!(
+                        "adapter `{}` does not support incremental import_files",
+                        self.language()
+                    ))
+                }
+
+                /// Plan a bulk move of containers (files) to new paths, `moves` applied together as ONE
+                /// atomic refactoring over `snapshot` (the tx base + everything staged): the adapter derives
+                /// each moved container's new header (e.g. its namespace), every caller's rewritten imports
+                /// and bodies, and advisory reports (non-container file edits, dynamic-string and runtime
+                /// persistence warnings). Pure: nothing is staged here; `move_containers` stages the plan.
+                /// The default reports the capability as unsupported.
+                fn plan_move_containers(
+                    &self,
+                    _snapshot: &Snapshot,
+                    _moves: &[ContainerMoveRequest],
+                ) -> Result<MovePlan, String> {
+                    Err(format!(
+                        "adapter `{}` does not support plan_move_containers",
+                        self.language()
+                    ))
+                }
+
+                /// Language-aware identifier rename of `old_name` -> `new_name` inside one symbol body.
+                ///
+                /// Adapters with a real parser/AST (TypeScript compiler API, Python `tokenize`, Rust
+                /// `proc_macro2`) override this to preserve member names, object keys, JSX attributes, and
+                /// shadowed local bindings. The default falls back to [`$crate::rename::rename_identifier_in_code`].
+                fn rename_symbol_body(
+                    &self,
+                    language: &str,
+                    body: &str,
+                    old_name: &str,
+                    new_name: &str,
+                    _is_definition: bool,
+                ) -> Result<(String, usize), String> {
+                    Ok($crate::rename::rename_identifier_in_code(
+                        language, body, old_name, new_name,
+                    ))
+                }
+
+                /// Parse ONE file held in memory (`content` as repo-relative `path`) into the same partial
+                /// `Snapshot` (containers, symbols and ids) that [`Self::import_files`] returns for a root
+                /// holding only that file. `write_file` / `create_symbol` use it to derive importer-assigned
+                /// ids and metadata without a scratch-directory round trip.
+                ///
+                /// The default reports [`InMemoryParseError::RequiresDisk`]: callers then write the file to
+                /// a scratch root and call [`Self::import_files`]. Only adapters that genuinely need files on
+                /// disk (external sidecars) keep it; wrappers must forward it.
+                fn parse_in_memory(&self, _path: &str, _content: &str) -> Result<Snapshot, InMemoryParseError> {
+                    Err(InMemoryParseError::RequiresDisk)
+                }
+
+                /// Whether `symbol` is visible outside its module / package in its language (an exported or
+                /// public declaration). Drives informational `sibling_additions` / `branch_additions`.
+                ///
+                /// The default is `false`: visibility vocabularies are language-specific, so only the
+                /// adapter that emitted `symbol.visibility` can tell (see [`visibility_is_one_of`]).
+                fn is_public(&self, _symbol: &SymbolVersion) -> bool {
+                    false
+                }
+
+                /// Whether `symbol` is a test (or test-only code) by its language's own conventions, e.g.
+                /// a test attribute or a test-framework call. Runner/file conventions (test directories,
+                /// `*_test` files) are layered on top by callers. The default recognizes nothing.
+                fn is_test(&self, _symbol: &SymbolVersion) -> bool {
+                    false
+                }
+
+                /// Number of test-disabling markers (skip / ignore / expected-failure annotations) in
+                /// `symbol`'s body. `deny_test_weakening` rejects an edit that raises it. The default is `0`.
+                fn skipped_test_markers(&self, _symbol: &SymbolVersion) -> usize {
+                    0
+                }
+
+                /// Whether `symbol` carries at least one test-disabling marker
+                /// ([`Self::skipped_test_markers`] `> 0`).
+                fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+                    self.skipped_test_markers(symbol) > 0
+                }
+
+                /// Body substrings that every test symbol of this adapter's languages contains at least one
+                /// of. Impact selection greps a snapshot for them to decide whether it holds any test at
+                /// all; under-reporting can only make that probe miss tests. The default reports none.
+                fn test_probe_markers(&self) -> Vec<String> {
+                    Vec::new()
+                }
+            }
+        }
+    };
+}
+
+/// Emits the [`__language_adapter_methods!`] list verbatim as the trait's items.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __language_adapter_trait_items {
+    ({} required { $($required:tt)* } provided { $($provided:tt)* }) => {
+        $($required)*
+        $($provided)*
+    };
+}
+
 /// The pluggable `LanguageAdapter` contract (§3.1–§3.2).
 ///
 /// Any language (TypeScript, JavaScript, Go, Python, Java/Kotlin/C#, Rust, or cross-language
 /// schema adapters) implements this trait. If it satisfies the Locality & Reverse-Impact axioms
 /// from `proofs/SACE/Adapter.lean`, it inherits the Lean 4 global soundness proofs automatically.
-pub trait LanguageAdapter: Send + Sync {
-    /// Language identifier (e.g., `"typescript"`, `"go"`, `"python"`, `"mock"`).
-    fn language(&self) -> &str;
-
-    /// Whether this adapter provides sound static verification or dynamic/partial checking.
-    fn soundness_mode(&self) -> SoundnessMode;
-
-    /// Compute intra-scope derived contract updates triggered by `writes` (e.g. non-exported
-    /// inferred return types in the same module).
-    fn compute_derived_writes(
-        &self,
-        snapshot: &Snapshot,
-        writes: &BTreeMap<SymbolId, SymbolVersion>,
-    ) -> BTreeMap<SymbolId, SymbolVersion>;
-
-    /// Classify contract compatibility between `old` and `new`.
-    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass;
-
-    /// Exact reverse-impact query: every live symbol in `snapshot` whose validity can be
-    /// invalidated when `target`'s public face changes (direct callers, structural parents/children,
-    /// implicit interface/trait impls, derived contract consumers, cross-language consumers).
-    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId>;
-
-    /// Repo-relative file names or path suffixes read as auxiliary validation inputs.
-    /// An empty list preserves the normal language-only validation view.
-    fn validation_auxiliary_files(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Auxiliary inputs already known without negotiating with a sidecar. Routers use
-    /// this for languages that are not the direct targets of the operation.
-    fn known_validation_auxiliary_files(&self) -> Vec<String> {
-        self.validation_auxiliary_files()
-    }
-
-    /// Repo-relative paths of files in OTHER languages that the symbols under validation (and
-    /// the rest of `snapshot` the validator compiles with them) read at compile time, e.g. Rust
-    /// `include_str!` / `include_bytes!` / `include!` targets. The polyglot router projects each
-    /// such SACE-tracked file through ITS OWN adapter and hands it to [`Self::validate_scoped`]
-    /// as a synthetic `text` container ([`materialize_validation_inputs`]), so an asset created
-    /// or edited only in SACE validates before it is exported. Over-reporting is harmless; the
-    /// default reports nothing.
-    fn validation_referenced_paths(
-        &self,
-        _snapshot: &Snapshot,
-        _to_check: &BTreeSet<SymbolId>,
-    ) -> BTreeSet<String> {
-        BTreeSet::new()
-    }
-
-    /// Scoped validation over `overlay_snapshot`: checks ONLY `to_check` symbols (never the
-    /// whole repository). Must return `Err(diagnostics)` if any symbol in `to_check` violates
-    /// type, shadowing, structural, derived-contract, or container-ordering rules.
-    fn validate_scoped(
-        &self,
-        overlay_snapshot: &Snapshot,
-        to_check: &BTreeSet<SymbolId>,
-    ) -> Result<(), Vec<Diagnostic>>;
-
-    /// [`Self::validate_scoped`] with trusted engine-computed [`ValidationHints`].
-    ///
-    /// Adapters that do not inspect hints inherit the default, which delegates verbatim to
-    /// [`Self::validate_scoped`] (fail-closed).
-    fn validate_scoped_with_hints(
-        &self,
-        overlay_snapshot: &Snapshot,
-        to_check: &BTreeSet<SymbolId>,
-        _hints: ValidationHints,
-    ) -> Result<(), Vec<Diagnostic>> {
-        self.validate_scoped(overlay_snapshot, to_check)
-    }
-
-    /// Pure deterministic one-way projection of a container into source files + `SymbolMap`.
-    fn project_container(
-        &self,
-        snapshot: &Snapshot,
-        container_id: &ContainerId,
-    ) -> Result<ProjectedContainer, String>;
-
-    /// How surgical export (`sace-git::export_surgical`) writes a changed `language` container
-    /// back over its human-authored file (#230). The default, [`SplicePolicy::MemberSplice`],
-    /// splices the target projection's segments into the human file and keeps every untouched
-    /// byte; an adapter whose segments own their separators (Markdown sections) opts into
-    /// [`SplicePolicy::WholeProjection`]. Routers and wrappers forward it by language.
-    fn splice_policy(&self, _language: &str) -> SplicePolicy {
-        SplicePolicy::MemberSplice
-    }
-
-    /// Re-extract `symbol`'s outgoing dependency edges (`refs`) and public `contract` from its
-    /// current body (`resolve_and_extract` + `extract_contract`, spec §3.1), resolved against its
-    /// container in `overlay_snapshot` (the tx base + every staged write, including `symbol` itself
-    /// with its new body and its previous `refs`).
-    ///
-    /// `CommitEngine::stage_write` calls this on every staged body edit before rehashing, so the
-    /// Phase 2 dependency guards and reverse-impact queries read edges and faces that match the body
-    /// actually being committed (`proofs/SACE/Extract.lean`, `models/extract.qnt`). Must fail
-    /// (`Err`) rather than guess: a dropped edge or stale contract is a soundness hole.
-    ///
-    /// The default keeps the stored values, which is correct ONLY for adapters whose `refs` and
-    /// `contract` are not derived from the body.
-    fn analyze_symbol(
-        &self,
-        _overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
-        Ok((symbol.refs.clone(), symbol.contract.clone()))
-    }
-
-    /// [`Self::analyze_symbol`] plus the symbol's `doc` re-extracted from its current body (the
-    /// doc comment / docstring rule `import_repo` uses), so a body edit that adds, changes or
-    /// removes a doc comment keeps `SymbolVersion::doc` (and the BM25 doc column) in sync.
-    ///
-    /// `doc: None` means "the adapter does not report docs": the stored `doc` is kept.
-    /// `Some(String::new())` means the body has no doc comment and clears it. The default wraps
-    /// [`Self::analyze_symbol`] with `doc: None`.
-    fn analyze_symbol_with_doc(
-        &self,
-        overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<SymbolAnalysis, String> {
-        let (refs, contract) = self.analyze_symbol(overlay_snapshot, symbol)?;
-        Ok(SymbolAnalysis {
-            refs,
-            contract,
-            doc: None,
-        })
-    }
-
-    /// Parse ONE declaration's source text (`create_symbol`) into its kind, namespace, name,
-    /// visibility and contract, using the same extraction rules as `import_repo`. The default
-    /// reports the capability as unsupported; callers then require explicit metadata.
-    fn parse_symbol(&self, _body: &str) -> Result<ParsedSymbol, String> {
-        Err(format!(
-            "adapter `{}` does not support parse_symbol",
-            self.language()
-        ))
-    }
-
-    /// [`Self::parse_symbol`] for a declaration destined for a container of `language`
-    /// (`create_symbol` knows the target container). Multi-language routers dispatch on it; the
-    /// default ignores `language`.
-    fn parse_symbol_in_language(
-        &self,
-        _language: &str,
-        body: &str,
-    ) -> Result<ParsedSymbol, String> {
-        self.parse_symbol(body)
-    }
-
-    /// One-time import of a whole repository on disk. The default reports it as unsupported.
-    fn import_repo(&self, _repo_root: &str) -> Result<Snapshot, String> {
-        Err(format!(
-            "adapter `{}` does not support import_repo",
-            self.language()
-        ))
-    }
-
-    /// Language of a new container at relative `path` (e.g. by file extension), when this adapter
-    /// can tell. `None` means "use [`Self::language`]".
-    fn language_for_path(&self, _path: &str) -> Option<String> {
-        None
-    }
-
-    /// Final form of an explicitly overridden contract (`contract_surface`) for `symbol`. The
-    /// default keeps the override verbatim; the polyglot router appends the cross-language schema
-    /// of contract-tagged symbols so an override can never hide a wire-shape change from the
-    /// engine's face-based guards.
-    fn finalize_contract(&self, _symbol: &SymbolVersion, contract: &Contract) -> Contract {
-        contract.clone()
-    }
-
-    /// Body substrings whose matching live symbols must be part of the analysis / validation
-    /// slice of `symbol` even though no stored edge leads to them yet (e.g. the producer of a
-    /// cross-language contract a brand-new consumer binds to). `CommitEngine` resolves them with
-    /// `ObjectStore::grep_in_snapshot` and adds their containers to the closure seeds.
-    fn analysis_seed_patterns(&self, _symbol: &SymbolVersion) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Additional inputs for a symbol's file-local analysis and advisory validation.
-    /// Adapters opt in only if they can work with local members, direct dependency containers,
-    /// and the named inputs below. Commit-time analysis and validation use the full closure.
-    fn local_analysis(
-        &self,
-        _symbol: &SymbolVersion,
-        _container: &Container,
-    ) -> Option<LocalAnalysis> {
-        None
-    }
-
-    /// Module specifiers (import sources, e.g. `node:util` or `lodash/fp`) that `symbol`'s
-    /// body requests, for languages whose imports are symbols rather than container
-    /// `external_imports`. Repository `forbid_import` rules match them like container import
-    /// lines, at stage time and again at commit. Over-reporting only makes the policy stricter;
-    /// the default reports nothing.
-    fn module_requests(&self, _symbol: &SymbolVersion) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Finish a partial import (`import_files`) against the full `context` snapshot it will be
-    /// merged into, e.g. re-link edges that point outside the partial. Default: nothing to do.
-    fn link_partial_import(
-        &self,
-        _context: &Snapshot,
-        _partial: &mut Snapshot,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Finish a partial import with the same checkout used by `import_files`.
-    /// Adapters that resolve from the snapshot alone can use `link_partial_import`.
-    fn link_partial_import_at(
-        &self,
-        context: &Snapshot,
-        partial: &mut Snapshot,
-        _repo_root: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        self.link_partial_import(context, partial)
-    }
-
-    /// Incremental import (`git_bridge::sync_from_git`): parse ONLY `rel_paths` (relative to
-    /// `repo_root`) and return a partial `Snapshot` holding just their containers + symbols, with
-    /// ids identical to a full import of the same root. Adapters without incremental import keep
-    /// this default and `sync_from_git` reports it as unsupported.
-    fn import_files(&self, _repo_root: &str, _rel_paths: &[String]) -> Result<Snapshot, String> {
-        Err(format!(
-            "adapter `{}` does not support incremental import_files",
-            self.language()
-        ))
-    }
-
-    /// Plan a bulk move of containers (files) to new paths, `moves` applied together as ONE
-    /// atomic refactoring over `snapshot` (the tx base + everything staged): the adapter derives
-    /// each moved container's new header (e.g. its namespace), every caller's rewritten imports
-    /// and bodies, and advisory reports (non-container file edits, dynamic-string and runtime
-    /// persistence warnings). Pure: nothing is staged here; `move_containers` stages the plan.
-    /// The default reports the capability as unsupported.
-    fn plan_move_containers(
-        &self,
-        _snapshot: &Snapshot,
-        _moves: &[ContainerMoveRequest],
-    ) -> Result<MovePlan, String> {
-        Err(format!(
-            "adapter `{}` does not support plan_move_containers",
-            self.language()
-        ))
-    }
-
-    /// Language-aware identifier rename of `old_name` -> `new_name` inside one symbol body.
-    ///
-    /// Adapters with a real parser/AST (TypeScript compiler API, Python `tokenize`, Rust
-    /// `proc_macro2`) override this to preserve member names, object keys, JSX attributes, and
-    /// shadowed local bindings. The default falls back to [`crate::rename::rename_identifier_in_code`].
-    fn rename_symbol_body(
-        &self,
-        language: &str,
-        body: &str,
-        old_name: &str,
-        new_name: &str,
-        _is_definition: bool,
-    ) -> Result<(String, usize), String> {
-        Ok(crate::rename::rename_identifier_in_code(
-            language, body, old_name, new_name,
-        ))
-    }
-
-    /// Parse ONE file held in memory (`content` as repo-relative `path`) into the same partial
-    /// `Snapshot` (containers, symbols and ids) that [`Self::import_files`] returns for a root
-    /// holding only that file. `write_file` / `create_symbol` use it to derive importer-assigned
-    /// ids and metadata without a scratch-directory round trip.
-    ///
-    /// The default reports [`InMemoryParseError::RequiresDisk`]: callers then write the file to
-    /// a scratch root and call [`Self::import_files`]. Only adapters that genuinely need files on
-    /// disk (external sidecars) keep it; wrappers must forward it.
-    fn parse_in_memory(&self, _path: &str, _content: &str) -> Result<Snapshot, InMemoryParseError> {
-        Err(InMemoryParseError::RequiresDisk)
-    }
-
-    /// Whether `symbol` is visible outside its module / package in its language (an exported or
-    /// public declaration). Drives informational `sibling_additions` / `branch_additions`.
-    ///
-    /// The default is `false`: visibility vocabularies are language-specific, so only the
-    /// adapter that emitted `symbol.visibility` can tell (see [`visibility_is_one_of`]).
-    fn is_public(&self, _symbol: &SymbolVersion) -> bool {
-        false
-    }
-
-    /// Whether `symbol` is a test (or test-only code) by its language's own conventions, e.g.
-    /// a test attribute or a test-framework call. Runner/file conventions (test directories,
-    /// `*_test` files) are layered on top by callers. The default recognizes nothing.
-    fn is_test(&self, _symbol: &SymbolVersion) -> bool {
-        false
-    }
-
-    /// Number of test-disabling markers (skip / ignore / expected-failure annotations) in
-    /// `symbol`'s body. `deny_test_weakening` rejects an edit that raises it. The default is `0`.
-    fn skipped_test_markers(&self, _symbol: &SymbolVersion) -> usize {
-        0
-    }
-
-    /// Whether `symbol` carries at least one test-disabling marker
-    /// ([`Self::skipped_test_markers`] `> 0`).
-    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
-        self.skipped_test_markers(symbol) > 0
-    }
-
-    /// Body substrings that every test symbol of this adapter's languages contains at least one
-    /// of. Impact selection greps a snapshot for them to decide whether it holds any test at
-    /// all; under-reporting can only make that probe miss tests. The default reports none.
-    fn test_probe_markers(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
-/// `inner` with [`LanguageAdapter::validate_scoped`] deferred: every other method delegates to
-/// `inner` unchanged (analysis, contracts, `module_requests`, derived writes, ...), so staging
-/// through it still re-analyses every write and admits it through the full repository policy,
-/// but never runs the (possibly compiler-backed) per-step advisory check.
 ///
-/// For multi-step staging whose per-step diagnostics are discarded because the caller validates
-/// the finished tx ONCE with the real adapter (e.g. `CommitEngine::validate_staged`). Never pass
-/// it to `commit`: Phase 1 would admit an unchecked tx.
-#[derive(Clone, Copy)]
-pub struct DeferValidation<'a>(pub &'a dyn LanguageAdapter);
-
-impl std::fmt::Debug for DeferValidation<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DeferValidation")
-            .field(&self.0.language())
-            .finish()
-    }
+/// The methods are declared through [`__language_adapter_methods!`](crate::__language_adapter_methods)
+/// (see its docs): a wrapper adapter implements this trait with
+/// [`delegate_language_adapter!`](crate::delegate_language_adapter), never by hand.
+pub trait LanguageAdapter: Send + Sync {
+    crate::__language_adapter_methods!(__language_adapter_trait_items {});
 }
 
-impl LanguageAdapter for DeferValidation<'_> {
-    fn language(&self) -> &str {
-        self.0.language()
-    }
+/// The types [`LanguageAdapter`] signatures name, imported by every
+/// [`delegate_language_adapter!`](crate::delegate_language_adapter) expansion.
+#[doc(hidden)]
+pub mod delegate_prelude {
+    pub use super::{
+        CompatClass, ContainerMoveRequest, InMemoryParseError, LocalAnalysis, MovePlan,
+        ParsedSymbol, SoundnessMode, SplicePolicy, SymbolAnalysis, ValidationHints,
+    };
+    pub use sace_model::{
+        Container, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
+        SymbolId, SymbolVersion,
+    };
+    pub use std::collections::{BTreeMap, BTreeSet};
+}
 
-    fn soundness_mode(&self) -> SoundnessMode {
-        self.0.soundness_mode()
-    }
+/// Implement [`LanguageAdapter`] for a WRAPPER type by forwarding every method to an inner
+/// adapter, except the methods written out after the header, which replace their forwarders:
+///
+/// ```ignore
+/// sace_engine::delegate_language_adapter! {
+///     impl LanguageAdapter for Slot => |this| this.current();
+///     fn language(&self) -> &str {
+///         self.label
+///     }
+/// }
+/// ```
+///
+/// `|this| expr` names the inner adapter (any expression whose methods are the trait's, e.g. a
+/// `&dyn LanguageAdapter` or an `Arc<dyn LanguageAdapter>`). The forwarders are generated from
+/// the trait's single method list, so a method added to [`LanguageAdapter`] is forwarded by
+/// every wrapper without touching it, and a wrapper can never fall back to a default body.
+///
+/// Invoke it at module level: the impl lives in a child module that sees the wrapper type, its
+/// fields and the caller's imports through `use super::*`.
+#[macro_export]
+macro_rules! delegate_language_adapter {
+    (
+        impl LanguageAdapter for $ty:ty => |$this:ident| $inner:expr;
+        $( $(#[$attr:meta])* fn $name:ident $args:tt $(-> $ret:ty)? $body:block )*
+    ) => {
+        $crate::__language_adapter_methods!(__delegate_language_adapter {
+            $ty, $this, $inner, [$($name)*],
+            { $( $(#[$attr])* fn $name $args $(-> $ret)? $body )* }
+        });
+    };
+}
 
-    fn compute_derived_writes(
-        &self,
-        snapshot: &Snapshot,
-        writes: &BTreeMap<SymbolId, SymbolVersion>,
-    ) -> BTreeMap<SymbolId, SymbolVersion> {
-        self.0.compute_derived_writes(snapshot, writes)
-    }
+/// [`delegate_language_adapter!`] over the method list (see [`__language_adapter_methods!`]).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_language_adapter {
+    (
+        { $ty:ty, $this:ident, $inner:expr, $overridden:tt, { $($overrides:tt)* } }
+        required { $(
+            $(#[$rmeta:meta])*
+            fn $rname:ident(&self $(, $rarg:ident: $rty:ty)* $(,)?) $(-> $rret:ty)?;
+        )* }
+        provided { $(
+            $(#[$pmeta:meta])*
+            fn $pname:ident(&self $(, $parg:ident: $pty:ty)* $(,)?) $(-> $pret:ty)? $pbody:block
+        )* }
+    ) => {
+        // A child module sees the caller's names through `use super::*` (so overrides and `$ty`
+        // resolve exactly as at the call site, and the caller's imports count as used) plus the
+        // trait's signature types; the anonymous const keeps the module name unique.
+        const _: () = {
+            mod __sace_delegated {
+                use super::*;
+                use $crate::adapter::delegate_prelude::*;
+                $crate::__delegate_unless_overridden!($overridden);
+                impl $crate::LanguageAdapter for $ty {
+                    $($overrides)*
+                    $( __sace_unless_overridden! { $rname
+                        fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {
+                            let $this = self;
+                            ($inner).$rname($($rarg),*)
+                        }
+                    } )*
+                    $( __sace_unless_overridden! { $pname
+                        fn $pname(&self $(, $parg: $pty)*) $(-> $pret)? {
+                            let $this = self;
+                            ($inner).$pname($($parg),*)
+                        }
+                    } )*
+                }
+            }
+        };
+    };
+}
 
-    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
-        self.0.classify_compat(old, new)
-    }
+/// Defines `__sace_unless_overridden! { name item.. }`, which drops `item..` when `name` is one of
+/// `[$overridden]` and emits it otherwise (a delegating impl writes an override OR a forwarder).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_unless_overridden {
+    ([$($overridden:ident)*]) => {
+        $crate::__with_dollar! {
+            ($d:tt) => {
+                macro_rules! __sace_unless_overridden {
+                    $( ($overridden $d($d item:tt)*) => {}; )*
+                    ($d name:ident $d($d item:tt)*) => { $d($d item)* };
+                }
+            }
+        }
+    };
+}
 
-    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-        self.0.impacted(snapshot, target)
-    }
-
-    fn validation_auxiliary_files(&self) -> Vec<String> {
-        self.0.validation_auxiliary_files()
-    }
-
-    fn known_validation_auxiliary_files(&self) -> Vec<String> {
-        self.0.known_validation_auxiliary_files()
-    }
-
-    fn validation_referenced_paths(
-        &self,
-        snapshot: &Snapshot,
-        to_check: &BTreeSet<SymbolId>,
-    ) -> BTreeSet<String> {
-        self.0.validation_referenced_paths(snapshot, to_check)
-    }
-
-    /// Deferred: always admits (the caller validates the finished tx with the real adapter).
-    fn validate_scoped(
-        &self,
-        _overlay_snapshot: &Snapshot,
-        _to_check: &BTreeSet<SymbolId>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        Ok(())
-    }
-
-    /// Deferred like [`Self::validate_scoped`]: hints never re-enable the per-step check.
-    fn validate_scoped_with_hints(
-        &self,
-        _overlay_snapshot: &Snapshot,
-        _to_check: &BTreeSet<SymbolId>,
-        _hints: ValidationHints,
-    ) -> Result<(), Vec<Diagnostic>> {
-        Ok(())
-    }
-
-    fn project_container(
-        &self,
-        snapshot: &Snapshot,
-        container_id: &ContainerId,
-    ) -> Result<ProjectedContainer, String> {
-        self.0.project_container(snapshot, container_id)
-    }
-
-    fn splice_policy(&self, language: &str) -> SplicePolicy {
-        self.0.splice_policy(language)
-    }
-
-    fn analyze_symbol(
-        &self,
-        overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
-        self.0.analyze_symbol(overlay_snapshot, symbol)
-    }
-
-    fn analyze_symbol_with_doc(
-        &self,
-        overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<SymbolAnalysis, String> {
-        self.0.analyze_symbol_with_doc(overlay_snapshot, symbol)
-    }
-
-    fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
-        self.0.parse_symbol(body)
-    }
-
-    fn parse_symbol_in_language(&self, language: &str, body: &str) -> Result<ParsedSymbol, String> {
-        self.0.parse_symbol_in_language(language, body)
-    }
-
-    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        self.0.import_repo(repo_root)
-    }
-
-    fn language_for_path(&self, path: &str) -> Option<String> {
-        self.0.language_for_path(path)
-    }
-
-    fn finalize_contract(&self, symbol: &SymbolVersion, contract: &Contract) -> Contract {
-        self.0.finalize_contract(symbol, contract)
-    }
-
-    fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
-        self.0.analysis_seed_patterns(symbol)
-    }
-
-    fn local_analysis(
-        &self,
-        symbol: &SymbolVersion,
-        container: &Container,
-    ) -> Option<LocalAnalysis> {
-        self.0.local_analysis(symbol, container)
-    }
-
-    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
-        self.0.module_requests(symbol)
-    }
-
-    fn link_partial_import(
-        &self,
-        context: &Snapshot,
-        partial: &mut Snapshot,
-    ) -> Result<(), String> {
-        self.0.link_partial_import(context, partial)
-    }
-
-    fn link_partial_import_at(
-        &self,
-        context: &Snapshot,
-        partial: &mut Snapshot,
-        repo_root: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        self.0.link_partial_import_at(context, partial, repo_root)
-    }
-
-    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        self.0.import_files(repo_root, rel_paths)
-    }
-
-    fn plan_move_containers(
-        &self,
-        snapshot: &Snapshot,
-        moves: &[ContainerMoveRequest],
-    ) -> Result<MovePlan, String> {
-        self.0.plan_move_containers(snapshot, moves)
-    }
-
-    fn rename_symbol_body(
-        &self,
-        language: &str,
-        body: &str,
-        old_name: &str,
-        new_name: &str,
-        is_definition: bool,
-    ) -> Result<(String, usize), String> {
-        self.0
-            .rename_symbol_body(language, body, old_name, new_name, is_definition)
-    }
-
-    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
-        self.0.parse_in_memory(path, content)
-    }
-
-    fn is_public(&self, symbol: &SymbolVersion) -> bool {
-        self.0.is_public(symbol)
-    }
-
-    fn is_test(&self, symbol: &SymbolVersion) -> bool {
-        self.0.is_test(symbol)
-    }
-
-    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
-        self.0.skipped_test_markers(symbol)
-    }
-
-    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
-        self.0.has_skipped_test(symbol)
-    }
-
-    fn test_probe_markers(&self) -> Vec<String> {
-        self.0.test_probe_markers()
-    }
+/// Expands `$body` (the arms of a one-off macro) with `$d` bound to a literal `$`, so a macro can
+/// define a macro with its own repetitions.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __with_dollar {
+    ($($body:tt)*) => {
+        macro_rules! __sace_with_dollar { $($body)* }
+        __sace_with_dollar!($);
+    };
 }
 
 /// Why [`LanguageAdapter::parse_in_memory`] produced no snapshot.
@@ -693,9 +638,11 @@ pub struct ValidationHints {
     pub direct_packages_only: bool,
     /// True when the caller only REPORTS the result as advisory diagnostics and the finished
     /// tx is validated again, without this flag, at commit (#281): interactive staging,
-    /// `preview_tx`, `rebase_tx` and multi-step tools. Adapters may then narrow the check to
-    /// what an interactive agent needs (e.g. skip reverse dependents of an edit invisible to
-    /// other packages) instead of running the commit-time check on every keystroke.
+    /// `rebase_tx` and the one `validate_staged` check of a multi-step tool. Adapters may then
+    /// narrow the check to what an interactive agent needs (e.g. skip reverse dependents of an
+    /// edit invisible to other packages) instead of running the commit-time check on every
+    /// keystroke. Never set for `commit` or `preview_tx` (#296): `would_commit` must predict
+    /// the commit, so it runs the commit's full check.
     pub advisory: bool,
 }
 
@@ -1142,97 +1089,72 @@ pub(crate) mod test_support {
         assert!(!adapter.has_skipped_test(&symbol));
     }
 
-    /// `DeferValidation` admits every scoped check, even one its inner adapter would reject, and
-    /// otherwise answers exactly as the inner adapter (#279).
-    #[test]
-    fn defer_validation_skips_only_the_scoped_check() {
-        struct Rejecting(VocabAdapter);
-        impl LanguageAdapter for Rejecting {
-            fn language(&self) -> &str {
-                self.0.language()
-            }
-            fn soundness_mode(&self) -> SoundnessMode {
-                self.0.soundness_mode()
-            }
-            fn compute_derived_writes(
-                &self,
-                snapshot: &Snapshot,
-                writes: &BTreeMap<SymbolId, SymbolVersion>,
-            ) -> BTreeMap<SymbolId, SymbolVersion> {
-                self.0.compute_derived_writes(snapshot, writes)
-            }
-            fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
-                self.0.classify_compat(old, new)
-            }
-            fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-                self.0.impacted(snapshot, target)
-            }
-            fn validate_scoped(
-                &self,
-                _: &Snapshot,
-                _: &BTreeSet<SymbolId>,
-            ) -> Result<(), Vec<Diagnostic>> {
-                Err(vec![Diagnostic {
-                    symbol_id: "s".into(),
-                    line: 1,
-                    message: "rejected".into(),
-                    suggestion: None,
-                }])
-            }
-            fn project_container(
-                &self,
-                snapshot: &Snapshot,
-                container_id: &ContainerId,
-            ) -> Result<ProjectedContainer, String> {
-                self.0.project_container(snapshot, container_id)
-            }
-            fn is_public(&self, symbol: &SymbolVersion) -> bool {
-                self.0.is_public(symbol)
-            }
-            fn is_test(&self, symbol: &SymbolVersion) -> bool {
-                self.0.is_test(symbol)
-            }
-            fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
-                self.0.skipped_test_markers(symbol)
-            }
-            fn test_probe_markers(&self) -> Vec<String> {
-                self.0.test_probe_markers()
-            }
+    struct Rejecting(VocabAdapter);
+    crate::delegate_language_adapter! {
+        impl LanguageAdapter for Rejecting => |this| this.0;
+        fn validate_scoped(
+            &self,
+            _: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Err(vec![Diagnostic {
+                symbol_id: "s".into(),
+                line: 1,
+                message: "rejected".into(),
+                suggestion: None,
+            }])
         }
+    }
+
+    struct View<'a>(&'a dyn LanguageAdapter);
+    crate::delegate_language_adapter! {
+        impl LanguageAdapter for View<'_> => |this| this.0;
+    }
+
+    /// A wrapper built with `delegate_language_adapter!` answers every method, defaulted ones
+    /// included, exactly as its inner adapter, except the methods it writes out (#296). A
+    /// trait method added later is forwarded too: the forwarders come from the trait's single
+    /// method list, so no wrapper can silently fall back to a default body.
+    #[test]
+    fn delegated_wrapper_forwards_every_method_but_its_overrides() {
         let inner = Rejecting(VocabAdapter::default());
-        let deferred = super::DeferValidation(&inner);
+        let view = View(&inner);
         let snapshot = Snapshot::default();
         let check = BTreeSet::from(["s".to_string()]);
-        assert!(inner.validate_scoped(&snapshot, &check).is_err());
-        assert_eq!(deferred.validate_scoped(&snapshot, &check), Ok(()));
+        assert!(inner.0.validate_scoped(&snapshot, &check).is_ok());
+        assert!(
+            inner.validate_scoped(&snapshot, &check).is_err(),
+            "override"
+        );
         for direct_packages_only in [false, true] {
             let hints = super::ValidationHints {
                 direct_packages_only,
                 advisory: direct_packages_only,
             };
-            assert!(
-                inner
-                    .validate_scoped_with_hints(&snapshot, &check, hints)
-                    .is_err()
+            // `validate_scoped_with_hints` is forwarded to the VocabAdapter (which admits), not
+            // routed through the trait default into the override.
+            assert_eq!(
+                inner.validate_scoped_with_hints(&snapshot, &check, hints),
+                Ok(())
             );
             assert_eq!(
-                deferred.validate_scoped_with_hints(&snapshot, &check, hints),
-                Ok(()),
-                "hints never re-enable a deferred check"
+                view.validate_scoped_with_hints(&snapshot, &check, hints),
+                Ok(())
             );
         }
-        assert_eq!(deferred.language(), "toy");
-        assert_eq!(deferred.soundness_mode(), SoundnessMode::DynamicPartial);
-        assert_eq!(deferred.test_probe_markers(), vec!["@@check".to_string()]);
-        let test = symbol("visible", "@@check @@skip");
-        assert!(deferred.is_public(&test));
-        assert!(deferred.is_test(&test));
-        assert!(deferred.has_skipped_test(&test));
         assert!(
-            deferred
-                .project_container(&snapshot, &"c".to_string())
-                .is_err()
+            view.validate_scoped(&snapshot, &check).is_err(),
+            "view forwards the override"
         );
+        assert_eq!(view.language(), "toy");
+        assert_eq!(view.soundness_mode(), SoundnessMode::DynamicPartial);
+        assert_eq!(view.test_probe_markers(), vec!["@@check".to_string()]);
+        let test = symbol("visible", "@@check @@skip");
+        assert!(view.is_public(&test));
+        assert!(view.is_test(&test));
+        assert!(view.has_skipped_test(&test));
+        assert_eq!(view.skipped_test_markers(&test), 1);
+        assert!(view.project_container(&snapshot, &"c".to_string()).is_err());
     }
 
     /// The defaults encode no language: nothing is public, a test, or skipped, and nothing

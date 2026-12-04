@@ -1,0 +1,923 @@
+//! `cargo xtask check-architecture`: deterministic static checks for the repository's hard
+//! boundaries (`AGENTS.md` §3, `REVIEW.md`). Each rule is a ratchet: a bug class found in review
+//! becomes a rule here so it cannot come back.
+//!
+//! - **A, language-agnostic core:** no language-specific syntax heuristics (`"import ."`,
+//!   `"src/lib.rs"`, `"macro_rules!"`, `"#[proc_macro"` string literals, `squeeze_blank_lines`) in
+//!   `sace-engine` / `sace-mcp` production code.
+//! - **B, async hygiene:** no `std::thread::sleep` in `sace-server/src/mcp_http.rs` unless it sits
+//!   inside a `spawn_blocking(...)` call and carries a `// sace-arch:allow-blocking` comment.
+//! - **C, no unchecked process-global state:** every `static` holding a `OnceLock` or an `Atomic*`
+//!   in `sace-adapter-*` / `sace-mcp` must be listed in [`GLOBAL_STATIC_ALLOWLIST`].
+//! - **D, proof honesty:** `models/check.sh` has no 1-sample, 1-step `sim ... 1 1` check, which
+//!   only evaluates the initial state.
+//!
+//! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
+//! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
+//! is an error, so the lists only shrink.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::{Result, collect_files};
+
+/// A documented exception: `(repo-relative path, matched key, why it is allowed)`.
+type Allow = (&'static str, &'static str, &'static str);
+
+/// Rule A string-literal needles: syntax of one specific language baked into the core.
+const LANGUAGE_HEURISTICS: [&str; 4] = ["import .", "src/lib.rs", "macro_rules!", "#[proc_macro"];
+
+/// Rule A identifiers: language-specific helpers that must live behind `LanguageAdapter`.
+const LANGUAGE_IDENTIFIERS: [&str; 1] = ["squeeze_blank_lines"];
+
+/// Rule A exceptions, keyed by needle. Pre-existing heuristics that predate the rule, each
+/// tracked debt to move behind `LanguageAdapter`; do not add new ones.
+const LANGUAGE_HEURISTIC_ALLOWLIST: &[Allow] = &[
+    (
+        "crates/sace-engine/src/commit.rs",
+        "import .",
+        "Go dot-import counts as a wildcard import when checking import-line bindings",
+    ),
+    (
+        "crates/sace-mcp/src/deps.rs",
+        "src/lib.rs",
+        "`deps sync` projects each Cargo crate root so Cargo can infer targets",
+    ),
+    (
+        "crates/sace-mcp/src/cargo_manifest.rs",
+        "src/lib.rs",
+        "Cargo manifest parser resolves default [lib] root path",
+    ),
+    (
+        "crates/sace-mcp/src/runner_impact.rs",
+        "#[proc_macro",
+        "Cargo test impact treats proc-macro bodies as opaque expansions",
+    ),
+    (
+        "crates/sace-mcp/src/rust_cross_crate.rs",
+        "src/lib.rs",
+        "Cargo cross-crate impact checks default library target presence",
+    ),
+    (
+        "crates/sace-mcp/src/rust_cross_crate.rs",
+        "#[proc_macro",
+        "Cargo cross-crate impact treats proc-macro bodies as opaque expansions",
+    ),
+];
+
+/// Rule C exceptions, keyed by static name: per-process counters and process-lifetime facts
+/// whose value is the same for every repository, session and scratch slot in the process.
+const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
+    (
+        "crates/sace-adapter-hcl/src/check.rs",
+        "SCRATCH_SEQ",
+        "monotonic counter for unique scratch directory names",
+    ),
+    (
+        "crates/sace-adapter-rs/src/lib.rs",
+        "WRAPPER_CAPABLE",
+        "whether this executable answers the RUSTC_WRAPPER protocol (a fact about the binary)",
+    ),
+    (
+        "crates/sace-adapter-rs/src/lifecycle.rs",
+        "STDIN_CLOSED",
+        "the sidecar process's own stdin reached EOF",
+    ),
+    (
+        "crates/sace-adapter-rs/src/lifecycle.rs",
+        "BUSY",
+        "the single-request sidecar process is handling a request (idle watchdog)",
+    ),
+    (
+        "crates/sace-adapter-sfc/src/validate.rs",
+        "NEXT",
+        "monotonic counter for unique scratch directory names",
+    ),
+    (
+        "crates/sace-adapter-stdio/src/lib.rs",
+        "START",
+        "process-start epoch for relative last-use timestamps (immutable once set)",
+    ),
+    (
+        "crates/sace-adapter-ts/src/validate.rs",
+        "NEXT_ID",
+        "monotonic counter for unique scratch directory names",
+    ),
+    (
+        "crates/sace-mcp/src/affected_tests.rs",
+        "TEMP_ID",
+        "monotonic counter for unique temporary file names",
+    ),
+    (
+        "crates/sace-mcp/src/runtime_trace.rs",
+        "NEXT_SESSION",
+        "monotonic trace session id",
+    ),
+    (
+        "crates/sace-mcp/src/test_runner.rs",
+        "NEXT_RUN",
+        "monotonic test run id",
+    ),
+    (
+        "crates/sace-mcp/src/test_runner.rs",
+        "SCRATCH_ROOT_OVERRIDE",
+        "immutable process-wide --scratch-root set once at server startup",
+    ),
+    (
+        "crates/sace-mcp/src/test_runner.rs",
+        "SHORT_ROOT",
+        "immutable once-probed Windows per-user short scratch root for this process",
+    ),
+];
+
+/// Comment that marks a reviewed blocking sleep inside a `spawn_blocking` closure (rule B).
+const ALLOW_BLOCKING_MARK: &str = "sace-arch:allow-blocking";
+
+/// One rule violation inside a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Finding {
+    /// 1-based line.
+    pub(crate) line: usize,
+    /// The matched needle or static name: the allowlist key.
+    pub(crate) key: String,
+    pub(crate) message: String,
+}
+
+impl Finding {
+    fn new(line: usize, key: &str, message: String) -> Self {
+        Self {
+            line,
+            key: key.to_string(),
+            message,
+        }
+    }
+}
+
+/// Run every rule over the repository at `root`; returns the number of files scanned.
+pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
+    let mut report = Report::default();
+    let core = rust_sources(root, &["crates/sace-engine/src", "crates/sace-mcp/src"])?;
+    for src in &core {
+        report.add(
+            'A',
+            src,
+            language_boundary(src),
+            LANGUAGE_HEURISTIC_ALLOWLIST,
+        );
+    }
+    let server = rust_sources(root, &["crates/sace-server/src"])?;
+    for src in server
+        .iter()
+        .filter(|s| s.path == "crates/sace-server/src/mcp_http.rs")
+    {
+        report.add('B', src, blocking_sleeps(src), &[]);
+    }
+    let mut global_dirs = vec!["crates/sace-mcp/src".to_string()];
+    global_dirs.extend(adapter_src_dirs(root)?);
+    let global_refs: Vec<&str> = global_dirs.iter().map(String::as_str).collect();
+    let globals = rust_sources(root, &global_refs)?;
+    for src in &globals {
+        report.add('C', src, global_statics(src), GLOBAL_STATIC_ALLOWLIST);
+    }
+    let script_path = root.join("models").join("check.sh");
+    let script = fs::read_to_string(&script_path)
+        .map_err(|e| format!("cannot read {}: {e}", script_path.display()))?;
+    for f in quint_tautologies(&script) {
+        report
+            .errors
+            .push(format!("models/check.sh:{}: [D] {}", f.line, f.message));
+    }
+    report.stale('A', LANGUAGE_HEURISTIC_ALLOWLIST);
+    report.stale('C', GLOBAL_STATIC_ALLOWLIST);
+    if report.errors.is_empty() {
+        Ok(core.len() + server.len() + globals.len() + 1)
+    } else {
+        Err(format!(
+            "architecture rules violated (see `cargo xtask check-architecture`, AGENTS.md §3):\n  {}",
+            report.errors.join("\n  ")
+        ))
+    }
+}
+
+/// Collected errors plus the allowlist entries that matched something.
+#[derive(Debug, Default)]
+struct Report {
+    errors: Vec<String>,
+    used: BTreeSet<(char, &'static str, &'static str)>,
+}
+
+impl Report {
+    fn add(&mut self, rule: char, src: &RustSource, findings: Vec<Finding>, allow: &[Allow]) {
+        for f in findings {
+            if let Some((path, key, _)) = allow
+                .iter()
+                .find(|(path, key, _)| *path == src.path && *key == f.key)
+            {
+                self.used.insert((rule, path, key));
+            } else {
+                self.errors
+                    .push(format!("{}:{}: [{rule}] {}", src.path, f.line, f.message));
+            }
+        }
+    }
+
+    fn stale(&mut self, rule: char, allow: &[Allow]) {
+        for (path, key, _) in allow {
+            if !self.used.contains(&(rule, *path, *key)) {
+                self.errors.push(format!(
+                    "{path}: [{rule}] stale allowlist entry `{key}` in xtask/src/arch.rs matches \
+                     nothing; delete it so the list only shrinks"
+                ));
+            }
+        }
+    }
+}
+
+/// `crates/sace-adapter-*/src` directories, sorted.
+fn adapter_src_dirs(root: &Path) -> Result<Vec<String>> {
+    let crates = root.join("crates");
+    let entries =
+        fs::read_dir(&crates).map_err(|e| format!("cannot read {}: {e}", crates.display()))?;
+    let mut dirs: Vec<String> = entries
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| name.starts_with("sace-adapter-"))
+        .filter(|name| crates.join(name).join("src").is_dir())
+        .map(|name| format!("crates/{name}/src"))
+        .collect();
+    dirs.sort();
+    Ok(dirs)
+}
+
+/// A Rust file with its lexical views and the lines that belong to test-only items.
+#[derive(Debug)]
+pub(crate) struct RustSource {
+    /// Repo-relative path with `/` separators.
+    pub(crate) path: String,
+    views: RustViews,
+    test_lines: BTreeSet<usize>,
+    /// Names of out-of-line `#[cfg(test)] mod name;` declarations.
+    test_mods: Vec<String>,
+}
+
+impl RustSource {
+    pub(crate) fn parse(path: &str, text: &str) -> Self {
+        let views = rust_views(text);
+        let (test_lines, test_mods) = test_scope(&views.code);
+        Self {
+            path: path.to_string(),
+            views,
+            test_lines,
+            test_mods,
+        }
+    }
+
+    fn is_test_line(&self, line: usize) -> bool {
+        self.test_lines.contains(&line)
+    }
+
+    /// Repo-relative path prefixes of the files of this file's out-of-line test modules.
+    fn test_module_prefixes(&self) -> Vec<String> {
+        let (dir, file) = self
+            .path
+            .rsplit_once('/')
+            .unwrap_or(("", self.path.as_str()));
+        let stem = file.strip_suffix(".rs").unwrap_or(file);
+        let base = if matches!(stem, "lib" | "main" | "mod") {
+            dir.to_string()
+        } else {
+            format!("{dir}/{stem}")
+        };
+        self.test_mods
+            .iter()
+            .flat_map(|name| [format!("{base}/{name}.rs"), format!("{base}/{name}/")])
+            .collect()
+    }
+}
+
+/// Every production `.rs` file under `dirs` (repo-relative), minus out-of-line test modules.
+fn rust_sources(root: &Path, dirs: &[&str]) -> Result<Vec<RustSource>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let abs = root.join(dir);
+        if abs.is_dir() {
+            collect_files(&abs, "rs", &mut files)?;
+        }
+    }
+    let mut sources = Vec::new();
+    for file in files {
+        let text = fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        let rel = file.strip_prefix(root).unwrap_or(&file);
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        sources.push(RustSource::parse(&rel, &text));
+    }
+    let test_prefixes: Vec<String> = sources
+        .iter()
+        .flat_map(RustSource::test_module_prefixes)
+        .collect();
+    sources.retain(|s| !test_prefixes.iter().any(|p| s.path.starts_with(p.as_str())));
+    Ok(sources)
+}
+
+/// Rule A over one file.
+pub(crate) fn language_boundary(src: &RustSource) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (idx, line) in src.views.strings.lines().enumerate() {
+        if src.is_test_line(idx + 1) {
+            continue;
+        }
+        for needle in LANGUAGE_HEURISTICS {
+            if line.contains(needle) {
+                out.push(Finding::new(
+                    idx + 1,
+                    needle,
+                    format!(
+                        "language-specific heuristic \"{needle}\" in the language-agnostic core; \
+                         move it behind `LanguageAdapter`"
+                    ),
+                ));
+            }
+        }
+    }
+    for (idx, line) in src.views.code.lines().enumerate() {
+        if src.is_test_line(idx + 1) {
+            continue;
+        }
+        for ident in LANGUAGE_IDENTIFIERS {
+            if !word_positions(line, ident).is_empty() {
+                out.push(Finding::new(
+                    idx + 1,
+                    ident,
+                    format!(
+                        "language-specific `{ident}` in the language-agnostic core; handle \
+                         whitespace structurally at the adapter / slot boundary"
+                    ),
+                ));
+            }
+        }
+    }
+    out.sort_by_key(|f| f.line);
+    out
+}
+
+/// Rule B over one file.
+pub(crate) fn blocking_sleeps(src: &RustSource) -> Vec<Finding> {
+    let code: Vec<char> = src.views.code.chars().collect();
+    let comments: Vec<&str> = src.views.comments.lines().collect();
+    let mut out = Vec::new();
+    for pos in char_word_positions(&code, "thread::sleep") {
+        let line = 1 + code[..pos].iter().filter(|&&c| c == '\n').count();
+        if src.is_test_line(line) {
+            continue;
+        }
+        let marked = [line, line.saturating_sub(1)]
+            .iter()
+            .filter(|&&l| l > 0)
+            .any(|&l| {
+                comments
+                    .get(l - 1)
+                    .is_some_and(|c| c.contains(ALLOW_BLOCKING_MARK))
+            });
+        if !(marked && inside_spawn_blocking(&code, pos)) {
+            out.push(Finding::new(
+                line,
+                "thread::sleep",
+                format!(
+                    "`std::thread::sleep` can block a Tokio worker; move it into a \
+                     `spawn_blocking` closure and mark it `// {ALLOW_BLOCKING_MARK}`"
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Whether `pos` lies inside the argument list of a `spawn_blocking(...)` call.
+fn inside_spawn_blocking(code: &[char], pos: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..pos).rev() {
+        match code[j] {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' if depth > 0 => depth -= 1,
+            '(' if ends_with_word(&code[..j], "spawn_blocking") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `code`, ignoring trailing whitespace, ends with the whole word `word`.
+fn ends_with_word(code: &[char], word: &str) -> bool {
+    let end = code
+        .iter()
+        .rposition(|c| !c.is_whitespace())
+        .map_or(0, |i| i + 1);
+    let word: Vec<char> = word.chars().collect();
+    end >= word.len()
+        && code[end - word.len()..end] == word[..]
+        && (end == word.len() || !is_ident(code[end - word.len() - 1]))
+}
+
+/// Rule C over one file.
+pub(crate) fn global_statics(src: &RustSource) -> Vec<Finding> {
+    let code: Vec<char> = src.views.code.chars().collect();
+    let mut out = Vec::new();
+    for pos in char_word_positions(&code, "static") {
+        if pos > 0 && code[pos - 1] == '\'' {
+            continue; // `'static` lifetime
+        }
+        let line = 1 + code[..pos].iter().filter(|&&c| c == '\n').count();
+        if src.is_test_line(line) {
+            continue;
+        }
+        let end = code[pos..]
+            .iter()
+            .position(|&c| c == '=' || c == ';')
+            .map_or(code.len(), |i| pos + i);
+        let decl: String = code[pos + "static".len()..end].iter().collect();
+        if !(decl.contains("OnceLock") || decl.contains("Atomic")) {
+            continue;
+        }
+        let decl = decl.trim_start();
+        let decl = decl.strip_prefix("mut ").unwrap_or(decl).trim_start();
+        let name: String = decl.chars().take_while(|&c| is_ident(c)).collect();
+        out.push(Finding::new(
+            line,
+            &name,
+            format!(
+                "process-global mutable static `{name}` (OnceLock / Atomic*) is shared by every \
+                 repository, session and scratch slot in the process; keep the state on an owning \
+                 struct, or add a reviewed entry to GLOBAL_STATIC_ALLOWLIST in xtask/src/arch.rs"
+            ),
+        ));
+    }
+    out
+}
+
+/// Rule D: `sim <file> <label> <module> <inv> <samples> <steps> <expected>` with at most one
+/// sample of at most one step only evaluates the initial state, so it proves nothing about the
+/// state machine.
+pub(crate) fn quint_tautologies(script: &str) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut joined = String::new();
+    let mut start = 0;
+    for (idx, line) in script.lines().enumerate() {
+        if joined.is_empty() {
+            start = idx + 1;
+        }
+        if let Some(head) = line.strip_suffix('\\') {
+            joined.push_str(head);
+            joined.push(' ');
+            continue;
+        }
+        joined.push_str(line);
+        let words = shell_words(&joined);
+        joined.clear();
+        if words.first().map(String::as_str) != Some("sim") || words.len() < 7 {
+            continue;
+        }
+        let at_most_one = |w: &str| w.parse::<u64>().is_ok_and(|n| n <= 1);
+        if at_most_one(&words[5]) && at_most_one(&words[6]) {
+            out.push(Finding::new(
+                start,
+                "sim",
+                format!(
+                    "`sim ... {} {}` (max-samples {}, max-steps {}) only evaluates the initial \
+                     state; check the property over the real state machine (tlc or a multi-step \
+                     sim) instead",
+                    words[5], words[6], words[5], words[6]
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// Split one shell line into words (single / double quotes, backslash escapes); a `#` that
+/// starts a word begins a comment.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' if cur.is_none() => break,
+            c if c.is_whitespace() => {
+                if let Some(w) = cur.take() {
+                    words.push(w);
+                }
+            }
+            '\'' => {
+                let w = cur.get_or_insert_with(String::new);
+                w.extend(chars.by_ref().take_while(|&q| q != '\''));
+            }
+            '"' => {
+                let w = cur.get_or_insert_with(String::new);
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => w.extend(chars.next()),
+                        q => w.push(q),
+                    }
+                }
+            }
+            '\\' => cur.get_or_insert_with(String::new).extend(chars.next()),
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(cur);
+    words
+}
+
+/// Three same-shaped views of a Rust file (newlines kept, so line numbers match): `code` with
+/// comments and literal contents blanked to spaces, and `strings` / `comments` holding only
+/// string-literal contents / comments (everything else becomes `\0`, so separate literals never
+/// join into one needle).
+#[derive(Debug, Default)]
+struct RustViews {
+    code: String,
+    strings: String,
+    comments: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Code,
+    Comment,
+    Literal,
+}
+
+fn rust_views(src: &str) -> RustViews {
+    let chars: Vec<char> = src.chars().collect();
+    let kinds = classify(&chars);
+    let mut views = RustViews::default();
+    for (&c, &kind) in chars.iter().zip(&kinds) {
+        if c == '\n' || c == '\r' {
+            views.code.push(c);
+            views.strings.push(c);
+            views.comments.push(c);
+            continue;
+        }
+        let pick = |want: Kind, blank: char| if kind == want { c } else { blank };
+        views.code.push(pick(Kind::Code, ' '));
+        views.strings.push(pick(Kind::Literal, '\0'));
+        views.comments.push(pick(Kind::Comment, '\0'));
+    }
+    views
+}
+
+/// Classify every char as code, comment, or string / char literal content (delimiters are code).
+fn classify(chars: &[char]) -> Vec<Kind> {
+    let mut kinds = vec![Kind::Code; chars.len()];
+    let at = |k: usize| chars.get(k).copied();
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], at(i + 1)) {
+            ('/', Some('/')) => {
+                let end = chars[i..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(chars.len(), |p| i + p);
+                kinds[i..end].fill(Kind::Comment);
+                i = end;
+            }
+            ('/', Some('*')) => {
+                let end = block_comment_end(chars, i);
+                kinds[i..end].fill(Kind::Comment);
+                i = end;
+            }
+            ('"', _) => {
+                let end = string_end(chars, i + 1);
+                kinds[i + 1..end].fill(Kind::Literal);
+                i = end + 1;
+            }
+            ('r', Some('"' | '#')) if raw_prefix_ok(chars, i) => {
+                let quote = i + 1 + chars[i + 1..].iter().take_while(|&&c| c == '#').count();
+                if at(quote) == Some('"') {
+                    let hashes = quote - i - 1;
+                    let end = raw_string_end(chars, quote + 1, hashes);
+                    kinds[quote + 1..end].fill(Kind::Literal);
+                    i = end + 1 + hashes;
+                } else {
+                    i += 1; // raw identifier `r#name`
+                }
+            }
+            ('\'', _) => match char_literal_end(chars, i) {
+                Some(end) => {
+                    kinds[i + 1..end].fill(Kind::Literal);
+                    i = end + 1;
+                }
+                None => i += 1, // lifetime
+            },
+            _ => i += 1,
+        }
+    }
+    kinds
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `r` at `i` starts a raw string (`r"`, `r#"`, `br"`) rather than ending an identifier.
+fn raw_prefix_ok(chars: &[char], i: usize) -> bool {
+    match i.checked_sub(1).map(|p| chars[p]) {
+        None => true,
+        Some('b' | 'c') => i < 2 || !is_ident(chars[i - 2]),
+        Some(p) => !is_ident(p),
+    }
+}
+
+/// Index just past the (nested) block comment starting at `start`.
+fn block_comment_end(chars: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1).copied()) {
+            ('/', Some('*')) => {
+                depth += 1;
+                i += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Index of the closing `"` of a string whose content starts at `start` (or the end of input).
+fn string_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '"' => return i,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Index of the `"` that, followed by `hashes` `#`s, closes a raw string.
+fn raw_string_end(chars: &[char], start: usize, hashes: usize) -> usize {
+    (start..chars.len())
+        .find(|&i| chars[i] == '"' && (1..=hashes).all(|h| chars.get(i + h).copied() == Some('#')))
+        .unwrap_or(chars.len())
+}
+
+/// Index of the closing `'` of a char literal at `start`, or `None` for a lifetime.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    match chars.get(start + 1).copied() {
+        Some('\\') => (start + 3..chars.len().min(start + 12)).find(|&i| chars[i] == '\''),
+        Some(c) if c != '\'' && chars.get(start + 2).copied() == Some('\'') => Some(start + 2),
+        _ => None,
+    }
+}
+
+/// 1-based lines covered by `#[cfg(test)]`-gated items, and the names of out-of-line
+/// `#[cfg(test)] mod name;` modules. An inner `#![cfg(test)]` marks the whole file.
+fn test_scope(code: &str) -> (BTreeSet<usize>, Vec<String>) {
+    let chars: Vec<char> = code.chars().collect();
+    let line_of = |pos: usize| 1 + chars[..pos].iter().filter(|&&c| c == '\n').count();
+    let last_line = line_of(chars.len());
+    let mut lines = BTreeSet::new();
+    let mut mods = Vec::new();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        let inner = chars[i + 1] == '!';
+        let open = if inner { i + 2 } else { i + 1 };
+        if chars.get(open).copied() != Some('[') {
+            i += 1;
+            continue;
+        }
+        let attr_end = matching_close(&chars, open);
+        let attr: String = chars[open..attr_end]
+            .iter()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if !is_test_cfg(&attr) {
+            i = attr_end;
+            continue;
+        }
+        if inner {
+            lines.extend(1..=last_line);
+            return (lines, mods);
+        }
+        let item_end = item_end(&chars, attr_end);
+        let item: String = chars[attr_end..item_end].iter().collect();
+        if let Some(name) = out_of_line_mod(&item) {
+            mods.push(name);
+        }
+        lines.extend(line_of(i)..=line_of(item_end.saturating_sub(1).max(i)));
+        i = item_end;
+    }
+    (lines, mods)
+}
+
+/// `[cfg(test)]` or `[cfg(all(test, ...))]`, whitespace removed.
+fn is_test_cfg(attr: &str) -> bool {
+    attr == "[cfg(test)]" || attr.starts_with("[cfg(all(test,") || attr == "[cfg(all(test))]"
+}
+
+/// Index just past the bracket that closes the one at `open` (or the end of input).
+fn matching_close(chars: &[char], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, &c) in chars.iter().enumerate().skip(open) {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.len()
+}
+
+/// Index just past the item that starts at `from` (after its attribute): skips further
+/// attributes, then ends at a top-level `;` or the `}` matching the item's first `{`.
+fn item_end(chars: &[char], from: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < chars.len() {
+        match chars[i] {
+            '#' if depth == 0 && chars.get(i + 1).copied() == Some('[') => {
+                i = matching_close(chars, i + 1);
+                continue;
+            }
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '{' => return matching_close(chars, i),
+            ';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// `name` of an item text `mod name;` / `pub(crate) mod name;`.
+fn out_of_line_mod(item: &str) -> Option<String> {
+    let item = item.trim();
+    let body = item.strip_suffix(';')?;
+    let mut words = body.split_whitespace();
+    let mut word = words.next()?;
+    if word.starts_with("pub") {
+        word = words.next()?;
+    }
+    if word != "mod" {
+        return None;
+    }
+    let name = words.next()?;
+    (words.next().is_none() && name.chars().all(is_ident)).then(|| name.to_string())
+}
+
+/// Byte offsets of whole-word occurrences of `word` in `line`.
+fn word_positions(line: &str, word: &str) -> Vec<usize> {
+    let chars: Vec<char> = line.chars().collect();
+    char_word_positions(&chars, word)
+}
+
+/// Char indices of occurrences of `word` in `chars` not glued to identifier chars.
+fn char_word_positions(chars: &[char], word: &str) -> Vec<usize> {
+    let word: Vec<char> = word.chars().collect();
+    if word.is_empty() || chars.len() < word.len() {
+        return Vec::new();
+    }
+    (0..=chars.len() - word.len())
+        .filter(|&i| chars[i..i + word.len()] == word[..])
+        .filter(|&i| i == 0 || !is_ident(chars[i - 1]))
+        .filter(|&i| chars.get(i + word.len()).is_none_or(|&c| !is_ident(c)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RustSource, blocking_sleeps, global_statics, language_boundary, quint_tautologies,
+        shell_words,
+    };
+
+    fn lines<F: Fn(&RustSource) -> Vec<super::Finding>>(scan: F, src: &str) -> Vec<usize> {
+        scan(&RustSource::parse("crates/x/src/a.rs", src))
+            .iter()
+            .map(|f| f.line)
+            .collect()
+    }
+
+    #[test]
+    fn rule_a_flags_language_heuristics_in_production_strings() {
+        let planted = "fn wild(t: &str) -> bool {\n    t.starts_with(\"import . \")\n}\n\
+                       fn roots() -> [&'static str; 1] { [\"src/lib.rs\"] }\n\
+                       fn m(b: &str) -> bool { b.contains(\"#[proc_macro\") || b.contains(r#\"macro_rules!\"#) }\n\
+                       use crate::merge3::squeeze_blank_lines;\n";
+        assert_eq!(lines(language_boundary, planted), vec![2, 4, 5, 5, 6]);
+        let escaped_quote = r#"fn q(c: char) -> bool { matches!(c, '\''|'"') }
+fn leak() -> &'static str { "import ." }"#;
+        assert_eq!(lines(language_boundary, escaped_quote), vec![2]);
+    }
+
+    #[test]
+    fn rule_a_passes_clean_code_comments_and_test_modules() {
+        let clean = "//! Rust's `src/lib.rs` and Go's `import .` are adapter concerns.\n\
+                     /// `macro_rules!` bodies are opaque.\n\
+                     macro_rules! tools { () => {} }\n\
+                     fn path() -> &'static str { \"src/main.go\" }\n\
+                     fn split(a: &str, b: &str) -> String { format!(\"{a}import\", ) + \". x\" + b }\n\
+                     #[cfg(test)]\nmod tests {\n    const F: &str = \"src/lib.rs\";\n    \
+                     fn s() { squeeze_blank_lines(\"#[proc_macro\"); }\n}\n\
+                     #[cfg(all(test, unix))]\nfn unix_only() { let _ = \"import . x\"; }\n";
+        assert_eq!(lines(language_boundary, clean), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn out_of_line_test_modules_are_exempt() {
+        let src = RustSource::parse("crates/x/src/resolve.rs", "#[cfg(test)]\nmod tests;\n");
+        assert_eq!(
+            src.test_module_prefixes(),
+            vec![
+                "crates/x/src/resolve/tests.rs",
+                "crates/x/src/resolve/tests/"
+            ]
+        );
+        let lib = RustSource::parse("crates/x/src/lib.rs", "#[cfg(test)]\npub(crate) mod t;\n");
+        assert_eq!(
+            lib.test_module_prefixes(),
+            vec!["crates/x/src/t.rs", "crates/x/src/t/"]
+        );
+    }
+
+    #[test]
+    fn rule_b_flags_sleep_on_async_paths_and_allows_marked_spawn_blocking() {
+        let planted = "async fn h() {\n    std::thread::sleep(D);\n}\n\
+                       impl Drop for G {\n    fn drop(&mut self) {\n        thread::sleep(D); // sace-arch:allow-blocking\n    }\n}\n\
+                       async fn unmarked() {\n    tokio::task::spawn_blocking(move || {\n        std::thread::sleep(D);\n    }).await;\n}\n";
+        assert_eq!(lines(blocking_sleeps, planted), vec![2, 6, 11]);
+        let clean = "async fn h() {\n    tokio::task::spawn_blocking(move || {\n        \
+                     // sace-arch:allow-blocking: SQLite busy retry off the async worker\n        \
+                     std::thread::sleep(D);\n    })\n    .await;\n}\n\
+                     // \"std::thread::sleep\" in prose is fine\n\
+                     #[cfg(test)]\nmod tests {\n    fn slow() { std::thread::sleep(D); }\n}\n";
+        assert_eq!(lines(blocking_sleeps, clean), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rule_c_flags_global_once_lock_and_atomic_statics() {
+        let planted = "static LAST_MIRROR_MTIME: AtomicU64 = AtomicU64::new(0);\n\
+                       pub(crate) static SCRATCH_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> =\n    \
+                       std::sync::OnceLock::new();\n\
+                       fn f() {\n    static mut HITS: AtomicUsize = AtomicUsize::new(0);\n}\n";
+        let src = RustSource::parse("crates/x/src/a.rs", planted);
+        let found: Vec<(usize, String)> = global_statics(&src)
+            .into_iter()
+            .map(|f| (f.line, f.key))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, "LAST_MIRROR_MTIME".to_string()),
+                (2, "SCRATCH_ROOT_OVERRIDE".to_string()),
+                (5, "HITS".to_string()),
+            ]
+        );
+        let clean = "static NAMES: [&str; 2] = [\"a\", \"b\"];\nconst N: AtomicU64 = AtomicU64::new(0);\n\
+                     fn f(x: &'static str) -> &'static str { x }\n\
+                     // static CACHE: OnceLock<u8>\n\
+                     #[cfg(test)]\nmod tests {\n    static NEXT: AtomicU64 = AtomicU64::new(0);\n}\n";
+        assert_eq!(lines(global_statics, clean), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rule_d_flags_one_step_sims_only() {
+        let planted = "check_x() {\n  sim $f \"real: rules\" real3 \"rules\" 1 1 ok\n  \
+                       sim \"$f\" 'bug: x' bug \"rules\" \\\n    1 1 violation\n}\n";
+        let found: Vec<usize> = quint_tautologies(planted).iter().map(|f| f.line).collect();
+        assert_eq!(found, vec![2, 3]);
+        let clean = "sim() {\n  local f=\"$1\"\n}\n# sim $f \"x\" m \"inv\" 1 1 ok\n\
+                     sim $f \"sim6 stress\" sim6 \"a and b\" 10000 18 ok\n\
+                     tlc $f \"real\" real3 \"rules\" ok\n";
+        assert!(quint_tautologies(clean).is_empty());
+    }
+
+    #[test]
+    fn shell_words_handles_quotes_and_escapes() {
+        assert_eq!(
+            shell_words("sim $f \"a b\" 'c d' e\\ f # tail"),
+            vec!["sim", "$f", "a b", "c d", "e f"]
+        );
+    }
+}

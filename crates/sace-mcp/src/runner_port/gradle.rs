@@ -1,5 +1,6 @@
 //! Gradle: one `<project>:test --tests <class>...` group per project owning impacted JVM tests.
 use super::{Narrowed, RunnerBackend, ToolCall, has_ext, is_ident, safe_arg, test_class_of};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::{ImpactTestPlan, ImpactedTest};
 use crate::test_runner::TestRunSpec;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,10 @@ impl RunnerBackend for Gradle {
 
     fn owner(&self) -> &'static str {
         "gradle"
+    }
+
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::gradle(root)
     }
 
     fn global_input(&self, _path: &str, file: &str) -> bool {

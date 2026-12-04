@@ -1,5 +1,6 @@
 //! Vitest: impacted test files appended relative to the tool's working directory.
 use super::{Narrowed, RunnerBackend, ToolCall, file_changes_discovery, relative_to, safe_arg};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::ImpactTestPlan;
 use crate::test_runner::TestRunSpec;
 use std::collections::BTreeSet;
@@ -18,6 +19,10 @@ impl RunnerBackend for Vitest {
 
     fn owner(&self) -> &'static str {
         "node"
+    }
+
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::vitest(root)
     }
 
     fn global_input(&self, _path: &str, file: &str) -> bool {

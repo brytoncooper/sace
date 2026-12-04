@@ -1,6 +1,7 @@
 //! Nx: `affected` / `run-many` narrowed to impacted projects, one project's `test` target to its
 //! impacted test files.
 use super::{Narrowed, RunnerBackend, ToolCall, flag_value, safe_arg};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::ImpactTestPlan;
 use crate::test_runner::TestRunSpec;
 use serde_json::Value;
@@ -22,6 +23,10 @@ impl RunnerBackend for Nx {
     /// Nx projects can hold tests of any runner convention.
     fn owner(&self) -> &'static str {
         ""
+    }
+
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::nx(root)
     }
 
     fn global_input(&self, _path: &str, file: &str) -> bool {

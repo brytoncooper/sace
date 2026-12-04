@@ -1,5 +1,6 @@
 //! Runners narrowed by appending impacted test files: bun, Jest, Deno and Playwright.
 use super::{Narrowed, RunnerBackend, ToolCall, file_changes_discovery, flag_value, test_files};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::{ImpactTestPlan, ImpactedTest, is_js_test_path, regex_escape};
 use crate::test_runner::TestRunSpec;
 use serde_json::Value;
@@ -70,6 +71,9 @@ file_runner!(Bun, "bun", programs: &["bun"], action: &["test"],
     },
     fn changes_discovery(&self, entry: &str, _path: &Path) -> bool {
         entry == "bunfig.toml"
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::bun(root)
     }
 );
 
@@ -110,6 +114,9 @@ file_runner!(Jest, "jest", programs: &["jest"], action: &[],
                 .is_some_and(|jest| JEST_DISCOVERY.iter().any(|key| jest.get(key).is_some()));
         }
         entry.starts_with("jest.config.") && file_changes_discovery(path, JEST_DISCOVERY)
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::jest(root)
     }
 );
 
@@ -131,6 +138,9 @@ file_runner!(Deno, "deno", programs: &["deno"], action: &["test"],
     },
     fn changes_discovery(&self, entry: &str, _path: &Path) -> bool {
         matches!(entry, "deno.json" | "deno.jsonc")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::deno(root)
     }
 );
 
@@ -146,6 +156,9 @@ file_runner!(Playwright, "playwright", programs: &["playwright"], action: &["tes
     },
     fn changes_discovery(&self, entry: &str, _path: &Path) -> bool {
         entry.starts_with("playwright.config.")
+    },
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::playwright(root)
     }
 );
 

@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Runs the fast, exhaustive SACE formal verification suite.
 #
-# Usage: ./check.sh             all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
+# Usage: ./check.sh [--changed] [--no-cache] [model...]
+#        ./check.sh             locally: only the models whose .qnt changed vs origin/main
+#                               (same as --changed); with CI set or no origin/main: all
+#        ./check.sh --changed   models whose .qnt differs from the merge base with origin/main
+#                               (committed, staged, unstaged or untracked), plus any named models
+#        ./check.sh --no-cache  re-run every check (the result cache is also off when CI is set)
+#        ./check.sh all         all models (gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, merge, commit, warnings)
 #        ./check.sh commit      Model 1: language-agnostic commit protocol
 #        ./check.sh merge       Model 2: N-way causal DAG branch merge
 #        ./check.sh gc          Model 3: snapshot pinning, named refs, guarded delete_ref & offline GC
@@ -45,59 +51,297 @@
 #   bug        planted bug check (must be [violation])
 #   obs        reachability witness via --observation (stops on first match)
 #   sim        high-N randomized stress test via `quint run` (must be [ok])
+#
+# Speed (#297):
+#   QUINT_JOBS         worker pool size for tlc/sim/obs checks (default: min(nproc/2, 8), capped at
+#                      one worker per ~1 GiB of available RAM; QUINT_JOBS=1 runs serially).
+#                      Results print in script order whatever order the workers finish in.
+#   QUINT_TLC_HEAP     per-worker TLC heap when QUINT_JOBS > 1 (default 1g). Quint starts TLC with
+#                      `-Xmx8G -workers auto` (and Apalache with `-Xmx4096m`), which override
+#                      JAVA_TOOL_OPTIONS, so the cap and an even share of the CPUs go through
+#                      `quint verify --tlc-config`.
+#   QUINT_PORT_BASE    `quint verify` transpiles through an Apalache server that it starts on
+#                      localhost:8822 unless one already listens there, so parallel workers would
+#                      collide. Worker slot k uses its own port, QUINT_PORT_BASE + k (default: a
+#                      per-run block above 20000, skipping ports that already listen).
+#   logs/.cache/       a pass is cached under a hash of the model sources (and the .qnt files they
+#                      import), the quint/java/TLC versions, the exact quint arguments and the
+#                      expected result; a cached pass prints with "(cached)". Failures are never
+#                      cached. Off with --no-cache or CI=true.
+#   An Apalache-backend check (`quint verify` without `--backend tlc`) still runs alone: it waits
+#   for the pool to drain and holds it until it finishes.
 set -u
 cd "$(dirname "$0")"
 mkdir -p logs
+self="$PWD/$(basename "$0")"
 failed=0
-which="${1:-all}"
 start_all=$(date +%s)
+
+is_ci() { [ -n "${CI:-}" ] && [ "${CI}" != "false" ] && [ "${CI}" != "0" ]; }
+
+# Every `<model>) check_<fn> ;;` dispatch line of this script as "<model> <fn>".
+dispatch_table() {
+  sed -nE 's/^[[:space:]]+([a-z0-9_]+)\)[[:space:]]+(check_[a-z0-9_]+)[[:space:]]*;;.*/\1 \2/p' "$self"
+}
+
+# The model whose check function declares `local f=<file.qnt>`.
+model_for_qnt() {
+  local qnt="$1" model fn
+  while read -r model fn; do
+    if declare -f "$fn" | grep -qE "local f=${qnt//./\\.}([; ]|\$)"; then
+      echo "$model"
+      return 0
+    fi
+  done < <(dispatch_table)
+  return 1
+}
+
+# Append the models whose .qnt changed vs origin/main (called once the check functions exist).
+select_changed_models() {
+  local base qnt model total
+  local -a changed_models=()
+  if ! git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    echo "--changed needs origin/main (run: git fetch origin main)"
+    exit 2
+  fi
+  base=$(git merge-base origin/main HEAD 2>/dev/null || echo origin/main)
+  while read -r qnt; do
+    [ -f "$qnt" ] || continue
+    if model=$(model_for_qnt "$qnt"); then
+      case " ${models[*]:-} ${changed_models[*]:-} " in *" $model "*) ;; *) changed_models+=("$model") ;; esac
+    else
+      echo "warning: $qnt is not wired into check.sh (no check function declares local f=$qnt)"
+    fi
+  done < <({ git diff --name-only --relative "$base" -- '*.qnt'
+             git ls-files --others --exclude-standard -- '*.qnt'; } | grep -v '^parked/' | sort -u)
+  total=$(sed -nE 's/^[[:space:]]+all\)[[:space:]]+(.*);;.*/\1/p' "$self" | grep -o 'check_[a-z0-9_]*' | wc -l | tr -d ' ')
+  if [ "${#changed_models[@]}" -eq 0 ]; then
+    if [ "${#models[@]}" -eq 0 ]; then
+      echo "No changed Quint models vs origin/main (pass 'all' to run everything)"
+      exit 0
+    fi
+  else
+    echo "Running changed Quint models vs origin/main: ${changed_models[*]} (pass 'all' for full ${total}-model suite)"
+    models+=("${changed_models[@]}")
+  fi
+}
+
+# ---- worker pool -------------------------------------------------------------------------------
+default_jobs() {
+  local cpus mem_mb jobs
+  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
+  jobs=$((cpus / 2))
+  [ "$jobs" -gt 8 ] && jobs=8
+  mem_mb=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+  if [ -z "$mem_mb" ]; then
+    mem_mb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
+  fi
+  if [ "$mem_mb" -gt 0 ] && [ $((mem_mb / 1024)) -lt "$jobs" ]; then jobs=$((mem_mb / 1024)); fi
+  [ "$jobs" -lt 1 ] && jobs=1
+  echo "$jobs"
+}
+# Size the worker pool, per-run scratch dir, TLC config, Apalache ports and result cache.
+setup_pool() {
+  QUINT_JOBS="${QUINT_JOBS:-$(default_jobs)}"
+  case "$QUINT_JOBS" in '' | *[!0-9]* | 0) echo "QUINT_JOBS must be a positive integer"; exit 2 ;; esac
+  run_dir=$(mktemp -d "${TMPDIR:-/tmp}/quint-check.XXXXXX")
+  trap 'rm -rf "$run_dir"' EXIT
+  tlc_config=""
+  if [ "$QUINT_JOBS" -gt 1 ]; then
+    cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 2)
+    tlc_workers=$((cpus / QUINT_JOBS))
+    [ "$tlc_workers" -lt 1 ] && tlc_workers=1
+    tlc_config="$run_dir/tlc-config.json"
+    printf '{"maxHeap": "-Xmx%s", "workers": "%s"}\n' "${QUINT_TLC_HEAP:-1g}" "$tlc_workers" >"$tlc_config"
+  fi
+  port_base="${QUINT_PORT_BASE:-$((20000 + ($$ % 3000) * 10))}"
+  if [ -x node_modules/.bin/quint ]; then
+    QUINT_BIN=(node_modules/.bin/quint)
+  elif command -v quint >/dev/null 2>&1; then
+    QUINT_BIN=(quint)
+  else
+    QUINT_BIN=(npx quint)
+  fi
+  cache_dir=logs/.cache
+  tool_fp=""
+  if [ "$use_cache" -eq 1 ]; then
+    mkdir -p "$cache_dir"
+    tool_fp="quint $("${QUINT_BIN[@]}" --version 2>&1 | tail -1); $(java -version 2>&1 | head -1); $(ls "$HOME/.quint" 2>/dev/null | tr '\n' ' ')"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then hash_cmd=(sha256sum); else hash_cmd=(shasum -a 256); fi
+  job_seq=0
+}
+
+# The model file and every .qnt it imports (transitively), one path per line.
+model_sources() {
+  local queue="$1" seen=" " cur dep
+  while [ -n "$queue" ]; do
+    cur=${queue%% *}
+    queue=${queue#"$cur"}
+    queue=${queue# }
+    case "$seen" in *" $cur "*) continue ;; esac
+    seen="$seen$cur "
+    [ -f "$cur" ] || continue
+    echo "$cur"
+    for dep in $(grep -oE 'from "\./[A-Za-z0-9_/]+(\.qnt)?"' "$cur" | sed -E 's/^from "\.\/(.*)"$/\1/'); do
+      case "$dep" in *.qnt) ;; *) dep="$dep.qnt" ;; esac
+      queue="$queue $dep"
+    done
+  done
+}
+
+# check_key <file> <expected> <quint args...>: cache key of one check.
+check_key() {
+  local file="$1" src
+  shift
+  { printf '%s\n' "$tool_fp" "$@"
+    model_sources "$file" | while read -r src; do printf '== %s\n' "$src"; cat "$src"; done
+  } | "${hash_cmd[@]}" | cut -c1-64
+}
+
+# Claim a free worker slot (1..QUINT_JOBS) and print it; polls because `wait -n` needs
+# bash >= 4.3. A slot is held while $run_dir/slot.<k> exists.
+claim_slot() {
+  local k
+  while :; do
+    for k in $(seq 1 "$QUINT_JOBS"); do
+      if mkdir "$run_dir/slot.$k" 2>/dev/null; then
+        echo "$k"
+        return 0
+      fi
+    done
+    sleep 0.2
+  done
+}
+
+# Whether something already listens on localhost:<port>.
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Apalache server port for worker slot <k> (empty when serial: quint's default 8822).
+slot_port() {
+  local port=$((port_base + $1))
+  [ "$QUINT_JOBS" -gt 1 ] || return 0
+  while port_in_use "$port"; do port=$((port + QUINT_JOBS)); done
+  echo "$port"
+}
+
+# run_job <slot> <id> <kind> <label> <expected> <detail> <log> <key> <quint args...>: one quint
+# run; writes the formatted result line to $run_dir/<id>.out, marks <id>.done, frees the slot.
+run_job() {
+  local slot="$1" id="$2" kind="$3" label="$4" expected="$5" detail="$6" log="$7" key="$8"
+  shift 8
+  local t0 t1 got states mark line port
+  local -a extra=()
+  if [ "$1" = verify ]; then
+    port=$(slot_port "$slot")
+    if [ -n "$port" ]; then extra+=(--server-endpoint "localhost:$port"); fi
+    if [ -n "$tlc_config" ] && [[ " $* " == *" --backend tlc "* ]]; then
+      extra+=(--tlc-config "$tlc_config")
+    fi
+  fi
+  t0=$(date +%s)
+  "${QUINT_BIN[@]}" "$@" ${extra[@]+"${extra[@]}"} >"$log" 2>&1
+  t1=$(date +%s)
+  if [ "$kind" = obs ]; then
+    got="unreachable"
+    grep -q '^\[violation\]' "$log" && got="reached"
+  else
+    got="error"
+    grep -q '^\[ok\]' "$log" && got="ok"
+    grep -qE '^\[violation\]|Error: The invariant of .* is equal to FALSE' "$log" && got="violation"
+  fi
+  mark="PASS"
+  if [ "$got" != "$expected" ]; then mark="FAIL"; fi
+  case "$kind" in
+    tlc)
+      states=$(grep -o '[0-9]* distinct states found' "$log" | tail -1 | grep -o '^[0-9]*')
+      line=$(printf '%-4s  %-52s %-9s %9s states  %3ds' "$mark" "$label" "$got" "${states:-?}" "$((t1 - t0))") ;;
+    sim)
+      line=$(printf '%-4s  %-52s %-9s %9s traces  %3ds' "$mark" "$label" "$got" "$detail" "$((t1 - t0))") ;;
+    *)
+      line=$(printf '%-4s  %-52s %-9s %16s  %3ds' "$mark" "$label" "$got" "" "$((t1 - t0))") ;;
+  esac
+  printf '%s\n' "$line" >"$run_dir/$id.out"
+  if [ "$mark" = PASS ] && [ -n "$key" ]; then
+    printf '%s\n' "$line" >"$cache_dir/$key.tmp.$$.$id" && mv "$cache_dir/$key.tmp.$$.$id" "$cache_dir/$key"
+  fi
+  : >"$run_dir/$id.done"
+  rmdir "$run_dir/slot.$slot"
+}
+
+# queue_check <kind> <file> <label> <expected> <detail> <log> <quint args...>: replay a cached
+# pass, or run the check on the worker pool. Prints an ordering placeholder that `render` swaps
+# for the result line.
+queue_check() {
+  local kind="$1" file="$2" label="$3" expected="$4" detail="$5" log="$6"
+  shift 6
+  local id slot key=""
+  job_seq=$((job_seq + 1))
+  id=$(printf '%06d' "$job_seq")
+  printf '@@quint-job %s@@\n' "$id"
+  if [ "$use_cache" -eq 1 ]; then
+    key=$(check_key "$file" "$expected" "$@")
+    if [ -f "$cache_dir/$key" ]; then
+      printf '%s (cached)\n' "$(cat "$cache_dir/$key")" >"$run_dir/$id.out"
+      : >"$run_dir/$id.done"
+      return 0
+    fi
+  fi
+  # Two checks with the same log name would clobber each other's log when run in parallel.
+  if grep -qxF "$log" "$run_dir/logs" 2>/dev/null; then log="${log%.log}-$id.log"; fi
+  echo "$log" >>"$run_dir/logs"
+  if [ "$1" = verify ] && [[ " $* " != *" --backend tlc "* ]]; then
+    wait # An Apalache-backend check runs alone.
+    slot=$(claim_slot)
+    run_job "$slot" "$id" "$kind" "$label" "$expected" "$detail" "$log" "$key" "$@" </dev/null >/dev/null 2>&1
+    return 0
+  fi
+  slot=$(claim_slot)
+  run_job "$slot" "$id" "$kind" "$label" "$expected" "$detail" "$log" "$key" "$@" </dev/null >/dev/null 2>&1 &
+}
+
+# Copy the producer's output, replacing each job placeholder with its result once it is done.
+render() {
+  local line id
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" == '@@quint-job '*'@@' ]]; then
+      id=${line#@@quint-job }
+      id=${id%@@}
+      while [ ! -f "$run_dir/$id.done" ]; do sleep 0.2; done
+      cat "$run_dir/$id.out"
+    else
+      printf '%s\n' "$line"
+    fi
+  done
+}
 
 # tlc <file> <label> <module> <invariants...> <expected: ok|violation> [temporal]
 tlc() {
   local file="$1" label="$2" module="$3" props="$4" expected="$5" kind="${6:-invariants}"
   local log="logs/${file%.qnt}-${module}-${props// /+}.log"
-  local t0=$(date +%s)
   # shellcheck disable=SC2086
-  npx quint verify "$file" --main "$module" "--$kind" $props --backend tlc >"$log" 2>&1
-  local t1=$(date +%s)
-  local got="error"
-  grep -q '^\[ok\]' "$log" && got="ok"
-  grep -q '^\[violation\]' "$log" && got="violation"
-  local states
-  states=$(grep -o '[0-9]* distinct states found' "$log" | tail -1 | grep -o '^[0-9]*')
-  local mark="PASS"
-  if [ "$got" != "$expected" ]; then mark="FAIL"; failed=1; fi
-  printf '%-4s  %-52s %-9s %9s states  %3ds\n' "$mark" "$label" "$got" "${states:-?}" "$((t1 - t0))"
+  queue_check tlc "$file" "$label" "$expected" "" "$log" \
+    verify "$file" --main "$module" "--$kind" $props --backend tlc
 }
 
-# sim <file> <label> <module> <invariant> <samples> <steps> <expected: ok|violation>
+# sim <file> <label> <module> <invariant> <samples> <steps> <expected: ok|violation> [init] [step]
 sim() {
   local file="$1" label="$2" module="$3" inv="$4" samples="$5" steps="$6" expected="$7"
+  local init="${8:-init}" step="${9:-step}"
   local log="logs/sim-${file%.qnt}-${module}.log"
-  local t0=$(date +%s)
-  npx quint run "$file" --main "$module" --invariant "$inv" --max-samples "$samples" --max-steps "$steps" >"$log" 2>&1
-  local t1=$(date +%s)
-  local got="error"
-  grep -q '^\[ok\]' "$log" && got="ok"
-  grep -q '^\[violation\]' "$log" && got="violation"
-  local mark="PASS"
-  if [ "$got" != "$expected" ]; then mark="FAIL"; failed=1; fi
-  printf '%-4s  %-52s %-9s %9s traces  %3ds\n' "$mark" "$label" "$got" "$samples" "$((t1 - t0))"
+  queue_check sim "$file" "$label" "$expected" "$samples" "$log" \
+    run "$file" --main "$module" --init "$init" --step "$step" --invariant "$inv" \
+    --max-samples "$samples" --max-steps "$steps"
 }
 
-# obs <file> <label> <module> <observation>
+# obs <file> <label> <module> <observation> [init] [step]
 obs() {
-  local file="$1" label="$2" module="$3" prop="$4"
+  local file="$1" label="$2" module="$3" prop="$4" init="${5:-init}" step="${6:-step}"
   local log="logs/obs-${file%.qnt}-${module}-${prop}.log"
-  local t0=$(date +%s)
   # Reachability: check invariant `not(<prop>)` via fast simulation (or TLC) — violation means reachable!
-  npx quint run "$file" --main "$module" --invariant "not($prop)" --max-samples 5000 --max-steps 15 >"$log" 2>&1
-  local t1=$(date +%s)
-  local got="unreachable"
-  grep -q '^\[violation\]' "$log" && got="reached"
-  local mark="PASS"
-  if [ "$got" != "reached" ]; then mark="FAIL"; failed=1; fi
-  printf '%-4s  %-52s %-9s %16s  %3ds\n' "$mark" "$label" "$got" "" "$((t1 - t0))"
+  queue_check obs "$file" "$label" reached "" "$log" \
+    run "$file" --main "$module" --init "$init" --step "$step" --invariant "not($prop)" \
+    --max-samples 5000 --max-steps 15
 }
 
 check_gc() {
@@ -122,26 +366,34 @@ check_merge() {
   tlc $f "bug: skip semantic check    -> unsound branch"       bugSkipSemantic   "allBranchesSound"         violation
   tlc $f "bug: last writer wins       -> silent overwrite"     bugLastWriterWins "noSilentOverwrite"        violation
   tlc $f "bug: ignore dominance       -> false conflict"       bugIgnoreDom      "dominanceNoFalseConflict" violation
-  sim $f "real: imported provenance and inherited dangling refs" real3 "importedMergeRules" 1 1 ok
-  sim $f "bug: ancestor considered despite restored provenance" bugIgnoreDom "importedMergeRules" 1 1 violation
-  sim $f "bug: newly dangling reference accepted" bugSkipSemantic "importedMergeRules" 1 1 violation
+  tlc $f "real: imported provenance and inherited dangling refs" real3 "importedMergeRules" ok
+  tlc $f "bug: ancestor considered despite restored provenance" bugIgnoreDom "importedMergeRules" violation
+  tlc $f "bug: newly dangling reference accepted" bugSkipSemantic "importedMergeRules" violation
   # Issue #26 DAG hardening: seq-bounded LCA, AllBasesAgree, target-first parents, first-parent FF, re-merge.
-  sim $f "real: criss-cross / second-parent / revert-then-remerge" real3 "dagHardeningRules" 1 1 ok
+  tlc $f "real: criss-cross / second-parent / revert-then-remerge" real3 "dagHardeningRules" ok
   tlc $f "bug: seq pruning off by one -> wrong ancestry"   bugPruneOffByOne     "boundedAncestryExact" violation
-  sim $f "bug: lowest-id base tie-break -> silent criss-cross" bugLowestBase "dagHardeningRules" 1 1 violation
-  sim $f "bug: lowest-id parents[0]  -> target not first"  bugLowestFirstParent "dagHardeningRules" 1 1 violation
-  sim $f "bug: any-ancestor fast-forward -> FP rewritten"  bugAncestorFf        "dagHardeningRules" 1 1 violation
-  sim $f "bug: undone merge kept silently on re-merge"     bugKeepUndone        "dagHardeningRules" 1 1 violation
-  sim $f "bug: lb first parent -> multi-commit revert missed" bugLbFirstParent   "dagHardeningRules" 1 1 violation
+  tlc $f "bug: lowest-id base tie-break -> silent criss-cross" bugLowestBase "dagHardeningRules" violation
+  tlc $f "bug: lowest-id parents[0]  -> target not first"  bugLowestFirstParent "dagHardeningRules" violation
+  tlc $f "bug: any-ancestor fast-forward -> FP rewritten"  bugAncestorFf        "dagHardeningRules" violation
+  tlc $f "bug: undone merge kept silently on re-merge"     bugKeepUndone        "dagHardeningRules" violation
+  tlc $f "bug: lb first parent -> multi-commit revert missed" bugLbFirstParent   "dagHardeningRules" violation
   # Issue #280: layout vs content, intra-body line merge, deletion resolutions, import merge.
-  sim $f "real: rank/content split, line merge, delete res, imports" real3 "contentRankRules" 1 1 ok
-  sim $f "bug: rank shift treated as content -> false conflict"  bugRankAsContent      "contentRankRules" 1 1 violation
-  sim $f "bug: no intra-body line merge -> false conflict"       bugNoLineMerge        "contentRankRules" 1 1 violation
-  sim $f "bug: blind import union -> duplicate statement"        bugUnionImports       "contentRankRules" 1 1 violation
-  sim $f "bug: deletion unresolvable -> forced resurrection"     bugNoDeleteResolution "contentRankRules" 1 1 violation
+  tlc $f "real: rank/content split, line merge, delete res, imports" real3 "contentRankRules" ok
+  tlc $f "bug: rank shift treated as content -> false conflict"  bugRankAsContent      "contentRankRules" violation
+  tlc $f "bug: no intra-body line merge -> false conflict"       bugNoLineMerge        "contentRankRules" violation
+  tlc $f "bug: blind import union -> duplicate statement"        bugUnionImports       "contentRankRules" violation
+  tlc $f "bug: deletion unresolvable -> forced resurrection"     bugNoDeleteResolution "contentRankRules" violation
+  # Issue #296: imports delete-vs-modify fails closed; multi-step content/import state machine.
+  tlc $f "bug: import delete vs modify -> deletion dropped"     bugImportDeleteDrop   "contentRankRules" violation
+  sim $f "real: content machine (edits, imports, N-way merges)" contentReal "contentMachineRules" 5000 14 ok cInit cStep
+  sim $f "bug: import delete vs modify -> silent loss (machine)" contentBugDeleteDrop "contentMachineRules" 5000 14 violation cInit cStep
+  sim $f "bug: blind import union -> silent loss (machine)"     contentBugUnion  "contentMachineRules" 5000 14 violation cInit cStep
+  sim $f "bug: rank shift as content -> false conflict (machine)" contentBugRank "contentMachineRules" 5000 14 violation cInit cStep
+  sim $f "bug: no line merge -> false conflict (machine)"       contentBugNoLine "contentMachineRules" 5000 14 violation cInit cStep
   obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"
+  obs $f "reachable: content machine merge lands"              contentReal "obsContentMerged" cInit cStep
   echo
 }
 
@@ -1108,6 +1360,12 @@ check_git_export_safety() {
   echo
 }
 
+# Run each requested model through the dispatch table below (kept one `<model>) check_<fn> ;;`
+# per line: CI shards models by parsing those lines), then wait for the worker pool.
+run_models() {
+  local which status=0
+  for which in "${models[@]}"; do
+    failed=0
 case "$which" in
   traces)    check_traces; failed=$? ;;
   itf)       check_itf ;;
@@ -1152,6 +1410,40 @@ case "$which" in
   all)       check_gc; check_memory; check_sync; check_delta; check_slice; check_extract; check_dag; check_rust_validator; check_authoring; check_polyglot; check_scale_discovery; check_rust_scale; check_fidelity_slice; check_network_tx; check_delta_and_readpool; check_text_warm_runner; check_dynamic_repo_onboard; check_merge_resolutions; check_git_provenance; check_adapter_promotion; check_offlock_tx_staging; check_durable_tx_restart; check_remote_worker_pool; check_server_scheduler_lanes; check_group_commit_bisect; check_rebase_tx_rank_shift; check_adapter_residency; check_policy_gate; check_sgp_pipeline; check_warm_sandbox_pool; check_scratch_gc; check_blob_gc; check_pinned_indexes; check_test_gate; check_git_export_safety; check_merge; check_commit; check_warnings; check_itf ;;
   *) echo "unknown model: $which (use gc, memory, sync, delta, slice, extract, dag, rust, authoring, polyglot, scale, rscale, fidelity, ntx, dpool, twr, onboard, merge_res, git_provenance, promote, offlock_tx_staging, durable_tx_restart, remote_worker_pool, server_scheduler_lanes, group_commit_bisect, rebase_tx_rank_shift, adapter_residency, policy_gate, sgp_pipeline, warm_sandbox_pool, scratch_gc, blob_gc, pinned_indexes, test_gate, git_export_safety, merge, commit, warnings, traces, itf or all)"; exit 2 ;;
 esac
+    [ "$failed" -eq 0 ] || status=1
+  done
+  wait
+  return "$status"
+}
+
+# ---- main --------------------------------------------------------------------------------------
+want_changed=0 use_cache=1
+models=()
+for arg in "$@"; do
+  case "$arg" in
+    --changed) want_changed=1 ;;
+    --no-cache) use_cache=0 ;;
+    -h | --help) sed -n '2,/^set -u$/p' "$self" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown flag: $arg (use --changed, --no-cache or a model name)"; exit 2 ;;
+    *) models+=("$arg") ;;
+  esac
+done
+if is_ci; then use_cache=0; fi
+if [ "${#models[@]}" -eq 0 ] && [ "$want_changed" -eq 0 ]; then
+  if ! is_ci && git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
+    want_changed=1
+  else
+    models=(all)
+  fi
+fi
+
+if [ "$want_changed" -eq 1 ]; then select_changed_models; fi
+setup_pool
+run_models | render
+producer=${PIPESTATUS[0]}
+if [ "$producer" -eq 2 ]; then exit 2; fi
+[ "$producer" -eq 0 ] || failed=1
+if grep -q '^FAIL' "$run_dir"/*.out 2>/dev/null; then failed=1; fi
 
 end_all=$(date +%s)
 echo "Total elapsed: $((end_all - start_all))s"

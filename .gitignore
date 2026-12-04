@@ -2,6 +2,8 @@
 node_modules/
 models/node_modules/
 models/logs/
+# models/check.sh result cache (hash of model sources + tool versions + check args)
+models/logs/.cache/
 models/_apalache-out/
 proofs/.lake/
 target/

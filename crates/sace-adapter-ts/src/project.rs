@@ -15,7 +15,7 @@
 use crate::LANGUAGE;
 use crate::extract::{DeclarationSpan, inspect, line_at, stored_class_layout};
 use oxc_span::SourceType;
-use sace_host::{MemberLayout, cut_children, is_slot_rank, place_children};
+use sace_host::{MemberLayout, cut_children, is_slot_rank, place_children, slot_separator};
 use sace_model::{
     Container, ContainerId, Contract, ProjectedContainer, Snapshot, SymbolId, SymbolMapEntry,
     SymbolVersion, sha256_hex,
@@ -311,6 +311,7 @@ impl Projection {
         let mut cursor = 0;
         for (offset, child) in placed {
             self.parent_text(body, cursor..offset, symbol);
+            self.push(&slot_separator(child.order_rank), None, 0);
             self.push(&child.body, Some(child), 1);
             cursor = offset;
         }
@@ -350,6 +351,7 @@ impl Projection {
         let mut cursor = 0;
         for (index, (offset, child)) in placed.into_iter().enumerate() {
             self.separator(body.get(cursor..offset).unwrap_or_default(), index > 0);
+            self.push(&slot_separator(child.order_rank), None, 0);
             self.push(&child.body, Some(child), 1);
             cursor = offset;
         }

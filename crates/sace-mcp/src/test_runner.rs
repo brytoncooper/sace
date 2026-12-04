@@ -535,7 +535,8 @@ pub fn set_scratch_root(root: PathBuf) -> Result<(), String> {
 /// per-process Cargo target dirs (`sace-t/<hash>-p<pid>`, test-slot workspaces inside) under:
 /// - the `--scratch-root` pinned by [`set_scratch_root`], else
 /// - the first absolute [`SCRATCH_ROOT_ENV_VARS`] value (created if missing), else
-/// - on Windows, the short `<drive>:\.sace\t` when it can be created and written (issue #282:
+/// - on Windows, the short per-user `<drive>:\.sace\<user>\t` (#296) when it can be created
+///   and written (issue #282:
 ///   `C:\Users\<user>\AppData\Local\Temp\...` alone eats ~40 of the 260 `MAX_PATH` chars), else
 /// - [`std::env::temp_dir`].
 #[must_use]
@@ -553,8 +554,8 @@ pub fn scratch_base_dir() -> PathBuf {
 
 /// [`scratch_base_dir`] as this process would resolve it, WITHOUT creating or probing anything
 /// (for reports such as `sace-server doctor`): the pinned root, else the first absolute
-/// [`SCRATCH_ROOT_ENV_VARS`] value, else (on Windows) the short `<drive>:\.sace\t` when it
-/// already exists, else [`std::env::temp_dir`].
+/// [`SCRATCH_ROOT_ENV_VARS`] value, else (on Windows) the short per-user
+/// `<drive>:\.sace\<user>\t` when it already exists, else [`std::env::temp_dir`].
 #[must_use]
 pub fn scratch_base_dir_for_report() -> PathBuf {
     if let Some(root) = SCRATCH_ROOT_OVERRIDE.get() {
@@ -566,12 +567,14 @@ pub fn scratch_base_dir_for_report() -> PathBuf {
     #[cfg(windows)]
     {
         let system_drive = std::env::var_os("SystemDrive");
+        let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
         if let Some(root) = short_scratch_root_candidate(
-            &std::env::temp_dir().to_string_lossy(),
+            &temp_dir,
             system_drive
                 .as_deref()
                 .map(|d| d.to_string_lossy())
                 .as_deref(),
+            &scratch_user_identity(|key| std::env::var_os(key), &temp_dir),
         )
         .filter(|root| root.is_dir())
         {
@@ -602,12 +605,14 @@ fn default_scratch_base_dir() -> PathBuf {
         static SHORT_ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
         let short = SHORT_ROOT.get_or_init(|| {
             let system_drive = std::env::var_os("SystemDrive");
+            let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
             short_scratch_root_candidate(
-                &std::env::temp_dir().to_string_lossy(),
+                &temp_dir,
                 system_drive
                     .as_deref()
                     .map(|d| d.to_string_lossy())
                     .as_deref(),
+                &scratch_user_identity(|key| std::env::var_os(key), &temp_dir),
             )
             .filter(|root| is_writable_dir(root))
         });
@@ -618,11 +623,18 @@ fn default_scratch_base_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// The short Windows scratch root `<drive>:\.sace\t` on the drive of `temp_dir` (a `C:\...` or
-/// `\\?\C:\...` path), else of `system_drive` (`%SystemDrive%`, e.g. `C:`); `None` when neither
-/// names a drive letter (e.g. a UNC temp dir).
+/// The short, per-user Windows scratch root `<drive>:\.sace\<user>\t` on the drive of
+/// `temp_dir` (a `C:\...` or `\\?\C:\...` path), else of `system_drive` (`%SystemDrive%`, e.g.
+/// `C:`); `None` when neither names a drive letter (e.g. a UNC temp dir). `<user>` is the first
+/// 8 hex digits of the SHA-256 of the lowercased `user` identity ([`scratch_user_identity`]), so
+/// two accounts on one machine never share, or pre-create for each other, one drive-root
+/// scratch tree (#296; the old shared `<drive>:\.sace\t` was).
 #[cfg(any(windows, test))]
-fn short_scratch_root_candidate(temp_dir: &str, system_drive: Option<&str>) -> Option<PathBuf> {
+fn short_scratch_root_candidate(
+    temp_dir: &str,
+    system_drive: Option<&str>,
+    user: &str,
+) -> Option<PathBuf> {
     let drive_of = |raw: &str| {
         let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
         let mut chars = raw.chars();
@@ -634,7 +646,32 @@ fn short_scratch_root_candidate(temp_dir: &str, system_drive: Option<&str>) -> O
         }
     };
     let drive = drive_of(temp_dir).or_else(|| system_drive.and_then(drive_of))?;
-    Some(PathBuf::from(format!(r"{drive}:\.sace\t")))
+    let user = sace_model::sha256_hex(user.to_lowercase().as_bytes());
+    let user = user.get(..8).unwrap_or(user.as_str());
+    Some(PathBuf::from(format!(r"{drive}:\.sace\{user}\t")))
+}
+
+/// Who this process runs as, for the per-user [`short_scratch_root_candidate`] (#296): the
+/// account's profile dir (`%USERPROFILE%`), else `%USERDOMAIN%\%USERNAME%`, else the per-user
+/// `temp_dir`.
+#[cfg(any(windows, test))]
+fn scratch_user_identity(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    temp_dir: &str,
+) -> String {
+    let var = |key: &str| {
+        get(key)
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+    };
+    var("USERPROFILE")
+        .or_else(|| {
+            var("USERNAME").map(|name| match var("USERDOMAIN") {
+                Some(domain) => format!(r"{domain}\{name}"),
+                None => name,
+            })
+        })
+        .unwrap_or_else(|| temp_dir.to_owned())
 }
 
 /// Whether `root` exists (created if missing) and a file can be created in it.
@@ -869,6 +906,91 @@ pub fn run_tests(
     prepare_tests(store, repo_root, target, spec.clone())?.run(adapter)
 }
 
+/// `run_tests` without `command`, `commands` or `suite` (#298): the `sace.toml` `[tests.*]` suites
+/// the run targets (the open tx's view, else `ref_name`'s head, with `local.toml`), else the
+/// suites discovered in the server's checkout ([`crate::runner_port::discover_test_suites`]).
+/// One suite runs as `run_tests(suite:)` would (narrowable); several root-level suites run as
+/// one `commands` batch.
+fn default_test_run(
+    server: &McpServer,
+    store: &dyn ObjectStore,
+    tx_id: Option<u64>,
+    ref_name: &str,
+) -> Result<
+    (
+        Option<crate::repo_config::ResolvedSuite>,
+        Option<CommandBatch>,
+    ),
+    String,
+> {
+    use crate::repo_config::snapshot;
+    let config = match tx_id {
+        Some(tx_id) => {
+            let tx = server
+                .commit_engine()
+                .active_tx(tx_id)
+                .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+            snapshot::load_in_tx(store, tx)
+        }
+        None => snapshot::load(
+            store,
+            &McpServer::resolve_commit(store, ref_name)?.snapshot_id,
+        ),
+    }
+    .map_err(|e| format!("`run_tests`: {e}"))?
+    .unwrap_or_default();
+    let suites = if config.tests.is_empty() {
+        let root = server.repo_root().ok_or(
+            "`run_tests`: pass `command`, `commands` or `suite` (no checkout to discover test \
+             suites in)",
+        )?;
+        crate::runner_port::discover_test_suites(root, None)
+    } else {
+        let local = server.local_config()?;
+        config
+            .tests
+            .keys()
+            .map(|name| config.resolve_suite(name, local.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let names = || {
+        suites
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match suites.as_slice() {
+        [] => Err(
+            "`run_tests`: no `command`, `commands` or `suite`, and no test suite was found \
+             (declare `[tests.<name>]` in sace.toml)"
+                .into(),
+        ),
+        [one] => Ok((Some(one.clone()), None)),
+        many if many.len() > 16 || many.iter().any(|s| s.cwd.is_some() || !s.env.is_empty()) => {
+            Err(format!(
+                "`run_tests`: {} test suites ({}) cannot run as one batch; pass `suite`",
+                many.len(),
+                names()
+            ))
+        }
+        many => Ok((
+            None,
+            Some(CommandBatch {
+                commands: many
+                    .iter()
+                    .filter_map(|s| {
+                        let (program, args) = s.command.split_first()?;
+                        Some((program.clone(), args.to_vec()))
+                    })
+                    .collect(),
+                fail_fast: true,
+            }),
+        )),
+    }
+}
+
 fn parse_command_batch(params: &Value) -> Result<Option<CommandBatch>, String> {
     let Some(commands) = params.get("commands") else {
         return Ok(None);
@@ -971,6 +1093,19 @@ impl McpServer {
                 args = full;
                 resolved
             }
+        };
+        // #298: neither `command`, `commands` nor `suite`: run the checkout's own suites.
+        let (suite, batch) = if batch.is_none() && suite.is_none() && command.is_empty() {
+            let (one, many) = default_test_run(self, store, tx_id, ref_name)?;
+            if let Some((program, rest)) = one.as_ref().and_then(|s| s.command.split_first()) {
+                command.clone_from(program);
+                let mut full = rest.to_vec();
+                full.append(&mut args);
+                args = full;
+            }
+            (one, many)
+        } else {
+            (suite, batch)
         };
         if let Some(first) = batch.as_ref().and_then(|batch| batch.commands.first()) {
             (command, args) = first.clone();
@@ -4439,20 +4574,23 @@ mod warm_target_and_caps_tests {
 
     #[test]
     fn windows_short_scratch_root_uses_the_temp_or_system_drive() {
+        let user = r"C:\Users\someone";
+        let leaf = &sace_model::sha256_hex(user.to_lowercase().as_bytes())[..8];
         let short = |temp: &str, drive: Option<&str>| {
-            short_scratch_root_candidate(temp, drive).map(|p| p.to_string_lossy().into_owned())
+            short_scratch_root_candidate(temp, drive, user)
+                .map(|p| p.to_string_lossy().into_owned())
         };
         assert_eq!(
-            short(r"C:\Users\someone\AppData\Local\Temp\", None).as_deref(),
-            Some(r"C:\.sace\t")
+            short(r"C:\Users\someone\AppData\Local\Temp\", None),
+            Some(format!(r"C:\.sace\{leaf}\t"))
         );
         assert_eq!(
-            short(r"\\?\d:\Temp", Some("C:")).as_deref(),
-            Some(r"D:\.sace\t")
+            short(r"\\?\d:\Temp", Some("C:")),
+            Some(format!(r"D:\.sace\{leaf}\t"))
         );
         assert_eq!(
-            short(r"\\server\share\temp", Some("E:")).as_deref(),
-            Some(r"E:\.sace\t")
+            short(r"\\server\share\temp", Some("E:")),
+            Some(format!(r"E:\.sace\{leaf}\t"))
         );
         assert_eq!(short(r"\\server\share\temp", None), None);
         assert_eq!(short("/tmp", Some("")), None);
@@ -4712,6 +4850,62 @@ mod warm_target_and_caps_tests {
         for (name, body) in files {
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), body);
         }
+    }
+}
+
+#[cfg(test)]
+mod per_user_scratch_root_tests {
+    use super::{scratch_user_identity, short_scratch_root_candidate};
+    use std::ffi::OsString;
+
+    /// #296: the short Windows scratch root is per user: two accounts get different
+    /// `<drive>:\.sace\<8 hex>\t` roots (never one world-shared `C:\.sace\t`), and one account
+    /// keeps its root whatever the case of its identity.
+    #[test]
+    fn two_accounts_never_share_a_short_scratch_root() {
+        let temp = r"C:\Temp";
+        let alice = short_scratch_root_candidate(temp, None, r"C:\Users\alice").unwrap();
+        let bob = short_scratch_root_candidate(temp, None, r"C:\Users\bob").unwrap();
+        assert_ne!(alice, bob);
+        assert_eq!(
+            short_scratch_root_candidate(temp, None, r"c:\users\ALICE"),
+            Some(alice.clone())
+        );
+        let alice = alice.to_string_lossy().into_owned();
+        let leaf = alice
+            .strip_prefix(r"C:\.sace\")
+            .and_then(|rest| rest.strip_suffix(r"\t"))
+            .unwrap();
+        assert_eq!(leaf.len(), 8);
+        assert!(leaf.bytes().all(|b| b.is_ascii_hexdigit()), "{alice}");
+    }
+
+    /// The identity is the profile dir, else `DOMAIN\user`, else the per-user temp dir.
+    #[test]
+    fn scratch_user_identity_prefers_profile_then_account_then_temp() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| OsString::from(*v))
+            }
+        };
+        let all: &'static [(&'static str, &'static str)] = &[
+            ("USERPROFILE", r"C:\Users\alice"),
+            ("USERNAME", "alice"),
+            ("USERDOMAIN", "CORP"),
+        ];
+        assert_eq!(scratch_user_identity(env(all), "T"), r"C:\Users\alice");
+        let account: &'static [(&'static str, &'static str)] = &[
+            ("USERPROFILE", ""),
+            ("USERNAME", "alice"),
+            ("USERDOMAIN", "CORP"),
+        ];
+        assert_eq!(scratch_user_identity(env(account), "T"), r"CORP\alice");
+        let bare: &'static [(&'static str, &'static str)] = &[("USERNAME", "alice")];
+        assert_eq!(scratch_user_identity(env(bare), "T"), "alice");
+        assert_eq!(scratch_user_identity(env(&[]), r"C:\T"), r"C:\T");
     }
 }
 

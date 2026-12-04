@@ -5,10 +5,7 @@
 //! Compiler-backed diagnostics are opt-in at staging. Commit and preview still validate.
 
 use crate::{McpServer, str_param, test_runner};
-use sace_engine::{
-    CommitEngine, CommitError, DeferValidation, InMemoryParseError, LanguageAdapter, ObjectStore,
-    TxHandle,
-};
+use sace_engine::{CommitError, InMemoryParseError, LanguageAdapter, ObjectStore, TxHandle};
 use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,7 +257,12 @@ fn rewrite_record(
 }
 
 /// Imported id -> staged id: the same id when it is live in the file, else a live record of the
-/// same `(namespace, name, kind)` (a file first written with explicit ids keeps them).
+/// same `(parent, namespace, name, kind)` (a file first written with explicit ids keeps them).
+///
+/// The parent is compared after mapping, so a member only matches a record under the staged id
+/// its own parent maps to: two same-named members of different parents (`new` in two `impl`
+/// blocks, `render` in two classes) never take each other's id (issue #296). Parents are
+/// therefore matched before their members.
 fn match_ids(
     existing: &BTreeMap<SymbolId, SymbolVersion>,
     symbols: &[SymbolVersion],
@@ -270,14 +272,34 @@ fn match_ids(
         .filter(|sv| existing.contains_key(&sv.symbol_id))
         .map(|sv| (sv.symbol_id.clone(), sv.symbol_id.clone()))
         .collect();
-    for sv in symbols {
+    // Nesting depth through imported parents (bounded, so a malformed cycle terminates).
+    let depth = |sv: &SymbolVersion| -> usize {
+        let mut depth = 0;
+        let mut parent = sv.parent_id.as_ref();
+        while let Some(id) = parent {
+            if depth >= symbols.len() {
+                break;
+            }
+            depth += 1;
+            parent = symbols
+                .iter()
+                .find(|other| &other.symbol_id == id)
+                .and_then(|other| other.parent_id.as_ref());
+        }
+        depth
+    };
+    let mut ordered: Vec<&SymbolVersion> = symbols.iter().collect();
+    ordered.sort_by_cached_key(|sv| depth(sv));
+    for sv in ordered {
         if ids.contains_key(&sv.symbol_id) {
             continue;
         }
+        let parent = sv.parent_id.as_ref().map(|p| ids.get(p).unwrap_or(p));
         let reuse = existing
             .values()
             .find(|old| {
                 !ids.values().any(|id| id == &old.symbol_id)
+                    && old.parent_id.as_ref() == parent
                     && old.namespace == sv.namespace
                     && old.display_name == sv.display_name
                     && old.kind == sv.kind
@@ -325,21 +347,33 @@ impl McpServer {
         }
         let (imported, symbols) = import_file(adapter, &request.path, &request.content)
             .map_err(|error| fail(detail, "parse_failed", None, error))?;
-        let checkpoint = self
+        // One deferred unit (#279, #296): every step is re-analysed but never checked on its own
+        // (a compiler run per rank-shifted symbol); the finished file is admitted by the
+        // repository policy ONCE, before any checker run, and validated once on `validate`.
+        let stage = self
             .commit_engine
-            .checkpoint_tx(tx_id)
+            .begin_deferred(tx_id)
             .map_err(|error| error.to_string())?;
         let staged = self
             .plan_write_file(store, tx_id, current.as_ref(), imported, &symbols)
-            .and_then(|plan| {
-                self.preflight_policy(store, adapter, tx_id, &plan)?;
-                self.stage_write_file(store, adapter, tx_id, plan, request.validate)
-            });
-        let failure = match staged {
-            Ok(report) => return Ok(report),
-            Err(failure) => failure,
+            .and_then(|plan| self.stage_write_file(store, adapter, tx_id, plan));
+        let (failure, restored) = match staged {
+            Ok(mut report) => {
+                // `finish_deferred` restores the tx itself when it refuses.
+                match self
+                    .commit_engine
+                    .finish_deferred(store, adapter, stage, request.validate)
+                {
+                    Ok(diagnostics) => {
+                        report["validated"] = json!(diagnostics.is_some());
+                        report["advisory_diagnostics"] = json!(diagnostics.unwrap_or_default());
+                        return Ok(report);
+                    }
+                    Err(error) => (Failure::Commit(error), Ok(())),
+                }
+            }
+            Err(failure) => (failure, self.commit_engine.abandon_deferred(stage)),
         };
-        let restored = self.commit_engine.restore_tx(checkpoint);
         let (code, message) = match failure {
             Failure::Refused(code, message) => (code, message),
             Failure::Commit(error) => {
@@ -460,76 +494,14 @@ impl McpServer {
         Ok(plan)
     }
 
-    /// Fail fast (#279): check the repository policy against the WHOLE planned write set before
-    /// any staging step (each of which loads a closure slice, re-analyses and re-checks policy).
-    ///
-    /// The probe is the open tx plus every planned record exactly as it will be staged (paths,
-    /// kinds, bodies, container import lines, and so the adapter's `module_requests`) except
-    /// `refs`, which staging re-extracts and the probe therefore leaves EMPTY. No rule denies
-    /// because a reference is missing, so a denial here is one staging would reach too; a
-    /// violation only a re-extracted reference reveals still fails closed when it is staged. A
-    /// non-policy error is left to staging, which reports it with its usual code.
-    fn preflight_policy(
-        &self,
-        store: &dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        tx_id: u64,
-        plan: &Plan,
-    ) -> Result<(), Failure> {
-        let tx = self
-            .commit_engine
-            .active_tx(tx_id)
-            .ok_or(CommitError::TxNotFound(tx_id))?;
-        let mut probe = tx.clone();
-        if let Some(container) = &plan.create_container {
-            probe
-                .container_writes
-                .insert(container.container_id.clone(), container.clone());
-        }
-        if let Some(imports) = &plan.imports
-            && let Some(mut container) = existing_container(store, tx, &plan.path)
-                .map_err(|error| Failure::Refused("stage_failed", error))?
-        {
-            container.external_imports.clone_from(imports);
-            probe
-                .container_writes
-                .insert(container.container_id.clone(), container);
-        }
-        let records = plan
-            .deletes
-            .iter()
-            .chain(plan.rewrites.iter().map(|rewrite| &rewrite.next))
-            .chain(&plan.creates);
-        for record in records {
-            let mut record = record.clone();
-            record.refs.clear();
-            probe.writes.insert(record.symbol_id.clone(), record);
-        }
-        probe.order_touched.insert(plan.container_id.clone());
-        match CommitEngine::check_commit_policy_with_adapter(
-            store,
-            &probe,
-            &tx.base_snapshot_id,
-            &BTreeMap::new(),
-            &self.repo_policy,
-            self.commit_engine.caller_policy_scope(),
-            self.commit_engine.test_classifier(),
-            Some(adapter),
-        ) {
-            Err(denied @ CommitError::PolicyDenied(_)) => Err(Failure::Commit(denied)),
-            Ok(()) | Err(_) => Ok(()),
-        }
-    }
-
-    /// Stage a [`Plan`] (container or its imports, deletes, rewrites, creates) without per-step
-    /// checker runs, then (only on `validate`) validate the staged file once.
+    /// Stage a [`Plan`] (container or its imports, deletes, rewrites, creates) inside the
+    /// caller's deferred unit, so without per-step policy or checker runs.
     fn stage_write_file(
         &mut self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx_id: u64,
         plan: Plan,
-        validate: bool,
     ) -> Result<Value, Failure> {
         let ids = |list: &[SymbolVersion]| -> Vec<SymbolId> {
             list.iter().map(|sv| sv.symbol_id.clone()).collect()
@@ -558,12 +530,6 @@ impl McpServer {
         let cid = plan.container_id.clone();
         let touched = BTreeSet::from([cid.clone()]);
 
-        // Every step stages through `DeferValidation`: it is re-analysed and admitted by the full
-        // repository policy exactly as before, but the per-step advisory check (a compiler run per
-        // rank-shifted symbol) is skipped (#279). The finished file is checked once below only on
-        // `validate: true`; otherwise commit / preview_tx validate it. So a policy denial fails
-        // the call before ANY checker run.
-        let staging = DeferValidation(adapter);
         if let Some(container) = plan.create_container {
             self.commit_engine
                 .stage_create_container(store, tx_id, container)?;
@@ -571,7 +537,7 @@ impl McpServer {
         if let Some(imports) = plan.imports {
             self.commit_engine.stage_update_container_imports(
                 store,
-                &staging,
+                adapter,
                 tx_id,
                 cid.clone(),
                 imports,
@@ -579,7 +545,7 @@ impl McpServer {
         }
         for tombstone in plan.deletes {
             self.commit_engine
-                .stage_write(store, &staging, tx_id, tombstone, touched.clone())?;
+                .stage_write(store, adapter, tx_id, tombstone, touched.clone())?;
         }
         // Rewrites (re-ranks included) precede creates: a create is analysed against its
         // module projected at the file's final order, and a rewrite can free a scope key.
@@ -590,17 +556,12 @@ impl McpServer {
                 BTreeSet::new()
             };
             self.commit_engine
-                .stage_write(store, &staging, tx_id, rewrite.next, order)?;
+                .stage_write(store, adapter, tx_id, rewrite.next, order)?;
         }
         for fresh in plan.creates {
             self.commit_engine
-                .stage_create_symbol(store, &staging, tx_id, fresh, None)?;
+                .stage_create_symbol(store, adapter, tx_id, fresh, None)?;
         }
-        let diagnostics = if validate {
-            self.commit_engine.validate_staged(store, adapter, tx_id)?
-        } else {
-            Vec::new()
-        };
         Ok(json!({
             "ok": true,
             "staged": changed,
@@ -616,8 +577,6 @@ impl McpServer {
             "deleted_symbols": deleted,
             "unchanged_symbols": plan.unchanged,
             "symbols": plan.symbols,
-            "validated": validate,
-            "advisory_diagnostics": diagnostics,
         }))
     }
 }
@@ -639,4 +598,78 @@ pub(crate) fn write_file_tool_schema() -> Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod match_ids_tests {
+    use super::match_ids;
+    use sace_model::{Contract, SymbolVersion};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn sym(id: &str, kind: &str, name: &str, parent: Option<&str>) -> SymbolVersion {
+        let mut sv = SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "rust".into(),
+            kind: kind.into(),
+            display_name: name.into(),
+            namespace: "value".into(),
+            container_id: "ctr_src_lib".into(),
+            parent_id: parent.map(Into::into),
+            visibility: String::new(),
+            body: format!("{kind} {name}"),
+            doc: String::new(),
+            contract: Contract::new("rust", ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    }
+
+    /// Issue #296, failing before the fix: overwriting a file whose members carry staged ids the
+    /// importer does not derive (made by `create_symbol`, or by an older importer) matched each
+    /// imported member to the FIRST live record of its name, whatever its parent: `A::new` took
+    /// `B::new`'s id and `B::new` took `A::new`'s, swapping their histories. Each member now
+    /// keeps the id of the record under its own parent, whatever order the importer lists them.
+    #[test]
+    fn same_named_members_of_different_parents_keep_their_ids() {
+        let existing: BTreeMap<_, _> = [
+            sym("sym_a", "impl", "A", None),
+            sym("sym_b", "impl", "B", None),
+            // `B::new` sorts first.
+            sym("sym_1_new", "function", "new", Some("sym_b")),
+            sym("sym_2_new", "function", "new", Some("sym_a")),
+        ]
+        .into_iter()
+        .map(|sv| (sv.symbol_id.clone(), sv))
+        .collect();
+        // The importer's own ids, a member listed before its parent.
+        let imported = [
+            sym("impl_A__new", "function", "new", Some("impl_A")),
+            sym("impl_A", "impl", "A", None),
+            sym("impl_B", "impl", "B", None),
+            sym("impl_B__new", "function", "new", Some("impl_B")),
+        ];
+        let ids = match_ids(&existing, &imported);
+        assert_eq!(ids["impl_A"], "sym_a");
+        assert_eq!(ids["impl_B"], "sym_b");
+        assert_eq!(ids["impl_A__new"], "sym_2_new");
+        assert_eq!(ids["impl_B__new"], "sym_1_new");
+        // A member of a parent no record matches takes no other parent's member id.
+        let renamed = [
+            sym("impl_C", "impl", "C", None),
+            sym("impl_C__new", "function", "new", Some("impl_C")),
+        ];
+        let ids = match_ids(&existing, &renamed);
+        assert_eq!(ids["impl_C"], "impl_C");
+        assert_eq!(ids["impl_C__new"], "impl_C__new");
+    }
 }

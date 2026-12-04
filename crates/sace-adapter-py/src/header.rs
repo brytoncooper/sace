@@ -332,6 +332,10 @@ const STDLIB: &[&str] = &[
 /// PEP 8 position of a header statement, in rendering order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Group {
+    /// A `#!` interpreter line: always line 1, or it is a plain comment (#296).
+    Shebang,
+    /// A PEP 263 encoding declaration: line 1, or line 2 after a shebang (#296).
+    Coding,
     Docstring,
     Future,
     Stdlib,
@@ -346,9 +350,11 @@ pub(crate) fn is_stdlib(module: &str) -> bool {
     STDLIB.binary_search(&module).is_ok()
 }
 
-/// Top-level module names the repository itself provides: every directory and file stem on the
-/// path of a Python container (`pkg/sub/mod.py` gives `pkg`, `sub` and `mod`), so imports of
-/// first-party code (including `sys.path`-relative scripts) group as local.
+/// Top-level module names the repository itself provides (#296): the import roots of its
+/// Python containers, i.e. the first path component, below a `src/` layout dir when there is
+/// one (`pkg/sub/mod.py` and `src/pkg/mod.py` give `pkg`; a root `tool.py` gives `tool`).
+/// Nested file stems are NOT top-level names: `pkg/sub/requests.py` must never make a
+/// third-party `import requests` group as local.
 pub(crate) fn repo_modules(snapshot: &Snapshot) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for container in snapshot.containers.values() {
@@ -356,15 +362,17 @@ pub(crate) fn repo_modules(snapshot: &Snapshot) -> BTreeSet<String> {
             continue;
         }
         let path = container.path_meta.as_str();
-        let stem = path
-            .strip_suffix(".pyi")
-            .or_else(|| path.strip_suffix(".py"))
-            .unwrap_or(path);
-        names.extend(
-            stem.split('/')
-                .filter(|part| !part.is_empty() && *part != "__init__")
-                .map(ToOwned::to_owned),
-        );
+        let path = path.strip_prefix("src/").unwrap_or(path);
+        let top = match path.split_once('/') {
+            Some((dir, _)) => dir,
+            None => path
+                .strip_suffix(".pyi")
+                .or_else(|| path.strip_suffix(".py"))
+                .unwrap_or(path),
+        };
+        if !top.is_empty() && top != "__init__" {
+            names.insert(top.to_owned());
+        }
     }
     names
 }
@@ -401,8 +409,21 @@ pub(crate) fn group_of(statement: &Stmt, local: &BTreeSet<String>) -> Group {
     }
 }
 
-/// The group of a whole `external_imports` entry: that of its first statement.
+/// The group of a whole `external_imports` entry: a leading shebang or encoding declaration
+/// line (#296: such a later entry used to sink below every import as [`Group::Other`]), else
+/// that of its first statement.
 fn entry_group(entry: &str, local: &BTreeSet<String>) -> Group {
+    let first_line = entry
+        .trim_start_matches(['\n', '\r'])
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if first_line.starts_with("#!") {
+        return Group::Shebang;
+    }
+    if is_coding_declaration(first_line) {
+        return Group::Coding;
+    }
     parse(entry)
         .filter(Parsed::has_no_syntax_errors)
         .and_then(|parsed| {
@@ -413,6 +434,27 @@ fn entry_group(entry: &str, local: &BTreeSet<String>) -> Group {
                 .map(|statement| group_of(statement, local))
         })
         .unwrap_or(Group::Other)
+}
+
+/// Whether `line` is a PEP 263 encoding declaration: a comment matching
+/// `^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+` (`# -*- coding: utf-8 -*-`,
+/// `# vim: set fileencoding=utf-8 :`).
+fn is_coding_declaration(line: &str) -> bool {
+    let Some(comment) = line
+        .trim_start_matches([' ', '\t', '\u{c}'])
+        .strip_prefix('#')
+    else {
+        return false;
+    };
+    comment.match_indices("coding").any(|(at, word)| {
+        comment
+            .get(at + word.len()..)
+            .and_then(|rest| rest.strip_prefix([':', '=']))
+            .map(|value| value.trim_start_matches([' ', '\t']))
+            .is_some_and(|value| {
+                value.starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            })
+    })
 }
 
 /// Whether `body` is exactly one string-literal expression statement (a docstring).
@@ -510,6 +552,13 @@ impl Header {
     /// one of a later group, else in front of the first statement, else after the last non-blank
     /// line (a comment-only header).
     pub(crate) fn slot(&self, group: Group) -> usize {
+        match group {
+            // Only line 1 makes a shebang one; PEP 263 allows a coding declaration on line 1, or
+            // on line 2 right after a shebang (#296).
+            Group::Coding if self.text.starts_with("#!") => return line_end(&self.text, 0),
+            Group::Shebang | Group::Coding => return 0,
+            _ => {}
+        }
         let later = self
             .placed
             .iter()
@@ -562,6 +611,106 @@ impl Header {
                 end: at + added,
                 group,
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod header_group_tests {
+    use super::{Group, Header, repo_modules};
+    use sace_model::{Container, Snapshot};
+    use std::collections::BTreeSet;
+
+    fn snapshot(paths: &[(&str, &str)]) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for (i, (path, language)) in paths.iter().enumerate() {
+            let id = format!("ctr_{i}");
+            snapshot.containers.insert(
+                id.clone(),
+                Container::new(id, *language, "module", *path, false),
+            );
+        }
+        snapshot
+    }
+
+    /// #296: a shebang or coding declaration added as a LATER entry is pinned to the top (line
+    /// 1, coding on line 2 after a shebang), never sunk below the imports as `Group::Other`.
+    #[test]
+    fn later_shebang_and_coding_entries_are_pinned_at_the_top() {
+        let local = BTreeSet::new();
+        let header = Header::render(
+            &[
+                "import os\n".into(),
+                "# -*- coding: utf-8 -*-".into(),
+                "#!/usr/bin/env python3".into(),
+                "\"\"\"Doc.\"\"\"".into(),
+            ],
+            &local,
+        );
+        assert_eq!(
+            header.text,
+            "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\"\"\"Doc.\"\"\"\nimport os\n"
+        );
+        let header = Header::render(
+            &[
+                "#!/usr/bin/env python3\nimport sys\n".into(),
+                "# vim: set fileencoding=utf-8 :".into(),
+            ],
+            &local,
+        );
+        assert_eq!(
+            header.text, "#!/usr/bin/env python3\n# vim: set fileencoding=utf-8 :\nimport sys\n",
+            "a coding declaration goes right after an existing shebang"
+        );
+        assert_eq!(header.slot(Group::Shebang), 0);
+        let plain = Header::render(&["# Plain comment\nimport os\n".into()], &local);
+        assert_eq!(
+            plain.slot(Group::Other),
+            plain.text.len(),
+            "an ordinary comment entry still goes last"
+        );
+        let header = Header::render(
+            &["import os\n".into(), "# a comment about encoding\n".into()],
+            &local,
+        );
+        assert_eq!(
+            header.text, "import os\n# a comment about encoding\n",
+            "a comment that only mentions coding is not a declaration"
+        );
+    }
+
+    /// #296: only top-level package roots are local: a nested `pkg/sub/requests.py` must not
+    /// make a third-party `import requests` group (and sort) as local.
+    #[test]
+    fn repo_modules_are_top_level_roots_not_nested_stems() {
+        let snap = snapshot(&[
+            ("pkg/__init__.py", "python"),
+            ("pkg/sub/requests.py", "python"),
+            ("src/srcpkg/core.py", "python"),
+            ("src/single.py", "python"),
+            ("tool.py", "python"),
+            ("stubs.pyi", "python"),
+            ("scripts/run.py", "python"),
+            ("web/numpy.ts", "typescript"),
+        ]);
+        let local = repo_modules(&snap);
+        assert_eq!(
+            local,
+            BTreeSet::from(
+                ["pkg", "scripts", "single", "srcpkg", "stubs", "tool"].map(String::from)
+            )
+        );
+        let header = Header::render(
+            &[
+                "import os\n".into(),
+                "import pkg.sub".into(),
+                "import requests".into(),
+            ],
+            &local,
+        );
+        assert_eq!(
+            header.text, "import os\nimport requests\nimport pkg.sub\n",
+            "third-party `requests` sorts before the local package"
         );
     }
 }

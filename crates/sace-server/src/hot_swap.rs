@@ -5,15 +5,9 @@
 //! a call already in flight finishes on the router it started with (it holds its own `Arc`).
 
 use crate::{compiler_pool::ValidationActivity, scheduler::LaneScheduler};
-use sace_engine::{
-    CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
-    SplicePolicy, SymbolAnalysis,
-};
-use sace_model::{
-    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
-    SymbolVersion,
-};
-use std::collections::{BTreeMap, BTreeSet};
+use sace_engine::LanguageAdapter;
+use sace_model::{Diagnostic, Snapshot, SymbolId};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// Interned adapter labels: [`LanguageAdapter::language`] returns `&str` borrowed from `&self`,
@@ -46,7 +40,14 @@ struct AdapterSlotInner {
 impl std::fmt::Debug for AdapterSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdapterSlot")
-            .field("language", &self.language())
+            .field(
+                "language",
+                &*self
+                    .inner
+                    .label
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -106,50 +107,19 @@ impl AdapterSlot {
     }
 }
 
-impl LanguageAdapter for AdapterSlot {
+// Every method but the three below forwards to the current adapter; the forwarders come from
+// the trait's single method list (#296), so a method added to `LanguageAdapter` is forwarded
+// without touching this impl instead of silently answering with its default.
+sace_engine::delegate_language_adapter! {
+    impl LanguageAdapter for AdapterSlot => |this| this.current();
+
+    /// The interned label of the current adapter: a `&str` cannot be lent out of the slot's lock.
     fn language(&self) -> &str {
         *self
             .inner
             .label
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn soundness_mode(&self) -> SoundnessMode {
-        self.current().soundness_mode()
-    }
-
-    fn compute_derived_writes(
-        &self,
-        snapshot: &Snapshot,
-        writes: &BTreeMap<SymbolId, SymbolVersion>,
-    ) -> BTreeMap<SymbolId, SymbolVersion> {
-        self.current().compute_derived_writes(snapshot, writes)
-    }
-
-    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
-        self.current().classify_compat(old, new)
-    }
-
-    fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
-        self.current().impacted(snapshot, target)
-    }
-
-    fn validation_auxiliary_files(&self) -> Vec<String> {
-        self.current().validation_auxiliary_files()
-    }
-
-    fn known_validation_auxiliary_files(&self) -> Vec<String> {
-        self.current().known_validation_auxiliary_files()
-    }
-
-    fn validation_referenced_paths(
-        &self,
-        snapshot: &Snapshot,
-        to_check: &BTreeSet<SymbolId>,
-    ) -> BTreeSet<String> {
-        self.current()
-            .validation_referenced_paths(snapshot, to_check)
     }
 
     fn validate_scoped(
@@ -160,15 +130,16 @@ impl LanguageAdapter for AdapterSlot {
         self.validate_scoped_with_hints(
             overlay_snapshot,
             to_check,
-            sace_engine::ValidationHints::default(),
+            ValidationHints::default(),
         )
     }
 
+    /// Admitted by the compile lane and tracked as validation activity.
     fn validate_scoped_with_hints(
         &self,
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
-        hints: sace_engine::ValidationHints,
+        hints: ValidationHints,
     ) -> Result<(), Vec<Diagnostic>> {
         let _permit = self
             .validation_scheduler
@@ -187,141 +158,6 @@ impl LanguageAdapter for AdapterSlot {
         let _active = self.validation.as_ref().map(ValidationActivity::enter);
         self.current()
             .validate_scoped_with_hints(overlay_snapshot, to_check, hints)
-    }
-
-    fn project_container(
-        &self,
-        snapshot: &Snapshot,
-        container_id: &ContainerId,
-    ) -> Result<ProjectedContainer, String> {
-        self.current().project_container(snapshot, container_id)
-    }
-
-    fn splice_policy(&self, language: &str) -> SplicePolicy {
-        self.current().splice_policy(language)
-    }
-
-    fn analyze_symbol(
-        &self,
-        overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
-        self.current().analyze_symbol(overlay_snapshot, symbol)
-    }
-
-    fn analyze_symbol_with_doc(
-        &self,
-        overlay_snapshot: &Snapshot,
-        symbol: &SymbolVersion,
-    ) -> Result<SymbolAnalysis, String> {
-        self.current()
-            .analyze_symbol_with_doc(overlay_snapshot, symbol)
-    }
-
-    fn parse_symbol(&self, body: &str) -> Result<ParsedSymbol, String> {
-        self.current().parse_symbol(body)
-    }
-
-    fn parse_symbol_in_language(&self, language: &str, body: &str) -> Result<ParsedSymbol, String> {
-        self.current().parse_symbol_in_language(language, body)
-    }
-
-    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        self.current().import_repo(repo_root)
-    }
-
-    fn language_for_path(&self, path: &str) -> Option<String> {
-        self.current().language_for_path(path)
-    }
-
-    fn finalize_contract(&self, symbol: &SymbolVersion, contract: &Contract) -> Contract {
-        self.current().finalize_contract(symbol, contract)
-    }
-
-    fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
-        self.current().analysis_seed_patterns(symbol)
-    }
-
-    fn local_analysis(
-        &self,
-        symbol: &SymbolVersion,
-        container: &sace_model::Container,
-    ) -> Option<sace_engine::LocalAnalysis> {
-        self.current().local_analysis(symbol, container)
-    }
-
-    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
-        self.current().module_requests(symbol)
-    }
-
-    fn link_partial_import(
-        &self,
-        context: &Snapshot,
-        partial: &mut Snapshot,
-    ) -> Result<(), String> {
-        self.current().link_partial_import(context, partial)
-    }
-
-    fn link_partial_import_at(
-        &self,
-        context: &Snapshot,
-        partial: &mut Snapshot,
-        repo_root: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        self.current()
-            .link_partial_import_at(context, partial, repo_root)
-    }
-
-    fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        self.current().import_files(repo_root, rel_paths)
-    }
-
-    fn plan_move_containers(
-        &self,
-        snapshot: &Snapshot,
-        moves: &[ContainerMoveRequest],
-    ) -> Result<MovePlan, String> {
-        self.current().plan_move_containers(snapshot, moves)
-    }
-
-    fn rename_symbol_body(
-        &self,
-        language: &str,
-        body: &str,
-        old_name: &str,
-        new_name: &str,
-        is_definition: bool,
-    ) -> Result<(String, usize), String> {
-        self.current()
-            .rename_symbol_body(language, body, old_name, new_name, is_definition)
-    }
-
-    fn parse_in_memory(
-        &self,
-        path: &str,
-        content: &str,
-    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
-        self.current().parse_in_memory(path, content)
-    }
-
-    fn is_public(&self, symbol: &SymbolVersion) -> bool {
-        self.current().is_public(symbol)
-    }
-
-    fn is_test(&self, symbol: &SymbolVersion) -> bool {
-        self.current().is_test(symbol)
-    }
-
-    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
-        self.current().skipped_test_markers(symbol)
-    }
-
-    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
-        self.current().has_skipped_test(symbol)
-    }
-
-    fn test_probe_markers(&self) -> Vec<String> {
-        self.current().test_probe_markers()
     }
 }
 

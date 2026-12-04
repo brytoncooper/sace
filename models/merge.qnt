@@ -647,20 +647,49 @@ module merge {
     else if (delete and BUG != "no delete resolution") { ...base, alive: false }
     else { ...base, alive: true, body: body }
 
-  /// `merge_container_against` for `external_imports`, as `(statement key, version)` lines:
-  /// a per-key 3-way pick, so one import statement edited differently on both sides conflicts.
-  /// Planted `union imports`: the pre-#280 base-minus-removals-plus-additions union.
+  /// `merge_container_against` for `external_imports`: `merge3` + `unordered_chunk_merge`
+  /// (`merge3.rs`) over `(statement key, version)` lines, one chunk for the whole list (a finer
+  /// `diff3` chunking only fails closed more often). The chunk keeps the base lines neither side
+  /// removed plus both sides' additions, and fails closed when a base line BOTH sides removed is
+  /// not replaced identically (issue #296). Planted `import delete drop`: the pre-#296 rule,
+  /// which only failed when BOTH sides also added something, so delete vs. modify kept the edit
+  /// and silently dropped the deletion. Planted `union imports`: no check at all (pre-#280).
   pure val KEYS = 0.to(1)
   pure def importVer(s: Set[(int, int)], k: int): int =
     s.fold(0, (acc, l) => if (l._1 == k) l._2 else acc)
-  pure def mergeImports3(base: Set[(int, int)], a: Set[(int, int)], b: Set[(int, int)]): { ok: bool, lines: Set[(int, int)] } =
-    if (BUG == "union imports") {
-      { ok: true, lines: base.exclude(base.exclude(a).union(base.exclude(b))).union(a.exclude(base)).union(b.exclude(base)) }
-    } else {
-      val picks = KEYS.mapBy(k => pick3(importVer(base, k), importVer(a, k), importVer(b, k)))
-      { ok: KEYS.forall(k => picks.get(k).ok),
-        lines: KEYS.filter(k => picks.get(k).v != 0).map(k => (k, picks.get(k).v)) }
+  pure def mergeImports3(base: Set[(int, int)], a: Set[(int, int)], b: Set[(int, int)]): { ok: bool, lines: Set[(int, int)] } = {
+    val removedA = base.exclude(a)
+    val removedB = base.exclude(b)
+    val addedA = a.exclude(base)
+    val addedB = b.exclude(base)
+    val bothRemoved = removedA.intersect(removedB).size() > 0
+    val conflict =
+      if (BUG == "union imports") false
+      else if (BUG == "import delete drop") bothRemoved and addedA.size() > 0 and addedB.size() > 0 and addedA != addedB
+      else bothRemoved and addedA != addedB
+    { ok: not(conflict), lines: base.exclude(removedA.union(removedB)).union(addedA).union(addedB) }
+  }
+  /// What a clean import merge must hold, per BASE line `x` (statement key `x._1`): a side
+  /// that dropped `x` replaced it by its new lines of that key (none: it deleted `x`). Kept by
+  /// both: kept. Dropped by one side: gone, that side's replacement present. Dropped by both: the
+  /// two replacements agree (else one side's edit or deletion would be silently lost). The result
+  /// holds nothing else, and every line either side added.
+  pure def importSpecOk(base: Set[(int, int)], a: Set[(int, int)], b: Set[(int, int)], m: Set[(int, int)]): bool = {
+    val addedA = a.exclude(base)
+    val addedB = b.exclude(base)
+    and {
+      base.forall(x => {
+        val ra = addedA.filter(l => l._1 == x._1)
+        val rb = addedB.filter(l => l._1 == x._1)
+        if (a.contains(x) and b.contains(x)) m.contains(x)
+        else if (a.contains(x)) not(m.contains(x)) and rb.subseteq(m)
+        else if (b.contains(x)) not(m.contains(x)) and ra.subseteq(m)
+        else ra == rb and not(m.contains(x))
+      }),
+      addedA.union(addedB).subseteq(m),
+      m.forall(l => (a.contains(l) and b.contains(l)) or addedA.contains(l) or addedB.contains(l)),
     }
+  }
   /// Import sets with at most one version per statement key.
   pure val IMPORTS: Set[Set[(int, int)]] =
     KEYS.setOfMaps(0.to(2)).map(m => KEYS.filter(k => m.get(k) != 0).map(k => (k, m.get(k))))
@@ -700,11 +729,41 @@ module merge {
       val m = mergeSym(base, { alive: false, body: base.body, rank: 0 }, live(b1, 0))
       m.ok or not(resolveSym(m, base, true, b2).alive)
     })),
-    // (6) Imports: never two versions of one statement; edits of different statements combine.
+    // (6) Imports: a clean merge keeps each base statement at its 3-way pick (never two
+    //     versions, never a lost edit or deletion) and every new line; commutative.
     IMPORTS.forall(i0 => IMPORTS.forall(ia => IMPORTS.forall(ib => {
       val m = mergeImports3(i0, ia, ib)
-      m.ok implies KEYS.forall(k => m.lines.filter(l => l._1 == k).size() <= 1)
+      and {
+        m.ok implies importSpecOk(i0, ia, ib, m.lines),
+        m == mergeImports3(i0, ib, ia),
+        // Edits of different base statements always combine.
+        (i0.exclude(ia).intersect(i0.exclude(ib)).size() == 0) implies m.ok,
+      }
     }))),
+    // (7) Delete vs. modify of one import statement conflicts, in either order (issue #296).
+    IMPORTS.forall(i0 => KEYS.forall(k => 1.to(2).forall(v => {
+      val edited = i0.filter(l => l._1 != k).union(Set((k, v)))
+      val deleted = i0.filter(l => l._1 != k)
+      (importVer(i0, k) != 0 and importVer(i0, k) != v) implies and {
+        not(mergeImports3(i0, edited, deleted).ok),
+        not(mergeImports3(i0, deleted, edited).ok),
+      }
+    }))),
+  }
+
+  /// The reference 3-way symbol merge (no planted bug): what `three_way_symbol` must decide.
+  pure def symSpec(base: SymV, a: SymV, b: SymV): SymMerge = {
+    val rank = mergeRank(base.rank, a.rank, b.rank)
+    val rejected = { ok: false, sym: base }
+    if (not(a.alive) and not(b.alive)) { ok: true, sym: { ...a, rank: rank } }
+    else if (not(a.alive)) (if (b.body == base.body) { ok: true, sym: { ...a, rank: rank } } else rejected)
+    else if (not(b.alive)) (if (a.body == base.body) { ok: true, sym: { ...b, rank: rank } } else rejected)
+    else {
+      val picks = REGIONS.mapBy(r => pick3(base.body.get(r), a.body.get(r), b.body.get(r)))
+      if (REGIONS.forall(r => picks.get(r).ok))
+        { ok: true, sym: { alive: true, body: REGIONS.mapBy(r => picks.get(r).v), rank: rank } }
+      else rejected
+    }
   }
 
   // ── Observations (reachability) ──────────────────────────────────────────
@@ -781,6 +840,137 @@ module bugUnionImports {
 
 module bugNoDeleteResolution {
   import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "no delete resolution").*
+}
+
+// ── Issue #296: content / layout / import merges INSIDE the DAG state machine ────────────
+//
+// `contentRankRules` checks the merge functions pointwise. Here the same functions decide real
+// merges of the commit DAG above over many steps: branches commit content edits (a symbol's
+// body regions, its rank, its deletion) and import-statement edits (edit, delete, add) on top
+// of each other, then merge against their merge base; a merge lands only when the symbol AND
+// the import merge are clean. After every step:
+//   - `contentNoSilentLoss`: every landed merge equals the per-statement / per-region 3-way
+//     reference (`symSpec`, `importSpecOk`): no edit or deletion silently dropped;
+//   - `contentNoFalseConflict`: a symbol merge the reference accepts never conflicts.
+module contentMachine {
+  const CBUG: str
+  import merge(BRANCHES = Set("b1", "b2"), MAX_COMMITS = 6, BUG = CBUG).*
+
+  var content: CommitId -> SymV
+  var imports: CommitId -> Set[(int, int)]
+  var contentLost: bool
+  var contentFalseConflict: bool
+
+  action cInit = all {
+    init,
+    content' = Map(0 -> live(REGIONS.mapBy(_ => 0), 0)),
+    imports' = Map(0 -> Set((0, 1))),
+    contentLost' = false,
+    contentFalseConflict' = false,
+  }
+
+  /// A content-only commit on `b` (its DAG symbols unchanged).
+  action contentCommit(b: str, sym: SymV, lines: Set[(int, int)]): bool = all {
+    commitOnBranch(b, dag.get(heads.get(b)).snap),
+    content' = content.put(nextCid, sym),
+    imports' = imports.put(nextCid, lines),
+    contentLost' = contentLost,
+    contentFalseConflict' = contentFalseConflict,
+  }
+
+  /// Edit one body region, move the symbol (rank), or delete it.
+  action editSym(b: str): bool = {
+    val cur = content.get(heads.get(b))
+    nondet kind = Set("body", "rank", "delete").oneOf()
+    nondet r = REGIONS.oneOf()
+    nondet v = VALS.oneOf()
+    nondet rank = RANKS.oneOf()
+    val edited =
+      if (kind == "body") { ...cur, body: cur.body.set(r, v) }
+      else if (kind == "rank") { ...cur, rank: rank }
+      else { ...cur, alive: false }
+    all { cur.alive, edited != cur, contentCommit(b, edited, imports.get(heads.get(b))) }
+  }
+
+  /// Edit (re-version), delete or add one import statement.
+  action editImports(b: str): bool = {
+    val cur = imports.get(heads.get(b))
+    nondet kind = Set("edit", "delete", "add").oneOf()
+    nondet k = KEYS.oneOf()
+    nondet v = 1.to(2).oneOf()
+    val present = importVer(cur, k) != 0
+    val others = cur.filter(l => l._1 != k)
+    val edited = if (kind == "delete") others else others.union(Set((k, v)))
+    all {
+      if (kind == "add") not(present) else present,
+      edited != cur,
+      contentCommit(b, content.get(heads.get(b)), edited),
+    }
+  }
+
+  /// Merge the two (forked) branch heads into `target` against their merge base.
+  action mergeContent(target: str): bool = {
+    val c1 = heads.get("b1")
+    val c2 = heads.get("b2")
+    val common = dag.get(c1).ancestors.intersect(dag.get(c2).ancestors)
+    val bases = common.filter(c => not(common.exists(o => strictlyBefore(dag, c, o))))
+    val base = bases.fold(0, (acc, c) => if (c > acc) c else acc)
+    val sm = mergeSym(content.get(base), content.get(c1), content.get(c2))
+    val im = mergeImports3(imports.get(base), imports.get(c1), imports.get(c2))
+    val spec = symSpec(content.get(base), content.get(c1), content.get(c2))
+    val lost = not(spec.ok and sm.sym == spec.sym and
+      importSpecOk(imports.get(base), imports.get(c1), imports.get(c2), im.lines))
+    all {
+      c1 != c2,
+      not(strictlyBefore(dag, c1, c2)),
+      not(strictlyBefore(dag, c2, c1)),
+      bases.size() == 1,
+      if (sm.ok and im.ok) all {
+        nWayMerge(target),
+        content' = content.put(nextCid, sm.sym),
+        imports' = imports.put(nextCid, im.lines),
+        contentLost' = (contentLost or lost),
+        contentFalseConflict' = contentFalseConflict,
+      } else all {
+        // A conflict lands nothing; only surfacing a false conflict is a transition.
+        not(contentFalseConflict),
+        not(sm.ok) and spec.ok,
+        dag' = dag,
+        heads' = heads,
+        nextCid' = nextCid,
+        silentOverwrite' = silentOverwrite,
+        falseConflict' = falseConflict,
+        content' = content,
+        imports' = imports,
+        contentLost' = contentLost,
+        contentFalseConflict' = true,
+      },
+    }
+  }
+
+  action cStep = {
+    nondet b = BRANCHES.oneOf()
+    any { editSym(b), editImports(b), mergeContent(b) }
+  }
+
+  val contentNoSilentLoss = not(contentLost)
+  val contentNoFalseConflict = not(contentFalseConflict)
+  val contentMachineRules = contentNoSilentLoss and contentNoFalseConflict
+  /// Reachability: a merge lands after both branches edited content or imports.
+  val obsContentMerged = dag.keys().exists(c =>
+    dag.get(c).parents.size() >= 2 and
+    dag.get(c).parents.forall(p => content.get(p) != content.get(0) or imports.get(p) != imports.get(0)))
+}
+
+module contentReal          { import contentMachine(CBUG = "none").* }
+module contentBugDeleteDrop { import contentMachine(CBUG = "import delete drop").* }
+module contentBugUnion      { import contentMachine(CBUG = "union imports").* }
+module contentBugRank       { import contentMachine(CBUG = "rank as content").* }
+module contentBugNoLine     { import contentMachine(CBUG = "no line merge").* }
+
+// Issue #296: the pure rules catch the pre-#296 import chunk rule too.
+module bugImportDeleteDrop {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "import delete drop").*
 }
 
 module mergeConformance {

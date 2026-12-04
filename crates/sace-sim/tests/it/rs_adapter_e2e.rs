@@ -3137,7 +3137,24 @@ fn rust_workspace_callers_and_impacted_tests_follow_crate_edges() {
     );
 
     let adapter = spawn_rs_adapter(&tmp.join("scratch"));
-    let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let rust_snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let manifest_adapter =
+        sace_adapter_text::TextAdapter::with_patterns(["Cargo.toml", "**/Cargo.toml"]).unwrap();
+    let manifests = manifest_adapter
+        .import_files(
+            repo.to_str().unwrap(),
+            &[
+                "Cargo.toml".into(),
+                "crates/lib_a/Cargo.toml".into(),
+                "crates/app_b/Cargo.toml".into(),
+            ],
+        )
+        .unwrap();
+    let snapshot = sace_engine::router::RouterAdapter::merge_language_snapshots(vec![
+        ("rust".into(), rust_snapshot),
+        ("text".into(), manifests),
+    ])
+    .unwrap();
     let scale = find_sym(&snapshot, "scale").symbol_id.clone();
     let total = find_sym(&snapshot, "workspace_total").symbol_id.clone();
     let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
@@ -3307,7 +3324,31 @@ fn rust_cross_crate_impact_soundness_matrix() {
         for (path, text) in case.files {
             write_file(&repo, path, text);
         }
-        let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+        let rust_snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+        // Which crates exist and what their dependents call them comes from the `Cargo.toml`
+        // manifests in the graph, as a registered repository imports them.
+        let mut manifests: Vec<String> = [
+            "Cargo.toml",
+            "crates/lib_a/Cargo.toml",
+            "crates/app_b/Cargo.toml",
+        ]
+        .map(String::from)
+        .into();
+        for (path, _) in case.files {
+            if path.ends_with("Cargo.toml") && !manifests.iter().any(|m| m == path) {
+                manifests.push((*path).to_owned());
+            }
+        }
+        let manifest_adapter =
+            sace_adapter_text::TextAdapter::with_patterns(["Cargo.toml", "**/Cargo.toml"]).unwrap();
+        let manifests = manifest_adapter
+            .import_files(repo.to_str().unwrap(), &manifests)
+            .unwrap();
+        let snapshot = sace_engine::router::RouterAdapter::merge_language_snapshots(vec![
+            ("rust".into(), rust_snapshot),
+            ("text".into(), manifests),
+        ])
+        .unwrap();
         let scale = find_sym(&snapshot, "scale").symbol_id.clone();
         let test = find_sym(&snapshot, "checks_total").symbol_id.clone();
         let mut store = SqliteStore::open(repo.join("impact.sace.db"), 8).unwrap();

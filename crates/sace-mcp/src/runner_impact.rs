@@ -1,5 +1,6 @@
 //! Runner-owned test discovery and impact reporting.
 
+pub use crate::runner_port::{discover_test_suites, suite_program_available};
 use sace_engine::impact::{self, ImpactPolicy};
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, TxHandle};
 use sace_model::{ContainerId, SymbolId, SymbolVersion};
@@ -710,14 +711,14 @@ impl ImpactPolicy for SuitePolicy<'_> {
         }
     }
 
-    /// Crate-visible Rust library items (`pub`), plus every `impl`: a trait impl adds methods to
-    /// a type whatever its own visibility says.
+    /// Crate-visible Rust items (`pub`), plus every `impl`: a trait impl adds methods to a type
+    /// whatever its own visibility says. The scope is the item's file: the cross-crate check
+    /// groups files by the Cargo package (and target) the graph's manifests assign them to.
     fn external_scope<'a>(&self, sv: &SymbolVersion, path: &'a str) -> Option<&'a str> {
         (sv.alive
             && (self.adapter.is_public(sv) || sv.kind == "impl")
             && (sv.language == "rust" || crate::runner_port::has_ext(path, &["rs"])))
-        .then(|| crate::rust_cross_crate::rust_src_package(path))
-        .flatten()
+        .then_some(path)
     }
 
     fn external_gap(
@@ -1940,11 +1941,41 @@ mod tests {
             target.dep_order.extend(c.dep_order);
             target.external_imports.extend(c.external_imports);
         }
+        with_manifest(
+            &mut snap,
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\n",
+        );
+        with_manifest(
+            &mut snap,
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+        );
         for c in snap.containers.values_mut() {
             c.rehash();
         }
         snap.compute_id();
         snap
+    }
+
+    /// Insert (or replace) the `config` container of manifest `path` with `text`, as the
+    /// built-in config adapter imports it.
+    fn with_manifest(snap: &mut Snapshot, path: &str, text: &str) {
+        let slug = path.replace(['/', '.', '-'], "_");
+        let (container, symbols) = sace_adapter_config::ConfigAdapter::build_file(
+            path,
+            text,
+            sace_adapter_config::Format::Toml,
+            &slug,
+        );
+        snap.symbols
+            .retain(|_, s| s.container_id != container.container_id);
+        for s in symbols {
+            snap.symbols.insert(s.symbol_id.clone(), s);
+        }
+        snap.containers
+            .insert(container.container_id.clone(), container);
+        snap.compute_id();
     }
 
     fn plan_for(snap: Snapshot, seeds: &[&str]) -> ImpactTestPlan {
@@ -2060,6 +2091,16 @@ mod tests {
             side_effect_only: true,
         }];
         cb.rehash();
+        with_manifest(
+            &mut snap,
+            "crates/b/Cargo.toml",
+            "[package]\nname = \"b\"\n\n[dependencies]\nc = { path = \"../c\" }\n",
+        );
+        with_manifest(
+            &mut snap,
+            "crates/c/Cargo.toml",
+            "[package]\nname = \"c\"\n",
+        );
         snap.compute_id();
         let plan = plan_for(snap, &["f"]);
         assert!(!plan.fallback_to_full, "{plan:?}");
@@ -2190,6 +2231,352 @@ mod tests {
             let reason = plan.fallback_reason.unwrap_or_default();
             assert!(reason.contains(fragment), "{name}: {reason}");
         }
+    }
+
+    /// A two-crate workspace whose crates and names come only from `manifests` (path,
+    /// text): `lib` (container `cl`, file `lib_path`) holds the visited `pub fn f`, `user`
+    /// (`cu`, `crates/user/src/lib.rs`, resolved `dep_order` into `cl`) holds `g` calling it and
+    /// the integration test `t` calling `g`; `extra` symbols are added to `user`.
+    fn named_workspace(
+        lib_path: &str,
+        manifests: &[(&str, &str)],
+        extra: Vec<SymbolVersion>,
+    ) -> Snapshot {
+        let mut syms = vec![
+            sym("f", "cl", "rust", "function", "f", "pub fn f() {}", &[]),
+            sym(
+                "g",
+                "cu",
+                "rust",
+                "function",
+                "g",
+                "pub fn g() { lib::f() }",
+                &["f"],
+            ),
+            sym(
+                "t",
+                "cut",
+                "rust",
+                "function",
+                "t",
+                "#[test]\nfn t() { user::g() }",
+                &["g"],
+            ),
+        ];
+        syms.extend(extra);
+        let mut snap = snapshot(
+            &[
+                ("cl", "rust", lib_path),
+                ("cu", "rust", "crates/user/src/lib.rs"),
+                ("cut", "rust", "crates/user/tests/t.rs"),
+            ],
+            syms,
+        );
+        let cu = snap.containers.get_mut("cu").unwrap();
+        cu.dep_order = vec![sace_model::DepOrderEntry {
+            container_id: "cl".into(),
+            side_effect_only: true,
+        }];
+        cu.rehash();
+        for (path, text) in manifests {
+            with_manifest(&mut snap, path, text);
+        }
+        snap
+    }
+
+    fn hidden(id: &str, body: &str, calls: &[&str]) -> SymbolVersion {
+        sym(id, "cu", "rust", "function", id, body, calls)
+    }
+
+    const USER_OF_DIR_LIB: &str =
+        "[package]\nname = \"user\"\n[dependencies]\nlib = { path = \"../lib\" }\n";
+
+    /// Bug A: the ROOT package (`""`) is a library like any other: rules 3 and 5 apply to the
+    /// name its dependents use for it.
+    #[test]
+    fn root_library_package_hidden_callers_force_fallback() {
+        let manifests = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"root-lib\"\n[workspace]\nmembers = [\"crates/user\"]\n",
+            ),
+            (
+                "crates/user/Cargo.toml",
+                "[package]\nname = \"user\"\n[dependencies]\nroot-lib = { path = \"../..\" }\n",
+            ),
+        ];
+        let resolved = plan_for(named_workspace("src/lib.rs", &manifests, vec![]), &["f"]);
+        assert!(!resolved.fallback_to_full, "{resolved:?}");
+        assert_eq!(test_ids(&resolved), ["t"]);
+        for (extra, fragment) in [
+            (
+                hidden("h", "pub fn h() { root_lib::generated::f() }", &[]),
+                "names `root_lib::…::f`",
+            ),
+            (
+                hidden("h", "fn h() { use root_lib::*; }", &[]),
+                "glob-imports `root_lib::…::*`",
+            ),
+        ] {
+            let plan = plan_for(
+                named_workspace("src/lib.rs", &manifests, vec![extra]),
+                &["f"],
+            );
+            assert!(plan.fallback_to_full, "{fragment}: {plan:?}");
+            let reason = plan.fallback_reason.unwrap_or_default();
+            assert!(reason.contains(fragment), "{fragment}: {reason}");
+            assert!(reason.contains("library package `.`"), "{reason}");
+        }
+    }
+
+    /// Bug B: `[lib] name`, a `[package] name` unlike its directory, dependency renames,
+    /// inherited workspace renames and `extern crate … as …` all name the library.
+    #[test]
+    fn renamed_crates_are_matched_by_their_manifest_names() {
+        let lib_dir = "crates/lib/src/lib.rs";
+        let cases: [(&str, &str, &str); 5] = [
+            (
+                "[package]\nname = \"alpha-pkg\"\n[lib]\nname = \"alpha_core\"\n",
+                "[package]\nname = \"user\"\n[dependencies]\nalpha-pkg = { path = \"../lib\" }\n",
+                "alpha_core",
+            ),
+            (
+                "[package]\nname = \"not-the-dir\"\n",
+                "[package]\nname = \"user\"\n[dependencies]\nnot-the-dir = { path = \"../lib\" }\n",
+                "not_the_dir",
+            ),
+            (
+                "[package]\nname = \"alpha-pkg\"\n",
+                "[package]\nname = \"user\"\n[dependencies]\nal = { package = \"alpha-pkg\", path = \"../lib\" }\n",
+                "al",
+            ),
+            (
+                "[package]\nname = \"alpha-pkg\"\n",
+                "[package]\nname = \"user\"\n[dependencies]\nengine.workspace = true\n",
+                "engine",
+            ),
+            (
+                "[package]\nname = \"alpha-pkg\"\n",
+                "[package]\nname = \"user\"\n[dependencies]\nalpha-pkg = { path = \"../lib\" }\n",
+                "aka",
+            ),
+        ];
+        for (lib, user, name) in cases {
+            let root = "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
+                        engine = { package = \"alpha-pkg\", path = \"crates/lib\" }\n";
+            let manifests = [
+                ("Cargo.toml", root),
+                ("crates/lib/Cargo.toml", lib),
+                ("crates/user/Cargo.toml", user),
+            ];
+            let mut extra = vec![hidden(
+                "h",
+                &format!("pub fn h() {{ {name}::generated::f() }}"),
+                &[],
+            )];
+            if name == "aka" {
+                extra.push(hidden("ext", "extern crate alpha_pkg as aka;", &[]));
+            }
+            let plan = plan_for(named_workspace(lib_dir, &manifests, extra), &["f"]);
+            assert!(plan.fallback_to_full, "{name}: {plan:?}");
+            let reason = plan.fallback_reason.unwrap_or_default();
+            assert!(
+                reason.contains(&format!("names `{name}::…::f`")),
+                "{name}: {reason}"
+            );
+            // The directory name is NOT a name of the crate: no guessing.
+            let decoy = vec![hidden("h", "pub fn h() { lib::generated::f() }", &[])];
+            if name != "aka" {
+                let plan = plan_for(named_workspace(lib_dir, &manifests, decoy), &["f"]);
+                assert!(!plan.fallback_to_full, "{name}: {plan:?}");
+            }
+        }
+    }
+
+    /// Bug C: dependency coverage is per crate. Another crate pair's resolved edges do not
+    /// vouch for a dependent whose own edges into the library were never resolved.
+    #[test]
+    fn a_dependent_without_resolved_edges_forces_fallback() {
+        let manifests = [
+            ("crates/lib/Cargo.toml", "[package]\nname = \"lib\"\n"),
+            ("crates/user/Cargo.toml", USER_OF_DIR_LIB),
+            (
+                "crates/other/Cargo.toml",
+                "[package]\nname = \"other\"\n[dependencies]\nlib = { path = \"../lib\" }\n",
+            ),
+        ];
+        let tr = sym(
+            "tr",
+            "cl",
+            "rust",
+            "trait",
+            "Tr",
+            "pub trait Tr { fn m(&self); }",
+            &[],
+        );
+        let mut snap = named_workspace("crates/lib/src/lib.rs", &manifests, vec![tr]);
+        let mut other = Container::new("co", "rust", "module", "crates/other/src/lib.rs", false);
+        other.members = vec!["o".into()];
+        other.rehash();
+        snap.containers.insert("co".into(), other);
+        snap.symbols.insert(
+            "o".into(),
+            sym(
+                "o",
+                "co",
+                "rust",
+                "function",
+                "o",
+                "pub fn o(x: &dyn Tr) { x.m() }",
+                &[],
+            ),
+        );
+        snap.compute_id();
+        let plan = plan_for(snap, &["f"]);
+        assert!(plan.fallback_to_full, "{plan:?}");
+        let reason = plan.fallback_reason.unwrap_or_default();
+        assert!(
+            reason.contains("package `crates/other/` depends on library package `crates/lib/`"),
+            "{reason}"
+        );
+        // A graph without any `Cargo.toml` cannot tell its crates apart: it fails closed too.
+        let bare = resolved_workspace(|_, _| {});
+        let mut bare = bare;
+        bare.containers
+            .retain(|_, c| !c.path_meta.ends_with("Cargo.toml"));
+        bare.symbols.retain(|_, s| s.language == "rust");
+        bare.compute_id();
+        let plan = plan_for(bare, &["f"]);
+        assert!(plan.fallback_to_full, "{plan:?}");
+        assert!(
+            plan.fallback_reason
+                .unwrap()
+                .contains("holds no `Cargo.toml`")
+        );
+    }
+
+    /// Bug D: an unrelated resolved edge sharing the visited item's name (`Thing::new` of
+    /// another crate) does not account for a mention of `lib::…::new`.
+    #[test]
+    fn a_same_named_edge_into_another_crate_does_not_hide_a_mention() {
+        let manifests = [
+            ("crates/lib/Cargo.toml", "[package]\nname = \"lib\"\n"),
+            (
+                "crates/user/Cargo.toml",
+                "[package]\nname = \"user\"\n[dependencies]\nlib = { path = \"../lib\" }\n\
+                 other = { path = \"../other\" }\n",
+            ),
+            ("crates/other/Cargo.toml", "[package]\nname = \"other\"\n"),
+        ];
+        let new = sym(
+            "new",
+            "cl",
+            "rust",
+            "function",
+            "new",
+            "pub fn new() {}",
+            &[],
+        );
+        let mut snap = named_workspace(
+            "crates/lib/src/lib.rs",
+            &manifests,
+            vec![
+                new,
+                hidden(
+                    "h",
+                    "pub fn h() { other::Thing::new(); lib::generated::new() }",
+                    &["other_new"],
+                ),
+            ],
+        );
+        let mut other = Container::new("co", "rust", "module", "crates/other/src/lib.rs", false);
+        other.members = vec!["other_new".into()];
+        other.rehash();
+        snap.containers.insert("co".into(), other);
+        snap.symbols.insert(
+            "other_new".into(),
+            sym(
+                "other_new",
+                "co",
+                "rust",
+                "function",
+                "new",
+                "pub fn new() {}",
+                &[],
+            ),
+        );
+        let cu = snap.containers.get_mut("cu").unwrap();
+        cu.dep_order.push(sace_model::DepOrderEntry {
+            container_id: "co".into(),
+            side_effect_only: true,
+        });
+        cu.rehash();
+        snap.compute_id();
+        let plan = plan_for(snap, &["new"]);
+        assert!(plan.fallback_to_full, "{plan:?}");
+        let reason = plan.fallback_reason.unwrap_or_default();
+        assert!(reason.contains("names `lib::…::new`"), "{reason}");
+    }
+
+    /// Bug E: method calls split by whitespace / line breaks, and a library rooted at a custom
+    /// `[lib] path` outside `src/`.
+    #[test]
+    fn spaced_method_calls_and_custom_lib_paths_force_fallback() {
+        let manifests = [
+            ("crates/lib/Cargo.toml", "[package]\nname = \"lib\"\n"),
+            ("crates/user/Cargo.toml", USER_OF_DIR_LIB),
+        ];
+        for call in [
+            "s\n        .bump\n        ()",
+            "s.bump ()",
+            "s . bump::<u8> ()",
+        ] {
+            let mut imp = sym("imp", "cl", "rust", "impl", "impl_S", "impl S {}", &[]);
+            imp.visibility = "private".into();
+            let mut bump = sym(
+                "bump",
+                "cl",
+                "rust",
+                "function",
+                "bump",
+                "pub fn bump(&self) { f() }",
+                &["f"],
+            );
+            bump.parent_id = Some("imp".into());
+            let caller = hidden(
+                "h",
+                &format!("pub fn h(s: &dyn std::any::Any) {{ {call} }}"),
+                &[],
+            );
+            let snap =
+                named_workspace("crates/lib/src/lib.rs", &manifests, vec![imp, bump, caller]);
+            let plan = plan_for(snap, &["f"]);
+            assert!(plan.fallback_to_full, "{call:?}: {plan:?}");
+            assert!(
+                plan.fallback_reason
+                    .unwrap()
+                    .contains("calls a method `bump`"),
+                "{call:?}"
+            );
+        }
+        let custom = [
+            (
+                "crates/lib/Cargo.toml",
+                "[package]\nname = \"lib\"\n[lib]\npath = \"lib/root.rs\"\n",
+            ),
+            ("crates/user/Cargo.toml", USER_OF_DIR_LIB),
+        ];
+        let snap = named_workspace("crates/lib/lib/root.rs", &custom, vec![]);
+        let plan = plan_for(snap, &["f"]);
+        assert!(!plan.fallback_to_full, "{plan:?}");
+        let snap = named_workspace(
+            "crates/lib/lib/root.rs",
+            &custom,
+            vec![hidden("h", "pub fn h() { lib::generated::f() }", &[])],
+        );
+        let plan = plan_for(snap, &["f"]);
+        assert!(plan.fallback_to_full, "{plan:?}");
+        assert!(plan.fallback_reason.unwrap().contains("names `lib::…::f`"));
     }
 
     #[test]

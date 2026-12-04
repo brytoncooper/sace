@@ -1324,22 +1324,165 @@ impl ClaimGuard {
     }
 
     fn release(&self) {
-        match self.backend.idempotency_log() {
-            Some(log) => log.abandon(
-                &self.scope.1,
-                &durable_idempotency_key(&self.scope),
-                &self.fingerprint,
-            ),
-            None => self.table.abandon_idempotent(&self.scope),
-        }
+        abandon_claim(&*self.backend, &self.table, &self.scope, &self.fingerprint);
     }
 }
 
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
-        if !self.settled {
-            self.release();
+        if self.settled {
+            return;
         }
+        self.settled = true;
+        let release = ClaimRelease {
+            scope: std::mem::take(&mut self.scope),
+            fingerprint: std::mem::take(&mut self.fingerprint),
+            backend: Arc::clone(&self.backend),
+            table: Arc::clone(&self.table),
+        };
+        // Abandoning writes the durable `SQLite` log behind a bounded `SQLITE_BUSY` backoff that
+        // sleeps (#296), so it never runs on the dropping thread: that may be a Tokio async
+        // worker (a cancelled or panicked call). Outside any runtime there is no async worker
+        // to stall, and it runs inline.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || release.run())),
+            Err(_) => release.run(),
+        }
+    }
+}
+
+/// The claim of an unsettled [`ClaimGuard`], moved out of its `Drop` to be abandoned on a
+/// blocking thread (#296). Plain data with no `Drop` of its own: a release that a shutting-down
+/// runtime discards unrun is never re-dispatched (the key then answers "in flight" until the
+/// retention prune, exactly like a crash).
+struct ClaimRelease {
+    scope: IdempotencyScope,
+    fingerprint: String,
+    backend: Arc<dyn McpBackend>,
+    table: Arc<SessionTable>,
+}
+
+impl ClaimRelease {
+    fn run(self) {
+        abandon_claim(&*self.backend, &self.table, &self.scope, &self.fingerprint);
+    }
+}
+
+/// Drop the claim of `scope` (no final reply was produced) in the backend's durable log when it
+/// keeps one, else in the transport's RAM table. The durable path may sleep through a bounded
+/// `SQLITE_BUSY` retry: call it from a blocking thread, never a Tokio async worker.
+fn abandon_claim(
+    backend: &dyn McpBackend,
+    table: &SessionTable,
+    scope: &IdempotencyScope,
+    fingerprint: &str,
+) {
+    match backend.idempotency_log() {
+        Some(log) => log.abandon(&scope.1, &durable_idempotency_key(scope), fingerprint),
+        None => table.abandon_idempotent(scope),
+    }
+}
+
+#[cfg(test)]
+mod claim_release_off_worker_tests {
+    use super::{ClaimGuard, IdempotencyClaim, IdempotencyLog, McpBackend, SessionTable};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    /// A durable log whose `abandon` stalls (a busy WAL) until the test opens its gate, then
+    /// reports the thread it ran on and whether the gate opened before its patience ran out.
+    struct GatedLog {
+        gate: Mutex<mpsc::Receiver<()>>,
+        report: Mutex<mpsc::Sender<(ThreadId, bool)>>,
+    }
+
+    impl IdempotencyLog for GatedLog {
+        fn claim(&self, _agent_id: &str, _key: &str, _fingerprint: &str) -> IdempotencyClaim {
+            IdempotencyClaim::Fresh
+        }
+
+        fn finish(&self, _agent_id: &str, _key: &str, _fingerprint: &str, _reply: &Value) {}
+
+        fn abandon(&self, _agent_id: &str, _key: &str, _fingerprint: &str) {
+            let opened = self
+                .gate
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            let report = self.report.lock().unwrap().clone();
+            report.send((std::thread::current().id(), opened)).unwrap();
+        }
+    }
+
+    struct GatedBackend(GatedLog);
+
+    impl McpBackend for GatedBackend {
+        fn handle_jsonrpc(&self, _session_key: &str, _msg: &Value) -> Option<Value> {
+            None
+        }
+
+        fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
+            Some(&self.0)
+        }
+    }
+
+    /// #296: an unsettled claim dropped on a Tokio async worker (a cancelled or panicked call)
+    /// is abandoned on a blocking thread. `Drop` returns at once instead of sleeping through
+    /// the durable log's `SQLITE_BUSY` backoff on the worker: the stalled `abandon` only
+    /// completes because the test, already past the drop, opens its gate.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unsettled_claim_dropped_on_an_async_worker_is_abandoned_off_it() {
+        let (gate, gate_rx) = mpsc::channel();
+        let (report_tx, report) = mpsc::channel();
+        let backend: Arc<dyn McpBackend> = Arc::new(GatedBackend(GatedLog {
+            gate: Mutex::new(gate_rx),
+            report: Mutex::new(report_tx),
+        }));
+        let claim = ClaimGuard::new(
+            backend,
+            Arc::new(SessionTable::new()),
+            ("repo".into(), "agent".into(), "s\u{1f}key".into()),
+            "fp".into(),
+        );
+        let worker = std::thread::current().id();
+        drop(claim);
+        gate.send(()).unwrap();
+        let (released_on, opened) =
+            tokio::task::spawn_blocking(move || report.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .expect("the dropped claim must still be abandoned");
+        assert!(
+            opened,
+            "Drop blocked the async worker on the stalled abandon"
+        );
+        assert_ne!(released_on, worker, "abandoned on the async worker itself");
+    }
+
+    /// A settled claim releases nothing when dropped, inside a runtime too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_settled_claim_releases_nothing_on_drop() {
+        let (_gate, gate_rx) = mpsc::channel();
+        let (report_tx, report) = mpsc::channel();
+        let backend: Arc<dyn McpBackend> = Arc::new(GatedBackend(GatedLog {
+            gate: Mutex::new(gate_rx),
+            report: Mutex::new(report_tx),
+        }));
+        let claim = ClaimGuard::new(
+            backend,
+            Arc::new(SessionTable::new()),
+            ("repo".into(), "agent".into(), "s\u{1f}done".into()),
+            "fp".into(),
+        );
+        claim.finish(&serde_json::json!({ "jsonrpc": "2.0", "result": 1 }));
+        tokio::task::yield_now().await;
+        assert!(
+            report.recv_timeout(Duration::from_millis(50)).is_err(),
+            "a finished claim must not be abandoned"
+        );
     }
 }
 
@@ -1659,6 +1802,28 @@ fn prepare_measured_call<E: McpEnv>(
     }
 }
 
+/// [`prepare_measured_call`] on a blocking thread (#296): taking the idempotency claim (a
+/// durable `SQLite` reservation with a bounded `SQLITE_BUSY` retry), the durable tx-binding
+/// lookup and a refused call's abandon must never stall a Tokio worker, exactly like
+/// [`finish_tool_call_blocking`]. A fresh claim travels inside the returned [`PreparedCall`];
+/// if this future is dropped first, or the task panics, its [`ClaimGuard`] still releases it.
+async fn prepare_measured_call_blocking<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    msg: &Value,
+) -> Result<PreparedCall, Dispatch> {
+    let worker_ctx = ctx.clone();
+    let worker_msg = msg.clone();
+    tokio::task::spawn_blocking(move || prepare_measured_call(&worker_ctx, &worker_msg))
+        .await
+        .unwrap_or_else(|_| {
+            Err(Dispatch::Reply(rpc_error(
+                msg.get("id").cloned().unwrap_or(Value::Null),
+                rpc_code::INTERNAL_ERROR,
+                "could not prepare tool call",
+            )))
+        })
+}
+
 fn record_telemetry<E: McpEnv>(
     ctx: &CallCtx<E>,
     event: Option<MetricEvent>,
@@ -1858,7 +2023,7 @@ fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> 
 async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
     let started = request_log::now();
     let labels = rpc_labels(msg);
-    let call = match prepare_measured_call(ctx, msg) {
+    let call = match prepare_measured_call_blocking(ctx, msg).await {
         Ok(call) => call,
         Err(answer) => {
             log_rpc(&ctx.repo_id, labels, &answer, started, false);
@@ -2078,7 +2243,7 @@ async fn post_mcp<E: McpEnv>(
         && let Some(mode) = stream_mode(&headers, format, single)
     {
         let session_id = ctx.session_id.clone();
-        let resp = stream_tool_call(ctx, single, mode, format);
+        let resp = stream_tool_call(ctx, single, mode, format).await;
         return with_session_header(resp, &session_id);
     }
     let mut outcomes = Vec::with_capacity(messages.len());
@@ -2192,7 +2357,7 @@ fn progress_notification(token: &Value, progress: u64, tool: &str, elapsed: Dura
 /// Execution and its bookkeeping (idempotency record, tx ownership, notifications, metrics) run
 /// on a detached task that owns the call: a client that disconnects mid-call never leaves its
 /// `Idempotency-Key` in flight, and a stalled reader only drops ticks.
-fn stream_tool_call<E: McpEnv>(
+async fn stream_tool_call<E: McpEnv>(
     ctx: CallCtx<E>,
     msg: &Value,
     mode: StreamMode,
@@ -2200,7 +2365,7 @@ fn stream_tool_call<E: McpEnv>(
 ) -> Response {
     let requested_at = request_log::now();
     let labels = rpc_labels(msg);
-    let call = match prepare_measured_call(&ctx, msg) {
+    let call = match prepare_measured_call_blocking(&ctx, msg).await {
         Ok(call) => call,
         Err(answer) => {
             log_rpc(&ctx.repo_id, labels, &answer, requested_at, false);

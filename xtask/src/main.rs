@@ -6,12 +6,16 @@
 //! cargo xtask check-sorry                                # fail on `sorry`/`admit`/`axiom` in proofs/
 //! cargo xtask check-harness                              # fail on unit tests in `test = false` crates
 //! cargo xtask check-clippy-config                        # per-crate clippy.toml must include the root
+//! cargo xtask check-architecture                         # language/async/global-state/proof boundaries
 //! cargo xtask check-ui                                   # dashboard bundle fresh + token-only CSS/HTML
 //! ```
 //! The default CI runs the core adapter suites and Lean proofs. Use `--all-adapters` for
 //! experimental adapter suites and `--quint` for the full model suite. With `cargo-nextest` on
 //! `PATH` the workspace tests run as `cargo nextest run --profile ci` (every test, benchmarks
 //! included) plus `cargo test --doc`; without it, as `cargo test`.
+//!
+//! `check-architecture` (see [`arch`]) runs inside `ci` and also after `check-clippy-config`, so
+//! the existing `rust-lint` CI step enforces it.
 //!
 //! `cargo xtask test` is the local loop: `--fast` (default) the pure-core nextest profile,
 //! `--impacted` only what SACE's symbol graph says the branch's changes reach
@@ -25,6 +29,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
+mod arch;
 
 /// Lean tokens that weaken a proof: `sorry`/`admit` leave goals open; a user `axiom` adds an
 /// unproven assumption (the proofs may rely only on Lean core's `propext`/`Quot.sound`/...).
@@ -53,11 +59,14 @@ fn main() -> ExitCode {
         Some("check-harness") => check_harness(&repo_root()).map(|n| {
             println!("check-harness: OK ({n} `test = false` crates have no #[cfg(test)] code)");
         }),
-        Some("check-clippy-config") => check_clippy_config(&repo_root()).map(|n| {
+        Some("check-clippy-config") => check_clippy_config(&repo_root()).and_then(|n| {
             println!(
                 "check-clippy-config: OK ({n} per-crate clippy.toml files include every root rule)"
             );
+            // The `rust-lint` CI step runs this task, so the architecture rules ride along.
+            check_architecture_task()
         }),
+        Some("check-architecture") => check_architecture_task(),
         Some("check-ui") => check_ui(&repo_root()).map(|n| {
             println!("check-ui: OK ({n} token-only UI assets, dist/app.js matches src/*.ts)");
         }),
@@ -78,6 +87,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// `cargo xtask check-architecture`: the [`arch`] rules over the repository.
+fn check_architecture_task() -> Result {
+    arch::check_architecture(&repo_root()).map(|n| {
+        println!("check-architecture: OK ({n} files, rules A-D: language, async, globals, proofs)");
+    })
+}
+
 fn print_help() {
     println!(
         "cargo xtask <task>\n\n\
@@ -91,7 +107,10 @@ fn print_help() {
            --bench only the benchmarks, --full every test (the CI profile).\n  \
          check-sorry           fail if proofs/**/*.lean contains sorry/admit/axiom\n  \
          check-harness         fail if a `test = false` crate grows #[cfg(test)] code\n  \
-         check-clippy-config   fail if a per-crate clippy.toml drops a root rule\n  \
+         check-clippy-config   fail if a per-crate clippy.toml drops a root rule\n    \
+           (then runs check-architecture)\n  \
+         check-architecture    fail on language heuristics in the core, blocking sleeps in\n    \
+           async MCP handlers, unlisted process-global statics, or 1-step Quint sims\n  \
          check-ui              fail if ui/dist/app.js is stale or ui CSS/HTML has a raw `#`"
     );
 }
@@ -192,6 +211,12 @@ fn ci_steps(ci: &mut Ci, flags: &[String]) -> Result {
     ci.record("clippy-config", started);
     println!(
         "check-clippy-config: OK ({configs} per-crate clippy.toml files include every root rule)"
+    );
+    let started = timer();
+    let scanned = arch::check_architecture(&ci.root)?;
+    ci.record("architecture", started);
+    println!(
+        "check-architecture: OK ({scanned} files, rules A-D: language, async, globals, proofs)"
     );
     let mut scope = vec!["--workspace"];
     if !all_adapters {

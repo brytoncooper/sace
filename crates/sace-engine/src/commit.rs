@@ -920,6 +920,51 @@ fn reanalyze_writes(
     Ok(out)
 }
 
+/// What a staging call checks before it returns (#296).
+///
+/// Only staging is affected: [`CommitEngine::commit`] always re-extracts, re-checks the
+/// repository policy and runs the full (non-advisory) Phase 1 validation with the real adapter,
+/// whatever mode the tx was staged in, so no mode can land an unchecked commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageMode {
+    /// Interactive single-step staging: every call admits the staged overlay through the
+    /// repository policy, then runs the adapter's advisory (possibly compiler-backed)
+    /// validation and returns its diagnostics.
+    #[default]
+    Validate,
+    /// One step of a multi-step tool call (`write_file`, `stage_batch`, `move_containers`,
+    /// `rename_symbol`, `codegen`): every write is still re-analysed (refs, contract, doc) and
+    /// structurally checked, but the per-step policy check and advisory validation are deferred
+    /// to [`CommitEngine::finish_deferred`], which checks the policy ONCE on the finished write
+    /// set and (optionally) validates it ONCE, instead of once per step on half-applied edits.
+    Deferred,
+}
+
+/// A multi-step staging unit opened by [`CommitEngine::begin_deferred`]: the tx's checkpoint and
+/// the stage mode to restore. Close it with exactly one of [`CommitEngine::finish_deferred`]
+/// (policy + optional validation, all-or-nothing) or [`CommitEngine::abandon_deferred`] (roll
+/// the tx back). Units nest: an inner unit (e.g. a `write_file` op of a `stage_batch`) leaves the
+/// policy check and validation to the outermost one.
+#[derive(Debug)]
+#[must_use = "close a deferred stage with finish_deferred or abandon_deferred"]
+pub struct DeferredStage {
+    checkpoint: TxHandle,
+    outer: StageMode,
+}
+
+impl DeferredStage {
+    /// The tx this unit stages into.
+    pub fn tx_id(&self) -> TxId {
+        self.checkpoint.tx_id
+    }
+
+    /// Whether this unit runs inside another deferred unit, which then owns the policy check and
+    /// the validation of the finished tx.
+    pub fn is_nested(&self) -> bool {
+        self.outer == StageMode::Deferred
+    }
+}
+
 /// Core commit engine coordinating handle-only transactions against an `ObjectStore`.
 #[derive(Debug)]
 pub struct CommitEngine {
@@ -941,6 +986,8 @@ pub struct CommitEngine {
     caller_policy_scope: sace_model::CallerPolicyScope,
     /// Unresolved-edge ratchet stamped on every new tx (default [`UnresolvedRatchet::Off`]).
     unresolved_ratchet: UnresolvedRatchet,
+    /// What staging calls check ([`StageMode::Validate`] outside a [`DeferredStage`]).
+    stage_mode: StageMode,
 }
 
 static NEXT_ENGINE_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -963,6 +1010,7 @@ impl CommitEngine {
             test_classifier: crate::policy::no_test_classification,
             caller_policy_scope: sace_model::CallerPolicyScope::unrestricted_admin(),
             unresolved_ratchet: UnresolvedRatchet::Off,
+            stage_mode: StageMode::Validate,
         }
     }
 
@@ -1091,6 +1139,7 @@ impl CommitEngine {
     }
 
     /// Run an existing staging operation and admit the resulting overlay only if policy allows it.
+    /// In [`StageMode::Deferred`] the policy check is left to [`Self::finish_deferred`].
     fn stage_with_policy<T>(
         &mut self,
         store: &dyn ObjectStore,
@@ -1098,28 +1147,114 @@ impl CommitEngine {
         tx_id: TxId,
         stage: impl FnOnce(&mut Self) -> Result<T, CommitError>,
     ) -> Result<T, CommitError> {
-        if !crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
+        if self.stage_mode == StageMode::Deferred
+            || !crate::policy::is_active(&self.policy, &self.caller_policy_scope)
+        {
             return stage(self);
         }
         let checkpoint = self.checkpoint_tx(tx_id)?;
         let result = stage(self).and_then(|value| {
-            let tx = self.tx(tx_id)?;
-            Self::check_commit_policy_with_adapter(
-                store,
-                tx,
-                &tx.base_snapshot_id,
-                &BTreeMap::new(),
-                &self.policy,
-                &self.caller_policy_scope,
-                self.test_classifier,
-                adapter,
-            )?;
+            self.check_staged_policy(store, adapter, tx_id)?;
             Ok(value)
         });
         if result.is_err() {
             self.restore_tx(checkpoint)?;
         }
         result
+    }
+
+    /// Admit EVERYTHING staged in `tx_id` (symbol writes with their re-extracted `refs`,
+    /// container creates / edits / deletes, order changes) through this engine's repository
+    /// policy and caller scope, exactly as `commit` will, against the tx base. `adapter` supplies
+    /// [`LanguageAdapter::module_requests`] for `forbid_import`. Every store error is returned.
+    ///
+    /// # Errors
+    /// `PolicyDenied`, `TxNotFound`, or the store error that prevented the check.
+    pub fn check_staged_policy(
+        &self,
+        store: &dyn ObjectStore,
+        adapter: Option<&dyn LanguageAdapter>,
+        tx_id: TxId,
+    ) -> Result<(), CommitError> {
+        let tx = self.tx(tx_id)?;
+        if !crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
+            return Ok(());
+        }
+        Self::check_commit_policy_with_adapter(
+            store,
+            tx,
+            &tx.base_snapshot_id,
+            &BTreeMap::new(),
+            &self.policy,
+            &self.caller_policy_scope,
+            self.test_classifier,
+            adapter,
+        )
+    }
+
+    /// What staging calls currently check (see [`StageMode`]).
+    pub fn stage_mode(&self) -> StageMode {
+        self.stage_mode
+    }
+
+    /// Open a multi-step staging unit on `tx_id` (see [`StageMode::Deferred`]): checkpoint the tx
+    /// and stage every following call without its per-step policy check or advisory validation,
+    /// until the returned [`DeferredStage`] is closed.
+    ///
+    /// # Errors
+    /// `TxNotFound`.
+    pub fn begin_deferred(&mut self, tx_id: TxId) -> Result<DeferredStage, CommitError> {
+        let checkpoint = self.checkpoint_tx(tx_id)?;
+        let outer = std::mem::replace(&mut self.stage_mode, StageMode::Deferred);
+        Ok(DeferredStage { checkpoint, outer })
+    }
+
+    /// Close `stage` keeping what it staged: check the repository policy ONCE on the finished
+    /// write set ([`Self::check_staged_policy`]), then, when `validate`, run ONE advisory
+    /// validation of the whole tx ([`Self::validate_staged`]). Returns `Some(diagnostics)` when
+    /// it validated, `None` when not asked to, or when `stage` is nested (the outermost unit
+    /// checks and validates the tx as a whole).
+    ///
+    /// All-or-nothing: on a policy denial or any store error the tx is restored to the
+    /// checkpoint of [`Self::begin_deferred`] and the error is returned.
+    ///
+    /// # Errors
+    /// `PolicyDenied`, `TxNotFound`, or a store error.
+    pub fn finish_deferred(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        stage: DeferredStage,
+        validate: bool,
+    ) -> Result<Option<Vec<Diagnostic>>, CommitError> {
+        self.stage_mode = stage.outer;
+        if stage.is_nested() {
+            return Ok(None);
+        }
+        let tx_id = stage.tx_id();
+        let checked = self
+            .check_staged_policy(store, Some(adapter), tx_id)
+            .and_then(|()| {
+                if validate {
+                    self.validate_staged(store, adapter, tx_id).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+        if checked.is_err() {
+            self.restore_tx(stage.checkpoint)?;
+        }
+        checked
+    }
+
+    /// Close `stage` discarding what it staged: the tx is restored to the checkpoint of
+    /// [`Self::begin_deferred`].
+    ///
+    /// # Errors
+    /// `TxNotFound` when the tx is no longer open (or was rebased) and cannot be restored.
+    pub fn abandon_deferred(&mut self, stage: DeferredStage) -> Result<(), CommitError> {
+        self.stage_mode = stage.outer;
+        self.restore_tx(stage.checkpoint)
     }
 
     /// Commit every tx begun from now on under `mode` (see [`check_unresolved_ratchet`]).
@@ -1736,10 +1871,24 @@ impl CommitEngine {
                     contract_override,
                 )
             })?;
-        Ok(adapter
-            .validate_scoped_with_hints(&overlay, &check_set, ValidationHints::ADVISORY)
+        Ok(self.advisory_check(adapter, &overlay, &check_set))
+    }
+
+    /// The per-step advisory validation of `to_check` on `overlay`, or nothing in
+    /// [`StageMode::Deferred`] (the unit validates the finished tx once).
+    fn advisory_check(
+        &self,
+        adapter: &dyn LanguageAdapter,
+        overlay: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+    ) -> Vec<Diagnostic> {
+        if self.stage_mode == StageMode::Deferred {
+            return Vec::new();
+        }
+        adapter
+            .validate_scoped_with_hints(overlay, to_check, ValidationHints::ADVISORY)
             .err()
-            .unwrap_or_default())
+            .unwrap_or_default()
     }
 
     fn stage_write_with_contract_inner(
@@ -2066,7 +2215,7 @@ impl CommitEngine {
         }
 
         let alive_callers: BTreeSet<SymbolId> = diags.iter().map(|d| d.symbol_id.clone()).collect();
-        if !alive_callers.is_empty() {
+        if !alive_callers.is_empty() && self.stage_mode == StageMode::Validate {
             let overlay = Self::overlay(
                 &base_slice,
                 &tx.writes,
@@ -2076,13 +2225,7 @@ impl CommitEngine {
                 0,
                 None,
             );
-            if let Err(more) = adapter.validate_scoped_with_hints(
-                &overlay,
-                &alive_callers,
-                ValidationHints::ADVISORY,
-            ) {
-                diags.extend(more);
-            }
+            diags.extend(self.advisory_check(adapter, &overlay, &alive_callers));
         }
         Ok(diags)
     }
@@ -2220,10 +2363,7 @@ impl CommitEngine {
         if check.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(adapter
-            .validate_scoped_with_hints(&overlay, &check, ValidationHints::ADVISORY)
-            .err()
-            .unwrap_or_default())
+        Ok(self.advisory_check(adapter, &overlay, &check))
     }
 
     /// Interactive `rebase_tx` (§4.2, §5.3):
@@ -2500,7 +2640,10 @@ impl CommitEngine {
     }
 
     /// [`Self::phase1_check_full`]; `advisory` marks a check whose failures are only reported
-    /// (`validate_staged`) and that `commit` repeats without it ([`ValidationHints::advisory`]).
+    /// ([`Self::validate_staged`]) and that `commit` repeats without it
+    /// ([`ValidationHints::advisory`]). Every check that predicts or gates a commit (`commit`,
+    /// [`phase1_check_delta`], so `preview_tx`'s `would_commit`) passes `false`: an advisory check
+    /// may skip reverse dependents (e.g. of a crate-private edit) that the commit still checks.
     fn phase1_check_with(
         adapter: &dyn LanguageAdapter,
         check_snapshot: &Snapshot,
