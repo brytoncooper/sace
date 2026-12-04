@@ -69,7 +69,8 @@ module gc {
     reclaimed' = reclaimed, lastDeleted' = lastDeleted, postSweep' = false,
   }
 
-  /// `delete_ref` / `delete_branch`: refuses `main` and any ref an open transaction targets.
+  /// `delete_ref` / `delete_branch` (`CommitEngine::delete_ref`, the single engine-level guard,
+  /// #256): refuses `main` and any ref an open transaction targets.
   /// Planted bugs skip one guard each.
   action deleteRef(r: str): bool = all {
     refs.keys().contains(r),

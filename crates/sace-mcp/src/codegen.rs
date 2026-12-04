@@ -461,13 +461,17 @@ mod tests {
 
         impl Fixture {
             fn new(command: &str, arguments: &str) -> Self {
+                Self::with_extra_config(command, arguments, "")
+            }
+
+            fn with_extra_config(command: &str, arguments: &str, extra: &str) -> Self {
                 let root = ScratchDir::create().unwrap();
                 fs::create_dir(root.path().join("generated")).unwrap();
                 fs::write(root.path().join("generated/out.txt"), "before\n").unwrap();
                 fs::write(root.path().join("outside.txt"), "outside\n").unwrap();
                 fs::write(
                     root.path().join("sace.toml"),
-                    format!("[codegen.gen]\ncommand = '{command}'\nargs = {arguments}\nallowed_output_paths = ['generated/*.txt']\n"),
+                    format!("[codegen.gen]\ncommand = '{command}'\nargs = {arguments}\nallowed_output_paths = ['generated/*.txt']\n{extra}"),
                 )
                 .unwrap();
                 let adapter = RouterAdapter::new()
@@ -517,6 +521,40 @@ mod tests {
                     0
                 );
             }
+        }
+
+        /// #215: generated outputs are staged under the repository policy like any staged
+        /// write: a scoped caller cannot regenerate a protected output; an admin can.
+        #[test]
+        fn codegen_outputs_are_checked_against_the_repository_policy() {
+            use sace_model::CallerPolicyScope;
+            let mut fixture = Fixture::with_extra_config(
+                "awk",
+                r#"['BEGIN { print "after" > "generated/out.txt" }']"#,
+                "[policy]\nprotected_paths = ['generated/**']\n",
+            );
+            fixture.server.set_caller_policy_scope(CallerPolicyScope {
+                agent_id: "scoped".into(),
+                ..CallerPolicyScope::default()
+            });
+            let response = fixture.run("gen");
+            assert!(!response.ok, "{}", response.result);
+            assert!(
+                response.result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("policy_denied"),
+                "{}",
+                response.result
+            );
+            fixture.assert_empty();
+
+            fixture
+                .server
+                .set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+            let response = fixture.run("gen");
+            assert!(response.ok, "{}", response.result);
+            assert_eq!(response.result["staged_symbols"], 1);
         }
 
         #[test]

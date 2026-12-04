@@ -294,6 +294,32 @@ impl<'s> CommitGraph<'s> {
         if undecidable { None } else { Some(out) }
     }
 
+    /// The commit on `head`'s first-parent chain that brought `x` into `head`'s history: the
+    /// chain commit `m` with `x ∈ ancestors(m)` but `x ∉ ancestors(m.parents[0])` (for a merge
+    /// commit, `m.parents[0]` is the target's pre-merge HEAD). `x` itself when it is on the
+    /// chain. `None` when `x` is not an ancestor of `head`, or the chain is not loadable.
+    pub fn first_parent_merge_point(&mut self, head: &str, x: &str) -> Option<CommitId> {
+        if !self.is_ancestor(x, head) {
+            return None;
+        }
+        let mut cur = head.to_string();
+        let mut seen = BTreeSet::new();
+        loop {
+            // A cycle (corrupt store) has no merge point.
+            if !seen.insert(cur.clone()) {
+                return None;
+            }
+            let node = self.node(&cur)?;
+            let Some(first) = node.parents.first() else {
+                return Some(cur);
+            };
+            if !self.is_ancestor(x, first) {
+                return Some(cur);
+            }
+            cur.clone_from(first);
+        }
+    }
+
     /// Whether `x` is on the first-parent chain of `head` (reflexive). Walks `parents[0]` from
     /// `head` only down to `seq(x)`; the chain walked so far is memoized per `head`.
     pub fn on_first_parent_chain(&mut self, head: &str, x: &str) -> bool {

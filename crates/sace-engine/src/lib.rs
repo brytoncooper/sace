@@ -24,9 +24,9 @@ pub use commit::{
     load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
 };
 pub use commit::{
-    CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, RebaseReport, TxHandle, TxId,
-    apply_overlay, apply_overlay_full, merge_imports, reconcile_members, same_container_meta,
-    validate_container_path,
+    CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, PROTECTED_REF, RebaseReport,
+    TxHandle, TxId, apply_overlay, apply_overlay_full, merge_imports, reconcile_members,
+    same_container_meta, validate_container_path,
 };
 pub use commit::{phase2_cas_delta_with_policy, reanalyze_tx_delta};
 pub use cross_lang::{
@@ -39,6 +39,7 @@ pub use graph_audit::{
 };
 pub use impact::{ImpactTestPlan, ImpactedTest, find_impacted_tests, find_impacted_tests_in_tx};
 pub use merge::{FastForward, MergeConflict, MergeEngine, MergeOutcome, classify_fast_forward};
+pub use policy::PolicyContext;
 pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};

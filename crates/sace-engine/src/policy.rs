@@ -3,11 +3,80 @@
 pub(crate) use evaluation::{check_path, check_tx, is_active};
 pub use evaluation::{normalize_policy_path, policy_glob_matches};
 
+use sace_model::{CallerPolicyScope, PolicyViolation, RepoPolicy, Snapshot};
+
 /// Test recognition supplied by the application that owns runner conventions.
 pub type TestClassifier = fn(&sace_model::SymbolVersion, &str) -> bool;
 
 pub(crate) fn no_test_classification(_: &sace_model::SymbolVersion, _: &str) -> bool {
     false
+}
+
+/// Mandatory policy context of every ref-advancing merge (issue #212).
+///
+/// [`crate::MergeEngine::merge_into_ref_with_resolutions`] cannot be called without one, so a
+/// merge (clean, or with caller-supplied conflict `resolutions`) can never land a change that a
+/// staged commit of the same caller would be denied: the merged snapshot is checked against the
+/// target's pre-merge HEAD with exactly the rules of a commit ([`Self::check_change`]).
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyContext<'a> {
+    /// A write requested by an authenticated (or explicitly trusted) caller: every symbol and
+    /// container the merge changes on the target is checked against `policy` and `caller`.
+    Caller {
+        policy: &'a RepoPolicy,
+        caller: &'a CallerPolicyScope,
+        classify: TestClassifier,
+    },
+    /// Importing history that was already published outside SACE (a Git pull / sync of the
+    /// tracking ref, or a host-driven `ours` auto-resolution of such an import). No caller
+    /// authored the merged bodies, so there is no caller scope to check them against.
+    TrustedImport,
+}
+
+impl<'a> PolicyContext<'a> {
+    /// The context of `caller` writing under `policy`, without test recognition.
+    #[must_use]
+    pub fn caller(policy: &'a RepoPolicy, caller: &'a CallerPolicyScope) -> Self {
+        Self::Caller {
+            policy,
+            caller,
+            classify: no_test_classification,
+        }
+    }
+
+    /// The same context with application-owned test recognition.
+    #[must_use]
+    pub fn with_test_classifier(self, classify: TestClassifier) -> Self {
+        match self {
+            Self::Caller { policy, caller, .. } => Self::Caller {
+                policy,
+                caller,
+                classify,
+            },
+            Self::TrustedImport => Self::TrustedImport,
+        }
+    }
+
+    /// Check the change from `before` (the target's pre-merge HEAD) to `after` (the snapshot
+    /// that would land) exactly as a commit's write set is checked: every changed, created,
+    /// deleted or moved symbol and every changed or deleted container.
+    ///
+    /// # Errors
+    /// The first [`PolicyViolation`] found.
+    pub fn check_change(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+    ) -> Result<(), Box<PolicyViolation>> {
+        match self {
+            Self::Caller {
+                policy,
+                caller,
+                classify,
+            } => evaluation::check_snapshot_change(before, after, policy, caller, *classify),
+            Self::TrustedImport => Ok(()),
+        }
+    }
 }
 
 mod evaluation {
@@ -552,6 +621,178 @@ mod evaluation {
                 dependency_paths: &dep_paths,
             };
             evaluate_commit_policy(policy, caller, [edit]).map_err(denied)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the policy-relevant content of a symbol is unchanged (provenance stamps,
+    /// `sym_ver` and rank are ignored: re-stamping a symbol is not a write of its content).
+    fn same_content(a: &SymbolVersion, b: &SymbolVersion) -> bool {
+        a.alive == b.alive
+            && a.body_hash == b.body_hash
+            && a.body == b.body
+            && a.container_id == b.container_id
+            && a.kind == b.kind
+            && a.refs == b.refs
+    }
+
+    /// Evaluate the change `before -> after` of two whole snapshots (a merge's effective write
+    /// set against the target's pre-merge HEAD) with the rules [`check_tx`] applies to a
+    /// transaction: both endpoints of a moved symbol, the content rules of every changed live
+    /// symbol, and the old and new path of every changed or deleted container.
+    pub(crate) fn check_snapshot_change(
+        before: &sace_model::Snapshot,
+        after: &sace_model::Snapshot,
+        policy: &RepoPolicy,
+        caller: &CallerPolicyScope,
+        classify: super::TestClassifier,
+    ) -> Result<(), Box<PolicyViolation>> {
+        use std::collections::BTreeSet;
+
+        // An inactive policy is the default one, so not even the `sace.toml` guard applies.
+        if !is_active(policy, caller) {
+            return Ok(());
+        }
+        let container_after = |id: &str| {
+            after
+                .containers
+                .get(id)
+                .or_else(|| before.containers.get(id))
+        };
+        let ids: BTreeSet<&String> = before.symbols.keys().chain(after.symbols.keys()).collect();
+        for id in ids {
+            let old = before.symbols.get(id).filter(|sv| sv.alive);
+            let Some(new) = after.symbols.get(id) else {
+                // Vanished outright (not tombstoned): a deletion at its old path.
+                if let Some(old) = old
+                    && let Some(container) = before.containers.get(&old.container_id)
+                {
+                    let edit = PolicyEdit {
+                        classify,
+                        path: &container.path_meta,
+                        before: Some(old),
+                        after: None,
+                        imports: &[],
+                        dependency_paths: &[],
+                    };
+                    evaluate_stage_policy(policy, caller, &edit)?;
+                }
+                continue;
+            };
+            if old.is_none() && !new.alive {
+                continue;
+            }
+            if old.is_some_and(|old| same_content(old, new)) {
+                continue;
+            }
+            let Some(next) = container_after(&new.container_id) else {
+                return Err(Box::new(PolicyViolation {
+                    rule_id: "path".into(),
+                    code: "container_not_found".into(),
+                    path: String::new(),
+                    symbol_id: Some(id.clone()),
+                    reason: format!(
+                        "container `{}` of the merged symbol is missing",
+                        new.container_id
+                    ),
+                    fix_hint: "Merge the container together with its symbols.".into(),
+                }));
+            };
+            if let Some(prev) = old.and_then(|sv| before.containers.get(&sv.container_id))
+                && prev.path_meta != next.path_meta
+            {
+                let source = PolicyEdit {
+                    classify,
+                    path: &prev.path_meta,
+                    before: old,
+                    after: Some(new),
+                    imports: &[],
+                    dependency_paths: &[],
+                };
+                let path = normalize_policy_path(source.path).map_err(|reason| {
+                    violation(
+                        &source,
+                        "path",
+                        "invalid_path",
+                        reason,
+                        "Use a clean repository-relative path.",
+                    )
+                })?;
+                check_scope(policy, caller, &source, &path)?;
+                check_test_weakening(
+                    policy,
+                    &source,
+                    &path,
+                    prev.kind.eq_ignore_ascii_case("test"),
+                )?;
+            }
+            let dep_paths: Vec<String> = if new.alive && !policy.forbid_imports.is_empty() {
+                new.resolved_deps()
+                    .iter()
+                    .filter_map(|dep| after.symbols.get(dep))
+                    .filter_map(|dep| container_after(&dep.container_id))
+                    .map(|c| c.path_meta.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let edit = PolicyEdit {
+                classify,
+                path: &next.path_meta,
+                before: old,
+                after: Some(new),
+                imports: if new.alive && !policy.forbid_imports.is_empty() {
+                    &next.external_imports
+                } else {
+                    &[]
+                },
+                dependency_paths: &dep_paths,
+            };
+            evaluate_stage_policy(policy, caller, &edit)?;
+            if next.kind.eq_ignore_ascii_case("test") {
+                check_test_weakening(policy, &edit, &next.path_meta, true)?;
+            }
+        }
+        let containers: BTreeSet<&String> = before
+            .containers
+            .keys()
+            .chain(after.containers.keys())
+            .collect();
+        for id in containers {
+            let old = before.containers.get(id);
+            let new = after.containers.get(id);
+            if crate::commit::same_container_meta(old, new) {
+                continue;
+            }
+            if let Some(old) = old.filter(|old| new.is_none_or(|n| n.path_meta != old.path_meta)) {
+                let edit = PolicyEdit {
+                    classify,
+                    path: &old.path_meta,
+                    before: None,
+                    after: None,
+                    imports: &[],
+                    dependency_paths: &[],
+                };
+                evaluate_stage_policy(policy, caller, &edit)?;
+            }
+            let Some(new) = new else {
+                continue;
+            };
+            let dep_paths: Vec<String> = new
+                .dep_order
+                .iter()
+                .filter_map(|dep| container_after(&dep.container_id))
+                .map(|target| target.path_meta.clone())
+                .collect();
+            let edit = PolicyEdit {
+                classify,
+                path: &new.path_meta,
+                before: None,
+                after: None,
+                imports: &new.external_imports,
+                dependency_paths: &dep_paths,
+            };
+            evaluate_stage_policy(policy, caller, &edit)?;
         }
         Ok(())
     }

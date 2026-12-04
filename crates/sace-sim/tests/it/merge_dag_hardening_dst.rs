@@ -189,9 +189,15 @@ impl Rng {
 fn merge_step(store: &mut MemoryStore, adapter: &MockAdapter, target: &str, source: &str) {
     let before = store.get_ref(target).unwrap();
     let src = store.get_ref(source).unwrap();
-    let result =
-        MergeEngine::merge_into_ref(store, adapter, std::slice::from_ref(&src), target, "dst")
-            .unwrap();
+    let result = MergeEngine::merge_into_ref(
+        store,
+        adapter,
+        std::slice::from_ref(&src),
+        target,
+        "dst",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap();
     match result {
         Ok(merge) => {
             assert_eq!(merge.parents[0], before, "parents[0] is the target HEAD");
@@ -303,6 +309,7 @@ fn criss_cross_merge_has_two_bases_and_target_first_parent() {
         std::slice::from_ref(&b.commit_id),
         "b1",
         "x",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -312,6 +319,7 @@ fn criss_cross_merge_has_two_bases_and_target_first_parent() {
         std::slice::from_ref(&a.commit_id),
         "b2",
         "y",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -332,6 +340,7 @@ fn criss_cross_merge_has_two_bases_and_target_first_parent() {
         std::slice::from_ref(&y.commit_id),
         "b1",
         "m",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -362,6 +371,7 @@ fn second_parent_descendant_is_not_a_first_parent_fast_forward() {
         std::slice::from_ref(&m.commit_id),
         "b1",
         "s",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -403,6 +413,7 @@ fn revert_then_remerge_reports_previously_undone_merge() {
         std::slice::from_ref(&f1.commit_id),
         "main",
         "m",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -423,6 +434,7 @@ fn revert_then_remerge_reports_previously_undone_merge() {
         std::slice::from_ref(&f2.commit_id),
         "main",
         "m",
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap_err();
@@ -454,6 +466,7 @@ fn revert_then_remerge_reports_previously_undone_merge() {
         "main",
         "m",
         &BTreeMap::from([("s1".to_string(), feature_body.clone())]),
+        &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
     .unwrap();
@@ -465,4 +478,152 @@ fn revert_then_remerge_reports_previously_undone_merge() {
             .locals
             .contains("more")
     );
+}
+
+/// Issue #257: revert of a MULTI-commit branch. `b1` edits `s1` in two commits, `main` merges
+/// it and reverts `s1` to its pre-merge body; the re-merge must report the undone merge (the
+/// pre-merge TARGET body, not the last branch commit's first parent, is what the revert
+/// restored), and a resolution re-applies the branch body.
+#[test]
+fn multi_commit_revert_then_remerge_reports_previously_undone_merge() {
+    let adapter = MockAdapter::sound();
+    let (mut store, root) = repo();
+    let first = edited_body(&store, "b1", "s1", "first");
+    commit_bodies(&mut store, &adapter, "b1", &[("s1", first)]);
+    let second = edited_body(&store, "b1", "s1", "second");
+    let f2 = commit_bodies(&mut store, &adapter, "b1", &[("s1", second.clone())]);
+    MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        std::slice::from_ref(&f2.commit_id),
+        "main",
+        "m",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap();
+    let bump = edited_body(&store, "main", "s5", "revert");
+    let revert = commit_bodies(
+        &mut store,
+        &adapter,
+        "main",
+        &[("s1", root.symbols["s1"].body.clone()), ("s5", bump)],
+    );
+    let more = edited_body(&store, "b1", "s2", "more");
+    let f3 = commit_bodies(&mut store, &adapter, "b1", &[("s2", more)]);
+
+    let conflicts = MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        std::slice::from_ref(&f3.commit_id),
+        "main",
+        "m",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        conflicts,
+        vec![MergeConflict::PreviouslyUndoneMerge {
+            symbol_id: "s1".into(),
+            merged_commit: f2.commit_id.clone(),
+            undoing_commit: revert.commit_id.clone(),
+        }]
+    );
+    assert_eq!(store.get_ref("main").unwrap(), revert.commit_id);
+
+    let resolved = MergeEngine::merge_into_ref_with_resolutions(
+        &mut store,
+        &adapter,
+        &[f3.commit_id],
+        "main",
+        "m",
+        &BTreeMap::from([("s1".to_string(), second.clone())]),
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(resolved.parents[0], revert.commit_id);
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert_eq!(head.symbols["s1"].body, second);
+    assert!(
+        MockBody::decode(&head.symbols["s2"].body)
+            .locals
+            .contains("more")
+    );
+}
+
+/// Issue #257: a symbol a branch CREATED, merged, then deleted on the target. The re-merge
+/// reports it as undone, and a resolution re-creates it (alive, with container membership)
+/// instead of failing unresolvably.
+#[test]
+fn target_deleted_symbol_is_resurrected_by_a_resolution() {
+    let adapter = MockAdapter::sound();
+    let (mut store, _) = repo();
+    let mut engine = CommitEngine::new(1);
+    let tx = engine.begin_tx(&mut store, "dst", "b1").unwrap();
+    let created = make_symbol("n", "n", "val", "m1", "1.0", &MockBody::default(), 7, None);
+    engine
+        .stage_write(&store, &adapter, tx, created, BTreeSet::new())
+        .unwrap();
+    let feat = engine.commit(&mut store, &adapter, tx).unwrap();
+    MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        std::slice::from_ref(&feat.commit_id),
+        "main",
+        "m",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap();
+
+    let tx = engine.begin_tx(&mut store, "dst", "main").unwrap();
+    let base = engine.active_tx(tx).unwrap().base_snapshot_id.clone();
+    let n = store.get_snapshot(&base).unwrap().symbols["n"].clone();
+    let branch_body = n.body.clone();
+    engine
+        .stage_write(&store, &adapter, tx, n.deleted(), BTreeSet::new())
+        .unwrap();
+    let delete = engine.commit(&mut store, &adapter, tx).unwrap();
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert!(!head.symbols.get("n").is_some_and(|sv| sv.alive));
+    let more = edited_body(&store, "b1", "s2", "more");
+    let f2 = commit_bodies(&mut store, &adapter, "b1", &[("s2", more)]);
+
+    let conflicts = MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        std::slice::from_ref(&f2.commit_id),
+        "main",
+        "m",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        conflicts,
+        vec![MergeConflict::PreviouslyUndoneMerge {
+            symbol_id: "n".into(),
+            merged_commit: feat.commit_id.clone(),
+            undoing_commit: delete.commit_id.clone(),
+        }]
+    );
+
+    let resolved = MergeEngine::merge_into_ref_with_resolutions(
+        &mut store,
+        &adapter,
+        &[f2.commit_id],
+        "main",
+        "m",
+        &BTreeMap::from([("n".to_string(), branch_body.clone())]),
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(resolved.parents[0], delete.commit_id);
+    let (_, head) = store.head_snapshot("main").unwrap();
+    assert!(head.symbols["n"].alive);
+    assert_eq!(head.symbols["n"].body, branch_body);
+    assert!(head.containers["m1"].members.contains(&"n".to_string()));
 }

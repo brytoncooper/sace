@@ -24,6 +24,7 @@
 
 use crate::mcp_http::{rpc_code, rpc_error};
 use crate::pressure::PressureLevel;
+use sace_mcp::tool_registry::ToolLane;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -645,14 +646,15 @@ pub fn cgroup_scope_enabled(switch: Option<&str>, path_var: Option<&std::ffi::Os
     })
 }
 
-/// The lane of one MCP `tools/call` (Model 27): `run_tests` is `Test`, `commit` / `preview_tx` on
-/// a tx are `Compile` (`validate_scoped`), everything else (reads, `stage_batch` and the other
-/// edits, `begin_tx`, `abort`) is `FastAst`.
+/// The lane of one MCP `tools/call` (Model 27), from the single tool registry
+/// ([`sace_mcp::tool_registry`], issue #215): `run_tests` / `run_codegen` are `Test`, `commit` /
+/// `preview_tx` on a tx are `Compile` (`validate_scoped`), everything else (reads, `stage_batch`
+/// and the other edits, `begin_tx`, `abort`) is `FastAst`.
 pub fn tool_lane(tool: &str, has_tx: bool) -> JobLane {
-    match (tool, has_tx) {
-        ("run_tests", _) => JobLane::Test,
-        ("commit" | "preview_tx", true) => JobLane::Compile,
-        _ => JobLane::FastAst,
+    match sace_mcp::tool_registry::ToolDescriptor::of(tool).scheduler_lane {
+        ToolLane::Test => JobLane::Test,
+        ToolLane::CompileOnTx if has_tx => JobLane::Compile,
+        ToolLane::CompileOnTx | ToolLane::FastAst => JobLane::FastAst,
     }
 }
 
@@ -769,6 +771,9 @@ mod admission_tests {
         assert_eq!(tool_lane("run_tests", true), JobLane::Test);
         assert_eq!(tool_lane("commit", true), JobLane::Compile);
         assert_eq!(tool_lane("preview_tx", true), JobLane::Compile);
+        // #215: generators are heavy external processes, admitted like tests.
+        assert_eq!(tool_lane("run_codegen", true), JobLane::Test);
+        assert_eq!(tool_lane("no_such_tool", true), JobLane::FastAst);
         for fast in [
             "read_symbol",
             "stage_batch",

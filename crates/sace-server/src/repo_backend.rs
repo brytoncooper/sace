@@ -41,6 +41,7 @@ use crate::registry::{RegistryError, RepoEntry, RepoHandle};
 use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
 use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
 use sace_mcp::test_runner::RunTestsCall;
+use sace_mcp::tool_registry::ToolDescriptor;
 use sace_mcp::{McpServer, SharedDepCache, ToolResponse};
 use sace_store_sqlite::SqliteStore;
 use sace_store_sqlite::durable_tx::{McpTxRow, McpTxState};
@@ -73,77 +74,37 @@ const INTERNAL_SESSION: &str = "sace-server-internal";
 /// the runtime's ONE dependency-index cache ([`SharedDepCache`]) and hold no tx between calls.
 pub const MCP_MAX_IDLE_READERS: usize = 16;
 
-/// Read-only tools that run WITHOUT a `tx_id` on the lock-free pooled read path
-/// ([`RepoHandle::mcp_pooled_read`]): reader servers over the repo's pooled read-only WAL
-/// connections, never the runtime's server lock or writer connection. Each one only reads its
-/// `ref` (default `main`) / commit ids; a write attempted through the read path is refused
-/// (`PooledReads`), so listing a writer here fails closed, never racing the writer connection.
-const POOLED_READ_TOOLS: [&str; 18] = [
-    "head",
-    "list_containers",
-    "search_symbols",
-    "grep_graph",
-    "read_symbol",
-    "read_symbols",
-    "read_neighborhood",
-    "read_container",
-    "callers",
-    "read_dependency",
-    "log_commits",
-    "commit_info",
-    "diff_refs",
-    "list_branches",
-    "find_impacted_tests",
-    "preview_merge",
-    "graph_health",
-    "list_unresolved",
-];
+/// Off-lock routing of MCP tools comes from the single tool registry
+/// ([`sace_mcp::tool_registry`], issue #215), never from per-host name tables:
+///
+/// - [`ToolDescriptor::pooled_read`]: read-only tools that run WITHOUT a `tx_id` on the
+///   lock-free pooled read path ([`RepoHandle::mcp_pooled_read`]): reader servers over the
+///   repo's pooled read-only WAL connections, never the runtime's server lock or writer
+///   connection. A write attempted through the read path is refused (`PooledReads`), so a
+///   writer registered as a pooled read fails closed, never racing the writer connection.
+/// - [`ToolDescriptor::tx_detached_read`]: read-only tools that, WITH a `tx_id`, run detached
+///   ([`RepoHandle::mcp_tx_read`]): the open tx is cloned under a microsecond server lock, then
+///   the read runs on a pooled reader holding that copy (issue #64).
+/// - [`ToolDescriptor::tx_detached_stage`]: staging tools that, WITH a `tx_id`, run detached
+///   ([`RepoHandle::mcp_tx_stage`]): Phase 1 marks the tx busy and clones it under a microsecond
+///   server lock; Phase 2 stages on a pooled reader holding that copy, holding NO runtime lock
+///   and NO writer connection (`run_codegen` runs its generator subprocess here); Phase 3
+///   installs the staged copy over the still-open tx and clears the mark in ONE microsecond
+///   critical section. Every one of them only READS the store (a write through the detached
+///   path is refused by `PooledReads`, failing closed).
+fn descriptor(tool: &str) -> ToolDescriptor {
+    ToolDescriptor::of(tool)
+}
 
-/// Read-only tools that, WITH a `tx_id`, run detached ([`RepoHandle::mcp_tx_read`]): the open
-/// tx is cloned under a microsecond server lock, then the read runs on a pooled reader holding
-/// that copy, over the repo's pooled read connections, so a tx-scoped read never waits for
-/// `begin_tx`, `abort`, a commit or another agent's slow staging call (issue #64).
-const TX_READ_TOOLS: [&str; 18] = [
-    "head",
-    "list_containers",
-    "search_symbols",
-    "grep_graph",
-    "read_symbol",
-    "read_symbols",
-    "read_neighborhood",
-    "read_container",
-    "callers",
-    "read_dependency",
-    "log_commits",
-    "commit_info",
-    "list_branches",
-    "find_impacted_tests",
-    "preview_merge",
-    "graph_health",
-    "list_unresolved",
-    "diff_tx",
-];
-
-/// Staging tools that, WITH a `tx_id`, run detached ([`RepoHandle::mcp_tx_stage`]): Phase 1
-/// marks the tx busy and clones it under a microsecond server lock; Phase 2 stages on a pooled
-/// reader holding that copy (its adapter calls on a compiler-pool worker), holding NO runtime
-/// lock and NO writer connection; Phase 3 installs the staged copy over the still-open tx and
-/// clears the mark in ONE microsecond critical section. Every one of them only READS the store
-/// (a write through the detached path is refused by `PooledReads`, failing closed).
-const TX_STAGE_TOOLS: [&str; 12] = [
-    "write_symbol",
-    "replace_in_symbol",
-    "create_symbol",
-    "stage_batch",
-    "rename_symbol",
-    "move_symbol",
-    "delete_symbol",
-    "create_container",
-    "delete_container",
-    "update_container_imports",
-    "move_containers",
-    "write_file",
-];
+/// Registered tools whose descriptor satisfies `pred`, in registry order.
+#[cfg(test)]
+fn registered_tools(pred: fn(ToolDescriptor) -> bool) -> Vec<&'static str> {
+    sace_mcp::tool_registry::McpTool::ALL
+        .iter()
+        .filter(|tool| pred(tool.descriptor()))
+        .map(|tool| tool.name())
+        .collect()
+}
 
 /// Non-Cargo `run_tests` commands (`vitest`, `pytest`, `go test`, `sh -c "echo ok"`, ...) of one
 /// repo allowed to run at once. They never take a Cargo slot (nor wait for one): this cap only
@@ -305,7 +266,7 @@ pub struct ReaperTick {
 /// serialize on one mutex, mirroring the single-threaded `sace-mcp` model, except a commit's
 /// Phase 1 / Phase 2 and a `run_tests` command (planned under the lock, run without it, in a
 /// [`TestSlotPool`] slot).
-/// Tx-free reads ([`POOLED_READ_TOOLS`]) take neither: they run in parallel on idle reader
+/// Tx-free reads ([`ToolDescriptor::pooled_read`]) take neither: they run in parallel on idle reader
 /// servers over the repo's pooled read-only WAL connections.
 pub struct McpRuntime {
     inner: Mutex<McpInner>,
@@ -1163,11 +1124,11 @@ fn lease_expired_error(id: Value, tx_id: u64, link: &LeaseLink, expired_at: Opti
     err
 }
 
-/// `true` when `call` takes the pooled read path: a [`POOLED_READ_TOOLS`] call whose `tx_id` is
+/// `true` when `call` takes the pooled read path: a [`ToolDescriptor::pooled_read`] call whose `tx_id` is
 /// absent or `null`. Any other `tx_id` (even a malformed one) stays on the stateful path, which
 /// owns tx-scoped reads and their errors.
 fn is_pooled_read(call: &ToolCall<'_>) -> bool {
-    POOLED_READ_TOOLS.contains(&call.tool) && call.args.get("tx_id").is_none_or(Value::is_null)
+    descriptor(call.tool).pooled_read() && call.args.get("tx_id").is_none_or(Value::is_null)
 }
 
 /// The `tools/call` envelope [`McpServer::handle_jsonrpc`] builds around `response`, byte for
@@ -1873,7 +1834,7 @@ impl RepoHandle {
         tx_id: u64,
     ) -> Option<Value> {
         let adapter = self.adapter().as_ref();
-        let ran = if TX_READ_TOOLS.contains(&call.tool) {
+        let ran = if descriptor(call.tool).tx_detached_read() {
             self.mcp()
                 .handle_tx_jsonrpc(adapter, session_key, msg, tx_id)
         } else {
@@ -1952,7 +1913,7 @@ impl RepoHandle {
         detached_reply(&call.id, &response)
     }
 
-    /// A [`TX_READ_TOOLS`] call with a `tx_id`: clone the tx under a microsecond server lock
+    /// A [`ToolDescriptor::tx_detached_read`] call with a `tx_id`: clone the tx under a microsecond server lock
     /// (refused while it commits), then read on a pooled reader holding that copy
     /// ([`Self::run_on_tx_copy`]). It never waits for `begin_tx`, `abort`, another agent's
     /// staging call or a commit's Phase 1. A tx that is not open is answered by the engine.
@@ -1979,7 +1940,7 @@ impl RepoHandle {
         Some(self.reply_with_session_warnings(session_key, call, &args, response, &reads, observed))
     }
 
-    /// A [`TX_STAGE_TOOLS`] call with a `tx_id`, in three phases (issue #64):
+    /// A [`ToolDescriptor::tx_detached_stage`] call with a `tx_id`, in three phases (issue #64):
     ///
     /// 1. microsecond server lock: refuse the tx if it commits or already stages ([`TxBusy`]),
     ///    mark it mutating and clone it;
@@ -2200,9 +2161,9 @@ impl RepoHandle {
                 if let Err(refusal) = self.lease_check(&call.id, tx_id) {
                     return Some(refusal);
                 }
-                if TX_READ_TOOLS.contains(&tool) {
+                if descriptor(tool).tx_detached_read() {
                     self.mcp_tx_read(session_key, msg, &call, tx_id)
-                } else if TX_STAGE_TOOLS.contains(&tool) {
+                } else if descriptor(tool).tx_detached_stage() {
                     self.mcp_tx_stage(session_key, msg, &call, tx_id)
                 } else {
                     self.locked_tx_call(session_key, msg, &call, tx_id)
@@ -2482,7 +2443,7 @@ impl RepoHandle {
         )
     }
 
-    /// A tx-free [`POOLED_READ_TOOLS`] call on an idle reader server over the repo's pooled
+    /// A tx-free [`ToolDescriptor::pooled_read`] call on an idle reader server over the repo's pooled
     /// read-only WAL connections ([`RepoHandle::store`], one read transaction per store call):
     /// it takes neither the runtime's server lock nor its writer connection, so reads of every
     /// session run in parallel with each other and with a slow write, `run_tests` or commit.
@@ -3871,10 +3832,11 @@ mod tests {
 /// shared per-session warning cursors, and reply parity with the stateful path.
 #[cfg(test)]
 mod read_pool_tests {
-    use super::{POOLED_READ_TOOLS, ToolCall, is_pooled_read, pooled_reads::PooledReads};
+    use super::{ToolCall, is_pooled_read, pooled_reads::PooledReads, registered_tools};
     use crate::mcp_http::{McpBackend, tool_response};
     use crate::registry::{RegistryConfig, RepoHandle, RepoRegistry};
     use sace_engine::{Clock, ObjectStore, SimClock};
+    use sace_mcp::tool_registry::ToolDescriptor;
     use sace_model::{
         Commit, Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion,
     };
@@ -4293,7 +4255,12 @@ mod read_pool_tests {
             );
             assert_eq!(Some(pooled), stateful, "{tool} {args}");
         }
-        assert_eq!(covered, POOLED_READ_TOOLS.into_iter().collect());
+        assert_eq!(
+            covered,
+            registered_tools(ToolDescriptor::pooled_read)
+                .into_iter()
+                .collect()
+        );
         // #39's audit tools really answer on the pooled path (not merely identical errors).
         for tool in ["graph_health", "list_unresolved"] {
             let request = msg(tool, &json!({}));
@@ -4466,12 +4433,13 @@ mod read_pool_tests {
     /// runtime's server lock and writer connection; slow adapter work runs on a compiler-pool
     /// worker; the same tx is staged by one call at a time.
     mod detached_tx {
-        use super::super::{MCP_MAX_IDLE_READERS, MCP_MAX_RETRIES, TX_READ_TOOLS, TX_STAGE_TOOLS};
+        use super::super::{MCP_MAX_IDLE_READERS, MCP_MAX_RETRIES, registered_tools};
         use super::{call_as, ok_response, seed_snapshot};
         use crate::compiler_pool::CompilerPoolConfig;
         use crate::mcp_http::{rpc_code, tool_response};
         use crate::registry::{LiveRouters, RegistryConfig, RepoHandle, RepoRegistry};
         use sace_engine::{Clock, CompatClass, LanguageAdapter, SimClock, SoundnessMode};
+        use sace_mcp::tool_registry::ToolDescriptor;
         use sace_model::{
             ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
             SymbolId, SymbolVersion,
@@ -4842,7 +4810,7 @@ mod read_pool_tests {
                 );
                 assert_fast("read_symbol", t);
                 ok_response("read_symbol", &read);
-                for tool in TX_READ_TOOLS {
+                for tool in registered_tools(ToolDescriptor::tx_detached_read) {
                     if tool == "read_dependency" {
                         continue;
                     }
@@ -5295,7 +5263,7 @@ mod read_pool_tests {
             ];
             let mut seen = BTreeSet::new();
             for (tool, mut args) in calls {
-                assert!(TX_STAGE_TOOLS.contains(&tool), "{tool}");
+                assert!(ToolDescriptor::of(tool).tx_detached_stage(), "{tool}");
                 seen.insert(tool);
                 args["tx_id"] = json!(tx);
                 let reply = call_as(&g.h, "agent-a", tool, &args);
@@ -5311,7 +5279,8 @@ mod read_pool_tests {
             }
             assert_eq!(
                 seen.len(),
-                TX_STAGE_TOOLS.len(),
+                // `run_codegen` needs a configured generator: covered by its own test.
+                registered_tools(ToolDescriptor::tx_detached_stage).len() - 1,
                 "every staging tool is exercised"
             );
             let read = ok_response(

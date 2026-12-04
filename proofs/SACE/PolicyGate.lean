@@ -12,7 +12,15 @@ content rule. Matching paths and extracting these facts are adapter inputs.
 
 Publication checks the candidate against current HEAD. The proof covers all
 identifiers and arbitrarily long histories, including candidates recomputed
-after a concurrent commit or a rebase.
+after a concurrent commit or a rebase, and merges (`merge_branches`, #212):
+a merged snapshot, caller resolutions included, is published only through the
+same gate under the merging caller's scope.
+
+The content rules match `crates/sace-engine/src/policy.rs` (and
+`models/policy_gate.qnt`): forbidden imports and patterns are denied on every
+live result (no grandfathering), test weakening is judged against an existing
+test, and deleting a restricted kind is waived only for an admin holding the
+protected grant.
 -/
 
 namespace SACE.PolicyGate
@@ -67,10 +75,29 @@ def allowsChange (scope : CallerPolicyScope Path) (policy : RepoPolicy Path)
     (before after : Option (Entry Path Rule)) : Prop :=
   (∀ old, before = some old → pathAllowed scope policy old.path = true) ∧
   (∀ new, after = some new → pathAllowed scope policy new.path = true) ∧
-  (policy.denyDeleteTest = true → isTest before = true → after ≠ none) ∧
-  (policy.denyTestWeakening = true → weakened after = true → weakened before = true) ∧
-  (∀ rule, ruleApplies Entry.forbiddenImport after rule → ruleApplies Entry.forbiddenImport before rule) ∧
-  (∀ rule, ruleApplies Entry.forbiddenPattern after rule → ruleApplies Entry.forbiddenPattern before rule)
+  (policy.denyDeleteTest = true → isTest before = true →
+    ¬ (scope.isAdmin = true ∧ scope.allowProtected = true) → after ≠ none) ∧
+  (policy.denyTestWeakening = true → before ≠ none → weakened after = true →
+    weakened before = true) ∧
+  (∀ rule, ¬ ruleApplies Entry.forbiddenImport after rule) ∧
+  (∀ rule, ¬ ruleApplies Entry.forbiddenPattern after rule)
+
+/-- Forbidden content is never grandfathered: an accepted change never yields an entry that
+    matches a forbidden import or pattern rule, whatever the entry held before. -/
+theorem accepted_change_has_no_forbidden_content (scope : CallerPolicyScope Path)
+    (policy : RepoPolicy Path) (before : Option (Entry Path Rule)) (new : Entry Path Rule)
+    (accepted : allowsChange scope policy before (some new)) (rule : Rule) :
+    ¬ new.forbiddenImport rule ∧ ¬ new.forbiddenPattern rule :=
+  ⟨accepted.2.2.2.2.1 rule, accepted.2.2.2.2.2 rule⟩
+
+/-- Only an admin with the protected grant may delete a test under `denyDeleteTest`. -/
+theorem test_delete_requires_privileged_admin (scope : CallerPolicyScope Path)
+    (policy : RepoPolicy Path) (old : Entry Path Rule) (deny : policy.denyDeleteTest = true)
+    (test : old.isTest = true) (accepted : allowsChange scope policy (some old) none) :
+    scope.isAdmin = true ∧ scope.allowProtected = true := by
+  by_cases privileged : scope.isAdmin = true ∧ scope.allowProtected = true
+  · exact privileged
+  · exact absurd rfl (accepted.2.2.1 deny (by simp [isTest, test]) privileged)
 
 abbrev Snapshot (Key Path Rule : Type) := Key → Option (Entry Path Rule)
 
@@ -118,6 +145,24 @@ theorem rebase_preserves_policy_gate (policy : RepoPolicy Path) (head : Snapshot
     stageAllowed policy (rebase tx head) :=
   ⟨after, commit_success policy head (rebase tx head) after published⟩
 
+/-- `merge_branches` (#212): the merged snapshot (clean, or with caller-supplied conflict
+    resolutions) is published by the mandatory policy context exactly like a commit whose
+    candidate is that snapshot, checked against current HEAD. -/
+noncomputable def mergePublish (policy : RepoPolicy Path) (head : Snapshot Key Path Rule)
+    (scope : CallerPolicyScope Path) (merged : Snapshot Key Path Rule) :
+    Option (Snapshot Key Path Rule) :=
+  commit policy head { scope := scope, base := head, candidate := fun _ => some merged }
+
+/-- A published merge is the merged snapshot and passed the gate under the merging caller's
+    scope: no merge, resolutions included, bypasses the repository policy. -/
+theorem merge_respects_policy_gate (policy : RepoPolicy Path) (head : Snapshot Key Path Rule)
+    (scope : CallerPolicyScope Path) (merged after : Snapshot Key Path Rule)
+    (published : mergePublish policy head scope merged = some after) :
+    after = merged ∧ gate scope policy head after := by
+  have h := commit_success policy head
+    { scope := scope, base := head, candidate := fun _ => some merged } after published
+  exact ⟨(Option.some.inj h.1).symm, h.2⟩
+
 structure Landing (Key Path Rule : Type) where
   scope : CallerPolicyScope Path
   policy : RepoPolicy Path
@@ -131,6 +176,11 @@ inductive History (initial : Snapshot Key Path Rule) :
       (policy : RepoPolicy Path) (tx : Tx Key Path Rule) (after : Snapshot Key Path Rule)
       (published : commit policy head tx = some after) :
       History initial after (⟨tx.scope, policy, head, after⟩ :: trace)
+  | merge {head trace} (previous : History initial head trace)
+      (policy : RepoPolicy Path) (scope : CallerPolicyScope Path)
+      (merged after : Snapshot Key Path Rule)
+      (published : mergePublish policy head scope merged = some after) :
+      History initial after (⟨scope, policy, head, after⟩ :: trace)
 
 /-- Every publication in a history of any length was authorized against its own pre-state. -/
 theorem history_has_no_policy_violation {initial head : Snapshot Key Path Rule}
@@ -143,6 +193,12 @@ theorem history_has_no_policy_violation {initial head : Snapshot Key Path Rule}
     rcases List.mem_cons.mp member with same | earlier
     · subst landing
       exact no_policy_violation_after_commit policy _ tx after published
+    · exact ih landing earlier
+  | merge _ policy scope merged after published ih =>
+    intro landing member
+    rcases List.mem_cons.mp member with same | earlier
+    · subst landing
+      exact (merge_respects_policy_gate policy _ scope merged after published).2
     · exact ih landing earlier
 
 end SACE.PolicyGate

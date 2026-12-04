@@ -13,11 +13,12 @@
 use crate::adapter::LanguageAdapter;
 use crate::commit::same_container_meta;
 use crate::dag::CommitGraph;
+use crate::policy::PolicyContext;
 use crate::store::{ObjectStore, StoreError};
-use sace_model::Diagnostic;
 use sace_model::{
     AgentId, Commit, CommitId, Container, ContainerId, ScopeKey, Snapshot, SymbolId, SymbolVersion,
 };
+use sace_model::{Diagnostic, PolicyViolation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +40,10 @@ pub enum MergeConflict {
         merged_commit: CommitId,
         undoing_commit: CommitId,
     },
+    /// The merged snapshot would land a change on the target that the caller's
+    /// [`PolicyContext`] denies (issue #212): a clean merge of a branch touching a protected or
+    /// out-of-scope path, or a conflict resolution with forbidden content. Never moves the ref.
+    PolicyDenied(Box<PolicyViolation>),
 }
 
 /// How a target HEAD relates to a commit merged into it (issue #26, first-parent rule).
@@ -666,13 +671,14 @@ impl MergeEngine {
     }
 
     /// Perform an N-way merge of `branch_commits` and atomically create an N-parent merge commit
-    /// on `target_ref` (via CAS).
+    /// on `target_ref` (via CAS), admitted by the mandatory `policy` context (issue #212).
     pub fn merge_into_ref(
         store: &mut dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         branch_commits: &[CommitId],
         target_ref: &str,
         agent_id: impl Into<AgentId>,
+        policy: &PolicyContext<'_>,
     ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
         Self::merge_into_ref_with_resolutions(
             store,
@@ -681,6 +687,7 @@ impl MergeEngine {
             target_ref,
             agent_id,
             &BTreeMap::new(),
+            policy,
         )
     }
 
@@ -695,7 +702,13 @@ impl MergeEngine {
     /// first-parent chain is its own history (the merged snapshot does not depend on this order).
     /// A branch change that the target merged earlier and then undid is reported as
     /// [`MergeConflict::PreviouslyUndoneMerge`] instead of being silently kept undone; a
-    /// resolution for that symbol re-applies the given body.
+    /// resolution for that symbol re-applies the given body (re-creating it from the branch
+    /// version when the target deleted it).
+    ///
+    /// Policy (issue #212): `policy` is mandatory. The final merged snapshot, resolutions and
+    /// re-applied bodies included, is checked against the target's pre-merge HEAD with the
+    /// rules of a commit ([`PolicyContext::check_change`]); a denial is
+    /// [`MergeConflict::PolicyDenied`] and never moves `target_ref`.
     pub fn merge_into_ref_with_resolutions(
         store: &mut dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
@@ -703,6 +716,7 @@ impl MergeEngine {
         target_ref: &str,
         agent_id: impl Into<AgentId>,
         resolutions: &BTreeMap<SymbolId, String>,
+        policy: &PolicyContext<'_>,
     ) -> Result<Result<Commit, Vec<MergeConflict>>, StoreError> {
         let target_head = store.get_ref(target_ref)?;
         let target_commit = store.get_commit(&target_head)?;
@@ -711,7 +725,8 @@ impl MergeEngine {
 
         // A symbol whose earlier merged change was undone on the target: a resolution re-applies
         // a body for it, so it is NOT passed to the pure merge (where it would be extraneous).
-        let undone = undone_merges(&*store, &target_head, &target_snap, &parents_vec)?;
+        let (undone, undone_branch_versions) =
+            undone_merges(&*store, &target_head, &target_snap, &parents_vec)?;
         let (reapply, merge_resolutions): (BTreeMap<SymbolId, String>, BTreeMap<SymbolId, String>) =
             resolutions.iter().map(|(k, v)| (k.clone(), v.clone())).partition(|(sid, _)| {
                 undone.iter().any(|c| {
@@ -739,10 +754,13 @@ impl MergeEngine {
                     return Ok(Err(unresolved));
                 }
                 if !reapply.is_empty() {
-                    match reapply_undone(adapter, &snap, &reapply) {
+                    match reapply_undone(adapter, &snap, &reapply, &undone_branch_versions) {
                         Ok(next) => snap = next,
                         Err(diags) => return Ok(Err(vec![MergeConflict::SemanticConflict(diags)])),
                     }
+                }
+                if let Err(violation) = policy.check_change(&target_snap, &snap) {
+                    return Ok(Err(vec![MergeConflict::PolicyDenied(violation)]));
                 }
                 let mut max_seq = target_commit.seq;
                 for p in &parents_vec {
@@ -933,18 +951,24 @@ fn target_first_parents(target_head: &CommitId, branch_commits: &[CommitId]) -> 
 ///    on the target's first-parent chain (the target's own history, see
 ///    [`target_first_parents`]);
 /// 3. the branch has not seen the undo (`u` is not an ancestor of the branch commit);
-/// 4. `vt` restores the symbol as it was just before `lb` (same body in `lb`'s first
-///    parent), or deletes a symbol `lb` created.
+/// 4. `vt` restores the symbol as the TARGET had it just before the merge that brought `lb`
+///    in (same body in that merge commit's `parents[0]`, see
+///    [`CommitGraph::first_parent_merge_point`]), or deletes a symbol the target did not have
+///    then. Comparing against the pre-merge target, not `lb`'s own first parent, also catches
+///    the revert of a multi-commit branch (`A -> B -> C` merged, then reverted back to `A`).
 ///
-/// Every ancestry query is a `seq`-bounded walk. Unloadable history never reports.
+/// Every ancestry query is a `seq`-bounded walk. Unloadable history never reports. Also
+/// returns the branch version of every reported symbol (a resolution re-creates a symbol the
+/// target deleted from it).
 fn undone_merges(
     store: &dyn ObjectStore,
     target_head: &CommitId,
     target_snap: &Snapshot,
     parents: &[CommitId],
-) -> Result<Vec<MergeConflict>, StoreError> {
+) -> Result<(Vec<MergeConflict>, BTreeMap<SymbolId, SymbolVersion>), StoreError> {
     let mut graph = CommitGraph::new(store);
     let mut found: BTreeMap<SymbolId, MergeConflict> = BTreeMap::new();
+    let mut branch_versions: BTreeMap<SymbolId, SymbolVersion> = BTreeMap::new();
     for branch in parents.iter().filter(|c| *c != target_head) {
         let branch_snap = store.get_snapshot(&store.get_commit(branch)?.snapshot_id)?;
         for (sid, vb) in &branch_snap.symbols {
@@ -969,7 +993,10 @@ fn undone_merges(
             {
                 continue;
             }
-            let Ok(before) = version_before(store, lb, sid) else {
+            let Some(merge_point) = graph.first_parent_merge_point(target_head, lb) else {
+                continue;
+            };
+            let Ok(before) = version_before(store, &merge_point, sid) else {
                 continue;
             };
             let restored = match (&before, vt.alive) {
@@ -986,10 +1013,11 @@ fn undone_merges(
                         undoing_commit: undoing.clone(),
                     },
                 );
+                branch_versions.insert(sid.clone(), vb.clone());
             }
         }
     }
-    Ok(found.into_values().collect())
+    Ok((found.into_values().collect(), branch_versions))
 }
 
 /// The version of `sid` in the first parent of `commit` (`None`: absent there, or `commit` is a
@@ -1009,14 +1037,18 @@ fn version_before(
 
 /// Re-apply the resolution bodies of previously undone symbols onto `snap` (fail closed):
 /// refs / contract / doc are re-extracted, and the adapter re-validates every re-applied
-/// symbol and its `impacted` dependents. A deleted symbol cannot be re-created this way.
+/// symbol and its `impacted` dependents. A symbol the target deleted is re-created from its
+/// branch version (`branch_versions`) in its branch container, which must still be live on the
+/// target, and must not collide with a live symbol of the same scope key.
 fn reapply_undone(
     adapter: &dyn LanguageAdapter,
     snap: &Snapshot,
     reapply: &BTreeMap<SymbolId, String>,
+    branch_versions: &BTreeMap<SymbolId, SymbolVersion>,
 ) -> Result<Snapshot, Vec<Diagnostic>> {
     let mut next = snap.clone();
     let mut diags = Vec::new();
+    let mut resurrected: Vec<SymbolVersion> = Vec::new();
     for (sid, body) in reapply {
         let diag = |message: String| Diagnostic {
             symbol_id: sid.clone(),
@@ -1024,16 +1056,42 @@ fn reapply_undone(
             message,
             suggestion: None,
         };
-        let Some(current) = snap.symbols.get(sid).filter(|sv| sv.alive) else {
-            diags.push(diag(format!(
-                "`{sid}` was deleted on the target; re-create it on the branch instead of resolving it"
-            )));
-            continue;
-        };
-        let Some(mut sv) = MergeEngine::resolved_version(std::slice::from_ref(current), body)
+        let (template, recreated) =
+            if let Some(current) = snap.symbols.get(sid).filter(|sv| sv.alive) {
+                (current, false)
+            } else if let Some(branch) = branch_versions.get(sid) {
+                (branch, true)
+            } else {
+                diags.push(diag(format!(
+                    "`{sid}` was deleted on the target and no branch version re-creates it"
+                )));
+                continue;
+            };
+        let Some(mut sv) = MergeEngine::resolved_version(std::slice::from_ref(template), body)
         else {
             continue;
         };
+        if recreated {
+            if !snap.containers.contains_key(&sv.container_id) {
+                diags.push(diag(format!(
+                    "cannot re-create `{sid}`: its container `{}` was deleted on the target",
+                    sv.container_id
+                )));
+                continue;
+            }
+            let key = sv.scope_key();
+            if let Some(other) = snap
+                .symbols
+                .values()
+                .find(|o| o.alive && o.symbol_id != *sid && o.scope_key() == key)
+            {
+                diags.push(diag(format!(
+                    "cannot re-create `{sid}`: live symbol `{}` already has its scope key",
+                    other.symbol_id
+                )));
+                continue;
+            }
+        }
         match adapter.analyze_symbol_with_doc(&next, &sv) {
             Ok(analysis) => {
                 sv.refs = analysis.refs;
@@ -1042,6 +1100,9 @@ fn reapply_undone(
                     sv.doc = doc;
                 }
                 sv.rehash();
+                if recreated {
+                    resurrected.push(sv.clone());
+                }
                 next.symbols.insert(sid.clone(), sv);
             }
             Err(message) => diags.push(diag(format!(
@@ -1052,6 +1113,7 @@ fn reapply_undone(
     if !diags.is_empty() {
         return Err(diags);
     }
+    crate::commit::reconcile_members(&mut next.containers, &snap.symbols, &resurrected);
     next.compute_id();
     let mut to_check = BTreeSet::new();
     for sid in reapply.keys() {
@@ -1457,7 +1519,8 @@ mod tests {
             .filter_map(|c| match c {
                 MergeConflict::SymbolConflict { symbol_id, .. } => Some(symbol_id.clone()),
                 MergeConflict::SemanticConflict(_)
-                | MergeConflict::PreviouslyUndoneMerge { .. } => None,
+                | MergeConflict::PreviouslyUndoneMerge { .. }
+                | MergeConflict::PolicyDenied(_) => None,
             })
             .collect()
     }
@@ -1468,7 +1531,8 @@ mod tests {
             .filter_map(|c| match c {
                 MergeConflict::SemanticConflict(d) => Some(d.clone()),
                 MergeConflict::SymbolConflict { .. }
-                | MergeConflict::PreviouslyUndoneMerge { .. } => None,
+                | MergeConflict::PreviouslyUndoneMerge { .. }
+                | MergeConflict::PolicyDenied(_) => None,
             })
             .flatten()
             .collect()
@@ -1500,6 +1564,7 @@ mod tests {
             "main",
             "merger",
             &res,
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap();
@@ -1556,6 +1621,7 @@ mod tests {
             &[right],
             "main",
             "merger",
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap();
@@ -1617,6 +1683,7 @@ mod tests {
             "main",
             "merger",
             &res,
+            &PolicyContext::TrustedImport,
         )
         .unwrap();
         let conflicts = out.unwrap_err();
@@ -1660,6 +1727,7 @@ mod tests {
                 "main",
                 "merger",
                 &res,
+                &PolicyContext::TrustedImport,
             )
             .unwrap();
             assert!(out.is_err());
@@ -1702,6 +1770,7 @@ mod tests {
                 "main",
                 "merger",
                 &res,
+                &PolicyContext::TrustedImport,
             )
             .unwrap()
             .unwrap_err();
@@ -1825,6 +1894,7 @@ mod tests {
                 std::slice::from_ref(&side),
                 "main",
                 "m",
+                &PolicyContext::TrustedImport,
             )
             .unwrap()
             .unwrap();
@@ -1924,6 +1994,7 @@ mod tests {
             std::slice::from_ref(&f1),
             "main",
             "m",
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap();
@@ -1949,6 +2020,7 @@ mod tests {
             std::slice::from_ref(&f2),
             "main",
             "m",
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap_err();
@@ -1974,6 +2046,7 @@ mod tests {
             "main",
             "m",
             &resolve(&[("g", "fn g() { feature }")]),
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap();
@@ -1982,6 +2055,272 @@ mod tests {
         assert_eq!(head.symbols["g"].body, "fn g() { feature }");
         assert_eq!(head.symbols["g"].body_commit, merge.commit_id);
         assert_eq!(head.symbols["f"].body, "fn f() { more }");
+    }
+
+    /// Issue #257: reverting a MULTI-commit branch (`b1 -> b2` both edit `g`, merged, then `g`
+    /// reverted to its pre-merge body) is an undone merge. The branch's last body commit `b2`
+    /// has `b1`'s body as its own first parent, so only the pre-merge TARGET version (the merge
+    /// commit's `parents[0]`) recognises the revert.
+    #[test]
+    fn remerging_a_reverted_multi_commit_branch_reports_previously_undone_merge() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let b1 = dag_commit(&mut store, &[&root], "b1", set_body("g", "fn g() { b1 }"));
+        let b2 = dag_commit(&mut store, &[&b1], "b2", set_body("g", "fn g() { b2 }"));
+        let m1 = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&b2),
+            "main",
+            "m",
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        let revert = dag_commit(
+            &mut store,
+            &[&m1.commit_id],
+            "revert",
+            set_bodies(&[("g", "fn g() {}"), ("h", "fn h() { call:f } // reverted")]),
+        );
+        advance(&mut store, &revert);
+        let b3 = dag_commit(&mut store, &[&b2], "b3", set_body("f", "fn f() { more }"));
+
+        let conflicts = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&b3),
+            "main",
+            "m",
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            conflicts,
+            vec![MergeConflict::PreviouslyUndoneMerge {
+                symbol_id: "g".into(),
+                merged_commit: b2.clone(),
+                undoing_commit: revert.clone(),
+            }]
+        );
+        assert_eq!(store.get_ref("main").unwrap(), revert);
+
+        let merge = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[b3],
+            "main",
+            "m",
+            &resolve(&[("g", "fn g() { b2 }")]),
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(merge.parents[0], revert);
+        assert_eq!(head.symbols["g"].body, "fn g() { b2 }");
+        assert_eq!(head.symbols["f"].body, "fn f() { more }");
+    }
+
+    /// Issue #257: a resolution for a merged symbol the target DELETED re-creates it from the
+    /// branch version (container membership included) instead of failing unresolvably.
+    #[test]
+    fn a_resolution_resurrects_a_merged_symbol_the_target_deleted() {
+        let adapter = BodyAdapter::default();
+        let (mut store, root) = resolution_repo();
+        let feat = dag_commit(&mut store, &[&root], "feat", |snap| {
+            let mut n = sym("n", "n", "m1");
+            n.body = "fn n() { new }".into();
+            n.order_rank = 9;
+            n.rehash();
+            snap.symbols.insert("n".into(), n);
+            let ctr = snap.containers.get_mut("m1").unwrap();
+            ctr.members.push("n".into());
+            ctr.rehash();
+            vec!["n".into()]
+        });
+        let m1 = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&feat),
+            "main",
+            "m",
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        let delete = dag_commit(&mut store, &[&m1.commit_id], "delete", |snap| {
+            let n = snap.symbols.get_mut("n").unwrap();
+            n.alive = false;
+            n.rehash();
+            let h = snap.symbols.get_mut("h").unwrap();
+            h.body = "fn h() { call:f } // deleted n".into();
+            h.rehash();
+            let ctr = snap.containers.get_mut("m1").unwrap();
+            ctr.members.retain(|m| m != "n");
+            ctr.rehash();
+            vec!["n".into(), "h".into()]
+        });
+        advance(&mut store, &delete);
+        let feat2 = dag_commit(
+            &mut store,
+            &[&feat],
+            "feat2",
+            set_body("f", "fn f() { more }"),
+        );
+
+        let conflicts = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&feat2),
+            "main",
+            "m",
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            conflicts,
+            vec![MergeConflict::PreviouslyUndoneMerge {
+                symbol_id: "n".into(),
+                merged_commit: feat.clone(),
+                undoing_commit: delete.clone(),
+            }]
+        );
+
+        let merge = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[feat2],
+            "main",
+            "m",
+            &resolve(&[("n", "fn n() { back }")]),
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(merge.parents[0], delete);
+        assert!(head.symbols["n"].alive);
+        assert_eq!(head.symbols["n"].body, "fn n() { back }");
+        assert_eq!(head.symbols["n"].body_commit, merge.commit_id);
+        assert!(head.containers["m1"].members.contains(&"n".to_string()));
+        assert_eq!(head.symbols["f"].body, "fn f() { more }");
+    }
+
+    /// Issue #212: the mandatory policy context of a ref-advancing merge denies a clean merge
+    /// touching a protected / denied path for a scoped caller, and a resolution with forbidden
+    /// content for anyone; the ref never moves. An admin (or in-scope caller) merges cleanly.
+    #[test]
+    fn merge_into_ref_enforces_the_callers_policy_context() {
+        use sace_model::{CallerPolicyScope, ForbidPatternRule, RepoPolicy};
+        let adapter = BodyAdapter::default();
+        let protected = RepoPolicy {
+            protected_paths: vec!["m1.mock".into()],
+            ..RepoPolicy::default()
+        };
+        let scoped = CallerPolicyScope {
+            agent_id: "scoped".into(),
+            ..CallerPolicyScope::default()
+        };
+        let admin = CallerPolicyScope::unrestricted_admin();
+
+        let (mut store, root) = resolution_repo();
+        let b = branch(&mut store, &root, "bb", &[("g", "fn g() { b }")]);
+        let denied = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&b),
+            "main",
+            "scoped",
+            &PolicyContext::caller(&protected, &scoped),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(denied.as_slice(), [MergeConflict::PolicyDenied(v)] if v.code == "protected_path"),
+            "{denied:?}"
+        );
+        assert_eq!(
+            store.get_ref("main").unwrap(),
+            root,
+            "a denial never moves the ref"
+        );
+
+        let deny_scope = CallerPolicyScope {
+            deny_paths: vec!["*.mock".into()],
+            ..scoped.clone()
+        };
+        let denied = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&b),
+            "main",
+            "scoped",
+            &PolicyContext::caller(&RepoPolicy::default(), &deny_scope),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(denied.as_slice(), [MergeConflict::PolicyDenied(v)] if v.code == "path_denied"),
+            "{denied:?}"
+        );
+
+        // Forbidden content in a caller-supplied resolution is denied even for an admin.
+        let forbid = RepoPolicy {
+            forbid_patterns: vec![ForbidPatternRule {
+                id: "no-secret".into(),
+                paths: vec!["**".into()],
+                exclude: Vec::new(),
+                patterns: vec!["SECRET".into()],
+            }],
+            ..RepoPolicy::default()
+        };
+        let x = branch(&mut store, &root, "bx", &[("f", "fn f() { x }")]);
+        let y = branch(&mut store, &root, "by", &[("f", "fn f() { y }")]);
+        let denied = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[x.clone(), y.clone()],
+            "main",
+            "admin",
+            &resolve(&[("f", "fn f() { SECRET }")]),
+            &PolicyContext::caller(&forbid, &admin),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(denied.as_slice(), [MergeConflict::PolicyDenied(v)] if v.code == "forbidden_pattern"),
+            "{denied:?}"
+        );
+        assert_eq!(store.get_ref("main").unwrap(), root);
+
+        // The admin merges the protected change; a clean resolution lands too.
+        MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            std::slice::from_ref(&b),
+            "main",
+            "admin",
+            &PolicyContext::caller(&protected, &admin),
+        )
+        .unwrap()
+        .unwrap();
+        let merged = MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &[x, y],
+            "main",
+            "admin",
+            &resolve(&[("f", "fn f() { xy }")]),
+            &PolicyContext::caller(&forbid, &scoped),
+        )
+        .unwrap()
+        .unwrap();
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(head.symbols["f"].body, "fn f() { xy }");
+        assert_eq!(store.get_ref("main").unwrap(), merged.commit_id);
     }
 
     #[test]
@@ -2003,9 +2342,16 @@ mod tests {
             set_bodies(&[("g", "fn g() {}"), ("h", "fn h() { call:f } // undo")]),
         );
         advance(&mut store, &undo);
-        let merge = MergeEngine::merge_into_ref(&mut store, &adapter, &[feature], "main", "m")
-            .unwrap()
-            .unwrap();
+        let merge = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            &[feature],
+            "main",
+            "m",
+            &PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
         let (_, head) = store.head_snapshot("main").unwrap();
         assert_eq!(merge.parents[0], undo);
         assert_eq!(head.symbols["g"].body, "fn g() {}");
@@ -2069,6 +2415,7 @@ mod tests {
             std::slice::from_ref(&right),
             "main",
             "m",
+            &PolicyContext::TrustedImport,
         )
         .unwrap()
         .unwrap();

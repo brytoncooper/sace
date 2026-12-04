@@ -21,8 +21,8 @@ use sace_engine::slice::{
     text_changed_indexed,
 };
 use sace_engine::{
-    ExportProvenance, LanguageAdapter, MergeConflict, MergeEngine, ObjectStore, StoreError,
-    apply_overlay,
+    ExportProvenance, FastForward, LanguageAdapter, MergeConflict, MergeEngine, ObjectStore,
+    PolicyContext, StoreError, apply_overlay, classify_fast_forward,
 };
 use sace_model::{
     Commit, CommitId, Container, ContainerId, Snapshot, SymbolId, SymbolVersion, VersionHash,
@@ -1217,24 +1217,34 @@ fn merge_tracking_once(
         report.merge_commit = Some(store.get_commit(tracking)?);
         return Ok(());
     };
-    if head == *tracking || store.ancestors(&head)?.contains(tracking) {
-        report.merged = true;
-        report.outcome = PullOutcome::UpToDate;
-        return Ok(());
+    // First-parent rule (issue #26 / #257): only a tracking commit whose first-parent chain
+    // contains the target HEAD may move the target without a merge commit. One that reaches
+    // the target HEAD only through a second parent is merged (target HEAD stays `parents[0]`),
+    // so the target's first-parent history is never rewritten.
+    match classify_fast_forward(&*store, &head, tracking) {
+        FastForward::UpToDate => {
+            report.merged = true;
+            report.outcome = PullOutcome::UpToDate;
+            return Ok(());
+        }
+        FastForward::FirstParent => {
+            store.cas_ref(opts.target_ref, Some(&head), tracking.clone())?;
+            report.merged = true;
+            report.outcome = PullOutcome::FastForward;
+            report.merge_commit = Some(store.get_commit(tracking)?);
+            return Ok(());
+        }
+        FastForward::NotFirstParent | FastForward::Diverged => {}
     }
-    if store.ancestors(tracking)?.contains(&head) {
-        store.cas_ref(opts.target_ref, Some(&head), tracking.clone())?;
-        report.merged = true;
-        report.outcome = PullOutcome::FastForward;
-        report.merge_commit = Some(store.get_commit(tracking)?);
-        return Ok(());
-    }
+    // The tracking ref mirrors already-published Git history: a trusted import, not a caller's
+    // write (callers' merges go through `merge_branches` with their own policy context).
     match MergeEngine::merge_into_ref(
         store,
         adapter,
         std::slice::from_ref(tracking),
         opts.target_ref,
         opts.agent,
+        &PolicyContext::TrustedImport,
     )? {
         Ok(commit) => {
             report.merged = true;
@@ -2047,4 +2057,94 @@ pub fn recover_git_sync_cursor(
     store.record_git_sha(&sha, &head)?;
     store.record_git_ref_cursor(ref_name, &sha, &head)?;
     Ok(Some((sha, head)))
+}
+
+#[cfg(test)]
+mod first_parent_pull_tests {
+    use super::{PullOptions, PullOutcome, PullReport, merge_tracking_once};
+    use sace_engine::{MemoryStore, ObjectStore, RouterAdapter};
+    use sace_model::{Commit, CommitId, Snapshot};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn child(store: &mut MemoryStore, parents: &[&CommitId], tag: &str) -> CommitId {
+        let first = store.get_commit(parents[0]).unwrap();
+        let seq = parents
+            .iter()
+            .map(|p| store.get_commit(p).unwrap().seq)
+            .max()
+            .unwrap()
+            + 1;
+        let parents = parents.iter().map(|p| (*p).clone()).collect();
+        store
+            .put_commit(Commit::new(
+                parents,
+                first.snapshot_id,
+                tag,
+                seq,
+                BTreeSet::new(),
+            ))
+            .unwrap()
+    }
+
+    fn report(tracking: &CommitId) -> PullReport {
+        PullReport {
+            fetched: false,
+            tracking_ref: "origin-main".into(),
+            target_ref: "main".into(),
+            sync: super::SyncReport {
+                git_from: String::new(),
+                git_to: String::new(),
+                target_ref: "origin-main".into(),
+                changes: super::GitChanges::default(),
+                reimported_files: Vec::new(),
+                containers_written: BTreeSet::new(),
+                containers_removed: BTreeSet::new(),
+                symbols_written: BTreeSet::new(),
+                provenance_restored: BTreeSet::new(),
+                commit: None,
+                snapshot_id: String::new(),
+            },
+            tracking_commit_id: tracking.clone(),
+            merged: false,
+            outcome: PullOutcome::Conflicted,
+            merge_commit: None,
+            conflicts: Vec::new(),
+            cas_retries: 0,
+            worktree: None,
+        }
+    }
+
+    /// Issue #257: a tracking commit that reaches the target HEAD only through its SECOND parent
+    /// is merged (target HEAD stays `parents[0]`), never fast-forwarded; a first-parent
+    /// descendant still fast-forwards.
+    #[test]
+    fn pull_fast_forwards_only_along_the_first_parent_chain() {
+        let (mut store, root) = MemoryStore::init_with_root(
+            Snapshot::from_maps(BTreeMap::new(), BTreeMap::new()),
+            "main",
+        );
+        let adapter = RouterAdapter::new();
+        let head = child(&mut store, &[&root], "head");
+        store.cas_ref("main", Some(&root), head.clone()).unwrap();
+        let side = child(&mut store, &[&root], "side");
+        let second_parent = child(&mut store, &[&side, &head], "upstream-merge");
+        let opts = PullOptions::default();
+
+        let mut r = report(&second_parent);
+        merge_tracking_once(&mut store, &adapter, &opts, &second_parent, &mut r).unwrap();
+        assert_eq!(r.outcome, PullOutcome::Merged, "{r:?}");
+        let landed = store.get_ref("main").unwrap();
+        assert_ne!(landed, second_parent, "never a second-parent fast-forward");
+        assert_eq!(store.get_commit(&landed).unwrap().parents[0], head);
+
+        let linear = child(&mut store, &[&landed], "linear");
+        let mut r = report(&linear);
+        merge_tracking_once(&mut store, &adapter, &opts, &linear, &mut r).unwrap();
+        assert_eq!(r.outcome, PullOutcome::FastForward);
+        assert_eq!(store.get_ref("main").unwrap(), linear);
+
+        let mut r = report(&head);
+        merge_tracking_once(&mut store, &adapter, &opts, &head, &mut r).unwrap();
+        assert_eq!(r.outcome, PullOutcome::UpToDate);
+    }
 }

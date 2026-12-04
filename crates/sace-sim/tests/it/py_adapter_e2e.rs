@@ -901,7 +901,8 @@ fn python_three_way_merge_and_live_sace_mcp_server() {
                 .filter_map(|c| match c {
                     MergeConflict::SemanticConflict(d) => Some(d),
                     MergeConflict::SymbolConflict { .. }
-                    | MergeConflict::PreviouslyUndoneMerge { .. } => None,
+                    | MergeConflict::PreviouslyUndoneMerge { .. }
+                    | MergeConflict::PolicyDenied(_) => None,
                 })
                 .flatten()
                 .collect();

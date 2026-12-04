@@ -512,13 +512,27 @@ fn merge_into_ref_lands_an_o_k_n_parent_delta_identical_to_the_full_snapshot_pat
         sqlite.get_ref("feat-b").unwrap(),
     ];
     let t = bench_timer();
-    let merged = MergeEngine::merge_into_ref(&mut sqlite, &adapter, &branches, "main", "merger")
-        .unwrap()
-        .expect("clean merge");
+    let merged = MergeEngine::merge_into_ref(
+        &mut sqlite,
+        &adapter,
+        &branches,
+        "main",
+        "merger",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .expect("clean merge");
     eprintln!("[#79] 3-parent merge_into_ref in {:?}", t.elapsed());
-    let legacy = MergeEngine::merge_into_ref(&mut mem, &adapter, &branches, "main", "merger")
-        .unwrap()
-        .expect("clean merge");
+    let legacy = MergeEngine::merge_into_ref(
+        &mut mem,
+        &adapter,
+        &branches,
+        "main",
+        "merger",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .expect("clean merge");
     assert_eq!(merged, legacy, "delta and legacy merge commits differ");
 
     let parents: BTreeSet<&String> = merged.parents.iter().collect();
