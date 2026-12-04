@@ -4,8 +4,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   merge_group:
   schedule:
@@ -27,62 +25,27 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  # Decide which path-filtered jobs must run (pure git, no third-party action).
+  # Decide which path-filtered formal jobs (lean4, quint) must run.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
     outputs:
-      queue_validated: ${{ steps.queue.outputs.validated }}
       proofs: ${{ steps.filter.outputs.proofs }}
       models: ${{ steps.filter.outputs.models }}
       quint_models: ${{ steps.filter.outputs.quint_models }}
     steps:
-      - id: queue
-        name: Reuse green merge queue checks for this commit
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          for attempt in 1 2 3 4; do
-            if ! conclusions=$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
-                -f event=merge_group -f head_sha="$GITHUB_SHA" -f per_page=20 \
-                --jq '[.workflow_runs[] | select(.head_branch | startswith("gh-readonly-queue/main/")) | (.conclusion // "pending")] | join("\n")'); then
-              break
-            fi
-            if grep -Fxq success <<< "$conclusions"; then
-              echo "validated=true" >> "$GITHUB_OUTPUT"
-              echo "Merge queue CI already passed for $GITHUB_SHA."
-              exit 0
-            fi
-            if ! grep -Fxq pending <<< "$conclusions" || [[ "$attempt" == 4 ]]; then
-              break
-            fi
-            # The queue can advance main while the workflow is marking the run complete.
-            sleep 3
-          done
-          echo "No successful merge queue run found for $GITHUB_SHA. Running CI."
       - uses: actions/checkout@v7
-        if: steps.queue.outputs.validated != 'true'
         with:
           fetch-depth: 0
       - id: filter
-        if: steps.queue.outputs.validated != 'true'
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base_sha="${{ github.event.pull_request.base.sha }}"
           elif [[ "${{ github.event_name }}" == "merge_group" ]]; then
             base_sha="${{ github.event.merge_group.base_sha }}"
-          elif [[ "${{ github.event_name }}" == "push" ]] \
-            && [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]] \
-            && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
-            base_sha="${{ github.event.before }}"
           else
-            # nightly schedule / manual dispatch / initial push: verify everything.
+            # nightly schedule / manual dispatch: verify everything.
             echo "proofs=true" >> "$GITHUB_OUTPUT"
             echo "models=true" >> "$GITHUB_OUTPUT"
             echo "quint_models=all" >> "$GITHUB_OUTPUT"
@@ -131,8 +94,6 @@ jobs:
 
   # Fast static checks + doctests (runs in parallel with rust-build).
   rust-lint:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -154,8 +115,6 @@ jobs:
 
   # Compile all workspace test binaries ONCE with mold + cargo-nextest archive, then fan out.
   rust-build:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -251,21 +210,19 @@ jobs:
 
   # Required-check aggregator preserving the `rust` status context for branch protection.
   rust:
-    needs: [changes, rust-lint, rust-build, rust-test]
-    if: always() && needs.changes.outputs.queue_validated != 'true'
+    needs: [rust-lint, rust-build, rust-test]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify all Rust CI jobs succeeded
         run: |
-          if [[ "${{ needs.changes.result }}" != "success" || "${{ needs.rust-lint.result }}" != "success" || "${{ needs.rust-build.result }}" != "success" || "${{ needs.rust-test.result }}" != "success" ]]; then
-            echo "::error::changes=${{ needs.changes.result }} rust-lint=${{ needs.rust-lint.result }} rust-build=${{ needs.rust-build.result }} rust-test=${{ needs.rust-test.result }}"
+          if [[ "${{ needs.rust-lint.result }}" != "success" || "${{ needs.rust-build.result }}" != "success" || "${{ needs.rust-test.result }}" != "success" ]]; then
+            echo "::error::rust-lint=${{ needs.rust-lint.result }} rust-build=${{ needs.rust-build.result }} rust-test=${{ needs.rust-test.result }}"
             exit 1
           fi
 
   ts-adapter:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -280,8 +237,6 @@ jobs:
         run: npm ci --no-audit --no-fund && npm run build && npm test
 
   rs-adapter:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -301,8 +256,6 @@ jobs:
         run: cargo test --manifest-path adapters/rs/Cargo.toml --locked
 
   py-adapter:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -314,8 +267,6 @@ jobs:
         run: python3 -m unittest adapters/py/test_sace_adapter_py.py
 
   php-adapter:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -332,8 +283,6 @@ jobs:
         run: php tests/run.php
 
   fuzz-lib:
-    needs: changes
-    if: needs.changes.outputs.queue_validated != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
