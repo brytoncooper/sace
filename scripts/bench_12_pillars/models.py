@@ -151,10 +151,39 @@ class PillarMetrics:
     judge_swap_agreement: float | None = None
     notes: list[str] = field(default_factory=list)
     error: str | None = None
+    # Why a trial that ran to completion did not pass (pass_rate 0 or nothing landed).
+    failure_reason: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PillarMetrics:
         return cls(**{item.name: data[item.name] for item in fields(cls) if item.name in data})
+
+def trial_failed(metrics: PillarMetrics) -> bool:
+    """True for a crashed trial, a 0 pass rate, or agents that landed nothing."""
+    if metrics.error is not None or metrics.pass_rate == 0:
+        return True
+    return bool(metrics.total_agents) and metrics.landed_agents == 0
+
+
+
+def failure_summary(metrics: PillarMetrics) -> str | None:
+    """A non-empty reason for a failed trial, or None when it passed."""
+    if not trial_failed(metrics):
+        return None
+    if metrics.error:
+        return metrics.error
+    if metrics.failure_reason:
+        return metrics.failure_reason
+    parts = []
+    if metrics.pass_rate is not None:
+        parts.append(f"pass rate {metrics.pass_rate:g}")
+    if metrics.total_agents:
+        parts.append(f"{metrics.landed_agents or 0}/{metrics.total_agents} agents landed")
+    detail = "; ".join(note for note in metrics.notes if note)
+    return ("did not pass: " + ", ".join(parts or ["no passing result"])
+            + (f" ({detail})" if detail else " (the scenario recorded no further detail)"))
+
+
 
 @dataclass
 class BenchmarkRow:

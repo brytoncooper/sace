@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from .models import BenchmarkReport, BenchmarkRow, ClientKind, PillarId, PillarMetrics, RepoKind, TrackKind
-from .repos import copy_offline_repo, offline_env, prepare_offline_cache
 from .runners import (
     ClientRunner, RunContext, boot_sace, collect_coordination, coordination_baseline, strip_instruction_files,
 )
@@ -23,6 +22,8 @@ from dataclasses import dataclass, field, replace
 from .judge import judge_client_for, mock_judge, run_blind_judge, write_blind_pair
 from .runners import collect_run_metadata
 from .hammer import run_hammer_suite
+from .models import failure_summary, trial_failed
+from .repos import check_axum_openssl, copy_offline_repo, offline_env, prepare_offline_cache
 
 if TYPE_CHECKING:
     from .pillars import PillarSpec
@@ -248,6 +249,15 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
 
 
 
+
+
+def record_failure(metrics: PillarMetrics) -> None:
+    """Give every failed trial a non-empty reason; a silent 0/N is never reported."""
+    if metrics.error is None and trial_failed(metrics) and not metrics.failure_reason:
+        metrics.failure_reason = failure_summary(metrics)
+
+
+
 def track_order(tracks: Sequence[TrackKind], repeat: int) -> list[TrackKind]:
     """Odd repeats run worktree tracks first; even repeats run SACE tracks first."""
     worktrees = [track for track in tracks if track in WORKTREE_TRACKS]
@@ -340,6 +350,8 @@ def _collect_metadata(options: argparse.Namespace, repeats: int, orders: Sequenc
 def run_matrix(options: argparse.Namespace, pillars: Sequence[PillarId],
                registry: Mapping[PillarId, PillarSpec], cache: Path, *,
                collect_metadata: bool = True) -> BenchmarkReport:
+    from .pillars import pillar_needs_llm
+
     report = BenchmarkReport(synthetic=options.runner == "mock", zero_instructions=options.zero_instructions)
     repeats = getattr(options, "repeats", 1)
     p3_scopes = getattr(options, "p3_scopes", BOTH_P3_SCOPES)
@@ -354,6 +366,10 @@ def run_matrix(options: argparse.Namespace, pillars: Sequence[PillarId],
                 scopes = [(scope, counts) for scope, counts in (
                     ("standard", options.agents), ("stress", options.stress_agents),
                 ) if scope in p3_scopes]
+            # A scripted, LLM-free scenario measures no client, so it runs once per
+            # (repo, track, repeat) under the first selected client, not once per client.
+            scopes = [(scope, counts) for scope, counts in scopes
+                      if client is options.clients[0] or pillar_needs_llm(registry[pillar], scope)]
             for scope, counts in scopes:
                 for count in counts:
                     group: list[BenchmarkRow] = []
@@ -369,7 +385,8 @@ def run_matrix(options: argparse.Namespace, pillars: Sequence[PillarId],
                             message = str(exc)
                             if report.synthetic:
                                 raise
-                            row.metrics.error = message
+                            row.metrics.error = message or f"{type(exc).__name__} without a message"
+                        record_failure(row.metrics)
                         report.rows.append(row)
                         group.append(row)
                     if group:
@@ -438,6 +455,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if options.runner == "live" and ClientKind.MOCK in options.clients:
         parser.error("--clients mock requires --runner mock")
+    if options.runner == "live" and RepoKind.AXUM in options.repos and any(
+        track not in WORKTREE_TRACKS for track in options.tracks
+    ):
+        check_axum_openssl()
     if options.preset:
         report = run_preset(options, REGISTRY, cache)
     else:

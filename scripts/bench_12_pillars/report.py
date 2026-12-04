@@ -12,6 +12,7 @@ import statistics
 from datetime import datetime, timezone
 from typing import Any
 from dataclasses import asdict, fields
+from .models import failure_summary, trial_failed
 
 COMPARISONS = {
     "pass_rate": True,
@@ -81,6 +82,36 @@ SECTION_FIELDS = {name for section in SECTIONS.values() for name in section} - {
 
 
 
+
+
+def excludes_failed(metric: str) -> bool:
+    """Latency, wall-time, token, and cost metrics only average trials that passed.
+
+    A run that crashes after 0.6 s would otherwise drag the headline wall time
+    down; correctness metrics (pass rate, escapes, landed agents) keep every
+    measured trial so failures stay visible there.
+    """
+    return metric.endswith(("_s", "_ms")) or "cost" in metric or "tokens" in metric
+
+
+
+
+
+def _usable(row: BenchmarkRow, metric: str) -> bool:
+    if row.metrics.error is not None:
+        return False
+    return not (excludes_failed(metric) and trial_failed(row.metrics))
+
+
+
+
+
+def pass_counts(rows: list[BenchmarkRow]) -> tuple[int, int]:
+    """(passed trials, total trials) for a set of rows."""
+    return sum(not trial_failed(row.metrics) for row in rows), len(rows)
+
+
+
 METADATA_LABELS = {
     "hardware_profile": "Hardware profile", "instance_type": "EC2 instance type", "hostname": "Host",
     "os": "OS", "kernel": "Kernel", "cpu_model": "CPU", "vcpus": "vCPUs", "ram_gb": "RAM (GB)",
@@ -131,6 +162,8 @@ def _comparison_summary(groups: list[list[BenchmarkRow]]) -> list[str]:
             if candidate is None:
                 continue
             for metric, higher in COMPARISONS.items():
+                if excludes_failed(metric) and (trial_failed(baseline) or trial_failed(candidate)):
+                    continue  # A failed trial's wall time or cost is not a comparable result.
                 left, right = getattr(baseline, metric), getattr(candidate, metric)
                 if left is None or right is None or left == right:
                     continue
@@ -185,7 +218,7 @@ def render_markdown(report: BenchmarkReport, titles: dict[PillarId, str] | None 
         lines.append("| Metric | " + " | ".join(track.value for track in tracks) + " |")
         lines.append("| --- | " + " | ".join("---" for _ in tracks) + " |")
         for item in fields(PillarMetrics):
-            if item.name in COORDINATION_FIELDS or item.name in SECTION_FIELDS or item.name in {"notes", "error"}:
+            if item.name in COORDINATION_FIELDS or item.name in SECTION_FIELDS or item.name in {"notes", "error", "failure_reason"}:
                 continue
             values = [getattr(ordered[track], item.name) for track in tracks]
             if all(value is None for value in values) and not item.name.startswith("tool_search_"):
@@ -207,6 +240,8 @@ def render_markdown(report: BenchmarkReport, titles: dict[PillarId, str] | None 
             metrics = ordered[track]
             if metrics.error:
                 lines.append(f"- `{track.value}` failed: {_cell(metrics.error)}")
+            elif trial_failed(metrics):
+                lines.append(f"- `{track.value}` did not pass: {_cell(failure_summary(metrics))}")
             lines += [f"- `{track.value}` · {_cell(note)}" for note in metrics.notes]
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
@@ -322,9 +357,10 @@ def aggregate_repeats(report: BenchmarkReport) -> list[dict[str, Any]]:
     summaries = []
     for (pillar, repo, track, client, scope, agents, mode), rows in buckets.items():
         measured = [row for row in rows if row.metrics.error is None]
+        passed, total = pass_counts(rows)
         metrics: dict[str, dict[str, float | int]] = {}
         for name in AGGREGATE_METRICS:
-            values = [getattr(row.metrics, name) for row in measured]
+            values = [getattr(row.metrics, name) for row in measured if _usable(row, name)]
             numbers = [float(value) for value in values if type(value) in (int, float)]
             if numbers:
                 metrics[name] = _spread(numbers)
@@ -333,6 +369,8 @@ def aggregate_repeats(report: BenchmarkReport) -> list[dict[str, Any]]:
             "pillar": pillar.value, "repo": repo.value, "track": track.value, "client": client.value,
             "scope": scope, "agents": agents, "instruction_mode": mode,
             "repeats": len(rows), "errors": len(rows) - len(measured), "metrics": metrics,
+            "passed_count": passed, "total_count": total,
+            "failures": [reason for row in rows if (reason := failure_summary(row.metrics))],
             "holdout_pass_rate": sum(holdouts) / len(holdouts) if holdouts else None,
             "blind": blind_record(measured) if track not in (TrackKind.WORKTREE,
                                                              TrackKind.WORKTREE_SHARED_TARGET) else None,
@@ -392,6 +430,8 @@ def aggregate_lines(report: BenchmarkReport, titles: dict[PillarId, str] | None 
             if all(spread is None for spread in spreads):
                 continue
             lines.append(f"| {metric.replace('_', ' ')} | " + " | ".join(_spread_cell(spread) for spread in spreads) + " |")
+        lines.append("| Passed trials | " + " | ".join(
+            f"{by_track[track]['passed_count']}/{by_track[track]['total_count']}" for track in tracks) + " |")
         rates = [by_track[track]["holdout_pass_rate"] for track in tracks]
         if any(rate is not None for rate in rates):
             lines.append("| Holdout pass rate | " + " | ".join(
@@ -460,7 +500,7 @@ def _track_medians(rows: list[BenchmarkRow], metric: str) -> dict[TrackKind, flo
     values: dict[TrackKind, list[float]] = {}
     for row in rows:
         value = getattr(row.metrics, metric)
-        if row.metrics.error is None and type(value) in (int, float):
+        if _usable(row, metric) and type(value) in (int, float):
             values.setdefault(row.track, []).append(float(value))
     return {track: statistics.median(found) for track, found in values.items()}
 
@@ -485,8 +525,9 @@ def _delta(baseline: float | None, candidate: float | None, higher: bool) -> str
 
 def _headline_lines(report: BenchmarkReport, titles: dict[PillarId, str] | None) -> list[str]:
     sace_tracks = (TrackKind.SACE_MCP, TrackKind.SACE_SGP)
-    lines = ["| Pillar | Headline metric | worktree | sace_mcp | sace_sgp | Best SACE vs worktree | Blind W/T/L |",
-             "| --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Pillar | Headline metric | worktree | sace_mcp | sace_sgp | Best SACE vs worktree | "
+             "Passed (worktree / sace_mcp / sace_sgp) | Blind W/T/L |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for pillar in PillarId:
         rows = [row for row in report.rows if row.pillar is pillar]
         if not rows:
@@ -499,11 +540,43 @@ def _headline_lines(report: BenchmarkReport, titles: dict[PillarId, str] | None)
         title = (titles or {}).get(pillar)
         name = f"{pillar.value} · {title}" if title else pillar.value
         arrow = "↑" if higher else "↓"
+        passed = " / ".join(_pass_cell([row for row in rows if row.track is track])
+                            for track in (TrackKind.WORKTREE, *sace_tracks))
         lines.append(
             f"| {_cell(name)} | {metric.replace('_', ' ')} {arrow} | "
             + " | ".join(_cell(medians.get(track)) for track in (TrackKind.WORKTREE, *sace_tracks))
-            + f" | {_delta(medians.get(TrackKind.WORKTREE), best, higher)} | {_blind_cell(record)} |"
+            + f" | {_delta(medians.get(TrackKind.WORKTREE), best, higher)} | {passed} | {_blind_cell(record)} |"
         )
+    lines += ["", "Latency, wall-time, token, and cost medians include only trials that passed; "
+              "the Passed column counts passed/total trials per track."]
+    return [*lines, ""]
+
+
+
+
+
+def _pass_cell(rows: list[BenchmarkRow]) -> str:
+    if not rows:
+        return "—"
+    passed, total = pass_counts(rows)
+    return f"{passed}/{total}"
+
+
+
+
+
+
+
+def failure_lines(report: BenchmarkReport) -> list[str]:
+    """Every failed or errored trial with its reason; such rows never feed timing or cost medians."""
+    failed = [(row, reason) for row in report.rows if (reason := failure_summary(row.metrics))]
+    lines = ["## Failed Trials", ""]
+    if not failed:
+        return [*lines, "Every trial passed.", ""]
+    lines += ["| Pillar | Repo | Track | Client | Scope | Agents | Repeat | Reason |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {row.pillar.value} | {row.repo.value} | {row.track.value} | {row.client.value} | "
+              f"{row.scope} | {row.agents} | {row.repeat} | {_cell(reason[:400])} |" for row, reason in failed]
     return [*lines, ""]
 
 
@@ -566,7 +639,8 @@ def render_eval_doc(report: BenchmarkReport, titles: dict[PillarId, str] | None 
     lines += [f"- **Generated:** {when}", f"- **Preset:** {_cell(metadata.preset if metadata else None)}",
               f"- **Instruction modes:** {', '.join(modes) or '—'}", f"- **Clients:** {', '.join(clients) or '—'}",
               f"- **Repeats:** {repeats} (track order alternates by repeat)",
-              f"- **Trials:** {len(report.rows)} ({sum(row.metrics.error is not None for row in report.rows)} errored)",
+              f"- **Trials:** {len(report.rows)} ({sum(row.metrics.error is not None for row in report.rows)} errored, "
+              f"{sum(trial_failed(row.metrics) for row in report.rows)} failed or errored)",
               f"- **Raw data:** `{results_path or 'results.json'}`", ""]
     lines += ["## Hardware & Toolchain", ""]
     lines += _metadata_lines(report)[2:] if metadata else ["No host metadata was recorded.", ""]
@@ -574,6 +648,7 @@ def render_eval_doc(report: BenchmarkReport, titles: dict[PillarId, str] | None 
               "Medians across every repository, client, agent count, instruction mode, and repeat. "
               "This table is formatted for `docs/GOALS_AND_ROADMAP.md`.", ""]
     lines += _headline_lines(report, titles)
+    lines += failure_lines(report)
     lines += ["## Five Dimensions", ""]
     lines += _dimension_lines(report)
     hammer = hammer_lines(report)

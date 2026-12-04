@@ -31,6 +31,41 @@ die() {
     exit 1
 }
 
+
+
+# axum's workspace examples build openssl-sys, and SACE validates axum commits with
+# `cargo check` over that workspace, so missing OpenSSL headers would fail every axum
+# SACE trial minutes into the run. Install them up front (root or passwordless sudo),
+# otherwise stop with instructions.
+ensure_openssl_dev() {
+    command -v pkg-config >/dev/null 2>&1 && pkg-config --exists openssl && return 0
+    local sudo=()
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo=(sudo -n)
+        else
+            die "OpenSSL dev headers are missing (pkg-config --exists openssl failed) and this user cannot sudo; install them first, e.g. sudo apt-get install -y libssl-dev pkg-config (Debian/Ubuntu) or sudo dnf install -y openssl-devel pkgconf-pkg-config (Amazon Linux/Fedora)"
+        fi
+    fi
+    echo "==> installing OpenSSL dev headers for axum (libssl-dev, pkg-config)" >&2
+    if command -v apt-get >/dev/null 2>&1; then
+        "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev pkg-config >&2 ||
+            { "${sudo[@]}" apt-get update >&2 &&
+              "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y libssl-dev pkg-config >&2; } ||
+            die "failed to install libssl-dev pkg-config with apt-get"
+    elif command -v dnf >/dev/null 2>&1; then
+        "${sudo[@]}" dnf install -y openssl-devel pkgconf-pkg-config >&2 ||
+            die "failed to install openssl-devel pkgconf-pkg-config with dnf"
+    elif command -v yum >/dev/null 2>&1; then
+        "${sudo[@]}" yum install -y openssl-devel pkgconfig >&2 ||
+            die "failed to install openssl-devel pkgconfig with yum"
+    else
+        die "OpenSSL dev headers are missing and no supported package manager (apt-get, dnf, yum) was found; install libssl-dev and pkg-config manually"
+    fi
+    pkg-config --exists openssl ||
+        die "OpenSSL dev headers are still missing after installation (pkg-config --exists openssl failed)"
+}
+
 PRESET="${1:-}"
 case "$PRESET" in
     phase2-small | phase2-big | phase3) shift ;;
@@ -83,6 +118,7 @@ if [[ "$RUNNER" == live ]]; then
     for client in claude codex; do
         command -v "$client" >/dev/null 2>&1 || echo "run_aws_bench: warning: $client CLI not found on PATH" >&2
     done
+    ensure_openssl_dev
 
     # 2. Release binaries.
     if [[ "${BENCH_SKIP_BUILD:-0}" != 1 ]]; then
