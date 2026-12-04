@@ -80,6 +80,42 @@ impl MockBody {
         }
         serde_json::from_str(s).unwrap_or_default()
     }
+
+    /// The dependency edges this body declares (calls, required child, derived contract, pair
+    /// callees): the edges [`make_symbol`] stores and [`MockAdapter`]'s `analyze_symbol`
+    /// re-extracts after a body edit, so a newly added call is an edge the engine follows.
+    pub fn dependency_edges(&self) -> BTreeSet<DependencyEdge> {
+        let mut refs = BTreeSet::new();
+        for callee in self.expected_contracts.keys() {
+            refs.insert(DependencyEdge {
+                to: callee.clone(),
+                kind: EdgeKind::Calls,
+            });
+        }
+        if let Some(c) = &self.needs_child {
+            refs.insert(DependencyEdge {
+                to: c.clone(),
+                kind: EdgeKind::Implements,
+            });
+        }
+        if let Some(d) = &self.derives_from {
+            refs.insert(DependencyEdge {
+                to: d.clone(),
+                kind: EdgeKind::DerivesContract,
+            });
+        }
+        if let Some((a, b)) = &self.pair_compatible {
+            refs.insert(DependencyEdge {
+                to: a.clone(),
+                kind: EdgeKind::Calls,
+            });
+            refs.insert(DependencyEdge {
+                to: b.clone(),
+                kind: EdgeKind::Calls,
+            });
+        }
+        refs
+    }
 }
 
 /// Rich language adapter exercising every axiom in `proofs/SACE/Adapter.lean`.
@@ -167,6 +203,20 @@ impl LanguageAdapter for MockAdapter {
             }
         }
         derived
+    }
+
+    /// Keeps the stored edges and contract (the mock's contract is not body-derived), plus every
+    /// edge the current body declares: a `write_symbol` that adds a call must add its edge, or a
+    /// dependency-closure slice (`ObjectStore::get_closure_snapshot` on a delta store) would omit
+    /// the callee that `validate_scoped` checks. Stored edges are never dropped (fail-closed).
+    fn analyze_symbol(
+        &self,
+        _overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<(BTreeSet<DependencyEdge>, Contract), String> {
+        let mut refs = symbol.refs.clone();
+        refs.extend(MockBody::decode(&symbol.body).dependency_edges());
+        Ok((refs, symbol.contract.clone()))
     }
 
     fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
@@ -425,39 +475,11 @@ pub fn make_symbol(
     order_rank: u64,
     parent_id: Option<&str>,
 ) -> SymbolVersion {
-    let mut refs = BTreeSet::new();
-    for callee in body.expected_contracts.keys() {
-        refs.insert(DependencyEdge {
-            to: callee.clone(),
-            kind: EdgeKind::Calls,
-        });
-    }
+    let mut refs = body.dependency_edges();
     if let Some(p) = parent_id {
         refs.insert(DependencyEdge {
             to: p.to_string(),
             kind: EdgeKind::ChildOf,
-        });
-    }
-    if let Some(c) = &body.needs_child {
-        refs.insert(DependencyEdge {
-            to: c.clone(),
-            kind: EdgeKind::Implements,
-        });
-    }
-    if let Some(d) = &body.derives_from {
-        refs.insert(DependencyEdge {
-            to: d.clone(),
-            kind: EdgeKind::DerivesContract,
-        });
-    }
-    if let Some((a, b)) = &body.pair_compatible {
-        refs.insert(DependencyEdge {
-            to: a.clone(),
-            kind: EdgeKind::Calls,
-        });
-        refs.insert(DependencyEdge {
-            to: b.clone(),
-            kind: EdgeKind::Calls,
         });
     }
     let mut sv = SymbolVersion {
