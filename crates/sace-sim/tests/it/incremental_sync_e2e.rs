@@ -575,3 +575,90 @@ fn merge_into_ref_lands_an_o_k_n_parent_delta_identical_to_the_full_snapshot_pat
         &branch_refs,
     );
 }
+
+/// Issue #280, failing before the fix: two Git branches insert lines (symbols) ABOVE untouched
+/// ones, a different number each, and are imported with `sync_from_git`. Every untouched symbol
+/// below the inserts was re-imported with a shifted `order_rank` on both sides, and the rank
+/// shift counted as a body change, so `merge_into_ref` reported a `SymbolConflict` on each of
+/// them although Git merges the files cleanly. Now: zero conflicts, untouched bodies kept, and
+/// the merged layout is the 3-way merge of both files' line orders.
+#[test]
+fn git_imported_inserts_above_untouched_symbols_merge_without_conflicts() {
+    let repo = scratch("rank280");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "SACE Test"]);
+    git(&repo, &["config", "user.email", "sace-test@localhost"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+    let file = |lines: &[&str]| -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            "src/f000.txt".to_string(),
+            format!("{}\n", lines.join("\n")),
+        )])
+    };
+    write_files(&repo, &file(&["a", "b", "c", "d", "e"]));
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+
+    let adapter = line_adapter();
+    let root = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let (mut store, root_cid) = MemoryStore::init_with_root(root.clone(), "main");
+    let sync_branch = |store: &mut MemoryStore, branch: &str, lines: &[&str]| {
+        git(&repo, &["checkout", "-q", "-B", branch, "main"]);
+        write_files(&repo, &file(lines));
+        git(&repo, &["commit", "-qam", branch]);
+        store.cas_ref(branch, None, root_cid.clone()).unwrap();
+        sace_git::sync_from_git(store, &adapter, &repo, "main", Some("HEAD"), branch, None)
+            .unwrap()
+            .commit
+            .expect("the sync must commit")
+    };
+    // `left` inserts two lines at the top, `right` one line above `d`: `c`, `d` and `e` are
+    // re-ranked differently on both sides; no body below the inserts changed.
+    let left = sync_branch(&mut store, "left", &["x1", "x2", "a", "b", "c", "d", "e"]);
+    let right = sync_branch(&mut store, "right", &["a", "b", "c", "y", "d", "e"]);
+    for sid in ["f000::c", "f000::d", "f000::e"] {
+        let l = &store.get_snapshot(&left.snapshot_id).unwrap().symbols[sid];
+        let r = &store.get_snapshot(&right.snapshot_id).unwrap().symbols[sid];
+        assert_eq!(l.body, r.body, "{sid}");
+        assert_ne!(
+            l.order_rank, r.order_rank,
+            "{sid}: both branches shifted it"
+        );
+    }
+
+    let tips = [left.commit_id.clone(), right.commit_id.clone()];
+    let pure = MergeEngine::merge_commits(&store, &adapter, &tips).unwrap();
+    let reversed =
+        MergeEngine::merge_commits(&store, &adapter, &[right.commit_id, left.commit_id]).unwrap();
+    assert_eq!(pure, reversed, "the merge is commutative");
+    let merged = MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        &tips,
+        "main",
+        "merger",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap_or_else(|conflicts| panic!("false conflicts: {conflicts:?}"));
+    assert_eq!(merged.parents.len(), 3);
+    let (_, head) = store.head_snapshot("main").unwrap();
+    let mut order: Vec<(u64, &str)> = head
+        .live_symbols()
+        .map(|(sid, sv)| (sv.order_rank, sid.as_str()))
+        .collect();
+    order.sort_unstable();
+    let order: Vec<&str> = order.into_iter().map(|(_, sid)| sid).collect();
+    assert_eq!(
+        order,
+        [
+            "f000::x1", "f000::x2", "f000::a", "f000::b", "f000::c", "f000::y", "f000::d",
+            "f000::e"
+        ]
+    );
+    for sid in ["f000::a", "f000::b", "f000::c", "f000::d", "f000::e"] {
+        assert_eq!(head.symbols[sid].body, root.symbols[sid].body, "{sid}");
+    }
+    let _ = fs::remove_dir_all(&repo);
+}

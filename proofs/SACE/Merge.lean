@@ -22,6 +22,11 @@ Main Theorems (zero `sorry`):
   5. `mergeN_no_silent_body_overwrite`:
      Whenever `mergeN dag L` succeeds, no symbol had two causally incomparable maximal
      body lineages (concurrent body edits are never silently dropped).
+  6. §`ContentRankSeparation` (issue #280): layout (`rank`) never decides a conflict
+     (`mergeSym_layout_never_conflicts`), one-sided edits win (`mergeSym_one_sided`), the
+     region-wise line merge is commutative and never silently overwrites
+     (`mergeRegions_comm`, `pick3_none_iff`), and deletion is a resolution
+     (`resolveSym_delete`).
 -/
 
 namespace SACE.Merge
@@ -759,5 +764,174 @@ theorem mergePoint_on_history {parent : CommitId → CommitId → Prop}
   ⟨fp_chain_ancestor hFp h.1, h.2.1⟩
 
 end DagHardening
+
+section ContentRankSeparation
+
+/-!
+## Issue #280: layout vs. content, intra-body line merge, deletion resolutions
+
+`merge.rs` (`three_way_symbol`, `merge_rank`, `merge3`, `merge_container_against`) splits a
+symbol version into semantic content (`alive`, `body`) and layout (`rank`), and merges each by
+value against the merge base. `none` is a genuine conflict.
+-/
+
+/-- 3-way pick of one value against `base`: one side changed it → that side; both identically →
+    it; two different changes → conflict (`none`). -/
+def pick3 {α : Type} [DecidableEq α] (base a b : α) : Option α :=
+  if a = base then some b else if b = base ∨ a = b then some a else none
+
+theorem pick3_comm {α : Type} [DecidableEq α] (base a b : α) :
+    pick3 base a b = pick3 base b a := by
+  unfold pick3
+  by_cases h1 : a = base <;> by_cases h2 : b = base <;> by_cases h3 : a = b <;>
+    simp_all [eq_comm]
+
+theorem pick3_left_unchanged {α : Type} [DecidableEq α] (base b : α) :
+    pick3 base base b = some b := by
+  simp [pick3]
+
+theorem pick3_right_unchanged {α : Type} [DecidableEq α] (base a : α) :
+    pick3 base a base = some a := by
+  unfold pick3; by_cases h : a = base <;> simp_all
+
+/-- No silent overwrite: a pick is always one side's value, and two different changes never
+    pick. -/
+theorem pick3_none_iff {α : Type} [DecidableEq α] (base a b : α) :
+    pick3 base a b = none ↔ a ≠ base ∧ b ≠ base ∧ a ≠ b := by
+  unfold pick3
+  by_cases h1 : a = base <;> by_cases h2 : b = base <;> by_cases h3 : a = b <;> simp_all
+
+/-- `merge_rank`: layout is merged on its own and never conflicts. -/
+def mergeRank (base a b : Nat) : Nat :=
+  if a = base then b else if b = base then a else max a b
+
+theorem mergeRank_comm (base a b : Nat) : mergeRank base a b = mergeRank base b a := by
+  unfold mergeRank
+  by_cases h1 : a = base <;> by_cases h2 : b = base <;> simp_all [Nat.max_comm]
+
+/-- Region-wise body merge over a `diff3` alignment: each aligned region is `pick3`ed, so
+    non-overlapping line edits combine and overlapping ones conflict. -/
+def mergeRegions {α : Type} [DecidableEq α] : List α → List α → List α → Option (List α)
+  | [], [], [] => some []
+  | x :: xs, y :: ys, z :: zs =>
+    match pick3 x y z, mergeRegions xs ys zs with
+    | some h, some t => some (h :: t)
+    | _, _ => none
+  | _, _, _ => none
+
+theorem mergeRegions_comm {α : Type} [DecidableEq α] :
+    ∀ (base a b : List α), mergeRegions base a b = mergeRegions base b a
+  | [], [], [] => rfl
+  | [], [], _ :: _ => rfl
+  | [], _ :: _, [] => rfl
+  | [], _ :: _, _ :: _ => rfl
+  | _ :: _, [], [] => rfl
+  | _ :: _, [], _ :: _ => rfl
+  | _ :: _, _ :: _, [] => rfl
+  | x :: xs, y :: ys, z :: zs => by
+    simp only [mergeRegions, pick3_comm x y z, mergeRegions_comm xs ys zs]
+
+theorem mergeRegions_left_unchanged {α : Type} [DecidableEq α] :
+    ∀ (base b : List α), base.length = b.length → mergeRegions base base b = some b
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | x :: xs, z :: zs, h => by
+    have ht : xs.length = zs.length := by simpa using h
+    simp [mergeRegions, pick3_left_unchanged, mergeRegions_left_unchanged xs zs ht]
+
+/-- An overlapping edit of one region (both sides changed it differently) fails the merge. -/
+theorem mergeRegions_overlap_conflicts {α : Type} [DecidableEq α] (x y z : α)
+    (xs ys zs : List α) (h : pick3 x y z = none) :
+    mergeRegions (x :: xs) (y :: ys) (z :: zs) = none := by
+  simp [mergeRegions, h]
+
+/-- A symbol version split into semantic content (`alive`, `body`) and layout (`rank`). -/
+structure SymV (Body : Type) where
+  alive : Bool
+  body  : Body
+  rank  : Nat
+
+/-- `three_way_symbol` for an alive base with a body merge `mergeBody`; the rank is merged on
+    its own and never decides a conflict. -/
+def mergeSym {Body : Type} [DecidableEq Body] (mergeBody : Body → Body → Body → Option Body)
+    (base a b : SymV Body) : Option (SymV Body) :=
+  let rank := mergeRank base.rank a.rank b.rank
+  match a.alive, b.alive with
+  | false, false => some { a with rank := rank }
+  | false, true => if b.body = base.body then some { a with rank := rank } else none
+  | true, false => if a.body = base.body then some { b with rank := rank } else none
+  | true, true =>
+    (mergeBody base.body a.body b.body).map fun body => { alive := true, body := body, rank := rank }
+
+/-- Layout-only divergence never conflicts (failing before #280): when neither side changed the
+    content, any ranks merge to the unchanged body. -/
+theorem mergeSym_layout_never_conflicts {Body : Type} [DecidableEq Body]
+    (mergeBody : Body → Body → Body → Option Body) (hrefl : ∀ x, mergeBody x x x = some x)
+    (base a b : SymV Body) (ha : a.alive = true) (hb : b.alive = true)
+    (hab : a.body = base.body) (hbb : b.body = base.body) :
+    mergeSym mergeBody base a b =
+      some { alive := true, body := base.body, rank := mergeRank base.rank a.rank b.rank } := by
+  simp [mergeSym, ha, hb, hab, hbb, hrefl]
+
+/-- A one-sided content change wins whatever the layout did. -/
+theorem mergeSym_one_sided {Body : Type} [DecidableEq Body]
+    (mergeBody : Body → Body → Body → Option Body) (hone : ∀ x y, mergeBody x y x = some y)
+    (base a b : SymV Body) (ha : a.alive = true) (hb : b.alive = true)
+    (hbb : b.body = base.body) :
+    mergeSym mergeBody base a b =
+      some { alive := true, body := a.body, rank := mergeRank base.rank a.rank b.rank } := by
+  simp [mergeSym, ha, hb, hbb, hone]
+
+/-- Deleting a symbol the other side only moved deletes it. -/
+theorem mergeSym_delete_vs_moved {Body : Type} [DecidableEq Body]
+    (mergeBody : Body → Body → Body → Option Body) (base a b : SymV Body)
+    (ha : a.alive = false) (hb : b.alive = true) (hbb : b.body = base.body) :
+    mergeSym mergeBody base a b = some { a with rank := mergeRank base.rank a.rank b.rank } := by
+  simp [mergeSym, ha, hb, hbb]
+
+/-- Delete vs. modify is a conflict (never a silent drop of the edit). -/
+theorem mergeSym_delete_vs_modify {Body : Type} [DecidableEq Body]
+    (mergeBody : Body → Body → Body → Option Body) (base a b : SymV Body)
+    (ha : a.alive = false) (hb : b.alive = true) (hbb : b.body ≠ base.body) :
+    mergeSym mergeBody base a b = none := by
+  simp [mergeSym, ha, hb, hbb]
+
+/-- Line-merged bodies stay commutative: with a commutative body merge, two alive versions
+    merge identically in either order. -/
+theorem mergeSym_comm_alive {Body : Type} [DecidableEq Body]
+    (mergeBody : Body → Body → Body → Option Body)
+    (hcomm : ∀ o x y, mergeBody o x y = mergeBody o y x)
+    (base a b : SymV Body) (ha : a.alive = true) (hb : b.alive = true) :
+    mergeSym mergeBody base a b = mergeSym mergeBody base b a := by
+  simp [mergeSym, ha, hb, hcomm base.body a.body b.body, mergeRank_comm]
+
+/-- A manual resolution of a symbol conflict. -/
+inductive Resolution (Body : Type) where
+  | body (b : Body)
+  | delete
+
+/-- Apply `r` to a merge result (`none`: conflict); a clean merge is never overridden here. -/
+def resolveSym {Body : Type} (m : Option (SymV Body)) (template : SymV Body) :
+    Resolution Body → SymV Body
+  | .body b => m.getD { template with alive := true, body := b }
+  | .delete => m.getD { template with alive := false }
+
+/-- A deletion resolution deletes (no forced resurrection). -/
+theorem resolveSym_delete {Body : Type} (template : SymV Body) :
+    (resolveSym none template .delete).alive = false := rfl
+
+/-- A body resolution keeps the given body alive. -/
+theorem resolveSym_body {Body : Type} (template : SymV Body) (b : Body) :
+    resolveSym none template (.body b) = { template with alive := true, body := b } := rfl
+
+/-- `external_imports` per statement key (`none`: absent): a per-key `pick3` keeps at most ONE
+    version of each statement, and one statement edited differently on both sides conflicts
+    instead of silently keeping both lines. -/
+theorem import_statement_edit_conflicts {V : Type} [DecidableEq V] (base a b : Option V)
+    (ha : a ≠ base) (hb : b ≠ base) (hab : a ≠ b) : pick3 base a b = none :=
+  (pick3_none_iff base a b).mpr ⟨ha, hb, hab⟩
+
+end ContentRankSeparation
 
 end SACE.Merge

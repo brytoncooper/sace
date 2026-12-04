@@ -132,6 +132,12 @@ check_merge() {
   sim $f "bug: any-ancestor fast-forward -> FP rewritten"  bugAncestorFf        "dagHardeningRules" 1 1 violation
   sim $f "bug: undone merge kept silently on re-merge"     bugKeepUndone        "dagHardeningRules" 1 1 violation
   sim $f "bug: lb first parent -> multi-commit revert missed" bugLbFirstParent   "dagHardeningRules" 1 1 violation
+  # Issue #280: layout vs content, intra-body line merge, deletion resolutions, import merge.
+  sim $f "real: rank/content split, line merge, delete res, imports" real3 "contentRankRules" 1 1 ok
+  sim $f "bug: rank shift treated as content -> false conflict"  bugRankAsContent      "contentRankRules" 1 1 violation
+  sim $f "bug: no intra-body line merge -> false conflict"       bugNoLineMerge        "contentRankRules" 1 1 violation
+  sim $f "bug: blind import union -> duplicate statement"        bugUnionImports       "contentRankRules" 1 1 violation
+  sim $f "bug: deletion unresolvable -> forced resurrection"     bugNoDeleteResolution "contentRankRules" 1 1 violation
   obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"

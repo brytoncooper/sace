@@ -39,7 +39,9 @@ pub use graph_audit::{
     UnresolvedRatchet,
 };
 pub use impact::{ImpactTestPlan, ImpactedTest, find_impacted_tests, find_impacted_tests_in_tx};
-pub use merge::{FastForward, MergeConflict, MergeEngine, MergeOutcome, classify_fast_forward};
+pub use merge::{
+    FastForward, MergeConflict, MergeEngine, MergeOutcome, MergeResolution, classify_fast_forward,
+};
 pub use policy::PolicyContext;
 pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
@@ -59,6 +61,7 @@ pub mod dag;
 pub mod graph_audit;
 pub mod impact;
 pub mod merge;
+pub mod merge3;
 
 pub mod policy;
 pub mod rename;

@@ -2127,8 +2127,10 @@ fn pull_recognizes_created_markdown_sections_after_squash_and_rebase() {
     markdown_landing("created_section_reviewed", MarkdownLanding::WhitespaceEdit);
 }
 
+/// #280: a reviewer moving the exported section (bodies byte-identical) is a pure layout change on
+/// one side. It merges without a conflict and main adopts the reviewer's order exactly.
 #[test]
-fn pull_conflicts_when_reviewer_reorders_the_exported_section() {
+fn pull_merges_reviewer_reorder_of_the_exported_section_as_layout() {
     markdown_landing("created_section_reordered", MarkdownLanding::Reorder);
 }
 
@@ -2276,12 +2278,13 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
         &sace_git::PullOptions::default(),
     )
     .unwrap();
+    let conflicted = matches!(landing, MarkdownLanding::WhitespaceEdit);
     assert_eq!(
         pull.outcome == sace_git::PullOutcome::Conflicted,
-        review,
+        conflicted,
         "{pull:?}"
     );
-    assert_eq!(pull.merged, !review, "{pull:?}");
+    assert_eq!(pull.merged, !conflicted, "{pull:?}");
     assert_eq!(
         pull.sync.provenance_restored.contains(&id),
         !review,
@@ -2293,10 +2296,15 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
         assert!(pull.sync.symbols_written.contains(&id));
     }
     if matches!(landing, MarkdownLanding::Reorder) {
-        assert!(pull.conflicts.iter().any(|conflict| matches!(
-            conflict, sace_engine::merge::MergeConflict::SymbolConflict { symbol_id, .. }
-                if symbol_id == &id
-        )));
+        assert!(pull.conflicts.is_empty(), "{pull:?}");
+        let (_, merged) = store.head_snapshot("main").unwrap();
+        let projection = adapter
+            .project_container(&merged, &merged.symbols[&id].container_id)
+            .unwrap();
+        assert_eq!(
+            projection.files["guide.md"],
+            format!("# Guide\n\n{ADDED}## Existing\n\nBody.\n\n{ZED}")
+        );
     }
 }
 

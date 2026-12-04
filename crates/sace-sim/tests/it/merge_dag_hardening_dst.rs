@@ -465,7 +465,7 @@ fn revert_then_remerge_reports_previously_undone_merge() {
         &[f2.commit_id],
         "main",
         "m",
-        &BTreeMap::from([("s1".to_string(), feature_body.clone())]),
+        &BTreeMap::from([("s1".to_string(), feature_body.clone().into())]),
         &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
@@ -538,7 +538,7 @@ fn multi_commit_revert_then_remerge_reports_previously_undone_merge() {
         &[f3.commit_id],
         "main",
         "m",
-        &BTreeMap::from([("s1".to_string(), second.clone())]),
+        &BTreeMap::from([("s1".to_string(), second.clone().into())]),
         &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
@@ -616,7 +616,7 @@ fn target_deleted_symbol_is_resurrected_by_a_resolution() {
         &[f2.commit_id],
         "main",
         "m",
-        &BTreeMap::from([("n".to_string(), branch_body.clone())]),
+        &BTreeMap::from([("n".to_string(), branch_body.clone().into())]),
         &sace_engine::PolicyContext::TrustedImport,
     )
     .unwrap()
@@ -626,4 +626,294 @@ fn target_deleted_symbol_is_resurrected_by_a_resolution() {
     assert!(head.symbols["n"].alive);
     assert_eq!(head.symbols["n"].body, branch_body);
     assert!(head.containers["m1"].members.contains(&"n".to_string()));
+}
+
+// ─── Issue #280: layout vs content, intra-body `diff3`, deletion resolutions ─────────────
+//
+// Mirrors `models/merge.qnt` (`contentRankRules`, `bugRankAsContent`, `bugNoLineMerge`,
+// `bugUnionImports`, `bugNoDeleteResolution`) and `proofs/SACE/Merge.lean`
+// §`ContentRankSeparation`.
+
+/// Create `new_id` immediately before `anchor` on `branch` through the real engine (a placed
+/// create re-ranks every follower, exactly the layout shift of issue #280).
+fn insert_placed(
+    store: &mut MemoryStore,
+    adapter: &MockAdapter,
+    branch: &str,
+    new_id: &str,
+    anchor: &str,
+) -> Commit {
+    let mut engine = CommitEngine::new(1);
+    let tx = engine.begin_tx(store, "dst", branch).unwrap();
+    let sv = make_symbol(
+        new_id,
+        new_id,
+        "val",
+        "m1",
+        "1.0",
+        &MockBody::default(),
+        0,
+        None,
+    );
+    engine
+        .stage_create_symbol_placed(
+            store,
+            adapter,
+            tx,
+            sv,
+            None,
+            &sace_engine::commit::SymbolPlacement::Before(anchor.to_string()),
+        )
+        .unwrap();
+    engine.commit(store, adapter, tx).unwrap()
+}
+
+/// Live top-level members of `m1` in projection order `(order_rank, symbol_id)`.
+fn projected_order(snap: &Snapshot) -> Vec<String> {
+    let mut v: Vec<(u64, &String)> = snap
+        .live_symbols()
+        .filter(|(_, sv)| sv.container_id == "m1" && sv.parent_id.is_none())
+        .map(|(sid, sv)| (sv.order_rank, sid))
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, s)| s.clone()).collect()
+}
+
+/// Every permutation of `xs` (small N).
+fn permutations(xs: &[String]) -> Vec<Vec<String>> {
+    if xs.len() <= 1 {
+        return vec![xs.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..xs.len() {
+        let mut rest = xs.to_vec();
+        let head = rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, head.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// `sub` is a subsequence of `seq` (relative order preserved).
+fn is_subsequence(sub: &[String], seq: &[String]) -> bool {
+    let mut it = seq.iter();
+    sub.iter().all(|x| it.any(|y| y == x))
+}
+
+/// Failing before #280: native SACE branches insert symbols BEFORE untouched ones (different
+/// numbers of inserts, so the untouched followers carry different ranks on each branch); every
+/// rank shift was a body change, so the untouched symbols conflicted. Seeded DST over random
+/// anchors, insert counts and one-sided body edits: zero `SymbolConflict`s, untouched bodies
+/// byte-identical, each branch's relative order kept, and every permutation merges identically.
+#[test]
+fn native_concurrent_inserts_never_conflict_on_untouched_symbols_dst() {
+    let adapter = MockAdapter::sound();
+    for seed in 0..24_u64 {
+        let mut rng = sace_sim::SplitMix64::new(0x0280_0000 + seed);
+        let (mut store, root) = repo();
+        let mut edited: BTreeMap<String, String> = BTreeMap::new();
+        let mut tips: Vec<String> = Vec::new();
+        for (bi, branch) in BRANCHES[1..].iter().enumerate() {
+            let inserts = 1 + rng.gen_range(3);
+            for k in 0..inserts {
+                let anchor = SYMS[rng.gen_range(SYMS.len())];
+                insert_placed(&mut store, &adapter, branch, &format!("n{bi}_{k}"), anchor);
+            }
+            // At most one one-sided body edit per branch, on a symbol no other branch edits.
+            let target = SYMS[(bi * 2 + rng.gen_range(2)) % SYMS.len()];
+            if rng.gen_bool() && !edited.contains_key(target) {
+                let body = edited_body(&store, branch, target, &format!("edit_{bi}"));
+                commit_bodies(&mut store, &adapter, branch, &[(target, body.clone())]);
+                edited.insert(target.to_string(), body);
+            }
+            tips.push(store.get_ref(branch).unwrap());
+        }
+        let outcomes: Vec<MergeOutcome> = permutations(&tips)
+            .iter()
+            .map(|p| MergeEngine::merge_commits(&store, &adapter, p).unwrap())
+            .collect();
+        let MergeOutcome::Merged(merged) = &outcomes[0] else {
+            panic!("seed {seed}: false conflicts {:?}", outcomes[0]);
+        };
+        assert!(
+            outcomes.iter().all(|o| o == &outcomes[0]),
+            "seed {seed}: merge is not commutative"
+        );
+        for sid in SYMS {
+            let expected = edited
+                .get(sid)
+                .cloned()
+                .unwrap_or_else(|| root.symbols[sid].body.clone());
+            assert_eq!(merged.symbols[sid].body, expected, "seed {seed}: {sid}");
+        }
+        let order = projected_order(merged);
+        for tip in &tips {
+            let snap = store
+                .get_snapshot(&store.get_commit(tip).unwrap().snapshot_id)
+                .unwrap();
+            assert!(
+                is_subsequence(&projected_order(&snap), &order),
+                "seed {seed}: branch order {:?} lost in {order:?}",
+                projected_order(&snap)
+            );
+        }
+        let members: Vec<String> = merged.containers["m1"].members.clone();
+        assert_eq!(members, order, "seed {seed}: members follow the projection");
+        // The ref-moving merge lands as one N-parent commit.
+        let commit = MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            &tips,
+            "main",
+            "merger",
+            &sace_engine::PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(commit.parents.len(), 4, "seed {seed}");
+    }
+}
+
+/// Pretty-printed `MockBody` with `locals`: one local per line, so a local inserted between two
+/// others is a one-line insertion of the body text.
+fn pretty_locals(locals: &[String]) -> String {
+    serde_json::to_string_pretty(&MockBody {
+        locals: locals.iter().cloned().collect(),
+        ..MockBody::default()
+    })
+    .unwrap()
+}
+
+/// Both branches really edit the SAME symbol body (each inserts one local at a random gap):
+/// different gaps `diff3`-merge into a body holding both (commutative, validated by the
+/// adapter); the same gap is a genuine overlapping edit and stays a `SymbolConflict`.
+#[test]
+fn dual_body_edits_line_merge_unless_they_overlap_dst() {
+    let adapter = MockAdapter::sound();
+    let base_locals: Vec<String> = (0..8).map(|i| format!("loc_{i}")).collect();
+    for seed in 0..32_u64 {
+        let mut rng = sace_sim::SplitMix64::new(0x0280_1000 + seed);
+        let (mut store, _) = repo();
+        let base = commit_bodies(
+            &mut store,
+            &adapter,
+            "main",
+            &[("s2", pretty_locals(&base_locals))],
+        );
+        for b in ["b1", "b2"] {
+            let old = store.get_ref(b).unwrap();
+            store
+                .cas_ref(b, Some(&old), base.commit_id.clone())
+                .unwrap();
+        }
+        let (gap_l, gap_r) = (rng.gen_range(7), rng.gen_range(7));
+        let with = |gap: usize, tag: &str| -> Vec<String> {
+            let mut v = base_locals.clone();
+            v.push(format!("loc_{gap}_{tag}"));
+            v.sort();
+            v
+        };
+        let left = commit_bodies(
+            &mut store,
+            &adapter,
+            "b1",
+            &[("s2", pretty_locals(&with(gap_l, "l")))],
+        );
+        let right = commit_bodies(
+            &mut store,
+            &adapter,
+            "b2",
+            &[("s2", pretty_locals(&with(gap_r, "r")))],
+        );
+        let lr = MergeEngine::merge_commits(
+            &store,
+            &adapter,
+            &[left.commit_id.clone(), right.commit_id.clone()],
+        )
+        .unwrap();
+        let rl = MergeEngine::merge_commits(&store, &adapter, &[right.commit_id, left.commit_id])
+            .unwrap();
+        assert_eq!(lr, rl, "seed {seed}: not commutative");
+        if gap_l == gap_r {
+            let MergeOutcome::Conflicts(c) = &lr else {
+                panic!("seed {seed}: overlapping edits merged silently: {lr:?}");
+            };
+            assert!(
+                c.iter().any(|x| matches!(x, MergeConflict::SymbolConflict { symbol_id, .. } if symbol_id == "s2")),
+                "seed {seed}: {c:?}"
+            );
+        } else {
+            let MergeOutcome::Merged(m) = &lr else {
+                panic!("seed {seed}: non-overlapping edits conflicted: {lr:?}");
+            };
+            let locals = MockBody::decode(&m.symbols["s2"].body).locals;
+            let mut expected = with(gap_l, "l");
+            expected.push(format!("loc_{gap_r}_r"));
+            assert_eq!(
+                locals,
+                expected.into_iter().collect::<BTreeSet<String>>(),
+                "seed {seed}"
+            );
+            adapter.assert_global_valid(m).unwrap();
+        }
+    }
+}
+
+/// A delete-vs-modify conflict is resolvable by DELETION through the real engine (issue #280),
+/// and the chosen resolution, delete or body, lands one validated N-parent commit.
+#[test]
+fn delete_vs_modify_resolves_by_deletion_dst() {
+    let adapter = MockAdapter::sound();
+    for keep in [false, true] {
+        let (mut store, _) = repo();
+        let body = edited_body(&store, "b1", "s4", "kept");
+        let modify = commit_bodies(&mut store, &adapter, "b1", &[("s4", body.clone())]);
+        let mut engine = CommitEngine::new(1);
+        let tx = engine.begin_tx(&mut store, "dst", "b2").unwrap();
+        let (_, head) = store.head_snapshot("b2").unwrap();
+        engine
+            .stage_write(
+                &store,
+                &adapter,
+                tx,
+                head.symbols["s4"].deleted(),
+                BTreeSet::new(),
+            )
+            .unwrap();
+        let gone = engine.commit(&mut store, &adapter, tx).unwrap();
+        let tips = [modify.commit_id.clone(), gone.commit_id.clone()];
+        let outcome = MergeEngine::merge_commits(&store, &adapter, &tips).unwrap();
+        assert!(
+            matches!(&outcome, MergeOutcome::Conflicts(c) if c.iter().any(|x| matches!(x, MergeConflict::SymbolConflict { symbol_id, .. } if symbol_id == "s4"))),
+            "{outcome:?}"
+        );
+        let resolution: sace_engine::MergeResolution = if keep {
+            body.clone().into()
+        } else {
+            sace_engine::MergeResolution::Delete
+        };
+        MergeEngine::merge_into_ref_with_resolutions(
+            &mut store,
+            &adapter,
+            &tips,
+            "main",
+            "merger",
+            &BTreeMap::from([("s4".to_string(), resolution)]),
+            &sace_engine::PolicyContext::TrustedImport,
+        )
+        .unwrap()
+        .unwrap();
+        let (_, head) = store.head_snapshot("main").unwrap();
+        assert_eq!(head.symbols["s4"].alive, keep);
+        assert_eq!(
+            head.containers["m1"].members.contains(&"s4".to_string()),
+            keep
+        );
+        if keep {
+            assert_eq!(head.symbols["s4"].body, body);
+        }
+        adapter.assert_global_valid(&head).unwrap();
+    }
 }

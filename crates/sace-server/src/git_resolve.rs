@@ -1,6 +1,6 @@
 use sace_engine::{
-    Clock, LanguageAdapter, MergeConflict, MergeEngine, MergeOutcome, ObjectStore, PolicyContext,
-    StoreError,
+    Clock, LanguageAdapter, MergeConflict, MergeEngine, MergeOutcome, MergeResolution, ObjectStore,
+    PolicyContext, StoreError,
 };
 use sace_mcp::SystemClock;
 use sace_model::{CommitId, SymbolId};
@@ -122,7 +122,7 @@ fn merge_keeping_sace(
     target_ref: &str,
     agent_id: &str,
 ) -> Result<(CommitId, usize), String> {
-    let mut resolutions: BTreeMap<SymbolId, String> = BTreeMap::new();
+    let mut resolutions: BTreeMap<SymbolId, MergeResolution> = BTreeMap::new();
     let outcome = MergeEngine::merge_commits(store, adapter, parents)
         .map_err(|error| format!("cannot inspect merge conflicts: {error}"))?;
     if let MergeOutcome::Conflicts(conflicts) = outcome {
@@ -136,9 +136,12 @@ fn merge_keeping_sace(
             let symbol = store
                 .get_symbol_in_snapshot(&old_commit.snapshot_id, &symbol_id)
                 .map_err(|error| format!("cannot read target symbol {symbol_id:?}: {error}"))?;
-            if let Some(symbol) = symbol.filter(|symbol| symbol.alive) {
-                resolutions.insert(symbol_id, symbol.body);
-            }
+            // "Ours": the target's own body, or (issue #280) its deletion when the target no
+            // longer has the symbol live, instead of leaving the conflict unresolvable.
+            match symbol.filter(|symbol| symbol.alive) {
+                Some(symbol) => resolutions.insert(symbol_id, MergeResolution::Body(symbol.body)),
+                None => resolutions.insert(symbol_id, MergeResolution::Delete),
+            };
         }
     }
 
