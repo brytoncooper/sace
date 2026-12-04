@@ -1418,6 +1418,11 @@ def split_module(source: str):
     header: list[str] = []
     if lines and lines[0].startswith("#!"):
         header.append(lines[0].rstrip())
+    # A PEP 263 coding cookie (line 1 or 2) stays pinned right after the shebang.
+    for line_no, raw in enumerate(lines[:2], start=1):
+        if CODING_COOKIE_RE.match(raw) and not raw.startswith("#!"):
+            header.append(raw.rstrip())
+            break
 
     imports: list[str] = []
     decls: list[dict] = []
@@ -1433,7 +1438,14 @@ def split_module(source: str):
         else:
             start_line, start_col = stmt.lineno, stmt.col_offset
         end_line, end_col = stmt.end_lineno, stmt.end_col_offset
-        text = src_bytes[line_offsets[start_line - 1] + start_col : line_offsets[end_line - 1] + end_col].decode("utf-8")
+        end = line_offsets[end_line - 1] + end_col
+        # A trailing comment on the statement's last line (`# noqa: E402`, `# type: ignore`) is
+        # part of the statement: `end_col_offset` stops before it (issue #283).
+        line_end = line_offsets[end_line] - 1 if end_line < len(line_offsets) else len(src_bytes)
+        rest = src_bytes[end:line_end]
+        if rest.strip().startswith(b"#"):
+            end = line_end
+        text = src_bytes[line_offsets[start_line - 1] + start_col : end].decode("utf-8")
         if start_col == 0:
             first_comment = start_line
             j = start_line - 1
@@ -1598,6 +1610,7 @@ def import_repo(repo_root: str) -> dict:
         derived_entries: set = set()
         dep_targets_by_entry: dict = {}
         is_package = ctr["kind"] == "package"
+        entries_text = ctr.get("external_imports") or []
         for idx, stmt, bound_list, base, src_cid in ctx.import_entries:
             dep_targets = dep_targets_by_entry.setdefault(idx, [])
             if isinstance(stmt, ast.Import):
@@ -1618,6 +1631,9 @@ def import_repo(repo_root: str) -> dict:
             if is_package or not src_cid or src_cid == cid:
                 continue
             if any(a.name == "*" or (a.asname and a.asname != a.name) for a in stmt.names):
+                continue
+            # A commented line (`# noqa: E402`, `# type: ignore`) is kept verbatim, never regenerated.
+            if idx < len(entries_text) and "#" in entries_text[idx]:
                 continue
             src_members = view.member_bindings(src_cid)
             ok = bool(bound_list)
@@ -1675,6 +1691,80 @@ def import_repo(repo_root: str) -> dict:
     }
 
 
+# PEP 8 header groups, in rendering order (issue #283).
+HEADER_SHEBANG, HEADER_CODING, HEADER_DOCSTRING, HEADER_FUTURE = 0, 1, 2, 3
+HEADER_STDLIB, HEADER_THIRD_PARTY, HEADER_LOCAL, HEADER_OTHER = 4, 5, 6, 7
+STDLIB_MODULES = frozenset(getattr(sys, "stdlib_module_names", ())) | {"__future__"}
+DEF_LIKE_KINDS = frozenset({"function", "async_function", "class"})
+
+
+def repo_module_names(view: "SnapshotView") -> set:
+    """Top-level names the repo itself provides: every directory and file stem of a container."""
+    names: set = set()
+    for ctr in view.containers.values():
+        stem = re.sub(r"\.pyi?$", "", ctr.get("path_meta") or "")
+        names.update(p for p in stem.split("/") if p and p != "__init__")
+    return names
+
+
+def header_group(entry: str, local: set) -> int:
+    """PEP 8 position of one `external_imports` entry: shebang, coding cookie, module docstring,
+    `from __future__`, stdlib, third-party, local imports, then anything else."""
+    stripped = entry.lstrip()
+    if stripped.startswith("#!"):
+        return HEADER_SHEBANG
+    if CODING_COOKIE_RE.match(entry) and "\n" not in entry.strip():
+        return HEADER_CODING
+    try:
+        body = ast.parse(entry).body
+    except (SyntaxError, ValueError):
+        return HEADER_OTHER
+    if not body:
+        return HEADER_OTHER
+    stmt = body[0]
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+        return HEADER_DOCSTRING
+    if isinstance(stmt, ast.ImportFrom):
+        if stmt.level:
+            return HEADER_LOCAL
+        module = stmt.module or ""
+    elif isinstance(stmt, ast.Import):
+        module = stmt.names[0].name
+    else:
+        return HEADER_OTHER
+    top = module.split(".")[0]
+    if top == "__future__":
+        return HEADER_FUTURE
+    if top in STDLIB_MODULES:
+        return HEADER_STDLIB
+    return HEADER_LOCAL if top in local else HEADER_THIRD_PARTY
+
+
+def order_header(entries: list, local: set) -> list:
+    """`(group, entry)` of `entries` in PEP 8 order: each entry goes right before the first
+    already-placed entry of a later group, so entries of one group keep their relative order and
+    an already ordered header is unchanged."""
+    placed: list = []
+    for entry in entries:
+        group = header_group(entry, local)
+        at = next((i for i, (g, _e) in enumerate(placed) if g > group), len(placed))
+        placed.insert(at, (group, entry))
+    return placed
+
+
+def is_docstring_body(body: str) -> bool:
+    try:
+        tree = ast.parse(body)
+    except (SyntaxError, ValueError):
+        return False
+    return (
+        len(tree.body) == 1
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    )
+
+
 def project_container(snapshot: dict, container_id: str, view: SnapshotView | None = None) -> dict:
     view = view or SnapshotView(snapshot)
     ctr = view.containers.get(container_id)
@@ -1683,8 +1773,14 @@ def project_container(snapshot: dict, container_id: str, view: SnapshotView | No
     ctx = view.ctx(container_id)
     path = ctr["path_meta"]
     externals = ctr.get("external_imports") or []
-    shebangs = [e for e in externals if e.startswith("#!")]
-    rest = [e for e in externals if not e.startswith("#!")]
+    placed = order_header(externals, repo_module_names(view))
+    members = view.members(container_id)
+    # An authored module docstring member stays the module's first statement (`__doc__`).
+    docstring = members[0] if members and members[0].get("kind") == "statement" and is_docstring_body(
+        members[0]["body"]
+    ) else None
+    if docstring is not None:
+        members = members[1:]
 
     chunks: list[str] = []
     maps: list[dict] = []
@@ -1702,18 +1798,29 @@ def project_container(snapshot: dict, container_id: str, view: SnapshotView | No
         chunks.append(text)
         offset += n
 
-    for s in shebangs:
-        push(f"{s}\n", None)
+    # Shebang and coding cookie stay on lines 1-2, ahead of the banner.
+    for group, entry in placed:
+        if group <= HEADER_CODING:
+            push(f"{entry.strip()}\n", None)
     push(f"{GENERATED_MARKER} — snapshot {view.snapshot_id} — do not edit\n", None)
-    for e in rest:
-        push(f"{e}\n", None)
+    if docstring is not None:
+        push(f"{docstring['body'].rstrip()}\n", docstring["symbol_id"])
+    for group, entry in placed:
+        if group > HEADER_CODING:
+            push(f"{entry.rstrip()}\n", None)
     for line in ctx.generated_import_lines():
         push(f"{line}\n", None)
-    members = view.members(container_id)
-    push("\n\n" if members else "", None)
-    for i, sv in enumerate(members):
-        sep = "\n" if i == len(members) - 1 else "\n\n\n"
-        push(f"{sv['body']}{sep}", sv["symbol_id"])
+    # PEP 8 spacing: two blank lines around a top-level def / class, one after the header, none
+    # between consecutive simple statements; every body ends in exactly one line break.
+    previous_def = None
+    for sv in members:
+        def_like = sv.get("kind") in DEF_LIKE_KINDS
+        if previous_def is None:
+            push("\n\n" if def_like else "\n", None)
+        elif previous_def or def_like:
+            push("\n\n", None)
+        push(f"{sv['body'].rstrip()}\n", sv["symbol_id"])
+        previous_def = def_like
     return {"files": {path: "".join(chunks)}, "maps": {path: maps}}
 
 

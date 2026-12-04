@@ -292,6 +292,273 @@ fn python_new_top_level_statements_between_functions_keep_their_blank_lines() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
+// Python edits made IN SACE (issue #283): delete / add symbols, add imports, new modules
+// ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Run `git args...` in `dir` (the caller checks the status).
+fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+    sace_host::command("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=sace",
+            "-c",
+            "user.email=sace@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+}
+
+/// A Git checkout holding `files`, committed.
+fn git_checkout(files: &[(&str, &str)]) -> PathBuf {
+    let dir = scratch("py-git");
+    for (rel, text) in files {
+        write(&dir, rel, text);
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "base"][..],
+    ] {
+        let out = git(&dir, args);
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+    dir
+}
+
+/// `git diff --check` over the work tree (new files included via intent-to-add) must be clean.
+fn assert_git_diff_check_clean(checkout: &Path) {
+    let add = git(checkout, &["add", "-N", "."]);
+    assert!(add.status.success(), "{add:?}");
+    let out = git(checkout, &["diff", "--check"]);
+    assert!(
+        out.status.success(),
+        "git diff --check failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Surgically export `target` (an in-SACE edit of `base`, imported from `files`) into a Git
+/// checkout of `files`; returns the checkout (caller removes it) after `git diff --check` passed.
+fn export_sace_edit(files: &[(&str, &str)], base: &Snapshot, target: &Snapshot) -> PathBuf {
+    let checkout = git_checkout(files);
+    export_surgical(&PyAdapter::new(), base, target, &checkout, &checkout)
+        .unwrap_or_else(|e| panic!("surgical export: {e}"));
+    assert_git_diff_check_clean(&checkout);
+    checkout
+}
+
+fn container_mut<'a>(snapshot: &'a mut Snapshot, rel: &str) -> &'a mut sace_model::Container {
+    snapshot
+        .containers
+        .values_mut()
+        .find(|c| c.path_meta == rel)
+        .unwrap_or_else(|| panic!("no container {rel}"))
+}
+
+fn symbol_id(snapshot: &Snapshot, name: &str) -> String {
+    snapshot
+        .symbols
+        .values()
+        .find(|s| s.alive && s.display_name == name)
+        .unwrap_or_else(|| panic!("no symbol {name}"))
+        .symbol_id
+        .clone()
+}
+
+/// Python's own view of `text`'s module docstring (`None` when `python3` is unavailable).
+fn python_docstring(text: &str) -> Option<String> {
+    let dir = scratch("py-doc");
+    write(&dir, "m.py", text);
+    let out = sace_host::command("python3")
+        .arg("-c")
+        .arg("import ast, sys; print(repr(ast.get_docstring(ast.parse(open(sys.argv[1]).read()))))")
+        .arg(dir.join("m.py"))
+        .output()
+        .ok();
+    let _ = fs::remove_dir_all(&dir);
+    out.filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[test]
+fn python_deleting_the_last_symbol_in_sace_leaves_no_blank_lines_at_eof() {
+    let rel = "scripts/query_split/churn_replay.py";
+    let text = "import os\n\n\ndef replay():\n    return os.sep\n\n\ndef last():\n    return 2\n";
+    let base = py().import(&[(rel, text)]);
+    let mut target = base.clone();
+    let last = symbol_id(&target, "last");
+    target.symbols.get_mut(&last).unwrap().alive = false;
+    let ctr = container_mut(&mut target, rel);
+    ctr.members.retain(|m| *m != last);
+    ctr.rehash();
+    target.compute_id();
+    let checkout = export_sace_edit(&[(rel, text)], &base, &target);
+    let exported = fs::read_to_string(checkout.join(rel)).unwrap();
+    let _ = fs::remove_dir_all(&checkout);
+    assert_eq!(
+        exported,
+        "import os\n\n\ndef replay():\n    return os.sep\n"
+    );
+}
+
+#[test]
+fn python_import_added_in_sace_keeps_the_docstring_first_and_noqa_intact() {
+    let rel = "scripts/query_split/module_graph.py";
+    let text = concat!(
+        "\"\"\"Module graph of the query split.\"\"\"\n",
+        "from __future__ import annotations\n",
+        "\n",
+        "import sys\n",
+        "\n",
+        "sys.path.insert(0, \"scripts\")\n",
+        "from query_split import graph  # noqa: E402\n",
+        "\n",
+        "\n",
+        "def run():\n",
+        "    return graph\n",
+    );
+    let base = py().import(&[(rel, text)]);
+    let mut target = base.clone();
+    let ctr = container_mut(&mut target, rel);
+    for line in ["import json", "import os", "import re"] {
+        ctr.external_imports.push(line.into());
+    }
+    ctr.rehash();
+    target.compute_id();
+    let checkout = export_sace_edit(&[(rel, text)], &base, &target);
+    let exported = fs::read_to_string(checkout.join(rel)).unwrap();
+    let _ = fs::remove_dir_all(&checkout);
+    assert_eq!(
+        exported,
+        text.replace(
+            "import sys\n",
+            "import sys\nimport json\nimport os\nimport re\n"
+        )
+    );
+    assert!(exported.starts_with("\"\"\"Module graph"), "{exported}");
+    assert!(
+        exported.contains("from query_split import graph  # noqa: E402\n"),
+        "{exported}"
+    );
+    assert_python_compiles(&exported);
+    if let Some(doc) = python_docstring(&exported) {
+        assert_eq!(
+            doc, "'Module graph of the query split.'",
+            "__doc__ lost:\n{exported}"
+        );
+    }
+}
+
+#[test]
+fn python_stdlib_import_added_in_sace_lands_before_local_imports() {
+    let rel = "scripts/query_split/test_query_split.py";
+    let text = "import os\n\nfrom query_split import graph\nfrom .helpers import fixture\n\n\ndef test_split():\n    assert graph(fixture(os.sep))\n";
+    let files = [
+        (rel, text),
+        (
+            "scripts/query_split/graph.py",
+            "def graph(x):\n    return x\n",
+        ),
+    ];
+    let base = py().import(&files);
+    let mut target = base.clone();
+    let ctr = container_mut(&mut target, rel);
+    ctr.external_imports.push("from pathlib import Path".into());
+    ctr.rehash();
+    target.compute_id();
+    let checkout = export_sace_edit(&files, &base, &target);
+    let exported = fs::read_to_string(checkout.join(rel)).unwrap();
+    let _ = fs::remove_dir_all(&checkout);
+    assert_eq!(
+        exported,
+        text.replace("import os\n", "import os\nfrom pathlib import Path\n")
+    );
+    assert_python_compiles(&exported);
+}
+
+#[test]
+fn python_module_created_in_sace_is_projected_pep8_style() {
+    let seed_rel = "scripts/query_split/execution_seed.py";
+    let rel = "scripts/query_split/execution_modules.py";
+    let seed = "SEED = 0\n";
+    let base = py().import(&[(seed_rel, seed)]);
+    let mut target = base.clone();
+    let template = target.symbols.values().next().unwrap().clone();
+    let mut ctr = target.containers.values().next().unwrap().clone();
+    ctr.container_id = "ctr_execution_modules".into();
+    ctr.path_meta = rel.into();
+    ctr.members.clear();
+    ctr.external_imports = vec![
+        "import os".into(),
+        "from .graph import build".into(),
+        "import sys".into(),
+    ];
+    for (rank, (name, kind, body)) in [
+        ("__doc", "statement", "\"\"\"Execution modules.\"\"\"\n"),
+        ("LIMIT", "variable", "LIMIT = 10\n\n\n"),
+        ("NAMES", "variable", "NAMES = (\"a\", \"b\")\n"),
+        (
+            "collect",
+            "function",
+            "def collect():\n    return build(os.sep, sys.argv, LIMIT)\n\n\n",
+        ),
+        ("Module", "class", "class Module:\n    names = NAMES\n"),
+        ("DEFAULT", "variable", "DEFAULT = Module()"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sv = template.renamed(name);
+        sv.symbol_id = format!("sym_execution_modules__{name}");
+        sv.kind = kind.into();
+        sv.body = body.into();
+        sv.container_id = ctr.container_id.clone();
+        sv.order_rank = u64::try_from(rank).unwrap() + 1;
+        sv.source_line = None;
+        sv.rehash();
+        ctr.members.push(sv.symbol_id.clone());
+        target.symbols.insert(sv.symbol_id.clone(), sv);
+    }
+    ctr.rehash();
+    target.containers.insert(ctr.container_id.clone(), ctr);
+    target.compute_id();
+    let checkout = export_sace_edit(&[(seed_rel, seed)], &base, &target);
+    let exported = fs::read_to_string(checkout.join(rel)).unwrap();
+    let _ = fs::remove_dir_all(&checkout);
+    assert_eq!(
+        exported,
+        concat!(
+            "\"\"\"Execution modules.\"\"\"\n",
+            "import os\n",
+            "import sys\n",
+            "from .graph import build\n",
+            "\n",
+            "LIMIT = 10\n",
+            "NAMES = (\"a\", \"b\")\n",
+            "\n",
+            "\n",
+            "def collect():\n",
+            "    return build(os.sep, sys.argv, LIMIT)\n",
+            "\n",
+            "\n",
+            "class Module:\n",
+            "    names = NAMES\n",
+            "\n",
+            "\n",
+            "DEFAULT = Module()\n",
+        )
+    );
+    assert_python_compiles(&exported);
+    if let Some(doc) = python_docstring(&exported) {
+        assert_eq!(doc, "'Execution modules.'", "__doc__ lost:\n{exported}");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────
 // Rust (real `adapters/rs` stdio sidecar)
 // ─────────────────────────────────────────────────────────────────────────────────────────
 

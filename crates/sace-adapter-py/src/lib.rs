@@ -14,6 +14,7 @@ mod contract;
 pub mod conventions;
 mod discover;
 mod extract;
+mod header;
 mod project;
 mod rename;
 mod resolve;
