@@ -1234,6 +1234,123 @@ impl CommitEngine {
         seeds
     }
 
+    fn advisory_base(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        mut seeds: BTreeSet<ContainerId>,
+        pending: Option<&SymbolVersion>,
+    ) -> Result<Snapshot, CommitError> {
+        let writes = tx.writes.values().chain(pending);
+        let probe = pending.or_else(|| tx.writes.values().next());
+        if let Some(sv) = probe
+            && let Some(container) = Self::staged_container(store, tx, &sv.container_id)?
+            && adapter.local_analysis(sv, &container).is_some()
+            && let Some(snapshot) = Self::local_advisory_base(store, adapter, tx, &seeds, pending)?
+        {
+            return Ok(snapshot);
+        }
+        seeds.extend(contract_peer_seeds(
+            store,
+            adapter,
+            &tx.base_snapshot_id,
+            writes,
+        )?);
+        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
+        Ok(store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?)
+    }
+
+    fn local_advisory_base(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        tx: &TxHandle,
+        seeds: &BTreeSet<ContainerId>,
+        pending: Option<&SymbolVersion>,
+    ) -> Result<Option<Snapshot>, CommitError> {
+        // Deletion can derive writes in other files. Leave it on the dependency-closure path.
+        if !tx.deleted_containers.is_empty()
+            || tx.writes.values().chain(pending).any(|sv| !sv.alive)
+        {
+            return Ok(None);
+        }
+        let id = &tx.base_snapshot_id;
+        let mut base = store.get_container_slice(id, seeds)?;
+        if pending.is_none() {
+            // Advisory batch validation checks existing callers of changed faces as well.
+            let mut callers = BTreeSet::new();
+            for (sid, next) in &tx.writes {
+                if base
+                    .symbols
+                    .get(sid)
+                    .is_none_or(|old| old.face() != next.face())
+                {
+                    callers.extend(store.reverse_callers_in_snapshot(id, sid)?);
+                }
+            }
+            let mut caller_containers: BTreeSet<_> = store
+                .get_symbols_in_snapshot(id, &callers)?
+                .into_values()
+                .map(|sv| sv.container_id)
+                .collect();
+            caller_containers.retain(|cid| !seeds.contains(cid));
+            let callers = store.get_container_slice(id, &caller_containers)?;
+            base.containers.extend(callers.containers);
+            base.symbols.extend(callers.symbols);
+        }
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut deps = BTreeSet::new();
+        for sv in base
+            .symbols
+            .values()
+            .chain(tx.writes.values())
+            .chain(pending)
+        {
+            let c = tx
+                .container_writes
+                .get(&sv.container_id)
+                .or_else(|| base.containers.get(&sv.container_id));
+            let Some(inputs) = c.and_then(|c| adapter.local_analysis(sv, c)) else {
+                return Ok(None);
+            };
+            names.extend(inputs.names);
+            paths.extend(inputs.paths);
+            deps.extend(sv.resolved_deps());
+        }
+        deps.retain(|sid| !base.symbols.contains_key(sid));
+        base.symbols
+            .extend(store.get_symbols_in_snapshot(id, &deps)?);
+        let mut extra = BTreeSet::new();
+        for path in paths {
+            if path.is_empty() {
+                continue;
+            }
+            if let Some(cid) = store.find_container_by_path_in_snapshot(id, &path)? {
+                extra.insert(cid);
+            } else if let Some(cid) =
+                store.find_container_by_path_prefix(id, &format!("{path}/"))?
+            {
+                // A directory only needs one descendant's path as an existence witness.
+                base.containers
+                    .extend(store.get_containers_in_snapshot(id, &BTreeSet::from([cid]))?);
+            }
+        }
+        extra.retain(|cid| !seeds.contains(cid));
+        let targets = store.get_container_slice(id, &extra)?;
+        base.containers.extend(targets.containers);
+        base.symbols.extend(targets.symbols);
+
+        let candidates = store.symbols_named_in_snapshot(id, &names)?;
+        let parents = candidates
+            .values()
+            .filter_map(|sv| sv.parent_id.clone())
+            .collect();
+        base.symbols.extend(candidates);
+        base.symbols
+            .extend(store.get_symbols_in_snapshot(id, &parents)?);
+        Ok(Some(base))
+    }
+
     /// The `order_rank` a symbol appended to `container_id` should get (one past the highest
     /// live member at `tx.base + staged`).
     pub fn next_order_rank(
@@ -1269,6 +1386,56 @@ impl CommitEngine {
             0,
             None,
         ))
+    }
+
+    /// The staged view of selected containers for reads and language-local refactorings.
+    /// Transitive dependencies are intentionally excluded.
+    pub fn tx_overlay_containers(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        container_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, CommitError> {
+        let base = store.get_container_slice(&tx.base_snapshot_id, container_ids)?;
+        let writes = tx
+            .writes
+            .iter()
+            .filter(|(sid, sv)| {
+                container_ids.contains(&sv.container_id) || base.symbols.contains_key(*sid)
+            })
+            .map(|(sid, sv)| (sid.clone(), sv.clone()))
+            .collect();
+        let containers = tx
+            .container_writes
+            .iter()
+            .filter(|(cid, _)| container_ids.contains(*cid))
+            .map(|(cid, c)| (cid.clone(), c.clone()))
+            .collect();
+        let deleted = tx
+            .deleted_containers
+            .intersection(container_ids)
+            .cloned()
+            .collect();
+        let order_touched = tx
+            .order_touched
+            .intersection(container_ids)
+            .cloned()
+            .collect();
+        let mut snapshot = Self::overlay(
+            &base,
+            &writes,
+            &BTreeMap::new(),
+            ContainerOps {
+                writes: &containers,
+                deleted: &deleted,
+            },
+            &order_touched,
+            0,
+            None,
+        );
+        snapshot
+            .symbols
+            .retain(|_, sv| snapshot.containers.contains_key(&sv.container_id));
+        Ok(snapshot)
     }
 
     /// Like [`Self::tx_overlay_snapshot`], but over the `O(k)` closure of the containers the tx
@@ -1330,10 +1497,9 @@ impl CommitEngine {
         Ok(out)
     }
 
-    /// Advisory Phase-1 validation of EVERYTHING staged in `tx_id` at once (`tx.base + staged`,
-    /// on the `O(k)` closure of the tx's containers): the diagnostics a `commit` would report
-    /// right now. Multi-step tool calls (refactoring `rename_symbol`) report this instead of the
-    /// intermediate per-step diagnostics, which see half-applied edits.
+    /// Advisory validation of all changes in `tx_id` at `tx.base + staged`. Adapters with
+    /// local inputs can avoid the transitive closure. Multi-step tools report these diagnostics
+    /// for the complete edit, since per-step diagnostics see half-applied changes.
     pub fn validate_staged(
         &self,
         store: &dyn ObjectStore,
@@ -1343,14 +1509,7 @@ impl CommitEngine {
         let tx = self.tx(tx_id)?;
         let mut seeds = Self::tx_seed_containers(tx, &[]);
         seeds.extend(tx.container_bases.keys().cloned());
-        seeds.extend(contract_peer_seeds(
-            store,
-            adapter,
-            &tx.base_snapshot_id,
-            tx.writes.values(),
-        )?);
-        seeds.extend(disk_drift_seeds(store, &tx.target_ref));
-        let base = store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?;
+        let base = Self::advisory_base(store, adapter, tx, seeds, None)?;
         match Self::phase1_check_full(
             adapter,
             &base,
@@ -1522,14 +1681,7 @@ impl CommitEngine {
         let seed_ctrs = Self::tx_seed_containers(tx, &[symbol.container_id.as_str()]);
         let mut seed_ctrs = seed_ctrs;
         seed_ctrs.extend(touched_containers.iter().cloned());
-        seed_ctrs.extend(contract_peer_seeds(
-            store,
-            adapter,
-            &tx.base_snapshot_id,
-            tx.writes.values().chain(std::iter::once(&symbol)),
-        )?);
-        seed_ctrs.extend(disk_drift_seeds(store, &tx.target_ref));
-        let base_snapshot = store.get_closure_snapshot(&tx.base_snapshot_id, &seed_ctrs)?;
+        let base_snapshot = Self::advisory_base(store, adapter, tx, seed_ctrs, Some(&symbol))?;
         let ops = tx.container_ops();
 
         // Analyse when the body (or a previously re-extracted cache, e.g. an edit then a revert in

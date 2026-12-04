@@ -276,6 +276,17 @@ pub trait LanguageAdapter: Send + Sync {
         Vec::new()
     }
 
+    /// Additional inputs for a symbol's file-local analysis and advisory validation.
+    /// Adapters opt in only if they can work with local members, direct dependency containers,
+    /// and the named inputs below. Commit-time analysis and validation use the full closure.
+    fn local_analysis(
+        &self,
+        _symbol: &SymbolVersion,
+        _container: &Container,
+    ) -> Option<LocalAnalysis> {
+        None
+    }
+
     /// Module specifiers (import sources, e.g. `node:util` or `lodash/fp`) that `symbol`'s
     /// body requests, for languages whose imports are symbols rather than container
     /// `external_imports`. Repository `forbid_import` rules match them like container import
@@ -638,6 +649,15 @@ pub fn count_markers(body: &str, markers: &[&str]) -> usize {
         .sum()
 }
 
+/// Repository inputs needed in addition to local members and their existing references.
+#[derive(Debug, Default)]
+pub struct LocalAnalysis {
+    /// Explicit paths or directory prefixes referenced by the symbol.
+    pub paths: BTreeSet<String>,
+    /// Unqualified or qualified declaration names referenced by the symbol.
+    pub names: BTreeSet<String>,
+}
+
 /// Result of [`LanguageAdapter::analyze_symbol_with_doc`]: everything an adapter re-extracts from
 /// ONE symbol's current body before `CommitEngine::stage_write` rehashes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +759,9 @@ pub struct MovePlan {
     pub container_renames: Vec<ContainerRename>,
     #[serde(default)]
     pub file_rewrites: Vec<FileRewrite>,
+    /// New display names for rewritten declarations whose names follow a file move.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbol_names: BTreeMap<SymbolId, String>,
     #[serde(default, alias = "blade_edits")]
     pub external_file_edits: Vec<ExternalFileEdit>,
     #[serde(default)]

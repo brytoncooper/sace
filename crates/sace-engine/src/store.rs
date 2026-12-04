@@ -288,6 +288,26 @@ pub trait ObjectStore: Send + Sync {
         self.get_snapshot(snapshot_id)
     }
 
+    /// Load these containers and their live members, without following dependency edges.
+    fn get_container_slice(
+        &self,
+        snapshot_id: &str,
+        container_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, StoreError> {
+        let containers = self.get_containers_in_snapshot(snapshot_id, container_ids)?;
+        let mut symbols = BTreeMap::new();
+        for cid in containers.keys() {
+            for symbol in self.container_members_in_snapshot(snapshot_id, cid)? {
+                symbols.insert(symbol.symbol_id.clone(), symbol);
+            }
+        }
+        Ok(Snapshot {
+            snapshot_id: snapshot_id.to_string(),
+            containers,
+            symbols,
+        })
+    }
+
     /// Fetch specific containers by id from `snapshot_id` (O(k) RAM).
     fn get_containers_in_snapshot(
         &self,
@@ -364,6 +384,42 @@ pub trait ObjectStore: Send + Sync {
             .map(|c| c.container_id))
     }
 
+    /// One container under a path prefix, used to check directory existence.
+    fn find_container_by_path_prefix(
+        &self,
+        snapshot_id: &str,
+        prefix: &str,
+    ) -> Result<Option<ContainerId>, StoreError> {
+        Ok(self
+            .list_containers_in_snapshot(snapshot_id, prefix)?
+            .into_iter()
+            .next()
+            .map(|c| c.container_id))
+    }
+
+    /// Live symbols with one of these exact names, including qualified names ending in it.
+    fn symbols_named_in_snapshot(
+        &self,
+        snapshot_id: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<BTreeMap<SymbolId, SymbolVersion>, StoreError> {
+        let mut out = BTreeMap::new();
+        for name in names {
+            for sv in self.search_symbols_in_snapshot(snapshot_id, name, usize::MAX)? {
+                if sv.display_name == *name
+                    || ["::", "."].iter().any(|sep| {
+                        sv.display_name
+                            .rsplit_once(sep)
+                            .is_some_and(|(_, tail)| tail == name)
+                    })
+                {
+                    out.insert(sv.symbol_id.clone(), sv);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Substring grep across live symbol bodies without materializing a full snapshot in RAM.
     fn grep_in_snapshot(
         &self,
@@ -378,6 +434,28 @@ pub trait ObjectStore: Send + Sync {
             .take(limit)
             .map(|(_, sv)| sv.clone())
             .collect())
+    }
+
+    /// Grep within a path prefix, applying the prefix before the result limit.
+    fn grep_filtered_in_snapshot(
+        &self,
+        snapshot_id: &str,
+        pattern: &str,
+        path_prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolVersion>, StoreError> {
+        if path_prefix.is_empty() {
+            return self.grep_in_snapshot(snapshot_id, pattern, limit);
+        }
+        let mut hits = BTreeMap::new();
+        for c in self.list_containers_in_snapshot(snapshot_id, path_prefix)? {
+            for sv in self.container_members_in_snapshot(snapshot_id, &c.container_id)? {
+                if sv.body.contains(pattern) {
+                    hits.insert(sv.symbol_id.clone(), sv);
+                }
+            }
+        }
+        Ok(hits.into_values().take(limit).collect())
     }
 
     /// A SUPERSET of the containers whose projected text can differ between
@@ -810,6 +888,29 @@ impl ObjectStore for MemoryStore {
             .get(id)
             .cloned()
             .ok_or_else(|| StoreError::SnapshotNotFound(id.to_string()))
+    }
+
+    fn get_container_slice(
+        &self,
+        snapshot_id: &str,
+        container_ids: &BTreeSet<ContainerId>,
+    ) -> Result<Snapshot, StoreError> {
+        let snapshot = self
+            .snapshots
+            .get(snapshot_id)
+            .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
+        Ok(Snapshot {
+            snapshot_id: snapshot_id.to_string(),
+            containers: container_ids
+                .iter()
+                .filter_map(|id| snapshot.containers.get(id).map(|c| (id.clone(), c.clone())))
+                .collect(),
+            symbols: snapshot
+                .live_symbols()
+                .filter(|(_, sv)| container_ids.contains(&sv.container_id))
+                .map(|(id, sv)| (id.clone(), sv.clone()))
+                .collect(),
+        })
     }
 
     fn has_snapshot(&self, id: &str) -> bool {

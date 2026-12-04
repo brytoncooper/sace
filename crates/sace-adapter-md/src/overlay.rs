@@ -10,8 +10,8 @@
 use crate::MarkdownAdapter;
 use crate::model::{LANGUAGE, is_markdown_path};
 use sace_engine::{
-    CompatClass, LanguageAdapter, ParsedSymbol, PathFilter, SoundnessMode, SplicePolicy,
-    SymbolAnalysis, scope_snapshot,
+    CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, PathFilter,
+    SoundnessMode, SplicePolicy, SymbolAnalysis, scope_snapshot,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -215,8 +215,16 @@ impl LanguageAdapter for MarkdownOverlay {
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> BTreeSet<String> {
+        let code: BTreeSet<SymbolId> = to_check
+            .iter()
+            .filter(|sid| !Self::is_md_symbol(snapshot, sid))
+            .cloned()
+            .collect();
+        if code.is_empty() {
+            return BTreeSet::new();
+        }
         self.inner.as_deref().map_or_else(BTreeSet::new, |inner| {
-            inner.validation_referenced_paths(&Self::code_view(snapshot), to_check)
+            inner.validation_referenced_paths(&Self::code_view(snapshot), &code)
         })
     }
 
@@ -320,6 +328,20 @@ impl LanguageAdapter for MarkdownOverlay {
         } else {
             self.inner_or_err("analyze_symbol")?
                 .analyze_symbol_with_doc(&Self::code_view(overlay_snapshot), symbol)
+        }
+    }
+
+    fn plan_move_containers(
+        &self,
+        snapshot: &Snapshot,
+        moves: &[ContainerMoveRequest],
+    ) -> Result<MovePlan, String> {
+        let language = sace_engine::router::move_language(snapshot.containers.values(), moves)?;
+        if language == LANGUAGE {
+            self.md.plan_move_containers(snapshot, moves)
+        } else {
+            self.inner_or_err("plan_move_containers")?
+                .plan_move_containers(snapshot, moves)
         }
     }
 
@@ -441,6 +463,18 @@ impl LanguageAdapter for MarkdownOverlay {
         }
     }
 
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &sace_model::Container,
+    ) -> Option<sace_engine::adapter::LocalAnalysis> {
+        if symbol.language == LANGUAGE {
+            self.md.local_analysis(symbol, container)
+        } else {
+            self.inner.as_deref()?.local_analysis(symbol, container)
+        }
+    }
+
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
         match self.inner.as_deref() {
             Some(inner) if symbol.language != LANGUAGE => inner.module_requests(symbol),
@@ -518,4 +552,58 @@ fn markdown_validation_inputs(
         |container| container.language == LANGUAGE,
         &|cid: &ContainerId| md.project_container(snapshot, cid),
     )
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::MarkdownOverlay;
+    use crate::MarkdownAdapter;
+    use sace_engine::{ContainerMoveRequest, LanguageAdapter, RouterAdapter};
+    use sace_model::{Container, Snapshot};
+
+    #[test]
+    fn move_planning_uses_the_owning_adapter_and_rejects_mixed_directories() {
+        let router = RouterAdapter::new();
+        // A bare router has no Rust route, so its error identifies the delegation target.
+        let mut snapshot = Snapshot::default();
+        for (language, path) in [("rust", "src/lib.rs"), ("markdown", "src/README.md")] {
+            let id = language.to_string();
+            snapshot.containers.insert(
+                id.clone(),
+                Container::new(id, language, "file", path, false),
+            );
+        }
+        let request = |from: &str| {
+            [ContainerMoveRequest {
+                from_path: from.into(),
+                to_path: "next".into(),
+            }]
+        };
+        let rust_error = router
+            .plan_move_containers(&snapshot, &request("src/lib.rs"))
+            .unwrap_err();
+        let markdown = MarkdownAdapter::new();
+        let md_error = markdown
+            .plan_move_containers(&snapshot, &request("src/README.md"))
+            .unwrap_err();
+        let overlay = MarkdownOverlay::new(Box::new(router), markdown);
+        assert_eq!(
+            overlay
+                .plan_move_containers(&snapshot, &request("src/lib.rs"))
+                .unwrap_err(),
+            rust_error
+        );
+        assert_eq!(
+            overlay
+                .plan_move_containers(&snapshot, &request("src/README.md"))
+                .unwrap_err(),
+            md_error
+        );
+        assert!(
+            overlay
+                .plan_move_containers(&snapshot, &request("src/"))
+                .unwrap_err()
+                .contains("one language")
+        );
+    }
 }

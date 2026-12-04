@@ -867,6 +867,40 @@ impl LanguageAdapter for MarkdownAdapter {
         out.into_iter().collect()
     }
 
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &Container,
+    ) -> Option<sace_engine::adapter::LocalAnalysis> {
+        if symbol.language != LANGUAGE {
+            return None;
+        }
+        let (found, spans) = links::scan(&symbol.body);
+        let mut inputs = sace_engine::adapter::LocalAnalysis::default();
+        let path = |target| match links::classify(target, &container.path_meta) {
+            links::Target::Path { path, .. } => Some(path),
+            _ => None,
+        };
+        inputs
+            .paths
+            .extend(found.iter().filter_map(|link| path(&link.target)));
+        for span in &spans {
+            let text = span.text.trim();
+            if text.contains('/') && !text.contains(char::is_whitespace) {
+                inputs
+                    .paths
+                    .insert(links::normalize(text.trim_start_matches("./")));
+                inputs.paths.extend(path(text));
+            } else if let Some(parts) = links::identifier_path(text)
+                && let Some(name) = parts.last()
+                && (parts.len() > 1 || name.chars().count() >= 3)
+            {
+                inputs.names.insert(name.clone());
+            }
+        }
+        Some(inputs)
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,

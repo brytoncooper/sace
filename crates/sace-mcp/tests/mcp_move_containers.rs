@@ -10,9 +10,10 @@
               clippy.toml's allow-*-in-tests only covers #[test]/#[cfg(test)] items"
 )]
 
+use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
 use sace_engine::{
     CompatClass, ContainerMoveRequest, ContainerRename, FileRewrite, LanguageAdapter, MemoryStore,
-    MovePlan, ObjectStore, RuntimePersistenceWarning, SoundnessMode, SymbolRewrite,
+    MovePlan, ObjectStore, RouterAdapter, RuntimePersistenceWarning, SoundnessMode, SymbolRewrite,
 };
 use sace_mcp::{McpServer, ToolRequest};
 use sace_model::{
@@ -110,6 +111,7 @@ impl LanguageAdapter for Toy {
                 external_imports: Some(vec![format!("import {to}")]),
                 symbol_rewrites: caller,
             }],
+            symbol_names: BTreeMap::from([("user".into(), "rewritten_user".into())]),
             runtime_persistence_warnings: vec![RuntimePersistenceWarning {
                 symbol: "Foo".into(),
                 kind: "toy_persisted".into(),
@@ -169,15 +171,23 @@ fn root() -> Snapshot {
 struct Harness {
     server: McpServer,
     store: MemoryStore,
-    adapter: Toy,
+    adapter: MarkdownOverlay,
 }
 
 impl Harness {
     fn new(move_supported: bool) -> Self {
+        let mut router = RouterAdapter::new();
+        router.register("toy", Box::new(Toy { move_supported }));
+        let mut snapshot = root();
+        snapshot.containers.insert(
+            "docs".into(),
+            Container::new("docs", "markdown", "document", "README.md", true),
+        );
+        snapshot.compute_id();
         Self {
             server: McpServer::new(3, 64),
-            store: MemoryStore::init_with_root(root(), "main").0,
-            adapter: Toy { move_supported },
+            store: MemoryStore::init_with_root(snapshot, "main").0,
+            adapter: MarkdownOverlay::new(Box::new(router), MarkdownAdapter::new()),
         }
     }
 
@@ -272,10 +282,7 @@ fn move_containers_stages_the_whole_plan_atomically_and_commits() {
 
     let commit = h.ok("commit", json!({ "tx_id": tx, "message": "move Foo" }));
     assert!(commit.get("commit_id").is_some(), "{commit}");
-    assert_eq!(
-        h.paths(),
-        vec!["b/User.toy".to_string(), "c/Foo.toy".to_string()]
-    );
+    assert_eq!(h.paths(), vec!["README.md", "b/User.toy", "c/Foo.toy"]);
 
     let snap = h.head_snapshot();
     let foo = &snap.symbols["foo"];
@@ -287,6 +294,7 @@ fn move_containers_stages_the_whole_plan_atomically_and_commits() {
     assert_eq!(foo_ctr.external_imports, vec!["ns c/Foo.toy".to_string()]);
     assert_eq!(foo.body, "Foo (moved)");
     assert_eq!(snap.symbols["user"].body, "uses c/Foo.toy");
+    assert_eq!(snap.symbols["user"].display_name, "rewritten_user");
     assert_eq!(
         snap.containers["ctr_b"].external_imports,
         vec!["import c/Foo.toy".to_string()]
@@ -298,6 +306,23 @@ fn move_containers_stages_the_whole_plan_atomically_and_commits() {
     assert!(
         !snap.containers.values().any(|c| c.path_meta == "c/bad.toy"),
         "rolled-back create never lands"
+    );
+}
+
+#[test]
+fn polyglot_move_checks_destinations_owned_by_other_adapters() {
+    let mut h = Harness::new(true);
+    let tx = h.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+    let (ok, result) = h.tool(
+        "plan_move_containers",
+        json!({ "tx_id": tx, "moves": moves("README.md") }),
+    );
+    assert!(!ok, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("already exists at the target path"),
+        "{result}"
     );
 }
 

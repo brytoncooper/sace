@@ -10,6 +10,7 @@ mod extract;
 mod import;
 mod lifecycle;
 mod model;
+mod move_containers;
 mod project;
 mod ra_daemon;
 mod rename;
@@ -283,6 +284,13 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
             "contract": Contract::new(import::LANGUAGE, &surface_for(&str_param(params, "body")))
         })),
         "analyze_symbol" | "resolve_and_extract" => resolve_and_extract(state, params),
+        "plan_move_containers" => {
+            let snap: Snapshot = decode(params, "snapshot")?;
+            let moves = decode::<Vec<move_containers::MoveRequest>>(params, "moves")?;
+            let root = check::pick_root(state, &snap);
+            serde_json::to_value(move_containers::plan(&snap, &moves, root.as_deref())?)
+                .map_err(|e| e.to_string())
+        }
         "rename_symbol_body" => {
             let body = str_param(params, "body");
             let r = rename::rename_symbol_body(

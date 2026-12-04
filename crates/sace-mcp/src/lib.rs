@@ -869,16 +869,8 @@ impl McpServer {
         let exact = if all_imported {
             None
         } else {
-            let mut seeds = BTreeSet::new();
-            seeds.insert(ctr.container_id.clone());
-            store
-                .get_closure_snapshot(snap_id, &seeds)
+            tx_reads::project_members(store, adapter, snap_id, None, ctr, &members)
                 .ok()
-                .and_then(|slice| {
-                    sace_engine::MemberIndex::new(&slice)
-                        .project(adapter, &ctr.container_id)
-                        .ok()
-                })
                 .map(|proj| Self::projected_lines(&proj))
         };
         let exact = tx_reads::location_lines(ctr, &members, exact, false);
@@ -1133,17 +1125,11 @@ impl McpServer {
             .remove(&ctr_id)
             .ok_or_else(|| format!("container not found: {ctr_id}"))?;
         if bodies {
-            let mut seeds = BTreeSet::new();
-            seeds.insert(ctr_id.clone());
-            let slice = store
-                .get_closure_snapshot(snap_id, &seeds)
+            let members = store
+                .container_members_in_snapshot(snap_id, &ctr_id)
                 .map_err(|e| e.to_string())?;
-            let proj = sace_engine::MemberIndex::new(&slice).project(adapter, &ctr_id)?;
-            for (sid, sv) in slice.live_symbols() {
-                if sv.container_id == ctr_id {
-                    returned_reads.insert(sid.clone());
-                }
-            }
+            let proj = tx_reads::project_members(store, adapter, snap_id, None, &ctr, &members)?;
+            returned_reads.extend(members.into_iter().map(|sv| sv.symbol_id));
             let mut out = to_json(proj)?;
             if let Value::Object(o) = &mut out {
                 o.insert("container_id".into(), json!(ctr_id));
@@ -3220,13 +3206,8 @@ fn grep_candidates(
     path_prefix: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SymbolVersion>, String> {
-    let fetch_limit = if path_prefix.is_some() {
-        limit.saturating_mul(20).max(500)
-    } else {
-        limit
-    };
     store
-        .grep_in_snapshot(snap_id, pattern, fetch_limit)
+        .grep_filtered_in_snapshot(snap_id, pattern, path_prefix.unwrap_or_default(), limit)
         .map_err(|e| e.to_string())
 }
 
