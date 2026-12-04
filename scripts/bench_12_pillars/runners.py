@@ -1032,14 +1032,21 @@ def _binary(name: str, explicit: str | None, candidates: Sequence[Path]) -> str:
 def boot_sace(
     workspace: Path, track: TrackKind, env: dict[str, str], *,
     server_bin: str | None = None, rust_adapter_bin: str | None = None,
-    adapter_idle_secs: int = 600, profile: str | None = None,
+    adapter_idle_secs: int = 600, profile: str | None = None, sace_config: str = "",
 ) -> Iterator[SaceEndpoint]:
     """Import one fresh checkout and serve the exact requested tool profile.
 
     profile overrides the track's profile (core or sgp), e.g. full for sace-hammer.
+    sace_config, when set, becomes the checkout's sace.toml before the import, so
+    SACE reads it exactly as a committed one (e.g. hono's [adapters.typescript]).
     """
     if track not in (TrackKind.SACE_MCP, TrackKind.SACE_SGP):
         raise ValueError("SACE server requires a SACE track")
+    if sace_config:
+        config_path = workspace / "sace.toml"
+        if config_path.exists():
+            raise RuntimeError(f"{config_path} already exists; refusing to overwrite it")
+        config_path.write_text(sace_config, encoding="utf-8")
     profile = profile or ("core" if track is TrackKind.SACE_MCP else "sgp")
     root = Path(__file__).resolve().parents[2]
     server = _binary("sace-server", server_bin or os.environ.get("SACE_BENCH_SERVER_BIN"), (
@@ -1227,50 +1234,22 @@ def _coordination_summary(endpoint: SaceEndpoint) -> dict[str, int | float]:
     except (OSError, ValueError, subprocess.SubprocessError):
         summary = None
     if isinstance(summary, dict):
-        total_commits = summary.get("total_commits")
         for key in ("coordination_scorecard", "coordination"):
             if isinstance(summary.get(key), dict):
                 summary = summary[key]
                 break
         score = {}
+        # `sace stats --json` reports an undefined ratio (zero denominator) as null, which
+        # stays unavailable here (rendered —), never a fake 0.
         for key in ("ttfc_p50_ms", "clean_rebase_rate", "sibling_reuse_rate", "slice_granularity_p50",
                     "sgp_auto_rebase_saves", "first_try_valid_call_rate"):
             value = summary.get(key)
             if type(value) in (int, float) and 0 <= value < float("inf"):
                 score[key] = value
-        drop_undefined_ratios(score, summary, total_commits)
         if score:
             return score
     return _coordination_from_events(path)
 
-
-
-
-def _count(summary: dict[str, Any], key: str) -> int | None:
-    value = summary.get(key)
-    return value if type(value) is int and value >= 0 else None
-
-
-
-
-def drop_undefined_ratios(score: dict[str, int | float], summary: dict[str, Any],
-                          total_commits: object = None) -> None:
-    """Remove ratios `sace stats` reports as 0 when their denominator is empty.
-
-    A trial without any commit has no time to first commit, and one without any
-    rebase has no clean-rebase rate: both are unavailable (rendered —), not 0.
-    """
-    commits = _count(summary, "sessions_with_commits")
-    if commits is None and type(total_commits) is int:
-        commits = total_commits
-    if commits == 0:
-        score.pop("ttfc_p50_ms", None)
-    rebases = [_count(summary, key) for key in ("clean_rebases", "conflict_aborts", "auto_rebase_saves")]
-    if commits == 0 or (any(value is not None for value in rebases) and not sum(value or 0 for value in rebases)):
-        score.pop("clean_rebase_rate", None)
-    shown = _count(summary, "sibling_additions_shown")
-    if shown == 0:
-        score.pop("sibling_reuse_rate", None)
 
 
 def collect_coordination(endpoint: SaceEndpoint, baseline: str | None, metrics: PillarMetrics) -> None:

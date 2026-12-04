@@ -3,8 +3,8 @@
 //! Mirrors the exact axiom boundary proven in `proofs/SACE/Adapter.lean`.
 
 use sace_model::{
-    ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
-    SymbolVersion,
+    Container, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot,
+    SymbolId, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -553,7 +553,7 @@ pub fn materialize_validation_inputs(
         };
         let sid = format!("{cid}::validation_input");
         view.symbols.retain(|_, sv| sv.container_id != *cid);
-        let mut container = sace_model::Container::new(
+        let mut container = Container::new(
             cid.clone(),
             "text",
             VALIDATION_INPUT_KIND,
@@ -590,6 +590,46 @@ pub fn materialize_validation_inputs(
         view.symbols.insert(sid, sv);
     }
     diags
+}
+
+/// Add to `view` (what `validator` checks `ids` against) every container of `source` that
+/// `eligible` admits and that `validator` reads at compile time
+/// ([`LanguageAdapter::validation_referenced_paths`] over `view`, e.g. Rust `include_str!`
+/// targets), each projected through `project` by [`materialize_validation_inputs`]. The one
+/// implementation behind the router (files of other routes) and wrapping adapters such as the
+/// Markdown overlay (files the router never sees). `validator` is asked only when some
+/// container is eligible, so a single-language snapshot never pays a sidecar round trip.
+pub fn inject_referenced_validation_inputs(
+    view: &mut std::borrow::Cow<'_, Snapshot>,
+    source: &Snapshot,
+    validator: &dyn LanguageAdapter,
+    ids: &BTreeSet<SymbolId>,
+    eligible: impl Fn(&Container) -> bool,
+    project: &dyn Fn(&ContainerId) -> Result<ProjectedContainer, String>,
+) -> Vec<Diagnostic> {
+    let eligible: Vec<(&ContainerId, &str)> = source
+        .containers
+        .iter()
+        .filter(|(_, container)| eligible(container))
+        .map(|(id, container)| (id, container.path_meta.as_str()))
+        .collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    let referenced: BTreeSet<String> = validator
+        .validation_referenced_paths(view, ids)
+        .iter()
+        .filter_map(|path| normalize_validation_path(path))
+        .collect();
+    let candidates: Vec<ContainerId> = eligible
+        .into_iter()
+        .filter(|(_, path)| referenced.contains(*path))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    materialize_validation_inputs(view.to_mut(), source, &candidates, project)
 }
 
 /// Check a repository-relative import path before reading its contents. The caller

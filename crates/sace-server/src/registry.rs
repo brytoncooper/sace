@@ -2237,12 +2237,17 @@ fn spawn_adapters_with_env(
                         .map_or_else(sace_adapter_ts::TsAdapter::default, |root| {
                             sace_adapter_ts::TsAdapter::with_repo_root(root.to_path_buf())
                         });
-                    if let Some(project) = layout
-                        .config()
-                        .and_then(|config| config.adapter(language))
-                        .and_then(|configured| configured.project.as_deref())
-                    {
+                    let configured = layout.config().and_then(|config| config.adapter(language));
+                    if let Some(project) = configured.and_then(|c| c.project.as_deref()) {
                         adapter = adapter.with_layout_project(PathBuf::from(project));
+                    }
+                    if let Some(checker) = configured.and_then(|c| c.checker.as_deref()) {
+                        let checker = checker.parse::<sace_adapter_ts::Checker>().map_err(|e| {
+                            RegistryError::Adapter(format!(
+                                "{CONFIG_PATH} [adapters.{language}] checker: {e}"
+                            ))
+                        })?;
+                        adapter = adapter.with_checker(checker);
                     }
                     router.register(language.clone(), Box::new(adapter));
                     continue;
@@ -2621,6 +2626,73 @@ mod tests {
     fn register(reg: &RepoRegistry, repo_id: &str) {
         reg.register_repo(reg.new_entry(repo_id, None, Vec::new()).unwrap())
             .unwrap();
+    }
+
+    /// #258 / #264: `[adapters.typescript] checker` reaches the built-in TypeScript adapter:
+    /// `tsc` validates with the project's own `tsc` although a project `tsgo` is installed (and
+    /// would win under the default `auto`); an unknown value is refused when adapters spawn.
+    #[cfg(unix)]
+    #[test]
+    fn the_typescript_checker_of_sace_toml_selects_the_compiler() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = test_dir("ts-checker");
+        let bin = dir.join("node_modules/.bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            dir.join("fixture.ts"),
+            "export function checked(): number {\n    return 1;\n}\n",
+        )
+        .unwrap();
+        for (tool, code) in [("tsgo", "9998"), ("tsc", "9999")] {
+            let path = bin.join(tool);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let adapters = vec![("typescript".to_owned(), vec!["builtin".to_owned()])];
+        let verdict = |toml: Option<&str>| {
+            let config = toml.map(|text| sace_mcp::repo_config::RepoConfig::parse(text).unwrap());
+            let adapter =
+                spawn_adapters_with_layout(&adapters, Some(&dir), &RepoLayout::new(config))
+                    .unwrap();
+            let snapshot = adapter
+                .import_files(&dir.to_string_lossy(), &["fixture.ts".to_owned()])
+                .unwrap();
+            let checked = snapshot
+                .live_symbols()
+                .find(|(_, symbol)| symbol.display_name == "checked")
+                .map(|(id, _)| id.clone())
+                .unwrap();
+            let diagnostics = adapter
+                .validate_scoped(&snapshot, &BTreeSet::from([checked]))
+                .unwrap_err();
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            diagnostics[0].message.clone()
+        };
+        assert!(verdict(None).contains("TS9998: project tsgo"));
+        let pinned = verdict(Some("[adapters.typescript]\nchecker = \"tsc\"\n"));
+        assert!(pinned.contains("TS9999: project tsc"), "{pinned}");
+        let array = verdict(Some(
+            "[[adapters]]\nlang = \"typescript\"\nchecker = \"tsgo\"\n",
+        ));
+        assert!(array.contains("TS9998: project tsgo"), "{array}");
+        assert_eq!(
+            sace_mcp::repo_config::TYPESCRIPT_CHECKERS,
+            sace_adapter_ts::Checker::NAMES,
+            "sace.toml accepts exactly the adapter's checkers"
+        );
+        for name in sace_adapter_ts::Checker::NAMES {
+            assert_eq!(
+                name.parse::<sace_adapter_ts::Checker>().unwrap().as_str(),
+                name
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

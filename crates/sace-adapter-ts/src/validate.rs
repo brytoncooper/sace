@@ -10,6 +10,7 @@ mod pipeline {
         ScratchDirectory, group_targets, load_checkout_configs, materialize_overlay,
         safe_relative_path,
     };
+    use crate::Checker;
     use crate::lsp::{self, LspPool};
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -45,6 +46,7 @@ mod pipeline {
     pub(crate) struct ValidationWorkspace<'a> {
         pub(crate) repo_root: Option<&'a Path>,
         pub(crate) project: Option<&'a Path>,
+        pub(crate) checker: Checker,
     }
 
     #[derive(Debug, Default)]
@@ -52,6 +54,9 @@ mod pipeline {
         text: String,
         map: Vec<SymbolMapEntry>,
         checked: Option<SymbolId>,
+        /// The file's module-level import declarations (`__import_N`): every symbol of the file
+        /// resolves through them, so a finding inside one belongs to the file as a whole.
+        roots: BTreeSet<SymbolId>,
     }
 
     #[derive(Debug, Default)]
@@ -162,8 +167,14 @@ mod pipeline {
             let project_dir = config_path
                 .parent()
                 .map_or_else(|| root.clone(), Path::to_path_buf);
-            let output =
-                run_type_checker(&root, &project_dir, &scratch.0, &config_path).map_err(fail)?;
+            let output = run_type_checker(
+                workspace.checker,
+                &root,
+                &project_dir,
+                &scratch.0,
+                &config_path,
+            )
+            .map_err(fail)?;
             collect_compiler_diagnostics(
                 &output,
                 &root,
@@ -247,6 +258,11 @@ mod pipeline {
             {
                 let projected = adapter.project_container(snapshot, id)?;
                 let fallback = checked.get(id.as_str()).map(|symbol| (*symbol).clone());
+                let roots: BTreeSet<SymbolId> = snapshot
+                    .live_symbols()
+                    .filter(|(_, symbol)| symbol.container_id == *id && symbol.kind == "import")
+                    .map(|(symbol_id, _)| symbol_id.clone())
+                    .collect();
                 let mut maps = projected.maps;
                 if !projected.files.contains_key(path) {
                     return Err(format!("TypeScript source {path:?} was not projected"));
@@ -259,6 +275,7 @@ mod pipeline {
                         text,
                         map,
                         checked: fallback.clone(),
+                        roots: roots.clone(),
                     };
                     if overlay.sources.insert(path.clone(), file).is_some() {
                         return Err(format!("duplicate TypeScript projection {path:?}"));
@@ -290,8 +307,15 @@ mod pipeline {
     /// - a configured project other than the one the server discovers for every target (e.g.
     ///   `tsconfig.sace.json`, which the language server never selects);
     /// - a staged config that differs from the checkout (or a deleted one still on disk);
-    /// - a project-local `tsc` without a project-local `tsgo` (#221: the pinned compiler wins),
-    ///   or no `tsgo` at all, or one without pull diagnostics.
+    /// - a source the snapshot deletes that is still on disk: a language server reads every file
+    ///   it does not have open from disk, so it cannot model the deletion, while the scratch tree
+    ///   simply never contains the file;
+    /// - checker `tsc` (`[adapters.typescript]`), or no `tsgo` (project-local or on `PATH`) at
+    ///   all, or one without pull diagnostics.
+    ///
+    /// Under the default checker `auto` a project-local `tsc` does not disable the in-place
+    /// check: `tsgo` is preferred wherever it is installed; a project whose pinned compiler must
+    /// win sets `checker = "tsc"` (#221).
     fn check_in_place(
         lsp: &LspPool,
         workspace: &ValidationWorkspace<'_>,
@@ -322,13 +346,7 @@ mod pipeline {
                     return false;
                 };
                 let message = format!("TS{}: {}", record.code, record.message);
-                found.extend(map_compiler_diagnostic(
-                    file,
-                    byte,
-                    &record.code,
-                    message,
-                    context,
-                ));
+                found.extend(map_compiler_diagnostic(file, byte, message, context));
             }
         }
         diagnostics.extend(found);
@@ -345,6 +363,7 @@ mod pipeline {
         let natural = ValidationWorkspace {
             repo_root: workspace.repo_root,
             project: None,
+            checker: workspace.checker,
         };
         let projects = group_targets(&natural, &overlay.configs, targets).ok()?;
         let mut project_dirs = Vec::new();
@@ -382,11 +401,11 @@ mod pipeline {
                 start: directory,
                 root: &root,
             };
-            let tool = match project_tool("tsgo", bins) {
-                Some(tool) => tool,
-                None if project_tool("tsc", bins).is_some() => return None,
-                None => sace_host::resolve_program("tsgo", None)?,
-            };
+            if workspace.checker == Checker::Tsc {
+                return None;
+            }
+            let tool =
+                project_tool("tsgo", bins).or_else(|| sace_host::resolve_program("tsgo", None))?;
             if executable.get_or_insert_with(|| tool.clone()) != &tool {
                 return None;
             }
@@ -406,10 +425,17 @@ mod pipeline {
             watched.push(absolute);
         }
         for path in &overlay.deleted {
-            let absolute = root.join(path);
-            if safe_relative_path(Path::new(path)) && absolute.is_file() {
-                open.push((absolute.clone(), ""));
+            if !safe_relative_path(Path::new(path)) {
+                return None;
             }
+            let absolute = root.join(path);
+            // Still on disk: the server would resolve it from there (an empty open document
+            // would only turn it into an empty module), so the scratch tree checks instead.
+            if fs::symlink_metadata(&absolute).is_ok() {
+                return None;
+            }
+            // Gone from disk too: a server that saw it before is told it was deleted
+            // (`FileChangeType.Deleted`) through the watched-file refresh.
             watched.push(absolute);
         }
         watched.extend(
@@ -435,28 +461,23 @@ mod pipeline {
         })
     }
 
-    /// TypeScript codes of failures in the validation environment itself — module, type-root,
-    /// library and config resolution, or a missing JSX runtime — rather than in the code.
-    fn environment_failure(code: &str, message: &str) -> bool {
-        matches!(
-            code,
-            "2307" | "7016" | "2688" | "2318" | "2792" | "6053" | "7026"
-        ) || (code == "2503" && message.contains("JSX"))
-    }
-
-    /// [`map_diagnostic`] for a checker finding with TypeScript `code`. An environment failure
-    /// (e.g. TS2307 on an unchecked `__import_N` binding) is never dropped: it is reported on the
-    /// file's checked symbol, prefixed `validation environment:`, so the root resolution problem
-    /// is visible instead of only its downstream implicit-`any` (TS7006) errors (#247).
+    /// [`map_diagnostic`] for a type-checker finding, attributed by where it is, never by its
+    /// code: a finding inside one of the file's module-level imports (e.g. TS2307 on an
+    /// unchecked `__import_N` binding, or a missing type root reported at the first import)
+    /// belongs to the file as a whole, so it is reported on the file's checked symbol, prefixed
+    /// `module import:`, and the root problem stays visible instead of only its downstream
+    /// implicit-`any` (TS7006) errors (#247). A finding inside an unchecked sibling declaration
+    /// is still ignored, whatever its code.
     fn map_compiler_diagnostic(
         file: &ValidationSource,
         byte: usize,
-        code: &str,
         message: String,
         context: &CheckContext<'_>,
     ) -> Option<Diagnostic> {
-        let environment = environment_failure(code, &message)
-            .then(|| format!("validation environment: {message}"));
+        let in_root = entry_at(file, byte)
+            .and_then(|entry| entry.symbol_id.as_ref())
+            .is_some_and(|symbol| file.roots.contains(symbol));
+        let root_message = in_root.then(|| format!("module import: {message}"));
         map_diagnostic(
             file,
             byte,
@@ -465,7 +486,19 @@ mod pipeline {
             context.fallback,
             context.check_all,
         )
-        .or_else(|| Some(diagnostic(file.checked.as_ref()?, 1, environment?)))
+        .or_else(|| Some(diagnostic(file.checked.as_ref()?, 1, root_message?)))
+    }
+
+    /// The symbol-map entry holding `byte` (a zero-width end-of-file span maps to the last byte).
+    fn entry_at(file: &ValidationSource, byte: usize) -> Option<&SymbolMapEntry> {
+        let byte = if byte == file.text.len() {
+            byte.saturating_sub(1)
+        } else {
+            byte
+        };
+        file.map
+            .iter()
+            .find(|entry| (entry.start_byte..entry.end_byte).contains(&byte))
     }
 
     fn is_source(path: &str) -> bool {
@@ -542,16 +575,8 @@ mod pipeline {
         check_all: bool,
     ) -> Option<Diagnostic> {
         // At EOF the parser can report a zero-width span at the end of the final entry.
-        let mapped_byte = if byte == file.text.len() {
-            byte.saturating_sub(1)
-        } else {
-            byte
-        };
-        let Some((entry, symbol)) = file
-            .map
-            .iter()
-            .find(|entry| (entry.start_byte..entry.end_byte).contains(&mapped_byte))
-            .and_then(|entry| Some((entry, entry.symbol_id.as_ref()?)))
+        let Some((entry, symbol)) =
+            entry_at(file, byte).and_then(|entry| Some((entry, entry.symbol_id.as_ref()?)))
         else {
             return file
                 .checked
@@ -827,6 +852,7 @@ mod pipeline {
             CheckContext, ValidationOverlay, ValidationSource, compiler_byte, diagnostic,
             map_compiler_diagnostic, map_diagnostic,
         };
+        use crate::Checker;
         use sace_model::{Diagnostic, SymbolId};
         use serde_json::{Value, json};
         use std::collections::{BTreeMap, BTreeSet};
@@ -908,6 +934,7 @@ mod pipeline {
         }
 
         pub(super) fn run_type_checker(
+            checker: Checker,
             root: &Path,
             project_dir: &Path,
             scratch: &Path,
@@ -920,27 +947,18 @@ mod pipeline {
                 OsString::from("--project"),
                 config_path.as_os_str().to_owned(),
             ];
-            // The project's own compiler (pinned in its `node_modules`) wins over any global one,
-            // so a project on TypeScript 5.4 is checked by 5.4.
+            // Each compiler the checker allows, in preference order; for each, the project's own
+            // (pinned in its `node_modules`) wins over a global one, so a project on TypeScript
+            // 5.4 that selects `tsc` is checked by 5.4.
             let bins = sace_host::ProjectBins {
                 start: project_dir,
                 root,
             };
-            if let Some((tool, executable)) = ["tsgo", "tsc"]
-                .into_iter()
-                .find_map(|tool| project_tool(tool, bins).map(|executable| (tool, executable)))
-            {
-                return run_tool(tool, Some(executable), &args, root, scratch)
-                    .map_err(|error| format!("could not run project {tool}: {error}"));
-            }
-            select_checker(|tool| {
-                run_tool(
-                    tool,
-                    sace_host::resolve_program(tool, None),
-                    &args,
-                    root,
-                    scratch,
-                )
+            select_checker(checker.tools(), |tool| {
+                let executable = project_tool(tool, bins)
+                    .or_else(|| sace_host::resolve_program(tool, None))
+                    .ok_or(io::ErrorKind::NotFound)?;
+                run_tool(tool, Some(executable), &args, root, scratch)
             })
         }
 
@@ -961,18 +979,24 @@ mod pipeline {
             .map(|path| sace_host::plain_path(&path))
         }
 
+        /// Run the first of `tools` that is installed: only a missing tool (`NotFound`) falls
+        /// through to the next; any other failure of an installed one is the answer.
         pub(super) fn select_checker(
+            tools: &[&str],
             mut run: impl FnMut(&str) -> io::Result<ToolOutput>,
         ) -> Result<ToolOutput, String> {
-            match run("tsgo") {
-                Ok(output) => Ok(output),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    run("tsc").map_err(|error| {
-                        format!("could not run TypeScript checker (tsgo unavailable, tsc: {error})")
-                    })
+            for tool in tools {
+                match run(tool) {
+                    Ok(output) => return Ok(output),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(format!("could not run {tool}: {error}")),
                 }
-                Err(error) => Err(format!("could not run tsgo: {error}")),
             }
+            Err(format!(
+                "could not run TypeScript checker: none of {} is installed (project \
+                 `node_modules/.bin` or PATH)",
+                tools.join(", ")
+            ))
         }
 
         pub(super) fn run_oxlint(
@@ -1169,13 +1193,7 @@ mod pipeline {
                         fallback,
                         check_all,
                     };
-                    diagnostics.extend(map_compiler_diagnostic(
-                        file,
-                        byte,
-                        record.code,
-                        message,
-                        &context,
-                    ));
+                    diagnostics.extend(map_compiler_diagnostic(file, byte, message, &context));
                 } else if relative.as_ref().is_some_and(|path| {
                     overlay.configs.contains_key(path)
                         || path.rsplit('/').next() == Some(WRAPPER_CONFIG)
@@ -1260,9 +1278,11 @@ mod pipeline {
             parse_compiler_diagnostic, select_checker,
         };
         use super::{
-            CheckContext, ValidationOverlay, ValidationSource, auxiliary_files, compiler_byte,
-            map_compiler_diagnostic, map_diagnostic, safe_relative_path, syntax_diagnostics,
+            CheckContext, ValidationOverlay, ValidationSource, ValidationWorkspace,
+            auxiliary_files, compiler_byte, in_place_request, map_compiler_diagnostic,
+            map_diagnostic, safe_relative_path, syntax_diagnostics,
         };
+        use crate::Checker;
         use sace_engine::adapter::matches_validation_auxiliary_file;
         use sace_model::SymbolMapEntry;
         use std::collections::BTreeSet;
@@ -1333,6 +1353,7 @@ mod pipeline {
                     },
                 ],
                 checked: Some(checked.clone()),
+                roots: BTreeSet::new(),
             };
             let ids = BTreeSet::from([checked.clone()]);
             assert!(compiler_byte(text, 3, 14).is_none());
@@ -1352,10 +1373,11 @@ mod pipeline {
             assert!(map_diagnostic(&file, byte, "error".into(), &ids, &checked, false).is_none());
         }
 
-        /// #247: a resolution failure on an unchecked `__import_N` binding is reported on the
-        /// file's checked symbol; an ordinary error on an unchecked sibling is still ignored.
+        /// #247: a finding inside an unchecked module-level import (`__import_N`) is reported on
+        /// the file's checked symbol whatever its code; a finding inside an unchecked sibling
+        /// declaration is ignored whatever its code (attribution by span, not by error code).
         #[test]
-        fn environment_failures_on_unchecked_imports_are_never_dropped() {
+        fn findings_in_unchecked_imports_belong_to_the_file_and_siblings_stay_ignored() {
             let text = "import { helper } from './missing';\nexport function run() {\n    return helper();\n}\nexport function sibling(): number {\n    return 'x';\n}\n";
             let run = text.find("export function run").unwrap();
             let sibling = text.find("export function sibling").unwrap();
@@ -1374,6 +1396,7 @@ mod pipeline {
                     entry(sibling, text.len(), "sibling"),
                 ],
                 checked: Some(checked.clone()),
+                roots: BTreeSet::from(["__import_0".to_owned()]),
             };
             let overlay = ValidationOverlay::default();
             let to_check = BTreeSet::from([checked.clone()]);
@@ -1384,22 +1407,46 @@ mod pipeline {
                 check_all: false,
             };
             let missing = "TS2307: Cannot find module './missing'.".to_owned();
-            let surfaced = map_compiler_diagnostic(&file, 23, "2307", missing, &context).unwrap();
+            let surfaced = map_compiler_diagnostic(&file, 23, missing, &context).unwrap();
             assert_eq!(surfaced.symbol_id, checked);
             assert_eq!(
                 surfaced.message,
-                "validation environment: TS2307: Cannot find module './missing'."
+                "module import: TS2307: Cannot find module './missing'."
             );
-            let jsx = "TS2503: Cannot find namespace 'JSX'.".to_owned();
-            assert!(map_compiler_diagnostic(&file, 23, "2503", jsx, &context).is_some());
-            let other = "TS2503: Cannot find namespace 'Api'.".to_owned();
-            assert!(map_compiler_diagnostic(&file, 23, "2503", other, &context).is_none());
+            // Codes outside any fixed list surface too: the span, not the code, decides.
+            for message in [
+                "TS2503: Cannot find namespace 'JSX'.",
+                "TS2503: Cannot find namespace 'Api'.",
+                "TS1192: Module './missing' has no default export.",
+                "TS2305: Module './missing' has no exported member 'helper'.",
+            ] {
+                let surfaced = map_compiler_diagnostic(&file, 9, message.to_owned(), &context);
+                assert_eq!(
+                    surfaced.map(|d| d.symbol_id),
+                    Some(checked.clone()),
+                    "{message}"
+                );
+            }
             let byte = text.find("'x'").unwrap();
             let ordinary = "TS2322: Type 'string' is not assignable.".to_owned();
-            assert!(map_compiler_diagnostic(&file, byte, "2322", ordinary, &context).is_none());
+            assert!(map_compiler_diagnostic(&file, byte, ordinary, &context).is_none());
             let unresolved = "TS2307: Cannot find module 'y'.".to_owned();
-            let in_sibling = map_compiler_diagnostic(&file, byte, "2307", unresolved, &context);
-            assert_eq!(in_sibling.unwrap().symbol_id, checked);
+            assert!(
+                map_compiler_diagnostic(&file, byte, unresolved, &context).is_none(),
+                "a resolution failure inside an unchecked sibling is that sibling's"
+            );
+            // A file whose imports are checked themselves reports on the import, not the root.
+            let import_checked = BTreeSet::from(["__import_0".to_owned()]);
+            let context = CheckContext {
+                to_check: &import_checked,
+                ..context
+            };
+            let missing = "TS2307: Cannot find module './missing'.".to_owned();
+            let direct = map_compiler_diagnostic(&file, 23, missing, &context).unwrap();
+            assert_eq!(
+                (direct.symbol_id.as_str(), direct.message.as_str()),
+                ("__import_0", "TS2307: Cannot find module './missing'.")
+            );
         }
 
         #[test]
@@ -1416,6 +1463,7 @@ mod pipeline {
                     line_offset: 1,
                 }],
                 checked: Some(symbol.clone()),
+                roots: BTreeSet::new(),
             };
             let mut diagnostics = Vec::new();
             syntax_diagnostics(
@@ -1470,10 +1518,86 @@ mod pipeline {
             }
         }
 
+        /// Removes a fixture checkout when the test ends, even on a failed assertion.
+        struct Checkout(std::path::PathBuf);
+
+        impl Drop for Checkout {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// #258: the in-place `tsgo --lsp` check runs the project's `tsgo` even though the
+        /// project also installs `tsc` (nearly every real repository does); `checker = "tsc"`
+        /// opts out; a deleted source still on disk falls back to the scratch tree (the server
+        /// would read it from disk), and one gone from disk is only reported as a watched-file
+        /// deletion, never overlaid as a fake empty document.
+        #[test]
+        fn in_place_check_prefers_tsgo_over_a_project_tsc_and_never_fakes_deletions() {
+            let checkout = Checkout(std::env::temp_dir().join(format!(
+                "sace-ts-in-place-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+            let root = &checkout.0;
+            let _ = std::fs::remove_dir_all(root);
+            let bin = root.join("node_modules/.bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            for tool in ["tsgo", "tsc", "tsgo.cmd", "tsc.cmd"] {
+                std::fs::write(bin.join(tool), "").unwrap();
+            }
+            let config = r#"{"include":["src"]}"#;
+            std::fs::write(root.join("tsconfig.json"), config).unwrap();
+            let text = "export const a = 1;\n";
+            std::fs::write(root.join("src/a.ts"), text).unwrap();
+            let mut overlay = ValidationOverlay::default();
+            overlay
+                .configs
+                .insert("tsconfig.json".to_owned(), config.to_owned());
+            overlay.known_configs.insert("tsconfig.json".to_owned());
+            overlay.sources.insert(
+                "src/a.ts".to_owned(),
+                ValidationSource {
+                    text: text.to_owned(),
+                    ..ValidationSource::default()
+                },
+            );
+            overlay.deleted.insert("src/gone.ts".to_owned());
+            let workspace = |checker| ValidationWorkspace {
+                repo_root: Some(root),
+                project: None,
+                checker,
+            };
+            let targets = ["src/a.ts"];
+            let canonical = sace_host::canonical_plain(root).unwrap();
+            for checker in [Checker::Auto, Checker::Tsgo] {
+                let request = in_place_request(&workspace(checker), &overlay, &targets)
+                    .expect("tsgo is installed in the project");
+                let tool = request.executable.file_name().unwrap().to_string_lossy();
+                assert!(tool.starts_with("tsgo"), "{checker:?} ran {tool}");
+                assert!(request.executable.starts_with(&canonical));
+                assert!(
+                    request.open.iter().all(|(_, text)| !text.is_empty()),
+                    "no deleted file is overlaid as an empty document"
+                );
+                assert!(request.watched.contains(&canonical.join("src/gone.ts")));
+            }
+            assert!(
+                in_place_request(&workspace(Checker::Tsc), &overlay, &targets).is_none(),
+                "checker = \"tsc\" never starts tsgo"
+            );
+            std::fs::write(root.join("src/gone.ts"), "export const gone = 1;\n").unwrap();
+            assert!(
+                in_place_request(&workspace(Checker::Auto), &overlay, &targets).is_none(),
+                "a deleted source still on disk is checked in the scratch tree"
+            );
+        }
+
         #[test]
         fn checker_selection_falls_back_only_when_tsgo_is_missing() {
             let mut invoked = Vec::new();
-            let result = select_checker(|tool| {
+            let result = select_checker(Checker::Auto.tools(), |tool| {
                 invoked.push(tool.to_owned());
                 if tool == "tsgo" {
                     Err(io::ErrorKind::NotFound.into())
@@ -1487,9 +1611,30 @@ mod pipeline {
             });
             assert!(result.unwrap().status.success());
             assert_eq!(invoked, ["tsgo", "tsc"]);
-            let unavailable = select_checker(|_| Err(io::ErrorKind::NotFound.into())).unwrap_err();
-            assert!(unavailable.contains("tsgo unavailable, tsc"));
-            let crashed = select_checker(|tool| {
+            let unavailable = select_checker(Checker::Auto.tools(), |_| {
+                Err(io::ErrorKind::NotFound.into())
+            })
+            .unwrap_err();
+            assert!(
+                unavailable.contains("none of tsgo, tsc is installed"),
+                "{unavailable}"
+            );
+            // An explicit checker never falls back to the other compiler.
+            let mut invoked = Vec::new();
+            let pinned = select_checker(Checker::Tsc.tools(), |tool| {
+                invoked.push(tool.to_owned());
+                Err(io::ErrorKind::NotFound.into())
+            })
+            .unwrap_err();
+            assert_eq!(invoked, ["tsc"]);
+            assert!(pinned.contains("none of tsc is installed"), "{pinned}");
+            let mut invoked = Vec::new();
+            let _ = select_checker(Checker::Tsgo.tools(), |tool| {
+                invoked.push(tool.to_owned());
+                Err(io::ErrorKind::NotFound.into())
+            });
+            assert_eq!(invoked, ["tsgo"]);
+            let crashed = select_checker(Checker::Auto.tools(), |tool| {
                 assert_eq!(tool, "tsgo");
                 Ok(ToolOutput {
                     status: status(2),
@@ -1542,6 +1687,7 @@ mod pipeline {
                         line_offset: 1,
                     }],
                     checked: Some(symbol.clone()),
+                    roots: BTreeSet::new(),
                 },
             );
             let output = ToolOutput {

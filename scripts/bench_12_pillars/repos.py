@@ -19,6 +19,17 @@ class RepoSpec:
     tag: str
     revision: str
     test_command: tuple[str, ...]
+    # The SACE track's sace.toml: written into that track's own fixture copy before import,
+    # never into the cache or the worktree track's copy.
+    sace_config: str = ""
+
+
+# hono@v4.10.6 pins an early pre-release @typescript/native-preview whose `tsgo`
+# reports 124 errors on untouched upstream hono and can hang for a minute per
+# check, while the project's own `tsc` and `vitest` pass in seconds. Every
+# worktree-track check runs `./node_modules/.bin/tsc`, so the SACE track selects
+# the same compiler through configuration instead of mutating node_modules.
+HONO_SACE_CONFIG = '[adapters.typescript]\nchecker = "tsc"\n'
 
 REPOS = {
     RepoKind.AXUM: RepoSpec(
@@ -29,6 +40,7 @@ REPOS = {
     RepoKind.HONO: RepoSpec(
         "https://github.com/honojs/hono.git", "v4.10.6",
         "4960c063938763a9344c554286e72dcd2545b751", ("npm", "test"),
+        sace_config=HONO_SACE_CONFIG,
     ),
 }
 
@@ -80,26 +92,6 @@ def _verify_cache(cache: Path, expected: str) -> Path:
 
 
 
-# hono@v4.10.6 pins an early pre-release @typescript/native-preview whose `tsgo`
-# reports 124 errors on untouched upstream hono and can hang for a minute per
-# check, while the project's own `tsc` and `vitest` pass in seconds. SACE's
-# built-in TypeScript validation prefers `node_modules/.bin/tsgo` when present,
-# so removing that one bin shim makes the worktree and SACE tracks type-check
-# with the exact same working, project-local `tsc`.
-HONO_BROKEN_TSGO = Path("node_modules") / ".bin" / "tsgo"
-
-
-
-def remove_broken_tsgo(source: Path) -> bool:
-    """Drop hono's pinned broken tsgo shim; return True when one was removed."""
-    shim = source / HONO_BROKEN_TSGO
-    if shim.is_symlink() or shim.exists():
-        shim.unlink()
-        return True
-    return False
-
-
-
 OPENSSL_HINT = (
     "OpenSSL development headers are missing (`pkg-config --exists openssl` failed). "
     "SACE validates axum commits with `cargo check` over the whole workspace, whose "
@@ -137,10 +129,7 @@ def prepare_offline_cache(repo: RepoKind, cache_dir: Path) -> Path:
     if repo is RepoKind.AXUM:
         check_axum_openssl()
     if cache.exists():
-        source = _verify_cache(cache, spec.revision)
-        if repo is RepoKind.HONO:
-            remove_broken_tsgo(source)
-        return source
+        return _verify_cache(cache, spec.revision)
     cache.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{repo.value}-", dir=cache.parent) as temporary:
         staged = Path(temporary) / "cache"
@@ -160,7 +149,6 @@ def prepare_offline_cache(repo: RepoKind, cache_dir: Path) -> Path:
             _run(("cargo", "fetch"), source, env)
         else:
             _install_hono(source, env)
-            remove_broken_tsgo(source)
         _run(spec.test_command, source, dict(env, CARGO_NET_OFFLINE="true", npm_config_offline="true"))
         (staged / "revision").write_text(head + "\n", encoding="utf-8")
         try:
@@ -174,8 +162,5 @@ def copy_offline_repo(repo: RepoKind, cache_dir: Path, destination: Path) -> Pat
     """Create a fresh, writable fixture without consulting a network remote."""
     source = _verify_cache(_cache_path(repo, cache_dir), REPOS[repo].revision)
     shutil.copytree(source, destination, symlinks=True)
-    if repo is RepoKind.HONO:
-        # Caches prepared before the shim removal still carry it; see HONO_BROKEN_TSGO.
-        remove_broken_tsgo(destination)
     return destination
 

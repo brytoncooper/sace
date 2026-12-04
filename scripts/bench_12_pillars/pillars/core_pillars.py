@@ -33,7 +33,7 @@ def project_checks(repo):
     if repo == RepoKind.AXUM:
         return (("cargo", "check", "--offline", "-p", "axum"),
                 ("cargo", "test", "--offline", "-p", "axum"))
-    # Project-local tsc, never hono's pinned pre-release tsgo (see repos.HONO_BROKEN_TSGO).
+    # Project-local tsc, never hono's pinned pre-release tsgo (see repos.HONO_SACE_CONFIG).
     return (("./node_modules/.bin/tsc", "--noEmit"),
             ("./node_modules/.bin/vitest", "run"))
 

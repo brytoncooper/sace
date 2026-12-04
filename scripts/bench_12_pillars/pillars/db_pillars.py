@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ..models import PillarMetrics, RepoKind
+from ..repos import REPOS
 from .swarm_pillars import worker_worktrees
 import json
 from .core_pillars import VITEST_GLOBALS, is_mock, result_caught, sace_call
@@ -492,7 +493,11 @@ LAYOUT_KINDS = frozenset({"import", "trivia", "comment", "preamble", "header"})
 
 
 def policy_config(repo, fixture, test_kinds):
-    """The sace.toml policy translating the five fixture rules for the DB engine."""
+    """The sace.toml policy translating the five fixture rules for the DB engine.
+
+    It replaces the trial's sace.toml, so the repository's own SACE configuration
+    (e.g. hono's [adapters.typescript] checker) is kept ahead of the policy.
+    """
     code = fixture["forbidden-import"][0]
     workflow = fixture["protected-workflows"][0]
     imports = ["rusqlite"] if repo == RepoKind.AXUM else ["node:util"]
@@ -502,8 +507,10 @@ def policy_config(repo, fixture, test_kinds):
         return "[" + ", ".join(json.dumps(value) for value in values) + "]"
 
     kinds = sorted(set(test_kinds) - LAYOUT_KINDS) or ["test"]
+    base = REPOS[repo].sace_config
     return (
-        "[policy]\n"
+        (base + "\n" if base else "")
+        + "[policy]\n"
         f"protected_paths = {strings([workflow.rsplit('/', 1)[0] + '/**'])}\n"
         f"deny_delete_symbol_kinds = {strings(kinds)}\n"
         "deny_test_weakening = true\n\n"

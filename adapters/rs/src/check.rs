@@ -2065,6 +2065,29 @@ fn is_aux_target_file(rel_to_manifest: &str) -> bool {
         .any(|d| rel_to_manifest.starts_with(d))
 }
 
+/// The first compile-time input of `projections` (a non-Rust file that is not build
+/// configuration: an `include_str!` / `include_bytes!` / `include!` target the router
+/// materialized, #188) whose bytes differ from rust-analyzer's view of it, the base mirror at
+/// `root` (or that lies outside that mirror). rust-analyzer only overlays Rust documents and
+/// reads every other file from that view, so its verdict is trusted when this is `None`: inputs
+/// identical to the checkout no longer disable it, while a SACE-only or edited one still
+/// escalates to rustc.
+fn stale_compile_time_input(
+    projections: &BTreeMap<String, Projection>,
+    paths: &PathMap,
+    root: &Path,
+) -> Option<String> {
+    projections
+        .iter()
+        .filter(|(path, _)| !path.ends_with(".rs") && !PackageScope::is_build_config(path))
+        .find(|(path, projection)| {
+            paths.to_mirror(path).is_none_or(|rel| {
+                fs::read(root.join(rel)).ok().as_deref() != Some(projection.text.as_bytes())
+            })
+        })
+        .map(|(path, _)| path.clone())
+}
+
 /// Warm rust-analyzer. `Ok` only for a trusted verdict; every other outcome is an `RaError` the
 /// caller escalates on.
 fn ra_engine(
@@ -2072,18 +2095,6 @@ fn ra_engine(
     ctx: &Ctx<'_>,
     v: &mut Validation,
 ) -> Result<Vec<Diagnostic>, RaError> {
-    // rust-analyzer's base mirror is synced without the snapshot's non-Rust files: a projected
-    // compile-time input (an `include_str!` target, #188) would be read at its on-disk version,
-    // or be missing, so its verdict could never be trusted.
-    if ctx
-        .projections
-        .keys()
-        .any(|p| !p.ends_with(".rs") && !PackageScope::is_build_config(p))
-    {
-        return Err(RaError::Unsuitable(
-            "the snapshot projects compile-time inputs (include targets); rustc checks them".into(),
-        ));
-    }
     let snapshot_backed = state.snapshot_mirrors.contains_key(&ctx.root);
     if snapshot_backed && !ctx.deleted.is_empty() {
         return Err(RaError::Unsuitable(
@@ -2112,6 +2123,11 @@ fn ra_engine(
         ));
     }
     let root = mirror.scratch.clone();
+    if let Some(input) = stale_compile_time_input(ctx.projections, &mirror.paths, &root) {
+        return Err(RaError::Unsuitable(format!(
+            "compile-time input `{input}` differs from rust-analyzer's on-disk view; rustc checks it"
+        )));
+    }
     let manifest_hash = state.snapshot_mirrors.get(&ctx.root).map_or_else(
         || sha256_hex(&fs::read(root.join("Cargo.toml")).unwrap_or_default()),
         |mirror| mirror.build_inputs_key.clone(),
@@ -3744,6 +3760,63 @@ mod scope_tests {
         sv.rehash();
         snap.containers.insert(cid, ctr);
         snap.symbols.insert(sid, sv);
+    }
+
+    /// #191: rust-analyzer is unsuitable only for a compile-time input that differs from its
+    /// on-disk view (SACE-only, edited, or outside the mirror); identical inputs, Rust sources and
+    /// build configuration never disable it.
+    #[test]
+    fn rust_analyzer_is_bypassed_only_for_inputs_that_differ_from_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "sace-rs-ra-inputs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("assets/banner.txt"), "hello\n").unwrap();
+        let projection = |path: &str, text: &str| {
+            (
+                path.to_string(),
+                Projection {
+                    path: path.to_string(),
+                    text: text.to_string(),
+                    map: Vec::new(),
+                },
+            )
+        };
+        let paths = PathMap::new(&dir, &dir);
+        let mut projections: BTreeMap<String, Projection> = [
+            projection("src/lib.rs", "pub fn edited() {}\n"),
+            projection("Cargo.toml", "[package]\nname = \"edited\"\n"),
+            projection("assets/banner.txt", "hello\n"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(stale_compile_time_input(&projections, &paths, &dir), None);
+        projections.extend([projection("assets/banner.txt", "edited\n")]);
+        assert_eq!(
+            stale_compile_time_input(&projections, &paths, &dir).as_deref(),
+            Some("assets/banner.txt")
+        );
+        projections.extend([
+            projection("assets/banner.txt", "hello\n"),
+            projection("assets/sace_only.txt", "new\n"),
+        ]);
+        assert_eq!(
+            stale_compile_time_input(&projections, &paths, &dir).as_deref(),
+            Some("assets/sace_only.txt")
+        );
+        let nested = PathMap::new(&dir, &dir.join("crates/a"));
+        let outside: BTreeMap<String, Projection> = [projection("assets/banner.txt", "hello\n")]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            stale_compile_time_input(&outside, &nested, &dir).as_deref(),
+            Some("assets/banner.txt"),
+            "an input outside the mirror is never trusted"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Real toolchain (#188): `include_str!` and `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),

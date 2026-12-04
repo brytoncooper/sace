@@ -440,8 +440,8 @@ impl LanguageAdapter for MarkdownOverlay {
 /// Markdown files the code validator reads at compile time (e.g. a crate's
 /// `#![doc = include_str!("../README.md")]`): Markdown is served here, not by a router route, so
 /// the router could not project them. Each referenced, live Markdown container is materialized
-/// into `view` as a synthetic `text` validation input projected by the Markdown adapter
-/// (`sace_engine::adapter::materialize_validation_inputs`), which the router passes through.
+/// into `view` as a synthetic `text` validation input projected by the Markdown adapter, through
+/// the same [`sace_engine::adapter::inject_referenced_validation_inputs`] the router uses.
 fn markdown_validation_inputs(
     md: &MarkdownAdapter,
     inner: &dyn LanguageAdapter,
@@ -449,27 +449,12 @@ fn markdown_validation_inputs(
     view: &mut Cow<'_, Snapshot>,
     code: &BTreeSet<SymbolId>,
 ) -> Vec<Diagnostic> {
-    if !snapshot.containers.values().any(|c| c.language == LANGUAGE) {
-        return Vec::new();
-    }
-    let referenced: BTreeSet<String> = inner
-        .validation_referenced_paths(view, code)
-        .iter()
-        .filter_map(|p| sace_engine::adapter::normalize_validation_path(p))
-        .collect();
-    let candidates: Vec<ContainerId> = snapshot
-        .containers
-        .iter()
-        .filter(|(_, c)| c.language == LANGUAGE && referenced.contains(&c.path_meta))
-        .map(|(id, _)| id.clone())
-        .collect();
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    sace_engine::adapter::materialize_validation_inputs(
-        view.to_mut(),
+    sace_engine::adapter::inject_referenced_validation_inputs(
+        view,
         snapshot,
-        &candidates,
+        inner,
+        code,
+        |container| container.language == LANGUAGE,
         &|cid: &ContainerId| md.project_container(snapshot, cid),
     )
 }

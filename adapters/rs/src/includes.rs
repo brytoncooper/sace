@@ -2,126 +2,170 @@
 //! the `validation_referenced_paths` RPC (#188): the polyglot router projects every SACE-tracked
 //! target into the validation snapshot, so an asset created or edited only in SACE validates
 //! before it is exported to Git.
+//!
+//! The scanner walks the `syn` AST of each body: comments and string literals are never
+//! code, so `// include_str!("x")` or `"include_str!(\"x\")"` is never a target. The token
+//! bodies of other macros (`println!`, `cfg_attr`, user macros), which `syn` keeps opaque, are
+//! scanned as token trees for nested invocations, and a body `syn` cannot parse at all falls
+//! back to its token trees too.
 
 use crate::model::Snapshot;
+use proc_macro2::{TokenStream, TokenTree};
 use std::collections::BTreeSet;
 use std::path::Path;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{Expr, Lit, LitStr, Macro, Token};
+
+/// The compile-time file-input macros of `std` / `core`.
+const INCLUDE_MACROS: [&str; 3] = ["include", "include_str", "include_bytes"];
 
 /// One include macro argument this scanner understands.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     /// A literal path, relative to the including file's directory.
     File(String),
-    /// The suffix of `concat!(env!("CARGO_MANIFEST_DIR"), "<suffix>")`.
+    /// The suffix of `concat!(env!("CARGO_MANIFEST_DIR"), "<suffix>", ...)`.
     Manifest(String),
 }
 
-/// Minimal token cursor over Rust source text.
-struct Cursor<'a> {
-    rest: &'a str,
+/// Collects the targets of every include macro reached through the AST of one Rust text.
+#[derive(Debug, Default)]
+struct Includes {
+    found: Vec<Target>,
 }
 
-impl<'a> Cursor<'a> {
-    fn eat(&mut self, token: &str) -> bool {
-        match self.rest.trim_start().strip_prefix(token) {
-            Some(rest) => {
-                self.rest = rest;
-                true
-            }
-            None => false,
+impl<'ast> Visit<'ast> for Includes {
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.invocation(&mac.path, &mac.tokens);
+    }
+
+    /// `#[cfg_attr(docsrs, doc = include_str!("../README.md"))]`: list attributes keep their
+    /// arguments as tokens.
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if let syn::Meta::List(list) = &attr.meta {
+            self.tokens(list.tokens.clone());
         }
+        visit::visit_attribute(self, attr);
+    }
+}
+
+impl Includes {
+    /// One macro invocation `path!(tokens)`: an include records its target; any other macro's
+    /// body is searched for nested invocations.
+    fn invocation(&mut self, path: &syn::Path, tokens: &TokenStream) {
+        if macro_name(path).is_some_and(|name| INCLUDE_MACROS.contains(&name.as_str())) {
+            let argument = syn::parse::Parser::parse2(
+                Punctuated::<Expr, Token![,]>::parse_terminated,
+                tokens.clone(),
+            );
+            if let Ok(argument) = argument
+                && let [path] = argument.iter().collect::<Vec<_>>().as_slice()
+                && let Some(target) = target(path)
+            {
+                self.found.push(target);
+            }
+            return;
+        }
+        self.tokens(tokens.clone());
     }
 
-    fn open(&mut self) -> bool {
-        self.eat("(") || self.eat("[") || self.eat("{")
-    }
-
-    fn close(&mut self) -> bool {
-        self.eat(")") || self.eat("]") || self.eat("}")
-    }
-
-    /// A plain (common escapes only) or raw string literal.
-    fn string(&mut self) -> Option<String> {
-        let text: &'a str = self.rest.trim_start();
-        if let Some(body) = text.strip_prefix('"') {
-            let mut out = String::new();
-            let mut chars = body.char_indices();
-            loop {
-                let (at, ch) = chars.next()?;
-                match ch {
-                    '"' => {
-                        self.rest = body.get(at + 1..)?;
-                        return Some(out);
+    /// Every `name!(...)` / `name![...]` / `name!{...}` invocation in raw tokens (a macro body
+    /// or a text `syn` cannot parse as a file), at any depth.
+    fn tokens(&mut self, tokens: TokenStream) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for (index, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(group) => {
+                    let before = index
+                        .checked_sub(2)
+                        .and_then(|start| trees.get(start..index));
+                    if let Some([TokenTree::Ident(name), TokenTree::Punct(bang)]) = before
+                        && bang.as_char() == '!'
+                    {
+                        self.invocation(&syn::Path::from(name.clone()), &group.stream());
+                    } else {
+                        self.tokens(group.stream());
                     }
-                    '\\' => {
-                        let (_, escaped) = chars.next()?;
-                        out.push(match escaped {
-                            '\\' => '\\',
-                            '"' => '"',
-                            '\'' => '\'',
-                            'n' => '\n',
-                            't' => '\t',
-                            '0' => '\0',
-                            _ => return None,
-                        });
-                    }
-                    other => out.push(other),
                 }
+                TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
             }
         }
-        let raw = text.strip_prefix('r')?;
-        let hashes = raw.len() - raw.trim_start_matches('#').len();
-        let body = raw.get(hashes..)?.strip_prefix('"')?;
-        let close = format!("\"{}", "#".repeat(hashes));
-        let end = body.find(&close)?;
-        self.rest = body.get(end + close.len()..)?;
-        Some(body.get(..end)?.to_string())
-    }
-
-    /// `concat!(env!("CARGO_MANIFEST_DIR"), "<suffix>")` -> `<suffix>`.
-    fn manifest_suffix(&mut self) -> Option<String> {
-        if !(self.eat("concat!") && self.open() && self.eat("env!") && self.open()) {
-            return None;
-        }
-        if self.string()? != "CARGO_MANIFEST_DIR" {
-            return None;
-        }
-        self.eat(",");
-        if !(self.close() && self.eat(",")) {
-            return None;
-        }
-        self.string()
     }
 }
 
-/// Every `include_str!` / `include_bytes!` / `include!` argument in `text` that is a string
-/// literal or a `CARGO_MANIFEST_DIR` concatenation (anything else, e.g. `env!("OUT_DIR")`, is
-/// skipped). Over-approximate: a macro inside a comment or a string counts too.
+/// The macro a path names (its last segment: `std::include_str` is `include_str`).
+fn macro_name(path: &syn::Path) -> Option<String> {
+    let last = path.segments.last()?;
+    last.arguments.is_none().then(|| last.ident.to_string())
+}
+
+/// The target an include macro's argument names: a string literal, or a `concat!` of string
+/// literals optionally led by `env!("CARGO_MANIFEST_DIR")` (nested `concat!`s included).
+/// Anything else (e.g. `env!("OUT_DIR")`, a `const`) names no file SACE tracks.
+fn target(expr: &Expr) -> Option<Target> {
+    match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(path),
+            ..
+        }) => Some(Target::File(path.value())),
+        Expr::Group(group) => target(&group.expr),
+        Expr::Paren(paren) => target(&paren.expr),
+        Expr::Macro(mac) if macro_name(&mac.mac.path).as_deref() == Some("concat") => {
+            concat(&mac.mac)
+        }
+        _ => None,
+    }
+}
+
+/// `concat!(...)` of string literals, optionally led by `env!("CARGO_MANIFEST_DIR")`.
+fn concat(mac: &Macro) -> Option<Target> {
+    let parts = mac
+        .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+        .ok()?;
+    let mut manifest = false;
+    let mut text = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        match part {
+            Expr::Macro(env)
+                if index == 0 && macro_name(&env.mac.path).as_deref() == Some("env") =>
+            {
+                let name = env
+                    .mac
+                    .parse_body_with(Punctuated::<LitStr, Token![,]>::parse_terminated)
+                    .ok()?;
+                if name.len() != 1 || name.first()?.value() != "CARGO_MANIFEST_DIR" {
+                    return None;
+                }
+                manifest = true;
+            }
+            other => match target(other)? {
+                Target::File(piece) => text.push_str(&piece),
+                Target::Manifest(_) => return None,
+            },
+        }
+    }
+    Some(if manifest {
+        Target::Manifest(text)
+    } else {
+        Target::File(text)
+    })
+}
+
+/// Every include macro target in Rust `text` (one item, or a file header): through its `syn`
+/// AST when it parses as a file, otherwise through its token trees. Text that does not even
+/// lex (an unterminated literal) names no target: it cannot compile anyway.
 fn include_targets(text: &str) -> Vec<Target> {
-    let mut out = Vec::new();
-    for name in ["include_str!", "include_bytes!", "include!"] {
-        for (at, _) in text.match_indices(name) {
-            let glued = text
-                .get(..at)
-                .and_then(|before| before.chars().next_back())
-                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
-            if glued {
-                continue;
-            }
-            let mut cursor = Cursor {
-                rest: text.get(at + name.len()..).unwrap_or_default(),
-            };
-            if !cursor.open() {
-                continue;
-            }
-            let mut literal = Cursor { rest: cursor.rest };
-            if let Some(path) = literal.string() {
-                out.push(Target::File(path));
-            } else if let Some(suffix) = cursor.manifest_suffix() {
-                out.push(Target::Manifest(suffix));
+    let mut includes = Includes::default();
+    match syn::parse_file(text) {
+        Ok(file) => includes.visit_file(&file),
+        Err(_) => {
+            if let Ok(tokens) = text.parse::<TokenStream>() {
+                includes.tokens(tokens);
             }
         }
     }
-    out
+    includes.found
 }
 
 /// `base/rel`, normalized (`.` dropped, `..` pops one component). `None` when `rel` is absolute
@@ -196,7 +240,9 @@ pub fn referenced_paths(snap: &Snapshot, repo_root: Option<&Path>) -> BTreeSet<S
             .into_iter()
             .flatten()
             .map(|sv| sv.body.as_str());
-        for text in c.external_imports.iter().map(String::as_str).chain(bodies) {
+        // The header lines parse together: one attribute may span several of them.
+        let header = c.external_imports.join("\n");
+        for text in std::iter::once(header.as_str()).chain(bodies) {
             for target in include_targets(text) {
                 let resolved = match target {
                     Target::File(rel) => resolve(dir, &rel),
@@ -260,6 +306,109 @@ mod tests {
         let mut want = want_without_manifest;
         want.insert("crates/a/assets/info.txt".into());
         assert_eq!(referenced_paths(&snap, None), want);
+    }
+
+    fn targets(text: &str) -> Vec<Target> {
+        include_targets(text)
+    }
+
+    fn file(path: &str) -> Target {
+        Target::File(path.into())
+    }
+
+    /// #191: comments, doc comments and string / raw-string / byte-string literals that merely
+    /// spell an include macro are never targets, nor is a macro whose name only ends in one.
+    #[test]
+    fn hostile_text_that_only_spells_an_include_is_ignored() {
+        let text = concat!(
+            "// include_str!(\"fake/line.txt\")\n",
+            "/* include_bytes!(\"fake/block.bin\") /* nested include!(\"fake/n.rs\") */ */\n",
+            "/// include_str!(\"fake/outer_doc.md\")\n",
+            "pub fn f() -> usize {\n",
+            "    //! include_str!(\"fake/inner_doc.md\")\n",
+            "    let a = \"include_str!(\\\"fake/string.txt\\\")\";\n",
+            "    let b = r#\"include!(\"fake/raw.rs\")\"#;\n",
+            "    let c = b\"include_bytes!(fake/bytes.bin)\";\n",
+            "    let d = my_include_str!(\"fake/glued.txt\");\n",
+            "    let e = 'i';\n",
+            "    a.len() + b.len() + c.len() + d.len() + usize::from(e == 'x')\n",
+            "}\n",
+        );
+        assert!(syn::parse_file(text).is_ok(), "the fixture is valid Rust");
+        assert_eq!(targets(text), [], "{text}");
+        // The same hostile text inside a body syn cannot parse goes through its token trees,
+        // which also never contain comments or literal contents.
+        let broken = format!("{text}\nfn broken() {{ let = ; }}");
+        assert!(syn::parse_file(&broken).is_err());
+        assert!(broken.parse::<TokenStream>().is_ok(), "it still lexes");
+        assert_eq!(targets(&broken), []);
+    }
+
+    /// Every argument shape `rustc` accepts that names a tracked file, at any nesting: macro
+    /// bodies syn keeps opaque, `cfg_attr` attributes, item-level `include!`, paths, brace
+    /// delimiters, trailing commas and nested `concat!`s.
+    #[test]
+    fn include_arguments_resolve_through_the_ast_at_any_depth() {
+        let text = concat!(
+            "#![cfg_attr(docsrs, doc = include_str!(\"../DOCS.md\"))]\n",
+            "include!(\"generated/items.rs\");\n",
+            "pub fn f() {\n",
+            "    println!(\"{}\", include_str!(\"in/println.txt\"));\n",
+            "    let _ = vec![include_bytes!(\"in/vec.bin\").len()];\n",
+            "    let _ = std::include_str!(\"in/path.txt\");\n",
+            "    let _ = ::core::include_bytes! { \"in/brace.bin\" };\n",
+            "    let _ = include_str!(\"in/trailing.txt\",);\n",
+            "    let _ = include_str!(concat!(\"in/\", \"concat.txt\"));\n",
+            "    let _ = include_str!(concat!(\"in/\", concat!(\"deep/\", \"er.txt\")));\n",
+            "    let _ = include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", \"assets/m.bin\"));\n",
+            "    let _ = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\",), \"/assets/t.txt\",));\n",
+            "    let _ = include_str!(concat!(env!(\"OUT_DIR\"), \"/gen.txt\"));\n",
+            "    let _ = include_str!(PATH);\n",
+            "    let _ = include_str!(\"a.txt\", \"b.txt\");\n",
+            "    let _ = include_str!(concat!(\"x\", env!(\"CARGO_MANIFEST_DIR\")));\n",
+            "}\n",
+            "macro_rules! embed { ($p:literal) => { include_str!($p) }; }\n",
+        );
+        assert_eq!(
+            targets(text),
+            [
+                file("../DOCS.md"),
+                file("generated/items.rs"),
+                file("in/println.txt"),
+                file("in/vec.bin"),
+                file("in/path.txt"),
+                file("in/brace.bin"),
+                file("in/trailing.txt"),
+                file("in/concat.txt"),
+                file("in/deep/er.txt"),
+                Target::Manifest("/assets/m.bin".into()),
+                Target::Manifest("/assets/t.txt".into()),
+            ]
+        );
+        let unparsable =
+            "fn broken() { let = ; println!(\"{}\", include_str!(\"in/broken.txt\")); }";
+        assert_eq!(targets(unparsable), [file("in/broken.txt")]);
+        assert_eq!(
+            targets("let s = \"unterminated"),
+            [],
+            "text that does not lex"
+        );
+    }
+
+    /// A header attribute split over several `external_imports` lines still parses as one.
+    #[test]
+    fn a_multi_line_header_attribute_is_one_target() {
+        let mut snap = snapshot(&[("crates/a/src/lib.rs", "pub fn f() {}\n")]);
+        let Some(container) = snap.containers.values_mut().next() else {
+            panic!("the fixture has a container");
+        };
+        container.external_imports = vec![
+            "//! Crate docs mention include_str!(\"fake/doc.md\") in prose.".into(),
+            "#![doc = include_str!(".into(),
+            "    \"../README.md\"".into(),
+            ")]".into(),
+        ];
+        assert_eq!(referenced_paths(&snap, None), set(&["crates/a/README.md"]));
     }
 
     #[test]

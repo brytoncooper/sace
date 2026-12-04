@@ -43,6 +43,10 @@ exclude = ["**/*.gen.ts"]               # optional: never import these paths
 lang = "text"
 include = ["**/*.ps1", "**/*.psm1"]     # for the built-in text adapter, ADDED to its patterns
 
+# The same entries can instead be written as one table per language (not both forms in one file):
+# [adapters.typescript]
+# checker = "tsc"                       # built-in TypeScript only: "auto" (default), "tsgo" or "tsc"
+
 [tests.backend]                         # one table per suite
 command = ["python", "-m", "pytest"]    # program, then arguments (no shell)
 cwd = "backend/django"                  # working directory in the run_tests sandbox
@@ -79,6 +83,7 @@ Unknown keys are refused with the list of valid ones.
 | `[repo] exclude` | The router imports no path these globs match, for every adapter it routes. Containers a sidecar imported there are dropped with their symbols and the edges into them, and no container can be created there. |
 | `[[adapters]] root` / `project` | Passed to that adapter's sidecar as absolute `SACE_ADAPTER_ROOT` / `SACE_ADAPTER_PROJECT`. The TypeScript adapter then reads `compilerOptions` and `paths` from that project (default: the root's `tsconfig.base.json`, then `tsconfig.json`) instead of the nearest tsconfig it finds by walking up, and its type-check overlay stops being rebuilt per directory. Both must name something in the graph, so a commit that removes them is refused. |
 | `[[adapters]] include` / `exclude` | Scope that adapter's imports. For `lang = "text"`, `include` adds patterns to the registered `text=builtin` adapter. |
+| `[adapters.typescript] checker` | Which compiler the built-in TypeScript adapter (`typescript=builtin`) validates with. `auto` (default) prefers `tsgo` (project-local, then `PATH`), checking in place through its warm `tsgo --lsp`, even when the project also installs `tsc`, and falls back to `tsc` only when no `tsgo` is installed. `tsgo` never falls back. `tsc` never runs `tsgo`: use it when the project's pinned compiler must win (#221) or its pinned `tsgo` preview is broken. Any other value, or `checker` on another language, is refused. |
 | `[tests.<name>]` | `run_tests(suite: "<name>")` runs `command` (plus any `args`) in `cwd` with `env` and the machine's local values. Explicit `match` globs scope file-based narrowing and bypass discovery guards. `find_impacted_tests` adds `suites` (impacted test files grouped by suite, with each suite's command) and `unmatched_tests`. |
 | `[codegen.<name>]` | `run_codegen(tx_id, name)` runs the generator listed in the transaction's committed base and stages captured outputs in the open transaction. |
 | `[sandbox] reuse` | `run_tests` already links every untouched host directory into its sandbox, so this is a readiness contract: `doctor --runtime` and `repo config check` warn when a listed directory is missing from the host checkout. |

@@ -5004,8 +5004,16 @@ async fn status_dashboard_is_embedded_and_reports_registered_repos() {
     assert!(repo["git_sync"]["state"].is_string());
     assert!(body["telemetry"]["calls"].is_u64());
     assert!(body["telemetry"]["estimated_tokens"].is_u64());
-    assert!(body["telemetry"]["p50_ms"].is_u64());
-    assert!(body["telemetry"]["p95_ms"].is_u64());
+    // No call has been recorded yet: percentiles are unavailable, not zero.
+    let recorded = body["telemetry"]["calls"].as_u64().unwrap() > 0;
+    for percentile in ["p50_ms", "p95_ms"] {
+        let value = &body["telemetry"][percentile];
+        assert_eq!(
+            (value.is_u64(), value.is_null()),
+            (recorded, !recorded),
+            "{percentile} = {value}"
+        );
+    }
     assert!(body["telemetry"]["tools"].is_array());
     let branches = repo["branches"].as_array().unwrap();
     assert!(

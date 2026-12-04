@@ -20,7 +20,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -46,17 +46,93 @@ const MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
 /// LSP `DiagnosticSeverity.Error`; warnings and hints (e.g. TS6133 unused) are not failures.
 const SEVERITY_ERROR: u64 = 1;
 
-/// The warm sessions of one adapter: at most one live server, keyed by executable and root.
-#[derive(Debug, Default)]
+/// Warm servers one adapter keeps by default; past it the least recently used one shuts down.
+const DEFAULT_CAPACITY: usize = 4;
+
+/// The warm sessions of one adapter, keyed by `(root, executable)`: one live server per
+/// checkout and `tsgo`, each behind its own lock, so validations of different roots (or of the
+/// same root through a different `tsgo`) neither serialize behind one another nor restart each
+/// other's server. At most `capacity` servers stay warm; the least recently used one beyond it
+/// is shut down once its in-flight validation (if any) finishes.
+#[derive(Debug)]
 pub(crate) struct LspPool {
     state: Mutex<PoolState>,
 }
 
-#[derive(Debug, Default)]
+impl Default for LspPool {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_CAPACITY)
+    }
+}
+
+#[derive(Debug)]
 struct PoolState {
-    session: Option<Session>,
+    sessions: Slots<SessionKey, Option<Session>>,
     /// Executables that could not start a usable server; the CLI checker is used instead.
     unsupported: BTreeSet<PathBuf>,
+}
+
+/// What one warm server is rooted at and runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionKey {
+    root: PathBuf,
+    executable: PathBuf,
+}
+
+/// A bounded map of independently locked slots with least-recently-used eviction. The map
+/// lock is held only to find or insert a slot; the slot's own lock guards its value, so callers
+/// on different keys proceed in parallel. An evicted slot is dropped from the map at once and
+/// its value when the last caller holding it releases it.
+#[derive(Debug)]
+struct Slots<K, V> {
+    capacity: usize,
+    clock: u64,
+    entries: BTreeMap<K, (Arc<Mutex<V>>, u64)>,
+}
+
+impl<K: Ord + Clone, V: Default> Slots<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            clock: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// The slot of `key` (a new, default one if absent), marked most recently used.
+    fn checkout(&mut self, key: &K) -> Arc<Mutex<V>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let (slot, used) = self
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| (Arc::new(Mutex::new(V::default())), clock));
+        *used = clock;
+        let slot = Arc::clone(slot);
+        while self.entries.len() > self.capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(other, _)| *other != key)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(other, _)| other.clone());
+            match oldest {
+                Some(oldest) => self.entries.remove(&oldest),
+                None => break,
+            };
+        }
+        slot
+    }
+
+    /// Forget `key`'s slot (callers still holding it keep it until they release it).
+    fn remove(&mut self, key: &K) {
+        self.entries.remove(key);
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> Vec<K> {
+        self.entries.keys().cloned().collect()
+    }
 }
 
 /// One validation against the checkout at `root`.
@@ -86,45 +162,63 @@ pub(crate) struct LspDiagnostic {
 }
 
 impl LspPool {
-    /// Error diagnostics of every target in `request`, from the warm server for its executable
-    /// and root (started, or restarted after an exit, a failure or an install, as needed). Every
+    /// A pool keeping at most `capacity` (at least one) warm servers.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                sessions: Slots::new(capacity),
+                unsupported: BTreeSet::new(),
+            }),
+        }
+    }
+
+    /// Error diagnostics of every target in `request`, from the warm server for its root and
+    /// executable (started, or restarted after an exit, a failure or an install, as needed).
+    /// Only that server's slot is locked meanwhile: other roots are served in parallel. Every
     /// document opened for the call is closed again before this returns. On `Err` the caller
     /// falls back to the CLI checker.
     pub(crate) fn diagnose(
         &self,
         request: &Request<'_>,
     ) -> Result<BTreeMap<PathBuf, Vec<LspDiagnostic>>, String> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.unsupported.contains(&request.executable) {
-            return Err(format!(
-                "{} has no usable language server",
-                request.executable.display()
-            ));
-        }
+        let key = SessionKey {
+            root: request.root.clone(),
+            executable: request.executable.clone(),
+        };
+        let slot = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.unsupported.contains(&request.executable) {
+                return Err(format!(
+                    "{} has no usable language server",
+                    request.executable.display()
+                ));
+            }
+            state.sessions.checkout(&key)
+        };
+        let mut session = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let modules = fingerprint_modules(&request.modules);
-        let reusable = state.session.as_mut().is_some_and(|session| {
-            session.executable == request.executable
-                && session.root == request.root
-                && session.modules == modules
-                && matches!(session.child.try_wait(), Ok(None))
+        let reusable = session.as_mut().is_some_and(|session| {
+            session.modules == modules && matches!(session.child.try_wait(), Ok(None))
         });
         if !reusable {
-            state.session = None;
+            *session = None;
             match Session::start(&request.executable, &request.root, modules) {
-                Ok(session) => state.session = Some(session),
+                Ok(started) => *session = Some(started),
                 Err(Failure::Unsupported(error)) => {
+                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     state.unsupported.insert(request.executable.clone());
+                    state.sessions.remove(&key);
                     return Err(error);
                 }
                 Err(Failure::Failed(error)) => return Err(error),
             }
         }
-        let Some(session) = state.session.as_mut() else {
+        let Some(running) = session.as_mut() else {
             return Err("tsgo --lsp session is unavailable".into());
         };
-        let result = session.diagnose(request);
+        let result = running.diagnose(request);
         if result.is_err() {
-            state.session = None;
+            *session = None;
         }
         result
     }
@@ -142,8 +236,6 @@ enum Failure {
 /// A running `tsgo --lsp --stdio`, in its own process group.
 #[derive(Debug)]
 struct Session {
-    executable: PathBuf,
-    root: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
@@ -214,8 +306,6 @@ impl Session {
             )));
         }
         let mut session = Self {
-            executable: executable.to_path_buf(),
-            root: root.to_path_buf(),
             child,
             stdin: Some(stdin),
             messages,
@@ -603,9 +693,66 @@ fn file_uri_from(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LspDiagnostic, file_uri_from, parse_report, read_frame, write_frame};
+    use super::{
+        LspDiagnostic, LspPool, Request, Slots, file_uri_from, parse_report, read_frame,
+        write_frame,
+    };
     use serde_json::json;
     use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// Each `(root, executable)` gets its own slot: holding one locked never blocks another, a
+    /// checkout reuses the same slot, and past the capacity the least recently used slot leaves
+    /// the map while a caller still holding it keeps a valid value.
+    #[test]
+    fn slots_are_keyed_independently_locked_and_evicted_least_recently_used() {
+        let mut slots: Slots<&str, Vec<u32>> = Slots::new(2);
+        let first = slots.checkout(&"repo-a");
+        let second = slots.checkout(&"repo-b");
+        let held = first.lock().unwrap();
+        second.lock().unwrap().push(2);
+        drop(held);
+        first.lock().unwrap().push(1);
+        assert!(Arc::ptr_eq(&slots.checkout(&"repo-a"), &first));
+        let _third = slots.checkout(&"repo-c");
+        assert_eq!(
+            slots.keys(),
+            ["repo-a", "repo-c"],
+            "repo-b was least recent"
+        );
+        assert_eq!(*second.lock().unwrap(), [2], "an evicted slot stays valid");
+        assert_eq!(Arc::strong_count(&second), 1, "the map no longer holds it");
+        assert!(slots.checkout(&"repo-b").lock().unwrap().is_empty());
+        assert_eq!(*first.lock().unwrap(), [1]);
+        assert_eq!(Slots::<u8, ()>::new(0).capacity, 1);
+    }
+
+    /// An executable that cannot start is remembered as unsupported (the caller falls back to
+    /// the CLI checker without respawning it), without poisoning other executables or roots.
+    #[test]
+    fn a_missing_executable_is_unsupported_once_and_leaves_other_sessions_alone() {
+        let pool = LspPool::with_capacity(2);
+        let missing = std::env::temp_dir().join("sace-no-such-tsgo-for-lsp-pool");
+        let request = |root: &str, executable: &PathBuf| Request {
+            executable: executable.clone(),
+            root: PathBuf::from(root),
+            open: Vec::new(),
+            targets: Vec::new(),
+            watched: Vec::new(),
+            modules: Vec::new(),
+        };
+        let first = pool.diagnose(&request("/repo-a", &missing)).unwrap_err();
+        assert!(first.contains("could not start"), "{first}");
+        let again = pool.diagnose(&request("/repo-b", &missing)).unwrap_err();
+        assert!(again.contains("has no usable language server"), "{again}");
+        let state = pool.state.lock().unwrap();
+        assert!(
+            state.sessions.keys().is_empty(),
+            "no slot outlives a failed start"
+        );
+        assert_eq!(state.unsupported.len(), 1);
+    }
 
     #[test]
     fn unix_paths_become_file_uris() {

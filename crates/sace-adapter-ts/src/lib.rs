@@ -18,12 +18,68 @@ mod validate;
 /// Language identifier for TypeScript and JavaScript containers.
 pub const LANGUAGE: &str = "typescript";
 
+/// Which TypeScript compiler validates staged sources (`[adapters.typescript] checker` in
+/// `sace.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Checker {
+    /// `tsgo` when one is installed (project-local first, then `PATH`), validating in place
+    /// through its warm `--lsp` server; otherwise `tsc` (project-local first, then `PATH`).
+    #[default]
+    Auto,
+    /// Only `tsgo`; validation fails when none is installed.
+    Tsgo,
+    /// Only `tsc` (e.g. a project whose pinned `tsgo` preview is broken): never `tsgo`, so
+    /// never the in-place language server either.
+    Tsc,
+}
+
+impl Checker {
+    /// Every accepted configuration value, in documentation order.
+    pub const NAMES: [&'static str; 3] = ["auto", "tsgo", "tsc"];
+
+    /// The configuration value naming this checker.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tsgo => "tsgo",
+            Self::Tsc => "tsc",
+        }
+    }
+
+    /// The compilers this checker may run, in order of preference.
+    pub(crate) fn tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto => &["tsgo", "tsc"],
+            Self::Tsgo => &["tsgo"],
+            Self::Tsc => &["tsc"],
+        }
+    }
+}
+
+impl std::str::FromStr for Checker {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "tsgo" => Ok(Self::Tsgo),
+            "tsc" => Ok(Self::Tsc),
+            other => Err(format!(
+                "unknown TypeScript checker `{other}` (expected one of: {})",
+                Self::NAMES.join(", ")
+            )),
+        }
+    }
+}
+
 /// In-process TypeScript and JavaScript adapter.
 #[derive(Debug, Default)]
 pub struct TsAdapter {
     repo_root: Option<PathBuf>,
     layout_project: Option<PathBuf>,
-    /// Warm `tsgo --lsp` that validates staged sources in place against `repo_root` (#247).
+    checker: Checker,
+    /// Warm `tsgo --lsp` servers that validate staged sources in place against `repo_root`
+    /// (#247), one per root and executable.
     lsp: lsp::LspPool,
 }
 
@@ -32,9 +88,20 @@ impl TsAdapter {
     pub fn with_repo_root(root: PathBuf) -> Self {
         Self {
             repo_root: Some(root),
-            layout_project: None,
-            lsp: lsp::LspPool::default(),
+            ..Self::default()
         }
+    }
+
+    /// Select the compiler that validates staged sources (default [`Checker::Auto`]).
+    #[must_use]
+    pub fn with_checker(mut self, checker: Checker) -> Self {
+        self.checker = checker;
+        self
+    }
+
+    /// The compiler that validates staged sources.
+    pub fn checker(&self) -> Checker {
+        self.checker
     }
 
     /// Select a repo-relative TypeScript project for validation.
@@ -157,6 +224,7 @@ impl LanguageAdapter for TsAdapter {
         let workspace = validate::ValidationWorkspace {
             repo_root: self.repo_root(),
             project: self.layout_project(),
+            checker: self.checker,
         };
         validate::validate(self, &self.lsp, &workspace, snapshot, to_check)
     }

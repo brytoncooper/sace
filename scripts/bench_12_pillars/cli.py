@@ -23,7 +23,7 @@ from .judge import judge_client_for, mock_judge, run_blind_judge, write_blind_pa
 from .runners import collect_run_metadata
 from .hammer import run_hammer_suite
 from .models import failure_summary, trial_failed
-from .repos import check_axum_openssl, copy_offline_repo, offline_env, prepare_offline_cache
+from .repos import REPOS, check_axum_openssl, copy_offline_repo, offline_env, prepare_offline_cache
 
 if TYPE_CHECKING:
     from .pillars import PillarSpec
@@ -239,6 +239,7 @@ def _trial(spec: PillarSpec, row: BenchmarkRow, options: argparse.Namespace, cac
                 context.workspace, row.track, context.env, server_bin=options.sace_server_bin,
                 rust_adapter_bin=options.rust_adapter_bin,
                 adapter_idle_secs=2 if row.pillar is PillarId.P8 else 600,
+                sace_config=REPOS[row.repo].sace_config,
             ) as endpoint:
                 context.mcp = endpoint
                 baseline = coordination_baseline(endpoint)
