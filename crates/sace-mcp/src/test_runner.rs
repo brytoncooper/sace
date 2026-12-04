@@ -736,6 +736,7 @@ impl McpServer {
     pub fn prepare_run_tests(
         &self,
         store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         params: &Value,
     ) -> Result<PreparedTestRun, String> {
         let ref_name = str_param(params, "ref").unwrap_or("main");
@@ -793,7 +794,7 @@ impl McpServer {
                 full_run("compound test runs execute each command in full"),
             )
         } else {
-            self.impacted_run_spec(store, tx_id, impacted_only, spec, suite.as_ref())?
+            self.impacted_run_spec(store, adapter, tx_id, impacted_only, spec, suite.as_ref())?
         };
         let target = match tx_id {
             Some(tx_id) => RunTarget::Staged {
@@ -843,15 +844,17 @@ impl McpServer {
     pub fn begin_run_tests(
         &mut self,
         store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         session_id: &str,
         params: &Value,
     ) -> RunTestsCall {
-        let run = self.prepare_run_tests(store, params);
+        let run = self.prepare_run_tests(store, adapter, params);
         let ref_name = str_param(params, "ref").unwrap_or("main");
         let warnings = Self::head_snapshot_id(store, ref_name)
             .map(|snap_id| {
                 self.session_cursor(session_id).on_tool_call_store_for_ref(
                     store,
+                    adapter,
                     ref_name,
                     &snap_id,
                     &BTreeSet::new(),
@@ -2253,9 +2256,10 @@ mod tests {
         let (mut store, _) =
             sace_engine::MemoryStore::init_with_root(sace_model::Snapshot::default(), "main");
         let server = crate::McpServer::new(0, 0);
+        let adapter = sace_adapter_text::TextAdapter::new();
         server
-            .prepare_run_tests(&mut store, params)?
-            .run(&sace_adapter_text::TextAdapter::new())
+            .prepare_run_tests(&mut store, &adapter, params)?
+            .run(&adapter)
     }
 
     #[test]

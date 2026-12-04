@@ -78,6 +78,14 @@ pub(crate) fn read(root: &Path, paths: &[String]) -> Result<Vec<(String, String)
     Ok(loaded.files)
 }
 
+/// What [`discover`] then [`read`] load for a root holding only `content` at `path`, read from
+/// memory (no file system access).
+pub(crate) fn load_in_memory(path: &str, content: &str) -> Vec<(String, String)> {
+    let loaded = discovery(Path::new("")).load_in_memory(path, content);
+    loaded.report("sace-adapter-py");
+    loaded.files
+}
+
 pub(crate) fn normalize(path: &str) -> String {
     path.trim_start_matches("./").replace('\\', "/")
 }

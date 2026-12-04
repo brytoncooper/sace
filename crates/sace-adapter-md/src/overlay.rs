@@ -10,8 +10,8 @@
 use crate::MarkdownAdapter;
 use crate::model::{LANGUAGE, is_markdown_path};
 use sace_engine::{
-    CompatClass, LanguageAdapter, ParsedSymbol, PathFilter, SoundnessMode, SymbolAnalysis,
-    scope_snapshot,
+    CompatClass, LanguageAdapter, ParsedSymbol, PathFilter, SoundnessMode, SplicePolicy,
+    SymbolAnalysis, scope_snapshot,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -289,6 +289,18 @@ impl LanguageAdapter for MarkdownOverlay {
         }
     }
 
+    fn splice_policy(&self, language: &str) -> SplicePolicy {
+        if language == LANGUAGE {
+            self.md.splice_policy(language)
+        } else {
+            self.inner
+                .as_deref()
+                .map_or(SplicePolicy::default(), |inner| {
+                    inner.splice_policy(language)
+                })
+        }
+    }
+
     fn analyze_symbol(
         &self,
         overlay_snapshot: &Snapshot,
@@ -353,6 +365,55 @@ impl LanguageAdapter for MarkdownOverlay {
             }
             _ => Ok(docs),
         }
+    }
+
+    /// Mirrors [`Self::import_files`] of the one path: Markdown in memory, code through the
+    /// inner adapter's own `parse_in_memory` (which may require disk).
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        let markdown = is_markdown_path(path);
+        let docs = if markdown && self.admits(path) {
+            MarkdownAdapter::import_in_memory(path, content)
+        } else {
+            MarkdownAdapter::import_in_memory("", "")
+        };
+        match self.inner.as_deref() {
+            Some(inner) if !markdown => Self::merge(inner.parse_in_memory(path, content)?, docs)
+                .map_err(sace_engine::InMemoryParseError::Failed),
+            _ => Ok(docs),
+        }
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        match self.inner.as_deref() {
+            Some(inner) if symbol.language != LANGUAGE => inner.is_public(symbol),
+            _ => self.md.is_public(symbol),
+        }
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        match self.inner.as_deref() {
+            Some(inner) if symbol.language != LANGUAGE => inner.is_test(symbol),
+            _ => self.md.is_test(symbol),
+        }
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        match self.inner.as_deref() {
+            Some(inner) if symbol.language != LANGUAGE => inner.skipped_test_markers(symbol),
+            _ => self.md.skipped_test_markers(symbol),
+        }
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        let mut markers: BTreeSet<String> = self.md.test_probe_markers().into_iter().collect();
+        if let Some(inner) = self.inner.as_deref() {
+            markers.extend(inner.test_probe_markers());
+        }
+        markers.into_iter().collect()
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

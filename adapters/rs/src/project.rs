@@ -3,6 +3,12 @@
 //! Layout: `external_imports` (inner attributes, `use`, `extern crate`) one per line, a blank
 //! line, then every live symbol body in `(order_rank, symbol_id)` order separated by blank lines.
 //! Re-importing the projection yields the same snapshot (fixed point).
+//!
+//! An `impl`'s associated items are child symbols: the parent body holds only the impl's own
+//! text and each child's `order_rank` is its structural slot (`sace_host::cut_children`), so no
+//! marker text is ever stored in a body. Stores imported by an adapter version that embedded slot
+//! comments in impl bodies must re-import those containers (`sync_from_git` or a re-promotion);
+//! their legacy comments would otherwise project as ordinary text.
 
 use crate::model::{ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion};
 use std::collections::BTreeMap;
@@ -17,9 +23,6 @@ pub struct Projection {
 pub fn project(snap: &Snapshot, container_id: &str) -> Result<Projection, String> {
     project_with(snap, container_id, &snap.container_symbols(container_id))
 }
-
-/// Header of an internal impl layout comment. Projection removes it and its slots.
-pub const IMPL_LAYOUT_PREFIX: &str = "/*sace-rs-impl-layout:";
 
 fn append_mapped(
     text: &mut String,
@@ -41,6 +44,12 @@ fn append_mapped(
     });
 }
 
+/// Project an `impl` and its child symbols: the parent body is the impl's own text (children cut
+/// out at import, see [`crate::import`]); each child goes back at the byte its slot rank names
+/// ([`sace_host::place_children`], relative to the impl's own items as re-parsed from the stored
+/// parent body). A child without a slot rank (created after import, or imported by an adapter
+/// version that predates slot ranks) is appended before the closing brace on its own line. A
+/// parent that no longer parses places its children against the whole text; none is dropped.
 fn project_impl(
     parent: &SymbolVersion,
     children: &[&SymbolVersion],
@@ -49,76 +58,64 @@ fn project_impl(
 ) {
     // Trailing whitespace belongs to the separator, never to a body (#261).
     let body = parent.body.trim_end();
-    let layout = body
-        .strip_prefix(IMPL_LAYOUT_PREFIX)
-        .and_then(|body| body.split_once("*/"))
-        .and_then(|(key, body)| {
-            let key = key.parse::<u64>().ok()?;
-            let marker = format!("/*sace-rs-impl-slot-{key}:");
-            body.contains(&marker).then_some((marker, body))
-        });
-    let (marker, mut rest) =
-        layout.map_or_else(|| (String::new(), body), |(marker, body)| (marker, body));
     let parent_id = Some(parent.symbol_id.as_str());
-    let positions: BTreeMap<&str, usize> = children
-        .iter()
-        .enumerate()
-        .map(|(i, child)| (child.symbol_id.as_str(), i))
-        .collect();
-    let mut next = 0;
+    let parsed = crate::extract::impl_member_layout(body);
+    let close = parsed
+        .as_ref()
+        .map_or(body.len(), |layout| layout.region.end);
+    let layout = parsed.unwrap_or_else(|| sace_host::MemberLayout {
+        region: 0..body.len(),
+        own: Vec::new(),
+    });
+    let ranks: Vec<u64> = children.iter().map(|child| child.order_rank).collect();
+    let placed = sace_host::place_children(body, &layout, &ranks);
+    let mut cursor = 0;
     let mut parent_line = 1;
-    while !marker.is_empty() {
-        let Some((gap, slot)) = rest.split_once(&marker) else {
-            break;
-        };
-        let Some((id, tail)) = slot.split_once("*/") else {
-            break;
-        };
+    let mut emit_parent = |text: &mut String, map: &mut Vec<SymbolMapEntry>, end: usize| {
+        let gap = body.get(cursor..end).unwrap_or_default();
         append_mapped(text, map, gap, parent_id, parent_line);
         parent_line += gap.bytes().filter(|&b| b == b'\n').count() as u32;
-        if let Some(&position) = positions.get(id)
-            && position >= next
-        {
-            for child in &children[next..=position] {
+        cursor = end.max(cursor);
+        parent_line
+    };
+    let mut appended = Vec::new();
+    for (child, offset) in children.iter().zip(&placed) {
+        match offset {
+            Some(offset) => {
+                emit_parent(text, map, *offset);
                 append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
-                if child.symbol_id != id {
-                    append_mapped(text, map, "\n    ", parent_id, parent_line);
-                }
             }
-            next = position + 1;
+            None => appended.push(*child),
         }
-        rest = tail;
     }
-    if next < children.len()
-        && let Ok(syn::Item::Impl(imp)) = crate::extract::parse_single_item(body)
-        && let Some(close) = imp
-            .brace_token
-            .span
-            .close()
-            .byte_range()
-            .start
-            .checked_sub(body.len() - rest.len())
-    {
-        let line_start = rest[..close].rfind('\n').map_or(0, |i| i + 1);
-        let insert = if line_start > 0 && rest[line_start..close].trim().is_empty() {
+    if !appended.is_empty() {
+        // Every placed offset is at most `close`, so the insertion point never precedes them.
+        let floor = placed.iter().flatten().copied().max().unwrap_or(0);
+        let close = close.max(floor);
+        let line_start = body[..close].rfind('\n').map_or(0, |i| i + 1);
+        let insert = if line_start >= floor && body[line_start..close].trim().is_empty() {
             line_start
         } else {
             close
         };
-        let (before, after) = rest.split_at(insert);
-        append_mapped(text, map, before, parent_id, parent_line);
-        parent_line += before.bytes().filter(|&b| b == b'\n').count() as u32;
+        let line = emit_parent(text, map, insert);
         if !text.ends_with('\n') {
-            append_mapped(text, map, "\n", parent_id, parent_line);
+            append_mapped(text, map, "\n", parent_id, line);
         }
-        for child in &children[next..] {
-            append_mapped(text, map, "    ", parent_id, parent_line);
+        for child in appended {
+            append_mapped(text, map, "    ", parent_id, line);
             append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
-            append_mapped(text, map, "\n", parent_id, parent_line);
+            append_mapped(text, map, "\n", parent_id, line);
         }
-        rest = after;
     }
-    append_mapped(text, map, rest, parent_id, parent_line);
+    emit_parent(text, map, body.len());
+}
+
+/// The projected text of an `impl` with its children (for separator decisions).
+fn impl_text(parent: &SymbolVersion, children: &[&SymbolVersion]) -> String {
+    let mut text = String::new();
+    project_impl(parent, children, &mut text, &mut Vec::new());
+    text
 }
 
 /// [`project`] with the container's live symbols already grouped (see
@@ -259,7 +256,12 @@ pub fn locate(p: &Projection, container_id: &str, line: u32) -> (String, u32) {
 pub const IMPORT_SLOT_SHIFT: u32 = 32;
 
 /// Number of slot imports projected before a symbol of rank `order_rank`.
+/// A member slot rank (`sace_host::SLOT_RANK_FLAG`, e.g. a top-level item created with a child's
+/// `max + 1` rank) claims no import.
 pub fn import_slots(order_rank: u64) -> u64 {
+    if sace_host::is_slot_rank(order_rank) {
+        return 0;
+    }
     (order_rank >> IMPORT_SLOT_SHIFT) & ((1 << (TRAILING_IMPORT_SHIFT - IMPORT_SLOT_SHIFT)) - 1)
 }
 
@@ -308,13 +310,9 @@ fn separator<'a>(
     b: &Element<'a>,
     children: &BTreeMap<&str, Vec<&SymbolVersion>>,
 ) -> &'a str {
-    let multiline = |sv: &SymbolVersion| {
-        sv.body.trim_end().contains('\n')
-            || children.get(sv.symbol_id.as_str()).is_some_and(|members| {
-                members.iter().any(|member| {
-                    member.body.trim_end().contains('\n') || !sv.body.contains(&member.symbol_id)
-                })
-            })
+    let multiline = |sv: &SymbolVersion| match children.get(sv.symbol_id.as_str()) {
+        Some(members) if sv.kind == "impl" => impl_text(sv, members).contains('\n'),
+        _ => sv.body.trim_end().contains('\n'),
     };
     let tight = match (a, b) {
         (Element::Inner(x), Element::Inner(y)) => !is_inner_doc(x) || is_inner_doc(y),
@@ -338,7 +336,14 @@ fn separator<'a>(
 fn layout<'a>(imports: &'a [String], syms: &[&'a SymbolVersion]) -> Vec<Element<'a>> {
     let inner: Vec<bool> = imports.iter().map(|e| is_inner_entry(e)).collect();
     let eligible: Vec<bool> = imports.iter().map(|e| slot_eligible(e)).collect();
-    let last = syms.iter().map(|s| s.order_rank).max().unwrap_or(0);
+    // A root carrying a member slot rank (created with a child's `max + 1`) sorts last but never
+    // owns the trailing imports: the last import-encoded rank does.
+    let last = syms
+        .iter()
+        .map(|s| s.order_rank)
+        .filter(|rank| !sace_host::is_slot_rank(*rank))
+        .max()
+        .unwrap_or(0);
     let before = syms
         .iter()
         .map(|s| import_slots(s.order_rank))
@@ -398,6 +403,9 @@ pub const MAX_TRAILING_IMPORTS: u64 = 0xff;
 
 /// Number of slot imports projected after the last symbol, when `order_rank` is its rank.
 pub fn trailing_imports(order_rank: u64) -> u64 {
+    if sace_host::is_slot_rank(order_rank) {
+        return 0;
+    }
     (order_rank >> TRAILING_IMPORT_SHIFT) & 0xff
 }
 
@@ -603,14 +611,149 @@ mod tests {
         let projected = text(&snap);
         assert!(projected.contains("impl Foo { fn changed() { /* edited */ } fn second() {} }"));
 
-        snap.symbols.get_mut(&first).unwrap().parent_id = Some(bar);
+        snap.symbols.get_mut(&first).unwrap().parent_id = Some(bar.clone());
         let projected = text(&snap);
         assert!(projected.contains("impl Foo {  fn second() {} }"));
+        // A moved child keeps its slot rank: it lands at that slot of its new parent's (empty)
+        // member region, inside the braces.
+        assert!(projected.contains("impl Bar {fn changed() { /* edited */ }}"));
+        assert!(syn::parse_file(&projected).is_ok(), "{projected}");
+        // Without a slot rank (a child created after import) it is appended on its own line.
+        snap.symbols.get_mut(&first).unwrap().order_rank = 7;
+        let projected = text(&snap);
         assert!(projected.contains("impl Bar {\n    fn changed() { /* edited */ }\n}"));
         assert!(syn::parse_file(&projected).is_ok(), "{projected}");
 
         snap.symbols.get_mut(&first).unwrap().alive = false;
         assert_eq!(text(&snap), "impl Foo {  fn second() {} }\nimpl Bar {}\n");
+    }
+
+    /// The parent stores only its own text: no marker, every child placed back byte-exactly,
+    /// next to an own (non-extracted) associated item.
+    const IMPL_WITH_OWN: &str = concat!(
+        "pub struct Foo;\n\n",
+        "impl Foo {\n",
+        "    const LIMIT: u32 = 3;\n",
+        "    rust_macro!();\n",
+        "\n",
+        "    /// First.\n",
+        "    pub fn first(&self) -> u32 {\n",
+        "        Self::LIMIT\n",
+        "    }\n",
+        "\n",
+        "    // between\n",
+        "    fn second(&self) {}\n",
+        "}\n",
+    );
+
+    fn child_names(snap: &Snapshot, parent: &str) -> Vec<String> {
+        let parent = sym(snap, parent).symbol_id.clone();
+        let mut children: Vec<&SymbolVersion> = snap
+            .symbols
+            .values()
+            .filter(|sv| sv.parent_id.as_deref() == Some(parent.as_str()))
+            .collect();
+        children.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
+        children.iter().map(|sv| sv.display_name.clone()).collect()
+    }
+
+    #[test]
+    fn impl_parent_body_holds_only_its_own_text_and_round_trips() {
+        let snap = import(IMPL_WITH_OWN);
+        let parent = sym(&snap, "impl_Foo");
+        assert_eq!(
+            parent.body,
+            "impl Foo {\n    \n    \n\n    \n\n    // between\n    \n}"
+        );
+        assert!(!parent.body.contains("/*"), "{}", parent.body);
+        assert_eq!(
+            child_names(&snap, "impl_Foo"),
+            ["LIMIT", "rust_macro", "first", "second"]
+        );
+        for name in ["LIMIT", "first", "second"] {
+            assert!(
+                sace_host::is_slot_rank(sym(&snap, name).order_rank),
+                "{name}"
+            );
+        }
+        assert_eq!(text(&snap), IMPL_WITH_OWN);
+        assert_eq!(import(&text(&snap)).snapshot_id, snap.snapshot_id);
+        let projected = project(&snap, "ctr_src_lib").unwrap();
+        for name in ["LIMIT", "first", "second"] {
+            let child = sym(&snap, name);
+            let entry = projected
+                .map
+                .iter()
+                .find(|e| e.symbol_id.as_deref() == Some(child.symbol_id.as_str()))
+                .unwrap();
+            assert_eq!(
+                &projected.text[entry.start_byte..entry.end_byte],
+                child.body,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn editing_the_impl_header_or_adding_own_items_keeps_children_in_place() {
+        let mut snap = import(IMPL_WITH_OWN);
+        let parent = sym(&snap, "impl_Foo").symbol_id.clone();
+        let body = &mut snap.symbols.get_mut(&parent).unwrap().body;
+        *body = body.replacen(
+            "impl Foo {\n",
+            "#[allow(dead_code)]\nimpl Foo {\n    type Extra = u8;\n",
+            1,
+        );
+        let expected = IMPL_WITH_OWN.replacen(
+            "impl Foo {\n",
+            "#[allow(dead_code)]\nimpl Foo {\n    type Extra = u8;\n",
+            1,
+        );
+        let projected = text(&snap);
+        assert_eq!(projected, expected);
+        assert!(syn::parse_file(&projected).is_ok(), "{projected}");
+    }
+
+    #[test]
+    fn created_and_deleted_impl_children_keep_valid_code() {
+        let mut snap = import(IMPL_WITH_OWN);
+        // A child created after import (`next_order_rank`-style plain rank) goes before `}`.
+        let mut created = sym(&snap, "second").clone();
+        created.symbol_id = "sym_created".into();
+        created.display_name = "third".into();
+        created.body = "fn third(&self) {}".into();
+        created.order_rank = 99;
+        snap.symbols.insert(created.symbol_id.clone(), created);
+        let projected = text(&snap);
+        assert_eq!(
+            projected,
+            IMPL_WITH_OWN.replace(
+                "    fn second(&self) {}\n}",
+                "    fn second(&self) {}\n    fn third(&self) {}\n}"
+            )
+        );
+        assert!(syn::parse_file(&projected).is_ok(), "{projected}");
+        // Deleting a child removes exactly its text; the rest is untouched and parses.
+        let first = sym(&snap, "first").symbol_id.clone();
+        snap.symbols.get_mut(&first).unwrap().alive = false;
+        let projected = text(&snap);
+        assert!(!projected.contains("fn first"), "{projected}");
+        assert!(!projected.contains("    /// First.\n"), "{projected}");
+        assert!(projected.contains("    fn second(&self) {}\n    fn third(&self) {}\n}"));
+        assert!(syn::parse_file(&projected).is_ok(), "{projected}");
+        // A top-level item created with a child's `max + 1` rank claims no import slot.
+        let mut item = sym(&snap, "Foo").clone();
+        item.symbol_id = "sym_root".into();
+        item.display_name = "late".into();
+        item.body = "pub fn late() {}".into();
+        item.order_rank = sym(&snap, "second").order_rank + 1;
+        snap.symbols.insert(item.symbol_id.clone(), item);
+        assert_eq!(import_slots(sym(&snap, "late").order_rank), 0);
+        let projected = text(&snap);
+        assert!(
+            projected.ends_with("}\n\npub fn late() {}\n"),
+            "{projected}"
+        );
     }
 
     #[test]

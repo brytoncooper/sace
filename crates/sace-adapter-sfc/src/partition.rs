@@ -241,6 +241,28 @@ pub(crate) fn discover(root: &Path) -> Result<Vec<String>, String> {
     Ok(listing.paths)
 }
 
+/// [`import_paths`] of a root holding only `source` at `path`, read from memory.
+pub(crate) fn import_in_memory(path: &str, source: &str) -> Result<Snapshot, String> {
+    let mut symbols = BTreeMap::new();
+    let mut containers = BTreeMap::new();
+    if let Some(dialect) = SfcDialect::from_path(path) {
+        if !Path::new(path)
+            .components()
+            .all(|segment| matches!(segment, Component::Normal(_)))
+        {
+            return Err(format!("unsafe SFC import path `{path}`"));
+        }
+        let (container, members) = build_file(path, source, dialect);
+        symbols.extend(
+            members
+                .into_iter()
+                .map(|symbol| (symbol.symbol_id.clone(), symbol)),
+        );
+        containers.insert(container.container_id.clone(), container);
+    }
+    Ok(Snapshot::from_maps(symbols, containers))
+}
+
 pub(crate) fn import_paths<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a str>,

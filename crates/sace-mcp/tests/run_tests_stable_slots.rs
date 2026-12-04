@@ -297,7 +297,7 @@ impl Fixture {
     fn prepare(&mut self, slot: &Path, script: &str) -> RunTestsCall {
         let params = json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 60_000 });
         self.server
-            .begin_run_tests(&mut self.store, "s", &params)
+            .begin_run_tests(&mut self.store, &LineAdapter, "s", &params)
             .with_workspace_slot(slot)
     }
 
@@ -525,7 +525,7 @@ fn delta_drops_prebuilt_outputs_when_the_package_is_touched() {
     });
     let first = fx
         .server
-        .begin_run_tests(&mut fx.store, "s", &params)
+        .begin_run_tests(&mut fx.store, &LineAdapter, "s", &params)
         .with_workspace_slot(&slot)
         .finish(&LineAdapter);
     assert_eq!(passed(first)["projection_mode"], "delta");
@@ -550,7 +550,7 @@ fn delta_drops_prebuilt_outputs_when_the_package_is_touched() {
     ]);
     let second = fx
         .server
-        .begin_run_tests(&mut fx.store, "s", &params)
+        .begin_run_tests(&mut fx.store, &LineAdapter, "s", &params)
         .with_workspace_slot(&slot)
         .finish(&LineAdapter);
     assert_eq!(passed(second)["projection_mode"], "delta");
@@ -598,7 +598,7 @@ fn warm_run(
 ) -> Value {
     let call = fx
         .server
-        .begin_run_tests(&mut fx.store, "s", params)
+        .begin_run_tests(&mut fx.store, &LineAdapter, "s", params)
         .with_warm_workspace_slot(slot, warm);
     passed(call.finish(&LineAdapter))
 }
@@ -725,11 +725,21 @@ fn concurrent_warm_slots_stay_isolated_across_rounds() {
         fs::create_dir_all(&sync).unwrap();
         let a = fx
             .server
-            .begin_run_tests(&mut fx.store, "s", &sh(&rendezvous(&sync, "a", "b")))
+            .begin_run_tests(
+                &mut fx.store,
+                &LineAdapter,
+                "s",
+                &sh(&rendezvous(&sync, "a", "b")),
+            )
             .with_warm_workspace_slot(&slot0, &warm0);
         let b = fx
             .server
-            .begin_run_tests(&mut fx.store, "s", &sh(&rendezvous(&sync, "b", "a")))
+            .begin_run_tests(
+                &mut fx.store,
+                &LineAdapter,
+                "s",
+                &sh(&rendezvous(&sync, "b", "a")),
+            )
             .with_warm_workspace_slot(&slot1, &warm1);
         let (ra, rb) = std::thread::scope(|s| {
             let ta = s.spawn(|| a.finish(&LineAdapter));
@@ -752,7 +762,7 @@ fn command_words_name_every_program_and_argument_a_call_runs() {
     let mut fx = Fixture::new("command-words");
     let mut words = |params: Value| -> Vec<String> {
         fx.server
-            .begin_run_tests(&mut fx.store, "s", &params)
+            .begin_run_tests(&mut fx.store, &LineAdapter, "s", &params)
             .command_words()
             .map(str::to_string)
             .collect()

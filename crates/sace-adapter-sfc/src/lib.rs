@@ -132,6 +132,24 @@ impl LanguageAdapter for SfcAdapter {
         Ok(snapshot)
     }
 
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        let mut snapshot = if self.serves_path(path) {
+            partition::import_in_memory(path, content)?
+        } else {
+            partition::import_in_memory("", "")?
+        };
+        graph::relink(self, None, &mut snapshot);
+        Ok(snapshot)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_engine::visibility_is_one_of(&symbol.visibility, &["export", "exported", "public"])
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,

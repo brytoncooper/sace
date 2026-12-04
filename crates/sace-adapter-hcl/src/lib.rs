@@ -247,6 +247,21 @@ impl LanguageAdapter for HclAdapter {
         Ok(Self::import_loaded(&loaded))
     }
 
+    /// [`Self::import_files`] of a root holding only `content` at `path`, without touching disk:
+    /// the import reads nothing beyond the loaded file.
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        let loaded = project::discovery(Path::new("")).load_in_memory(path, content);
+        Ok(Self::import_loaded(&loaded))
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_engine::visibility_is_one_of(&symbol.visibility, &["public"])
+    }
+
     fn language_for_path(&self, path: &str) -> Option<String> {
         is_hcl_path(path).then(|| LANGUAGE.to_string())
     }

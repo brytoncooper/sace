@@ -560,6 +560,27 @@ pub fn extract_impl_members(body: &str) -> Vec<ImplMember> {
         .collect()
 }
 
+/// The member structure of an `impl` body for [`sace_host::cut_children`] /
+/// [`sace_host::place_children`]: the region between its braces and the byte ranges of its OWN
+/// associated items (the ones [`impl_member_info`] does not extract as child symbols). `None`
+/// when `body` is not exactly one `impl` item.
+pub fn impl_member_layout(body: &str) -> Option<sace_host::MemberLayout> {
+    let Ok(Item::Impl(imp)) = parse_single_item(body) else {
+        return None;
+    };
+    let open = imp.brace_token.span.open().byte_range().end;
+    let close = imp.brace_token.span.close().byte_range().start;
+    Some(sace_host::MemberLayout {
+        region: open..close.max(open),
+        own: imp
+            .items
+            .iter()
+            .filter(|item| impl_member_info(item).is_none())
+            .map(|item| node_start(item)..node_end(item))
+            .collect(),
+    })
+}
+
 pub fn impl_member_surface(body: &str, item: &ImplItem) -> String {
     crate::bridges::with_impl_lines(impl_item_surface(body, item), item)
 }

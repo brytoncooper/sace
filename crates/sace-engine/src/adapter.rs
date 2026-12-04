@@ -40,6 +40,19 @@ impl Clock for SimClock {
 }
 
 /// Static soundness capability of a language adapter (§3.2).
+/// Surgical-export policy of a language ([`LanguageAdapter::splice_policy`], #230).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplicePolicy {
+    /// Splice the target projection's segments (`SymbolMap` entries) into the human file,
+    /// copying every untouched segment's human bytes.
+    #[default]
+    MemberSplice,
+    /// The adapter owns the separators between its segments: when the base projection is
+    /// byte-identical to the human base file, write the whole target projection (reported as a
+    /// full projection); otherwise fall back to [`SplicePolicy::MemberSplice`].
+    WholeProjection,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoundnessMode {
     /// Scoped `validate_overlay` implies global compile-time soundness (TS strict, Go, Rust, Java).
@@ -162,6 +175,15 @@ pub trait LanguageAdapter: Send + Sync {
         snapshot: &Snapshot,
         container_id: &ContainerId,
     ) -> Result<ProjectedContainer, String>;
+
+    /// How surgical export (`sace-git::export_surgical`) writes a changed `language` container
+    /// back over its human-authored file (#230). The default, [`SplicePolicy::MemberSplice`],
+    /// splices the target projection's segments into the human file and keeps every untouched
+    /// byte; an adapter whose segments own their separators (Markdown sections) opts into
+    /// [`SplicePolicy::WholeProjection`]. Routers and wrappers forward it by language.
+    fn splice_policy(&self, _language: &str) -> SplicePolicy {
+        SplicePolicy::MemberSplice
+    }
 
     /// Re-extract `symbol`'s outgoing dependency edges (`refs`) and public `contract` from its
     /// current body (`resolve_and_extract` + `extract_contract`, spec §3.1), resolved against its
@@ -329,6 +351,100 @@ pub trait LanguageAdapter: Send + Sync {
             language, body, old_name, new_name,
         ))
     }
+
+    /// Parse ONE file held in memory (`content` as repo-relative `path`) into the same partial
+    /// `Snapshot` (containers, symbols and ids) that [`Self::import_files`] returns for a root
+    /// holding only that file. `write_file` / `create_symbol` use it to derive importer-assigned
+    /// ids and metadata without a scratch-directory round trip.
+    ///
+    /// The default reports [`InMemoryParseError::RequiresDisk`]: callers then write the file to
+    /// a scratch root and call [`Self::import_files`]. Only adapters that genuinely need files on
+    /// disk (external sidecars) keep it; wrappers must forward it.
+    fn parse_in_memory(&self, _path: &str, _content: &str) -> Result<Snapshot, InMemoryParseError> {
+        Err(InMemoryParseError::RequiresDisk)
+    }
+
+    /// Whether `symbol` is visible outside its module / package in its language (an exported or
+    /// public declaration). Drives informational `sibling_additions` / `branch_additions`.
+    ///
+    /// The default is `false`: visibility vocabularies are language-specific, so only the
+    /// adapter that emitted `symbol.visibility` can tell (see [`visibility_is_one_of`]).
+    fn is_public(&self, _symbol: &SymbolVersion) -> bool {
+        false
+    }
+
+    /// Whether `symbol` is a test (or test-only code) by its language's own conventions, e.g.
+    /// a test attribute or a test-framework call. Runner/file conventions (test directories,
+    /// `*_test` files) are layered on top by callers. The default recognizes nothing.
+    fn is_test(&self, _symbol: &SymbolVersion) -> bool {
+        false
+    }
+
+    /// Number of test-disabling markers (skip / ignore / expected-failure annotations) in
+    /// `symbol`'s body. `deny_test_weakening` rejects an edit that raises it. The default is `0`.
+    fn skipped_test_markers(&self, _symbol: &SymbolVersion) -> usize {
+        0
+    }
+
+    /// Whether `symbol` carries at least one test-disabling marker
+    /// ([`Self::skipped_test_markers`] `> 0`).
+    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+        self.skipped_test_markers(symbol) > 0
+    }
+
+    /// Body substrings that every test symbol of this adapter's languages contains at least one
+    /// of. Impact selection greps a snapshot for them to decide whether it holds any test at
+    /// all; under-reporting can only make that probe miss tests. The default reports none.
+    fn test_probe_markers(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Why [`LanguageAdapter::parse_in_memory`] produced no snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InMemoryParseError {
+    /// The adapter only parses files on disk: write the file to a scratch root and call
+    /// [`LanguageAdapter::import_files`] instead.
+    RequiresDisk,
+    /// The adapter parsed the content and failed (the message `import_files` would report).
+    Failed(String),
+}
+
+impl std::fmt::Display for InMemoryParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequiresDisk => f.write_str("the adapter parses files on disk only"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for InMemoryParseError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Whether `visibility` (trimmed) equals one of `public`, ignoring ASCII case. A
+/// language-agnostic helper for [`LanguageAdapter::is_public`]: each adapter passes its own
+/// vocabulary.
+#[must_use]
+pub fn visibility_is_one_of(visibility: &str, public: &[&str]) -> bool {
+    let visibility = visibility.trim();
+    public
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(visibility))
+}
+
+/// Total number of (possibly overlapping-start) occurrences of each of `markers` in `body`. A
+/// language-agnostic helper for [`LanguageAdapter::skipped_test_markers`].
+#[must_use]
+pub fn count_markers(body: &str, markers: &[&str]) -> usize {
+    markers
+        .iter()
+        .filter(|marker| !marker.is_empty())
+        .map(|marker| body.matches(marker).count())
+        .sum()
 }
 
 /// Result of [`LanguageAdapter::analyze_symbol_with_doc`]: everything an adapter re-extracts from
@@ -630,4 +746,178 @@ pub fn inject_referenced_validation_inputs(
         return Vec::new();
     }
     materialize_validation_inputs(view.to_mut(), source, &candidates, project)
+}
+
+/// Language-neutral mock adapter for engine unit tests of the structured capability hooks: its
+/// "language" declares `public` visibilities, a `test_marker` prefix that makes a body a test,
+/// and a `skip_marker` counted by [`LanguageAdapter::skipped_test_markers`].
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{CompatClass, LanguageAdapter, SoundnessMode};
+    use sace_model::{
+        ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId, SymbolVersion,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct VocabAdapter {
+        pub(crate) public: &'static [&'static str],
+        pub(crate) test_marker: &'static str,
+        pub(crate) skip_marker: &'static str,
+    }
+
+    /// A live `toy` symbol with `visibility` and `body`.
+    pub(crate) fn symbol(visibility: &str, body: &str) -> SymbolVersion {
+        let mut symbol = SymbolVersion {
+            symbol_id: "s".into(),
+            alive: true,
+            language: "toy".into(),
+            kind: "function".into(),
+            display_name: "s".into(),
+            namespace: "value".into(),
+            container_id: "c".into(),
+            parent_id: None,
+            visibility: visibility.into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("toy", ""),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        symbol.rehash();
+        symbol
+    }
+
+    impl Default for VocabAdapter {
+        fn default() -> Self {
+            Self {
+                public: &["visible"],
+                test_marker: "@@check",
+                skip_marker: "@@skip",
+            }
+        }
+    }
+
+    impl LanguageAdapter for VocabAdapter {
+        fn language(&self) -> &'static str {
+            "toy"
+        }
+        fn soundness_mode(&self) -> SoundnessMode {
+            SoundnessMode::DynamicPartial
+        }
+        fn compute_derived_writes(
+            &self,
+            _: &Snapshot,
+            _: &BTreeMap<SymbolId, SymbolVersion>,
+        ) -> BTreeMap<SymbolId, SymbolVersion> {
+            BTreeMap::new()
+        }
+        fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+            CompatClass::Unknown
+        }
+        fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+            BTreeSet::new()
+        }
+        fn validate_scoped(
+            &self,
+            _: &Snapshot,
+            _: &BTreeSet<SymbolId>,
+        ) -> Result<(), Vec<Diagnostic>> {
+            Ok(())
+        }
+        fn project_container(
+            &self,
+            _: &Snapshot,
+            _: &ContainerId,
+        ) -> Result<ProjectedContainer, String> {
+            Err("toy adapter does not project".into())
+        }
+        fn is_public(&self, symbol: &SymbolVersion) -> bool {
+            super::visibility_is_one_of(&symbol.visibility, self.public)
+        }
+        fn is_test(&self, symbol: &SymbolVersion) -> bool {
+            symbol.body.trim_start().starts_with(self.test_marker)
+        }
+        fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+            super::count_markers(&symbol.body, &[self.skip_marker])
+        }
+        fn test_probe_markers(&self) -> Vec<String> {
+            vec![self.test_marker.to_string()]
+        }
+    }
+
+    #[test]
+    fn helpers_are_exact_trimmed_and_case_insensitive() {
+        assert!(super::visibility_is_one_of(" Visible ", &["visible"]));
+        assert!(!super::visibility_is_one_of("visible(crate)", &["visible"]));
+        assert!(!super::visibility_is_one_of("", &["visible"]));
+        assert!(!super::visibility_is_one_of("visible", &[]));
+        assert_eq!(
+            super::count_markers("@@skip a @@skip b", &["@@skip", ""]),
+            2
+        );
+        let adapter = VocabAdapter::default();
+        let mut symbol = symbol("", "@@skip");
+        assert!(adapter.has_skipped_test(&symbol));
+        symbol.body = "plain".into();
+        assert!(!adapter.has_skipped_test(&symbol));
+    }
+
+    /// The defaults encode no language: nothing is public, a test, or skipped, and nothing
+    /// parses in memory.
+    #[test]
+    fn defaults_recognize_nothing_and_require_disk() {
+        struct Bare;
+        impl LanguageAdapter for Bare {
+            fn language(&self) -> &'static str {
+                "bare"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::DynamicPartial
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Unknown
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Err(String::new())
+            }
+        }
+        let symbol = symbol("pub", "#[test]\n#[ignore]\nfn t() {}");
+        assert!(!Bare.is_public(&symbol));
+        assert!(!Bare.is_test(&symbol));
+        assert_eq!(Bare.skipped_test_markers(&symbol), 0);
+        assert!(Bare.test_probe_markers().is_empty());
+        assert_eq!(
+            Bare.parse_in_memory("a.rs", "fn a() {}"),
+            Err(super::InMemoryParseError::RequiresDisk)
+        );
+    }
 }

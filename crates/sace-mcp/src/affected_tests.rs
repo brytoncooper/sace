@@ -32,6 +32,7 @@ struct AffectedTestsManifest {
 
 fn compute(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     range: &sace_git::pr::PrExportRange<'_>,
 ) -> AffectedTestsManifest {
     let (base, head) = (range.base, range.head);
@@ -69,7 +70,13 @@ fn compute(
     } else {
         match store.get_commit(range.head_commit) {
             Ok(commit) if commit.snapshot_id == head.snapshot_id => {
-                match find_impacted_tests(store, &head.snapshot_id, &symbols, &metadata_seeds) {
+                match find_impacted_tests(
+                    store,
+                    adapter,
+                    &head.snapshot_id,
+                    &symbols,
+                    &metadata_seeds,
+                ) {
                     Ok(plan) => (plan.tests, plan.fallback_reason),
                     Err(_) => (
                         Vec::new(),
@@ -314,7 +321,7 @@ impl McpServer {
             target,
             exporter,
             |store, range| {
-                let manifest = compute(store, &range);
+                let manifest = compute(store, adapter, &range);
                 write_manifest(root, artifact.as_deref(), &manifest)
                     .map_err(GitBridgeError::Invalid)?;
                 let include = include_in_body
@@ -324,7 +331,7 @@ impl McpServer {
             },
         )
         .map_err(|error| error.to_string())?;
-        let mut reply = host.with_store(|store| export_pr_reply(store, report))?;
+        let mut reply = host.with_store(|store| export_pr_reply(store, adapter, report))?;
         reply["affected_tests"] = to_json(manifest)?;
         Ok(reply)
     }
@@ -556,11 +563,12 @@ mod tests {
             base,
             head,
         };
-        let manifest = compute(&store, &range);
+        let adapter = crate::runner_impact::SidecarConventions;
+        let manifest = compute(&store, &adapter, &range);
         let first = serde_json::to_string_pretty(&manifest).unwrap();
         assert_eq!(
             first,
-            serde_json::to_string_pretty(&compute(&store, &range)).unwrap()
+            serde_json::to_string_pretty(&compute(&store, &adapter, &range)).unwrap()
         );
         serde_json::to_value(manifest).unwrap()
     }

@@ -8,6 +8,7 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 use sace_engine::SyntaxError;
+use sace_host::MemberLayout;
 
 #[derive(Debug)]
 pub(crate) struct ExtractedFile {
@@ -26,6 +27,10 @@ pub(crate) struct DeclarationSpan {
     pub(crate) span: Span,
     pub(crate) start: u32,
     pub(crate) children: Vec<Self>,
+    /// Member structure of a parent (class or binding group) in source coordinates: where its
+    /// children may sit and which of its members stay in its own body (see
+    /// [`sace_host::cut_children`]).
+    pub(crate) layout: Option<MemberLayout>,
     overload_pending: bool,
 }
 
@@ -41,6 +46,7 @@ impl DeclarationSpan {
             span: Span::default(),
             start: 0,
             children: Vec::new(),
+            layout: None,
             overload_pending: false,
         }
     }
@@ -346,6 +352,10 @@ impl Source<'_> {
                 false,
             );
             group.children = bindings;
+            group.layout = Some(MemberLayout {
+                region: group.start as usize..group.span.end as usize,
+                own: Vec::new(),
+            });
             group
         } else {
             let binding = bindings
@@ -499,6 +509,7 @@ impl Source<'_> {
             }
             cursor = element.span().end;
         }
+        declaration.layout = Some(class_layout(class));
         declaration
     }
 
@@ -647,6 +658,62 @@ pub(crate) fn inspect(text: &str, source_type: SourceType, check_semantics: bool
         declarations,
         error,
     }
+}
+
+/// Where a class element starts: its first decorator, else its own span.
+fn element_start(element: &ClassElement<'_>) -> u32 {
+    let decorators = match element {
+        ClassElement::MethodDefinition(method) => method.decorators.first(),
+        ClassElement::PropertyDefinition(property) => property.decorators.first(),
+        ClassElement::AccessorProperty(property) => property.decorators.first(),
+        ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => None,
+    };
+    let start = element.span().start;
+    decorators.map_or(start, |decorator| start.min(decorator.span.start))
+}
+
+/// A class's member layout: the inside of its body braces, with every element that is not an
+/// extracted method child (properties, accessors, static blocks, index signatures) its own.
+fn class_layout(class: &Class<'_>) -> MemberLayout {
+    let body = class.body.span;
+    let open = body.start as usize + 1;
+    MemberLayout {
+        region: open..(body.end as usize).saturating_sub(1).max(open),
+        own: class
+            .body
+            .body
+            .iter()
+            .filter(|element| !matches!(element, ClassElement::MethodDefinition(_)))
+            .map(|element| element_start(element) as usize..element.span().end as usize)
+            .collect(),
+    }
+}
+
+/// The [`class_layout`] of the class a stored class body declares (its methods cut out), in the
+/// body's own coordinates. `None` when the body no longer parses to a class.
+pub(crate) fn stored_class_layout(body: &str, source_type: SourceType) -> Option<MemberLayout> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, body, source_type).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    parsed.program.body.iter().find_map(|statement| {
+        let class = match statement {
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => class,
+                _ => return None,
+            },
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::ClassDeclaration(class) => class,
+                _ => return None,
+            },
+            statement => match statement.as_declaration() {
+                Some(Declaration::ClassDeclaration(class)) => class,
+                _ => return None,
+            },
+        };
+        Some(class_layout(class))
+    })
 }
 
 pub(crate) fn line_at(text: &str, offset: usize) -> u32 {

@@ -19,6 +19,7 @@ SACE answers this by separating the repository into **three concentric rings** w
 3. **Declarative `.sace/bridges.toml` for long-tail frameworks:** Repositories with custom in-house routers, RPC wrappers, or event buses declare linear-time matching rules in `.sace/bridges.toml` instead of waiting for a SACE release.
 4. **Runtime call-edge harvesting (`EdgeKind::ObservedRuntime`):** For dynamic languages where static analysis hits reflection or magic dispatch, `run_tests(record_runtime_edges: true)` harvests real `(caller -> callee)` transitions during test execution and feeds them into `callers`, `impact`, `graph_health`, and `list_unresolved`.
 5. **Safe fallback for unadapted files:** Any file without a dedicated language adapter still lives cleanly in SACE via config/raw handling and lossless Git export.
+6. **Language syntax lives only in adapters:** Visibility vocabularies, test recognition, test-disabling markers and test probe markers are `LanguageAdapter` hooks (`is_public`, `is_test`, `skipped_test_markers`, `test_probe_markers`), and single-file parsing is `parse_in_memory` (see [Writing an adapter](WRITING_AN_ADAPTER.md)). A syntax change touches one adapter (or the stdio per-language table in `crates/sace-adapter-stdio/src/conventions.rs`), never `sace-engine` or `sace-mcp`.
 
 ---
 

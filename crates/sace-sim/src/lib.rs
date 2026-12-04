@@ -384,7 +384,31 @@ impl LanguageAdapter for MockAdapter {
             maps: BTreeMap::new(),
         })
     }
+
+    /// The `mock` language's public visibilities: every word the DST fixtures use for an
+    /// exported symbol.
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_engine::visibility_is_one_of(&symbol.visibility, MOCK_PUBLIC_VISIBILITIES)
+    }
+
+    /// The `mock` language's test-disabling markers (its fixtures borrow several languages'
+    /// spellings).
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        sace_engine::count_markers(&symbol.body, MOCK_SKIP_MARKERS)
+    }
 }
+
+/// `visibility` values the `mock` language treats as public.
+const MOCK_PUBLIC_VISIBILITIES: &[&str] = &["pub", "public", "export", "exported", "open"];
+
+/// Test-disabling markers of the `mock` language.
+const MOCK_SKIP_MARKERS: &[&str] = &[
+    "#[ignore]",
+    ".skip(",
+    "pytest.mark.skip",
+    "xfail",
+    "#[ignore ",
+];
 
 /// Build a canonical symbol helper for tests and DST.
 #[expect(

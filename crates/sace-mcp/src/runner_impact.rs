@@ -1,28 +1,10 @@
 //! Runner-owned test discovery and impact reporting.
 
 use sace_engine::impact::{self, ImpactPolicy};
-use sace_engine::{ObjectStore, StoreError, TxHandle};
+use sace_engine::{LanguageAdapter, ObjectStore, StoreError, TxHandle};
 use sace_model::{ContainerId, SymbolId, SymbolVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Body markers used to probe a snapshot for test symbols when the BFS reached none.
-const TEST_PROBE_MARKERS: &[&str] = &[
-    "#[test]",
-    "::test]",
-    "::test(",
-    "def test",
-    "@Test",
-    "test(",
-    "it(",
-    "function test",
-    "#[Test]",
-    "@test",
-    "func Test",
-    "func Benchmark",
-    "func Fuzz",
-    "func Example",
-];
 
 /// One test symbol reverse-reachable from the seeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +54,17 @@ pub fn is_test(symbol: &SymbolVersion, path: &str) -> bool {
 /// `Example*` functions in `*_test.go` (runner `go`). Quint tests are `run` definitions in a
 /// `.qnt` module (runner `quint`, see [`quint_file_filters`]).
 pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Vec<String>)> {
+    classify_test_with(None, sv, path)
+}
+
+/// [`classify_test`] that also asks `adapter` whether a JVM symbol under `src/test/` is a test
+/// by its language's syntax ([`LanguageAdapter::is_test`], e.g. a `@Test` annotation): the
+/// runner layer owns runner selection and test names, never language syntax.
+pub fn classify_test_with(
+    adapter: Option<&dyn LanguageAdapter>,
+    sv: &SymbolVersion,
+    path: &str,
+) -> Option<(&'static str, Vec<String>)> {
     if !sv.alive {
         return None;
     }
@@ -103,7 +96,7 @@ pub fn classify_test(sv: &SymbolVersion, path: &str) -> Option<(&'static str, Ve
         && (path.starts_with("src/test/") || path.contains("/src/test/"))
         && (sv.kind == "test"
             || matches!(sv.kind.as_str(), "class" | "struct" | "object")
-            || sv.body.contains("@Test"))
+            || adapter.is_some_and(|adapter| adapter.is_test(sv)))
     {
         return Some(("gradle", vec![sv.display_name.clone()]));
     }
@@ -681,18 +674,22 @@ impl SuiteScope {
     }
 }
 
-struct SuitePolicy<'a>(&'a [SuiteScope]);
+/// Runner conventions over `scopes`, with the adapter's test syntax and probe markers.
+struct SuitePolicy<'a> {
+    scopes: &'a [SuiteScope],
+    adapter: &'a dyn LanguageAdapter,
+}
 
 impl ImpactPolicy for SuitePolicy<'_> {
     fn test_names(&self, sv: &SymbolVersion, path: &str) -> Option<Vec<String>> {
         if !sv.alive {
             return None;
         }
-        if let Some((_, names)) = classify_test(sv, path) {
+        if let Some((_, names)) = classify_test_with(Some(self.adapter), sv, path) {
             return Some(names);
         }
         if self
-            .0
+            .scopes
             .iter()
             .any(|scope| !scope.matches.is_empty() && scope.contains(path))
         {
@@ -709,7 +706,7 @@ impl ImpactPolicy for SuitePolicy<'_> {
                 return Some(names.into_iter().collect());
             }
             if self
-                .0
+                .scopes
                 .iter()
                 .any(|scope| scope.allow_opaque && scope.contains(path))
             {
@@ -732,13 +729,13 @@ impl ImpactPolicy for SuitePolicy<'_> {
     fn test_path(&self, path: &str) -> bool {
         is_test_path(path)
             || self
-                .0
+                .scopes
                 .iter()
                 .any(|scope| !scope.matches.is_empty() && scope.contains(path))
     }
 
-    fn probe_markers(&self) -> &[&str] {
-        TEST_PROBE_MARKERS
+    fn probe_markers(&self) -> Vec<String> {
+        self.adapter.test_probe_markers()
     }
 
     fn structural_types<'a>(&self, symbol: &'a SymbolVersion) -> Vec<&'a str> {
@@ -751,7 +748,7 @@ impl ImpactPolicy for SuitePolicy<'_> {
 
     fn external_scope<'a>(&self, sv: &SymbolVersion, path: &'a str) -> Option<&'a str> {
         (sv.alive
-            && sv.visibility == "pub"
+            && self.adapter.is_public(sv)
             && (sv.language == "rust" || crate::runner_port::has_ext(path, &["rs"])))
         .then(|| rust_src_package(path))
         .flatten()
@@ -821,32 +818,111 @@ fn report(plan: impact::ImpactTestPlan, allow_file_selection: bool) -> ImpactTes
 
 pub(crate) fn find_impacted_tests(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     snapshot: &str,
     symbols: &BTreeSet<SymbolId>,
     containers: &BTreeSet<ContainerId>,
 ) -> Result<ImpactTestPlan, StoreError> {
-    find_with_suites(store, snapshot, symbols, containers, &[])
+    find_with_suites(store, adapter, snapshot, symbols, containers, &[])
 }
 
 pub(crate) fn find_with_suites(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     snapshot: &str,
     symbols: &BTreeSet<SymbolId>,
     containers: &BTreeSet<ContainerId>,
     scopes: &[SuiteScope],
 ) -> Result<ImpactTestPlan, StoreError> {
-    impact::find_impacted_tests(store, snapshot, symbols, containers, &SuitePolicy(scopes))
+    let policy = SuitePolicy { scopes, adapter };
+    impact::find_impacted_tests(store, snapshot, symbols, containers, &policy)
         .map(|plan| report(plan, false))
 }
 
 pub(crate) fn find_impacted_tests_in_tx(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     tx: &TxHandle,
     symbols: &BTreeSet<SymbolId>,
     scopes: &[SuiteScope],
 ) -> Result<ImpactTestPlan, StoreError> {
-    impact::find_impacted_tests_in_tx(store, tx, symbols, &SuitePolicy(scopes))
+    let policy = SuitePolicy { scopes, adapter };
+    impact::find_impacted_tests_in_tx(store, tx, symbols, &policy)
         .map(|plan| report(plan, !scopes.is_empty()))
+}
+
+/// Test stand-in for a polyglot router of sidecar languages: each symbol answers with its
+/// language's [`sace_adapter_stdio::conventions`], and the probe is their union.
+#[cfg(test)]
+pub(crate) struct SidecarConventions;
+
+#[cfg(test)]
+impl LanguageAdapter for SidecarConventions {
+    fn language(&self) -> &'static str {
+        "polyglot"
+    }
+    fn soundness_mode(&self) -> sace_engine::SoundnessMode {
+        sace_engine::SoundnessMode::DynamicPartial
+    }
+    fn compute_derived_writes(
+        &self,
+        _: &sace_model::Snapshot,
+        _: &BTreeMap<SymbolId, SymbolVersion>,
+    ) -> BTreeMap<SymbolId, SymbolVersion> {
+        BTreeMap::new()
+    }
+    fn classify_compat(
+        &self,
+        _: &sace_model::Contract,
+        _: &sace_model::Contract,
+    ) -> sace_engine::CompatClass {
+        sace_engine::CompatClass::Unknown
+    }
+    fn impacted(&self, _: &sace_model::Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+        BTreeSet::new()
+    }
+    fn validate_scoped(
+        &self,
+        _: &sace_model::Snapshot,
+        _: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<sace_model::Diagnostic>> {
+        Ok(())
+    }
+    fn project_container(
+        &self,
+        _: &sace_model::Snapshot,
+        _: &ContainerId,
+    ) -> Result<sace_model::ProjectedContainer, String> {
+        Err("not projected".into())
+    }
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_adapter_stdio::conventions::for_language(&symbol.language).is_public(symbol)
+    }
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        sace_adapter_stdio::conventions::for_language(&symbol.language).is_test(symbol)
+    }
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        sace_adapter_stdio::conventions::for_language(&symbol.language).skipped_test_markers(symbol)
+    }
+    fn test_probe_markers(&self) -> Vec<String> {
+        [
+            "rust",
+            "typescript",
+            "python",
+            "go",
+            "php",
+            "swift",
+            "java",
+            "quint",
+        ]
+        .iter()
+        .flat_map(|language| {
+            sace_adapter_stdio::conventions::for_language(language).test_probe_markers()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -900,8 +976,15 @@ mod tests {
             matches: vec!["frontend/qa/**/*.ts".into()],
             allow_opaque: true,
         };
-        let plan =
-            find_with_suites(&store, &snap, &ids(&["root"]), &BTreeSet::new(), &[scope]).unwrap();
+        let plan = find_with_suites(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["root"]),
+            &BTreeSet::new(),
+            &[scope],
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(
             plan.tests
@@ -960,8 +1043,15 @@ mod tests {
             matches: vec!["qa/**/*.ts".into()],
             allow_opaque: true,
         };
-        let plan =
-            find_with_suites(&store, &snap, &ids(&["helper"]), &BTreeSet::new(), &[scope]).unwrap();
+        let plan = find_with_suites(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["helper"]),
+            &BTreeSet::new(),
+            &[scope],
+        )
+        .unwrap();
         assert!(
             plan.fallback_reason
                 .as_deref()
@@ -1031,7 +1121,9 @@ mod tests {
             } else {
                 format!("fn {name}() {{}}")
             };
-            let result = CommitEngine::check_commit_policy_with_derived(
+            // `#[ignore]` is the Rust adapter's test-disabling marker; runner conventions
+            // (`is_test`) recognize the test attributes.
+            let result = CommitEngine::check_commit_policy_with_adapter(
                 &store,
                 tx,
                 &snap,
@@ -1039,6 +1131,7 @@ mod tests {
                 &policy,
                 &CallerPolicyScope::unrestricted_admin(),
                 is_test,
+                Some(&SidecarConventions),
             );
             assert_eq!(
                 matches!(result, Err(sace_engine::CommitError::PolicyDenied(_))),
@@ -1219,7 +1312,14 @@ mod tests {
     #[test]
     fn transitive_cycle_safe_bfs_selects_only_reachable_tests() {
         let (store, snap) = store_of(rust_fixture());
-        let plan = find_impacted_tests(&store, &snap, &ids(&["add_a"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["add_a"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         // add_a <- a1 <- a2 <- a3 <- a1 (cycle) and a3 <- mod tests; add_a <- test_a.
         assert_eq!(test_ids(&plan), ["mod_ta", "test_a"]);
@@ -1234,8 +1334,14 @@ mod tests {
         );
         assert!(!test_ids(&plan).contains(&"test_b"));
 
-        let only_b =
-            find_impacted_tests(&store, &snap, &ids(&["mul_b"]), &BTreeSet::new()).unwrap();
+        let only_b = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["mul_b"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(test_ids(&only_b), ["test_b"]);
         assert_eq!(only_b.suggested_filters["cargo"], ["--", "test_b"]);
     }
@@ -1243,7 +1349,14 @@ mod tests {
     #[test]
     fn seed_containers_seed_all_members() {
         let (store, snap) = store_of(rust_fixture());
-        let plan = find_impacted_tests(&store, &snap, &BTreeSet::new(), &ids(&["c_mb"])).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &BTreeSet::new(),
+            &ids(&["c_mb"]),
+        )
+        .unwrap();
         assert_eq!(test_ids(&plan), ["test_b"]);
     }
 
@@ -1402,7 +1515,14 @@ mod tests {
     #[test]
     fn sound_fallback_on_macro_manifest_build_script_and_no_tests() {
         let (store, snap) = store_of(rust_fixture());
-        let plan = find_impacted_tests(&store, &snap, &ids(&["mk"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["mk"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(plan.fallback_reason.unwrap().contains("macro"));
 
@@ -1433,11 +1553,24 @@ mod tests {
             ],
         );
         let (store, snap) = store_of(build);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["main"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["main"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(plan.fallback_reason.unwrap().contains("build.rs"));
-        let plan =
-            find_impacted_tests(&store, &snap, &BTreeSet::new(), &ids(&["c_build"])).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &BTreeSet::new(),
+            &ids(&["c_build"]),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(is_fallback_path("crates/x/Cargo.toml"));
         assert!(is_fallback_path("composer.json") && is_fallback_path("web/tsconfig.json"));
@@ -1468,7 +1601,14 @@ mod tests {
             ],
         );
         let (store, snap) = store_of(proc);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["d"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["d"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
 
         let no_tests = snapshot(
@@ -1476,7 +1616,14 @@ mod tests {
             vec![sym("f", "c", "rust", "function", "f", "pub fn f() {}", &[])],
         );
         let (store, snap) = store_of(no_tests);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["f"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["f"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(plan.fallback_reason.unwrap().contains("no test symbols"));
 
@@ -1494,10 +1641,30 @@ mod tests {
         fx.symbols.insert("lonely".into(), lonely);
         fx.compute_id();
         let (store, snap) = store_of(fx);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["lonely"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["lonely"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert!(plan.tests.is_empty() && plan.suggested_filters.is_empty());
         assert_eq!(plan.visited_symbols, 1);
+
+        // The probe markers are the adapter's: one that reports none cannot prove the snapshot
+        // holds tests, so the same plan fails safe to the full suite.
+        let plan = find_impacted_tests(
+            &store,
+            &sace_adapter_text::TextAdapter::new(),
+            &snap,
+            &ids(&["lonely"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(plan.fallback_to_full, "{plan:?}");
+        assert!(plan.fallback_reason.unwrap().contains("no test symbols"));
     }
 
     #[test]
@@ -1519,10 +1686,24 @@ mod tests {
         fx.symbols.insert("c1".into(), caller);
         fx.compute_id();
         let (store, snap) = store_of(fx);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["add_a"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["add_a"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(plan.fallback_reason.unwrap().contains("add_a"));
-        let plan = find_impacted_tests(&store, &snap, &ids(&["mul_b"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["mul_b"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
     }
 
@@ -1607,9 +1788,23 @@ mod tests {
             ],
         );
         let (store, snap) = store_of(fx);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["imp"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["imp"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(test_ids(&plan), ["t"], "{plan:?}");
-        let plan = find_impacted_tests(&store, &snap, &ids(&["pm"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["pm"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(test_ids(&plan), ["pt"], "{plan:?}");
         assert_eq!(plan.suggested_filters["pytest"], ["-k", "test_area"]);
     }
@@ -1641,11 +1836,25 @@ mod tests {
         );
         let (store, snap) = store_of(ws);
         // `crates/b` may call `a::f` through an edge the graph never resolved: full run.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["f"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["f"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full, "{plan:?}");
         assert!(plan.fallback_reason.unwrap().contains("crates/a/"));
         // A crate-private edit (visited: `h` and the integration test `t`) stays narrowed.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["h"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["h"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["t"]);
         assert_eq!(rust_src_package("src/lib.rs"), Some(""));
@@ -1677,7 +1886,14 @@ mod tests {
             syms,
         );
         let (store, snap) = store_of(fx);
-        let plan = find_impacted_tests(&store, &snap, &ids(&["s0"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["s0"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full);
         assert!(plan.fallback_reason.unwrap().contains("safety cap"));
         assert!(plan.visited_symbols > MAX_IMPACT_VISITED);
@@ -1856,7 +2072,14 @@ mod tests {
         );
         let (store, snap) = store_of(fx);
         // Direct test-method seed: the test method itself is selected (depth 0), not an empty plan.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["happy"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["happy"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["happy"]);
         assert_eq!(plan.tests[0].depth, 0);
@@ -1868,22 +2091,49 @@ mod tests {
             ]
         );
         // A production edit selects both standard-named callers.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["handle"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["handle"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["creates", "happy"]);
         assert_eq!(plan.tests[0].depth, 1);
         // A helper with a test caller selects that caller, never the helper itself.
-        let plan =
-            find_impacted_tests(&store, &snap, &ids(&["make_csv"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["make_csv"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["happy"]);
         // A helper nobody calls: 0 tests from a test-file seed fails safe.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["unused"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["unused"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full, "{plan:?}");
         assert!(plan.tests.is_empty());
         assert!(plan.fallback_reason.unwrap().contains("test file"));
         // The whole test container: its runnable tests only.
-        let plan = find_impacted_tests(&store, &snap, &BTreeSet::new(), &ids(&["c_t"])).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &BTreeSet::new(),
+            &ids(&["c_t"]),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["creates", "happy"]);
     }
@@ -1949,7 +2199,14 @@ mod tests {
         );
         let (store, snap) = store_of(fx);
         for seed in ["fixture", "render", "make_io", "base"] {
-            let plan = find_impacted_tests(&store, &snap, &ids(&[seed]), &BTreeSet::new()).unwrap();
+            let plan = find_impacted_tests(
+                &store,
+                &SidecarConventions,
+                &snap,
+                &ids(&[seed]),
+                &BTreeSet::new(),
+            )
+            .unwrap();
             assert!(plan.fallback_to_full, "{seed}: {plan:?}");
             assert!(plan.tests.is_empty(), "{seed}: {plan:?}");
             assert!(
@@ -1959,10 +2216,24 @@ mod tests {
                 "{seed}: {plan:?}"
             );
         }
-        let plan = find_impacted_tests(&store, &snap, &BTreeSet::new(), &ids(&["c_base"])).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &BTreeSet::new(),
+            &ids(&["c_base"]),
+        )
+        .unwrap();
         assert!(plan.fallback_to_full, "{plan:?}");
         // A seed whose test-file caller IS a test stays narrowed.
-        let plan = find_impacted_tests(&store, &snap, &ids(&["f"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap,
+            &ids(&["f"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         assert_eq!(test_ids(&plan), ["t"]);
         for (path, test) in [
@@ -2289,8 +2560,14 @@ mod quint_test_classification_tests {
         snap.compute_id();
         let snap_id = snap.snapshot_id.clone();
         let store = MemoryStore::init_with_root(snap, "main").0;
-        let plan =
-            find_impacted_tests(&store, &snap_id, &names(&["step"]), &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap_id,
+            &names(&["step"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         let selected: Vec<(&str, &str)> = plan
             .tests
@@ -2315,7 +2592,9 @@ mod quint_test_classification_tests {
 
 #[cfg(test)]
 mod swift_test_classification_tests {
-    use super::{classify_test, find_impacted_tests, is_fallback_path, is_test_path};
+    use super::{
+        SidecarConventions, classify_test, find_impacted_tests, is_fallback_path, is_test_path,
+    };
     use super::{runner_filter_args, swift_filter_regex};
     use sace_engine::MemoryStore;
     use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
@@ -2554,7 +2833,14 @@ mod swift_test_classification_tests {
         let snap_id = snap.snapshot_id.clone();
         let store = MemoryStore::init_with_root(snap, "main").0;
         let seeds: BTreeSet<String> = std::iter::once("parse".to_string()).collect();
-        let plan = find_impacted_tests(&store, &snap_id, &seeds, &BTreeSet::new()).unwrap();
+        let plan = find_impacted_tests(
+            &store,
+            &SidecarConventions,
+            &snap_id,
+            &seeds,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert!(!plan.fallback_to_full, "{plan:?}");
         let ids: Vec<&str> = plan.tests.iter().map(|t| t.symbol_id.as_str()).collect();
         assert_eq!(ids, ["t_parse", "t_empty"]);

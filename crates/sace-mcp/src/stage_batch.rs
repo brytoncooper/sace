@@ -137,7 +137,7 @@ impl McpServer {
         if let Ok(snap_id) = Self::head_snapshot_id(store, ref_name) {
             let tail = self
                 .session_cursor(&req.session_id)
-                .on_tool_call_store_for_ref(store, ref_name, &snap_id, &BTreeSet::new());
+                .on_tool_call_store_for_ref(store, adapter, ref_name, &snap_id, &BTreeSet::new());
             merge_warnings(&mut warnings, tail);
         }
         self.session_cursor(&req.session_id)

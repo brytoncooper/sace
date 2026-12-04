@@ -439,7 +439,7 @@ impl McpServer {
     ) -> Result<Value, String> {
         if !wants_runtime_edges(params) {
             return self
-                .prepare_run_tests(store, params)
+                .prepare_run_tests(store, adapter, params)
                 .and_then(|run| run.run(adapter))
                 .and_then(to_json);
         }

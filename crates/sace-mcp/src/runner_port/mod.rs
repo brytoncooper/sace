@@ -1,180 +1,128 @@
-//! Shared invocation parsing and runner-specific selection strategies.
+//! The test-runner port: one shared launcher parser, suite scoping and fallback policy over a
+//! registry of [`RunnerBackend`]s ([`RUNNERS`] / [`runner_for_name`]). Each runner family's
+//! recognition, configuration inputs and narrowing strategy live in its own submodule.
 use crate::repo_config::{NarrowTemplate, ResolvedSuite};
-use crate::runner_impact::{
-    ImpactTestPlan, ImpactedTest, SuiteScope, is_js_test_path, regex_escape, runner_filter_args,
-};
+use crate::runner_impact::{ImpactTestPlan, ImpactedTest, SuiteScope, regex_escape};
 use crate::test_runner::{ImpactRun, TestRunSpec, child_path_var, program_resolves};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Names,
-    Files,
-    Vitest,
-    Nx,
-    Xcode,
-    Gradle,
-    Module,
+mod files;
+mod gradle;
+mod names;
+mod nx;
+mod quint;
+mod vitest;
+mod xcode;
+
+/// One registered test runner: how its invocations are recognized, which files steer it, which
+/// impacted tests it owns, and how it narrows a command to them. Every runner-specific decision
+/// lives in an implementation; the shared launcher parser, suite scoping and fallback policy
+/// dispatch through [`runner_for_name`] / [`RUNNERS`] only.
+trait RunnerBackend: Sync {
+    /// Registry name (`[tests.x] runner = "<name>"`, [`test_runner_kind`]).
+    fn name(&self) -> &'static str;
+
+    /// Normalized program names launching the runner (no `.exe` / version suffix).
+    fn programs(&self) -> &'static [&'static str];
+
+    /// Subcommands selecting the test action (`cargo test`); empty: the program alone.
+    fn action(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Runner convention owning its impacted tests (`ImpactedTest::runner`; `""`: every test).
+    fn owner(&self) -> &'static str;
+
+    /// Whether `command` with its own `args` invokes this runner's test action.
+    fn recognizes(&self, command: &str, args: &[String]) -> bool {
+        self.programs().contains(&command)
+            && (self.action().is_empty() || leading_action(args, self.action()))
+    }
+
+    /// Whether repo file `path` (named `file`) configures this runner for every test.
+    fn global_input(&self, _path: &str, _file: &str) -> bool {
+        false
+    }
+
+    /// Whether directory entry `entry` (at `path`) can redefine this runner's test discovery.
+    fn changes_discovery(&self, _entry: &str, _path: &Path) -> bool {
+        false
+    }
+
+    /// Whether `test` belongs to this runner even outside a suite's file scope.
+    fn owns(&self, test: &ImpactedTest) -> bool {
+        let owner = self.owner();
+        owner.is_empty() || owner == test.runner || self.name() == test.runner
+    }
+
+    /// Whether the runner selects tests by name, so convention-owned impacted tests outside
+    /// the suite's scope are kept (file runners only see files under their cwd).
+    fn selects_by_name(&self) -> bool {
+        false
+    }
+
+    /// Whether a narrowed command may still be forwarded through a `package.json` script.
+    fn forwards_through_scripts(&self) -> bool {
+        true
+    }
+
+    /// Extension of the single input module a `test` action takes (Quint's `.qnt`).
+    fn local_module_ext(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// `spec` narrowed to the impacted tests of `plan` (`Ok(None)`: none of them is ours).
+    fn narrow(
+        &self,
+        spec: &TestRunSpec,
+        call: &ToolCall,
+        plan: &ImpactTestPlan,
+        root: Option<&Path>,
+        matched: bool,
+    ) -> Result<Option<Narrowed>, String>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Runner {
-    name: &'static str,
-    programs: &'static [&'static str],
-    action: &'static [&'static str],
-    owner: &'static str,
-    selection: Selection,
-    local_module_ext: Option<&'static str>,
+impl std::fmt::Debug for dyn RunnerBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
-const RUNNERS: &[Runner] = &[
-    runner(
-        "cargo",
-        &["cargo"],
-        &["test", "t"],
-        "cargo",
-        Selection::Names,
-    ),
-    runner(
-        "pytest",
-        &["pytest", "py.test"],
-        &[],
-        "pytest",
-        Selection::Names,
-    ),
-    runner("node", &["node"], &["--test"], "node", Selection::Names),
-    runner("phpunit", &["phpunit"], &[], "phpunit", Selection::Names),
-    runner("go", &["go"], &["test"], "go", Selection::Names),
-    runner("swift", &["swift"], &["test"], "swift", Selection::Names),
-    runner("swift", &["swift-test"], &[], "swift", Selection::Names),
-    runner("quint", &["quint"], &["test"], "quint", Selection::Module),
-    runner("vitest", &["vitest"], &[], "node", Selection::Vitest),
-    runner("nx", &["nx"], &[], "", Selection::Nx),
-    runner("xcode", &["xcodebuild"], &[], "swift", Selection::Xcode),
-    runner(
-        "gradle",
-        &["gradle", "gradlew"],
-        &[],
-        "gradle",
-        Selection::Gradle,
-    ),
-    runner("bun", &["bun"], &["test"], "node", Selection::Files),
-    runner("jest", &["jest"], &[], "node", Selection::Files),
-    runner("deno", &["deno"], &["test"], "node", Selection::Files),
-    runner(
-        "playwright",
-        &["playwright"],
-        &["test"],
-        "node",
-        Selection::Files,
-    ),
+/// Every registered runner, in launcher-parser match order.
+static RUNNERS: &[&dyn RunnerBackend] = &[
+    &names::Cargo,
+    &names::Pytest,
+    &names::Node,
+    &names::Phpunit,
+    &names::Go,
+    &names::Swift,
+    &quint::Quint,
+    &vitest::Vitest,
+    &nx::Nx,
+    &xcode::Xcode,
+    &gradle::Gradle,
+    &files::Bun,
+    &files::Jest,
+    &files::Deno,
+    &files::Playwright,
 ];
 
-const fn runner(
-    name: &'static str,
-    programs: &'static [&'static str],
-    action: &'static [&'static str],
-    owner: &'static str,
-    selection: Selection,
-) -> Runner {
-    Runner {
-        name,
-        programs,
-        action,
-        owner,
-        selection,
-        local_module_ext: if matches!(selection, Selection::Module) {
-            Some("qnt")
-        } else {
-            None
-        },
-    }
+/// The registered runner called `name` (or launched by program `name`).
+fn runner_for_name(name: &str) -> Option<&'static dyn RunnerBackend> {
+    RUNNERS
+        .iter()
+        .copied()
+        .find(|runner| runner.name() == name || runner.programs().contains(&name))
 }
 
-impl Runner {
-    fn recognizes(self, command: &str, args: &[String]) -> bool {
-        if !self.programs.contains(&command) {
-            return false;
-        }
-        if self.action.is_empty() {
-            return true;
-        }
-        if self.name == "node" {
-            return args
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| self.action.contains(&arg.as_str()));
-        }
-        args.iter()
-            .find(|arg| !arg.starts_with(['-', '+']))
-            .is_some_and(|arg| self.action.contains(&arg.as_str()))
-    }
-
-    fn global_input(self, path: &str, file: &str) -> bool {
-        match self.name {
-            "cargo" => {
-                matches!(
-                    file,
-                    "Cargo.toml" | "build.rs" | "rust-toolchain" | "rust-toolchain.toml"
-                ) || path == ".cargo/config"
-                    || path == ".cargo/config.toml"
-                    || path.ends_with("/.cargo/config")
-                    || path.ends_with("/.cargo/config.toml")
-            }
-            "pytest" => {
-                matches!(
-                    file,
-                    "conftest.py"
-                        | "pyproject.toml"
-                        | "setup.py"
-                        | "setup.cfg"
-                        | "pytest.ini"
-                        | "tox.ini"
-                        | "settings.py"
-                ) || (file.starts_with("requirements") && has_ext(file, &["txt"]))
-            }
-            "phpunit" => matches!(file, "composer.json" | "phpunit.xml" | "phpunit.xml.dist"),
-            "go" => matches!(file, "go.mod" | "go.sum" | "go.work" | "go.work.sum"),
-            "swift" => matches!(file, "Package.swift" | "Package.resolved"),
-            "xcode" => file == "project.pbxproj",
-            "gradle" => matches!(
-                file,
-                "build.gradle"
-                    | "build.gradle.kts"
-                    | "settings.gradle"
-                    | "settings.gradle.kts"
-                    | "gradle.properties"
-                    | "gradle-wrapper.properties"
-                    | "libs.versions.toml"
-            ),
-            "nx" => matches!(file, "nx.json" | "project.json"),
-            "vitest" => [
-                "vitest.config.",
-                "vitest.workspace.",
-                "vitest.setup.",
-                "vite.config.",
-            ]
-            .iter()
-            .any(|prefix| file.starts_with(prefix)),
-            "jest" => file.starts_with("jest.config.") || file.starts_with("jest.setup."),
-            "playwright" => {
-                file.starts_with("playwright.config.") || file.starts_with("playwright.setup.")
-            }
-            "deno" => matches!(file, "deno.json" | "deno.jsonc"),
-            "bun" => file == "bunfig.toml",
-            _ => false,
-        }
-    }
-
-    fn owns(self, test: &ImpactedTest) -> bool {
-        self.owner.is_empty()
-            || self.owner == test.runner
-            || self.name == test.runner
-            || (self.selection == Selection::Xcode && has_ext(&test.path, &["m", "mm"]))
-    }
+/// Whether the first non-option argument is one of `action`.
+fn leading_action(args: &[String], action: &[&str]) -> bool {
+    args.iter()
+        .find(|arg| !arg.starts_with(['-', '+']))
+        .is_some_and(|arg| action.contains(&arg.as_str()))
 }
 
 /// Shared inputs plus every runner's global inputs. A dependency setup file can affect other
@@ -218,19 +166,13 @@ pub(super) fn default_owner(path: &str, language: &str) -> &'static str {
         .map_or("node", |(name, _, _)| *name)
 }
 
-fn registered(name: &str) -> Option<&'static Runner> {
-    RUNNERS
-        .iter()
-        .find(|runner| runner.name == name || runner.programs.contains(&name))
-}
-
 pub(super) fn known_runner(name: &str) -> bool {
-    registered(name).is_some()
+    runner_for_name(name).is_some()
 }
 
-fn suite_runner(suite: &ResolvedSuite, root: Option<&Path>) -> Option<&'static Runner> {
+fn suite_runner(suite: &ResolvedSuite, root: Option<&Path>) -> Option<&'static dyn RunnerBackend> {
     if let Some(name) = &suite.runner {
-        return registered(name);
+        return runner_for_name(name);
     }
     let (program, args) = suite.command.split_first()?;
     parse(
@@ -266,7 +208,7 @@ pub fn test_runner_kind(spec: &TestRunSpec) -> Option<&'static str> {
     tool_call(spec, None)
         .ok()
         .flatten()
-        .map(|call| call.runner.name)
+        .map(|call| call.runner.name())
 }
 
 fn tool_call(spec: &TestRunSpec, root: Option<&Path>) -> Result<Option<ToolCall>, String> {
@@ -298,7 +240,7 @@ fn parse<'a>(
     }
     let tool = normalized_tool(command);
     let own = &args[at..];
-    if let Some(runner) = RUNNERS.iter().find(|r| r.recognizes(tool, own)) {
+    if let Some(runner) = RUNNERS.iter().copied().find(|r| r.recognizes(tool, own)) {
         return Ok(Some(ToolCall {
             runner,
             args_at: at,
@@ -532,15 +474,15 @@ fn narrow(
         Err(reason) => return Err(reason),
     };
     let runner = match declared {
-        Some(name) => registered(name),
+        Some(name) => runner_for_name(name),
         None => parsed.as_ref().map(|c| c.runner),
     };
     if let (Some(declared), Some(call)) = (declared, &parsed)
-        && runner.is_some_and(|runner| runner.name != call.runner.name)
+        && runner.is_some_and(|runner| runner.name() != call.runner.name())
     {
         return Err(format!(
             "declared runner `{declared}` does not match parsed runner `{}`",
-            call.runner.name
+            call.runner.name()
         ));
     }
     let cwd = parsed
@@ -562,14 +504,14 @@ fn narrow(
     }
     if scope.matches.is_empty()
         && let (Some(root), Some(runner)) = (root, runner)
-        && custom_discovery(root, &scope.cwd, runner.name)
+        && custom_discovery(root, &scope.cwd, runner)
     {
         return Err(
             "runner configuration can change test discovery; declare complete suite match globs"
                 .into(),
         );
     }
-    let key = runner.map_or_else(|| declared.unwrap_or("configured"), |r| r.name);
+    let key = runner.map_or_else(|| declared.unwrap_or("configured"), |r| r.name());
     let selected = ImpactTestPlan {
         tests: plan
             .tests
@@ -580,16 +522,14 @@ fn narrow(
                     && (!scope.matches.is_empty() || owned || runner.is_none()))
                     || (template.is_none()
                         && owned
-                        && runner.is_some_and(|r| {
-                            matches!(r.selection, Selection::Names | Selection::Module)
-                        }))
+                        && runner.is_some_and(RunnerBackend::selects_by_name))
             })
             .cloned()
             .collect(),
         visited_symbols: plan.visited_symbols,
         ..ImpactTestPlan::default()
     };
-    let call = parsed.filter(|call| runner.is_some_and(|r| call.runner.name == r.name));
+    let call = parsed.filter(|call| runner.is_some_and(|r| call.runner.name() == r.name()));
     if let Some(template) = template {
         return template_selection(spec, &scope, &selected.tests, template, call.as_ref())
             .map(|n| (key.to_string(), n));
@@ -603,6 +543,9 @@ fn narrow(
         script: false,
         script_args: Vec::new(),
     });
+    if call.script && !runner.forwards_through_scripts() {
+        return Err("this package script cannot forward a narrowed command safely".into());
+    }
     let narrowed = runner.narrow(spec, &call, &selected, root, !scope.matches.is_empty())?;
     narrowed.map(|n| (key.to_string(), n)).ok_or_else(|| {
         format!(
@@ -611,206 +554,6 @@ fn narrow(
             plan.visited_symbols
         )
     })
-}
-
-impl Runner {
-    fn narrow(
-        self,
-        spec: &TestRunSpec,
-        call: &ToolCall,
-        plan: &ImpactTestPlan,
-        root: Option<&Path>,
-        matched: bool,
-    ) -> Result<Option<Narrowed>, String> {
-        match self.selection {
-            Selection::Names => name_selection(spec, call, &plan.tests),
-            Selection::Files => file_selection(spec, call, &plan.tests, matched),
-            Selection::Vitest => {
-                if !matched
-                    && let Some(test) = plan.tests.iter().find(|t| {
-                        let file = t.path.rsplit('/').next().unwrap_or(&t.path);
-                        !(file.contains(".test.") || file.contains(".spec."))
-                    })
-                {
-                    return Err(format!(
-                        "impacted test `{}` is not a Vitest test file",
-                        test.path
-                    ));
-                }
-                vitest_selection(spec, call, plan)
-            }
-            Selection::Nx if !call.script => nx_selection(spec, call, plan, root),
-            Selection::Xcode if !call.script => xcode_selection(spec, plan),
-            Selection::Gradle if !call.script => gradle_selection(spec, plan, root),
-            Selection::Module if !call.script => module_selection(spec, call, plan),
-            _ => Err("this package script cannot forward a narrowed command safely".into()),
-        }
-    }
-}
-
-fn name_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    tests: &[ImpactedTest],
-) -> Result<Option<Narrowed>, String> {
-    let names: BTreeSet<String> = tests
-        .iter()
-        .flat_map(|t| t.filters.iter().cloned())
-        .collect();
-    if names.is_empty() {
-        return Ok(None);
-    }
-    if tests.iter().any(|t| t.filters.is_empty()) {
-        return Err("cannot derive filters for every impacted test in this suite".into());
-    }
-    let runner = call.runner.name;
-    if call.script {
-        return Err("cannot forward test-name filters safely through the package script".into());
-    }
-    if !matches!(runner, "cargo" | "go") && spec.args[call.args_at..].iter().any(|arg| arg == "--")
-    {
-        return Err("the invocation uses an end-of-options separator".into());
-    }
-    let mut filters = runner_filter_args(runner, &names);
-    let mut args = spec.args.clone();
-    let own = &args[call.args_at..];
-    let flags: &[&str] = match runner {
-        "pytest" => &["-k"],
-        "node" => &["--test-name-pattern", "--testNamePatterns"],
-        "phpunit" => &["--filter"],
-        "swift" => &["--filter", "-s", "--specifier"],
-        "go" => &["-run", "--run", "-test.run"],
-        _ => &[],
-    };
-    let end = if runner == "go" {
-        own.iter()
-            .position(|a| a == "-args" || a == "--args")
-            .map_or(args.len(), |i| i + call.args_at)
-    } else {
-        args.len()
-    };
-    let existing = |arg: &str| {
-        flags.iter().any(|flag| {
-            arg == *flag
-                || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('='))
-                || (*flag == "-k" && arg.starts_with("-k"))
-        })
-    };
-    if call.script_args.iter().any(|a| existing(a)) {
-        return Err("the package script already selects tests with its own filter".into());
-    }
-    let given: Vec<_> = (call.args_at..end)
-        .filter(|i| existing(&args[*i]))
-        .collect();
-    if let [i] = given.as_slice()
-        && runner == "pytest"
-    {
-        let arg = &args[*i];
-        let (prior, used) = flag_value(&args, *i, flags)
-            .or_else(|| {
-                arg.strip_prefix("-k")
-                    .filter(|v| !v.is_empty())
-                    .map(|v| (v, 1))
-            })
-            .ok_or("missing pytest -k value")?;
-        let merged = format!("({prior}) and ({})", filters[1]);
-        args.splice(*i..*i + used, ["-k".into(), merged]);
-    } else if let [i] = given.as_slice()
-        && runner == "phpunit"
-    {
-        let (prior, used) = flag_value(&args, *i, flags).ok_or("missing phpunit --filter value")?;
-        if prior.is_empty()
-            || !prior
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_:".contains(c))
-        {
-            return Err("PHPUnit already has a filter whose regex semantics are ambiguous".into());
-        }
-        // PHPUnit treats a plain filter as a case-insensitive substring.
-        let merged = format!("/^(?=.*{}).*(?:{})/i", regex_escape(prior), filters[1]);
-        args.splice(*i..*i + used, ["--filter".into(), merged]);
-    } else if !given.is_empty() {
-        return Err(format!(
-            "`{runner}` already selects tests with its own `{}`",
-            flags[0]
-        ));
-    } else {
-        if runner == "cargo" {
-            if let Some(split) = own.iter().position(|a| a == "--") {
-                if cargo_harness_has_selection(&own[split + 1..]) {
-                    return Err("cargo already selects tests with positional filters".into());
-                }
-                filters.remove(0);
-            }
-            // Plain cargo accepts one positional filter before libtest's separator.
-            let anchor = own
-                .iter()
-                .position(|a| a == "test" || a == "t")
-                .map_or(0, |i| i + 1);
-            if cargo_positional(&own[anchor..]) {
-                return Err("cargo already selects tests with a positional filter".into());
-            }
-        }
-        if call.npm_script && !own.iter().any(|a| a == "--") {
-            filters.insert(0, "--".into());
-        }
-        args.splice(end..end, filters);
-    }
-    Ok(Some(Narrowed {
-        args,
-        names: names.into_iter().collect(),
-        how: "test filter(s)".into(),
-    }))
-}
-
-fn cargo_harness_has_selection(args: &[String]) -> bool {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--test-threads" | "--format" | "--color" | "--logfile" => {
-                if args.next().is_none() {
-                    return true;
-                }
-            }
-            "--" => return true,
-            value if !value.starts_with('-') => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn cargo_positional(args: &[String]) -> bool {
-    let mut value = false;
-    for arg in args.iter().take_while(|a| *a != "--") {
-        if value {
-            value = false;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            return true;
-        }
-        value = matches!(
-            arg.as_str(),
-            "-p" | "--package"
-                | "--exclude"
-                | "--features"
-                | "-F"
-                | "--test"
-                | "--bin"
-                | "--example"
-                | "--bench"
-                | "--manifest-path"
-                | "--target"
-                | "--target-dir"
-                | "-j"
-                | "--jobs"
-                | "--profile"
-                | "--color"
-                | "--config"
-        );
-    }
-    false
 }
 
 fn test_files(cwd: &str, tests: &[ImpactedTest]) -> Result<Vec<String>, String> {
@@ -828,153 +571,19 @@ fn test_files(cwd: &str, tests: &[ImpactedTest]) -> Result<Vec<String>, String> 
         .map(|files| files.into_iter().collect())
 }
 
-fn file_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    tests: &[ImpactedTest],
-    matched: bool,
-) -> Result<Option<Narrowed>, String> {
-    // File selectors are additive for these runners. An existing positional filter cannot be
-    // merged without evaluating the runner's own discovery and pattern rules.
-    let own = &spec.args[call.args_at..];
-    let given: Vec<_> = call.script_args.iter().chain(own).cloned().collect();
-    let name_flags = match call.runner.name {
-        "bun" => &["-t", "--test-name-pattern"][..],
-        "jest" => &["-t", "--testNamePattern"][..],
-        "playwright" => &["-g", "--grep", "--grep-invert"][..],
-        "deno" => &["--filter"][..],
-        _ => &[][..],
-    };
-    let (mut index, mut own_names) = (0, false);
-    while let Some(arg) = given.get(index) {
-        if let Some((_, used)) = flag_value(&given, index, name_flags) {
-            own_names = true;
-            index += used;
-            continue;
-        }
-        let bun_execution_flag = call.runner.name == "bun"
-            && matches!(
-                arg.as_str(),
-                "--isolate" | "--coverage" | "--bail" | "--concurrent"
-            );
-        if !bun_execution_flag
-            && !matches!(
-                arg.as_str(),
-                "test" | "--" | "--ci" | "--runInBand" | "--no-watch" | "--silent"
-            )
-        {
-            return Err("the command already has options or file selectors with unknown selection semantics".into());
-        }
-        index += 1;
-    }
-    if !matched && tests.iter().any(|t| !is_js_test_path(&t.path)) {
-        return Err(
-            "an impacted test uses custom discovery; declare the suite's match globs".into(),
-        );
-    }
-    let names = test_files(&call.cwd, tests)?;
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let mut args = spec.args.clone();
-    if call.npm_script && !args[call.args_at..].iter().any(|a| a == "--") {
-        args.push("--".into());
-    }
-    match call.runner.name {
-        "jest" => args.push("--runTestsByPath".into()),
-        "bun" | "deno" | "playwright" => {}
-        _ => return Err("unknown file selection strategy".into()),
-    }
-    if call.runner.name == "playwright" {
-        args.extend(
-            names
-                .iter()
-                .map(|path| regex_escape(path.trim_start_matches("./"))),
-        );
-    } else {
-        args.extend(names.iter().cloned());
-    }
-    if call.runner.name == "bun" && !call.script && !own_names {
-        let patterns: BTreeSet<_> = tests
-            .iter()
-            .flat_map(|t| t.filters.iter())
-            .map(|name| regex_escape(name))
-            .collect();
-        if !patterns.is_empty() && tests.iter().all(|t| !t.filters.is_empty()) {
-            args.extend([
-                "-t".into(),
-                patterns.into_iter().collect::<Vec<_>>().join("|"),
-            ]);
-        }
-    }
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test file(s)".into(),
-    }))
-}
-
 /// Configuration can redefine test discovery. Without explicit match globs, an opaque
 /// project config is a reason to keep the original command.
-fn custom_discovery(root: &Path, cwd: &str, runner: &str) -> bool {
+fn custom_discovery(root: &Path, cwd: &str, runner: &dyn RunnerBackend) -> bool {
     Path::new(cwd).ancestors().any(|dir| {
         fs::read_dir(root.join(dir))
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
             .any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                match runner {
-                    "pytest"
-                        if matches!(
-                            name.as_ref(),
-                            "pytest.ini" | "setup.cfg" | "tox.ini" | "pyproject.toml"
-                        ) =>
-                    {
-                        fs::read_to_string(entry.path()).map_or(true, |text| {
-                            ["python_files", "python_functions", "python_classes"]
-                                .iter()
-                                .any(|key| text.contains(key))
-                        })
-                    }
-                    "vitest" => {
-                        name.starts_with("vitest.workspace.")
-                            || ((name.starts_with("vitest.config.")
-                                || name.starts_with("vite.config."))
-                                && file_changes_discovery(
-                                    &entry.path(),
-                                    &["include", "projects", "workspace", "root", "dir"],
-                                ))
-                    }
-                    "jest" if name == "package.json" => fs::read_to_string(entry.path())
-                        .ok()
-                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                        .and_then(|json| json.get("jest").cloned())
-                        .is_some_and(|jest| {
-                            JEST_DISCOVERY.iter().any(|key| jest.get(key).is_some())
-                        }),
-                    "jest" => {
-                        name.starts_with("jest.config.")
-                            && file_changes_discovery(&entry.path(), JEST_DISCOVERY)
-                    }
-                    "deno" => matches!(name.as_ref(), "deno.json" | "deno.jsonc"),
-                    "playwright" => name.starts_with("playwright.config."),
-                    "bun" => name == "bunfig.toml",
-                    _ => false,
-                }
+                runner.changes_discovery(&entry.file_name().to_string_lossy(), &entry.path())
             })
     })
 }
-
-const JEST_DISCOVERY: &[&str] = &[
-    "testMatch",
-    "testRegex",
-    "projects",
-    "rootDir",
-    "roots",
-    "preset",
-];
 
 fn file_changes_discovery(path: &Path, keys: &[&str]) -> bool {
     fs::read_to_string(path).map_or(true, |text| {
@@ -1045,7 +654,7 @@ pub(super) fn quint_test_call(spec: &TestRunSpec) -> Option<ModuleCall> {
 }
 
 fn module_call(spec: &TestRunSpec, call: &ToolCall) -> Option<ModuleCall> {
-    let ext = call.runner.local_module_ext?;
+    let ext = call.runner.local_module_ext()?;
     if call.script {
         return None;
     }
@@ -1072,52 +681,6 @@ pub(super) struct ModuleCall {
     pub(super) test_at: usize,
     /// The input module: the first `*.qnt` argument after `test` (as written, e.g. `./m.qnt`).
     pub(super) file: Option<String>,
-}
-
-/// Narrow a `quint test <module>.qnt` command to the impacted `run` definitions of THAT module by
-/// appending an anchored `--match ^(a|b)$`. `quint test` takes ONE input module, so impacted runs
-/// of other modules never narrow it; with none in this module, a caller's own `--match` (a second
-/// one would silently replace it) or no `.qnt` input, the FULL command runs (a sound superset) and
-/// the note says why.
-fn module_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    plan: &ImpactTestPlan,
-) -> Result<Option<Narrowed>, String> {
-    let parsed = module_call(spec, call).ok_or("cannot locate the test action")?;
-    let key = call.runner.name;
-    if spec
-        .args
-        .iter()
-        .skip(parsed.test_at + 1)
-        .any(|a| a == "--match" || a.starts_with("--match="))
-    {
-        return Err(format!("`{key} test` already selects runs with `--match`"));
-    }
-    let file = parsed
-        .file
-        .ok_or("the command names no `.qnt` input module")?;
-    let module = join_rel(&call.cwd, &file)?;
-    let tests: Vec<_> = plan.tests.iter().filter(|t| t.path == module).collect();
-    if tests.iter().any(|test| test.filters.is_empty()) {
-        return Err(format!(
-            "cannot derive filters for every test in `{module}`"
-        ));
-    }
-    let names: BTreeSet<_> = tests
-        .into_iter()
-        .flat_map(|t| t.filters.iter().cloned())
-        .collect();
-    if names.is_empty() {
-        return Err(format!("no impacted `{key}` runs in `{module}`"));
-    }
-    let mut args = spec.args.clone();
-    args.extend(runner_filter_args(key, &names));
-    Ok(Some(Narrowed {
-        args,
-        names: names.into_iter().collect(),
-        how: format!("run(s) of `{module}`"),
-    }))
 }
 
 /// `<dir>/node_modules/.bin/quint` (relative to `root`) of the nearest ancestor `dir` of
@@ -1159,7 +722,7 @@ pub(super) fn with_local_runner(mut spec: TestRunSpec, repo_root: Option<&Path>)
     let Some(call) = module_call(&spec, &invocation) else {
         return spec;
     };
-    let tool = invocation.runner.name;
+    let tool = invocation.runner.name();
     let launched = matches!(
         exe_name(&spec.command),
         "npx" | "bunx" | "pnpx" | "npm" | "pnpm" | "yarn" | "bun"
@@ -1212,9 +775,9 @@ pub(super) fn has_ext(path: &str, exts: &[&str]) -> bool {
 }
 
 /// A recognized test tool inside a (possibly package-manager-wrapped) command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct ToolCall {
-    runner: &'static Runner,
+    runner: &'static dyn RunnerBackend,
     /// Index in `spec.args` of the first argument the tool itself receives.
     args_at: usize,
     /// Directory the tool runs in, relative to `repo_root` (`""`: the root).
@@ -1292,284 +855,6 @@ fn safe_arg(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | '+' | '-'))
 }
 
-/// Default Vitest test-file names (`*.test.*` / `*.spec.*` with a JS / TS extension).
-/// Vitest options taking a separate value (so it is never mistaken for a file filter).
-const VITEST_VALUE_FLAGS: &[&str] = &[
-    "-c",
-    "--config",
-    "-t",
-    "--testNamePattern",
-    "--project",
-    "--reporter",
-    "--outputFile",
-    "--environment",
-    "--pool",
-    "--shard",
-    "--mode",
-    "--maxWorkers",
-    "--minWorkers",
-    "--testTimeout",
-    "--hookTimeout",
-    "--retry",
-    "--bail",
-];
-
-/// Why Vitest arguments `args` cannot be narrowed by appending file filters (`None`: they can).
-fn vitest_refusal(args: &[&str]) -> Option<String> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i).copied() {
-        if matches!(arg, "-r" | "--root" | "--dir")
-            || arg.starts_with("--root=")
-            || arg.starts_with("--dir=")
-        {
-            return Some(format!("`{arg}` moves the Vitest root"));
-        }
-        if arg == "--passWithNoTests" || arg.starts_with("--passWithNoTests=") {
-            return Some(
-                "`--passWithNoTests` would turn a filter matching nothing into a pass".into(),
-            );
-        }
-        if VITEST_VALUE_FLAGS.contains(&arg) {
-            i += 2;
-            continue;
-        }
-        if matches!(
-            arg,
-            "related" | "watch" | "dev" | "bench" | "list" | "typecheck" | "init"
-        ) {
-            return Some(format!("`vitest {arg}` is not narrowed"));
-        }
-        if !arg.starts_with('-') && arg != "run" && arg != "--" {
-            return Some(format!(
-                "the command already selects `{arg}`; ran it as given"
-            ));
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Vitest: the impacted test files under the tool's working dir, appended
-/// relative to it (Vitest keeps every test file whose path contains a filter: a superset).
-fn vitest_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    plan: &ImpactTestPlan,
-) -> Result<Option<Narrowed>, String> {
-    let own = &spec.args[call.args_at.min(spec.args.len())..];
-    // The script body's own vitest arguments, then the caller's.
-    let given: Vec<&str> = call
-        .script_args
-        .iter()
-        .chain(own)
-        .map(String::as_str)
-        .collect();
-    if let Some(why) = vitest_refusal(&given) {
-        return Err(why);
-    }
-    let mut files: BTreeSet<String> = BTreeSet::new();
-    for t in &plan.tests {
-        let Some(rel) = relative_to(&call.cwd, &t.path) else {
-            continue;
-        };
-        if !safe_arg(rel) {
-            return Err(format!("unsafe characters in test path `{}`", t.path));
-        }
-        files.insert(rel.to_string());
-    }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let mut args = spec.args.clone();
-    if call.npm_script && !own.iter().any(|a| a == "--") {
-        args.push("--".to_string());
-    }
-    let names: Vec<String> = files.into_iter().collect();
-    args.extend(names.iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test file(s)".into(),
-    }))
-}
-
-/// Nx project `(name, root dir)` owning `path`: the nearest `project.json` (its `name`), else
-/// the nearest non-root `package.json` with a `name`.
-fn nx_project_of(root: &Path, path: &str) -> Result<(String, String), String> {
-    let mut dir = Path::new(path).parent();
-    while let Some(d) = dir {
-        let rel = d.to_string_lossy().replace('\\', "/");
-        for (manifest, root_ok) in [("project.json", true), ("package.json", false)] {
-            if rel.is_empty() && !root_ok {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(root.join(d).join(manifest)) else {
-                continue;
-            };
-            let json: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("{rel}/{manifest} is not JSON: {e}"))?;
-            if let Some(name) = json.get("name").and_then(Value::as_str) {
-                return Ok((name.to_string(), rel));
-            }
-            if manifest == "project.json" {
-                return Err(format!("`{rel}/project.json` has no `name`"));
-            }
-        }
-        dir = d.parent();
-    }
-    Err(format!("no Nx project owns `{path}`"))
-}
-
-/// Nx options of `nx affected` that only drive its git diff (dropped by the rewrite).
-const NX_AFFECTED_ONLY: &[&str] = &["--base", "--head", "--files"];
-
-/// Nx: impacted projects (`affected` -> `run-many --projects`, `run-many` gets `--projects`) or,
-/// for one project (`run <p>:<target>` / `<target> <p>`), its impacted test files after `--`.
-fn nx_selection(
-    spec: &TestRunSpec,
-    call: &ToolCall,
-    plan: &ImpactTestPlan,
-    repo_root: Option<&Path>,
-) -> Result<Option<Narrowed>, String> {
-    let root = repo_root.ok_or("no repo_root to read the Nx workspace from")?;
-    if !root.join(&call.cwd).join("nx.json").is_file() {
-        return Err("no `nx.json` in the Nx working directory".into());
-    }
-    if !call.cwd.is_empty() {
-        return Err("Nx must run from the repository root".into());
-    }
-    // Project -> its root and impacted test files (relative to the project root).
-    let mut projects: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
-    for t in &plan.tests {
-        let (name, dir) = nx_project_of(root, &t.path)?;
-        if !safe_arg(&name) {
-            return Err(format!("unsafe characters in Nx project name `{name}`"));
-        }
-        let rel = if dir.is_empty() {
-            t.path.clone()
-        } else {
-            t.path
-                .strip_prefix(&format!("{dir}/"))
-                .unwrap_or(&t.path)
-                .to_string()
-        };
-        let entry = projects
-            .entry(name)
-            .or_insert_with(|| (dir, BTreeSet::new()));
-        entry.1.insert(rel);
-    }
-    if projects.is_empty() {
-        return Ok(None);
-    }
-    let prefix = &spec.args[..call.args_at.min(spec.args.len())];
-    let own = &spec.args[call.args_at.min(spec.args.len())..];
-    let Some(sub_at) = own.iter().position(|a| !a.starts_with('-')) else {
-        return Err("no Nx command".into());
-    };
-    let sub = own[sub_at].as_str();
-    let rebuild = |tail: Vec<String>| -> Vec<String> {
-        prefix
-            .iter()
-            .chain(own[..sub_at].iter())
-            .cloned()
-            .chain(tail)
-            .collect()
-    };
-    let rest = &own[sub_at + 1..];
-    if sub == "affected" || sub.starts_with("affected:") || sub == "run-many" {
-        let mut tail = vec!["run-many".to_string()];
-        if let Some(target) = sub.strip_prefix("affected:") {
-            tail.extend(["-t".to_string(), target.to_string()]);
-        }
-        let mut targets: Vec<&str> = sub.strip_prefix("affected:").into_iter().collect();
-        let mut wanted: Option<BTreeSet<String>> = None;
-        let mut i = 0;
-        while i < rest.len() {
-            if let Some((list, used)) = flag_value(rest, i, &["--targets", "--target", "-t"]) {
-                targets.extend(list.split(',').map(str::trim));
-                tail.extend(rest[i..i + used].iter().cloned());
-                i += used;
-            } else if let Some((list, used)) = flag_value(rest, i, &["--projects", "-p"]) {
-                wanted = Some(list.split(',').map(str::trim).map(String::from).collect());
-                i += used;
-            } else if let Some((_, used)) = flag_value(rest, i, NX_AFFECTED_ONLY) {
-                i += used;
-            } else if matches!(rest[i].as_str(), "--all" | "--uncommitted" | "--untracked") {
-                i += 1;
-            } else {
-                tail.push(rest[i].clone());
-                i += 1;
-            }
-        }
-        // Other targets (build, lint, e2e) must still run for every affected project.
-        if targets != ["test"] {
-            return Err(format!(
-                "target(s) `{}` are not exactly `test`",
-                targets.join(",")
-            ));
-        }
-        let names: Vec<String> = projects
-            .keys()
-            .filter(|p| wanted.as_ref().is_none_or(|w| w.contains(*p)))
-            .cloned()
-            .collect();
-        if names.is_empty() {
-            return Ok(None);
-        }
-        tail.push(format!("--projects={}", names.join(",")));
-        let how = if sub == "run-many" {
-            "project(s)"
-        } else {
-            "project(s) (`nx affected` rewritten to `nx run-many`: the sandbox has no `.git` to diff)"
-        };
-        return Ok(Some(Narrowed {
-            args: rebuild(tail),
-            names,
-            how: how.into(),
-        }));
-    }
-    let split = |s: &str| {
-        let mut parts = s.split(':').map(ToString::to_string);
-        (parts.next(), parts.next())
-    };
-    let (project, target) = if sub == "run" {
-        rest.first().map(String::as_str).map_or((None, None), split)
-    } else if sub.contains(':') {
-        split(sub)
-    } else {
-        (
-            rest.iter().find(|a| !a.starts_with('-')).cloned(),
-            Some(sub.to_string()),
-        )
-    };
-    if target.as_deref() != Some("test") {
-        return Err(format!(
-            "target `{}` is not `test`",
-            target.unwrap_or_default()
-        ));
-    }
-    let Some(project) = project else {
-        return Err(format!("unsupported Nx command `{sub}`"));
-    };
-    let Some((_, files)) = projects.get(&project) else {
-        return Ok(None);
-    };
-    if let Some(bad) = files.iter().find(|f| !safe_arg(f)) {
-        return Err(format!("unsafe characters in test path `{bad}`"));
-    }
-    let mut args = spec.args.clone();
-    if !own.iter().any(|a| a == "--") {
-        args.push("--".to_string());
-    }
-    let names: Vec<String> = files.iter().cloned().collect();
-    args.extend(names.iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test file(s)".into(),
-    }))
-}
-
 /// Whether `s` is a Swift / Java / Kotlin identifier (ASCII).
 fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
@@ -1593,185 +878,6 @@ fn test_class_of(t: &ImpactedTest) -> Option<(String, Option<String>)> {
         .or_else(|| name.rsplit_once('/'))?;
     let class = class.rsplit(['.', ':', '/']).next().unwrap_or(class);
     (is_ident(class) && is_ident(method)).then(|| (class.to_string(), Some(method.to_string())))
-}
-
-/// `xcodebuild test`: one `-only-testing:<Target>/<Class>[/<method>]` per impacted Swift /
-/// Objective-C test; `<Target>` is the nearest enclosing `*Tests` directory.
-fn xcode_selection(spec: &TestRunSpec, plan: &ImpactTestPlan) -> Result<Option<Narrowed>, String> {
-    if !spec
-        .args
-        .iter()
-        .any(|a| a == "test" || a == "test-without-building")
-    {
-        return Err("no `test` / `test-without-building` action".into());
-    }
-    if spec.args.iter().any(|a| a.starts_with("-only-testing")) {
-        return Err("the command already selects tests with -only-testing; ran it as given".into());
-    }
-    let mut ids: BTreeSet<String> = BTreeSet::new();
-    for t in &plan.tests {
-        if !has_ext(&t.path, &["swift", "m", "mm"]) {
-            continue;
-        }
-        let target = t
-            .path
-            .split('/')
-            .rev()
-            .skip(1)
-            .find(|d| d.ends_with("Tests") && is_ident(d))
-            .ok_or_else(|| format!("no `*Tests` target directory above `{}`", t.path))?;
-        let (class, method) = test_class_of(t).ok_or_else(|| {
-            format!(
-                "cannot derive the XCTest class of `{}` in `{}`",
-                t.name, t.path
-            )
-        })?;
-        ids.insert(match method {
-            Some(m) => format!("{target}/{class}/{m}"),
-            None => format!("{target}/{class}"),
-        });
-    }
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    let mut args = spec.args.clone();
-    args.extend(ids.iter().map(|id| format!("-only-testing:{id}")));
-    Ok(Some(Narrowed {
-        args,
-        names: ids.into_iter().collect(),
-        how: "test class(es) / method(s)".into(),
-    }))
-}
-
-/// Gradle project path (`:`, `:app`, `:libs:core`) and fully-qualified test class of the JVM
-/// test file `path` (`<module>/src/<sourceSet>/<java|kotlin|groovy|scala>/<pkg>/<File>`).
-fn gradle_test_of(t: &ImpactedTest, repo_root: Option<&Path>) -> Result<(String, String), String> {
-    let path = t.path.as_str();
-    let (module, in_src) = if let Some(rest) = path.strip_prefix("src/") {
-        ("", rest)
-    } else {
-        let at = path
-            .find("/src/")
-            .ok_or_else(|| format!("`{path}` is not under a Gradle `src/` dir"))?;
-        (&path[..at], &path[at + 5..])
-    };
-    let mut parts = in_src.splitn(3, '/');
-    let (_set, lang, file) = (parts.next(), parts.next(), parts.next());
-    let (Some(lang), Some(file)) = (lang, file) else {
-        return Err(format!(
-            "`{path}` is not under `src/<sourceSet>/<language>/`"
-        ));
-    };
-    if !matches!(lang, "java" | "kotlin" | "groovy" | "scala") {
-        return Err(format!("`{path}` is not under a JVM source root"));
-    }
-    let (pkg_path, file_name) = file.rsplit_once('/').unwrap_or(("", file));
-    let stem = file_name.split('.').next().unwrap_or(file_name);
-    let class = match test_class_of(t) {
-        Some((class, _)) => class,
-        // Java requires a public top-level class to match its file name.
-        None if has_ext(path, &["java"]) && is_ident(stem) => stem.to_string(),
-        None => {
-            return Err(format!(
-                "cannot derive the test class of `{}` in `{path}`",
-                t.name
-            ));
-        }
-    };
-    if !pkg_path
-        .split('/')
-        .all(|p| pkg_path.is_empty() || is_ident(p))
-    {
-        return Err(format!("`{path}` has a non-identifier package directory"));
-    }
-    let fqcn = if pkg_path.is_empty() {
-        class
-    } else {
-        format!("{}.{class}", pkg_path.replace('/', "."))
-    };
-    if let Some(root) = repo_root {
-        let dir = root.join(module);
-        if !dir.join("build.gradle").is_file() && !dir.join("build.gradle.kts").is_file() {
-            return Err(format!("no build.gradle(.kts) in `{module}` for `{path}`"));
-        }
-    }
-    if !module
-        .split('/')
-        .all(|s| module.is_empty() || (safe_arg(s) && !s.contains('.')))
-    {
-        return Err(format!("unsupported Gradle module dir `{module}`"));
-    }
-    let project = if module.is_empty() {
-        String::new()
-    } else {
-        format!(":{}", module.replace('/', ":"))
-    };
-    Ok((project, fqcn))
-}
-
-/// Gradle: exactly one `test` task (`test` -> one `<project>:test --tests <fqcn>...` group per
-/// project owning an impacted JVM test; `:p:test` keeps only that project's classes).
-fn gradle_selection(
-    spec: &TestRunSpec,
-    plan: &ImpactTestPlan,
-    repo_root: Option<&Path>,
-) -> Result<Option<Narrowed>, String> {
-    if spec
-        .args
-        .iter()
-        .any(|a| a == "--tests" || a.starts_with("--tests="))
-    {
-        return Err("the command already selects tests with --tests; ran it as given".into());
-    }
-    let tasks: Vec<usize> = spec
-        .args
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| *a == "test" || (a.ends_with(":test") && !a.starts_with('-')))
-        .map(|(i, _)| i)
-        .collect();
-    let [task_at] = tasks[..] else {
-        return Err(format!(
-            "expected exactly one `test` task, found {}",
-            tasks.len()
-        ));
-    };
-    let mut by_project: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for t in &plan.tests {
-        if !has_ext(&t.path, &["java", "kt", "groovy", "scala"]) {
-            continue;
-        }
-        let (project, fqcn) = gradle_test_of(t, repo_root)?;
-        by_project.entry(project).or_default().insert(fqcn);
-    }
-    let task = spec.args[task_at].as_str();
-    if let Some(project) = task.strip_suffix(":test").filter(|_| task != "test") {
-        by_project.retain(|p, _| p == project);
-    }
-    if by_project.is_empty() {
-        return Ok(None);
-    }
-    let mut group: Vec<String> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (project, classes) in &by_project {
-        group.push(if task == "test" {
-            format!("{project}:test")
-        } else {
-            task.to_string()
-        });
-        for fqcn in classes {
-            group.extend(["--tests".to_string(), fqcn.clone()]);
-            names.push(fqcn.clone());
-        }
-    }
-    let mut args: Vec<String> = spec.args[..task_at].to_vec();
-    args.extend(group);
-    args.extend(spec.args[task_at + 1..].iter().cloned());
-    Ok(Some(Narrowed {
-        args,
-        names,
-        how: "test class(es)".into(),
-    }))
 }
 
 #[cfg(test)]

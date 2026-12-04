@@ -4,8 +4,8 @@
 //! ONLY the symbols whose content or order changed, so untouched symbols keep symbol-level MVCC.
 
 use crate::{McpServer, str_param, test_runner};
-use sace_engine::{CommitError, LanguageAdapter, ObjectStore, TxHandle};
-use sace_model::{Container, ContainerId, SymbolId, SymbolVersion};
+use sace_engine::{CommitError, InMemoryParseError, LanguageAdapter, ObjectStore, TxHandle};
+use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -144,21 +144,43 @@ fn existing_container(
     Ok(McpServer::staged_container(store, tx, &cid)?.filter(|c| c.path_meta == path))
 }
 
-/// Import `content` as `path` through the adapter (in a scratch root, exactly like a Git sync):
-/// the canonical container and its live symbols in `(order_rank, symbol_id)` order.
+/// The partial snapshot `import_files` yields for a checkout holding exactly `files`, parsing
+/// `path` (`files[path]`): in memory through [`LanguageAdapter::parse_in_memory`], and only when
+/// the adapter reports [`InMemoryParseError::RequiresDisk`] (an external sidecar) by writing
+/// `files` to a scratch root and importing `path` there.
+pub(crate) fn parse_file(
+    adapter: &dyn LanguageAdapter,
+    files: &BTreeMap<String, String>,
+    path: &str,
+) -> Result<Snapshot, String> {
+    let content = files.get(path).map_or("", String::as_str);
+    match adapter.parse_in_memory(path, content) {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(InMemoryParseError::Failed(error)) => return Err(error),
+        Err(InMemoryParseError::RequiresDisk) => {}
+    }
+    let scratch = test_runner::ScratchDir::create()?;
+    for (rel, text) in files {
+        sace_engine::validate_container_path(rel).map_err(|e| e.to_string())?;
+        let file = scratch.path().join(rel);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("scratch directory: {e}"))?;
+        }
+        fs::write(&file, text).map_err(|e| format!("scratch file: {e}"))?;
+    }
+    adapter.import_files(&scratch.path().to_string_lossy(), &[path.to_string()])
+}
+
+/// Import `content` as `path` through the adapter (in memory, or in a scratch root when the
+/// adapter needs disk, exactly like a Git sync): the canonical container and its live symbols in
+/// `(order_rank, symbol_id)` order.
 fn import_file(
     adapter: &dyn LanguageAdapter,
     path: &str,
     content: &str,
 ) -> Result<(Container, Vec<SymbolVersion>), String> {
-    let scratch = test_runner::ScratchDir::create()?;
-    let file = scratch.path().join(path);
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("write_file: scratch directory: {e}"))?;
-    }
-    fs::write(&file, content).map_err(|e| format!("write_file: scratch file: {e}"))?;
-    let imported = adapter
-        .import_files(&scratch.path().to_string_lossy(), &[path.to_string()])
+    let files = BTreeMap::from([(path.to_string(), content.to_string())]);
+    let imported = parse_file(adapter, &files, path)
         .map_err(|e| format!("write_file: the adapter could not import `{path}`: {e}"))?;
     let container = imported
         .containers

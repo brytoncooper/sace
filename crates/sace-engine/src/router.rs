@@ -16,7 +16,8 @@
 //! Pure: no I/O, deterministic `BTreeMap` routing.
 
 use crate::adapter::{
-    CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
+    CompatClass, ContainerMoveRequest, InMemoryParseError, LanguageAdapter, MovePlan, ParsedSymbol,
+    SoundnessMode, SplicePolicy,
 };
 use crate::cross_lang;
 use sace_model::{
@@ -775,6 +776,13 @@ impl LanguageAdapter for RouterAdapter {
         child.project_container(&Self::language_view(snapshot, &ctr.language), container_id)
     }
 
+    fn splice_policy(&self, language: &str) -> SplicePolicy {
+        self.route(language)
+            .map_or(SplicePolicy::default(), |child| {
+                child.splice_policy(language)
+            })
+    }
+
     fn analyze_symbol(
         &self,
         overlay_snapshot: &Snapshot,
@@ -1029,6 +1037,57 @@ impl LanguageAdapter for RouterAdapter {
     ) -> Result<(String, usize), String> {
         self.route(language)?
             .rename_symbol_body(language, body, old_name, new_name, is_definition)
+    }
+
+    /// [`Self::import_files`] of one in-memory file: routed by `path` like the import, the
+    /// child's partial merged the same way (cross-language contract edges, `snapshot_id`). A
+    /// child that needs the file on disk reports [`InMemoryParseError::RequiresDisk`].
+    fn parse_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, InMemoryParseError> {
+        let Some(lang) = self.language_of_path(path) else {
+            return Self::merge_language_snapshots(Vec::new()).map_err(InMemoryParseError::Failed);
+        };
+        let part = self
+            .route(lang)
+            .map_err(InMemoryParseError::Failed)?
+            .parse_in_memory(path, content)
+            .map_err(|error| match error {
+                InMemoryParseError::RequiresDisk => InMemoryParseError::RequiresDisk,
+                InMemoryParseError::Failed(e) => {
+                    InMemoryParseError::Failed(format!("`{lang}` import_files failed: {e}"))
+                }
+            })?;
+        Self::merge_language_snapshots(vec![(lang.to_string(), part)])
+            .map_err(InMemoryParseError::Failed)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        self.adapter_for(&symbol.language)
+            .is_some_and(|child| child.is_public(symbol))
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        self.adapter_for(&symbol.language)
+            .is_some_and(|child| child.is_test(symbol))
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        self.adapter_for(&symbol.language)
+            .map_or(0, |child| child.skipped_test_markers(symbol))
+    }
+
+    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+        self.adapter_for(&symbol.language)
+            .is_some_and(|child| child.has_skipped_test(symbol))
+    }
+
+    /// Union over every route, so a probe finds tests of any registered language.
+    fn test_probe_markers(&self) -> Vec<String> {
+        self.routes
+            .values()
+            .flat_map(|route| route.adapter.test_probe_markers())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Routed by the language of the moved containers (a directory `from_path` counts every
@@ -1929,5 +1988,120 @@ mod tests {
         assert_eq!(norm("/etc/passwd"), None);
         assert_eq!(norm("C:/x.txt"), None);
         assert_eq!(norm(".."), None);
+    }
+
+    /// The router forwards every capability hook to the child owning the symbol's language (or
+    /// the path), so no capability is silently dropped by routing.
+    #[test]
+    fn capability_hooks_are_routed_to_the_owning_child() {
+        use crate::adapter::test_support::{VocabAdapter, symbol};
+
+        /// Parses `*.mem` in memory into one container holding `content` as one symbol.
+        struct Mem;
+        impl LanguageAdapter for Mem {
+            fn language(&self) -> &'static str {
+                "mem"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::DynamicPartial
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Unknown
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Err(String::new())
+            }
+            fn language_for_path(&self, path: &str) -> Option<String> {
+                std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mem"))
+                    .then(|| "mem".to_string())
+            }
+            fn parse_in_memory(
+                &self,
+                path: &str,
+                content: &str,
+            ) -> Result<Snapshot, InMemoryParseError> {
+                if content.is_empty() {
+                    return Err(InMemoryParseError::Failed("empty".into()));
+                }
+                let mut sv = symbol("", content);
+                sv.language = "mem".into();
+                sv.container_id = format!("ctr_{path}");
+                sv.rehash();
+                let mut container =
+                    sace_model::Container::new(sv.container_id.clone(), "mem", "file", path, false);
+                container.members.push(sv.symbol_id.clone());
+                container.rehash();
+                Ok(Snapshot::from_maps(
+                    BTreeMap::from([(sv.symbol_id.clone(), sv)]),
+                    BTreeMap::from([(container.container_id.clone(), container)]),
+                ))
+            }
+        }
+
+        let router = RouterAdapter::new()
+            .with("toy", Box::new(VocabAdapter::default()))
+            .with("mem", Box::new(Mem));
+        let public = symbol("visible", "@@check @@skip @@skip body");
+        assert!(router.is_public(&public));
+        assert!(router.is_test(&public));
+        assert_eq!(router.skipped_test_markers(&public), 2);
+        assert!(router.has_skipped_test(&public));
+        assert_eq!(router.test_probe_markers(), vec!["@@check".to_string()]);
+        // An unrouted language recognizes nothing.
+        let mut stray = public.clone();
+        stray.language = "nobody".into();
+        assert!(!router.is_public(&stray));
+        assert!(!router.is_test(&stray));
+        assert_eq!(router.skipped_test_markers(&stray), 0);
+
+        let parsed = router
+            .parse_in_memory("a/b.mem", "x")
+            .expect("routed parse");
+        assert_eq!(parsed.containers.len(), 1);
+        assert_eq!(parsed.symbols.len(), 1);
+        let merged = RouterAdapter::merge_language_snapshots(vec![(
+            "mem".into(),
+            Mem.parse_in_memory("a/b.mem", "x").expect("child"),
+        )])
+        .expect("merge");
+        assert_eq!(parsed, merged);
+        assert!(matches!(
+            router.parse_in_memory("a/b.mem", ""),
+            Err(InMemoryParseError::Failed(e)) if e.contains("`mem` import_files failed")
+        ));
+        // The toy child keeps the default: the router reports it needs disk.
+        let toy_router = RouterAdapter::new()
+            .with("toy", Box::new(VocabAdapter::default()))
+            .with_extension("toy", "toy");
+        assert_eq!(
+            toy_router.parse_in_memory("x.toy", "body"),
+            Err(InMemoryParseError::RequiresDisk)
+        );
+        // A path no child owns imports nothing, exactly like `import_files`.
+        let none = router.parse_in_memory("x.unknown", "body").expect("empty");
+        assert!(none.containers.is_empty() && none.symbols.is_empty());
     }
 }

@@ -27,7 +27,7 @@ use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
-    SymbolAnalysis,
+    SplicePolicy, SymbolAnalysis,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -440,6 +440,9 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     ) -> Result<ProjectedContainer, String> {
         self.local.project_container(snapshot, container_id)
     }
+    fn splice_policy(&self, language: &str) -> SplicePolicy {
+        self.local.splice_policy(language)
+    }
     fn analyze_symbol(
         &self,
         overlay_snapshot: &Snapshot,
@@ -512,6 +515,36 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     ) -> Result<(String, usize), String> {
         self.local
             .rename_symbol_body(language, body, old_name, new_name, is_definition)
+    }
+
+    // Parsing and source conventions are pure local work: like every other non-validation call
+    // they stay on the warm local adapter, so the remote-worker RPC needs no new method.
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        self.local.parse_in_memory(path, content)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        self.local.is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        self.local.is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        self.local.skipped_test_markers(symbol)
+    }
+
+    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+        self.local.has_skipped_test(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        self.local.test_probe_markers()
     }
 }
 
