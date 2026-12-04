@@ -829,9 +829,10 @@ pub fn plan(
     let renames = expand(&paths, moves)?;
     let by_container = snapshot.symbols_by_container();
     let mut old_explicit_path = BTreeSet::new();
-    let mut parents;
-    let mut ambiguous;
-    loop {
+    let mut parents = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut converged = false;
+    for _ in 0..=128 {
         parents = BTreeMap::new();
         ambiguous = BTreeSet::new();
         let mut next_explicit = BTreeSet::new();
@@ -860,9 +861,13 @@ pub fn plan(
             }
         }
         if next_explicit == old_explicit_path {
+            converged = true;
             break;
         }
         old_explicit_path = next_explicit;
+    }
+    if !converged {
+        return Err("Rust #[path] module declarations form a cycle or exceed 128 levels".into());
     }
     if let Some(path) = ambiguous.iter().find(|path| renames.contains_key(*path)) {
         return Err(format!(
@@ -1316,6 +1321,29 @@ mod tests {
                 .to_string()
                 .contains("#[path = \\\"foo/child.rs\\\"]"),
             "src/sub/foo.rs loaded via #[path] resolves child mods relative to src/sub/: {foo_rename}"
+        );
+    }
+
+    #[test]
+    fn cyclic_explicit_path_declarations_fail_closed_instead_of_hanging() {
+        let f = Fixture::new(&[
+            ("src/a.rs", "mod inner { #[path = \"b.rs\"] mod b; }\n"),
+            (
+                "src/a/inner/b.rs",
+                "mod inner { #[path = \"../../../../a.rs\"] mod a; }\n",
+            ),
+        ]);
+        let snapshot = crate::import::import_repo(&f.0).unwrap();
+        let moves = vec![MoveRequest {
+            from_path: "src/a.rs".into(),
+            to_path: "src/c.rs".into(),
+        }];
+        let Err(err) = plan(&snapshot, &moves, Some(&f.0)) else {
+            panic!("expected cyclic #[path] declarations to fail closed");
+        };
+        assert!(
+            err.contains("cycle or exceed 128 levels"),
+            "expected bounded cycle error, got: {err}"
         );
     }
 }
