@@ -2113,6 +2113,7 @@ dependencies = [
 name = "sace-git"
 version = "0.1.0"
 dependencies = [
+ "sace-adapter-py",
  "sace-engine",
  "sace-model",
  "serde",
