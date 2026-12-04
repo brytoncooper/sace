@@ -5,6 +5,8 @@
 /// Covers every core mechanism while staying fast in exhaustive TLC (seconds, not 30 minutes):
 ///   - Generic containers/scopes (`m1`, `m2`) and `move_symbol`
 ///   - Adapter-defined namespaces (`val`, `typ`) so value+type pairs legally coexist
+///   - Parent-aware scope keys `(ctr, parent, ns, name)`: same-named members of distinct
+///     structural parents legally coexist; same-named members of ONE parent collide (#278)
 ///   - Two distinct creatable symbols (`c1`, `c2`) to genuinely test concurrent-create name skew
 ///   - Same-container shadowing vs. cross-container auto-aliasing
 ///   - Interactive `rebase_tx` (solving the piggybacked-warning deadlock)
@@ -99,11 +101,14 @@ module commit {
 
   // ── LanguageAdapter abstract rules ───────────────────────────────────────
 
+  /// Scope key `(ctr, parent, ns, name)` (Rust `ScopeKey`, issue #278).
+  pure def sameScopeKey(a: Entry, b: Entry): bool =
+    a.ctr == b.ctr and a.parent == b.parent and a.ns == b.ns and a.name == b.name
+
   pure def scopeUnique(s: Snapshot, x: Sym): bool = {
     val ex = s.syms.get(x)
     SYMS.forall(y =>
-      (x != y and s.syms.get(y).alive) implies
-        not(ex.ctr == s.syms.get(y).ctr and ex.ns == s.syms.get(y).ns and ex.name == s.syms.get(y).name))
+      (x != y and s.syms.get(y).alive) implies not(sameScopeKey(ex, s.syms.get(y))))
   }
 
   pure def refsAlive(s: Snapshot, x: Sym): bool = {
@@ -190,6 +195,8 @@ module commit {
     SYMS.filter(x => s.syms.get(x).alive and or {
       s.syms.get(x).calls.keys().contains(target),
       BUG != "skip structural parent impact" and s.syms.get(x).needsChild == target,
+      // A structural member depends on its owner (e.g. a method on its class / impl block).
+      s.syms.get(x).parent == target,
       s.syms.get(x).derivesFrom == target,
       s.syms.get(x).initDep == target,
     })
@@ -300,14 +307,17 @@ module commit {
     all { f0.alive, begin(a, w, Set()) }
   }
 
-  /// Rename f -> "x" or "g".
-  action beginRenameF(a: str): bool = {
-    val f0 = main.syms.get("f")
-    nondet name = Set("x", "g").oneOf()
+  /// Rename top-level f, or f's member g, to "x", "f" or "g". A rename touches no container
+  /// order, so only the Phase 2 scope guard stops a member renamed onto a sibling that a
+  /// concurrent create just added under the same parent (#278, `bugScopeSkipsMembers`).
+  action beginRename(a: str): bool = {
+    nondet sym = Set("f", "g").oneOf()
+    val e0 = main.syms.get(sym)
+    nondet name = Set("x", "f", "g").oneOf()
     all {
-      f0.alive,
-      f0.name != name,
-      begin(a, Map("f" -> { ...f0, name: name }), Set()),
+      e0.alive,
+      e0.name != name,
+      begin(a, Map(sym -> { ...e0, name: name }), Set()),
     }
   }
 
@@ -323,10 +333,14 @@ module commit {
   }
 
   /// Create fresh symbol (c1 for A, c2 for B) — truly tests concurrent-create name skew!
+  /// The new symbol is top-level (`parent: ""`) or a member of `f` (like `g`), so creating
+  /// `g` top-level is a legal same-name sibling of member `g`, while two concurrent creates of
+  /// the same name under the same parent must collide (#278).
   action beginCreate(a: str): bool = {
     val sym = freshSlot(a)
-    nondet name = Set("x", "f").oneOf()
+    nondet name = Set("x", "f", "g").oneOf()
     nondet ns = NAMESPACES.oneOf()
+    nondet parent = Set("", "f").oneOf()
     nondet calleeChoice = Set("none", "f", "g").oneOf()
     val calls2 =
       if (calleeChoice == "f" and main.syms.get("f").alive) Map("f" -> main.syms.get("f").contract)
@@ -335,10 +349,11 @@ module commit {
     all {
       not(main.syms.get(sym).alive),
       main.syms.get(sym).ver == 0,
+      if (parent == "") true else main.syms.get(parent).alive,
       begin(a, Map(sym -> {
         alive: true, name: name, ns: ns, ctr: "m1", ver: 0,
         contract: v0, calls: calls2, fragile: calleeChoice == "g", locals: Set(),
-        parent: "", needsChild: "", derivesFrom: "", orderRank: 2, initDep: "",
+        parent: parent, needsChild: "", derivesFrom: "", orderRank: 2, initDep: "",
       }), Set("m1")),
     }
   }
@@ -456,13 +471,20 @@ module commit {
   def hasScopeCollision(t: Tx): bool =
     t.writes.keys().exists(s => {
       val ws = t.writes.get(s)
-      ws.alive and SYMS.exists(other => and {
-        BUG == "scope check counts own" or not(t.writes.keys().contains(other)),
-        main.syms.get(other).alive,
-        main.syms.get(other).ctr == ws.ctr,
-        main.syms.get(other).ns == ws.ns,
-        main.syms.get(other).name == ws.name,
-      })
+      and {
+        ws.alive,
+        // Planted: members are "already scoped by their parent", so skip them.
+        BUG != "scope check skips members" or ws.parent == "",
+        SYMS.exists(other => and {
+          BUG == "scope check counts own" or not(t.writes.keys().contains(other)),
+          main.syms.get(other).alive,
+          main.syms.get(other).ctr == ws.ctr,
+          // Planted: the pre-#278 key `(ctr, ns, name)` without the structural parent.
+          BUG == "scope check ignores parent" or main.syms.get(other).parent == ws.parent,
+          main.syms.get(other).ns == ws.ns,
+          main.syms.get(other).name == ws.name,
+        }),
+      }
     })
 
   def hasOrderConflict(t: Tx): bool =
@@ -554,7 +576,7 @@ module commit {
     any {
       beginEditG(a),
       beginContractChangeF(a),
-      beginRenameF(a),
+      beginRename(a),
       beginMove(a),
       beginCreate(a),
       beginDelete(a),
@@ -595,6 +617,16 @@ module commit {
     main.syms.get("c1").name == main.syms.get("c2").name,
     main.syms.get("c1").ns != main.syms.get("c2").ns,
   }
+  /// Two live same-named symbols in one container and namespace under distinct parents (#278).
+  val obsSameNameDiffParent = SYMS.exists(x => SYMS.exists(y => and {
+    x != y,
+    main.syms.get(x).alive,
+    main.syms.get(y).alive,
+    main.syms.get(x).ctr == main.syms.get(y).ctr,
+    main.syms.get(x).ns == main.syms.get(y).ns,
+    main.syms.get(x).name == main.syms.get(y).name,
+    main.syms.get(x).parent != main.syms.get(y).parent,
+  }))
   val obsMoved = main.syms.get("f").ctr == "m2" or main.syms.get("g").ctr == "m2"
   val obsDerived = main.syms.get("g").alive and main.syms.get("g").contract != v0
   val obsRebased = rebased
@@ -621,6 +653,8 @@ module bugSkipImpacted      { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUN
 module bugSkipConflict      { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip conflict check").* }
 module bugSkipScope         { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip scope check").* }
 module bugScopeCountsOwn    { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "scope check counts own").* }
+module bugScopeIgnoresParent { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "scope check ignores parent").* }
+module bugScopeSkipsMembers { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "scope check skips members").* }
 module bugSkipCallee        { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip callee check").* }
 module bugCalleeNoNameCtr   { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "callee check ignores name and ctr").* }
 module bugSkipCaller        { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip caller check").* }
@@ -735,8 +769,9 @@ module commitConformance {
     else all { traceStep == 14, abortEdit("B") }
 
   /// Unscripted schedules (`./check.sh itf`): any interleaving of API calls by A and B whose
-  /// Rust mapping is exact. Shadowing locals (`f`, `x` after a rename) and renaming f onto `g`
-  /// drive `ValidationFailed`; concurrent edits drive `WriteConflict` and stale commits drive
+  /// Rust mapping is exact. Shadowing locals (`f`, `x` after a rename) drive
+  /// `ValidationFailed`; renaming top-level f onto `g` is legal because g is a member of f
+  /// (distinct parent, #278); concurrent edits drive `WriteConflict` and stale commits drive
   /// `RetriesExhausted`. Some call is always enabled (begin while idle, abort while open), so
   /// random runs never deadlock within `MAX_COMMITS`.
   action fuzzNext = {

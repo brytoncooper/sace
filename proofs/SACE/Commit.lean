@@ -133,6 +133,19 @@ def noScopeCollision {SymId ContainerId Namespace Name Contract Body : Type}
     ∀ other, t.writes other = none → (main.syms other).alive = true →
       (main.syms other).scopeKey ≠ e.scopeKey
 
+/-- Issue #278: the Phase 2 guard never rejects a write whose live non-written same-named
+    neighbours all hang under a DIFFERENT structural parent (sibling `impl` / class members). -/
+theorem noScopeCollision_of_distinct_parents
+    {SymId ContainerId Namespace Name Contract Body : Type}
+    (main : Snapshot SymId ContainerId Namespace Name Contract Body)
+    (t : Tx SymId ContainerId Namespace Name Contract Body)
+    (h : ∀ s e, t.writes s = some e → e.alive = true →
+      ∀ other, t.writes other = none → (main.syms other).alive = true →
+        (main.syms other).parent ≠ e.parent) :
+    noScopeCollision main t := by
+  intro s e hs he other ho hoa
+  exact scopeKey_ne_of_parent_ne _ _ (h s e hs he other ho hoa)
+
 /-- Phase 2 staleness guard (not stale) against `main`:
     1. Container order version unchanged for every `orderTouched` container and every
        written/impacted symbol's ordering-sensitive container.

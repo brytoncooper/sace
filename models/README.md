@@ -15,7 +15,7 @@ npm install
 
 | File | Scope | Checks |
 |---|---|---|
-| `commit.qnt` | Language-agnostic 2PC, containers, `move_symbol`, namespaces, `rebase_tx`, derived contracts, ordering, sound vs dynamic adapters | 21/21 (12 planted bugs) |
+| `commit.qnt` | Language-agnostic 2PC, containers, `move_symbol`, namespaces, parent-aware scope keys (#278), `rebase_tx`, derived contracts, ordering, sound vs dynamic adapters | 25/25 (15 planted bugs) |
 | `merge.qnt` | Arbitrary N-way causal DAG merge, criss-cross dominance, orthogonal body/metadata merge, order-independence, idempotence | 8/8 (3 planted bugs) |
 | `gc.qnt` | Snapshot pinning, two-step `rebase_tx`, named refs and guarded `delete_ref` (refuses `main` and refs with an open tx) vs offline mark-and-sweep GC; deleted-branch heads reclaimable unless still live | 8/8 (4 planted bugs) |
 | `warnings.qnt` | Piggybacked stale-contract cursor delivery, overflow bounds, no duplicates | 4/4 (3 planted bugs) |

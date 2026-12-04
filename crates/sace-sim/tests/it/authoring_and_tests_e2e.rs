@@ -943,7 +943,7 @@ fn guards_suite(kind: StoreKind) {
         );
     }
 
-    // G2: same (container, namespace, display_name) -> second commit ScopeCollision.
+    // G2: same (container, parent, namespace, display_name) -> second commit ScopeCollision.
     {
         let mut m = fresh();
         let (a, b) = (m.begin("A"), m.begin("B"));

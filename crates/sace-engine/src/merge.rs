@@ -188,10 +188,7 @@ impl MergeEngine {
                 diags.push(Diagnostic {
                     symbol_id: sid.clone(),
                     line: 1,
-                    message: format!(
-                        "cross-branch scope collision on ({}, {}, {}) with `{other_id}`",
-                        key.container_id, key.namespace, key.display_name
-                    ),
+                    message: format!("cross-branch scope collision on {key} with `{other_id}`"),
                     suggestion: None,
                 });
             }

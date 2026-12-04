@@ -34,7 +34,7 @@ fn phase1_dry_run(
     }
 }
 
-/// Every staged live write whose scope key `(container, namespace, name)` is also held by
+/// Every staged live write whose scope key `(container, parent, namespace, name)` is also held by
 /// another live symbol at `snap_id` (not written by the tx) or by another staged write.
 fn scope_collisions(
     store: &dyn ObjectStore,

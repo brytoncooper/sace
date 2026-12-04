@@ -3483,3 +3483,132 @@ fn rust_impl_associated_call_rename_preserves_method_identity() {
     ));
     fs::remove_dir_all(&tmp).unwrap();
 }
+
+/// `axum/src/util.rs` (issue #278): two `impl` blocks of ONE file each define `pub fn new`.
+const AXUM_UTIL_RS: &str = r"pub struct PercentDecodedStr(String);
+
+impl PercentDecodedStr {
+    pub fn new(s: &str) -> Option<Self> {
+        Some(Self(s.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub struct MapIntoResponse<F> {
+    pub inner: F,
+}
+
+impl<F> MapIntoResponse<F> {
+    pub fn new(inner: F) -> Self {
+        Self { inner }
+    }
+}
+";
+
+/// Issue #278 through the real Rust sidecar and the unchanged `McpServer`: the two `new` methods
+/// share container, namespace and name but not their `impl` parent, so editing either commits
+/// (it failed with a false `scope collision` before #278), while a second `fn new` created inside
+/// the SAME `impl PercentDecodedStr` is still refused as a `ScopeCollision`.
+#[test]
+fn rust_same_named_methods_of_sibling_impls_commit_but_same_impl_duplicate_collides() {
+    let _guard = engine_test_guard();
+    let tmp = unique_tmp("scope_parent");
+    let repo = tmp.join("repo");
+    write_file(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"axum_util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&repo, "src/lib.rs", "pub mod util;\n");
+    write_file(&repo, "src/util.rs", AXUM_UTIL_RS);
+    let adapter = spawn_rs_adapter(&tmp.join("scratch"));
+    let snap = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+    let news: Vec<&SymbolVersion> = snap
+        .live_symbols()
+        .map(|(_, sv)| sv)
+        .filter(|sv| sv.display_name == "new")
+        .collect();
+    let [a, b] = news.as_slice() else {
+        panic!("expected two `new` methods, got {news:?}");
+    };
+    // The exact #278 shape: one container + namespace + name, distinct `impl` parents.
+    assert_eq!(
+        (&a.container_id, &a.namespace),
+        (&b.container_id, &b.namespace)
+    );
+    assert!(a.parent_id.is_some() && b.parent_id.is_some());
+    assert_ne!(a.parent_id, b.parent_id);
+    let in_impl = |sv: &SymbolVersion, ty: &str| {
+        snap.symbols[sv.parent_id.as_deref().unwrap()]
+            .body
+            .contains(ty)
+    };
+    let (percent_new, map_new) = if in_impl(a, "impl PercentDecodedStr") {
+        (a.symbol_id.clone(), b.symbol_id.clone())
+    } else {
+        (b.symbol_id.clone(), a.symbol_id.clone())
+    };
+    assert!(in_impl(
+        &snap.symbols[&map_new],
+        "impl<F> MapIntoResponse<F>"
+    ));
+
+    let mut store = SqliteStore::open(tmp.join("util.sace.db"), 8).unwrap();
+    store.ensure_root(snap.clone(), "main").unwrap();
+    let mut mcp = Mcp {
+        server: McpServer::new(3, 64),
+        store,
+        adapter: &adapter,
+    };
+    for (sid, body) in [
+        (
+            &percent_new,
+            "pub fn new(s: &str) -> Option<Self> {\n        (!s.is_empty()).then(|| Self(s.to_owned()))\n    }",
+        ),
+        (
+            &map_new,
+            "pub fn new(inner: F) -> Self {\n        Self { inner: inner }\n    }",
+        ),
+    ] {
+        let tx = mcp.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
+        mcp.ok(
+            "write_symbol",
+            json!({ "tx_id": tx, "symbol_id": sid, "body": body }),
+        );
+        let (ok, result) = mcp.tool("commit", json!({ "tx_id": tx }));
+        assert!(
+            ok,
+            "editing `{sid}` must not be a scope collision: {result}"
+        );
+        let read = mcp.ok("read_symbol", json!({ "symbol_id": sid }));
+        assert_eq!(read["symbol"]["body"].as_str(), Some(body));
+    }
+
+    // A second `fn new` inside `impl PercentDecodedStr` (same parent as the imported one) is a
+    // genuine duplicate: `create_symbol` refuses it, at the base and in Phase 2 at commit.
+    let mut dup = snap.symbols[&percent_new].clone();
+    dup.symbol_id = format!("{percent_new}_dup");
+    dup.body = "pub fn new() -> Self {\n        Self(String::new())\n    }".into();
+    dup.order_rank += 1;
+    dup.rehash();
+    let mut engine = CommitEngine::new(1);
+    let tx = engine
+        .begin_tx(&mut mcp.store, "dup-agent", "main")
+        .unwrap();
+    match engine.stage_create_symbol(&mcp.store, &adapter, tx, dup.clone(), None) {
+        Err(CommitError::ScopeCollision { key, existing }) => {
+            assert_eq!(existing, percent_new);
+            assert_eq!(key.parent_id, dup.parent_id);
+        }
+        other => panic!("a duplicate `new` in one impl must collide: {other:?}"),
+    }
+    engine.abort(&mut mcp.store, tx).unwrap();
+    assert_ne!(
+        snap.symbols[&percent_new].scope_key(),
+        snap.symbols[&map_new].scope_key()
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

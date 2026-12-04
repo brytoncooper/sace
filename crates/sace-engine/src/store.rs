@@ -334,7 +334,7 @@ pub trait ObjectStore: Send + Sync {
     }
 
     /// O(1) namespace-aware scope collision check against live symbols in `snapshot_id`.
-    /// Returns any live `symbol_id` matching `(container_id, namespace, display_name)` other than `exclude`.
+    /// Returns any live `symbol_id` matching `(container_id, parent_id, namespace, display_name)` other than `exclude`.
     fn find_scope_collision_in_snapshot(
         &self,
         snapshot_id: &str,
