@@ -2,6 +2,7 @@
 //! `sync_from_git` would, and the resulting canonical container + symbols are staged atomically:
 //! a new file is created with the importer's ids; `overwrite: true` on an existing file stages
 //! ONLY the symbols whose content or order changed, so untouched symbols keep symbol-level MVCC.
+//! Compiler-backed diagnostics are opt-in at staging. Commit and preview still validate.
 
 use crate::{McpServer, str_param, test_runner};
 use sace_engine::{
@@ -23,6 +24,7 @@ struct WriteFileRequest {
     path: String,
     content: String,
     overwrite: bool,
+    validate: bool,
 }
 
 impl WriteFileRequest {
@@ -43,17 +45,18 @@ impl WriteFileRequest {
         let content = str_param(params, "content")
             .ok_or_else(|| invalid("content (the whole file text) is required"))?
             .to_string();
-        let overwrite = match params.get("overwrite") {
-            None | Some(Value::Null) => false,
+        let flag = |name: &str| match params.get(name) {
+            None | Some(Value::Null) => Ok(false),
             Some(value) => value
                 .as_bool()
-                .ok_or_else(|| invalid("overwrite must be a boolean"))?,
+                .ok_or_else(|| invalid(&format!("{name} must be a boolean"))),
         };
         Ok(Self {
             tx_id,
             path,
             content,
-            overwrite,
+            overwrite: flag("overwrite")?,
+            validate: flag("validate")?,
         })
     }
 }
@@ -330,7 +333,7 @@ impl McpServer {
             .plan_write_file(store, tx_id, current.as_ref(), imported, &symbols)
             .and_then(|plan| {
                 self.preflight_policy(store, adapter, tx_id, &plan)?;
-                self.stage_write_file(store, adapter, tx_id, plan)
+                self.stage_write_file(store, adapter, tx_id, plan, request.validate)
             });
         let failure = match staged {
             Ok(report) => return Ok(report),
@@ -519,13 +522,14 @@ impl McpServer {
     }
 
     /// Stage a [`Plan`] (container or its imports, deletes, rewrites, creates) without per-step
-    /// checker runs, then validate the staged file once.
+    /// checker runs, then (only on `validate`) validate the staged file once.
     fn stage_write_file(
         &mut self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx_id: u64,
         plan: Plan,
+        validate: bool,
     ) -> Result<Value, Failure> {
         let ids = |list: &[SymbolVersion]| -> Vec<SymbolId> {
             list.iter().map(|sv| sv.symbol_id.clone()).collect()
@@ -556,8 +560,9 @@ impl McpServer {
 
         // Every step stages through `DeferValidation`: it is re-analysed and admitted by the full
         // repository policy exactly as before, but the per-step advisory check (a compiler run per
-        // rank-shifted symbol) is skipped; `validate_staged` checks the finished file once below
-        // (#279). So a policy denial fails the call before ANY checker run.
+        // rank-shifted symbol) is skipped (#279). The finished file is checked once below only on
+        // `validate: true`; otherwise commit / preview_tx validate it. So a policy denial fails
+        // the call before ANY checker run.
         let staging = DeferValidation(adapter);
         if let Some(container) = plan.create_container {
             self.commit_engine
@@ -591,7 +596,11 @@ impl McpServer {
             self.commit_engine
                 .stage_create_symbol(store, &staging, tx_id, fresh, None)?;
         }
-        let diagnostics = self.commit_engine.validate_staged(store, adapter, tx_id)?;
+        let diagnostics = if validate {
+            self.commit_engine.validate_staged(store, adapter, tx_id)?
+        } else {
+            Vec::new()
+        };
         Ok(json!({
             "ok": true,
             "staged": changed,
@@ -607,6 +616,7 @@ impl McpServer {
             "deleted_symbols": deleted,
             "unchanged_symbols": plan.unchanged,
             "symbols": plan.symbols,
+            "validated": validate,
             "advisory_diagnostics": diagnostics,
         }))
     }
@@ -616,7 +626,7 @@ impl McpServer {
 pub(crate) fn write_file_tool_schema() -> Value {
     json!({
         "name": "write_file",
-        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols)",
+        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols). Compiler validation runs on commit or preview_tx. Set validate to request advisory diagnostics now.",
         "inputSchema": {
             "type": "object",
             "required": ["tx_id", "path", "content"],
@@ -624,7 +634,8 @@ pub(crate) fn write_file_tool_schema() -> Value {
                 "tx_id": { "type": "integer" },
                 "path": { "type": "string" },
                 "content": { "type": "string" },
-                "overwrite": { "type": "boolean" }
+                "overwrite": { "type": "boolean" },
+                "validate": { "type": "boolean", "default": false }
             }
         }
     })

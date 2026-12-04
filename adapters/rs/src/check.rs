@@ -1044,11 +1044,14 @@ fn sync_permissions(_src: &Path, _dst: &Path) -> Result<(), String> {
 }
 
 fn env_dir(var: &str, default_leaf: &str) -> PathBuf {
-    std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| {
+    let dir = std::env::var(var).map(PathBuf::from).unwrap_or_else(|_| {
         std::env::temp_dir()
             .join("sace-adapter-rs")
             .join(default_leaf)
-    })
+    });
+    // Cargo runs with the mirror as its cwd. Resolve relative overrides in the adapter so
+    // Cargo and the target lock use the same directory.
+    std::path::absolute(&dir).unwrap_or(dir)
 }
 
 struct Mirror {
@@ -1134,9 +1137,7 @@ struct Member {
     deps: BTreeSet<String>,
 }
 
-/// The `-p` selection of one workspace check: the packages owning the touched files plus every
-/// workspace member that (transitively, through normal, dev or build dependencies) depends on
-/// them.
+/// The `-p` selection of one workspace check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PackageScope {
     /// Selected package names, sorted.
@@ -1219,25 +1220,28 @@ impl PackageScope {
         Some(out)
     }
 
-    /// The packages owning `touched` (workspace-relative paths) plus their transitive workspace
-    /// reverse-dependents. `None` (check the whole workspace) when nothing is touched, a path
-    /// belongs to no member, or a touched file is build configuration
-    /// ([`PackageScope::is_build_config`]).
-    fn affected(members: &[Member], touched: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+    /// Select the owners of all touched files, expanding through reverse dependencies unless
+    /// the caller has certified that every changed crate's contract is unchanged. Unknown
+    /// ownership or build configuration requires a workspace check.
+    fn affected(
+        members: &[(String, String)],
+        graph: &[Member],
+        touched: &BTreeSet<String>,
+        direct_only: bool,
+    ) -> Option<BTreeSet<String>> {
         if touched.is_empty() || touched.iter().any(|t| Self::is_build_config(t)) {
             return None;
         }
-        let dirs: Vec<(String, String)> = members
+        let mut out: BTreeSet<String> = touched
             .iter()
-            .map(|m| (m.dir.clone(), m.name.clone()))
-            .collect();
-        let mut out = BTreeSet::new();
-        for rel in touched {
-            out.insert(Self::owner_of(&dirs, rel)?.to_string());
+            .map(|rel| Self::owner_of(members, rel).map(str::to_owned))
+            .collect::<Option<_>>()?;
+        if direct_only {
+            return Some(out);
         }
         let mut frontier: Vec<String> = out.iter().cloned().collect();
         while let Some(pkg) = frontier.pop() {
-            for m in members {
+            for m in graph {
                 if m.deps.contains(&pkg) && out.insert(m.name.clone()) {
                     frontier.push(m.name.clone());
                 }
@@ -1268,14 +1272,19 @@ impl PackageScope {
             .map(|p| mirror.paths.to_mirror(p))
             .collect::<Option<_>>()?;
         let meta = metadata(state, &ctx.manifest_dir).ok()?;
-        let members = Self::workspace_members(&meta, &ctx.manifest_dir)?;
-        let selected = Self::affected(&members, &rel)?;
+        let graph = Self::workspace_members(&meta, &ctx.manifest_dir)?;
+        let members: Vec<_> = graph
+            .iter()
+            .map(|m| (m.dir.clone(), m.name.clone()))
+            .collect();
+        let direct_only = ctx.hints.direct_packages_only && ctx.deleted.is_empty();
+        let selected = Self::affected(&members, &graph, &rel, direct_only)?;
         if selected.len() >= members.len() {
             return None;
         }
         Some(PackageScope {
             selected: selected.into_iter().collect(),
-            members: members.into_iter().map(|m| (m.dir, m.name)).collect(),
+            members,
         })
     }
 }
@@ -1412,16 +1421,16 @@ fn sync_mirror(
                     })
                 })
             }));
-    let key = &sha256_hex(manifest_dir.to_string_lossy().as_bytes())[..16];
+    let key = manifest_cache_key(manifest_dir);
     let explicit_scratch = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
     let scratch_parent = if explicit_scratch {
-        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(key)
+        env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(&key)
     } else {
         // Concurrent adapter processes must use isolated projected sources.
         env_dir("SACE_RS_SCRATCH_DIR", "scratch").join(format!("{key}-p{}", std::process::id()))
     };
     let layout = repo_layout.then(|| {
-        let root_key = &sha256_hex(root.to_string_lossy().as_bytes())[..16];
+        let root_key = manifest_cache_key(root);
         scratch_parent.join(format!("{leaf}-repo-{root_key}"))
     });
     let scratch = match &layout {
@@ -1702,6 +1711,7 @@ struct Ctx<'a> {
     /// included), or `None` when some changed file is unknown or is build configuration: only
     /// then may a workspace check be narrowed to the affected packages ([`PackageScope::for_check`]).
     touched: Option<&'a BTreeSet<String>>,
+    hints: ValidateHints,
 }
 
 fn join_prefix(prefix: &str, p: &str) -> String {
@@ -1725,20 +1735,52 @@ struct CargoRun {
 /// for the other — a false accept. Mirrors of the same manifest share the dir under
 /// `.sace-target.lock` and the last-builder marker (`prepare_shared_target`).
 fn target_dir_for(manifest_dir: &Path) -> PathBuf {
-    env_dir("SACE_RS_TARGET_DIR", "target")
-        .join(&sha256_hex(manifest_dir.to_string_lossy().as_bytes())[..16])
+    env_dir("SACE_RS_TARGET_DIR", "target").join(manifest_cache_key(manifest_dir))
+}
+
+fn manifest_cache_key(path: &Path) -> String {
+    // Real manifest directories canonicalize to the same spelling, including Windows drive
+    // aliases and junctions. Hash that spelling to retain existing canonical cache directories.
+    let key = fs::canonicalize(path)
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cache_path(path));
+    sha256_hex(key.as_bytes())[..16].to_owned()
+}
+
+fn cache_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        let mut path = compiler_path(&path);
+        if matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+            path[..1].make_ascii_uppercase();
+        }
+        path
+    } else {
+        path.into_owned()
+    }
 }
 
 const LAST_MIRROR_MARKER: &str = ".sace-last-mirror";
 
-/// Before cargo runs in a shared target dir: if another mirror built here last (or a capture
-/// needs rustc to run), bump every overlay file's mtime so cargo can never mistake that mirror's
-/// outputs for this mirror's sources.
+/// Cargo's target lock is held by the caller. A mirror switch can change every package's
+/// sources. A recapture in the same mirror only needs to dirty the selected primary packages,
+/// so unchanged projected dependencies stay fresh.
 fn prepare_shared_target(mirror: &Mirror, ctx: &Ctx<'_>, force: bool) {
-    let me = mirror.scratch.to_string_lossy().to_string();
-    let last = fs::read_to_string(ctx.target_dir.join(LAST_MIRROR_MARKER)).unwrap_or_default();
-    if force || last != me {
-        touch_overlay(mirror, ctx.projections);
+    let current = cache_path(&mirror.scratch);
+    let same_mirror =
+        fs::read_to_string(ctx.target_dir.join(LAST_MIRROR_MARKER)).is_ok_and(|last| {
+            let last = Path::new(&last);
+            cache_path(last) == current
+                || (last.is_absolute()
+                    && fs::canonicalize(last).is_ok_and(|path| cache_path(&path) == current))
+        });
+    if force || !same_mirror {
+        let selected = if same_mirror {
+            mirror.scope.as_ref()
+        } else {
+            None
+        };
+        touch_overlay(mirror, ctx.projections, selected);
     }
 }
 
@@ -1783,10 +1825,6 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
         }
     }
     let output = cmd.output();
-    let _ = fs::write(
-        target_dir.join(LAST_MIRROR_MARKER),
-        mirror.scratch.to_string_lossy().as_bytes(),
-    );
     let output = match output {
         Ok(o) => o,
         Err(e) => {
@@ -1800,6 +1838,10 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
             };
         }
     };
+    let _ = fs::write(
+        target_dir.join(LAST_MIRROR_MARKER),
+        cache_path(&mirror.scratch),
+    );
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let mut diags = Vec::new();
     let mut build_ok = None;
@@ -1869,12 +1911,20 @@ fn cargo_engine(state: &mut CheckState, ctx: &Ctx<'_>, v: &mut Validation) -> Ve
 
 /// Force cargo to re-run rustc for every unit that contains an overlay file (a capture needs the
 /// invocation even when cargo would consider the unit fresh).
-fn touch_overlay(mirror: &Mirror, projections: &BTreeMap<String, Projection>) {
+fn touch_overlay(
+    mirror: &Mirror,
+    projections: &BTreeMap<String, Projection>,
+    selected: Option<&PackageScope>,
+) {
     let t = wall_now();
     for path in projections.keys() {
         let p = if let Some(relative) = mirror.paths.to_mirror(path) {
+            if selected.is_some_and(|scope| !scope.selects(&relative)) {
+                continue;
+            }
             mirror.scratch.join(relative)
         } else if let Some(layout) = &mirror.layout
+            && selected.is_none()
             && mirror.is_external(path)
         {
             layout.join(path)
@@ -2288,9 +2338,26 @@ pub fn validate_scoped(
     to_check: &BTreeSet<String>,
     engine: Engine,
 ) -> Validation {
+    validate_scoped_with_hints(state, snap, to_check, engine, ValidateHints::default())
+}
+
+/// Optional proof from the transaction validator, which can compare with the actual base.
+/// The adapter's overlay alone cannot establish that a Rust contract stayed the same.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ValidateHints {
+    pub direct_packages_only: bool,
+}
+
+pub(crate) fn validate_scoped_with_hints(
+    state: &mut CheckState,
+    snap: &Snapshot,
+    to_check: &BTreeSet<String>,
+    engine: Engine,
+    hints: ValidateHints,
+) -> Validation {
     let t0 = monotonic_now();
     let mut v = Validation::new(engine);
-    let mut diags = validate_inner(state, snap, to_check, &mut v);
+    let mut diags = validate_inner(state, snap, to_check, &mut v, hints);
     diags.sort_by(|a, b| {
         (&a.symbol_id, a.line, &a.message).cmp(&(&b.symbol_id, b.line, &b.message))
     });
@@ -2305,6 +2372,7 @@ fn validate_inner(
     snap: &Snapshot,
     to_check: &BTreeSet<String>,
     v: &mut Validation,
+    hints: ValidateHints,
 ) -> Vec<Diagnostic> {
     let pre = syntactic_checks(snap, to_check);
     if !pre.is_empty() {
@@ -2539,7 +2607,7 @@ fn validate_inner(
         let ctx = Ctx {
             root: root.clone(),
             scratch_parent: env_dir("SACE_RS_SCRATCH_DIR", "scratch")
-                .join(&sha256_hex(original_manifest.to_string_lossy().as_bytes())[..16]),
+                .join(manifest_cache_key(&original_manifest)),
             target_dir: target_dir_for(&original_manifest),
             manifest_dir,
             projections: &projections,
@@ -2547,6 +2615,7 @@ fn validate_inner(
             deleted: &deleted,
             all_targets,
             touched: (!unscoped).then_some(&touched),
+            hints,
         };
         let manifest_count = v.manifest_dirs.len();
         diags.extend(validate_group(state, v, &ctx));
@@ -3888,7 +3957,11 @@ mod scope_tests {
         let meta = metadata(&mut state, &dir).unwrap();
         let members = PackageScope::workspace_members(&meta, &dir).unwrap();
         assert_eq!(members.len(), 5);
-        let affected = |paths: &[&str]| PackageScope::affected(&members, &set(paths));
+        let dirs: Vec<_> = members
+            .iter()
+            .map(|m| (m.dir.clone(), m.name.clone()))
+            .collect();
+        let affected = |paths: &[&str]| PackageScope::affected(&dirs, &members, &set(paths), false);
         assert_eq!(affected(&["crates/leaf/src/lib.rs"]), Some(set(&["leaf"])));
         assert_eq!(
             affected(&["crates/mid/src/lib.rs"]),
@@ -3917,6 +3990,10 @@ mod scope_tests {
                 None,
                 "{unscoped:?} checks the workspace"
             );
+            assert_eq!(
+                PackageScope::affected(&dirs, &members, &set(unscoped), true),
+                None
+            );
         }
 
         // A new edge on disk (other -> leaf) refreshes the cached package graph.
@@ -3928,7 +4005,7 @@ mod scope_tests {
         let meta = metadata(&mut state, &dir).unwrap();
         let members = PackageScope::workspace_members(&meta, &dir).unwrap();
         assert_eq!(
-            PackageScope::affected(&members, &set(&["crates/leaf/src/lib.rs"])),
+            PackageScope::affected(&dirs, &members, &set(&["crates/leaf/src/lib.rs"]), false),
             Some(set(&["leaf", "other"]))
         );
         let _ = fs::remove_dir_all(&dir);
@@ -3980,6 +4057,7 @@ mod scope_tests {
                 deleted: &deleted,
                 all_targets: false,
                 touched: None,
+                hints: ValidateHints::default(),
             };
             scoped_fingerprint(m, &ctx, &[], &BTreeSet::new())
         };
@@ -4019,6 +4097,176 @@ mod scope_tests {
         sv.contract = crate::model::Contract::new("rust", &surface_for(body));
         sv.rehash();
         set(&[sid])
+    }
+
+    #[test]
+    fn certified_body_edits_check_only_explicit_packages() {
+        if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let dir = workspace("direct");
+        let mut snap = import::import_repo(&dir).unwrap();
+        let mut state = state_for(&dir);
+        let base = sym(&snap, "crates/base/src/lib.rs", "base");
+        let mid = sym(&snap, "crates/mid/src/lib.rs", "mid");
+        let to_check = edit(&mut snap, &base, "pub fn base() -> u32 { 2 }");
+        let hints = ValidateHints {
+            direct_packages_only: true,
+        };
+        let direct = validate_scoped_with_hints(&mut state, &snap, &to_check, Engine::Cargo, hints);
+        assert!(direct.diagnostics.is_empty(), "{:?}", direct.to_json());
+        assert_eq!(direct.to_json()["packages"], json!(["base"]));
+        let explicit = validate_scoped_with_hints(
+            &mut state,
+            &snap,
+            &set(&[&base, &mid]),
+            Engine::Cargo,
+            hints,
+        );
+        assert!(explicit.diagnostics.is_empty(), "{:?}", explicit.to_json());
+        assert_eq!(explicit.to_json()["packages"], json!(["base", "mid"]));
+
+        let fallback = validate_scoped(&mut state, &snap, &to_check, Engine::Cargo);
+        assert!(fallback.diagnostics.is_empty(), "{:?}", fallback.to_json());
+        assert_eq!(
+            fallback.to_json()["packages"],
+            json!(["base", "leaf", "mid", "tool"])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_scope_drops_direct_hint_for_deleted_and_external_inputs() {
+        if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let dir = workspace("scope_fallback");
+        let dir = fs::canonicalize(&dir).unwrap();
+        let mut state = state_for(&dir);
+        let mut mirror = Mirror {
+            scratch: dir.clone(),
+            paths: PathMap::default(),
+            workspace_mode: true,
+            scope: None,
+            layout: Some(dir.clone()),
+            external: set(&["outside"]),
+        };
+        let outside = "outside/src/lib.rs";
+        let touched = set(&["crates/base/src/lib.rs"]);
+        let projections = BTreeMap::from([(
+            outside.to_owned(),
+            Projection {
+                path: outside.into(),
+                text: "pub fn outside() {}".into(),
+                map: Vec::new(),
+            },
+        )]);
+        let deleted = set(&["crates/base/src/gone.rs"]);
+        let ctx = Ctx {
+            root: dir.clone(),
+            manifest_dir: dir.clone(),
+            scratch_parent: PathBuf::new(),
+            target_dir: PathBuf::new(),
+            projections: &projections,
+            ctr_of_path: &BTreeMap::new(),
+            deleted: &deleted,
+            all_targets: false,
+            touched: Some(&touched),
+            hints: ValidateHints {
+                direct_packages_only: true,
+            },
+        };
+        assert!(PackageScope::for_check(&mut state, &ctx, &mirror).is_none());
+        mirror.external.clear();
+        let scope = PackageScope::for_check(&mut state, &ctx, &mirror).unwrap();
+        assert_eq!(scope.selected, ["base", "leaf", "mid", "tool"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_cache_uses_the_same_directory_for_manifest_aliases() {
+        let dir = workspace("target_alias");
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let target = target_dir_for(&dir);
+        assert_eq!(target, target_dir_for(&canonical));
+        assert_eq!(target, target_dir_for(&dir.join("crates/..")));
+        assert_ne!(target, target_dir_for(&dir.join("crates/base")));
+        let existing_key = sha256_hex(canonical.to_string_lossy().as_bytes());
+        assert!(target.ends_with(&existing_key[..16]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recapture_keeps_unselected_dependencies_fresh_in_the_same_mirror() {
+        use std::time::SystemTime;
+
+        let dir = workspace("target_warm");
+        let base = "crates/base/src/lib.rs";
+        let mid = "crates/mid/src/lib.rs";
+        let projections = [base, mid]
+            .into_iter()
+            .map(|path| {
+                (
+                    path.to_owned(),
+                    Projection {
+                        path: path.into(),
+                        text: fs::read_to_string(dir.join(path)).unwrap(),
+                        map: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for path in [base, mid] {
+            fs::File::options()
+                .write(true)
+                .open(dir.join(path))
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        let mirror = Mirror {
+            scratch: fs::canonicalize(&dir).unwrap(),
+            paths: PathMap::default(),
+            workspace_mode: true,
+            scope: Some(PackageScope {
+                selected: vec!["mid".into()],
+                members: vec![
+                    ("crates/base".into(), "base".into()),
+                    ("crates/mid".into(), "mid".into()),
+                ],
+            }),
+            layout: None,
+            external: BTreeSet::new(),
+        };
+        let ctx = Ctx {
+            root: dir.clone(),
+            manifest_dir: dir.clone(),
+            scratch_parent: PathBuf::new(),
+            target_dir: dir.clone(),
+            projections: &projections,
+            ctr_of_path: &BTreeMap::new(),
+            deleted: &BTreeSet::new(),
+            all_targets: false,
+            touched: None,
+            hints: ValidateHints::default(),
+        };
+        // On Windows the old marker may use an ordinary drive path while the live mirror
+        // comes from canonicalize (a verbatim drive path).
+        fs::write(dir.join(LAST_MIRROR_MARKER), cache_path(&dir)).unwrap();
+        let modified = |path| fs::metadata(dir.join(path)).unwrap().modified().unwrap();
+        let previous_base = modified(base);
+        let previous_mid = modified(mid);
+        prepare_shared_target(&mirror, &ctx, false);
+        assert_eq!(modified(base), previous_base);
+        assert_eq!(modified(mid), previous_mid);
+        prepare_shared_target(&mirror, &ctx, true);
+        assert_eq!(modified(base), previous_base);
+        assert!(modified(mid) > previous_mid);
+        fs::write(dir.join(LAST_MIRROR_MARKER), "another mirror").unwrap();
+        prepare_shared_target(&mirror, &ctx, false);
+        assert!(modified(base) > previous_base);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Real toolchain: a leaf edit checks only `-p leaf`; a mid signature change checks `mid` and
@@ -4085,11 +4333,14 @@ mod scope_tests {
         snap.containers
             .insert(manifest.container_id.clone(), manifest);
         snap.symbols.insert(entry.symbol_id.clone(), entry);
-        let v = validate_scoped(
+        let v = validate_scoped_with_hints(
             &mut state,
             &snap,
             &set(&[leaf.as_str(), "sym_leaf_manifest"]),
             Engine::Cargo,
+            ValidateHints {
+                direct_packages_only: true,
+            },
         );
         assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
         assert_eq!(v.packages, None, "{:?}", v.to_json());
@@ -4218,6 +4469,7 @@ mod nested_path_dep_tests {
                 deleted,
                 all_targets: false,
                 touched: None,
+                hints: ValidateHints::default(),
             };
             scoped_fingerprint(&mirror, &ctx, &[], &BTreeSet::new())
         };
@@ -4587,7 +4839,7 @@ fn sync_snapshot_mirror(
     projections: &BTreeMap<String, Projection>,
     deleted: &BTreeSet<String>,
 ) -> Result<SnapshotMirror, String> {
-    let key = &sha256_hex(source_root.to_string_lossy().as_bytes())[..16];
+    let key = manifest_cache_key(source_root);
     let explicit = std::env::var_os("SACE_RS_SCRATCH_DIR").is_some();
     let cache = env_dir("SACE_RS_SCRATCH_DIR", "scratch");
     let parent = if explicit {
