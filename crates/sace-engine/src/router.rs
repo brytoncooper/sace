@@ -682,6 +682,19 @@ impl LanguageAdapter for RouterAdapter {
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped_with_hints(
+            overlay_snapshot,
+            to_check,
+            crate::adapter::ValidationHints::default(),
+        )
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: crate::adapter::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
         let mut diags: Vec<Diagnostic> = Vec::new();
         let mut groups: BTreeMap<&str, BTreeSet<SymbolId>> = BTreeMap::new();
         for sid in to_check {
@@ -719,6 +732,7 @@ impl LanguageAdapter for RouterAdapter {
         }
         for (lang, route) in &self.routes {
             let mut ids = groups.remove(lang.as_str()).unwrap_or_default();
+            let base_count = ids.len();
             let auxiliary = if ids.is_empty() {
                 route.adapter.known_validation_auxiliary_files()
             } else {
@@ -746,6 +760,9 @@ impl LanguageAdapter for RouterAdapter {
             if ids.is_empty() {
                 continue;
             }
+            let route_hints = crate::adapter::ValidationHints {
+                direct_packages_only: hints.direct_packages_only && ids.len() == base_count,
+            };
             let slice = validation_view(overlay_snapshot, lang, &auxiliary);
             let (slice, input_diags) =
                 self.with_validation_inputs(overlay_snapshot, route.adapter.as_ref(), slice, &ids);
@@ -753,7 +770,10 @@ impl LanguageAdapter for RouterAdapter {
                 diags.extend(input_diags);
                 continue;
             }
-            if let Err(more) = route.adapter.validate_scoped(&slice, &ids) {
+            if let Err(more) = route
+                .adapter
+                .validate_scoped_with_hints(&slice, &ids, route_hints)
+            {
                 diags.extend(more);
             }
         }

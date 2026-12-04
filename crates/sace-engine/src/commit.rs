@@ -2498,9 +2498,38 @@ impl CommitEngine {
             return Err(CommitError::ValidationFailed(core_diags));
         }
 
+        let direct_packages_only = ops.is_empty()
+            && order_touched.is_empty()
+            && !writes.is_empty()
+            && derived_writes.is_empty()
+            && checked_set.len() == writes.len()
+            && writes.iter().all(|(sym_id, sv)| {
+                checked_set.contains(sym_id)
+                    && sv.alive
+                    && check_snapshot.symbols.get(sym_id).is_some_and(|old| {
+                        old.alive
+                            && old.container_id == sv.container_id
+                            && old.parent_id == sv.parent_id
+                            && old.language == sv.language
+                            && old.kind == sv.kind
+                            && old.namespace == sv.namespace
+                            && old.display_name == sv.display_name
+                            && old.visibility == sv.visibility
+                            && old.face() == sv.face()
+                            && adapter.classify_compat(&old.contract, &sv.contract)
+                                == crate::adapter::CompatClass::Identical
+                    })
+            });
+
         // Adapter-specific scoped validation (type check, shadowing, structural, ordering)
         adapter
-            .validate_scoped(&overlay, &checked_set)
+            .validate_scoped_with_hints(
+                &overlay,
+                &checked_set,
+                crate::adapter::ValidationHints {
+                    direct_packages_only,
+                },
+            )
             .map_err(CommitError::ValidationFailed)?;
 
         Ok(CheckedTx {

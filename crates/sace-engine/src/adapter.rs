@@ -169,6 +169,19 @@ pub trait LanguageAdapter: Send + Sync {
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>>;
 
+    /// [`Self::validate_scoped`] with trusted engine-computed [`ValidationHints`].
+    ///
+    /// Adapters that do not inspect hints inherit the default, which delegates verbatim to
+    /// [`Self::validate_scoped`] (fail-closed).
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        _hints: ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped(overlay_snapshot, to_check)
+    }
+
     /// Pure deterministic one-way projection of a container into source files + `SymbolMap`.
     fn project_container(
         &self,
@@ -480,6 +493,16 @@ impl LanguageAdapter for DeferValidation<'_> {
         Ok(())
     }
 
+    /// Deferred like [`Self::validate_scoped`]: hints never re-enable the per-step check.
+    fn validate_scoped_with_hints(
+        &self,
+        _overlay_snapshot: &Snapshot,
+        _to_check: &BTreeSet<SymbolId>,
+        _hints: ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
+        Ok(())
+    }
+
     fn project_container(
         &self,
         snapshot: &Snapshot,
@@ -530,6 +553,10 @@ impl LanguageAdapter for DeferValidation<'_> {
 
     fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.0.analysis_seed_patterns(symbol)
+    }
+
+    fn local_analysis(&self, symbol: &SymbolVersion, container: &Container) -> Option<LocalAnalysis> {
+        self.0.local_analysis(symbol, container)
     }
 
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
@@ -647,6 +674,19 @@ pub fn count_markers(body: &str, markers: &[&str]) -> usize {
         .filter(|marker| !marker.is_empty())
         .map(|marker| body.matches(marker).count())
         .sum()
+}
+
+/// Trusted hints computed by `CommitEngine` Phase 1 for [`LanguageAdapter::validate_scoped_with_hints`].
+///
+/// Defaults to the strictest, fail-closed setting (`direct_packages_only: false`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ValidationHints {
+    /// True ONLY when engine Phase 1 verified that every written symbol existed alive at the
+    /// check base with an identical public face/contract, no container or order operations
+    /// occurred, no derived writes were produced, and `to_check` contains no reverse-impacted
+    /// dependents. Adapters may still fail closed to wider validation whenever language-specific
+    /// semantics require it.
+    pub direct_packages_only: bool,
 }
 
 /// Repository inputs needed in addition to local members and their existing references.
@@ -1147,6 +1187,21 @@ pub(crate) mod test_support {
         let check = BTreeSet::from(["s".to_string()]);
         assert!(inner.validate_scoped(&snapshot, &check).is_err());
         assert_eq!(deferred.validate_scoped(&snapshot, &check), Ok(()));
+        for direct_packages_only in [false, true] {
+            let hints = super::ValidationHints {
+                direct_packages_only,
+            };
+            assert!(
+                inner
+                    .validate_scoped_with_hints(&snapshot, &check, hints)
+                    .is_err()
+            );
+            assert_eq!(
+                deferred.validate_scoped_with_hints(&snapshot, &check, hints),
+                Ok(()),
+                "hints never re-enable a deferred check"
+            );
+        }
         assert_eq!(deferred.language(), "toy");
         assert_eq!(deferred.soundness_mode(), SoundnessMode::DynamicPartial);
         assert_eq!(deferred.test_probe_markers(), vec!["@@check".to_string()]);

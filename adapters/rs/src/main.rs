@@ -266,7 +266,20 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
             let snap: Snapshot = decode(params, "snapshot")?;
             let to_check: BTreeSet<String> = decode(params, "to_check")?;
             let engine = check::Engine::select(params.get("engine").and_then(Value::as_str))?;
-            Ok(check::validate_scoped(state, &snap, &to_check, engine).to_json())
+            let direct_packages_only = params
+                .get("direct_packages_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(check::validate_scoped_with_hints(
+                state,
+                &snap,
+                &to_check,
+                engine,
+                check::ValidateHints {
+                    direct_packages_only,
+                },
+            )
+            .to_json())
         }
         "impacted" => {
             let snap: Snapshot = decode(params, "snapshot")?;

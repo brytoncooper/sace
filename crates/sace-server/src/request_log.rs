@@ -70,15 +70,17 @@ pub(crate) fn now() -> Instant {
     Instant::now()
 }
 
+fn parse_slow_request_ms(raw: Option<&str>) -> Duration {
+    Duration::from_millis(
+        raw.and_then(|value| value.trim().parse().ok())
+            .unwrap_or(1_000),
+    )
+}
+
 fn slow_request_threshold() -> Duration {
     static THRESHOLD: OnceLock<Duration> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
-        Duration::from_millis(
-            std::env::var("SACE_SLOW_REQUEST_MS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1_000),
-        )
+        parse_slow_request_ms(std::env::var("SACE_SLOW_REQUEST_MS").ok().as_deref())
     })
 }
 
@@ -164,10 +166,23 @@ pub(crate) fn log_wait(repo: &str, resource: &'static str, start: Instant) {
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestLog, wait_line};
+    use super::{RequestLog, parse_slow_request_ms, wait_line};
     use http::StatusCode;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn parse_slow_request_ms_defaults_on_missing_or_invalid_values() {
+        assert_eq!(parse_slow_request_ms(None), Duration::from_secs(1));
+        assert_eq!(parse_slow_request_ms(Some("")), Duration::from_secs(1));
+        assert_eq!(parse_slow_request_ms(Some("-1")), Duration::from_secs(1));
+        assert_eq!(parse_slow_request_ms(Some("abc")), Duration::from_secs(1));
+        assert_eq!(parse_slow_request_ms(Some("0")), Duration::ZERO);
+        assert_eq!(
+            parse_slow_request_ms(Some(" 250 ")),
+            Duration::from_millis(250)
+        );
+    }
 
     #[test]
     fn fast_success_is_quiet_and_threshold_is_inclusive() {

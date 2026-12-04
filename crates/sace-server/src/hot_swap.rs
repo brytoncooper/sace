@@ -139,6 +139,10 @@ impl LanguageAdapter for AdapterSlot {
         self.current().validation_auxiliary_files()
     }
 
+    fn known_validation_auxiliary_files(&self) -> Vec<String> {
+        self.current().known_validation_auxiliary_files()
+    }
+
     fn validation_referenced_paths(
         &self,
         snapshot: &Snapshot,
@@ -152,6 +156,19 @@ impl LanguageAdapter for AdapterSlot {
         &self,
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped_with_hints(
+            overlay_snapshot,
+            to_check,
+            sace_engine::ValidationHints::default(),
+        )
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: sace_engine::ValidationHints,
     ) -> Result<(), Vec<Diagnostic>> {
         let _permit = self
             .validation_scheduler
@@ -168,7 +185,8 @@ impl LanguageAdapter for AdapterSlot {
             })
             .transpose()?;
         let _active = self.validation.as_ref().map(ValidationActivity::enter);
-        self.current().validate_scoped(overlay_snapshot, to_check)
+        self.current()
+            .validate_scoped_with_hints(overlay_snapshot, to_check, hints)
     }
 
     fn project_container(
@@ -222,6 +240,14 @@ impl LanguageAdapter for AdapterSlot {
 
     fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.current().analysis_seed_patterns(symbol)
+    }
+
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &sace_model::Container,
+    ) -> Option<sace_engine::LocalAnalysis> {
+        self.current().local_analysis(symbol, container)
     }
 
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {

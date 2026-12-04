@@ -135,6 +135,14 @@ fn module_dir(path: &str) -> &str {
     }
 }
 
+fn module_dir_for(path: &str, explicit_path: bool) -> &str {
+    if explicit_path {
+        parent(path)
+    } else {
+        module_dir(path)
+    }
+}
+
 fn normalize(dir: &str, rel: &str) -> Option<String> {
     if rel.starts_with(['/', '\\']) || rel.contains(':') {
         return None;
@@ -192,28 +200,30 @@ fn declaration_target(
     name: &str,
     attr: Option<&str>,
     paths: &BTreeSet<&str>,
+    explicit_path: bool,
 ) -> Option<String> {
     if let Some(rel) = attr {
-        return normalize(&attribute_dir(file, inline), rel)
+        return normalize(&attribute_dir(file, inline, explicit_path), rel)
             .filter(|path| paths.contains(path.as_str()));
     }
-    let dir = scope_dir(file, inline);
+    let dir = scope_dir(file, inline, explicit_path);
     default_candidates(&dir, name)
         .into_iter()
         .find(|path| paths.contains(path.as_str()))
 }
 
-fn scope_dir(file: &str, inline: &[String]) -> String {
-    inline
-        .iter()
-        .fold(module_dir(file).to_string(), |dir, name| join(&dir, name))
+fn scope_dir(file: &str, inline: &[String], explicit_path: bool) -> String {
+    inline.iter().fold(
+        module_dir_for(file, explicit_path).to_string(),
+        |dir, name| join(&dir, name),
+    )
 }
 
-fn attribute_dir(file: &str, inline: &[String]) -> String {
+fn attribute_dir(file: &str, inline: &[String], explicit_path: bool) -> String {
     if inline.is_empty() {
         parent(file).to_string()
     } else {
-        scope_dir(file, inline)
+        scope_dir(file, inline, explicit_path)
     }
 }
 
@@ -223,13 +233,16 @@ struct Declaration {
     inline: Vec<String>,
     old_name: String,
     new_name: String,
+    old_has_attr: bool,
 }
 
 struct ModuleDeclarations<'a> {
     file: &'a str,
+    explicit_path: bool,
     paths: &'a BTreeSet<&'a str>,
     renames: &'a BTreeMap<String, String>,
     parents: &'a mut BTreeMap<String, Declaration>,
+    explicit_targets: &'a mut BTreeSet<String>,
     inline: Vec<String>,
     ambiguous: &'a mut BTreeSet<String>,
 }
@@ -246,9 +259,18 @@ impl<'ast> Visit<'ast> for ModuleDeclarations<'_> {
             return;
         }
         let attr = path_attribute(item).map(|(_, lit)| lit.value());
-        if let Some(target) =
-            declaration_target(self.file, &self.inline, &name, attr.as_deref(), self.paths)
-        {
+        if let Some(target) = declaration_target(
+            self.file,
+            &self.inline,
+            &name,
+            attr.as_deref(),
+            self.paths,
+            self.explicit_path,
+        ) {
+            let old_has_attr = attr.is_some();
+            if old_has_attr {
+                self.explicit_targets.insert(target.clone());
+            }
             let new_name = if attr.is_none() {
                 self.renames
                     .get(&target)
@@ -262,12 +284,55 @@ impl<'ast> Visit<'ast> for ModuleDeclarations<'_> {
                 inline: self.inline.clone(),
                 old_name: name,
                 new_name,
+                old_has_attr,
             };
             if self.parents.insert(target.clone(), declaration).is_some() {
                 self.ambiguous.insert(target);
             }
         }
     }
+}
+
+fn will_have_explicit_path(
+    file: &str,
+    parents: &BTreeMap<String, Declaration>,
+    renames: &BTreeMap<String, String>,
+    paths: &BTreeSet<&str>,
+    memo: &mut BTreeMap<String, bool>,
+    depth: usize,
+) -> bool {
+    if let Some(&cached) = memo.get(file) {
+        return cached;
+    }
+    if depth > 128 {
+        return false;
+    }
+    let Some(decl) = parents.get(file) else {
+        memo.insert(file.to_string(), false);
+        return false;
+    };
+    let explicit = if decl.old_has_attr {
+        true
+    } else {
+        let parent_explicit =
+            will_have_explicit_path(&decl.file, parents, renames, paths, memo, depth + 1);
+        let parent_output = renames.get(&decl.file).map_or_else(
+            || paths.get(decl.file.as_str()).copied().unwrap_or(&decl.file),
+            String::as_str,
+        );
+        let target_output = renames
+            .get(file)
+            .map_or_else(|| paths.get(file).copied().unwrap_or(file), String::as_str);
+        let uses_default = default_candidates(
+            &scope_dir(parent_output, &decl.inline, parent_explicit),
+            &decl.new_name,
+        )
+        .iter()
+        .any(|candidate| candidate == target_output);
+        !uses_default
+    };
+    memo.insert(file.to_string(), explicit);
+    explicit
 }
 
 fn module_keys(
@@ -299,6 +364,8 @@ struct Workspace<'a> {
     paths: BTreeSet<&'a str>,
     renames: BTreeMap<String, String>,
     parents: BTreeMap<String, Declaration>,
+    old_explicit_path: BTreeSet<String>,
+    new_explicit_path: BTreeSet<String>,
     modules: BTreeMap<ModKey, ModKey>,
     crates: BTreeMap<String, Option<String>>,
 }
@@ -406,18 +473,21 @@ impl Source<'_> {
         let name = item.ident.to_string();
         let attr = path_attribute(item);
         let explicit = attr.map(|(_, lit)| lit.value());
+        let old_explicit = self.workspace.old_explicit_path.contains(self.path);
         let Some(target) = declaration_target(
             self.path,
             &self.inline,
             &name,
             explicit.as_deref(),
             &self.workspace.paths,
+            old_explicit,
         ) else {
             return;
         };
         let output = self.workspace.moved(&target);
         let file = self.workspace.moved(self.path);
-        if output == target && file == self.path {
+        let new_explicit = self.workspace.new_explicit_path.contains(self.path);
+        if output == target && file == self.path && old_explicit == new_explicit {
             return;
         }
         let Some(decl) = self.workspace.parents.get(&target) else {
@@ -430,11 +500,12 @@ impl Source<'_> {
                 self.name = Some(new_name.clone());
             }
         }
-        let uses_default = default_candidates(&scope_dir(file, &self.inline), new_name)
-            .iter()
-            .any(|candidate| candidate == output);
+        let uses_default =
+            default_candidates(&scope_dir(file, &self.inline, new_explicit), new_name)
+                .iter()
+                .any(|candidate| candidate == output);
         if let Some((_, lit)) = attr {
-            let dir = attribute_dir(file, &self.inline);
+            let dir = attribute_dir(file, &self.inline, new_explicit);
             if normalize(&dir, &lit.value()).as_deref() != Some(output) {
                 self.replace(lit.span(), format!("{:?}", relative(&dir, output)));
                 self.warn(
@@ -444,7 +515,7 @@ impl Source<'_> {
                 );
             }
         } else if !uses_default {
-            let dir = attribute_dir(file, &self.inline);
+            let dir = attribute_dir(file, &self.inline, new_explicit);
             let start = item.span().byte_range().start;
             self.edits.push(Edit {
                 range: start..start,
@@ -472,13 +543,28 @@ impl<'ast> Visit<'ast> for Source<'_> {
         }
     }
 
+    fn visit_vis_restricted(&mut self, vis: &'ast syn::VisRestricted) {
+        // Bare `pub(crate)`, `pub(self)`, and `pub(super)` omit `in` and preserve module
+        // attachment across moves; rewriting them to `pub(crate::...)` without `in` is invalid
+        // Rust syntax. Only rewrite explicit `pub(in <path>)` visibilities.
+        if vis.in_token.is_some() {
+            self.visit_path(&vis.path);
+        }
+    }
+
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let identifiers: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        // Single-segment paths include method receivers (`self`, `self.field`, `self.method()`),
+        // never multi-segment `self::...` or `super::...` module paths.
+        if identifiers.len() <= 1 {
+            visit::visit_path(self, path);
+            return;
+        }
         if let Some(next) = self.workspace.rewrite_path(
             &identifiers,
             &self.old,
             &self.new,
-            path.leading_colon.is_none() && identifiers.len() > 1,
+            path.leading_colon.is_none(),
         ) {
             let unchanged = identifiers
                 .iter()
@@ -569,7 +655,13 @@ impl<'ast> Visit<'ast> for Source<'_> {
                         "include path may need updating after the Rust move",
                     );
                 }
-            } else if mac.tokens.to_string().contains("CARGO_MANIFEST_DIR") {
+            } else if mac.tokens.to_string().contains("CARGO_MANIFEST_DIR")
+                && (self.workspace.renames.contains_key(self.path)
+                    || self.workspace.renames.keys().any(|from| {
+                        let name = from.rsplit('/').next().unwrap_or(from);
+                        mac.tokens.to_string().contains(name)
+                    }))
+            {
                 self.warn(
                     mac.span(),
                     mac.tokens.to_string(),
@@ -577,6 +669,7 @@ impl<'ast> Visit<'ast> for Source<'_> {
                 );
             }
         }
+        visit::visit_macro(self, mac);
     }
 }
 
@@ -735,33 +828,53 @@ pub fn plan(
     let paths = containers.iter().map(|c| c.path_meta.as_str()).collect();
     let renames = expand(&paths, moves)?;
     let by_container = snapshot.symbols_by_container();
-    let mut parents = BTreeMap::new();
-    let mut ambiguous = BTreeSet::new();
-    for c in &containers {
-        for sv in by_container
-            .get(c.container_id.as_str())
-            .into_iter()
-            .flatten()
-        {
-            if sv.kind == "mod"
-                && let Ok(syntax) = syn::parse_file(&sv.body)
+    let mut old_explicit_path = BTreeSet::new();
+    let mut parents;
+    let mut ambiguous;
+    loop {
+        parents = BTreeMap::new();
+        ambiguous = BTreeSet::new();
+        let mut next_explicit = BTreeSet::new();
+        for c in &containers {
+            let explicit_path = old_explicit_path.contains(&c.path_meta);
+            for sv in by_container
+                .get(c.container_id.as_str())
+                .into_iter()
+                .flatten()
             {
-                ModuleDeclarations {
-                    file: &c.path_meta,
-                    paths: &paths,
-                    renames: &renames,
-                    parents: &mut parents,
-                    inline: Vec::new(),
-                    ambiguous: &mut ambiguous,
+                if sv.kind == "mod"
+                    && let Ok(syntax) = syn::parse_file(&sv.body)
+                {
+                    ModuleDeclarations {
+                        file: &c.path_meta,
+                        explicit_path,
+                        paths: &paths,
+                        renames: &renames,
+                        parents: &mut parents,
+                        explicit_targets: &mut next_explicit,
+                        inline: Vec::new(),
+                        ambiguous: &mut ambiguous,
+                    }
+                    .visit_file(&syntax);
                 }
-                .visit_file(&syntax);
             }
         }
+        if next_explicit == old_explicit_path {
+            break;
+        }
+        old_explicit_path = next_explicit;
     }
     if let Some(path) = ambiguous.iter().find(|path| renames.contains_key(*path)) {
         return Err(format!(
             "Rust module `{path}` has multiple declaring modules"
         ));
+    }
+    let mut explicit_memo = BTreeMap::new();
+    let mut new_explicit_path = BTreeSet::new();
+    for path in &paths {
+        if will_have_explicit_path(path, &parents, &renames, &paths, &mut explicit_memo, 0) {
+            new_explicit_path.insert((*path).to_string());
+        }
     }
     let mut modules = BTreeMap::new();
     let mut keys = BTreeMap::new();
@@ -810,6 +923,8 @@ pub fn plan(
     let workspace = Workspace {
         paths,
         parents,
+        old_explicit_path,
+        new_explicit_path,
         renames,
         modules,
         crates: crate_names(&crates, root),
@@ -1090,6 +1205,117 @@ mod tests {
         assert_eq!(
             result["file_rewrites"][0]["symbol_rewrites"][0]["symbol_id"],
             module.symbol_id
+        );
+    }
+
+    #[test]
+    fn preserves_self_receivers_and_restricted_visibilities_in_moved_files() {
+        let f = Fixture::new(&[
+            ("src/lib.rs", "pub mod first;\n"),
+            ("src/first.rs", "pub mod child;\n"),
+            (
+                "src/first/child.rs",
+                concat!(
+                    "pub(super) struct Boxed { val: u32 }\n",
+                    "pub(self) fn helper() -> u32 { 1 }\n",
+                    "pub(in crate::first) fn scoped() -> u32 { self::helper() }\n",
+                    "impl Boxed {\n",
+                    "    pub(super) fn read(&self) -> u32 { self.val + self.extra() }\n",
+                    "    fn extra(&self) -> u32 { self.val }\n",
+                    "    pub(super) fn into_self(self) -> Self { self }\n",
+                    "}\n",
+                ),
+            ),
+        ]);
+        let snapshot = crate::import::import_repo(&f.0).unwrap();
+        let moves = vec![
+            MoveRequest {
+                from_path: "src/first.rs".into(),
+                to_path: "src/next.rs".into(),
+            },
+            MoveRequest {
+                from_path: "src/first".into(),
+                to_path: "src/next".into(),
+            },
+        ];
+        let result = plan(&snapshot, &moves, Some(&f.0)).unwrap();
+        let value = serde_json::to_value(&result).unwrap();
+        let child_rewrites: Vec<String> = value["container_renames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["to_path"] == "src/next/child.rs")
+            .flat_map(|r| r["symbol_rewrites"].as_array().unwrap().iter())
+            .map(|sr| sr["body"].as_str().unwrap().to_string())
+            .collect();
+        let joined = child_rewrites.join("\n");
+        // Every rewritten symbol must stay valid Rust syntax: no `crate::...` replacing `self`,
+        // no `pub(crate::...)` missing `in`.
+        for body in &child_rewrites {
+            assert!(
+                syn::parse_file(body).is_ok(),
+                "rewritten body is invalid Rust:\n{body}"
+            );
+        }
+        assert!(
+            !joined.contains("pub(crate::"),
+            "bare pub(super)/pub(self) must never become invalid pub(crate::...):\n{joined}"
+        );
+        assert!(
+            !joined.contains("crate::next::child.val")
+                && !joined.contains("crate::next::child.extra")
+                && !joined.contains("{ crate::next::child }"),
+            "bare `self` receiver must never be rewritten:\n{joined}"
+        );
+        assert!(
+            joined.contains("pub(in crate::next) fn scoped"),
+            "explicit `pub(in crate::first)` must rewrite to `pub(in crate::next)`:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn explicit_path_parent_uses_parent_dir_for_child_mod_declarations() {
+        let f = Fixture::new(&[
+            ("src/lib.rs", "pub mod foo;\n"),
+            ("src/foo.rs", "pub mod child;\n"),
+            ("src/foo/child.rs", "pub fn val() -> u32 { 7 }\n"),
+        ]);
+        let snapshot = crate::import::import_repo(&f.0).unwrap();
+        let moves = vec![
+            MoveRequest {
+                from_path: "src/foo.rs".into(),
+                to_path: "src/sub/foo.rs".into(),
+            },
+            MoveRequest {
+                from_path: "src/foo/child.rs".into(),
+                to_path: "src/sub/foo/child.rs".into(),
+            },
+        ];
+        let result = plan(&snapshot, &moves, Some(&f.0)).unwrap();
+        let value = serde_json::to_value(&result).unwrap();
+        let lib_rewrite = value["file_rewrites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "src/lib.rs")
+            .expect("src/lib.rs rewritten");
+        assert!(
+            lib_rewrite
+                .to_string()
+                .contains("#[path = \\\"sub/foo.rs\\\"]"),
+            "src/lib.rs should attach #[path = \"sub/foo.rs\"]: {lib_rewrite}"
+        );
+        let foo_rename = value["container_renames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["to_path"] == "src/sub/foo.rs")
+            .expect("src/sub/foo.rs must rewrite pub mod child with #[path]");
+        assert!(
+            foo_rename
+                .to_string()
+                .contains("#[path = \\\"foo/child.rs\\\"]"),
+            "src/sub/foo.rs loaded via #[path] resolves child mods relative to src/sub/: {foo_rename}"
         );
     }
 }
