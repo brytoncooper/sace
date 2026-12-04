@@ -476,6 +476,52 @@ fn import_line_names(lines: &[String]) -> (BTreeSet<&str>, bool) {
     (names, wildcard)
 }
 
+/// Containers an added / removed import line can newly bind a member of `members` to, which the
+/// dependency closure (existing edges + `dep_order`) does not reach yet:
+/// - every container defining a live symbol named by a line token the members mention;
+/// - for a wildcard / glob line (whose bound names are not spelled out), every container whose
+///   file stem or parent directory is one of the line's tokens (the imported module).
+///
+/// An over-approximation only widens the analysis slice; it never drops an input.
+fn import_target_seeds<'a>(
+    store: &dyn ObjectStore,
+    snapshot_id: &str,
+    names: &BTreeSet<&str>,
+    wildcard: bool,
+    members: impl Iterator<Item = &'a SymbolVersion>,
+) -> Result<BTreeSet<ContainerId>, CommitError> {
+    let mut mentioned: BTreeSet<String> = BTreeSet::new();
+    for sv in members {
+        mentioned.extend(
+            identifier_tokens(&sv.body)
+                .into_iter()
+                .filter(|token| names.contains(token))
+                .map(str::to_string),
+        );
+    }
+    let mut seeds: BTreeSet<ContainerId> = store
+        .symbols_named_in_snapshot(snapshot_id, &mentioned)?
+        .into_values()
+        .map(|sv| sv.container_id)
+        .collect();
+    if wildcard {
+        for path in store.container_paths_in_snapshot(snapshot_id)? {
+            let mut segments = path.rsplit('/');
+            let stem = segments
+                .next()
+                .and_then(|file| file.split('.').next())
+                .unwrap_or_default();
+            let parent = segments.next().unwrap_or_default();
+            if (names.contains(stem) || names.contains(parent))
+                && let Some(cid) = store.find_container_by_path_in_snapshot(snapshot_id, &path)?
+            {
+                seeds.insert(cid);
+            }
+        }
+    }
+    Ok(seeds)
+}
+
 /// `c` with `external_imports` replaced (rehashed).
 fn with_imports(c: &Container, imports: &[String]) -> Container {
     let mut next = c.clone();
@@ -2059,8 +2105,18 @@ impl CommitEngine {
         }
         .container(&container_id)?;
         let live = Self::staged_live_members(store, tx, &container_id)?;
+        let (names, wildcard) = import_line_names(&changed_lines);
         let mut seeds = Self::tx_seed_containers(tx, &[container_id.as_str()]);
         seeds.extend(disk_drift_seeds(store, &tx.target_ref));
+        // The closure follows only EXISTING edges and `dep_order`, so a target an added line
+        // newly binds is not in it yet: seed it explicitly, or re-analysis cannot bind to it.
+        seeds.extend(import_target_seeds(
+            store,
+            &tx.base_snapshot_id,
+            &names,
+            wildcard,
+            live.values(),
+        )?);
         let base_slice = store.get_closure_snapshot(&tx.base_snapshot_id, &seeds)?;
 
         let tx = self
@@ -2082,7 +2138,6 @@ impl CommitEngine {
             None,
         );
         let mut restaged: Vec<SymbolVersion> = Vec::new();
-        let (names, wildcard) = import_line_names(&changed_lines);
         for sv in live.values() {
             let current = overlay.symbols.get(&sv.symbol_id).unwrap_or(sv);
             // Only a member mentioning a name bound by an added / removed line can rebind

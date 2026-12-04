@@ -209,7 +209,7 @@ pub trait LanguageAdapter: Send + Sync {
     /// (`Err`) rather than guess: a dropped edge or stale contract is a soundness hole.
     ///
     /// The default keeps the stored values, which is correct ONLY for adapters whose `refs` and
-    /// `contract` are not derived from the body (e.g. the DST `MockAdapter`).
+    /// `contract` are not derived from the body.
     fn analyze_symbol(
         &self,
         _overlay_snapshot: &Snapshot,
@@ -555,7 +555,11 @@ impl LanguageAdapter for DeferValidation<'_> {
         self.0.analysis_seed_patterns(symbol)
     }
 
-    fn local_analysis(&self, symbol: &SymbolVersion, container: &Container) -> Option<LocalAnalysis> {
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &Container,
+    ) -> Option<LocalAnalysis> {
         self.0.local_analysis(symbol, container)
     }
 

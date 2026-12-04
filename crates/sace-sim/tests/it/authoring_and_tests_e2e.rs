@@ -2246,7 +2246,18 @@ fn authored_ids_survive_export_edit_and_sync_from_git() {
 /// newly bound target is caught as a dangling reference instead of landing a broken commit.
 #[test]
 fn import_update_restages_untouched_members_and_guards_their_new_edges() {
-    let repo = unique_tmp("py_restage");
+    restage_on_import_update("py_restage", "from .strings import shout");
+}
+
+/// The same through a wildcard import, whose bound names the line does not spell out: the
+/// O(k) delta store must still put the imported module in the re-analysis slice.
+#[test]
+fn wildcard_import_update_restages_untouched_members() {
+    restage_on_import_update("py_restage_glob", "from .strings import *");
+}
+
+fn restage_on_import_update(tag: &str, line: &str) {
+    let repo = unique_tmp(tag);
     write_files(
         &repo,
         &[
@@ -2269,14 +2280,14 @@ fn import_update_restages_untouched_members_and_guards_their_new_edges() {
         !greet.resolved_deps().contains(&shout),
         "fixture: `shout` must start unbound"
     );
-    let tmp = unique_tmp("py_restage_db");
+    let tmp = unique_tmp(&format!("{tag}_db"));
     for kind in [StoreKind::Sqlite, StoreKind::Memory] {
         let mut mcp = Mcp::new(open_store(kind, root.clone(), &tmp), &adapter, Some(&repo));
         let tx = mcp.begin("agent");
         let r = mcp.ok(
             "agent",
             "update_container_imports",
-            json!({ "tx_id": tx, "path": "calc/greet.py", "add": ["from .strings import shout"] }),
+            json!({ "tx_id": tx, "path": "calc/greet.py", "add": [line] }),
         );
         assert_eq!(
             r["restaged_symbols"],
