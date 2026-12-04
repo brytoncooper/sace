@@ -6,7 +6,7 @@ const BEGIN: &str = "<!-- sace:begin -->";
 const END: &str = "<!-- sace:end -->";
 
 pub(super) fn configure(root: &Path, args: &[&str], client: Option<&str>) -> super::Result<()> {
-    configure_with_options(root, args, client, Some(sace_mcp::ToolProfile::Core))
+    configure_with_options(root, args, client, Some(sace_mcp::ToolProfile::default()))
 }
 
 pub(super) fn configure_with_options(
@@ -62,7 +62,7 @@ fn write_agent_docs(root: &Path, profile: sace_mcp::ToolProfile) -> super::Resul
     let (workflow, export) = if profile == sace_mcp::ToolProfile::Sgp {
         (
             r"- Use `sgp` (Symbol Graph Protocol) with `tx.ref` set to the shared SACE branch and `auto_rebase: true`. Batch exploration, then run `edit`, `test`, and `commit` steps in one pipeline.",
-            "\n- In SGP, use a `diff` step with `from`, `to`, and `seam_signals: true` for the post-wave check. Use a client connected with `--profile core` for `export_pr` if your client only exposes `sgp`.",
+            "\n- In SGP, use a `diff` step with `from`, `to`, and `seam_signals: true` for the post-wave check. Use a `pr` step to export pull requests.",
         )
     } else {
         (

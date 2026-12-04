@@ -364,6 +364,27 @@ async fn boot_server_on_clock(
     tune: impl FnOnce(&mut registry::RegistryConfig),
     clock: Arc<dyn sace_engine::Clock>,
 ) -> TestServer {
+    // These tests drive canonical tools directly: opt out of the enforced default `sgp` profile.
+    boot_server_with_profile(
+        tag,
+        repos,
+        file_tokens,
+        tune,
+        clock,
+        sace_mcp::ToolProfile::Core,
+    )
+    .await
+}
+
+/// [`boot_server_on_clock`] serving `tool_profile` (`ServerConfig::tool_profile`) by default.
+async fn boot_server_with_profile(
+    tag: &str,
+    repos: &[&str],
+    file_tokens: bool,
+    tune: impl FnOnce(&mut registry::RegistryConfig),
+    clock: Arc<dyn sace_engine::Clock>,
+    tool_profile: sace_mcp::ToolProfile,
+) -> TestServer {
     let dir = scratch_dir(tag);
     let mut config = registry::RegistryConfig::new(dir.join("data"));
     config.compiler.max_workers = 1;
@@ -379,6 +400,7 @@ async fn boot_server_on_clock(
     let state = AppState::new(
         ServerConfig {
             data_dir: dir.join("data"),
+            tool_profile,
             ..ServerConfig::default()
         },
         Arc::new(if file_tokens {
@@ -3633,6 +3655,7 @@ async fn reboot_server(dir: &Path) -> TestServer {
     let state = AppState::new(
         ServerConfig {
             data_dir: dir.join("data"),
+            tool_profile: sace_mcp::ToolProfile::Core,
             ..ServerConfig::default()
         },
         Arc::new(auth::TokenStore::new()),
@@ -4670,6 +4693,7 @@ export const real = "café";
         let state = AppState::new(
             ServerConfig {
                 data_dir: dir.join("data"),
+                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,
@@ -5883,6 +5907,156 @@ mod scoped_policy_tests {
             }
         }
     }
+}
+
+/// A server on the default `ServerConfig` serves the enforced `sgp` profile over real HTTPS:
+/// only `sgp` is listed and callable, its new `move` / `preview` / `impacted` / `export_git`
+/// steps run with per-step RBAC, and `?profile=full` stays the explicit escape hatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_server_profile_is_sgp_only_over_https() {
+    assert_eq!(
+        ServerConfig::default().tool_profile,
+        sace_mcp::ToolProfile::Sgp
+    );
+    let server = boot_server_with_profile(
+        "sgp-only",
+        &["repo-a"],
+        false,
+        |_| {},
+        Arc::new(sace_mcp::SystemClock),
+        ServerConfig::default().tool_profile,
+    )
+    .await;
+    let commit = server.token("sgp-committer", auth::Role::Commit, &["repo-a"]);
+    let admin = server.token("sgp-admin", auth::Role::Admin, &["repo-a"]);
+    let agent = server.mcp("repo-a", &commit).await;
+    let operator = server.mcp("repo-a", &admin).await;
+
+    let id = agent.next_id.fetch_add(1, Ordering::Relaxed);
+    let listed = parse_mcp_body(
+        &agent
+            .post(
+                &json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" }),
+                None,
+            )
+            .await,
+    );
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("sgp")], "{listed}");
+    for (client, tool, arguments) in [
+        (&agent, "head", json!({})),
+        (&agent, "read_container", json!({ "path": "app.py" })),
+        (
+            &agent,
+            "write_file",
+            json!({ "tx_id": 1, "path": "x.py", "content": "" }),
+        ),
+        (&operator, "head", json!({})),
+    ] {
+        let (resp, rpc) = client.call_raw(tool, &arguments, None).await;
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{tool}: {rpc}");
+        assert_eq!(rpc["error"]["code"], -32003, "{tool}: {rpc}");
+        assert_eq!(
+            rpc["error"]["message"],
+            format!("tool `{tool}` is disabled under the `sgp` profile; use `sgp`")
+        );
+    }
+
+    let explored = agent
+        .ok(
+            "sgp",
+            json!({ "steps": [
+                { "op": "head" },
+                { "id": "hit", "op": "search", "query": "sym_01" },
+                { "op": "read", "target": "app.py::sym_01" },
+                { "op": "impacted", "target": "app.py::sym_01" },
+            ] }),
+        )
+        .await;
+    let plan = &explored["steps"][3]["result"];
+    assert!(plan["tests"].is_array(), "{explored}");
+    assert!(
+        plan["symbol_ids"].is_array() && plan["paths"].is_array(),
+        "{explored}"
+    );
+
+    let staged = agent
+        .ok(
+            "sgp",
+            json!({ "tx": { "ref": "main" }, "steps": [
+                { "op": "edit", "target": "app.py::sym_01", "old": "return 1", "new": "return 101" },
+                { "op": "preview" },
+                { "op": "impacted" },
+            ] }),
+        )
+        .await;
+    assert!(
+        staged["steps"][1]["result"]["would_commit"].is_boolean(),
+        "{staged}"
+    );
+    assert!(staged["steps"][2]["result"]["tests"].is_array(), "{staged}");
+    assert_eq!(staged["tx_alive"], true, "{staged}");
+    let tx_id = staged["tx_id"].clone();
+    let committed = agent
+        .ok(
+            "sgp",
+            json!({ "tx": { "tx_id": tx_id }, "steps": [{ "op": "commit", "message": "sgp-only edit" }] }),
+        )
+        .await;
+    assert!(
+        committed["steps"][0]["result"]["commit_id"].is_string(),
+        "{committed}"
+    );
+
+    // `move(dry_run)` reaches the adapter's planner (the Python sidecar has none) and stages
+    // nothing; a full move is covered in-process by `mcp_move_containers`.
+    let planned = agent
+        .tool(
+            "sgp",
+            json!({ "steps": [{ "op": "move", "dry_run": true,
+                                "moves": [{ "from_path": "util.py", "to_path": "helpers.py" }] }] }),
+        )
+        .await;
+    assert_eq!(planned["result"]["error"]["op"], "move", "{planned}");
+    assert!(
+        planned["result"]["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("plan_move_containers"),
+        "{planned}"
+    );
+    assert_eq!(planned["result"]["tx_alive"], false, "{planned}");
+
+    // `export_git` stays Admin-only inside a pipeline.
+    let out_dir = server.dir.join("sgp-export");
+    let denied = agent
+        .tool(
+            "sgp",
+            json!({ "steps": [{ "op": "export_git", "out_dir": out_dir }] }),
+        )
+        .await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
+    assert!(!out_dir.exists());
+    let exported = operator
+        .ok(
+            "sgp",
+            json!({ "steps": [{ "op": "export_git", "out_dir": out_dir }] }),
+        )
+        .await;
+    assert_eq!(exported["tx_alive"], false, "{exported}");
+    let app = std::fs::read_to_string(out_dir.join("app.py")).unwrap();
+    assert!(app.contains("return 101"), "{app}");
+
+    // Explicit `?profile=full` is the escape hatch for diagnostics and harnesses.
+    let mut full = server.mcp("repo-a", &commit).await;
+    full.path.push_str("?profile=full");
+    assert!(full.ok("head", json!({})).await["commit_id"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

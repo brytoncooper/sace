@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -76,6 +77,20 @@ class SaceEndpoint:
     server_bin: str | None = None
     _local: threading.local = field(default_factory=threading.local, init=False, compare=False, repr=False)
 
+    @property
+    def harness_url(self) -> str:
+        """The MCP URL of the harness's own calls: ``url`` pinned to ``?profile=full``.
+
+        Agents get ``url`` (SGP-only on a default server, which refuses every other
+        ``tools/call``); harness bookkeeping (``log_commits``, ``diff_refs``, ``gc_sweep``,
+        ``delete_branch``, ...) needs the canonical tools, so it opts into ``full``.
+        """
+        parts = urllib.parse.urlsplit(self.url)
+        query = [(key, value) for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+                 if key != "profile"]
+        query.append(("profile", "full"))
+        return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
     def _post(self, method: str, params: dict[str, Any], *, notification: bool = False
               ) -> tuple[dict[str, Any], str | None]:
         request = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -89,7 +104,7 @@ class SaceEndpoint:
         if session:
             headers["Mcp-Session-Id"] = session
             headers["MCP-Protocol-Version"] = self._local.protocol
-        req = urllib.request.Request(self.url, data=json.dumps(request).encode(), headers=headers)
+        req = urllib.request.Request(self.harness_url, data=json.dumps(request).encode(), headers=headers)
         with urllib.request.urlopen(req, timeout=310) as response:
             session = response.headers.get("Mcp-Session-Id", session)
             if notification:

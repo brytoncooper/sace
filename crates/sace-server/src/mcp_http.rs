@@ -292,7 +292,8 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
         DEFAULT_PROGRESS_INTERVAL
     }
 
-    /// `tools/list` profile of requests without `?profile=` (default [`ToolProfile::Core`]).
+    /// Tool profile of requests without `?profile=` (default [`ToolProfile::Sgp`]: `tools/list`
+    /// advertises only `sgp` and external `tools/call` refuses every other tool).
     fn tool_profile(&self) -> ToolProfile {
         ToolProfile::default()
     }
@@ -329,8 +330,10 @@ pub fn tools_for_role(role: Role) -> Vec<Value> {
 }
 
 /// `tools/list` for `role` under `profile` (#72): the profile's allowlist intersected with what
-/// `role` may call. A profile only shrinks the advertised list; `tools/call` is still gated by
-/// [`required_role`] alone, so hidden tools stay callable by name.
+/// `role` may call. `full` / `core` / `graph` only shrink the advertised list (hidden tools stay
+/// callable by name, gated by [`required_role`]); under `sgp`, external `tools/call` also
+/// refuses every tool but `sgp` ([`refuse_outside_profile`]), while the pipeline's own steps
+/// keep their per-tool [`required_role`] checks.
 #[must_use]
 pub fn tools_for(role: Role, profile: ToolProfile) -> Vec<Value> {
     match sace_mcp::McpServer::tool_schemas_for(profile) {
@@ -366,8 +369,9 @@ fn with_server_params(mut tool: Value) -> Value {
     tool
 }
 
-/// The `tools/list` profile of one `POST`: `?profile=full|core|graph` on the MCP URL (other query
-/// parameters are ignored), else `default` (`serve --tool-profile` / `SACE_TOOL_PROFILE`).
+/// The tool profile of one `POST`: `?profile=sgp|full|core|graph` on the MCP URL (other query
+/// parameters are ignored), else `default` (`serve --tool-profile` / `SACE_TOOL_PROFILE`, then
+/// `sgp`).
 fn query_tool_profile(
     query: Option<&str>,
     default: ToolProfile,
@@ -957,7 +961,8 @@ struct CallCtx<E> {
     idempotency_key: Option<String>,
     /// Raw JSON bytes for single calls. Batch members are measured individually.
     single_request_bytes: Option<usize>,
-    /// `tools/list` profile of this request (`?profile=`, else [`McpEnv::tool_profile`]).
+    /// Tool profile of this request (`?profile=`, else [`McpEnv::tool_profile`]): what
+    /// `tools/list` advertises and, under `sgp`, which external `tools/call` is accepted.
     tool_profile: ToolProfile,
 }
 
@@ -1540,6 +1545,28 @@ fn prepare_tool_call<E: McpEnv>(
     })
 }
 
+/// The external `sgp`-profile boundary: under [`ToolProfile::Sgp`], refuse a `tools/call` of
+/// any tool but `sgp` (`403` / `-32003`). Only external calls pass through here
+/// ([`prepare_measured_call`]); the pipeline's own steps ([`run_sgp_step`]) dispatch canonical
+/// tools directly.
+fn refuse_outside_profile<E: McpEnv>(
+    ctx: &CallCtx<E>,
+    id: &Value,
+    params: &Value,
+) -> Option<Dispatch> {
+    let name = params.get("name").and_then(Value::as_str)?;
+    (ctx.tool_profile == ToolProfile::Sgp && name != "sgp").then(|| {
+        Dispatch::Refused(
+            StatusCode::FORBIDDEN,
+            rpc_error(
+                id.clone(),
+                rpc_code::FORBIDDEN,
+                format!("tool `{name}` is disabled under the `sgp` profile; use `sgp`"),
+            ),
+        )
+    })
+}
+
 fn prepare_measured_call<E: McpEnv>(
     ctx: &CallCtx<E>,
     msg: &Value,
@@ -1559,7 +1586,11 @@ fn prepare_measured_call<E: McpEnv>(
                 .unwrap_or_else(|| telemetry::json_bytes(msg)),
         )
     });
-    match prepare_tool_call(ctx, id, params, ctx.idempotency_key.as_deref()) {
+    let prepared = match refuse_outside_profile(ctx, &id, params) {
+        Some(refusal) => Err(refusal),
+        None => prepare_tool_call(ctx, id, params, ctx.idempotency_key.as_deref()),
+    };
+    match prepared {
         Ok(mut call) => {
             call.metric = metric;
             Ok(call)
@@ -2384,7 +2415,7 @@ mod tests {
     use axum::http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
     use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, SoundnessMode};
-    use sace_mcp::McpServer;
+    use sace_mcp::{McpServer, ToolProfile};
     use sace_model::{
         Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
         SymbolVersion,
@@ -2502,6 +2533,9 @@ mod tests {
         tokens: Arc<BTreeMap<String, AgentClaims>>,
         backend: Arc<dyn McpBackend>,
         progress_interval: Duration,
+        /// `None`: the server default ([`ToolProfile::default`], `sgp`). Legacy raw-tool tests
+        /// opt into `core`, the pre-`sgp` default.
+        tool_profile: Option<ToolProfile>,
     }
 
     impl McpEnv for TestEnv {
@@ -2513,6 +2547,9 @@ mod tests {
         }
         fn progress_interval(&self) -> Duration {
             self.progress_interval
+        }
+        fn tool_profile(&self) -> ToolProfile {
+            self.tool_profile.unwrap_or_default()
         }
     }
 
@@ -2545,6 +2582,25 @@ mod tests {
         routes: Router<TestEnv>,
         backend: Arc<dyn McpBackend>,
         progress_interval: Duration,
+    ) -> Router {
+        app_on_profile(routes, backend, progress_interval, Some(ToolProfile::Core))
+    }
+
+    /// [`app`] serving the server's default tool profile (`sgp`, enforced at `tools/call`).
+    fn default_profile_app() -> Router {
+        app_on_profile(
+            router::<TestEnv>(),
+            seeded_backend(),
+            super::DEFAULT_PROGRESS_INTERVAL,
+            None,
+        )
+    }
+
+    fn app_on_profile(
+        routes: Router<TestEnv>,
+        backend: Arc<dyn McpBackend>,
+        progress_interval: Duration,
+        tool_profile: Option<ToolProfile>,
     ) -> Router {
         let tokens = BTreeMap::from([
             (
@@ -2585,6 +2641,7 @@ mod tests {
             tokens: Arc::new(tokens),
             backend,
             progress_interval,
+            tool_profile,
         })
     }
 
@@ -2710,6 +2767,138 @@ mod tests {
             .collect()
     }
 
+    /// The server default (`sgp`): `tools/list` shows only `sgp`, every other external
+    /// `tools/call` is refused with `403` / `-32003`, and `sgp` pipelines (including `move`,
+    /// `preview`, `impacted` and the admin-only `export_git`) run with per-step role checks.
+    #[tokio::test]
+    async fn default_profile_lists_and_accepts_only_sgp() {
+        let app = default_profile_app();
+        let alice = initialize(&app, "t-alice").await;
+        let reader = initialize(&app, "t-reader").await;
+        let list = rpc(&app, "t-alice", &alice, "tools/list", json!({})).await;
+        assert_eq!(
+            tool_names(&list),
+            BTreeSet::from(["sgp".to_string()]),
+            "{}",
+            list.text
+        );
+        for (tool, args) in [
+            ("head", json!({})),
+            ("read_container", json!({ "path": "src/demo.mock" })),
+            (
+                "write_file",
+                json!({ "tx_id": 1, "path": "src/x.mock", "content": "x" }),
+            ),
+        ] {
+            for (token, session) in [("t-alice", &alice), ("t-reader", &reader)] {
+                let refused = call(&app, token, session, tool, args.clone()).await;
+                assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+                let error = &refused.json()["error"];
+                assert_eq!(
+                    error["code"],
+                    super::rpc_code::FORBIDDEN,
+                    "{}",
+                    refused.text
+                );
+                assert_eq!(
+                    error["message"],
+                    format!("tool `{tool}` is disabled under the `sgp` profile; use `sgp`")
+                );
+            }
+        }
+        let read = call(
+            &app,
+            "t-reader",
+            &reader,
+            "sgp",
+            json!({ "steps": [{ "op": "head" }, { "op": "read", "target": SYM }] }),
+        )
+        .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+        assert_eq!(read.tool()["ok"], true, "{}", read.text);
+
+        // `impacted` on the committed ref, handles on its tests; `preview` keeps the tx.
+        let impacted = call(
+            &app,
+            "t-reader",
+            &reader,
+            "sgp",
+            json!({ "steps": [{ "op": "impacted", "target": SYM }] }),
+        )
+        .await
+        .tool();
+        assert_eq!(impacted["ok"], true, "{impacted}");
+        let plan = &impacted["result"]["steps"][0]["result"];
+        assert!(
+            plan["tests"].is_array() && plan["symbol_ids"].is_array(),
+            "{plan}"
+        );
+        let previewed = call(
+            &app,
+            "t-alice",
+            &alice,
+            "sgp",
+            json!({ "steps": [
+                { "op": "edit", "target": SYM, "body": "fn greet() { previewed() }" },
+                { "op": "preview" },
+                { "op": "impacted" },
+                { "op": "move", "moves": [{ "from_path": "src/demo.mock", "to_path": "src/moved.mock" }], "dry_run": true },
+            ] }),
+        )
+        .await
+        .tool();
+        let steps = &previewed["result"]["steps"];
+        assert!(
+            steps[1]["result"]["would_commit"].is_boolean(),
+            "{previewed}"
+        );
+        assert!(steps[2]["result"]["tests"].is_array(), "{previewed}");
+        // The mock adapter cannot plan moves: the canonical tool ran and reported that.
+        assert_eq!(previewed["ok"], false, "{previewed}");
+        assert_eq!(previewed["result"]["error"]["op"], "move", "{previewed}");
+        assert!(
+            previewed["result"]["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("plan_move_containers"),
+            "{previewed}"
+        );
+
+        // `export_git` writes host paths: Admin only, even inside a pipeline.
+        for (token, session) in [("t-alice", &alice), ("t-reader", &reader)] {
+            let denied = call(
+                &app,
+                token,
+                session,
+                "sgp",
+                json!({ "steps": [{ "op": "export_git", "out_dir": "/tmp/sace-sgp-export-denied" }] }),
+            )
+            .await
+            .tool();
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["result"]["error"]["op"], "export_git", "{denied}");
+            assert_eq!(denied["result"]["error"]["code"], "forbidden", "{denied}");
+        }
+        assert!(!std::path::Path::new("/tmp/sace-sgp-export-denied").exists());
+
+        // The explicit escape hatch: `?profile=full` lists and calls canonical tools again.
+        let head = json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                           "params": { "name": "head", "arguments": {} } });
+        let mut req = request(
+            Method::POST,
+            Some("t-alice"),
+            Some(&alice),
+            &[],
+            Some(&head),
+        );
+        *req.uri_mut() = format!("/v1/repos/{REPO}/mcp?profile=full")
+            .parse()
+            .unwrap();
+        let reply = send(&app, req).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+        assert_eq!(reply.tool()["ok"], true, "{}", reply.text);
+    }
+
     #[tokio::test]
     async fn profile_query_narrows_tools_list_but_never_tools_call() {
         fn at(mut req: Request<Body>, query: &str) -> Request<Body> {
@@ -2763,7 +2952,6 @@ mod tests {
 
     #[test]
     fn tools_for_intersects_role_and_profile_under_byte_budgets() {
-        use sace_mcp::ToolProfile;
         use sace_mcp::tool_profiles::CORE_PROFILE_TOOLS;
         fn names(tools: &[Value]) -> Vec<String> {
             tools
@@ -2814,7 +3002,6 @@ mod tests {
 
     #[test]
     fn profile_query_parameter_overrides_the_server_default() {
-        use sace_mcp::ToolProfile;
         let q = super::query_tool_profile;
         assert_eq!(q(None, ToolProfile::Core), Ok(ToolProfile::Core));
         assert_eq!(q(Some("x=1"), ToolProfile::Full), Ok(ToolProfile::Full));
@@ -2940,7 +3127,7 @@ protected_paths = ["src/api.rs"]
         )
         .unwrap();
         let claims = claims("alice", Role::Commit, &[REPO]);
-        for profile in [sace_mcp::ToolProfile::Core, sace_mcp::ToolProfile::Sgp] {
+        for profile in [ToolProfile::Core, ToolProfile::Sgp] {
             let instructions =
                 super::bootstrap_instructions(profile, REPO, &claims, 7, Some(&parsed));
             for fact in [

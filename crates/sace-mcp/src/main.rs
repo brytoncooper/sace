@@ -258,9 +258,11 @@ fn run() -> Result<(), String> {
                      --tx-warn-threshold <n> Soft advisory in staging results once a tx holds >= n\n                         \
                      staged items (default: 20, 0 = off); never blocks a commit\n  \
                      --language <name>      Adapter language label (default: typescript)\n  \
-                     --tool-profile <p>     tools/list profile: core (daily coding tools) | full\n                         \
+                     --tool-profile <p>     Tool profile: sgp (the `sgp` pipeline only; every other\n                         \
+                     tools/call is refused) | core (daily coding tools) | full\n                         \
                      (every tool) | graph (symbol tools). Default:\n                         \
-                     $SACE_TOOL_PROFILE, then core. Hidden tools stay callable by name\n  \
+                     $SACE_TOOL_PROFILE, then sgp. Under core / full / graph,\n                         \
+                     hidden tools stay callable by name\n  \
                      --agent-id <id>        Commit author of this server's transactions (else\n                         \
                      $SACE_AGENT_ID, else --session-id, else the MCP initialize\n                         \
                      clientInfo.name, else `stdio-session`)\n  \
@@ -412,7 +414,9 @@ fn run() -> Result<(), String> {
 
     let mut server = McpServer::new(2, 10)
         .with_tx_warn_threshold(tx_warn_threshold)
-        .with_tool_profile(tool_profile);
+        .with_tool_profile(tool_profile)
+        // The stdio binary is an external boundary: under `sgp` only `sgp` is callable.
+        .with_enforce_tool_profile(true);
     eprintln!("[sace-mcp] tool profile: {tool_profile}");
     if let Some(root) = effective_root {
         server = server.with_repo_root(root);

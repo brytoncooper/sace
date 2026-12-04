@@ -568,7 +568,9 @@ struct Endpoint {
     port: u16,
     /// `host[:port]` as sent in `Host`.
     authority: String,
-    /// `/v1/repos/{repo}/mcp` (plus any base path of the URL).
+    /// `/v1/repos/{repo}/mcp` (plus any base path of the URL) and its query: the URL's own, else
+    /// `profile=full`, since the hammer drives canonical tools that a default (`sgp`-profile)
+    /// server refuses.
     mcp_path: String,
     /// `/metrics` (plus any base path of the URL).
     metrics_path: String,
@@ -576,7 +578,7 @@ struct Endpoint {
 
 impl Endpoint {
     /// Parse a server base URL; the repo's MCP path is appended unless the URL already ends in
-    /// `/mcp`.
+    /// `/mcp`, and `?profile=full` unless the URL carries a query string.
     fn parse(base_url: &str, repo: &str) -> Result<Self, String> {
         let trimmed = base_url.trim();
         let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -587,6 +589,12 @@ impl Endpoint {
             return Err(format!(
                 "--url `{base_url}` must start with http:// or https://"
             ));
+        };
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let query = if query.is_empty() {
+            "profile=full"
+        } else {
+            query
         };
         let (authority, path) = match rest.find('/') {
             Some(at) => rest.split_at(at),
@@ -607,6 +615,7 @@ impl Endpoint {
             .and_then(|at| mcp_path.get(..at))
             .unwrap_or_default();
         let metrics_path = format!("{base}/metrics");
+        let mcp_path = format!("{mcp_path}?{query}");
         Ok(Self {
             tls,
             host,
@@ -3555,15 +3564,22 @@ mod tests {
         assert!(e.tls);
         assert_eq!((e.host.as_str(), e.port), ("sace.example", 8443));
         assert_eq!(e.authority, "sace.example:8443");
-        assert_eq!(e.mcp_path, "/v1/repos/sace/mcp");
+        assert_eq!(e.mcp_path, "/v1/repos/sace/mcp?profile=full");
         assert_eq!(e.metrics_path, "/metrics");
         let e = Endpoint::parse("http://127.0.0.1:9000/v1/repos/other/mcp/", "ignored").unwrap();
         assert!(!e.tls);
-        assert_eq!(e.mcp_path, "/v1/repos/other/mcp");
+        assert_eq!(e.mcp_path, "/v1/repos/other/mcp?profile=full");
         assert_eq!(e.metrics_path, "/metrics");
         let e = Endpoint::parse("http://proxy:8080/sace/", "r").unwrap();
-        assert_eq!(e.mcp_path, "/sace/v1/repos/r/mcp");
+        assert_eq!(e.mcp_path, "/sace/v1/repos/r/mcp?profile=full");
         assert_eq!(e.metrics_path, "/sace/metrics");
+        // An explicit query string (e.g. another profile) is kept verbatim.
+        let e = Endpoint::parse("http://h:1/v1/repos/x/mcp?profile=core", "r").unwrap();
+        assert_eq!(e.mcp_path, "/v1/repos/x/mcp?profile=core");
+        assert_eq!(e.metrics_path, "/metrics");
+        let e = Endpoint::parse("http://h:1?profile=graph", "r").unwrap();
+        assert_eq!(e.authority, "h:1");
+        assert_eq!(e.mcp_path, "/v1/repos/r/mcp?profile=graph");
         let e = Endpoint::parse("http://[::1]", "r").unwrap();
         assert_eq!((e.host.as_str(), e.port), ("::1", 80));
         assert!(Endpoint::parse("http://host:notaport", "r").is_err());

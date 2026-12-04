@@ -73,10 +73,14 @@ pub(crate) enum Op {
     WriteFile,
     Pr,
     Merge,
+    Move,
+    Preview,
+    Impacted,
+    ExportGit,
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 22] = [
+    pub(crate) const NAMES: [&str; 26] = [
         "list",
         "head",
         "branch",
@@ -99,6 +103,10 @@ impl Op {
         "write_file",
         "pr",
         "merge",
+        "move",
+        "preview",
+        "impacted",
+        "export_git",
     ];
 
     fn needs_tx(self) -> bool {
@@ -113,6 +121,8 @@ impl Op {
                 | Self::Commit
                 | Self::Abort
                 | Self::WriteFile
+                | Self::Move
+                | Self::Preview
         )
     }
 
@@ -157,6 +167,13 @@ impl Op {
             Self::WriteFile => "write_file",
             Self::Pr => "export_pr",
             Self::Merge => "merge_branches",
+            Self::Move if args.get("dry_run").and_then(Value::as_bool) == Some(true) => {
+                "plan_move_containers"
+            }
+            Self::Move => "move_containers",
+            Self::Preview => "preview_tx",
+            Self::Impacted => "find_impacted_tests",
+            Self::ExportGit => "export_git",
         }
     }
 }
@@ -389,6 +406,10 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         };
         let tx_id = self.tx.tx_id;
         let tool = op.tool(container, &args, tx_id.is_some());
+        if tool == "plan_move_containers" {
+            // The dry-run tool has no `dry_run` field: it is implied by the routing above.
+            args.remove("dry_run");
+        }
         if op == Op::Branch {
             match args.remove("action").as_ref().and_then(Value::as_str) {
                 Some("list") => {}
@@ -511,6 +532,7 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 | Op::Neighborhood
                 | Op::Create
                 | Op::WriteFile
+                | Op::Impacted
         ) {
             let mut ids = BTreeSet::new();
             let mut paths = BTreeSet::new();
@@ -628,7 +650,9 @@ fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
                 };
                 (field, json!(target))
             }
-            "read_symbols" | "read_neighborhood" => ("symbol_ids", json!([target])),
+            "read_symbols" | "read_neighborhood" | "find_impacted_tests" => {
+                ("symbol_ids", json!([target]))
+            }
             "callers" | "write_symbol" | "replace_in_symbol" | "delete_symbol"
             | "rename_symbol" | "diff_tx" => ("symbol_id", json!(target)),
             _ => return Err(Failure::input("target is unsupported for this operation")),
@@ -640,10 +664,10 @@ fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
     if let Some(targets) = multi {
         let field = match tool {
             "read_container" => "paths",
-            "read_symbols" | "read_neighborhood" => "symbol_ids",
+            "read_symbols" | "read_neighborhood" | "find_impacted_tests" => "symbol_ids",
             _ => {
                 return Err(Failure::input(
-                    "targets is supported only for read and neighborhood",
+                    "targets is supported only for read, neighborhood and impacted",
                 ));
             }
         };
@@ -710,6 +734,22 @@ fn value_matches(value: &Value, schema: &Value) -> bool {
                     .iter()
                     .all(|item| value_matches(item, &schema["items"]))
         }),
+        Some("object") => value.as_object().is_some_and(|fields| {
+            // Free-form maps (`additionalProperties` only, e.g. merge resolutions) keep any shape.
+            let Some(properties) = schema["properties"].as_object() else {
+                return true;
+            };
+            schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|key| key.as_str().is_some_and(|key| fields.contains_key(key)))
+                && fields.iter().all(|(key, item)| {
+                    properties
+                        .get(key)
+                        .is_none_or(|rule| value_matches(item, rule))
+                })
+        }),
         _ => true,
     };
     typed
@@ -764,6 +804,17 @@ fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Resul
             .any(|key| args.contains_key(*key))
     {
         return Err(Failure::input("test requires command, commands or suite"));
+    }
+    if tool == "find_impacted_tests"
+        && !args.contains_key("tx_id")
+        && args
+            .get("symbol_ids")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    {
+        return Err(Failure::input(
+            "impacted needs an open transaction or a non-empty target / targets",
+        ));
     }
     Ok(())
 }
@@ -2407,6 +2458,278 @@ mod tests {
             json!({"prefix": "notes/", "paths_only": true}),
         ));
         assert!(listed.to_string().contains("notes/new.txt"), "{listed}");
+    }
+    /// Records every canonical call; `begin_tx` opens tx 7 and `reply` answers the rest.
+    fn recording<'a>(
+        seen: &'a mut Vec<(String, Value)>,
+        reply: impl Fn(&str) -> Value + 'a,
+    ) -> impl FnMut(&str, Value) -> ToolResponse + 'a {
+        move |tool, params| {
+            seen.push((tool.to_owned(), params));
+            match tool {
+                "begin_tx" => mock_reply(json!({"tx_id": 7})),
+                "abort" => mock_reply(json!({"aborted": true})),
+                other => mock_reply(reply(other)),
+            }
+        }
+    }
+
+    #[test]
+    fn move_routes_dry_run_to_the_plan_tool_and_validates_move_items() {
+        let moves = json!([{"from_path": "a.md", "to_path": "b/a.md"}]);
+        let mut seen = Vec::new();
+        let planned = successful(run(
+            &json!({"steps": [{"op": "move", "moves": moves, "dry_run": true}]}),
+            recording(
+                &mut seen,
+                |_| json!({"dry_run": true, "staged": false, "plan": {}}),
+            ),
+        ));
+        assert_eq!(planned["steps"][0]["result"]["staged"], false);
+        assert_eq!(planned["tx_alive"], true);
+        // `plan_move_containers` has no `dry_run` field: routing implies it.
+        assert_eq!(
+            seen[1],
+            (
+                "plan_move_containers".into(),
+                json!({"tx_id": 7, "moves": moves})
+            )
+        );
+
+        let mut seen = Vec::new();
+        successful(run(
+            &json!({"steps": [
+                {"op": "move", "moves": moves, "dry_run": false},
+                {"op": "move", "moves": moves},
+            ]}),
+            recording(
+                &mut seen,
+                |_| json!({"dry_run": false, "staged": true, "plan": {}}),
+            ),
+        ));
+        assert_eq!(
+            seen[1],
+            (
+                "move_containers".into(),
+                json!({"tx_id": 7, "moves": moves, "dry_run": false})
+            )
+        );
+        assert_eq!(
+            seen[2],
+            (
+                "move_containers".into(),
+                json!({"tx_id": 7, "moves": moves})
+            )
+        );
+
+        for bad in [
+            json!({"op": "move", "moves": moves, "dry_run": "yes"}),
+            json!({"op": "move", "moves": [{"from_path": "a.md"}]}),
+            json!({"op": "move", "moves": [{"from_path": "a.md", "to_path": 3}]}),
+            json!({"op": "move", "moves": ["a.md"]}),
+            json!({"op": "move", "moves": []}),
+            json!({"op": "move"}),
+        ] {
+            let mut seen = Vec::new();
+            let reply = run(
+                &json!({"steps": [bad]}),
+                recording(&mut seen, |_| json!({})),
+            );
+            assert!(!reply.ok, "{bad}");
+            assert_eq!(reply.result["error"]["code"], "invalid_arguments", "{bad}");
+            assert!(
+                seen.iter().all(|(tool, _)| !tool.contains("move")),
+                "{bad}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_keeps_a_tx_that_would_not_commit_alive() {
+        let mut seen = Vec::new();
+        let previewed = successful(run(
+            &json!({"steps": [
+                {"op": "edit", "target": "sym", "body": "new"},
+                {"op": "preview"},
+            ]}),
+            recording(&mut seen, |tool| match tool {
+                "preview_tx" => json!({"would_commit": false, "diagnostics": [{"message": "x"}]}),
+                _ => json!({"staged": true}),
+            }),
+        ));
+        assert_eq!(previewed["steps"][1]["result"]["would_commit"], false);
+        assert_eq!(previewed["tx_alive"], true);
+        assert_eq!(previewed["tx_id"], 7);
+        assert_eq!(seen[2], ("preview_tx".into(), json!({"tx_id": 7})));
+        assert!(seen.iter().all(|(tool, _)| tool != "abort"), "{seen:?}");
+
+        // Against the real server: preview after a staged edit is a dry run of the same tx.
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({"steps": [
+                {"op": "edit", "target": "target.txt::down", "old": "initial", "new": "previewed"},
+                {"op": "preview"},
+            ]}),
+        ));
+        let preview = &result["steps"][1]["result"];
+        assert!(preview["would_commit"].is_boolean(), "{preview}");
+        assert_eq!(preview["tx_id"], result["tx_id"]);
+        assert_eq!(result["tx_alive"], true);
+        let tx_id = result["tx_id"].clone();
+        successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({"tx": {"tx_id": tx_id}, "steps": [{"op": "commit", "message": "After preview"}]}),
+        ));
+    }
+
+    #[test]
+    fn impacted_selects_on_a_ref_or_inside_the_tx_and_emits_handles() {
+        let plan = |_: &str| {
+            json!({
+                "tests": [{"symbol_id": "sym_test", "name": "t", "path": "tests/t.rs", "filters": ["t"]}],
+                "visited_symbols": 2, "fallback_to_full": false,
+            })
+        };
+        let mut seen = Vec::new();
+        let on_ref = successful(run(
+            &json!({"tx": {"ref": "feature"}, "steps": [
+                {"op": "impacted", "target": "sym_a"},
+                {"op": "impacted", "targets": ["sym_a", "sym_b"]},
+            ]}),
+            recording(&mut seen, plan),
+        ));
+        assert_eq!(
+            seen,
+            [
+                (
+                    "find_impacted_tests".into(),
+                    json!({"symbol_ids": ["sym_a"], "ref": "feature"})
+                ),
+                (
+                    "find_impacted_tests".into(),
+                    json!({"symbol_ids": ["sym_a", "sym_b"], "ref": "feature"})
+                ),
+            ]
+        );
+        let first = &on_ref["steps"][0]["result"];
+        assert_eq!(first["tests"][0]["handle"], "@s1");
+        assert_eq!(first["symbol_ids"], json!(["sym_test"]));
+        assert_eq!(first["paths"], json!(["tests/t.rs"]));
+        assert_eq!(on_ref["tx_alive"], false);
+
+        let mut seen = Vec::new();
+        let in_tx = successful(run(
+            &json!({"steps": [
+                {"op": "edit", "target": "sym_a", "body": "new"},
+                {"op": "impacted"},
+            ]}),
+            recording(&mut seen, plan),
+        ));
+        assert_eq!(seen[2], ("find_impacted_tests".into(), json!({"tx_id": 7})));
+        assert_eq!(in_tx["steps"][1]["result"]["tests"][0]["handle"], "@s1");
+        assert_eq!(in_tx["tx_alive"], true);
+
+        for steps in [
+            json!([{"op": "impacted"}]),
+            json!([{"op": "impacted", "targets": []}]),
+        ] {
+            let reply = run(&json!({"steps": steps}), |tool, _| {
+                panic!("unexpected {tool}")
+            });
+            assert_eq!(
+                reply.result["error"]["code"], "invalid_arguments",
+                "{steps}"
+            );
+        }
+
+        // Against the real server: a committed ref with a selector target.
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({"steps": [{"op": "impacted", "target": "target.txt::down"}]}),
+        ));
+        let plan = &result["steps"][0]["result"];
+        assert!(plan["tests"].is_array(), "{plan}");
+        assert!(
+            plan["symbol_ids"].is_array() && plan["paths"].is_array(),
+            "{plan}"
+        );
+        assert_eq!(result["tx_alive"], false);
+    }
+
+    #[test]
+    fn export_git_projects_the_active_ref_without_a_transaction() {
+        let mut seen = Vec::new();
+        successful(run(
+            &json!({"tx": {"ref": "feature"}, "steps": [
+                {"op": "export_git", "out_dir": "/tmp/out", "surgical": true},
+            ]}),
+            recording(&mut seen, |_| json!({"files_written": 1})),
+        ));
+        assert_eq!(
+            seen,
+            [(
+                "export_git".into(),
+                json!({"out_dir": "/tmp/out", "surgical": true, "ref": "feature"})
+            )]
+        );
+        let reply = run(&json!({"steps": [{"op": "export_git"}]}), |tool, _| {
+            panic!("unexpected {tool}")
+        });
+        assert_eq!(reply.result["error"]["code"], "invalid_arguments");
+    }
+
+    #[test]
+    fn stdio_boundary_enforces_the_sgp_profile_only_when_asked() {
+        let jsonrpc = |server: &mut McpServer, store: &mut MemoryStore, name: &str, args: Value| {
+            server
+                .handle_jsonrpc(
+                    store,
+                    &TextAdapter::new(),
+                    "sgp-test",
+                    &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                            "params": {"name": name, "arguments": args}}),
+                )
+                .expect("reply")
+        };
+        let (server, mut store) = fixture(false);
+        let mut enforced = server.with_enforce_tool_profile(true);
+        for tool in ["head", "read_container", "write_file"] {
+            let refused = jsonrpc(&mut enforced, &mut store, tool, json!({}));
+            assert_eq!(
+                refused["error"]["code"],
+                crate::SGP_ONLY_ERROR_CODE,
+                "{refused}"
+            );
+            let message = refused["error"]["message"].as_str().expect("message");
+            assert!(message.contains(&format!("`{tool}`")), "{message}");
+            assert!(message.contains("`sgp` profile"), "{message}");
+        }
+        let ran = jsonrpc(
+            &mut enforced,
+            &mut store,
+            "sgp",
+            json!({"steps": [{"op": "head"}, {"op": "read", "target": "target.txt::down"}]}),
+        );
+        assert_eq!(ran["result"]["isError"], false, "{ran}");
+        // Embedded hosts (sace-server's backend) keep dispatching canonical tools.
+        let (mut embedded, mut store) = fixture(false);
+        let head = jsonrpc(&mut embedded, &mut store, "head", json!({}));
+        assert_eq!(head["result"]["isError"], false, "{head}");
+        // Explicit non-sgp profiles stay an escape hatch even when enforcing.
+        let (server, mut store) = fixture(false);
+        let mut core = server
+            .with_tool_profile(ToolProfile::Core)
+            .with_enforce_tool_profile(true);
+        let head = jsonrpc(&mut core, &mut store, "head", json!({}));
+        assert_eq!(head["result"]["isError"], false, "{head}");
     }
 }
 

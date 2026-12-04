@@ -59,8 +59,9 @@ pub struct ServerConfig {
     pub tx_warn_threshold: usize,
     /// See [`registry::RegistryConfig::test_slots_per_repo`] (`serve --test-slots`).
     pub test_slots_per_repo: usize,
-    /// Default MCP `tools/list` profile (`serve --tool-profile` / `SACE_TOOL_PROFILE`, #72); a
-    /// request's `?profile=` overrides it. Never changes which tools a role may call.
+    /// Default MCP tool profile (`serve --tool-profile` / `SACE_TOOL_PROFILE`, #72; `sgp` unless
+    /// set); a request's `?profile=` overrides it. Under `sgp`, external `tools/call` accepts only
+    /// `sgp`; other profiles only shrink `tools/list`. Never widens which tools a role may call.
     pub tool_profile: sace_mcp::ToolProfile,
     /// `serve --memory-budget-mb`: static `MemoryBudget` of the `Compile` / `Test` lanes in MiB
     /// (`None` = auto-detect, [`pressure::detect_static_budget_mb`]).

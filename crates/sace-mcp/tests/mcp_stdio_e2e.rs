@@ -54,6 +54,8 @@ impl McpClient {
         let bin = env!("CARGO_BIN_EXE_sace-mcp");
         let mut child = sace_host::command(bin)
             .args(args)
+            // Hermetic profile: only `--tool-profile` picks one (the default is `sgp`).
+            .env_remove("SACE_TOOL_PROFILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -74,6 +76,20 @@ impl McpClient {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         writeln!(self.stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
         self.stdin.flush().unwrap();
+    }
+
+    /// The whole JSON-RPC response of one request (`result` or `error`).
+    fn raw(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(line.trim()).expect("invalid jsonrpc response");
+        assert_eq!(resp["id"], json!(id));
+        resp
     }
 
     fn call(&mut self, method: &str, params: &Value) -> Value {
@@ -275,6 +291,8 @@ fn live_sace_mcp_stdio_server_end_to_end_with_tsgo_and_sqlite_persistence() {
             proj_dir.to_str().unwrap(),
             "--agent-id",
             "ci-bot",
+            "--tool-profile",
+            "full",
         ]);
         let _ = client2.call(
             "initialize",
@@ -352,6 +370,8 @@ fn polyglot_sace_mcp_binary_with_repeated_adapter_flags() {
         &ts,
         "--adapter",
         &py,
+        "--tool-profile",
+        "full",
     ]);
     client.call(
         "initialize",
@@ -439,6 +459,86 @@ fn assert_batch_discovery(client: &mut McpClient, add_id: &str) {
             .unwrap()
             .contains("return add(2, 3);")
     );
+}
+
+/// The binary's default profile is `sgp`, enforced at the stdio boundary: `tools/list` shows
+/// only `sgp`, raw `tools/call` is refused, `sgp` pipelines run, and `--tool-profile core` stays
+/// the explicit escape hatch.
+#[test]
+fn default_stdio_profile_is_sgp_only_and_core_is_an_explicit_escape_hatch() {
+    let base = std::env::temp_dir().join(format!("sace-mcp-sgp-only-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/guide.md"), "# Guide\n\nHello.\n").unwrap();
+    let db = base.join("graph.db");
+    let args = [
+        "--db",
+        db.to_str().unwrap(),
+        "--adapter",
+        "markdown=builtin",
+        "--import",
+        repo.to_str().unwrap(),
+    ];
+    let mut client = McpClient::spawn_args(&args);
+    let init = client.call("initialize", &json!({}));
+    assert!(init["instructions"].as_str().unwrap().contains("`sgp`"));
+    let listed = client.call("tools/list", &json!({}));
+    let names: Vec<_> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("sgp")], "{listed}");
+    for (tool, arguments) in [
+        ("head", json!({})),
+        ("read_container", json!({ "path": "docs/guide.md" })),
+        (
+            "write_file",
+            json!({ "tx_id": 1, "path": "x.md", "content": "x" }),
+        ),
+    ] {
+        let refused = client.raw(
+            "tools/call",
+            &json!({ "name": tool, "arguments": arguments }),
+        );
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "tool `{tool}` is disabled under the `sgp` profile"
+                )),
+            "{refused}"
+        );
+    }
+    let ran = client.call_tool(
+        "sgp",
+        &json!({ "steps": [
+            { "op": "head" },
+            { "op": "list", "prefix": "docs/" },
+            { "op": "write_file", "path": "docs/new.md", "content": "# New\n" },
+            { "op": "preview" },
+            { "op": "commit", "message": "Add new doc over sgp" },
+        ] }),
+    );
+    assert_eq!(ran["ok"], true, "{ran}");
+    assert!(
+        ran["result"]["steps"][4]["result"]["commit_id"].is_string(),
+        "{ran}"
+    );
+    assert_eq!(ran["result"]["tx_alive"], false, "{ran}");
+    drop(client);
+
+    // The explicit escape hatch: canonical tools are listed and callable again.
+    let mut core = McpClient::spawn_args(&[&args[..], &["--tool-profile", "core"]].concat());
+    core.call("initialize", &json!({}));
+    let head = core.call_tool("head", &json!({}));
+    assert_eq!(head["ok"], true, "{head}");
+    drop(core);
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

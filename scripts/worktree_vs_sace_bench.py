@@ -485,8 +485,9 @@ def track_sace(fixture: Path, work: Path, agents: int, server_bin: Path,
         env = dict(os.environ, TMPDIR=str(tmp))
         with (work / "server.log").open("wb") as log:
             server = subprocess.Popen(
+                # Raw canonical tools: keep the pre-`sgp` default `core` profile explicitly.
                 [str(server_bin), "serve", "--bind", f"127.0.0.1:{port}", "--data-dir",
-                 str(data), "--insecure-http", "--workers", str(workers)],
+                 str(data), "--insecure-http", "--workers", str(workers), "--tool-profile", "core"],
                 stdout=log, stderr=subprocess.STDOUT, env=env)
         deadline = time.monotonic() + 30
         while True:

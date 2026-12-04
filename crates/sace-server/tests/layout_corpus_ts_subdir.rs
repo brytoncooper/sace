@@ -185,6 +185,8 @@ mod corpus {
         let state = AppState::new(
             ServerConfig {
                 data_dir: data,
+                // Raw canonical tools: opt out of the enforced default `sgp` profile.
+                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,

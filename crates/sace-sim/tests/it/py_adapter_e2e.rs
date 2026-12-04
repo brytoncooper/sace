@@ -743,6 +743,9 @@ impl McpClient {
                 import_dir.to_str().unwrap(),
                 "--cache-cap",
                 "8",
+                // Raw canonical tools: opt out of the enforced default `sgp` profile.
+                "--tool-profile",
+                "full",
             ])
             .current_dir(workspace_root())
             .env("PYTHONDONTWRITEBYTECODE", "1")
