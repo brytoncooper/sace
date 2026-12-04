@@ -1,15 +1,8 @@
-use std::collections::BTreeSet;
+//! Path and session-token validation shared by the streaming upload API (#177).
+
 use std::path::PathBuf;
 
-use super::types::{
-    MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES, MAX_UPLOAD_TOTAL_BYTES, UploadError, UploadFileEntry,
-};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidatedFile {
-    pub rel_path: PathBuf,
-    pub bytes: Vec<u8>,
-}
+use super::types::UploadError;
 
 pub(crate) fn validate_rel_path(raw: &str) -> Result<PathBuf, UploadError> {
     if raw.is_empty() || raw.len() > 512 || raw.bytes().any(|byte| byte.is_ascii_control()) {
@@ -49,104 +42,11 @@ pub(crate) fn validate_upload_id(raw: &str) -> Result<(), UploadError> {
     Err(UploadError::InvalidUploadId(raw.chars().take(80).collect()))
 }
 
-pub(crate) fn validate_and_decode_files(
-    entries: &[UploadFileEntry],
-) -> Result<Vec<ValidatedFile>, UploadError> {
-    if entries.is_empty() {
-        return Err(UploadError::EmptyUpload);
-    }
-    if entries.len() > MAX_UPLOAD_FILES {
-        return Err(UploadError::TooManyFiles(entries.len()));
-    }
-
-    let mut paths = BTreeSet::new();
-    let mut files = Vec::with_capacity(entries.len());
-    let mut total_bytes = 0;
-    for entry in entries {
-        let rel_path = validate_rel_path(&entry.path)?;
-        if !paths.insert(rel_path.to_string_lossy().to_ascii_lowercase()) {
-            return Err(UploadError::DuplicatePath(entry.path.clone()));
-        }
-
-        let bytes = decode_base64(&entry.content_base64, &entry.path)?;
-        total_bytes += bytes.len();
-        if total_bytes > MAX_UPLOAD_TOTAL_BYTES {
-            return Err(UploadError::TotalTooLarge(total_bytes));
-        }
-        files.push(ValidatedFile { rel_path, bytes });
-    }
-    Ok(files)
-}
-
-fn decode_base64(encoded: &str, path: &str) -> Result<Vec<u8>, UploadError> {
-    let invalid = || UploadError::InvalidBase64 {
-        path: path.to_owned(),
-        message: "expected canonical RFC 4648 base64".to_owned(),
-    };
-    let groups = encoded.as_bytes().chunks_exact(4);
-    if !groups.remainder().is_empty() {
-        return Err(invalid());
-    }
-
-    let padding = usize::from(encoded.ends_with('=')) + usize::from(encoded.ends_with("=="));
-    let decoded_len = groups.len() * 3 - padding;
-    if decoded_len > MAX_UPLOAD_FILE_BYTES {
-        return Err(UploadError::FileTooLarge {
-            path: path.to_owned(),
-            bytes: decoded_len,
-        });
-    }
-
-    let group_count = groups.len();
-    let mut decoded = Vec::with_capacity(decoded_len);
-    for (index, group) in groups.enumerate() {
-        let [a, b, c, d] = group else {
-            return Err(invalid());
-        };
-        let last = index + 1 == group_count;
-        let a = base64_value(*a).ok_or_else(invalid)?;
-        let b = base64_value(*b).ok_or_else(invalid)?;
-        decoded.push((a << 2) | (b >> 4));
-
-        if *c == b'=' {
-            if !last || *d != b'=' || b & 0x0f != 0 {
-                return Err(invalid());
-            }
-            break;
-        }
-        let c = base64_value(*c).ok_or_else(invalid)?;
-        decoded.push((b << 4) | (c >> 2));
-        if *d == b'=' {
-            if !last || c & 0x03 != 0 {
-                return Err(invalid());
-            }
-            break;
-        }
-        let d = base64_value(*d).ok_or_else(invalid)?;
-        decoded.push((c << 6) | d);
-    }
-    Ok(decoded)
-}
-
-fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{
-        MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES, UploadError, UploadFileEntry, ValidatedFile,
-        validate_and_decode_files, validate_rel_path, validate_upload_id,
-    };
+    use super::{UploadError, validate_rel_path, validate_upload_id};
 
     #[test]
     fn accepts_well_formed_upload_ids() {
@@ -176,13 +76,6 @@ mod tests {
                 matches!(validate_upload_id(id), Err(UploadError::InvalidUploadId(_))),
                 "{id:?}"
             );
-        }
-    }
-
-    fn entry(path: &str, content: &str) -> UploadFileEntry {
-        UploadFileEntry {
-            path: path.to_owned(),
-            content_base64: content.to_owned(),
         }
     }
 
@@ -241,88 +134,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_upload() {
-        assert!(matches!(
-            validate_and_decode_files(&[]),
-            Err(UploadError::EmptyUpload)
-        ));
-    }
-
-    #[test]
-    fn rejects_too_many_files() {
-        let entries: Vec<_> = (0..=MAX_UPLOAD_FILES).map(|_| entry("file", "")).collect();
-        assert!(matches!(
-            validate_and_decode_files(&entries),
-            Err(UploadError::TooManyFiles(count)) if count == MAX_UPLOAD_FILES + 1
-        ));
-    }
-
-    #[test]
-    fn rejects_case_folded_and_normalized_duplicates() {
-        let entries = [entry("DIR\\File", "YQ=="), entry("dir//file", "Yg==")];
+    fn normalizes_separators_and_empty_components() {
         assert_eq!(
-            validate_and_decode_files(&entries),
-            Err(UploadError::DuplicatePath("dir//file".to_owned()))
+            validate_rel_path("src\\nested//file.bin"),
+            Ok(PathBuf::from("src").join("nested").join("file.bin"))
         );
-    }
-
-    #[test]
-    fn rejects_oversize_file() {
-        let content = "AAAA".repeat(MAX_UPLOAD_FILE_BYTES / 3 + 1);
         assert_eq!(
-            validate_and_decode_files(&[entry("file", &content)]),
-            Err(UploadError::FileTooLarge {
-                path: "file".to_owned(),
-                bytes: content.len() / 4 * 3,
-            })
+            validate_rel_path("bad/../x"),
+            Err(UploadError::InvalidPath("bad/../x".to_owned()))
         );
-    }
-
-    #[test]
-    fn rejects_invalid_base64() {
-        for content in [
-            "Zg", "Zg==\n", "Z!==", "Zg=A", "Zg==AAAA", "Zh==", "Zm9=", "_w==",
-        ] {
-            assert!(
-                matches!(
-                    validate_and_decode_files(&[entry("file", content)]),
-                    Err(UploadError::InvalidBase64 { .. })
-                ),
-                "{content:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn normalizes_and_decodes_valid_files() -> Result<(), UploadError> {
-        let entries = [
-            entry("src\\file.bin", "AAH//w=="),
-            entry("empty", ""),
-            entry("two", "Zm8="),
-            entry("three", "Zm9v"),
-        ];
-        let files = validate_and_decode_files(&entries)?;
-        assert_eq!(
-            files,
-            [
-                ValidatedFile {
-                    rel_path: PathBuf::from("src").join("file.bin"),
-                    bytes: vec![0, 1, 255, 255],
-                },
-                ValidatedFile {
-                    rel_path: PathBuf::from("empty"),
-                    bytes: vec![],
-                },
-                ValidatedFile {
-                    rel_path: PathBuf::from("two"),
-                    bytes: b"fo".to_vec(),
-                },
-                ValidatedFile {
-                    rel_path: PathBuf::from("three"),
-                    bytes: b"foo".to_vec(),
-                },
-            ]
-        );
-        Ok(())
     }
 }

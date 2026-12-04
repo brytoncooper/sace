@@ -25,6 +25,10 @@ Main Theorems (zero `sorry`):
   3. `commit_no_lost_updates`: Two landed commits never replace the same `(sym, baseVer)`.
   4. `commit_no_spurious_rejection`: A transaction is rejected only for its own Phase 1
      failure at `retries = 0`, or because another commit landed since `tx.base`.
+
+Tx survival (#213): matching the Rust `CommitEngine`, a rejected Phase 1 / Phase 2 attempt never
+closes the transaction; it returns to `NeedsCheck` with its writes and pins intact. Only a landed
+commit (`phase2Commit`) or an explicit `abortTx` returns the agent to `Idle`.
 -/
 
 namespace SACE.Commit
@@ -516,14 +520,18 @@ inductive Step {AgentId SymId ContainerId Namespace Name Contract Body : Type}
           tx := fun a' =>
             if a' = a then { st.tx a with phase := Phase.Checked } else st.tx a' }
 
-  /-- Phase 1 fails: reject transaction (valid cause: own type error at retries=0, OR commitSeq moved). -/
+  /-- Phase 1 fails: reject the attempt (valid cause: own type error at retries=0, OR commitSeq
+      moved). Tx survival (Rust `CommitEngine::commit`): the tx stays OPEN with its staged writes,
+      base pin and checked snapshot, back in `NeedsCheck` with a fresh retry budget. -/
   | phase1Reject (st : SystemState AgentId SymId ContainerId Namespace Name Contract Body)
       (a : AgentId)
       (hNeeds : (st.tx a).phase = Phase.NeedsCheck)
       (hCause : (st.tx a).retries = 0 ∨ st.commitSeq > (st.tx a).baseSeq) :
       Step A st
         { st with
-          tx := fun a' => if a' = a then idleTx st.main else st.tx a' }
+          tx := fun a' =>
+            if a' = a then { st.tx a with phase := Phase.NeedsCheck, retries := 0 }
+            else st.tx a' }
 
   /-- Phase 2 detects staleness and retries outside the lock (`checked := main`). -/
   | phase2Retry (st : SystemState AgentId SymId ContainerId Namespace Name Contract Body)
@@ -542,11 +550,22 @@ inductive Step {AgentId SymId ContainerId Namespace Name Contract Body : Type}
             else st.tx a' }
 
   /-- Phase 2 rejects due to write conflict, scope collision, or exhausted retries.
-      All three can ONLY happen if another commit landed since `t.base` (`st.commitSeq > t.baseSeq`). -/
+      All three can ONLY happen if another commit landed since `t.base` (`st.commitSeq > t.baseSeq`).
+      The rejected tx survives (open, `NeedsCheck`, fresh retry budget) until `abortTx`. -/
   | phase2Reject (st : SystemState AgentId SymId ContainerId Namespace Name Contract Body)
       (a : AgentId)
       (hChecked : (st.tx a).phase = Phase.Checked)
       (hMoved : st.commitSeq > (st.tx a).baseSeq) :
+      Step A st
+        { st with
+          tx := fun a' =>
+            if a' = a then { st.tx a with phase := Phase.NeedsCheck, retries := 0 }
+            else st.tx a' }
+
+  /-- Explicit `abort`: the only way besides a landed commit to close an open tx. -/
+  | abortTx (st : SystemState AgentId SymId ContainerId Namespace Name Contract Body)
+      (a : AgentId)
+      (hOpen : (st.tx a).phase ≠ Phase.Idle) :
       Step A st
         { st with
           tx := fun a' => if a' = a then idleTx st.main else st.tx a' }
@@ -671,15 +690,15 @@ theorem systemInv_step {AgentId SymId ContainerId Namespace Name Contract Body :
     refine ⟨hMainValid, hVerBound, ?_, ?_, ?_, hLandedBound, hNoLost, hNoSpur⟩
     · intro a' s
       by_cases ha : a' = a
-      · subst a'; simp [idleTx]
+      · subst a'; simp; exact hChkVerBound a s
       · simp [ha]; exact hChkVerBound a' s
     · intro a' s hEq
       by_cases ha : a' = a
-      · subst a'; simp [idleTx]
+      · subst a'; simp at hEq ⊢; exact hVerAgree a s hEq
       · simp [ha] at hEq ⊢; exact hVerAgree a' s hEq
     · intro a' hChk
       by_cases ha : a' = a
-      · subst a'; simp [idleTx] at hChk
+      · subst a'; simp at hChk
       · dsimp only at hChk ⊢; rw [ite_false_eq ha] at hChk ⊢; exact hCheckedValid a' hChk
   | phase2Retry a hChecked hMoved =>
     refine ⟨hMainValid, hVerBound, ?_, ?_, ?_, hLandedBound, hNoLost, hNoSpur⟩
@@ -696,6 +715,20 @@ theorem systemInv_step {AgentId SymId ContainerId Namespace Name Contract Body :
       · subst a'; simp at hChk
       · dsimp only at hChk ⊢; rw [ite_false_eq ha] at hChk ⊢; exact hCheckedValid a' hChk
   | phase2Reject a hChecked hMoved =>
+    refine ⟨hMainValid, hVerBound, ?_, ?_, ?_, hLandedBound, hNoLost, hNoSpur⟩
+    · intro a' s
+      by_cases ha : a' = a
+      · subst a'; simp; exact hChkVerBound a s
+      · simp [ha]; exact hChkVerBound a' s
+    · intro a' s hEq
+      by_cases ha : a' = a
+      · subst a'; simp at hEq ⊢; exact hVerAgree a s hEq
+      · simp [ha] at hEq ⊢; exact hVerAgree a' s hEq
+    · intro a' hChk
+      by_cases ha : a' = a
+      · subst a'; simp at hChk
+      · dsimp only at hChk ⊢; rw [ite_false_eq ha] at hChk ⊢; exact hCheckedValid a' hChk
+  | abortTx a hOpen =>
     refine ⟨hMainValid, hVerBound, ?_, ?_, ?_, hLandedBound, hNoLost, hNoSpur⟩
     · intro a' s
       by_cases ha : a' = a

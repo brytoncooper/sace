@@ -1,7 +1,7 @@
 use super::sigv4::sha256_hex;
 use super::{
     BlobError, BlobMeta, BlobStoreStatus, DEFAULT_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES,
-    validate_sha256,
+    StoredBlob, validate_sha256,
 };
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
@@ -201,6 +201,69 @@ impl LocalBlobStore {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(io_err("delete", &path, &err)),
         }
+    }
+
+    /// Every blob at its canonical `<root>/sha256/<ab>/<sha256>` address, sorted by hash. Temp
+    /// files, stray names and files in the wrong shard are skipped; a missing store is empty.
+    pub async fn list_blobs(&self) -> Result<Vec<StoredBlob>, BlobError> {
+        let objects = self.objects_dir();
+        let mut shards = match tokio::fs::read_dir(&objects).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_err("list", &objects, &err)),
+        };
+        let mut blobs = Vec::new();
+        while let Some(shard) = shards
+            .next_entry()
+            .await
+            .map_err(|e| io_err("list", &objects, &e))?
+        {
+            let shard_path = shard.path();
+            let shard_name = shard.file_name().to_string_lossy().into_owned();
+            let is_dir = shard
+                .file_type()
+                .await
+                .map_err(|e| io_err("stat", &shard_path, &e))?
+                .is_dir();
+            if !is_dir || shard_name.len() != 2 {
+                continue;
+            }
+            let mut entries = tokio::fs::read_dir(&shard_path)
+                .await
+                .map_err(|e| io_err("list", &shard_path, &e))?;
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .map_err(|e| io_err("list", &shard_path, &e))?
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if validate_sha256(&name).is_err() || !name.starts_with(&shard_name) {
+                    continue;
+                }
+                let path = entry.path();
+                let meta = match entry.metadata().await {
+                    Ok(meta) => meta,
+                    // Deleted between `read_dir` and `stat` (a concurrent GC or delete).
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(io_err("stat", &path, &err)),
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified_unix_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |elapsed| elapsed.as_secs());
+                blobs.push(StoredBlob {
+                    sha256: name,
+                    size_bytes: meta.len(),
+                    modified_unix_secs,
+                });
+            }
+        }
+        blobs.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        Ok(blobs)
     }
 
     pub async fn status(&self) -> BlobStoreStatus {
@@ -666,5 +729,48 @@ mod tests {
             store.put_bytes(b"data").await,
             Err(BlobError::Io(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn list_blobs_reports_canonical_objects_only() {
+        let scratch = Scratch::new("list");
+        let store = scratch.store();
+        assert!(
+            store.list_blobs().await.unwrap().is_empty(),
+            "missing store is empty"
+        );
+        let mut metas = [
+            store.put_bytes(b"alpha").await.unwrap(),
+            store.put_bytes(&patterned(70_000)).await.unwrap(),
+        ];
+        metas.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        let objects = store.root().join("sha256");
+        // Stray names: wrong shard, not a hash, a temp file, a directory named like a hash.
+        let misplaced = sha256_hex(b"misplaced");
+        let wrong_shard = if misplaced.starts_with("00") {
+            "01"
+        } else {
+            "00"
+        };
+        std::fs::create_dir_all(objects.join(wrong_shard)).unwrap();
+        std::fs::write(objects.join(wrong_shard).join(&misplaced), b"x").unwrap();
+        let shard = &metas[0].sha256[..2];
+        std::fs::write(objects.join(shard).join("not-a-hash"), b"x").unwrap();
+        std::fs::write(objects.join(shard).join(".tmp-upload"), b"x").unwrap();
+        let dir_hash = format!("{shard}{}", &sha256_hex(b"dir")[2..]);
+        std::fs::create_dir_all(objects.join(shard).join(dir_hash)).unwrap();
+        std::fs::write(objects.join("README"), b"x").unwrap();
+
+        let listed = store.list_blobs().await.unwrap();
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|blob| (blob.sha256.clone(), blob.size_bytes))
+            .collect();
+        let want: Vec<_> = metas
+            .iter()
+            .map(|meta| (meta.sha256.clone(), meta.size_bytes))
+            .collect();
+        assert_eq!(summary, want);
+        assert!(listed.iter().all(|blob| blob.modified_unix_secs > 0));
     }
 }

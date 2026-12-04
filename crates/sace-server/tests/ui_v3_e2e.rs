@@ -103,6 +103,28 @@ impl TestServer {
             .expect("serve dashboard request")
     }
 
+    /// One raw `application/octet-stream` request (streaming upload chunks).
+    async fn request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        bytes: &[u8],
+    ) -> Response {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(bytes.to_vec()))
+            .expect("build raw request");
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("serve raw request")
+    }
+
     fn commit_changes(&self, store: &mut SqliteStore, branch: &str, changes: &Value) -> String {
         let repo = self
             .state
@@ -539,42 +561,76 @@ async fn status_reports_ram_breakdown_and_windowed_telemetry() {
 }
 
 #[tokio::test]
-async fn chunked_folder_upload_stages_then_finalizes() {
+async fn streamed_folder_upload_resumes_chunks_then_finalizes() {
     let server = TestServer::new();
     let admin = server.token("chunk-admin", Role::Admin);
     let manifest =
         b"[package]\nname = \"chunk-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     let source = b"pub fn answer() -> u32 { 42 }\n";
-    let chunk = |index: u32, final_chunk: bool, path: &str, bytes: &[u8]| {
-        json!({
-            "repo_id": "chunked",
-            "init_git": true,
-            "upload_id": "e2e-chunk-0001",
-            "chunk_index": index,
-            "final_chunk": final_chunk,
-            "files": [{ "path": path, "content_base64": base64(bytes) }],
-        })
-    };
 
-    let staged = server
+    let opened = server
         .request(
             Method::POST,
-            "/v1/repos/upload",
+            "/v1/repos/uploads",
             Some(&admin),
-            Some(chunk(0, false, "Cargo.toml", manifest)),
+            Some(json!({ "repo_id": "chunked", "init_git": true })),
         )
         .await;
-    let receipt = json_response(staged, StatusCode::ACCEPTED).await;
-    assert_eq!(receipt["upload_id"], "e2e-chunk-0001", "{receipt}");
-    assert_eq!(receipt["chunk_index"], 0, "{receipt}");
-    assert_eq!(receipt["staged_files"], 1, "{receipt}");
+    let session = json_response(opened, StatusCode::CREATED).await;
+    let upload_id = session["upload_id"].as_str().expect("upload_id").to_owned();
+    let files = format!("/v1/repos/uploads/{upload_id}/files");
+
+    // The manifest arrives in two chunks; the first leaves the file incomplete.
+    let split = manifest.len() / 2;
+    let total = manifest.len();
+    let staged = server
+        .request_bytes(
+            Method::PUT,
+            &format!("{files}?path=Cargo.toml&offset=0&total={total}&final=false"),
+            &admin,
+            &manifest[..split],
+        )
+        .await;
+    let receipt = json_response(staged, StatusCode::OK).await;
+    assert_eq!(receipt["upload_id"], upload_id.as_str(), "{receipt}");
+    assert_eq!(receipt["file"]["received_bytes"], split, "{receipt}");
+    assert_eq!(receipt["file"]["complete"], false, "{receipt}");
+
+    // A chunk at the wrong offset is refused with the offset to resume from.
+    let skipped = server
+        .request_bytes(
+            Method::PUT,
+            &format!("{files}?path=Cargo.toml&offset={total}&total={total}&final=true"),
+            &admin,
+            b"",
+        )
+        .await;
+    let conflict = json_response(skipped, StatusCode::CONFLICT).await;
+    assert_eq!(conflict["error"]["expected_offset"], split, "{conflict}");
+
+    for (path, offset, bytes) in [
+        ("Cargo.toml", split, &manifest[split..]),
+        ("src/lib.rs", 0, &source[..]),
+    ] {
+        let total = offset + bytes.len();
+        let staged = server
+            .request_bytes(
+                Method::PUT,
+                &format!("{files}?path={path}&offset={offset}&total={total}&final=true"),
+                &admin,
+                bytes,
+            )
+            .await;
+        let receipt = json_response(staged, StatusCode::OK).await;
+        assert_eq!(receipt["file"]["complete"], true, "{path}: {receipt}");
+    }
 
     let finished = server
         .request(
             Method::POST,
-            "/v1/repos/upload",
+            &format!("/v1/repos/uploads/{upload_id}/complete"),
             Some(&admin),
-            Some(chunk(1, true, "src/lib.rs", source)),
+            Some(json!({})),
         )
         .await;
     let receipt = json_response(finished, StatusCode::ACCEPTED).await;

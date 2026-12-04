@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod gc;
 pub mod local;
 pub mod s3;
 pub mod sigv4;
@@ -91,6 +92,15 @@ impl BlobStoreConfig {
 pub struct BlobMeta {
     pub sha256: String,
     pub size_bytes: u64,
+}
+
+/// One stored content-addressed blob as reported by a backend listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBlob {
+    pub sha256: String,
+    pub size_bytes: u64,
+    /// Last-modified time (Unix seconds): file mtime locally, `LastModified` on S3.
+    pub modified_unix_secs: u64,
 }
 
 /// Public status summary reported by `GET /v1/blobs/status` (never includes credentials).
@@ -246,6 +256,14 @@ impl AnyBlobStore {
         match self {
             Self::Local(store) => store.delete(sha256).await,
             Self::S3(store) => store.delete(sha256).await,
+        }
+    }
+
+    /// Every stored blob with a canonical content address (sorted by hash).
+    pub async fn list_blobs(&self) -> Result<Vec<StoredBlob>, BlobError> {
+        match self {
+            Self::Local(store) => store.list_blobs().await,
+            Self::S3(store) => store.list_blobs().await,
         }
     }
 

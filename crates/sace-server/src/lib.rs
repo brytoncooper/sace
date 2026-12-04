@@ -170,6 +170,9 @@ pub struct AppState {
     /// builds it from [`ServerConfig::blob_store`]; `serve` replaces it with a store it has
     /// already checked via [`AppState::with_blob_store`].
     pub blobs: Arc<blob_store::AnyBlobStore>,
+    /// Coordinates blob GC sweeps with uploads that create blob references
+    /// ([`blob_store::gc::BlobGcGate`]); survives [`AppState::with_blob_store`].
+    pub blob_gc: blob_store::gc::BlobGcGate,
 }
 
 impl AppState {
@@ -194,6 +197,7 @@ impl AppState {
             .unwrap_or_else(|| blob_store::AnyBlobStore::default_local(&config.data_dir));
         Self {
             blobs: Arc::new(blobs),
+            blob_gc: blob_store::gc::BlobGcGate::new(),
             telemetry: telemetry::TelemetryLogger::from_env(&config.data_dir).map(Arc::new),
             config: Arc::new(config),
             events: Arc::clone(registry.event_hub()),

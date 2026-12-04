@@ -8,6 +8,8 @@
 //!   `install_packages` `sync` when a root manifest / lockfile was uploaded.
 //! - `DELETE /v1/repos/uploads/{upload_id}` aborts the session: `200`.
 //! - `GET /v1/blobs/status` (`Read`) reports the active blob store.
+//! - `POST /v1/blobs/gc` (`Admin` on `*`) collects unreferenced blobs older than a grace period
+//!   ([`crate::blob_store::gc`]); `{"dry_run": true}` only reports.
 
 use super::deps::INSTALL_PACKAGES_TOOL;
 use super::{
@@ -16,14 +18,19 @@ use super::{
 };
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
+use crate::blob_store::gc::{
+    DEFAULT_GC_GRACE_SECS, GatedBlobStore, GcOptions, child_dirs, collect_garbage,
+    manifest_references,
+};
 use crate::blob_store::{AnyBlobStore, DEFAULT_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES};
 use crate::folder_upload::stream::{
     NewStreamSession, STREAM_MAX_FILE_BYTES, STREAM_MAX_FILES, STREAM_MAX_TOTAL_BYTES, StreamChunk,
     StreamUploadError, StreamUploadSession, abort_stream_session, append_stream_chunk,
     create_stream_session, ensure_stream_session_complete, finalize_stream_session,
-    load_stream_session, load_stream_session_header, stream_staging_root,
+    load_stream_session, load_stream_session_header, stream_session_references,
+    stream_staging_root,
 };
-use crate::git_clone::{checkout_dir, discard_checkout};
+use crate::git_clone::{CHECKOUTS_DIR, checkout_dir, discard_checkout};
 use crate::repo_backend::{ImportPhase, ImportRunning, ImportSummary, ImportTicket};
 use axum::Json;
 use axum::body::Bytes;
@@ -33,6 +40,7 @@ use axum::response::{IntoResponse, Response};
 use sace_mcp::deps::DEPS_FILES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Body of `POST /v1/repos/uploads`.
@@ -85,6 +93,14 @@ pub(crate) struct StreamChunkQuery {
 /// The server's configured blob store (local disk or S3-compatible).
 fn active_blob_store(state: &AppState) -> AnyBlobStore {
     (*state.blobs).clone()
+}
+
+/// The blob store plus the server's GC gate, for windows that create blob references.
+fn gated_blob_store(state: &AppState) -> GatedBlobStore {
+    GatedBlobStore {
+        store: active_blob_store(state),
+        gate: state.blob_gc.clone(),
+    }
 }
 
 fn staging_root(state: &AppState) -> PathBuf {
@@ -210,7 +226,7 @@ async fn handle_chunk(
         ));
     }
     let staging_root = staging_root(&state);
-    let blobs = active_blob_store(&state);
+    let blobs = gated_blob_store(&state);
     let now_ms = state.clock.now_ms();
     let session_id = upload_id.clone();
     // A spawned task finishes the chunk (and any blob upload) even if the client disconnects.
@@ -325,7 +341,7 @@ async fn import_completed_session(
     let data_dir = &job.state.registry.config().data_dir;
     let checkout = std::path::absolute(checkout_dir(data_dir, &job.repo_id))
         .map_err(|error| format!("cannot resolve checkout path: {error}"))?;
-    let blobs = active_blob_store(&job.state);
+    let blobs = gated_blob_store(&job.state);
     finalize_stream_session(&job.staging_root, &blobs, &job.upload_id, &checkout)
         .await
         .map_err(|error| error.to_string())?;
@@ -407,6 +423,80 @@ pub(crate) async fn blob_status(State(state): State<AppState>, headers: HeaderMa
     (StatusCode::OK, Json(status)).into_response()
 }
 
+/// Body of `POST /v1/blobs/gc` (every field optional).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BlobGcRequest {
+    /// Report what would be deleted without deleting anything (default `false`).
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Keep unreferenced blobs younger than this (default [`DEFAULT_GC_GRACE_SECS`]).
+    #[serde(default)]
+    pub grace_secs: Option<u64>,
+}
+
+/// `POST /v1/blobs/gc` (`Admin` with a `*` grant: the store is shared by every repo): delete
+/// every stored blob that no checkout manifest or staged upload record references and that is
+/// older than the grace period. Runs under the GC gate's exclusive side, so it waits for (and
+/// then holds off) uploads creating blob references. Fails closed on any unreadable reference.
+pub(crate) async fn collect_blob_garbage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<BlobGcRequest>>,
+) -> Response {
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    respond(handle_blob_gc(state, &headers, request).await)
+}
+
+async fn handle_blob_gc(state: AppState, headers: &HeaderMap, req: BlobGcRequest) -> RestResult {
+    let claims = authorize(&state, headers, Role::Admin, None)?;
+    if !claims
+        .repos
+        .iter()
+        .any(|repo| repo == crate::auth::ALL_REPOS)
+    {
+        return Err(RestError::forbidden(
+            "blob GC requires a token granted on every repo (`*`)",
+        ));
+    }
+    let options = GcOptions {
+        now_unix_secs: state.clock.now_ms() / 1000,
+        grace_secs: req.grace_secs.unwrap_or(DEFAULT_GC_GRACE_SECS),
+        dry_run: req.dry_run,
+    };
+    let exclusive = state.blob_gc.exclusive().await;
+    let data_dir = state.registry.config().data_dir.clone();
+    let gc_error = |message: String| RestError::internal(format!("blob GC aborted: {message}"));
+    // Uploaded checkouts live under `<data_dir>/checkouts`; registered repos elsewhere may hold a
+    // manifest too.
+    let mut roots: BTreeSet<PathBuf> = child_dirs(&data_dir.join(CHECKOUTS_DIR))
+        .await
+        .map_err(|error| gc_error(error.to_string()))?
+        .into_iter()
+        .collect();
+    roots.extend(
+        state
+            .registry
+            .list()
+            .into_iter()
+            .filter_map(|entry| entry.repo_root),
+    );
+    let roots: Vec<PathBuf> = roots.into_iter().collect();
+    let mut live = manifest_references(&roots)
+        .await
+        .map_err(|error| gc_error(error.to_string()))?;
+    live.extend(
+        stream_session_references(&staging_root(&state))
+            .await
+            .map_err(|error| gc_error(error.to_string()))?,
+    );
+    let report = collect_garbage(&state.blobs, &exclusive, &live, options)
+        .await
+        .map_err(|error| gc_error(error.to_string()))?;
+    drop(exclusive);
+    Ok((StatusCode::OK, Json(json!({ "ok": true, "gc": report }))).into_response())
+}
+
 fn stream_error(error: &StreamUploadError) -> RestError {
     let message = error.to_string();
     match error {
@@ -483,7 +573,8 @@ mod tests {
                 post(super::complete_upload),
             )
             .route("/v1/repos/uploads/{upload_id}", delete(super::abort_upload))
-            .route("/v1/blobs/status", get(super::blob_status));
+            .route("/v1/blobs/status", get(super::blob_status))
+            .route("/v1/blobs/gc", post(super::collect_blob_garbage));
     }
 
     #[test]
