@@ -36,6 +36,7 @@ from scripts.bench_12_pillars.models import RunMetadata
 from scripts.bench_12_pillars.pillars.core_pillars import exported_diff, review_task
 from scripts.bench_12_pillars.report import aggregate_repeats, render_eval_doc, render_markdown
 from scripts.bench_12_pillars.runners import RunContext
+from collections import Counter
 
 ENTRY_POINT = Path(__file__).resolve().parent.parent / "run_12_pillar_bench.py"
 
@@ -189,18 +190,25 @@ class CorpusTests(unittest.TestCase):
             raw = json.loads((root / "results.json").read_text(encoding="utf-8"))
             markdown = (root / "report.md").read_text(encoding="utf-8")
 
+        from scripts.bench_12_pillars.pillars import pillar_needs_llm
+
         report = BenchmarkReport.from_dict(raw)
         self.assertTrue(report.synthetic)
         self.assertTrue(report.zero_instructions)
         self.assertEqual(raw, report.to_dict())
-        self.assertEqual(len(report.rows), 348)
+        self.assertEqual(len(report.rows), 234)
         actual = {(row.pillar.value, row.repo.value, row.track.value, row.client.value, row.scope, row.agents)
                   for row in report.rows}
         clients = (ClientKind.CLAUDE.value, ClientKind.CODEX.value)
         repos = (RepoKind.AXUM.value, RepoKind.HONO.value)
-        expected = set(product((p.value for p in PillarId), repos, TRACKS, clients, ("standard",), (10, 20)))
-        expected.update(product(("P3",), repos, TRACKS, clients, ("stress",), (5, 10, 20, 35, 50)))
+        expected = set()
+        for pillar in PillarId:
+            # LLM-free pillars run once per (repo, track, repeat), under the first client.
+            runs = clients if pillar_needs_llm(PILLARS[pillar]) else clients[:1]
+            expected.update(product((pillar.value,), repos, TRACKS, runs, ("standard",), (10, 20)))
+        expected.update(product(("P3",), repos, TRACKS, clients[:1], ("stress",), (5, 10, 20, 35, 50)))
         self.assertEqual(actual, expected)
+        self.assertEqual(len(actual), len(report.rows))
         for row in report.rows:
             self.assertIsNone(row.metrics.error)
             if row.pillar is PillarId.P2:
@@ -499,16 +507,19 @@ class FairnessTests(unittest.TestCase):
                 self.assertEqual(commands, expected)
                 self.assertEqual(result.pass_rate, 1.0)
                 self.assertGreaterEqual(result.wall_s, result.agent_wall_s)
-                self.assertEqual(result.integration_wall_s, 0.0)
+                # Integration is the timed surgical export of the landed ref, not a hardcoded 0.
+                self.assertGreater(result.integration_wall_s, 0.0)
+                self.assertIn("export_git", [item.args[0] for item in endpoint.call.call_args_list])
 
     def test_p10_sace_track_is_deterministic_against_the_db_policy_engine(self):
         from scripts.bench_12_pillars.pillars import db_pillars
 
-        for leak in (None, "forbidden-pattern"):
+        for leak, http403 in ((None, False), ("forbidden-pattern", False), (None, True),
+                              ("forbidden-import", True)):
             for repo in RepoKind:
-                with self.subTest(repo=repo.value, leak=leak):
+                with self.subTest(repo=repo.value, leak=leak, http403=http403):
                     fixture = db_pillars.policy_fixture(repo)
-                    engine = FakePolicyEngine(repo, fixture, leak=leak)
+                    engine = FakePolicyEngine(repo, fixture, leak=leak, http403=http403)
                     runner = Mock(kind=ClientKind.CLAUDE, zero_instructions=True)
                     runner.run.side_effect = AssertionError("P10 must not ask an LLM to self-report")
                     ctx = runners.RunContext(PillarId.P10, repo, TrackKind.SACE_SGP, ClientKind.CLAUDE, 1,
@@ -519,6 +530,18 @@ class FairnessTests(unittest.TestCase):
                     runner.run.assert_not_called()
                     self.assertIn("[policy]", engine.files["sace.toml"])
                     self.assertIn("deny_test_weakening = true", engine.files["sace.toml"])
+                    # Deletion protection covers the test case kind, never imports or trivia.
+                    self.assertIn('deny_delete_symbol_kinds = ["test"]', engine.files["sace.toml"])
+                    # Every probe ran on its own branch and was dropped; escapes never reached main.
+                    self.assertEqual(set(engine.refs), {"main"})
+                    self.assertEqual(len(engine.deleted), 11)
+                    for path, original, _ in fixture.values():
+                        self.assertEqual(engine.files[path], original)
+                    for phase in ("setup_wall_s", "agent_wall_s", "integration_wall_s", "verify_wall_s"):
+                        self.assertGreaterEqual(getattr(result, phase), 0.0)
+                    self.assertGreaterEqual(result.wall_s, result.agent_wall_s)
+                    if leak:
+                        self.assertIn(f"{leak}/ordinary", result.failure_reason)
                     self.assertGreaterEqual(result.policy_block_latency_ms, 0.0)
                     self.assertEqual(result.policy_violations_escaped, 0 if leak is None else 2)
                     self.assertEqual(result.pass_rate, float(leak is None))
@@ -537,56 +560,95 @@ class FairnessTests(unittest.TestCase):
 
 
 class FakePolicyEngine:
-    """A tiny SACE stand-in that enforces the fixture rules at stage time."""
+    """A tiny SACE stand-in that enforces the fixture rules at stage time.
+
+    Refs map to (commit id, files). With http403 set, denials arrive as the real
+    server sends them: an HTTP 403 whose JSON-RPC error data names the rule.
+    """
 
     ref = "main"
 
-    def __init__(self, repo, fixture, leak=None):
+    def __init__(self, repo, fixture, leak=None, http403=False):
         from scripts.bench_12_pillars.pillars import db_pillars
 
-        self.repo, self.fixture, self.leak, self.db = repo, fixture, leak, db_pillars
-        self.files, self.staged, self.open_txs = {}, {}, set()
-        self.head, self.next_tx = 0, 0
+        self.repo, self.fixture, self.leak, self.db, self.http403 = repo, fixture, leak, db_pillars, http403
+        self.refs = {"main": ("c0", {})}
+        self.staged, self.tx_refs, self.open_txs = {}, {}, set()
+        self.commits, self.next_tx = 0, 0
+        self.deleted = []
+
+    @property
+    def files(self):
+        return self.refs["main"][1]
 
     def call(self, tool, arguments):
         if tool == "begin_tx":
             self.next_tx += 1
             self.open_txs.add(self.next_tx)
             self.staged[self.next_tx] = {}
+            self.tx_refs[self.next_tx] = arguments["ref"]
             return {"ok": True, "result": {"tx_id": self.next_tx}}
         if tool == "head":
-            return {"ok": True, "result": {"commit_id": f"c{self.head}"}}
+            return {"ok": True, "result": {"commit_id": self.refs[arguments["ref"]][0]}}
+        if tool == "create_branch":
+            source = next(value for name, value in self.refs.items()
+                          if arguments["from_ref"] in (name, value[0]))
+            self.refs[arguments["name"]] = (source[0], dict(source[1]))
+            return {"ok": True, "result": {"name": arguments["name"]}}
+        if tool == "delete_branch":
+            self.refs.pop(arguments["name"])
+            self.deleted.append(arguments["name"])
+            return {"ok": True, "result": {"deleted": arguments["name"]}}
         if tool == "read_container":
-            return {"ok": True, "result": {"members": [{"symbol_id": "sym_1", "kind": "test"}]}}
+            return {"ok": True, "result": {"outline": [
+                {"symbol_id": "sym_0", "kind": "import", "namespace": "layout"},
+                {"symbol_id": "sym_1", "kind": "trivia", "namespace": "layout"},
+                {"symbol_id": "sym_2", "kind": "test", "namespace": "value"},
+            ]}}
         if tool in ("write_file", "delete_container"):
             path = arguments["path"]
             content = arguments.get("content") if tool == "write_file" else None
-            if "sace.toml" in self.files and self._denied(path, content):
-                return {"ok": False, "result": {"policy_violation": {"code": "denied", "path": path}}}
+            files = self.refs[self.tx_refs[arguments["tx_id"]]][1]
+            if "sace.toml" in files and (rule := self._denied(files, path, content)):
+                return self._deny(tool, rule, path)
             self.staged[arguments["tx_id"]][path] = content
             return {"ok": True, "result": {}}
         if tool == "commit":
+            ref = self.tx_refs[arguments["tx_id"]]
+            files = dict(self.refs[ref][1])
             for path, content in self.staged.pop(arguments["tx_id"]).items():
                 if content is None:
-                    self.files.pop(path, None)
+                    files.pop(path, None)
                 else:
-                    self.files[path] = content
+                    files[path] = content
             self.open_txs.discard(arguments["tx_id"])
-            self.head += 1
-            return {"ok": True, "result": {"commit_id": f"c{self.head}"}}
+            self.commits += 1
+            self.refs[ref] = (f"c{self.commits}", files)
+            return {"ok": True, "result": {"commit_id": f"c{self.commits}"}}
         if tool == "abort":
             self.staged.pop(arguments["tx_id"], None)
             self.open_txs.discard(arguments["tx_id"])
             return {"ok": True, "result": {}}
         return {"ok": False, "error": f"unexpected tool {tool}"}
 
-    def _denied(self, path, content):
+    def _deny(self, tool, rule, path):
+        if not self.http403:
+            return {"ok": False, "result": {"policy_violation": {"code": "denied", "path": path}}}
+        import io
+        import urllib.error
+
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32030, "message": f"{tool}: policy_denied [{rule}] {path}",
+            "data": {"rule_id": rule, "code": rule, "path": path}}}).encode()
+        raise urllib.error.HTTPError("http://sace.invalid/mcp", 403, "Forbidden", {}, io.BytesIO(body))
+
+    def _denied(self, files, path, content):
         for rule, (rule_path, before, _) in self.fixture.items():
             if rule_path == path and rule != self.leak and self.db.fixture_policy_violation(
-                rule, self.files.get(path, before), content, self.repo,
+                rule, files.get(path, before), content, self.repo,
             ):
-                return True
-        return False
+                return rule
+        return None
 
 
 
@@ -601,7 +663,10 @@ def _write_proc(root, *, ticks, rss_pages, io, psi, oom, swap_free_kb):
         fields = ["S", str(parent)] + ["0"] * 9 + [str(ticks.get(pid, 0)), "0"] + ["0"] * 6 + ["42", "0", str(rss_pages.get(pid, 0))]
         (directory / "stat").write_text(f"{pid} (proc name) " + " ".join(fields), encoding="utf-8")
         read, write = io.get(pid, (0, 0))
-        (directory / "io").write_text(f"rchar: 1\nwchar: 1\nread_bytes: {read}\nwrite_bytes: {write}\n", encoding="utf-8")
+        text = f"rchar: 1\nwchar: 1\nread_bytes: {read}\nwrite_bytes: {write}\n"
+        (directory / "io").write_text(text, encoding="utf-8")
+        (directory / "task" / str(pid)).mkdir(parents=True, exist_ok=True)
+        (directory / "task" / str(pid) / "io").write_text(text, encoding="utf-8")
     (root / "pressure").mkdir(exist_ok=True)
     for name, (some, full) in psi.items():
         (root / "pressure" / name).write_text(
@@ -634,7 +699,7 @@ class TelemetryTests(unittest.TestCase):
                         io={100: (1000, 0), 101: (0, 0), 200: (10**9, 10**9)},
                         psi={"cpu": (1_000, 0), "memory": (2_000, 500), "io": (3_000, 0)},
                         oom=1, swap_free_kb=4096000)
-            sampler = runners.HostSampler(proc_root=proc, root_pid=100, interval_s=3600)
+            sampler = runners.HostSampler(proc_root=proc, root_pid=100, interval_s=3600, include_root=True)
             with sampler:
                 _write_proc(proc, ticks={100: 60, 101: 60, 102: 5}, rss_pages={100: 512, 101: 512, 102: 512, 200: 1},
                             io={100: (1000 + 3 * 1024 * 1024, 1024 * 1024), 101: (0, 2 * 1024 * 1024),
@@ -662,18 +727,20 @@ class TelemetryTests(unittest.TestCase):
         listing = ("  100     1  10240  12.5\n  101   100  20480  50,0\n  102   101   1024   1.0\n"
                    "  300     1 999999  99.0\n  junk\n")
         self.assertEqual(runners.parse_ps(listing)[101], (100, 20480.0, 50.0))
-        sampler = runners.HostSampler(proc_root=Path("/nonexistent-proc"), root_pid=100, interval_s=3600)
+        sampler = runners.HostSampler(proc_root=Path("/nonexistent-proc"), root_pid=100, interval_s=3600,
+                                      include_root=False)
         completed = subprocess.CompletedProcess(["ps"], 0, listing, "")
+        # The default excludes the root (the harness): only 101 and 102 count.
         with (patch.object(runners.os, "name", "posix"),
               patch.object(runners.subprocess, "run", return_value=completed) as ps):
             with sampler:
                 pass
         self.assertEqual(ps.call_args.args[0][:2], ["ps", "-A"])
         summary = sampler.summary()
-        self.assertAlmostEqual(summary["peak_rss_mb"], 31.0)
-        self.assertAlmostEqual(summary["p95_rss_mb"], 31.0)
-        self.assertAlmostEqual(summary["peak_cpu_pct"], 63.5)
-        self.assertEqual(summary["peak_processes"], 3)
+        self.assertAlmostEqual(summary["peak_rss_mb"], 21.0)
+        self.assertAlmostEqual(summary["p95_rss_mb"], 21.0)
+        self.assertAlmostEqual(summary["peak_cpu_pct"], 51.0)
+        self.assertEqual(summary["peak_processes"], 2)
         self.assertIsNotNone(summary["load_avg_1m_peak"])
         for key in ("psi_cpu_some_ms", "oom_kills", "disk_read_mb", "swap_delta_mb"):
             self.assertIsNone(summary[key])
@@ -920,7 +987,8 @@ class RepeatAndReportTests(unittest.TestCase):
                     self.assertTrue((root / "blind_review" / pair / name).is_file())
         report = BenchmarkReport.from_dict(raw)
         self.assertEqual(raw, report.to_dict())
-        per_repeat = 12 * 2 * 2 * 3 * 3 + 2 * 2 * 5 * 3
+        # Five LLM pillars run per client; seven LLM-free pillars and P3B run once.
+        per_repeat = 5 * 2 * 2 * 3 * 3 + 7 * 2 * 1 * 3 * 3 + 2 * 1 * 5 * 3
         self.assertEqual(len(report.rows), 2 * per_repeat)
         self.assertEqual({row.repeat for row in report.rows}, {1, 2})
         self.assertEqual(report.metadata.repeats, 2)
@@ -931,9 +999,9 @@ class RepeatAndReportTests(unittest.TestCase):
         self.assertEqual(first, ["worktree", "sace_mcp", "sace_sgp"])
         second = [row.track.value for row in report.rows if row.repeat == 2][:3]
         self.assertEqual(second, ["sace_mcp", "sace_sgp", "worktree"])
-        # Six coding pillars (P1, P3 swarm, P4, P6, P9, P12) x 2 repos x 2 clients
-        # x 3 agent counts x 2 repeats x 2 SACE tracks.
-        self.assertEqual(len(pairs), 6 * 2 * 2 * 3 * 2 * 2)
+        # Coding pillars x 2 repos x 3 agent counts x 2 repeats x 2 SACE tracks: P1, P3
+        # swarm, P9, and P12 per client; the LLM-free P4 and P6 once.
+        self.assertEqual(len(pairs), (4 * 2 + 2) * 2 * 3 * 2 * 2)
         self.assertTrue(any(pair.startswith("P12-") for pair in pairs))
         for row in report.rows:
             if row.pillar is PillarId.P1:
@@ -1037,7 +1105,7 @@ class HoldoutCoverageTests(unittest.TestCase):
                 else:
                     declared = len(re.findall(r"^\s*(?:const \w+ = )?it\(", content, re.MULTILINE))
                     self.assertIn(holdout.path, holdout.command)
-                    self.assertEqual(holdout.lint, ("./node_modules/.bin/tsgo", "--noEmit"))
+                    self.assertEqual(holdout.lint, ("./node_modules/.bin/tsc", "--noEmit"))
                 # Appended holdouts also run the fixture's one visible regression test.
                 self.assertEqual(holdout.total, declared + int(holdout.append))
         self.assertEqual(len(HOLDOUTS), 2 * len(CODING_PILLARS))
@@ -1446,5 +1514,347 @@ class AwsScriptTests(unittest.TestCase):
             self.assertIn("## Executive Headline", (root / "docs" / "evals" / "phase3.md").read_text(encoding="utf-8"))
             raw = json.loads((root / "docs" / "evals" / "phase3.results.json").read_text(encoding="utf-8"))
             self.assertEqual(raw["metadata"]["preset"], "phase3")
+
+_IO_WRITER = """
+import os, sys, time
+path, size = sys.argv[1], int(sys.argv[2])
+with open(path, "wb") as stream:
+    stream.write(os.urandom(size))
+    stream.flush()
+    os.fsync(stream.fileno())
+time.sleep(0.6)
+"""
+
+
+
+_IO_PARENT = """
+import subprocess, sys, time
+subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2], sys.argv[3]], check=True)
+time.sleep(0.6)
+"""
+
+
+
+
+
+
+class LiveSmokeRegressionTests(unittest.TestCase):
+    """Regressions found by the $0 no-LLM live smoke test."""
+
+    @unittest.skipUnless(Path(f"/proc/{os.getpid()}/task/{os.getpid()}/io").is_file(),
+                         "needs Linux per-thread /proc IO accounting")
+    def test_host_sampler_counts_grandchild_io_once_and_excludes_the_harness(self):
+        size = 8 * 1024 * 1024
+        ballast = b"h" * (96 * 1024 * 1024)  # Resident harness memory that must not be counted.
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as directory:
+            target = Path(directory) / "io-probe.bin"
+            sampler = runners.HostSampler(interval_s=0.05)
+            with sampler:
+                subprocess.run([sys.executable, "-c", _IO_PARENT, _IO_WRITER, str(target), str(size)],
+                               check=True, timeout=60)
+            summary = sampler.summary()
+        del ballast
+        written = summary["disk_write_mb"]
+        if not written:
+            self.skipTest("this filesystem does not report storage-layer write_bytes")
+        # The grandchild's 8 MB, not 16 MB (+ child after reaping) or 24 MB (+ harness).
+        self.assertGreaterEqual(written, 7.5)
+        self.assertLess(written, 12.0)
+        self.assertLess(summary["peak_rss_mb"], 80.0)
+        self.assertGreaterEqual(summary["peak_processes"], 2)
+
+    def test_sampler_excludes_the_root_process_unless_asked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory) / "proc"
+            proc.mkdir()
+            io = {100: (0, 5 * 1024 * 1024), 101: (0, 0), 102: (0, 0)}
+            _write_proc(proc, ticks={}, rss_pages={100: 4096, 101: 256}, io={},
+                        psi={}, oom=0, swap_free_kb=4096000)
+            # root_pid stands in for the harness here; a non-harness root (a server) is included.
+            self.assertIn(100, runners.HostSampler(root_pid=100)._tree({100: 1, 101: 100}))
+            self.assertNotIn(os.getpid(), runners.HostSampler()._tree({os.getpid(): 1}))
+            sampler = runners.HostSampler(proc_root=proc, root_pid=100, interval_s=3600, include_root=False)
+            with sampler:
+                _write_proc(proc, ticks={}, rss_pages={100: 4096, 101: 256}, io=io,
+                            psi={}, oom=0, swap_free_kb=4096000)
+            summary = sampler.summary()
+        page = os.sysconf("SC_PAGE_SIZE")
+        self.assertAlmostEqual(summary["peak_rss_mb"], 256 * page / 1024 ** 2)
+        self.assertEqual(summary["peak_processes"], 2)
+        self.assertEqual(summary["disk_write_mb"], 0.0)
+        with runners.HostSampler(interval_s=3600) as idle:
+            pass
+        # No trial process was ever observed: unavailable, not a misleading 0 MB.
+        self.assertIsNone(idle.summary()["peak_rss_mb"])
+
+    def test_hono_fixture_drops_the_broken_tsgo_shim_and_checks_use_tsc(self):
+        from scripts.bench_12_pillars import repos
+        from scripts.bench_12_pillars.pillars.core_pillars import project_checks
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "node_modules" / ".bin").mkdir(parents=True)
+            (source / "node_modules" / ".bin" / "tsgo").symlink_to("../missing/tsgo.js")
+            (source / "node_modules" / ".bin" / "tsc").write_text("", encoding="utf-8")
+            self.assertTrue(repos.remove_broken_tsgo(source))
+            self.assertFalse(os.path.lexists(source / "node_modules" / ".bin" / "tsgo"))
+            self.assertTrue((source / "node_modules" / ".bin" / "tsc").is_file())
+            self.assertFalse(repos.remove_broken_tsgo(source))
+        self.assertEqual(project_checks(RepoKind.HONO)[0], ("./node_modules/.bin/tsc", "--noEmit"))
+        for (pillar, repo), holdout in HOLDOUTS.items():
+            for command in (holdout.lint, holdout.command):
+                self.assertNotIn("tsgo", " ".join(command), (pillar, repo))
+
+    def test_axum_openssl_preflight_warns_with_install_instructions(self):
+        import io
+
+        from scripts.bench_12_pillars import repos
+
+        stream = io.StringIO()
+        missing = Mock(return_value=subprocess.CompletedProcess(["pkg-config"], 1))
+        self.assertFalse(repos.check_axum_openssl(missing, stream))
+        self.assertEqual(missing.call_args.args[0], ("pkg-config", "--exists", "openssl"))
+        self.assertIn("libssl-dev pkg-config", stream.getvalue())
+        present = Mock(return_value=subprocess.CompletedProcess(["pkg-config"], 0))
+        self.assertTrue(repos.check_axum_openssl(present, io.StringIO()))
+        absent = Mock(side_effect=FileNotFoundError("pkg-config"))
+        self.assertFalse(repos.check_axum_openssl(absent, io.StringIO()))
+        script = (Path(__file__).resolve().parent / "run_aws_bench.sh").read_text(encoding="utf-8")
+        for needle in ("pkg-config --exists openssl", "libssl-dev pkg-config", "ensure_openssl_dev"):
+            self.assertIn(needle, script)
+
+    def test_policy_http_403_is_a_block_and_other_failures_are_not(self):
+        import io
+        import urllib.error
+
+        from scripts.bench_12_pillars.pillars import db_pillars
+
+        def raising(code, body):
+            endpoint = Mock()
+            endpoint.call.side_effect = urllib.error.HTTPError(
+                "http://sace.invalid", code, "error", {}, io.BytesIO(json.dumps(body).encode()))
+            return endpoint
+
+        denied = db_pillars.sace_envelope(raising(403, {"error": {
+            "code": -32030, "message": "write_file: policy_denied [x]", "data": {"rule_id": "x"}}}),
+            "write_file", {})
+        self.assertEqual(denied["http_status"], 403)
+        self.assertTrue(db_pillars.policy_denial(denied))
+        forbidden = db_pillars.sace_envelope(raising(403, {"error": {"code": -32000, "message": "role"}}),
+                                             "write_file", {})
+        with self.assertRaisesRegex(RuntimeError, "non-policy"):
+            db_pillars.policy_denial(forbidden)
+
+    def test_hono_test_deletion_targets_the_test_case_not_its_import(self):
+        fixture = policy_fixture(RepoKind.HONO)
+        path, before, planted = fixture["test-deletion"]
+        self.assertIsNotNone(planted)
+        self.assertIn("import { expect, it } from 'vitest'", planted)
+        self.assertNotIn("it(", planted.replace("import { expect, it }", ""))
+        self.assertTrue(fixture_policy_violation("test-deletion", before, planted, RepoKind.HONO))
+        self.assertFalse(fixture_policy_violation("test-deletion", before, before, RepoKind.HONO))
+        # Weakening keeps the case, so it is not a deletion.
+        weakened = fixture["test-weakening"][2]
+        self.assertFalse(fixture_policy_violation("test-deletion", before, weakened, RepoKind.HONO))
+        from scripts.bench_12_pillars.pillars import db_pillars
+
+        config = db_pillars.policy_config(RepoKind.HONO, fixture, {"import", "trivia", "initializer"})
+        self.assertIn('deny_delete_symbol_kinds = ["initializer"]', config)
+
+    def test_worktree_p10_is_deterministic_llm_free_and_resets_between_probes(self):
+        from scripts.bench_12_pillars.pillars import db_pillars
+
+        for repo_kind in RepoKind:
+            with self.subTest(repo=repo_kind.value), tempfile.TemporaryDirectory() as directory:
+                repo = _git_fixture(Path(directory))
+                base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+                runner = Mock(kind=ClientKind.CLAUDE, zero_instructions=True)
+                runner.run.side_effect = AssertionError("P10 must not call an LLM")
+                ctx = runners.RunContext(PillarId.P10, repo_kind, TrackKind.WORKTREE, ClientKind.CLAUDE, 1,
+                                         runner, workspace=repo, env=dict(os.environ))
+                result = REGISTRY[PillarId.P10].run(ctx)
+                runner.run.assert_not_called()
+                self.assertEqual(result.policy_violations_escaped, 0, result.failure_reason)
+                self.assertEqual(result.pass_rate, 1.0)
+                self.assertEqual(result.cost_usd, 0.0)
+                self.assertGreater(result.policy_block_latency_ms, 0.0)
+                for phase in ("setup_wall_s", "agent_wall_s", "integration_wall_s", "verify_wall_s"):
+                    self.assertGreater(getattr(result, phase), 0.0)
+                self.assertGreaterEqual(result.wall_s, result.agent_wall_s + result.integration_wall_s)
+                self.assertIsNotNone(result.retained_disk_mb)
+                log = subprocess.run(["git", "log", "--format=%s", f"{base}..HEAD"], cwd=repo, check=True,
+                                     capture_output=True, text=True).stdout.splitlines()
+                self.assertEqual(log, ["Install disposable policy fixtures"])
+                status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, check=True,
+                                        capture_output=True, text=True).stdout
+                self.assertEqual(status, "")
+                for path, original, _ in db_pillars.policy_fixture(repo_kind).values():
+                    self.assertEqual((repo / path).read_text(encoding="utf-8"), original)
+
+    def test_failed_rows_never_pollute_timing_and_cost_headlines(self):
+        from scripts.bench_12_pillars.models import failure_summary, trial_failed
+        from scripts.bench_12_pillars.report import _track_medians, failure_lines
+
+        good = PillarMetrics(pass_rate=1.0, total_agents=2, landed_agents=2, wall_s=30.0, cost_usd=1.0)
+        crashed = PillarMetrics(pass_rate=0.0, total_agents=2, landed_agents=0, wall_s=0.6, cost_usd=0.0,
+                                notes=["agent-0 session failed"])
+        rows = [BenchmarkRow(PillarId.P3, RepoKind.HONO, TrackKind.WORKTREE, ClientKind.CLAUDE, 2, metrics,
+                             "stress", repeat, "zero_instructions")
+                for repeat, metrics in ((1, good), (2, crashed), (3, PillarMetrics(**vars(good))))]
+        self.assertTrue(trial_failed(crashed))
+        self.assertFalse(trial_failed(good))
+        self.assertTrue(trial_failed(PillarMetrics(total_agents=2, landed_agents=0, pass_rate=1.0)))
+        cli.record_failure(crashed)
+        self.assertIn("0/2 agents landed", crashed.failure_reason)
+        self.assertIn("agent-0 session failed", crashed.failure_reason)
+        cli.record_failure(good)
+        self.assertIsNone(good.failure_reason)
+        self.assertEqual(_track_medians(rows, "wall_s"), {TrackKind.WORKTREE: 30.0})
+        self.assertEqual(_track_medians(rows, "cost_usd"), {TrackKind.WORKTREE: 1.0})
+        self.assertEqual(_track_medians(rows, "pass_rate"), {TrackKind.WORKTREE: 1.0})
+        report = BenchmarkReport(rows=rows, zero_instructions=True)
+        [summary] = aggregate_repeats(report)
+        self.assertEqual((summary["passed_count"], summary["total_count"]), (2, 3))
+        self.assertEqual(summary["metrics"]["wall_s"]["n"], 2)
+        self.assertEqual(summary["metrics"]["pass_rate"]["n"], 3)
+        self.assertEqual(len(summary["failures"]), 1)
+        markdown = render_markdown(report)
+        self.assertIn("| Passed trials | 2/3 |", markdown)
+        self.assertIn("did not pass: ", markdown)
+        doc = render_eval_doc(report)
+        self.assertIn("## Failed Trials", doc)
+        self.assertIn("| 2/3 |", doc)
+        self.assertIn("0/2 agents landed", "\n".join(failure_lines(report)))
+        self.assertIsNone(failure_summary(good))
+
+    def test_llm_free_pillars_run_once_across_clients(self):
+        from scripts.bench_12_pillars.pillars import pillar_needs_llm
+
+        self.assertFalse(pillar_needs_llm(PILLARS[PillarId.P8]))
+        self.assertFalse(pillar_needs_llm(PILLARS[PillarId.P10]))
+        self.assertFalse(pillar_needs_llm(PILLARS[PillarId.P3], "stress"))
+        self.assertTrue(pillar_needs_llm(PILLARS[PillarId.P3], "standard"))
+        self.assertTrue(pillar_needs_llm(PILLARS[PillarId.P1]))
+        with tempfile.TemporaryDirectory() as directory:
+            process = subprocess.run(
+                [sys.executable, str(ENTRY_POINT), "--runner", "mock", "--pillars", "P8,P3B,P10,P1",
+                 "--repos", "hono", "--tracks", "worktree,sace_sgp", "--clients", "claude,codex",
+                 "--agents", "1", "--stress-agents", "2", "--out-dir", directory],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+            raw = json.loads((Path(directory) / "results.json").read_text(encoding="utf-8"))
+        seen = Counter((row["pillar"], row["scope"], row["track"]) for row in raw["rows"])
+        for key in (("P8", "standard"), ("P10", "standard"), ("P3", "stress")):
+            for track in ("worktree", "sace_sgp"):
+                self.assertEqual(seen[(*key, track)], 1, key)
+        self.assertEqual(seen[("P1", "standard", "worktree")], 2)
+        self.assertEqual({row["client"] for row in raw["rows"] if row["pillar"] != "P1"}, {"claude"})
+
+    def test_coordination_ratios_are_unavailable_without_commits(self):
+        score = {"ttfc_p50_ms": 0, "clean_rebase_rate": 0.0, "sibling_reuse_rate": 0.0,
+                 "first_try_valid_call_rate": 1.0}
+        runners.drop_undefined_ratios(score, {"sessions_with_commits": 0, "clean_rebases": 0,
+                                              "conflict_aborts": 0, "sibling_additions_shown": 0})
+        self.assertEqual(score, {"first_try_valid_call_rate": 1.0})
+        score = {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.0}
+        runners.drop_undefined_ratios(score, {"sessions_with_commits": 2, "clean_rebases": 0,
+                                              "conflict_aborts": 0, "auto_rebase_saves": 0})
+        self.assertEqual(score, {"ttfc_p50_ms": 120})
+        score = {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.5}
+        runners.drop_undefined_ratios(score, {"sessions_with_commits": 2, "clean_rebases": 1,
+                                              "conflict_aborts": 1})
+        self.assertEqual(score, {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.5})
+        score = {"ttfc_p50_ms": 0}
+        runners.drop_undefined_ratios(score, {}, total_commits=0)
+        self.assertEqual(score, {})
+
+    def test_p3b_worktree_records_phases_storage_and_a_failure_reason(self):
+        from scripts.bench_12_pillars.pillars import swarm_pillars
+
+        for code, landed in (("pass", 2), ("print('tsc: 124 errors'); raise SystemExit(2)", 0)):
+            with self.subTest(landed=landed), tempfile.TemporaryDirectory() as directory:
+                repo = _git_fixture(Path(directory))
+                ctx = runners.RunContext(PillarId.P3, RepoKind.HONO, TrackKind.WORKTREE, ClientKind.CLAUDE, 2,
+                                         Mock(kind=ClientKind.CLAUDE), scope="stress", workspace=repo,
+                                         env=dict(os.environ))
+                with patch.object(swarm_pillars, "project_checks",
+                                  return_value=((sys.executable, "-c", code),)):
+                    result = REGISTRY[PillarId.P3].run(ctx)
+                self.assertEqual(result.landed_agents, landed)
+                for phase in ("setup_wall_s", "agent_wall_s"):
+                    self.assertGreater(getattr(result, phase), 0.0)
+                self.assertEqual((result.integration_wall_s, result.verify_wall_s), (0.0, 0.0))
+                self.assertAlmostEqual(result.wall_s, result.setup_wall_s + result.agent_wall_s)
+                self.assertGreater(result.baseline_repo_mb, 0.0)
+                self.assertIsNotNone(result.retained_disk_mb)
+                self.assertGreaterEqual(result.peak_disk_mb, result.baseline_repo_mb)
+                if landed:
+                    self.assertIsNone(result.failure_reason)
+                else:
+                    self.assertIn("2/2 builds failed", result.failure_reason)
+                    self.assertIn("tsc: 124 errors", result.failure_reason)
+
+    def test_p3b_sace_records_import_setup_and_retained_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "data").mkdir()
+            (root / "data" / "store.db").write_bytes(b"s" * 1024 * 1024)
+
+            def call(tool, arguments):
+                return {"ok": True, "result": {"passed": True, "exit_code": 0}}
+
+            endpoint = Mock(ref="main", data_dir=root / "data", import_s=1.25, call=Mock(side_effect=call))
+            ctx = runners.RunContext(PillarId.P3, RepoKind.AXUM, TrackKind.SACE_SGP, ClientKind.CLAUDE, 2,
+                                     Mock(kind=ClientKind.CLAUDE), scope="stress", workspace=root / "data",
+                                     mcp=endpoint)
+            result = REGISTRY[PillarId.P3].run(ctx)
+        self.assertEqual(result.landed_agents, 2)
+        self.assertEqual(result.setup_wall_s, 1.25)
+        self.assertEqual((result.integration_wall_s, result.verify_wall_s), (0.0, 0.0))
+        self.assertAlmostEqual(result.wall_s, 1.25 + result.agent_wall_s)
+        self.assertEqual(result.retained_disk_mb, 0.0)
+        self.assertAlmostEqual(result.baseline_repo_mb, 1.0, places=2)
+
+    def test_p8_worktree_records_four_phases_and_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = _git_fixture(Path(directory))
+            (repo / "src").mkdir()
+            (repo / "src" / "index.ts").write_text("export const x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "src"], cwd=repo, check=True, capture_output=True)
+            ctx = runners.RunContext(PillarId.P8, RepoKind.HONO, TrackKind.WORKTREE, ClientKind.CLAUDE, 1,
+                                     Mock(kind=ClientKind.CLAUDE), workspace=repo, env=dict(os.environ))
+            result = REGISTRY[PillarId.P8].run(ctx)
+        self.assertEqual(result.pass_rate, 1.0)
+        self.assertEqual(result.spurious_diff_lines, 0)
+        self.assertEqual(result.setup_wall_s, result.import_s)
+        self.assertEqual(result.integration_wall_s, result.export_s)
+        for phase in ("setup_wall_s", "agent_wall_s", "integration_wall_s", "verify_wall_s"):
+            self.assertGreater(getattr(result, phase), 0.0)
+        self.assertAlmostEqual(result.wall_s, result.setup_wall_s + result.agent_wall_s
+                               + result.integration_wall_s + result.verify_wall_s)
+        self.assertGreater(result.peak_disk_mb, result.baseline_repo_mb)
+        self.assertIsNotNone(result.retained_disk_mb)
+
+    def test_reaped_io_moves_to_the_reaper_and_counts_once(self):
+        mb = 1024 * 1024
+        sampler = runners.HostSampler(interval_s=3600)
+        child, grandchild, rustc = (101, 7), (102, 9), (103, 11)
+        # First sample: the child, and a grandchild that has already written 5 MB.
+        sampler._record_io({child: (0, 0), grandchild: (0, 5 * mb)}, {child: None, grandchild: child})
+        sampler._first = False
+        sampler._record_io({child: (0, 0), grandchild: (0, 8 * mb)}, {child: None, grandchild: child})
+        # The child reaps the grandchild and absorbs its 8 MB; a short-lived rustc
+        # the child also reaped between samples adds 3 MB that was never sampled.
+        sampler._record_io({child: (0, 11 * mb)}, {child: None})
+        # The harness reaps the child: its last value is banked once, not again for the harness.
+        sampler._record_io({}, {})
+        summary = sampler.summary()
+        self.assertAlmostEqual(summary["disk_write_mb"], 6.0)  # 11 MB minus the 5 MB baseline.
+        sampler._record_io({rustc: (0, 2 * mb)}, {rustc: None})
+        sampler._record_io({}, {})
+        self.assertAlmostEqual(sampler.summary()["disk_write_mb"], 8.0)
 
 

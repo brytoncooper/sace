@@ -475,12 +475,28 @@ class HostSampler:
     hosts fall back to `ps` for RSS, CPU, and process counts. Disk usage of
     worktree_paths is measured everywhere: the first sample is the baseline,
     and record_retained() measures what survives teardown.
+
+    The measured tree is every descendant of root_pid. root_pid itself is
+    included only when it is not the Python benchmark harness (e.g. a server PID),
+    unless include_root says otherwise, so the harness's own RSS, CPU, and IO never
+    count toward a trial. RSS and CPU are None when no trial process was observed.
+
+    Disk IO tracks each process (pid, start time) by the high-water mark of its
+    /proc/<pid>/io counters. Those counters are cumulative: they absorb the IO of
+    every child the process reaps. So when a tracked process disappears, its IO is
+    credited to its nearest live ancestor in the tree (which reaped it and now
+    reports it), or banked once if it left the tree, e.g. reaped by the harness.
+    A grandchild's write is therefore counted exactly once, never again in its
+    parent and the harness, while short-lived children reaped by a sampled
+    process (rustc under cargo) are still counted. Only a top-level process that
+    starts and exits entirely between two samples goes unobserved.
     """
 
     worktree_paths: Sequence[str | Path] = ()
     interval_s: float = 0.5
     proc_root: Path = Path("/proc")
     root_pid: int = field(default_factory=os.getpid)
+    include_root: bool | None = None
     _cancel: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -493,8 +509,11 @@ class HostSampler:
     _retained: float | None = field(default=None, init=False)
     _previous: dict[tuple[int, int], int] = field(default_factory=dict, init=False)
     _previous_at: float | None = field(default=None, init=False)
+    # Per-process (pid, start time) IO baselines, high-water marks, and tree parents.
     _io_start: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, init=False)
     _io_last: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, init=False)
+    _io_parent: dict[tuple[int, int], tuple[int, int] | None] = field(default_factory=dict, init=False)
+    _io_retired: list[int] = field(default_factory=lambda: [0, 0], init=False)
     _io_seen: bool = field(default=False, init=False)
     _host_start: dict[str, int] = field(default_factory=dict, init=False)
     _host_end: dict[str, int] = field(default_factory=dict, init=False)
@@ -564,20 +583,21 @@ class HostSampler:
                 parents[pid] = int(tail[1])
                 # utime+stime, start time (identity across PID reuse), RSS pages.
                 stats[pid] = (int(tail[11]) + int(tail[12]), int(tail[19]), max(0, int(tail[21])))
-        tree = _descendants(self.root_pid, parents) & stats.keys()
+        tree = self._tree(parents) & stats.keys()
         page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
         rss_pages = 0
         ticks: dict[tuple[int, int], int] = {}
+        current: dict[tuple[int, int], tuple[int, int]] = {}
+        tree_parents: dict[tuple[int, int], tuple[int, int] | None] = {}
         for pid in tree:
             tick, started, pages = stats[pid]
             ticks[(pid, started)] = tick
             rss_pages += pages
             if (text := _read(proc / str(pid) / "io")) is not None and (io := parse_proc_io(text)) is not None:
-                self._io_seen = True
-                key = (pid, started)
-                if self._first:
-                    self._io_start.setdefault(key, io)
-                self._io_last[key] = io
+                parent = parents[pid]
+                current[(pid, started)] = io
+                tree_parents[(pid, started)] = (parent, stats[parent][1]) if parent in tree else None
+        self._record_io(current, tree_parents)
         self._rss.append(rss_pages * page / MB)
         self._processes = max(self._processes or 0, len(tree))
         now = time.monotonic()
@@ -592,6 +612,40 @@ class HostSampler:
                 self._swap_start = swap
             self._swap_peak = max(self._swap_peak or swap, swap)
 
+    def _tree(self, parents: dict[int, int]) -> set[int]:
+        """The measured trial tree: root_pid's descendants, without root_pid by default."""
+        tree = _descendants(self.root_pid, parents)
+        include = self.root_pid != os.getpid() if self.include_root is None else self.include_root
+        if not include:
+            tree.discard(self.root_pid)
+        return tree
+
+    def _record_io(self, current: dict[tuple[int, int], tuple[int, int]],
+                   parents: dict[tuple[int, int], tuple[int, int] | None]) -> None:
+        """Fold one sample of cumulative per-process IO into exactly-once tree totals."""
+        if current:
+            self._io_seen = True
+        for key in [key for key in self._io_last if key not in current]:
+            # The process exited and was reaped: its counters now live in the reaper.
+            ancestor = self._io_parent.get(key)
+            while ancestor is not None and ancestor not in current:
+                ancestor = self._io_parent.get(ancestor)
+            last, start = self._io_last.pop(key), self._io_start.pop(key, (0, 0))
+            if ancestor is not None:
+                # A live tracked ancestor reports this IO now; carry the baseline over.
+                base = self._io_start.get(ancestor, (0, 0))
+                self._io_start[ancestor] = (base[0] + start[0], base[1] + start[1])
+            else:
+                self._io_retired[0] += max(0, last[0] - start[0])
+                self._io_retired[1] += max(0, last[1] - start[1])
+        for key, io in current.items():
+            if self._first:
+                self._io_start.setdefault(key, io)
+            last = self._io_last.get(key, (0, 0))
+            self._io_last[key] = (max(io[0], last[0]), max(io[1], last[1]))
+        # Keep departed ancestors' links so a later exit can still walk past them.
+        self._io_parent.update(parents)
+
     def _sample_ps(self) -> None:
         try:
             listing = subprocess.run(
@@ -603,7 +657,7 @@ class HostSampler:
         if listing.returncode:
             return
         table = parse_ps(listing.stdout)
-        tree = _descendants(self.root_pid, {pid: row[0] for pid, row in table.items()}) & table.keys()
+        tree = self._tree({pid: row[0] for pid, row in table.items()}) & table.keys()
         self._rss.append(sum(table[pid][1] for pid in tree) / 1024)
         self._cpu.append(sum(table[pid][2] for pid in tree))
         self._processes = max(self._processes or 0, len(tree))
@@ -627,7 +681,7 @@ class HostSampler:
 
         io = None
         if self._io_seen:
-            reads = writes = 0
+            reads, writes = self._io_retired
             for key, (read, write) in self._io_last.items():
                 first_read, first_write = self._io_start.get(key, (0, 0))
                 reads += max(0, read - first_read)
@@ -637,11 +691,14 @@ class HostSampler:
         if self._swap_start is not None and self._swap_peak is not None:
             swap = (self._swap_peak - self._swap_start) / 1024
         has_disk = bool(self.worktree_paths)
+        # A tree that never had a live process at a sample has no measured RSS or CPU.
+        rss = self._rss if self._processes else []
+        cpu = self._cpu if self._processes else []
         return {
-            "peak_rss_mb": max(self._rss) if self._rss else None,
-            "p95_rss_mb": percentile(self._rss, 0.95),
-            "peak_cpu_pct": max(self._cpu) if self._cpu else None,
-            "p95_cpu_pct": percentile(self._cpu, 0.95),
+            "peak_rss_mb": max(rss) if rss else None,
+            "p95_rss_mb": percentile(rss, 0.95),
+            "peak_cpu_pct": max(cpu) if cpu else None,
+            "p95_cpu_pct": percentile(cpu, 0.95),
             "peak_processes": self._processes,
             "load_avg_1m_peak": self._load,
             "swap_delta_mb": swap,
@@ -1170,6 +1227,7 @@ def _coordination_summary(endpoint: SaceEndpoint) -> dict[str, int | float]:
     except (OSError, ValueError, subprocess.SubprocessError):
         summary = None
     if isinstance(summary, dict):
+        total_commits = summary.get("total_commits")
         for key in ("coordination_scorecard", "coordination"):
             if isinstance(summary.get(key), dict):
                 summary = summary[key]
@@ -1180,9 +1238,39 @@ def _coordination_summary(endpoint: SaceEndpoint) -> dict[str, int | float]:
             value = summary.get(key)
             if type(value) in (int, float) and 0 <= value < float("inf"):
                 score[key] = value
+        drop_undefined_ratios(score, summary, total_commits)
         if score:
             return score
     return _coordination_from_events(path)
+
+
+
+
+def _count(summary: dict[str, Any], key: str) -> int | None:
+    value = summary.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+
+
+def drop_undefined_ratios(score: dict[str, int | float], summary: dict[str, Any],
+                          total_commits: object = None) -> None:
+    """Remove ratios `sace stats` reports as 0 when their denominator is empty.
+
+    A trial without any commit has no time to first commit, and one without any
+    rebase has no clean-rebase rate: both are unavailable (rendered —), not 0.
+    """
+    commits = _count(summary, "sessions_with_commits")
+    if commits is None and type(total_commits) is int:
+        commits = total_commits
+    if commits == 0:
+        score.pop("ttfc_p50_ms", None)
+    rebases = [_count(summary, key) for key in ("clean_rebases", "conflict_aborts", "auto_rebase_saves")]
+    if commits == 0 or (any(value is not None for value in rebases) and not sum(value or 0 for value in rebases)):
+        score.pop("clean_rebase_rate", None)
+    shown = _count(summary, "sibling_additions_shown")
+    if shown == 0:
+        score.pop("sibling_reuse_rate", None)
 
 
 def collect_coordination(endpoint: SaceEndpoint, baseline: str | None, metrics: PillarMetrics) -> None:

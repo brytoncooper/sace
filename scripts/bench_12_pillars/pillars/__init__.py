@@ -24,20 +24,24 @@ class PillarSpec:
     title: str
     group: str
     run: Callable[[RunContext], PillarMetrics]
-
+    # False for scripted, deterministic scenarios that never call an LLM client.
+    uses_llm: bool = True
+    # Scopes of an LLM pillar that are nevertheless deterministic (P3B, the build ramp).
+    llm_free_scopes: frozenset[str] = frozenset()
 PILLARS = {
     spec.id: spec for spec in (
         PillarSpec(PillarId.P1, "Single-agent efficiency", "core", p1_efficiency),
         PillarSpec(PillarId.P2, "Caller and contract discovery", "core", p2_caller_discovery),
-        PillarSpec(PillarId.P3, "Coordinated swarm and stress ramp", "swarm", p3_coordinated_swarm),
-        PillarSpec(PillarId.P4, "Semantic merge safety", "core", p4_semantic_merge_safety),
-        PillarSpec(PillarId.P5, "Impacted tests", "core", p5_impacted_tests),
-        PillarSpec(PillarId.P6, "Multi-wave drift", "swarm", p6_multi_wave_drift),
-        PillarSpec(PillarId.P7, "Fault isolation", "swarm", p7_fault_isolation),
-        PillarSpec(PillarId.P8, "Onboarding and surgical export", "core", p8_onboarding_hygiene),
+        PillarSpec(PillarId.P3, "Coordinated swarm and stress ramp", "swarm", p3_coordinated_swarm,
+                   llm_free_scopes=frozenset({"stress"})),
+        PillarSpec(PillarId.P4, "Semantic merge safety", "core", p4_semantic_merge_safety, uses_llm=False),
+        PillarSpec(PillarId.P5, "Impacted tests", "core", p5_impacted_tests, uses_llm=False),
+        PillarSpec(PillarId.P6, "Multi-wave drift", "swarm", p6_multi_wave_drift, uses_llm=False),
+        PillarSpec(PillarId.P7, "Fault isolation", "swarm", p7_fault_isolation, uses_llm=False),
+        PillarSpec(PillarId.P8, "Onboarding and surgical export", "core", p8_onboarding_hygiene, uses_llm=False),
         PillarSpec(PillarId.P9, "Seam hygiene", "swarm", p9_seam_hygiene),
-        PillarSpec(PillarId.P10, "Policy guardrails", "core", p10_policy_guardrails),
-        PillarSpec(PillarId.P11, "Symbol provenance", "core", p11_symbol_provenance),
+        PillarSpec(PillarId.P10, "Policy guardrails", "core", p10_policy_guardrails, uses_llm=False),
+        PillarSpec(PillarId.P11, "Symbol provenance", "core", p11_symbol_provenance, uses_llm=False),
         PillarSpec(PillarId.P12, "Speculative best-of-eight", "swarm", p12_speculative_best_of_n),
     )
 }
@@ -48,3 +52,8 @@ GROUPS = {
     group: tuple(key for key, spec in PILLARS.items() if group == "all" or spec.group == group)
     for group in ("core", "swarm", "all")
 }
+
+
+def pillar_needs_llm(spec: PillarSpec, scope: str = "standard") -> bool:
+    """Whether this pillar scope calls an LLM client (and so runs once per client)."""
+    return spec.uses_llm and scope not in spec.llm_free_scopes

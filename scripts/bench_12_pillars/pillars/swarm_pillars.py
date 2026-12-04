@@ -110,8 +110,11 @@ def worker_worktrees(ctx, directories):
         if errors:
             raise RuntimeError(f"failed to remove trial worktrees: {', '.join(errors)}")
 
-def run_build(command, directory, env):
-    """Run a build with a bounded lifetime and timestamp Cargo lock messages."""
+def run_build(command, directory, env, tail=None):
+    """Run a build with a bounded lifetime and timestamp Cargo lock messages.
+
+    tail, when given, receives the last output lines for a failure reason.
+    """
     started = time.monotonic()
     lock_since = None
     lock_wait = 0.0
@@ -133,6 +136,9 @@ def run_build(command, directory, env):
         timer.start()
         try:
             for line in process.stdout:
+                if tail is not None:
+                    tail.append(line.rstrip("\n"))
+                    del tail[:-12]
                 now = time.monotonic()
                 if "Blocking waiting for file lock" in line:
                     if lock_since is None:
@@ -149,6 +155,12 @@ def run_build(command, directory, env):
         lock_wait += time.monotonic() - lock_since
     return status == 0 and not timed_out.is_set(), lock_wait, elapsed
 
+
+
+def _build_failure(directory_label, command, detail):
+    text = " | ".join(line.strip() for line in detail if line.strip())[-1200:]
+    return f"{directory_label}: {' '.join(command)} failed" + (f": {text}" if text else "")
+
 def run_stress(ctx):
     from ..runners import HostSampler, cpu_seconds
 
@@ -159,8 +171,9 @@ def run_stress(ctx):
         checks = checks[-1:]
 
     cpu_before = cpu_seconds()
+    failures = []
     if ctx.mcp:
-        def sace_build(_):
+        def sace_build(index):
             wait = 0.0
             for command, *args in checks:
                 response = sace_call(ctx.mcp, "run_tests", {
@@ -170,24 +183,29 @@ def run_stress(ctx):
                 wait = (None if wait is None or "queue_wait_ms" not in response
                         else wait + response["queue_wait_ms"] / 1000)
                 if not response["passed"]:
+                    output = (str(response.get("stdout", "")) + "\n" + str(response.get("stderr", ""))).splitlines()
+                    failures.append(_build_failure(f"agent {index}", (command, *args), output[-12:]))
                     return False, wait
             return True, wait
 
         # The launcher owns and shuts down the ephemeral service. Measure its
-        # process tree when exposed and its data directory if available.
+        # process tree and, like the worktree track, the checkout plus trial storage.
         data_dir = getattr(ctx.mcp, "data_dir", None)
-        sampler = HostSampler(worktree_paths=[data_dir] if data_dir else [])
+        sampler = HostSampler(worktree_paths=[path for path in (ctx.workspace, data_dir) if path])
+        # Setup is the repository import, which ran when the trial server booted.
+        setup = getattr(ctx.mcp, "import_s", None)
         with sampler, ThreadPoolExecutor(max_workers=ctx.agents) as pool:
             started = time.monotonic()
             outcomes = list(pool.map(sace_build, range(ctx.agents)))
             wall = time.monotonic() - started
+        sampler.record_retained()
         resources = sampler.summary()
-        resources["peak_disk"] = resources["peak_disk_mb"] if data_dir else None
+        resources["peak_disk"] = resources["peak_disk_mb"]
     else:
-        with tempfile.TemporaryDirectory(prefix="build-ramp-") as temp:
+        with tempfile.TemporaryDirectory(prefix="build-ramp-", dir=ctx.workspace.parent) as temp:
             root = Path(temp)
             directories = [root / f"worker-{index:02}" for index in range(ctx.agents)]
-            sampler = HostSampler(worktree_paths=[root])
+            sampler = HostSampler(worktree_paths=[ctx.workspace, root])
 
             def worktree_build(directory):
                 env = dict(ctx.env, LC_ALL="C")
@@ -198,17 +216,22 @@ def run_stress(ctx):
                     env["CARGO_TARGET_DIR"] = str(target)
                 wait = 0.0
                 for command in checks:
-                    passed, lock, _ = run_build(command, directory, env)
+                    tail = []
+                    passed, lock, _ = run_build(command, directory, env, tail)
                     wait += lock
                     if not passed:
+                        failures.append(_build_failure(directory.name, command, tail))
                         return False, wait
                 return True, wait
 
-            with worker_worktrees(ctx, directories), sampler:
-                with ThreadPoolExecutor(max_workers=ctx.agents) as pool:
-                    started = time.monotonic()
-                    outcomes = list(pool.map(worktree_build, directories))
-                    wall = time.monotonic() - started
+            with sampler:
+                setup_started = time.monotonic()
+                with worker_worktrees(ctx, directories):
+                    setup = time.monotonic() - setup_started
+                    with ThreadPoolExecutor(max_workers=ctx.agents) as pool:
+                        started = time.monotonic()
+                        outcomes = list(pool.map(worktree_build, directories))
+                        wall = time.monotonic() - started
             sampler.record_retained()
             resources = sampler.summary()
             resources["peak_disk"] = resources["peak_disk_mb"]
@@ -218,8 +241,15 @@ def run_stress(ctx):
         resources["cpu_seconds"] = cpu_after - cpu_before
     waits = [wait for _, wait in outcomes]
     wait_total = sum(waits) if all(wait is not None for wait in waits) else None
-    result = stress_result(wall, sum(passed for passed, _ in outcomes),
-                           ctx.agents, resources, wait_total)
+    landed = sum(passed for passed, _ in outcomes)
+    result = stress_result(wall, landed, ctx.agents, resources, wait_total)
+    # Builds are the agents' work; a build ramp has no merge or separate verify step.
+    result.setup_wall_s, result.agent_wall_s = setup, wall
+    result.integration_wall_s = result.verify_wall_s = 0.0
+    result.wall_s = (setup or 0.0) + wall
+    if landed < ctx.agents:
+        result.failure_reason = (f"{ctx.agents - landed}/{ctx.agents} builds failed; first: "
+                                 + (failures[0] if failures else "no build output was captured"))
     if ctx.mcp and wait_total is None:
         result.notes.append("This server did not report admission queue wait.")
     if ctx.mcp:
@@ -239,6 +269,7 @@ def run_coordinated(ctx):
     )
     base = quality_baseline(ctx)
     started = time.monotonic()
+    coordinator_started = time.monotonic()
     coordinator = run_agent(
         ctx, "Inspect this checkout read-only. Make an implementation plan "
         "for this frozen request-diagnostics epic. For each listed feature, "
@@ -247,6 +278,7 @@ def run_coordinated(ctx):
         "is unavoidable. Shared-hub features should edit existing hubs. Return "
         "a JSON object mapping the feature IDs to plan strings.\n" + recipe,
     )
+    coordinator_s = time.monotonic() - coordinator_started
     if not coordinator.ok:
         raise RuntimeError("swarm coordinator failed")
     plan = coordinator.observation()
@@ -264,7 +296,12 @@ def run_coordinated(ctx):
     if not ctx.mcp:
         # Verify the integrated branch with the same full checks list as SACE.
         result = run_worktree(ctx, prompts, checks)
+        # The coordinator's planning session is agent time on both tracks.
+        result.agent_wall_s = (result.agent_wall_s or 0.0) + coordinator_s
     else:
+        from ..runners import HostSampler
+        from .core_pillars import sace_integration_s, sace_trial_paths
+
         def sace_feature(prompt):
             prompt += f" Land your feature on {ctx.mcp.ref} and return its commit_id in a JSON object."
             if not ctx.runner.zero_instructions:
@@ -277,26 +314,41 @@ def run_coordinated(ctx):
                     )
             return run_agent(ctx, prompt)
 
-        with ThreadPoolExecutor(max_workers=ctx.agents) as pool:
-            workers = list(pool.map(sace_feature, prompts))
-        landed_ids = set()
-        for response in workers:
-            if response.ok:
-                commit = response.observation().get("commit_id")
-                if isinstance(commit, str) and len(commit) == 64:
-                    landed_ids.add(commit)
-        observed = sace_call(ctx.mcp, "log_commits", {"ref": ctx.mcp.ref, "limit": ctx.agents + 1})
-        reachable = {entry["commit_id"] for entry in observed["commits"]
-                     if entry["message"] and entry["message"].split(maxsplit=1)[0].rstrip(":") in known}
-        green = True
-        for command, *args in checks:
-            green &= sace_call(ctx.mcp, "run_tests", {
-                "ref": ctx.mcp.ref, "projection": "delta",
-                "command": command, "args": args,
-            })["passed"]
+        sampler = HostSampler(worktree_paths=sace_trial_paths(ctx))
+        with sampler:
+            workers_started = time.monotonic()
+            with ThreadPoolExecutor(max_workers=ctx.agents) as pool:
+                workers = list(pool.map(sace_feature, prompts))
+            agent_s = coordinator_s + time.monotonic() - workers_started
+            # Integration: export the landed ref to Git, the counterpart of the worktree merges.
+            integration_s = sace_integration_s(ctx, base)
+            verify_started = time.monotonic()
+            landed_ids = set()
+            for response in workers:
+                if response.ok:
+                    commit = response.observation().get("commit_id")
+                    if isinstance(commit, str) and len(commit) == 64:
+                        landed_ids.add(commit)
+            observed = sace_call(ctx.mcp, "log_commits", {"ref": ctx.mcp.ref, "limit": ctx.agents + 1})
+            reachable = {entry["commit_id"] for entry in observed["commits"]
+                         if entry["message"] and entry["message"].split(maxsplit=1)[0].rstrip(":") in known}
+            green = True
+            for command, *args in checks:
+                green &= sace_call(ctx.mcp, "run_tests", {
+                    "ref": ctx.mcp.ref, "projection": "delta",
+                    "command": command, "args": args,
+                })["passed"]
+            verify_s = time.monotonic() - verify_started
+        sampler.record_retained()
         landed = len(landed_ids & reachable) if green else 0
         result = PillarMetrics(total_agents=ctx.agents, landed_agents=landed,
-                               pass_rate=landed / ctx.agents)
+                               pass_rate=landed / ctx.agents, **sampler.summary())
+        result.setup_wall_s, result.agent_wall_s = coordinator_started - started, agent_s
+        result.integration_wall_s, result.verify_wall_s = integration_s, verify_s
+        if not green:
+            result.failure_reason = "the integrated SACE ref failed its project checks"
+        elif not landed:
+            result.failure_reason = "no worker returned a commit_id reachable on the trial ref"
         for key in ("total_tokens", "cost_usd", "tool_search_calls", "tool_calls",
                     "tool_errors", "turns"):
             values = [getattr(worker.metrics, key) for worker in workers]

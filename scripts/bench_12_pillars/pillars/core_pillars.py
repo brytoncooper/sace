@@ -33,7 +33,8 @@ def project_checks(repo):
     if repo == RepoKind.AXUM:
         return (("cargo", "check", "--offline", "-p", "axum"),
                 ("cargo", "test", "--offline", "-p", "axum"))
-    return (("./node_modules/.bin/tsgo", "--noEmit"),
+    # Project-local tsc, never hono's pinned pre-release tsgo (see repos.HONO_BROKEN_TSGO).
+    return (("./node_modules/.bin/tsc", "--noEmit"),
             ("./node_modules/.bin/vitest", "run"))
 
 def coding_task(repo):
@@ -269,8 +270,7 @@ def p1_efficiency(ctx):
         raise ValueError("P1 requires a live SACE endpoint for this track")
     from ..runners import HostSampler
 
-    data_dir = getattr(ctx.mcp, "data_dir", None)
-    sampler = HostSampler(worktree_paths=[data_dir] if isinstance(data_dir, (str, Path)) else [])
+    sampler = HostSampler(worktree_paths=sace_trial_paths(ctx))
     started = time.monotonic()
     with sampler:
         baseline = sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref})
@@ -283,6 +283,9 @@ def p1_efficiency(ctx):
         agent_started = time.monotonic()
         response = run_agent(ctx, prompt)
         agent_wall = time.monotonic() - agent_started
+        # Integration: export the landed ref back to a Git tree, the counterpart of the
+        # worktree track's merge.
+        integration_wall = sace_integration_s(ctx, baseline.get("commit_id"))
         verify_started = time.monotonic()
         params = {"ref": ctx.mcp.ref, "projection": "delta"}
         test_passed = response.ok and sace_call(ctx.mcp, "head", {"ref": ctx.mcp.ref}) != baseline
@@ -300,12 +303,37 @@ def p1_efficiency(ctx):
     result.pass_rate = float(test_passed)
     # wall_s is total start-to-finish time, matching the worktree runner.
     result.wall_s, result.setup_wall_s, result.agent_wall_s = wall, setup_wall, agent_wall
-    result.integration_wall_s, result.verify_wall_s = 0.0, verify_wall
+    result.integration_wall_s, result.verify_wall_s = integration_wall, verify_wall
     for name, value in sampler.summary().items():
         setattr(result, name, value)
     if isinstance(baseline, dict) and isinstance(baseline.get("commit_id"), str):
         sace_quality(ctx, baseline["commit_id"], holdout, result)
     return result
+
+
+
+
+
+def sace_trial_paths(ctx):
+    """Storage the SACE track is measured on: the fixture checkout plus the server data dir."""
+    data_dir = getattr(ctx.mcp, "data_dir", None)
+    return [path for path in (ctx.workspace, data_dir) if isinstance(path, (str, Path))]
+
+
+
+
+
+def sace_integration_s(ctx, baseline_commit):
+    """Time the surgical export_git that turns the landed SACE ref into a Git tree."""
+    if not isinstance(baseline_commit, str) or ctx.workspace is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="integration-", dir=ctx.workspace.parent) as directory:
+        started = time.monotonic()
+        sace_call(ctx.mcp, "export_git", {
+            "ref": ctx.mcp.ref, "out_dir": directory, "surgical": True,
+            "base_ref": baseline_commit, "base_dir": str(ctx.workspace),
+        })
+        return time.monotonic() - started
 
 
 
@@ -538,8 +566,9 @@ def p2_caller_discovery(ctx):
                         )
                 else:
                     subprocess.run(
-                        ["./node_modules/.bin/tsgo", "--noEmit", "--ignoreConfig",
-                         "--skipLibCheck", *files],
+                        # Explicit files make tsc ignore tsconfig.json.
+                        ["./node_modules/.bin/tsc", "--noEmit", "--skipLibCheck",
+                         "--target", "es2022", *files],
                         env=ctx.env, cwd=ctx.workspace, check=True,
                     )
                 result, found, contract_ok = ask()

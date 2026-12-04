@@ -308,7 +308,10 @@ const holdoutInnerSlashes = it('holdout keeps inner slashes', () => {
 
 _CLIPPY_AXUM_EXTRA = ("cargo", "clippy", "--offline", "-p", "axum-extra", "--", "-D", "warnings")
 _CLIPPY_AXUM_TESTS = ("cargo", "clippy", "--offline", "-p", "axum", "--tests", "--", "-D", "warnings")
-_TSGO = ("./node_modules/.bin/tsgo", "--noEmit")
+
+
+# Project-local tsc: hono's pinned pre-release tsgo fails on untouched upstream code.
+_TSC = ("./node_modules/.bin/tsc", "--noEmit")
 _VITEST = ("./node_modules/.bin/vitest", "run")
 
 
@@ -324,7 +327,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P1, RepoKind.HONO): Holdout(
         "src/bench-holdout-header-values.test.ts", HONO_HOLDOUT,
-        (*_VITEST, "src/bench-holdout-header-values.test.ts"), _TSGO, 4,
+        (*_VITEST, "src/bench-holdout-header-values.test.ts"), _TSC, 4,
         public_api=("headerValues",),
     ),
     (PillarId.P3, RepoKind.AXUM): Holdout(
@@ -333,7 +336,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P3, RepoKind.HONO): Holdout(
         "src/bench-holdout-swarm.test.ts", HONO_SWARM_HOLDOUT,
-        (*_VITEST, "src/bench-holdout-swarm.test.ts"), _TSGO, 5,
+        (*_VITEST, "src/bench-holdout-swarm.test.ts"), _TSC, 5,
     ),
     (PillarId.P4, RepoKind.AXUM): Holdout(
         "axum/tests/bench_holdout_merge.rs", AXUM_MERGE_HOLDOUT,
@@ -341,7 +344,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P4, RepoKind.HONO): Holdout(
         "src/benchmark-merge/holdout-merge.test.ts", HONO_MERGE_HOLDOUT,
-        (*_VITEST, "src/benchmark-merge/holdout-merge.test.ts"), _TSGO, 2, public_api=("status",),
+        (*_VITEST, "src/benchmark-merge/holdout-merge.test.ts"), _TSC, 2, public_api=("status",),
     ),
     (PillarId.P6, RepoKind.AXUM): Holdout(
         "axum/tests/bench_holdout_drift.rs", AXUM_DRIFT_HOLDOUT,
@@ -349,7 +352,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P6, RepoKind.HONO): Holdout(
         "src/benchmark-merge/holdout-drift.test.ts", HONO_DRIFT_HOLDOUT,
-        (*_VITEST, "src/benchmark-merge/holdout-drift.test.ts"), _TSGO, 2,
+        (*_VITEST, "src/benchmark-merge/holdout-drift.test.ts"), _TSC, 2,
         public_api=("status", "consume"),
     ),
     (PillarId.P9, RepoKind.AXUM): Holdout(
@@ -358,7 +361,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P9, RepoKind.HONO): Holdout(
         "src/benchmark-seams/holdout-seams.test.ts", HONO_SEAM_HOLDOUT,
-        (*_VITEST, "src/benchmark-seams/holdout-seams.test.ts"), _TSGO, 3,
+        (*_VITEST, "src/benchmark-seams/holdout-seams.test.ts"), _TSC, 3,
         public_api=("serve_route",),
     ),
     # The appended file keeps its visible regression test, so three tests run.
@@ -368,7 +371,7 @@ HOLDOUTS: dict[tuple[PillarId, RepoKind], Holdout] = {
     ),
     (PillarId.P12, RepoKind.HONO): Holdout(
         "src/benchmark-speculation.test.ts", HONO_SPECULATION_HOLDOUT,
-        (*_VITEST, "--globals", "src/benchmark-speculation.test.ts"), _TSGO, 3, append=True,
+        (*_VITEST, "--globals", "src/benchmark-speculation.test.ts"), _TSC, 3, append=True,
     ),
 }
 
