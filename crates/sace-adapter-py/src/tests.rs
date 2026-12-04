@@ -616,9 +616,11 @@ fn projection_appends_authored_symbol_to_imported_module() {
     let projected = adapter
         .project_container(&snapshot, &container_id)
         .expect("projection");
+    // Issue #283: an authored top-level `def` is set off PEP 8 style (two blank lines) and the
+    // file ends in exactly one line break.
     assert_eq!(
         projected.files["authored.py"],
-        "def first(): return 1\ndef second(): return first()"
+        "def first(): return 1\n\n\ndef second(): return first()\n"
     );
     adapter
         .validate_scoped(&snapshot, &snapshot.symbols.keys().cloned().collect())
@@ -808,4 +810,252 @@ fn pyproject_source_roots_resolve_custom_package_layouts() {
             "{path}::{name} is unresolved through config containers: {refs:?}"
         );
     }
+}
+
+/// Project the container at `path` of `snapshot`.
+fn project_path(snapshot: &Snapshot, path: &str) -> String {
+    let container = snapshot
+        .containers
+        .values()
+        .find(|container| container.path_meta == path)
+        .expect("container");
+    PyAdapter::new()
+        .project_container(snapshot, &container.container_id)
+        .expect("projection")
+        .files[path]
+        .clone()
+}
+
+/// `snapshot` with `edit` applied to the container at `path` (rehashed).
+fn edit_container(
+    snapshot: &mut Snapshot,
+    path: &str,
+    edit: impl FnOnce(&mut sace_model::Container),
+) {
+    let container = snapshot
+        .containers
+        .values_mut()
+        .find(|container| container.path_meta == path)
+        .expect("container");
+    edit(container);
+    container.rehash();
+}
+
+/// An authored (SACE-created, no `source_line`) top-level symbol appended to `path`.
+fn add_authored(snapshot: &mut Snapshot, path: &str, name: &str, kind: &str, body: &str) {
+    let template = snapshot
+        .symbols
+        .values()
+        .find(|symbol| symbol.parent_id.is_none())
+        .expect("template symbol")
+        .clone();
+    let container_id = snapshot
+        .containers
+        .values()
+        .find(|container| container.path_meta == path)
+        .expect("container")
+        .container_id
+        .clone();
+    let rank = snapshot
+        .symbols
+        .values()
+        .filter(|symbol| symbol.container_id == container_id)
+        .map(|symbol| symbol.order_rank)
+        .max()
+        .unwrap_or_default()
+        + 1;
+    let mut symbol = template.renamed(name);
+    symbol.symbol_id = format!("sym_authored_{name}");
+    symbol.kind = kind.into();
+    symbol.body = body.into();
+    symbol.container_id = container_id.clone();
+    symbol.order_rank = rank;
+    symbol.source_line = None;
+    symbol.alive = true;
+    symbol.rehash();
+    edit_container(snapshot, path, |container| {
+        container.members.push(symbol.symbol_id.clone());
+    });
+    snapshot.symbols.insert(symbol.symbol_id.clone(), symbol);
+}
+
+#[test]
+fn deleting_the_last_declaration_leaves_no_blank_lines_at_eof() {
+    // Issue #283: the previous declaration owns its separator blank lines, which became `\n\n\n`
+    // at EOF (`git diff --check`: new blank line at EOF).
+    for newline in ["\n", "\r\n"] {
+        let source =
+            "import os\n\n\ndef keep():\n    return os.sep\n\n\ndef last():\n    return 2\n"
+                .replace('\n', newline);
+        let mut snapshot = fixture(&[("eof.py", &source)]);
+        let last = symbol(&snapshot, "eof.py", "last").symbol_id.clone();
+        snapshot.symbols.get_mut(&last).expect("last").alive = false;
+        edit_container(&mut snapshot, "eof.py", |container| {
+            container.members.retain(|member| *member != last);
+        });
+        let projected = project_path(&snapshot, "eof.py");
+        let expected = "import os\n\n\ndef keep():\n    return os.sep\n".replace('\n', newline);
+        assert_eq!(projected, expected);
+        let container = &snapshot
+            .containers
+            .values()
+            .find(|container| container.path_meta == "eof.py")
+            .expect("container")
+            .container_id;
+        let map = &PyAdapter::new()
+            .project_container(&snapshot, container)
+            .expect("projection")
+            .maps["eof.py"];
+        assert!(
+            map.iter().all(|entry| entry.end_byte <= projected.len()),
+            "{map:?}"
+        );
+    }
+}
+
+#[test]
+fn added_imports_keep_the_docstring_first_and_the_noqa_import_intact() {
+    // Issue #283: imports hoisted above the module docstring made `__doc__` None, and a new
+    // import landed after the header's blank lines instead of inside the import block.
+    let source = concat!(
+        "\"\"\"Module graph.\"\"\"\n",
+        "from __future__ import annotations\n",
+        "\n",
+        "import sys\n",
+        "\n",
+        "sys.path.insert(0, \"x\")\n",
+        "from query_split import graph  # noqa: E402\n",
+        "\n",
+        "\n",
+        "def run():\n",
+        "    return graph\n",
+    );
+    let mut snapshot = fixture(&[("scripts/module_graph.py", source)]);
+    edit_container(&mut snapshot, "scripts/module_graph.py", |container| {
+        container.external_imports.push("import json".into());
+        container
+            .external_imports
+            .push("from __future__ import division".into());
+    });
+    let projected = project_path(&snapshot, "scripts/module_graph.py");
+    assert_eq!(
+        projected,
+        source
+            .replace(
+                "annotations\n",
+                "annotations\nfrom __future__ import division\n"
+            )
+            .replace("import sys\n", "import sys\nimport json\n")
+    );
+}
+
+#[test]
+fn an_authored_module_docstring_member_stays_ahead_of_the_imports() {
+    let mut snapshot = fixture(&[("doc.py", "X = 1\n")]);
+    let x = symbol(&snapshot, "doc.py", "X").symbol_id.clone();
+    snapshot.symbols.get_mut(&x).expect("X").alive = false;
+    edit_container(&mut snapshot, "doc.py", |container| {
+        container.members.clear();
+        container.external_imports = vec!["import os".into(), "import sys".into()];
+    });
+    add_authored(
+        &mut snapshot,
+        "doc.py",
+        "__doc",
+        "statement",
+        "\"\"\"Doc.\"\"\"\n\n",
+    );
+    add_authored(
+        &mut snapshot,
+        "doc.py",
+        "run",
+        "function",
+        "def run():\n    return os, sys\n",
+    );
+    assert_eq!(
+        project_path(&snapshot, "doc.py"),
+        "\"\"\"Doc.\"\"\"\nimport os\nimport sys\n\n\ndef run():\n    return os, sys\n"
+    );
+}
+
+#[test]
+fn a_new_stdlib_import_is_grouped_before_third_party_and_local_imports() {
+    // Issue #283: `from pathlib import Path` was appended below local imports (and glued to the
+    // next statement when the header's line count matched its `source_line`).
+    let source = "import os\nimport requests\n\nfrom .graph import build\n\n\ndef run():\n    return build(os.sep, requests)\n";
+    let mut snapshot = fixture(&[
+        ("pkg/split.py", source),
+        ("pkg/graph.py", "def build(*a): return a\n"),
+    ]);
+    edit_container(&mut snapshot, "pkg/split.py", |container| {
+        container
+            .external_imports
+            .push("from pkg.graph import build as b".into());
+        container.external_imports.push("import attr".into());
+        container
+            .external_imports
+            .push("from pathlib import Path".into());
+    });
+    assert_eq!(
+        project_path(&snapshot, "pkg/split.py"),
+        "import os\nfrom pathlib import Path\nimport requests\nimport attr\n\nfrom .graph import build\nfrom pkg.graph import build as b\n\n\ndef run():\n    return build(os.sep, requests)\n"
+    );
+}
+
+#[test]
+fn a_new_module_is_laid_out_pep8_style() {
+    // Issue #283: authored modules got no (or doubled) blank lines between top-level statements.
+    let mut snapshot = fixture(&[("seed.py", "SEED = 1\n")]);
+    let seed = symbol(&snapshot, "seed.py", "SEED").symbol_id.clone();
+    snapshot.symbols.get_mut(&seed).expect("seed").alive = false;
+    edit_container(&mut snapshot, "seed.py", |container| {
+        container.members.clear();
+        container.external_imports = vec!["import os".into(), "import sys".into()];
+    });
+    for (name, kind, body) in [
+        ("A", "variable", "A = 1\n\n\n"),
+        ("B", "variable", "B = 2"),
+        ("f", "function", "def f():\n    return A\n\n\n\n"),
+        ("C", "class", "class C:\n    x = 1\n"),
+        ("D", "variable", "D = 3\n\n"),
+    ] {
+        add_authored(&mut snapshot, "seed.py", name, kind, body);
+    }
+    assert_eq!(
+        project_path(&snapshot, "seed.py"),
+        "import os\nimport sys\n\nA = 1\nB = 2\n\n\ndef f():\n    return A\n\n\nclass C:\n    x = 1\n\n\nD = 3\n"
+    );
+}
+
+#[test]
+fn header_groups_follow_pep8_and_stdlib_lookup_is_exact() {
+    use crate::header::{Group, Header, is_stdlib};
+    for module in [
+        "os",
+        "pathlib",
+        "__future__",
+        "_thread",
+        "zoneinfo",
+        "asyncio",
+    ] {
+        assert!(is_stdlib(module), "{module}");
+    }
+    for module in ["requests", "numpy", "pathlib2", "Os", ""] {
+        assert!(!is_stdlib(module), "{module}");
+    }
+    let local = std::collections::BTreeSet::from(["pkg".to_string()]);
+    let header = Header::render(
+        &[
+            "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\nimport os\n".into(),
+            "\"\"\"Doc.\"\"\"".into(),
+            "import pkg.sub".into(),
+            "from __future__ import annotations".into(),
+        ],
+        &local,
+    );
+    assert_eq!(
+        header.text,
+        "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\"\"\"Doc.\"\"\"\nfrom __future__ import annotations\nimport os\nimport pkg.sub\n"
+    );
+    assert_eq!(header.slot(Group::Other), header.text.len());
 }

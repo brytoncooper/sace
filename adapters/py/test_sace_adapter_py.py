@@ -2,6 +2,7 @@
 
 Run: `python3 -m unittest adapters/py/test_sace_adapter_py.py`
 """
+import ast
 import os
 import shutil
 import subprocess
@@ -300,6 +301,145 @@ class ImportOrderDocAndIdTest(unittest.TestCase):
         again = adapter.import_repo(str(self.root))
         self.assertEqual(sorted(again["symbols"]), sorted(self.snap["symbols"]))
         self.assertEqual(again["snapshot_id"], self.snap["snapshot_id"])
+
+
+class ProjectionLayoutTest(unittest.TestCase):
+    """Issue #283: EOF blank lines, docstring / `# noqa` header pinning, PEP 8 import groups and
+    spacing in the stdio sidecar's projection."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="sace-py-layout-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        files = {
+            "pkg/__init__.py": "",
+            "pkg/graph.py": "def build(x):\n    return x\n",
+            "scripts/module_graph.py": (
+                "#!/usr/bin/env python3\n"
+                "# -*- coding: utf-8 -*-\n"
+                '"""Module graph."""\n'
+                "from __future__ import annotations\n\n"
+                "import sys\n\n"
+                "sys.path.insert(0, '.')\n"
+                "from pkg.graph import build  # noqa: E402\n\n\n"
+                "def run():\n"
+                "    return build(sys.argv)\n\n\n"
+                "def last():\n"
+                "    return 2\n"
+            ),
+            "pkg/split.py": "import os\nfrom .graph import build\n\n\ndef run():\n    return build(os.sep)\n",
+        }
+        for rel, text in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        self.snap = adapter.import_repo(str(self.root))
+
+    def ctr(self, path: str) -> dict:
+        return next(c for c in self.snap["containers"].values() if c["path_meta"] == path)
+
+    def project(self, path: str) -> str:
+        return adapter.project_container(self.snap, self.ctr(path)["container_id"])["files"][path]
+
+    def members(self, path: str) -> list:
+        ctr = self.ctr(path)
+        return sorted((self.snap["symbols"][s] for s in ctr["members"]), key=lambda s: s["order_rank"])
+
+    def body_after_banner(self, text: str) -> str:
+        lines = text.split("\n")
+        banner = next(i for i, line in enumerate(lines) if line.startswith(adapter.GENERATED_MARKER))
+        return "\n".join(lines[banner + 1:])
+
+    def assert_diff_check_clean(self, text: str):
+        """What `git diff --check` flags in a new file: trailing whitespace, blank lines at EOF."""
+        self.assertTrue(text.endswith("\n") and not text.endswith("\n\n"), repr(text[-20:]))
+        for n, line in enumerate(text.split("\n"), start=1):
+            self.assertEqual(line, line.rstrip(), f"trailing whitespace on line {n}")
+
+    def test_eof_has_exactly_one_newline_even_after_deleting_the_last_symbol(self):
+        path = "scripts/module_graph.py"
+        self.assert_diff_check_clean(self.project(path))
+        last = next(m for m in self.members(path) if m["display_name"] == "last")
+        last["alive"] = False
+        run = next(m for m in self.members(path) if m["display_name"] == "run")
+        run["body"] += "\n\n\n"
+        text = self.project(path)
+        self.assert_diff_check_clean(text)
+        self.assertTrue(text.endswith("    return build(sys.argv)\n"), text)
+
+    def test_docstring_coding_and_noqa_stay_pinned_when_an_import_is_added(self):
+        path = "scripts/module_graph.py"
+        noqa = next(m for m in self.members(path) if m["kind"] == "import")
+        self.assertEqual(noqa["body"], "from pkg.graph import build  # noqa: E402")
+        ctr = self.ctr(path)
+        self.assertEqual(ctr["external_imports"][:3], [
+            "#!/usr/bin/env python3", "# -*- coding: utf-8 -*-", '"""Module graph."""',
+        ])
+        # An agent's `update_container_imports` appends; a replace may even put imports first.
+        ctr["external_imports"] = ["import json"] + ctr["external_imports"] + ["import re"]
+        text = self.project(path)
+        lines = text.split("\n")
+        self.assertEqual(lines[0], "#!/usr/bin/env python3")
+        self.assertEqual(lines[1], "# -*- coding: utf-8 -*-")
+        tree = ast.parse(text)
+        self.assertEqual(ast.get_docstring(tree), "Module graph.", text)
+        self.assertIsInstance(tree.body[1], ast.ImportFrom)
+        self.assertEqual(tree.body[1].module, "__future__")
+        self.assertIn("from pkg.graph import build  # noqa: E402\n", text)
+        for line in ("import json\n", "import sys\n", "import re\n"):
+            self.assertLess(text.index("from __future__"), text.index(line), text)
+            self.assertLess(text.index(line), text.index("sys.path.insert"), text)
+
+    def test_an_authored_docstring_member_precedes_the_imports(self):
+        path = "pkg/split.py"
+        ctr = self.ctr(path)
+        doc = dict(self.members(path)[0], symbol_id="sym_doc", kind="statement", display_name="__stmt_0",
+                   body='"""Split helpers."""\n\n', order_rank=0)
+        self.snap["symbols"]["sym_doc"] = doc
+        ctr["members"] = ["sym_doc"] + ctr["members"]
+        tree = ast.parse(self.project(path))
+        self.assertEqual(ast.get_docstring(tree), "Split helpers.")
+
+    def test_stdlib_imports_are_grouped_before_third_party_and_local(self):
+        path = "pkg/split.py"
+        ctr = self.ctr(path)
+        # `from .graph import build` is regenerated from edges, after the external imports.
+        self.assertEqual(ctr["external_imports"], ["import os"])
+        ctr["external_imports"] = ctr["external_imports"] + ["from pkg import graph", "import requests",
+                                                           "from pathlib import Path"]
+        text = self.body_after_banner(self.project(path))
+        self.assertTrue(text.startswith(
+            "import os\nfrom pathlib import Path\nimport requests\nfrom pkg import graph\nfrom .graph import build\n"
+        ), text)
+
+    def test_new_modules_use_pep8_blank_lines(self):
+        path = "pkg/split.py"
+        ctr = self.ctr(path)
+        run = self.members(path)[0]
+        base = dict(run, kind="variable", body="", doc="")
+        added = [
+            dict(base, symbol_id="sym_a", display_name="A", body="A = 1\n\n\n"),
+            dict(base, symbol_id="sym_b", display_name="B", body="B = 2"),
+            dict(base, symbol_id="sym_f", display_name="f", kind="function", body="def f():\n    return A\n\n"),
+            dict(base, symbol_id="sym_c", display_name="C", kind="class", body="class C:\n    x = 1\n"),
+            dict(base, symbol_id="sym_d", display_name="D", body="D = 3\n\n\n\n"),
+        ]
+        for rank, sv in enumerate(added, start=1):
+            sv["order_rank"] = rank
+            self.snap["symbols"][sv["symbol_id"]] = sv
+        run["alive"] = False
+        ctr["members"] = [sv["symbol_id"] for sv in added]
+        text = self.project(path)
+        self.assertEqual(
+            self.body_after_banner(text),
+            # `run` (the only user of the regenerated `from .graph import build`) is gone.
+            "import os\n\n"
+            "A = 1\nB = 2\n\n\n"
+            "def f():\n    return A\n\n\n"
+            "class C:\n    x = 1\n\n\n"
+            "D = 3\n",
+        )
+        self.assert_diff_check_clean(text)
+        ast.parse(text)
 
 
 if __name__ == "__main__":
