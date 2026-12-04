@@ -39,6 +39,7 @@ use crate::mcp_http::{
     tool_response,
 };
 use crate::registry::{RegistryError, RepoEntry, RepoHandle};
+use crate::request_log::{self, log_wait};
 use crate::scheduler::CapacitySignal;
 use crate::tx_store::{MAX_LEASE_MS, TxStoreError};
 use sace_engine::{Clock, CommitError, CommitMeta, ContainerOps, LanguageAdapter, TxHandle};
@@ -427,6 +428,7 @@ pub struct ReaperTick {
 /// Tx-free reads ([`ToolDescriptor::pooled_read`]) take neither: they run in parallel on idle reader
 /// servers over the repo's pooled read-only WAL connections.
 pub struct McpRuntime {
+    repo_id: String,
     inner: Mutex<McpInner>,
     /// The runtime's ONE writer connection, shared by tool calls and the committer's Phase 2:
     /// a second writer connection to the same WAL DB races deferred-transaction upgrades
@@ -623,6 +625,7 @@ impl McpRuntime {
         .with_max_auto_rebases(MCP_MAX_RETRIES)
         .with_max_symbols(Some(two_phase_max_symbols));
         Ok(Self {
+            repo_id: entry.repo_id.clone(),
             inner: Mutex::new(McpInner {
                 server,
                 presence: BTreeMap::new(),
@@ -721,12 +724,18 @@ impl McpRuntime {
 
     fn lock(&self) -> MutexGuard<'_, McpInner> {
         // Every critical section is a whole `handle_jsonrpc` call; the server stays consistent.
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        let started = request_log::now();
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        log_wait(&self.repo_id, "repo_runtime_lock", started);
+        guard
     }
 
     fn store_lock(&self) -> MutexGuard<'_, SqliteStore> {
         // Store calls leave the connection consistent (each write is its own SQL transaction).
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+        let started = request_log::now();
+        let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        log_wait(&self.repo_id, "repo_store_lock", started);
+        guard
     }
 
     fn lease_table(&self) -> MutexGuard<'_, BTreeMap<u64, (LeaseLink, u64)>> {
@@ -953,6 +962,17 @@ impl McpRuntime {
 }
 
 impl McpRuntime {
+    fn admit_lane(
+        &self,
+        lane: crate::scheduler::JobLane,
+        class: crate::scheduler::TestClass,
+    ) -> Result<crate::scheduler::BudgetPermit, crate::scheduler::AdmissionRejected> {
+        let started = request_log::now();
+        let permit = self.scheduler().admit_lane(lane, class);
+        log_wait(&self.repo_id, "scheduler_lane", started);
+        permit
+    }
+
     /// Allow `slots` concurrent Cargo `run_tests` on this repo (`0` behaves as `1`;
     /// `RegistryConfig::test_slots_per_repo`). Call it before the runtime serves any call.
     pub fn with_test_slots(mut self, slots: usize) -> Self {
@@ -968,7 +988,10 @@ impl McpRuntime {
         } else {
             &self.other_slots
         };
-        warm_test_slot(self.repo_root.as_deref(), repo_id, is_cargo, pool.acquire())
+        let started = request_log::now();
+        let slot = pool.acquire();
+        log_wait(repo_id, "test_workspace", started);
+        warm_test_slot(self.repo_root.as_deref(), repo_id, is_cargo, slot)
     }
 
     /// Phase A of a lock-free `run_tests`: validate and plan the run under the server lock and
@@ -1695,7 +1718,7 @@ impl RepoHandle {
                 let mut inner = mcp.lock();
                 mcp.run_locked_guarded(
                     &mut inner,
-                    self.adapter().as_ref(),
+                    self.admitted_guard_adapter(),
                     session_key,
                     msg,
                     tx.as_ref().zip(reads),
@@ -2064,7 +2087,9 @@ impl RepoHandle {
                 Ok(report) => report,
                 Err(e) => return Some(pool_error_reply(call.id.clone(), tx_id, &e)),
             },
-            Err(_) => sace_mcp::tx_preview::preview_tx_report(store, self.adapter().as_ref(), &tx),
+            Err(_) => {
+                sace_mcp::tx_preview::preview_tx_report(store, self.admitted_guard_adapter(), &tx)
+            }
         };
         Some(tool_reply(call.id.clone(), true, no_warnings(), report))
     }
@@ -2192,7 +2217,7 @@ impl RepoHandle {
     ///    mark it mutating and clone it;
     /// 2. NO runtime lock, NO writer connection: run the call on a pooled reader holding the
     ///    copy, with the parse / analysis on the repo's dedicated fast AST staging adapter
-    ///    ([`RepoHandle::fast_adapter`], issue #100), never on a compiler-pool worker: staging
+    ///    ([`RepoHandle::fast_adapter`], issue #100), never on a compiler-pool worker: AST staging
     ///    is never queued behind (or refused `OVERLOADED` because of) slow validations;
     /// 3. microsecond server lock: install the staged copy over the STILL OPEN tx and clear the
     ///    mark together ([`StageGuard::land`]). A tx aborted or reaped meanwhile stages nothing
@@ -2213,9 +2238,8 @@ impl RepoHandle {
             Err(TxBusy) => return Some(tx_busy_error(call.id.clone(), tx_id)),
         };
         let args = call_arguments(msg);
-        // Fast AST staging lane (issue #100): parse / analysis runs on the repo's dedicated
-        // fast adapter, NEVER on a compiler-pool worker, so staging answers in milliseconds
-        // even while every compiler worker sits in a slow `validate_scoped`.
+        // Parse and analysis stay on the dedicated fast adapter. Tools such as write_file
+        // that also validate reserve compiler budget only at the adapter's validation boundary.
         let (mut response, reads, staged, observed) = self.run_on_tx_copy(
             self.fast_adapter().as_ref(),
             call.tool,
@@ -2317,7 +2341,7 @@ impl RepoHandle {
         if let Some(tx_id) = queue_tx {
             return Some(queued_tests::schedule(owned?, session_key, &call, tx_id));
         }
-        let _permit = match self.mcp().scheduler().admit_lane(lane, class) {
+        let _permit = match self.mcp().admit_lane(lane, class) {
             Ok(permit) => permit,
             Err(refused) => {
                 return Some(crate::scheduler::admission_rejected_reply(
@@ -2552,20 +2576,6 @@ impl RepoHandle {
         }
         let commit_args = args.commit_params(tx_id);
         let class = crate::scheduler::run_tests_class(&commit_args, false);
-        let _permit = match self
-            .mcp()
-            .scheduler()
-            .admit_lane(crate::scheduler::JobLane::Compile, class)
-        {
-            Ok(permit) => permit,
-            Err(refused) => {
-                return finish_error(crate::scheduler::admission_rejected_reply(
-                    call.id.clone(),
-                    Some(tx_id),
-                    &refused,
-                ));
-            }
-        };
         let commit = ToolCall {
             id: call.id.clone(),
             tool: "commit",
@@ -2573,8 +2583,21 @@ impl RepoHandle {
             tx_id: Some(tx_id),
             claims: call.claims,
         };
-        let mut result = self
-            .mcp_commit_with_reads(
+        let commit_staged = || {
+            let _permit = match self
+                .mcp()
+                .admit_lane(crate::scheduler::JobLane::Compile, class)
+            {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    return crate::scheduler::admission_rejected_reply(
+                        call.id.clone(),
+                        Some(tx_id),
+                        &refused,
+                    );
+                }
+            };
+            self.mcp_commit_with_reads(
                 session_key,
                 &message("commit", &commit_args),
                 &commit,
@@ -2587,7 +2610,9 @@ impl RepoHandle {
                     rpc_code::INTERNAL_ERROR,
                     "apply_edits: commit returned no reply",
                 )
-            });
+            })
+        };
+        let mut result = commit_staged();
         let mut retries = 0usize;
         for _ in 0..3 {
             if tool_ok(&result) {
@@ -2632,21 +2657,7 @@ impl RepoHandle {
                 }
             }
             retries += 1;
-            result = self
-                .mcp_commit_with_reads(
-                    session_key,
-                    &message("commit", &commit_args),
-                    &commit,
-                    tx_id,
-                    Some(&reads),
-                )
-                .unwrap_or_else(|| {
-                    rpc_error(
-                        call.id.clone(),
-                        rpc_code::INTERNAL_ERROR,
-                        "apply_edits: commit returned no reply",
-                    )
-                });
+            result = commit_staged();
         }
         if !tool_ok(&result) {
             return finish_error(result);
@@ -4707,6 +4718,7 @@ mod read_pool_tests {
         use serde_json::{Value, json};
         use std::collections::{BTreeMap, BTreeSet};
         use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Condvar, Mutex, mpsc};
         use std::time::Duration;
 
@@ -4722,6 +4734,7 @@ mod read_pool_tests {
         struct Gate {
             open: Mutex<bool>,
             opened: Condvar,
+            validation_only: AtomicBool,
         }
 
         impl Gate {
@@ -4846,7 +4859,9 @@ mod read_pool_tests {
                         symbol.contract.clone()
                     }
                 } else {
-                    self.hold("analyze_symbol");
+                    if !self.gate.validation_only.load(Ordering::Relaxed) {
+                        self.hold("analyze_symbol");
+                    }
                     symbol.contract.clone()
                 };
                 Ok((symbol.refs.clone(), contract))
@@ -5250,6 +5265,40 @@ mod read_pool_tests {
                     &json!({ "tx_id": next, "symbol_id": "alpha", "body": "fn alpha() { 2 }" }),
                 ),
             );
+        }
+
+        #[test]
+        fn write_file_validation_tracks_a_worker_and_budget_until_it_exits_after_abort() {
+            use crate::scheduler::COMPILE_WEIGHT_MB;
+
+            let g = Gated::open("validation-accounting", CompilerPoolConfig::default());
+            g.gate.validation_only.store(true, Ordering::Relaxed);
+            let _ctx = g.rt.enter();
+            let tx = g.begin("agent-a");
+            let pool = g.h.compiler_pool();
+            let scheduler = g.h.mcp().scheduler();
+            std::thread::scope(|scope| {
+                let staged = g.spawn_call(scope, "agent-a", "write_file", json!({
+                    "tx_id": tx, "path": "src/metrics.test", "content": "fn metrics() {}", "validate": true
+                }));
+                let entered = g.next_entered();
+                let in_flight = (
+                    pool.active_workers(),
+                    pool.idle_workers(),
+                    scheduler.snapshot().used_mb,
+                );
+                let aborted = call_as(&g.h, "agent-a", "abort", &json!({"tx_id": tx}));
+                let after_abort = (pool.active_workers(), scheduler.snapshot().used_mb);
+                g.gate.release();
+                assert_eq!(entered, ("fast".to_owned(), "validate_scoped"));
+                assert_eq!(in_flight, (1, pool.max_workers(), COMPILE_WEIGHT_MB));
+                ok_response("abort", &aborted);
+                assert_eq!(after_abort, (1, COMPILE_WEIGHT_MB));
+                let reply = staged.recv_timeout(PATIENCE).unwrap();
+                assert_eq!(tool_response(&reply).unwrap()["ok"], false, "{reply}");
+            });
+            assert_eq!(pool.active_workers(), 0);
+            assert!(scheduler.snapshot().is_drained());
         }
 
         #[test]
@@ -6987,6 +7036,7 @@ pub(crate) mod queued_tests {
         args: Value,
         class: crate::scheduler::TestClass,
         is_cargo: bool,
+        queued_at: Instant,
     }
 
     #[derive(Debug, Default)]
@@ -7286,13 +7336,13 @@ pub(crate) mod queued_tests {
         }
 
         /// Remove job `key` from the FIFO for starting; `None` when it is no longer waiting.
-        fn take_waiting(&self, key: &JobKey) -> Option<Value> {
+        fn take_waiting(&self, key: &JobKey) -> Option<Waiting> {
             let mut state = self.lock();
             let index = state
                 .waiting
                 .iter()
                 .position(|waiting| waiting.key.id == key.id)?;
-            state.waiting.remove(index).map(|waiting| waiting.args)
+            state.waiting.remove(index)
         }
 
         /// Expire every waiting job (the server is shutting down).
@@ -7385,9 +7435,11 @@ pub(crate) mod queued_tests {
                     let Some(slot) = try_test_slot(handle, is_cargo) else {
                         continue;
                     };
-                    let Some(args) = queue.take_waiting(&key) else {
+                    let Some(waiting) = queue.take_waiting(&key) else {
                         continue;
                     };
+                    super::log_wait(handle.repo_id(), "test_lane_queue", waiting.queued_at);
+                    let args = waiting.args;
                     running.fetch_add(1, Ordering::AcqRel);
                     let (running, signal, failed_key) = (&running, &signal, key.clone());
                     let spawned = std::thread::Builder::new()
@@ -7613,6 +7665,7 @@ pub(crate) mod queued_tests {
             args: call.args.clone(),
             class,
             is_cargo,
+            queued_at: monotonic_now(),
         };
         if let Err(key) = enqueue(handle, waiting) {
             queue.update(&key, Status::Expired, None);

@@ -26,6 +26,7 @@ pub mod registry;
 pub mod reload;
 pub mod remote_worker;
 pub mod repo_layout;
+mod request_log;
 pub mod rest;
 pub mod scheduler;
 pub mod service;
@@ -308,6 +309,7 @@ pub fn build_router(state: AppState) -> Router {
             mw_state,
             count_and_rate_limit,
         ))
+        .layer(axum::middleware::from_fn(request_log::http_request))
         .with_state(state)
 }
 

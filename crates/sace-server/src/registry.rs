@@ -1477,6 +1477,7 @@ pub struct RepoHandle {
     /// [`AdapterSlot`] `guard_slot`, so a live promotion swaps it in place.
     adapter: Arc<dyn LanguageAdapter>,
     guard_slot: Arc<AdapterSlot>,
+    admitted_guard_adapter: AdapterSlot,
     /// Fast AST staging lane (issue #100): the [`AdapterSlot`] `fast_slot`, its own sidecar set
     /// (never a compiler-pool worker), so staging never waits for a slow `validate_scoped`.
     fast_adapter: Arc<dyn LanguageAdapter>,
@@ -1539,16 +1540,14 @@ impl RepoHandle {
         )?;
         let guard_slot = Arc::new(AdapterSlot::new(routers.guard));
         let fast_slot = Arc::new(AdapterSlot::new(routers.fast));
-        let fast_adapter: Arc<dyn LanguageAdapter> = fast_slot.clone();
         let worker_slots: Vec<Arc<AdapterSlot>> = routers
             .workers
             .into_iter()
             .map(|w| Arc::new(AdapterSlot::new(w)))
             .collect();
-        let adapter: Arc<dyn LanguageAdapter> = guard_slot.clone();
         let compiler_pool = CompilerPool::new(config.compiler.clone(), |i| {
             worker_slots.get(i).map_or_else(
-                || Arc::clone(&adapter),
+                || guard_slot.current(),
                 |slot| {
                     let worker: Arc<dyn LanguageAdapter> = slot.clone();
                     let Some(remote) = &config.remote_workers else {
@@ -1564,7 +1563,16 @@ impl RepoHandle {
                     remote_worker
                 },
             )
-        });
+        })
+        .with_repo(&entry.repo_id);
+        let activity = compiler_pool.validation_activity();
+        let scheduler = Some(Arc::clone(&config.scheduler));
+        let adapter: Arc<dyn LanguageAdapter> =
+            Arc::new(guard_slot.tracked_validation(activity.clone(), scheduler.clone()));
+        let fast_adapter: Arc<dyn LanguageAdapter> =
+            Arc::new(fast_slot.tracked_validation(activity.clone(), scheduler));
+        // The legacy commit and non-Tokio preview already hold Compile admission.
+        let admitted_guard_adapter = guard_slot.tracked_validation(activity, None);
         let mcp = crate::repo_backend::McpRuntime::open(
             &entry,
             &compiler_pool,
@@ -1598,6 +1606,7 @@ impl RepoHandle {
             store,
             adapter,
             guard_slot,
+            admitted_guard_adapter,
             fast_adapter,
             fast_slot,
             worker_slots,
@@ -1792,6 +1801,10 @@ impl RepoHandle {
 
     pub fn adapter(&self) -> &Arc<dyn LanguageAdapter> {
         &self.adapter
+    }
+
+    pub(crate) fn admitted_guard_adapter(&self) -> &dyn LanguageAdapter {
+        &self.admitted_guard_adapter
     }
 
     pub fn tx_store(&self) -> &Arc<DurableTxStore> {

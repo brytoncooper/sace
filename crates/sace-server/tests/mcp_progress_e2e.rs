@@ -484,17 +484,18 @@ async fn the_call_deadline_restarts_on_progress_and_fails_a_silent_call() {
     let finals: Vec<&Value> = messages.iter().filter(|m| m.get("id").is_some()).collect();
     assert_eq!(finals.len(), 3, "{messages:#?}");
     assert_eq!(finals[0]["id"], 1);
+    // The two calls now overlap. Match each final response to its request ID.
+    let streamed = finals.iter().find(|reply| reply["id"] == 2).unwrap();
+    let silent = finals.iter().find(|reply| reply["id"] == 3).unwrap();
     assert_eq!(
-        *finals[1],
+        **streamed,
         run_tests_reply(&json!(2)),
         "progress kept restarting the deadline of the {RUN_DELAY:?} call"
     );
-    assert_eq!(finals[2]["id"], 3);
     assert_eq!(
-        finals[2]["error"]["code"],
+        silent["error"]["code"],
         sace_server::mcp_http::rpc_code::PROXY_CALL_TIMEOUT,
-        "a call without progress outlived the deadline: {}",
-        finals[2]
+        "a call without progress outlived the deadline: {silent}"
     );
     let progress = messages
         .iter()

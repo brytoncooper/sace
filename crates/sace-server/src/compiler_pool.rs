@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Configuration for a per-repo parallel compiler worker pool.
@@ -54,6 +54,7 @@ impl Default for CompilerPoolConfig {
 #[derive(Clone)]
 pub struct CompilerPool {
     shared: Arc<PoolShared>,
+    repo: Option<Arc<str>>,
 }
 
 impl CompilerPool {
@@ -73,7 +74,20 @@ impl CompilerPool {
                 free_slots: Mutex::new((0..n).rev().collect()),
                 permits: Arc::new(Semaphore::new(n)),
                 queued: AtomicUsize::new(0),
+                outside_workers: ValidationActivity::default(),
             }),
+            repo: None,
+        }
+    }
+
+    pub(crate) fn with_repo(mut self, repo: &str) -> Self {
+        self.repo = Some(Arc::from(repo));
+        self
+    }
+
+    fn log_wait(&self, resource: &'static str, started: Instant) {
+        if let Some(repo) = &self.repo {
+            crate::request_log::log_wait(repo, resource, started);
         }
     }
 
@@ -101,6 +115,17 @@ impl CompilerPool {
     /// Worker slots not leased right now.
     pub fn idle_workers(&self) -> usize {
         self.shared.permits.available_permits()
+    }
+
+    /// Leased pool workers plus validation running on this repo's dedicated adapters.
+    pub fn active_workers(&self) -> usize {
+        self.max_workers()
+            .saturating_sub(self.idle_workers())
+            .saturating_add(self.shared.outside_workers.0.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn validation_activity(&self) -> ValidationActivity {
+        self.shared.outside_workers.clone()
     }
 
     /// Run `job` on one leased worker adapter ON THE CALLING THREAD, for a caller already on a
@@ -153,10 +178,10 @@ impl CompilerPool {
                         retry_after_secs: shared.config.retry_after_secs,
                     });
                 };
-                Arc::clone(&shared.permits)
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| CompilerPoolError::Closed)?
+                let started = crate::request_log::now();
+                let permit = Arc::clone(&shared.permits).acquire_owned().await;
+                self.log_wait("compiler_worker", started);
+                permit.map_err(|_| CompilerPoolError::Closed)?
             }
         };
         let index = shared
@@ -246,6 +271,25 @@ struct PoolShared {
     free_slots: Mutex<Vec<usize>>,
     permits: Arc<Semaphore>,
     queued: AtomicUsize,
+    outside_workers: ValidationActivity,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ValidationActivity(Arc<AtomicUsize>);
+
+impl ValidationActivity {
+    pub(crate) fn enter(&self) -> ValidationGuard<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        ValidationGuard(&self.0)
+    }
+}
+
+pub(crate) struct ValidationGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ValidationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl fmt::Debug for CompilerPool {
@@ -591,6 +635,12 @@ impl fmt::Debug for RepoCommitter {
 }
 
 impl RepoCommitter {
+    async fn lock_commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let started = crate::request_log::now();
+        let guard = self.commit_lock.lock().await;
+        self.pool.log_wait("repo_commit_lock", started);
+        guard
+    }
     /// Auto-rebase + Phase 1 re-runs before [`CommitOutcome::NeedsRebase`].
     pub const DEFAULT_MAX_AUTO_REBASES: u32 = 2;
 
@@ -669,10 +719,12 @@ impl RepoCommitter {
         &self,
         f: impl FnOnce(&mut dyn ObjectStore) -> T,
     ) -> Result<T, CompilerPoolError> {
+        let started = crate::request_log::now();
         let mut guard = self
             .store
             .lock()
             .map_err(|_| CompilerPoolError::StorePoisoned)?;
+        self.pool.log_wait("repo_store_lock", started);
         Ok(f(&mut *guard))
     }
 
@@ -936,7 +988,7 @@ impl RepoCommitter {
             // The final pessimistic attempt holds the commit lock from here through Phase 2
             // and validates against the HEAD nobody else can move meanwhile.
             let held = if locked {
-                let guard = self.commit_lock.lock().await;
+                let guard = self.lock_commit().await;
                 check = self.head_check_target(tx, delta)?;
                 Some(guard)
             } else {
@@ -1006,7 +1058,7 @@ impl RepoCommitter {
             let landed = loop {
                 let commit_guard = match held.take() {
                     Some(guard) => guard,
-                    None => self.commit_lock.lock().await,
+                    None => self.lock_commit().await,
                 };
                 let landed = self.with_store(|store| {
                     if let Some(reads) = reads
