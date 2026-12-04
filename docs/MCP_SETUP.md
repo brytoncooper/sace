@@ -394,6 +394,72 @@ Send the printed `sace join "sace://…"` command privately to the teammate who 
 
 `sace down` drains and stops the local daemon. `sace server --help` lists the legacy server commands.
 
+## Use the native `sgp` CLI
+
+`sgp` runs SGP verbs as plain shell commands. Code goes in and comes out as raw text, not JSON-escaped tool arguments, so an agent can work in a SACE repository from any terminal, subagent or SSH session without MCP wired up.
+
+```bash
+sgp grep 'fn parse_config'               # also: search, list, callers
+sgp read crates/app/src/config.rs::parse_config
+sgp edit crates/app/src/config.rs::parse_config <<'EOF'
+pub fn parse_config(text: &str) -> Result<Config, Error> {
+    toml::from_str(text).map_err(Error::from)
+}
+EOF
+sgp test --impacted-only -- cargo test   # or: sgp test --suite unit --impacted-only
+sgp diff
+sgp commit -m "Parse config with toml"
+sgp pr                                   # or: sgp export-git --out /tmp/out [--branch <b>] [--surgical]
+```
+
+- **Sticky transaction:** the first write opens a transaction, and later `edit`, `write-file`, `move`, `test`, `diff` and `commit` calls from the same session attach to it automatically. Pass `--tx <id>` to pin a specific transaction (or `--no-tx` to bypass it), and `--session <key>` / `SACE_SGP_SESSION` / `CLAUDE_SESSION_ID` to isolate parallel sessions. Session state lives in `~/.sace/sgp-sessions/` (or `$SACE_HOME/sgp-sessions/`).
+- **Pipelines:** `sgp run` takes a multi-step SGP pipeline on stdin (see [SGP](./SGP.md)) and runs it atomically in one shell call. Add `--json` to a verb for machine-readable output in scripts.
+- **Transport:** against the local daemon, `sgp` uses plain loopback HTTP on `127.0.0.1` with the `0600` admin token under `~/.sace/`, so there is no TLS overhead. For remote servers, pass `--server <url>` with `--token`, `--token-file`, or `$SACE_TOKEN` (and `$SACE_CA_PEM` for a custom CA). If the local daemon is not running, `sgp` starts it.
+### Secret-free project `.mcp.json`
+
+`sace-server proxy --auto-repo` resolves the repository from the client's working directory and reads the local token from `~/.sace/`. The project config then holds no URL or secret and can be checked in:
+
+```json
+{
+  "mcpServers": {
+    "sace": {
+      "command": "sace-server",
+      "args": ["proxy", "--auto-repo"]
+    }
+  }
+}
+```
+
+Claude Code, Cursor (`.cursor/mcp.json`) and T3 Code discover it from the project directory. The proxy starts the local daemon when it is not running, so MCP clients survive reboots and daemon restarts.
+### Optional: `sgp hook-guard` for Claude Code
+
+This step is optional. `sgp hook-guard` is a Claude Code `PreToolUse` hook that steers agents to `sgp` inside SACE-managed repositories. It runs as a short-lived process (no resident memory), reads only local files (no network, daemon or subprocess calls), and finishes in about a millisecond. Add it to `.claude/settings.json` (project) or `~/.claude/settings.json` (user):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|Bash",
+        "hooks": [{ "type": "command", "command": "sgp hook-guard" }]
+      }
+    ]
+  }
+}
+```
+
+A repository counts as SACE-managed when its root is registered in `$SACE_HOME/data/registry.json` (default `~/.sace/data/registry.json`) or its `.mcp.json` / `.cursor/mcp.json` configures a SACE server. Everywhere else the hook allows every call. Inside a SACE repository:
+
+| Tool call | Decision |
+| --- | --- |
+| `Edit`, `Write`, `MultiEdit`, `NotebookEdit` on a tracked path | Deny: use `sgp edit` / `sgp write-file` |
+| `Read`, `Grep`, `Glob` on tracked source | Deny: use `sgp read` / `sgp grep` / `sgp list`. Allowed with `--mutations-only` or `SACE_GUARD_READS=0` |
+| `Bash`: `rg`, `grep -r`, `sed -i`, `tee` or `>` redirects on tracked files | Searches follow the `Read` rule; writes follow the `Edit` rule |
+| `Bash`: `git worktree` | Deny: use a SACE branch |
+| `Bash`: `git commit`, `git rebase`, `git push`, `git merge --squash` | Deny only while an `sgp` session holds an open transaction for this repository: run `sgp commit`, then `sgp export-git` / `sgp pr` |
+| Everything else, including `sgp`, `sace`, `cargo`, `npm`, `pytest` and read-only Git (`status`, `diff`, `log`) | Allow |
+
+The hook never guards paths outside the repository root, `.git/`, `.sace/`, `target/`, `node_modules/`, log files, or files matched by the root `.gitignore` or `.sace/ignore`. Here-document bodies, such as code piped to `sgp edit`, are not parsed as commands. Set `SACE_BYPASS_GUARD=1` to turn the hook off for a session. A denial is Claude Code's `permissionDecision: "deny"` JSON with exit code 0. Pass `--exit-code` for harnesses that expect exit status 2 with the reason on stderr. An empty or malformed payload is allowed with a warning on stderr, so a hook problem never blocks a session.
 ## 9. Upgrade a Running Server (`upgrade`)
 
 One command replaces the binary of a running server, restarts it, smoke-tests it, and rolls back automatically when the new build does not come up healthy:

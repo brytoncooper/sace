@@ -31,7 +31,7 @@ const NOT_CONNECTED: &str = "not connected to SACE";
 const RUN_UP: &str = "run `sace up` in this repository first";
 
 /// The managed local daemon's loopback address (`SACE_LOCAL_BIND`, else `127.0.0.1:8442`).
-pub(super) fn bind() -> Result<SocketAddr> {
+pub(crate) fn bind() -> Result<SocketAddr> {
     let addr = std::env::var(BIND_ENV).unwrap_or_else(|_| DEFAULT_BIND.into());
     let addr: SocketAddr = addr.parse()?;
     if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -41,12 +41,12 @@ pub(super) fn bind() -> Result<SocketAddr> {
 }
 
 /// `~/.sace/local-admin.token`.
-pub(super) fn admin_token_path(home: &Path) -> PathBuf {
+pub(crate) fn admin_token_path(home: &Path) -> PathBuf {
     home.join(ADMIN_TOKEN_FILE)
 }
 
 /// The local daemon's admin token; a missing file means `sace up` has not run yet.
-pub(super) fn read_admin_token(home: &Path) -> Result<String> {
+pub(crate) fn read_admin_token(home: &Path) -> Result<String> {
     match std::fs::read_to_string(admin_token_path(home)) {
         Ok(token) => non_empty(&token, "local-admin.token"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -57,7 +57,7 @@ pub(super) fn read_admin_token(home: &Path) -> Result<String> {
 }
 
 /// The token stored in `path` (e.g. `--token-file`).
-pub(super) fn read_token_file(path: &Path) -> Result<String> {
+pub(crate) fn read_token_file(path: &Path) -> Result<String> {
     let token = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read the token file {}: {error}", path.display()))?;
     non_empty(&token, "the token file")
@@ -123,7 +123,7 @@ enum Target {
 
 /// A connection to one SACE daemon: the local one by default, or an explicit remote.
 #[derive(Debug)]
-pub(super) struct LocalDaemonClient {
+pub(crate) struct LocalDaemonClient {
     http: HttpMcpClient,
     target: Target,
     /// What to fix when the server answers `401`.
@@ -141,7 +141,7 @@ impl LocalDaemonClient {
         Self::at(bind()?, token, repo)
     }
 
-    fn at(addr: SocketAddr, token: &str, repo: Option<&str>) -> Result<Self> {
+    pub(super) fn at(addr: SocketAddr, token: &str, repo: Option<&str>) -> Result<Self> {
         let path = repo.map_or_else(
             || "/v1/repos".into(),
             |repo| format!("/v1/repos/{repo}/mcp"),
@@ -211,6 +211,11 @@ impl LocalDaemonClient {
     /// The underlying MCP client, for the long-running stdio bridge.
     pub(super) fn into_http(self) -> HttpMcpClient {
         self.http
+    }
+
+    /// The underlying MCP client, e.g. to restore a session saved by an earlier process.
+    pub(super) fn http_mut(&mut self) -> &mut HttpMcpClient {
+        &mut self.http
     }
 
     /// `GET path`; a non-2xx reply becomes `<status>: <error.message>`.

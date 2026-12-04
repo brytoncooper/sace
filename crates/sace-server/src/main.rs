@@ -122,6 +122,8 @@ Commands:
                <spec> = lang=builtin | lang=program[,arg...] | lang=[\"program\",\"arg\",...]
   proxy        Stdio-to-HTTPS MCP bridge for local clients
                  proxy --url <https://...> (--token <tok> | $SACE_TOKEN) [--ca <pem>] [--max-retries <n>]
+                 proxy --auto-repo [--url <url>] [--repo <id>] [--cwd <dir>] [--profile sgp|core|graph|full]\n
+                   (local daemon auto-started; repo from --cwd; token from ~/.sace, no secrets)
                        [--call-timeout-secs <s> (4200; 0 = none)]
                    fails fast on a server protocol/minor-version mismatch, answers a call that
                    gets no reply or progress within the timeout with an error, and transparently
@@ -1222,15 +1224,48 @@ async fn cmd_proxy(raw: &[String]) -> Result<(), CliError> {
     const MAX_CALL_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
     let args = Args::parse(
         raw,
-        &[],
-        &["url", "token", "ca", "max-retries", "call-timeout-secs"],
+        &["auto-repo"],
+        &[
+            "url",
+            "token",
+            "ca",
+            "max-retries",
+            "call-timeout-secs",
+            "profile",
+            "repo",
+            "cwd",
+        ],
     )?;
     args.no_positional("proxy")?;
-    let cfg = sace_server::proxy::ProxyConfig {
-        endpoint_url: args.required("url")?.to_string(),
-        bearer_token: bearer_token_arg(&args)?,
-        ca_pem: args.opt("ca").map(PathBuf::from),
-        max_retries: args.parsed("max-retries", 3)?,
+    let max_retries = args.parsed("max-retries", 3)?;
+    let cfg = if args.flag("auto-repo") {
+        // Discovers the repository and its token and auto-starts the local daemon; every
+        // diagnostic goes to stderr so stdout stays reserved for JSON-RPC frames.
+        let ca = args.opt("ca").map(PathBuf::from);
+        let cwd = args.opt("cwd").map(PathBuf::from);
+        sace_server::cli::auto_repo_proxy_config(sace_server::cli::AutoRepo {
+            url: args.opt("url"),
+            token: args.opt("token"),
+            ca: ca.as_deref(),
+            repo: args.opt("repo"),
+            cwd: cwd.as_deref(),
+            profile: args.opt("profile"),
+            max_retries,
+        })
+        .await
+        .map_err(|error| CliError(format!("proxy --auto-repo: {error}")))?
+    } else {
+        for name in ["profile", "repo", "cwd"] {
+            if args.opt(name).is_some() {
+                return err(format!("--{name} requires --auto-repo"));
+            }
+        }
+        sace_server::proxy::ProxyConfig {
+            endpoint_url: args.required("url")?.to_string(),
+            bearer_token: bearer_token_arg(&args)?,
+            ca_pem: args.opt("ca").map(PathBuf::from),
+            max_retries,
+        }
     };
     let call_timeout_secs: u64 = args.parsed(
         "call-timeout-secs",

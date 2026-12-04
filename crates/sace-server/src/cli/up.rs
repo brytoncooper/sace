@@ -1,7 +1,9 @@
 use super::client::{self, LocalDaemonClient};
 use super::{Options, Result, daemon, detection, git, project, write_private};
 use crate::auth::Role;
+use crate::proxy::ProxyConfig;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -129,12 +131,13 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
     Ok(())
 }
 
-fn mcp_endpoint(
-    bind: std::net::SocketAddr,
-    repo: &str,
-    profile: Option<sace_mcp::ToolProfile>,
-) -> String {
-    let mut url = format!("http://{bind}/v1/repos/{repo}/mcp");
+fn mcp_endpoint(bind: SocketAddr, repo: &str, profile: Option<sace_mcp::ToolProfile>) -> String {
+    repo_mcp_url(&format!("http://{bind}"), repo, profile)
+}
+
+/// `<origin>/v1/repos/<repo>/mcp`, with `?profile=` when one is chosen.
+fn repo_mcp_url(origin: &str, repo: &str, profile: Option<sace_mcp::ToolProfile>) -> String {
+    let mut url = format!("{}/v1/repos/{repo}/mcp", origin.trim_end_matches('/'));
     if let Some(profile) = profile {
         url.push_str("?profile=");
         url.push_str(profile.as_str());
@@ -142,13 +145,15 @@ fn mcp_endpoint(
     url
 }
 
+/// `sace mcp --repo <repo>`: start the local daemon if it is down, then bridge stdio to it.
 pub(super) async fn mcp(
     home: &Path,
     repo: &str,
     profile: Option<sace_mcp::ToolProfile>,
 ) -> Result<()> {
     let token = std::fs::read_to_string(project_token(home, repo)?)?;
-    crate::proxy::run_stdio_proxy(crate::proxy::ProxyConfig {
+    daemon::ensure_local_started(home).await?;
+    crate::proxy::run_stdio_proxy(ProxyConfig {
         endpoint_url: mcp_endpoint(client::bind()?, repo, profile),
         bearer_token: token,
         ca_pem: None,
@@ -156,6 +161,110 @@ pub(super) async fn mcp(
     })
     .await?;
     Ok(())
+}
+
+/// What `sace-server proxy --auto-repo` connects to. Every field is optional: by default it
+/// serves the registered checkout containing the current directory from the local daemon,
+/// started on demand, with that project's token, so an MCP config needs no secrets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AutoRepo<'a> {
+    /// Server origin. Omitted, or the managed loopback bind, means the local daemon; any other
+    /// URL is a remote server that is never auto-started and needs `token`.
+    pub url: Option<&'a str>,
+    /// Bearer token; else `$SACE_TOKEN`, else `~/.sace/projects/<repo>.token`, else
+    /// `~/.sace/local-admin.token`.
+    pub token: Option<&'a str>,
+    /// CA bundle that verifies an HTTPS `url`.
+    pub ca: Option<&'a Path>,
+    /// Repository id; else the registered checkout containing `cwd`.
+    pub repo: Option<&'a str>,
+    /// Directory matched against registered checkouts; else the current directory.
+    pub cwd: Option<&'a Path>,
+    /// Tool profile (`sgp`, `core`, `graph` or `full`) requested as `?profile=`.
+    pub profile: Option<&'a str>,
+    /// Retries for transient HTTP failures.
+    pub max_retries: u32,
+}
+
+/// The proxy configuration `sace-server proxy --auto-repo` runs with (see [`AutoRepo`]).
+/// Diagnostics go to stderr only; stdout stays reserved for JSON-RPC frames.
+pub async fn auto_repo_proxy_config(
+    options: AutoRepo<'_>,
+) -> std::result::Result<ProxyConfig, Box<dyn std::error::Error + Send + Sync>> {
+    auto_repo_config_in(&super::home()?, client::bind()?, options).await
+}
+
+async fn auto_repo_config_in(
+    home: &Path,
+    bind: SocketAddr,
+    options: AutoRepo<'_>,
+) -> Result<ProxyConfig> {
+    let profile = options
+        .profile
+        .map(str::parse::<sace_mcp::ToolProfile>)
+        .transpose()?;
+    if let Some(repo) = options.repo {
+        crate::registry::validate_repo_id(repo)?;
+    }
+    let cwd = match options.cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve the directory {}: {error}", cwd.display()))?;
+    let token = options.token.map(str::to_string).or_else(|| {
+        std::env::var(client::TOKEN_ENV)
+            .ok()
+            .filter(|token| !token.trim().is_empty())
+    });
+    let (origin, api) = match options.url {
+        Some(url) if !daemon::is_local_managed_bind(url, bind) => {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("--url must start with http:// or https://".into());
+            }
+            let origin = url.trim_end_matches('/').to_string();
+            let token = token
+                .as_deref()
+                .ok_or("a remote --url needs --token or SACE_TOKEN")?;
+            let api = LocalDaemonClient::remote(
+                &format!("{origin}/v1/repos"),
+                token,
+                options.ca.map(Path::to_path_buf),
+            )?;
+            (origin, api)
+        }
+        _ => (
+            format!("http://{bind}"),
+            daemon::ensure_local_started_at(home, bind).await?,
+        ),
+    };
+    let listing = api.get("/v1/repos").await?;
+    let repo = super::select_repo_in(&listing, options.repo, &cwd, false)?.to_string();
+    let bearer_token = match token {
+        Some(token) => token.trim().to_string(),
+        None => local_token(home, &repo)?,
+    };
+    let endpoint_url = repo_mcp_url(&origin, &repo, profile);
+    eprintln!("sace-server proxy: serving repository `{repo}` via {endpoint_url}");
+    Ok(ProxyConfig {
+        endpoint_url,
+        bearer_token,
+        ca_pem: options.ca.map(Path::to_path_buf),
+        max_retries: options.max_retries,
+    })
+}
+
+/// `~/.sace/projects/<repo>.token` (written by `sace up`), else the local admin token.
+fn local_token(home: &Path, repo: &str) -> Result<String> {
+    match std::fs::read_to_string(project_token(home, repo)?) {
+        Ok(token) if !token.trim().is_empty() => Ok(token.trim().to_string()),
+        Ok(_) => client::read_admin_token(home),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            client::read_admin_token(home)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) async fn connect_registered(home: &Path, args: &[String]) -> Result<()> {
@@ -205,8 +314,14 @@ pub(super) fn connect(
 
 #[cfg(test)]
 mod tests {
-    use super::{Result, mcp_endpoint, resolve_profile};
+    use super::{AutoRepo, Result, auto_repo_config_in, mcp_endpoint, resolve_profile};
+    use axum::Json;
+    use axum::Router;
+    use axum::routing::get;
     use sace_mcp::ToolProfile;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn explicit_profile_selects_mcp_endpoint() -> Result<()> {
@@ -235,6 +350,199 @@ mod tests {
             };
             assert!(error.to_string().contains("unknown tool profile `invalid`"));
         }
+        Ok(())
+    }
+
+    /// A scratch `~/.sace` with an admin token and a registered checkout `<home>/checkout`.
+    fn auto_home(tag: &str) -> std::io::Result<(PathBuf, PathBuf)> {
+        let home =
+            std::env::temp_dir().join(format!("sace-auto-repo-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(checkout.join("src"))?;
+        std::fs::write(home.join("local-admin.token"), "admin-tok\n")?;
+        Ok((home, checkout.canonicalize()?))
+    }
+
+    /// A stub daemon listing `demo` at `checkout` and `other` elsewhere.
+    async fn listing_daemon(checkout: &Path) -> std::io::Result<SocketAddr> {
+        let listing = json!({ "repos": [
+            { "repo_id": "demo", "repo_root": checkout },
+            { "repo_id": "other", "repo_root": "/nonexistent/other" },
+        ]});
+        let app = Router::new().route(
+            "/v1/repos",
+            get(move || {
+                let listing = listing.clone();
+                async move { Json(listing) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn auto_repo_matches_the_checkout_and_needs_no_secrets() -> Result<()> {
+        if std::env::var_os(super::client::TOKEN_ENV).is_some() {
+            return Ok(()); // An inherited $SACE_TOKEN would win over every token file.
+        }
+        let (home, checkout) = auto_home("local")?;
+        let bind = listing_daemon(&checkout).await?;
+        let nested = checkout.join("src");
+        let options = AutoRepo {
+            cwd: Some(&nested),
+            profile: Some("sgp"),
+            max_retries: 3,
+            ..AutoRepo::default()
+        };
+        // Without a project token the local admin token is used.
+        let config = auto_repo_config_in(&home, bind, options).await?;
+        assert_eq!(
+            config.endpoint_url,
+            format!("http://{bind}/v1/repos/demo/mcp?profile=sgp")
+        );
+        assert_eq!(config.bearer_token, "admin-tok");
+        assert_eq!(config.max_retries, 3);
+        assert_eq!(config.ca_pem, None);
+
+        // `sace up`'s project token wins over the admin token; `--token` wins over both.
+        std::fs::create_dir_all(home.join("projects"))?;
+        std::fs::write(home.join("projects/demo.token"), "project-tok")?;
+        let config = auto_repo_config_in(&home, bind, options).await?;
+        assert_eq!(config.bearer_token, "project-tok");
+        let explicit = AutoRepo {
+            token: Some("flag-tok"),
+            ..options
+        };
+        assert_eq!(
+            auto_repo_config_in(&home, bind, explicit)
+                .await?
+                .bearer_token,
+            "flag-tok"
+        );
+
+        // An explicit `--url` naming the managed bind is still the local daemon.
+        let named_url = format!("http://localhost:{}/", bind.port());
+        let named = AutoRepo {
+            url: Some(&named_url),
+            profile: None,
+            ..options
+        };
+        let config = auto_repo_config_in(&home, bind, named).await?;
+        assert_eq!(
+            config.endpoint_url,
+            format!("http://{bind}/v1/repos/demo/mcp")
+        );
+
+        // `--repo` selects another registered repository regardless of the directory.
+        let other = AutoRepo {
+            repo: Some("other"),
+            ..options
+        };
+        let config = auto_repo_config_in(&home, bind, other).await?;
+        assert_eq!(
+            config.endpoint_url,
+            format!("http://{bind}/v1/repos/other/mcp?profile=sgp")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_repo_explains_unregistered_directories_and_bad_input() -> Result<()> {
+        let (home, checkout) = auto_home("unregistered")?;
+        let bind = listing_daemon(&checkout).await?;
+        let outside = home.clone();
+        let error = auto_repo_config_in(
+            &home,
+            bind,
+            AutoRepo {
+                cwd: Some(&outside),
+                ..AutoRepo::default()
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected an unregistered directory")?
+        .to_string();
+        assert!(
+            error.contains("run `sace up` in this repository first"),
+            "{error}"
+        );
+        let error = auto_repo_config_in(
+            &home,
+            bind,
+            AutoRepo {
+                cwd: Some(&checkout),
+                repo: Some("missing"),
+                ..AutoRepo::default()
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected an unknown repository")?
+        .to_string();
+        assert!(error.contains("`missing`"), "{error}");
+        assert!(error.contains("run `sace up`"), "{error}");
+        let error = auto_repo_config_in(
+            &home,
+            bind,
+            AutoRepo {
+                cwd: Some(&checkout),
+                profile: Some("everything"),
+                ..AutoRepo::default()
+            },
+        )
+        .await
+        .err()
+        .ok_or("expected an invalid profile")?;
+        assert!(
+            error
+                .to_string()
+                .contains("unknown tool profile `everything`")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_repo_never_auto_starts_for_a_remote_url() -> Result<()> {
+        if std::env::var_os(super::client::TOKEN_ENV).is_some() {
+            return Ok(()); // An inherited $SACE_TOKEN would win over every token file.
+        }
+        let (home, checkout) = auto_home("remote")?;
+        let remote = listing_daemon(&checkout).await?;
+        // The managed bind is dead: reaching it (or spawning a daemon for it) would fail loudly.
+        let bind: SocketAddr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let url = format!("http://{remote}");
+        let options = AutoRepo {
+            url: Some(&url),
+            cwd: Some(&checkout),
+            ..AutoRepo::default()
+        };
+        let error = auto_repo_config_in(&home, bind, options)
+            .await
+            .err()
+            .ok_or("expected a missing token")?;
+        assert!(
+            error.to_string().contains("--token or SACE_TOKEN"),
+            "{error}"
+        );
+        let config = auto_repo_config_in(
+            &home,
+            bind,
+            AutoRepo {
+                token: Some("remote-tok"),
+                ..options
+            },
+        )
+        .await?;
+        assert_eq!(config.endpoint_url, format!("{url}/v1/repos/demo/mcp"));
+        assert_eq!(config.bearer_token, "remote-tok");
+        assert!(!home.join("daemon.log").exists(), "no daemon was started");
+        let _ = std::fs::remove_dir_all(&home);
         Ok(())
     }
 }

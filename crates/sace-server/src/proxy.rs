@@ -343,6 +343,19 @@ impl HttpMcpClient {
         self.session_id.as_deref()
     }
 
+    /// The protocol version `initialize` negotiated (sent as `MCP-Protocol-Version`), if any.
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.protocol_version.as_deref()
+    }
+
+    /// Resume a session that another process initialized: later requests carry `session_id`
+    /// (and `protocol_version`) without a fresh `initialize`, so server-side session state such
+    /// as an open transaction survives across short-lived CLI invocations.
+    pub fn restore_session(&mut self, session_id: String, protocol_version: Option<String>) {
+        self.session_id = Some(session_id);
+        self.protocol_version = protocol_version;
+    }
+
     /// `POST` one JSON-RPC message (request, notification, response or batch) and return every
     /// JSON-RPC message the server answered with: none for `202 Accepted`, one for an
     /// `application/json` body, any number for a `text/event-stream` body.
@@ -2360,6 +2373,31 @@ mod tests {
         assert_eq!(replies[0]["error"]["code"], rpc_code::PROXY_CALL_TIMEOUT);
         let message = replies[0]["error"]["message"].as_str().unwrap();
         assert!(message.contains("200ms"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn restored_session_is_reused_without_a_new_initialize() {
+        let call = tools_call(2, "a.rs");
+        let ok = json!({ "jsonrpc": "2.0", "id": 2, "result": { "content": [] } });
+        let (port, script) = start(None, vec![Reply::json(200, &ok)]).await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        assert_eq!(client.session_id(), None);
+        assert_eq!(client.protocol_version(), None);
+        client.restore_session("sess-saved".to_string(), Some("2025-03-26".to_string()));
+        assert_eq!(client.session_id(), Some("sess-saved"));
+        assert_eq!(client.protocol_version(), Some("2025-03-26"));
+        assert_eq!(client.send(&call).await.unwrap(), vec![ok]);
+        let seen = script.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].json(), call);
+        assert_eq!(seen[0].header(MCP_SESSION_ID), Some("sess-saved"));
+        assert_eq!(seen[0].header(MCP_PROTOCOL_VERSION), Some("2025-03-26"));
+        let key = idempotency_key(Some("sess-saved"), &call).unwrap();
+        assert_eq!(seen[0].header(IDEMPOTENCY_KEY), Some(key.as_str()));
+        client.restore_session("sess-next".to_string(), None);
+        assert_eq!(client.session_id(), Some("sess-next"));
+        assert_eq!(client.protocol_version(), None);
     }
 
     #[tokio::test]

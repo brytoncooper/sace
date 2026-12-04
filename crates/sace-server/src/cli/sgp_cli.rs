@@ -1,0 +1,2428 @@
+//! The native `sgp` terminal CLI (#293): plain-text verbs over the canonical `sgp` MCP tool.
+//!
+//! `sgp grep foo`, `sgp read @s1`, `sgp edit @s1 <<'EOF'`, `sgp diff`, `sgp commit -m msg` each
+//! build one SGP pipeline, so a shell user never hand-escapes JSON. Three pieces make that work:
+//!
+//! - a dedicated std-only argument parser ([`parse`]) that supports `--` passthrough
+//!   (`sgp test -- cargo test -p foo`), short options (`-m`), `--flag=value`, repeatable options
+//!   and values that start with a dash (`sgp edit @s1 --old --flag --new --other`);
+//! - a sticky MCP session: the `Mcp-Session-Id` and the open `tx_id` persist per
+//!   `(origin, repo, session key)` under `<sace home>/sgp-sessions/`, so `@sN` handles and
+//!   transaction ownership survive across invocations, and a `SESSION_NOT_FOUND` (`-32002`)
+//!   re-initializes once transparently;
+//! - compact plain-text renderers (`path:line  @sN  name  detail`, raw source, unified diffs, test
+//!   pass/fail with an output tail); `--json` prints the raw tool reply instead.
+
+use super::Result;
+use super::client::{self, LocalDaemonClient};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{IsTerminal as _, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// `--session` fallback: an explicit per-shell session key.
+const SESSION_ENV: &str = "SACE_SGP_SESSION";
+
+/// `--session` fallback after [`SESSION_ENV`]: the Claude Code session running this shell.
+const CLAUDE_SESSION_ENV: &str = "CLAUDE_SESSION_ID";
+
+/// Directory (under the sace home) holding one sticky-session file per session key.
+const SESSIONS_DIR: &str = "sgp-sessions";
+
+/// The JSON-RPC error code of an unknown or expired MCP session.
+const SESSION_NOT_FOUND: i64 = crate::mcp_http::rpc_code::SESSION_NOT_FOUND;
+
+/// Lines of test output shown after a pass/fail verdict.
+const TEST_TAIL_LINES: usize = 40;
+
+/// Exit code of a usage error (bad flags or arguments).
+const USAGE_EXIT: u8 = 2;
+
+const USAGE: &str = "\
+sgp <command> [options]   Plain-text Symbol Graph Protocol client for a SACE daemon
+
+Read:
+  grep <pattern> [--prefix <p>]                     Regex over symbol bodies
+  search <query> [--prefix <p>] [--kind <k>]        Find symbols by name
+  list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
+  callers <target>                                  Who references a symbol
+  read <target>... [--no-bodies] [--scope file|symbol]
+Write (staged in the sticky transaction):
+  edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
+  write-file <path> [--file <p> | stdin] [--overwrite]
+  move <from> <to> [--dry-run]
+Review and land:
+  diff [<from>..<to> | <commit>] [--seam-signals] [--prefix <p>]
+  preview                                           Diff + full pre-commit validation
+  test [--suite <s> | -- <cmd>...] [--impacted-only]
+  commit [-m <msg>]
+  pr [--stack] [--draft] [--dry-run] [--title <t>]
+  export-git --out <dir> [--branch <b>] [--surgical]
+Other:
+  run [--file <p> | --json <pipeline> | stdin]      Raw JSON SGP pipeline
+  tx [status | abort | rebase]                      The sticky transaction
+  hook-guard                                        PreToolUse guard (reads the hook on stdin)
+
+Global options:
+  --json              Print the raw JSON reply
+  --ref <branch>      Branch for reads and new transactions (sticky)
+  --tx <id>           Use this transaction instead of the sticky one
+  --no-tx             Ignore (and do not record) the sticky transaction
+  --repo <id>         Repository (default: the one containing the current directory)
+  --server <url>      Remote SACE server (origin or repository MCP URL)
+  --token <t> | --token-file <p>   Bearer token (else $SACE_TOKEN, else the local admin token)
+  --session <key>     Sticky-session key (else $SACE_SGP_SESSION, $CLAUDE_SESSION_ID, default)
+
+Targets are @sN handles, path::Name selectors, symbol ids or file paths. Bodies and file content
+can come from a heredoc: sgp edit @s1 <<'EOF' ... EOF";
+
+/// One option a command accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opt {
+    long: &'static str,
+    short: Option<char>,
+    takes_value: bool,
+    repeatable: bool,
+}
+
+impl Opt {
+    const fn flag(long: &'static str) -> Self {
+        Self {
+            long,
+            short: None,
+            takes_value: false,
+            repeatable: false,
+        }
+    }
+
+    const fn value(long: &'static str) -> Self {
+        Self {
+            long,
+            short: None,
+            takes_value: true,
+            repeatable: false,
+        }
+    }
+
+    const fn short(mut self, short: char) -> Self {
+        self.short = Some(short);
+        self
+    }
+
+    const fn repeatable(mut self) -> Self {
+        self.repeatable = true;
+        self
+    }
+}
+
+/// Options every command accepts (a command's own option of the same name wins).
+const GLOBAL_OPTS: &[Opt] = &[
+    Opt::flag("json"),
+    Opt::flag("help").short('h'),
+    Opt::flag("no-tx"),
+    Opt::value("tx"),
+    Opt::value("ref").short('r'),
+    Opt::value("repo"),
+    Opt::value("server"),
+    Opt::value("token"),
+    Opt::value("token-file"),
+    Opt::value("session"),
+];
+
+/// One `sgp` subcommand: its options and positional arity.
+#[derive(Debug)]
+struct Command {
+    name: &'static str,
+    opts: &'static [Opt],
+    min_positional: usize,
+    max_positional: usize,
+    /// Whether arguments after `--` are a passthrough argv (else they are positional).
+    passthrough: bool,
+}
+
+const fn command(
+    name: &'static str,
+    opts: &'static [Opt],
+    min_positional: usize,
+    max_positional: usize,
+) -> Command {
+    Command {
+        name,
+        opts,
+        min_positional,
+        max_positional,
+        passthrough: false,
+    }
+}
+
+const PREFIX: Opt = Opt::value("prefix");
+const NO_OPTS: &[Opt] = &[];
+const PREFIX_OPTS: &[Opt] = &[PREFIX];
+const SEARCH_OPTS: &[Opt] = &[PREFIX, Opt::value("kind")];
+
+const LIST_OPTS: &[Opt] = &[
+    PREFIX,
+    Opt::flag("paths-only"),
+    Opt::value("limit").short('n'),
+];
+
+const READ_OPTS: &[Opt] = &[
+    Opt::flag("no-bodies"),
+    Opt::value("scope"),
+    Opt::value("target").repeatable(),
+];
+
+const EDIT_OPTS: &[Opt] = &[
+    Opt::value("old"),
+    Opt::value("new"),
+    Opt::value("body"),
+    Opt::value("file").short('f'),
+];
+
+const WRITE_FILE_OPTS: &[Opt] = &[Opt::value("file").short('f'), Opt::flag("overwrite")];
+const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
+const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
+const TEST_OPTS: &[Opt] = &[Opt::value("suite"), Opt::flag("impacted-only")];
+const COMMIT_OPTS: &[Opt] = &[Opt::value("message").short('m')];
+
+const PR_OPTS: &[Opt] = &[
+    Opt::flag("stack"),
+    Opt::flag("draft"),
+    Opt::flag("dry-run"),
+    Opt::value("title"),
+];
+
+const EXPORT_OPTS: &[Opt] = &[
+    Opt::value("out").short('o'),
+    Opt::value("branch"),
+    Opt::flag("surgical"),
+];
+
+const RUN_OPTS: &[Opt] = &[Opt::value("file").short('f'), Opt::value("json")];
+
+const COMMANDS: &[Command] = &[
+    command("grep", PREFIX_OPTS, 1, 1),
+    command("search", SEARCH_OPTS, 1, 1),
+    command("list", LIST_OPTS, 0, 0),
+    command("callers", NO_OPTS, 1, 1),
+    command("read", READ_OPTS, 0, usize::MAX),
+    command("edit", EDIT_OPTS, 1, 1),
+    command("write-file", WRITE_FILE_OPTS, 1, 1),
+    command("move", MOVE_OPTS, 2, 2),
+    command("diff", DIFF_OPTS, 0, 1),
+    command("preview", NO_OPTS, 0, 0),
+    Command {
+        name: "test",
+        opts: TEST_OPTS,
+        min_positional: 0,
+        max_positional: 0,
+        passthrough: true,
+    },
+    command("commit", COMMIT_OPTS, 0, 0),
+    command("pr", PR_OPTS, 0, 0),
+    command("export-git", EXPORT_OPTS, 0, 0),
+    command("run", RUN_OPTS, 0, 0),
+    command("tx", NO_OPTS, 0, 1),
+];
+
+/// A parsed command line.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Parsed {
+    command: &'static str,
+    positional: Vec<String>,
+    values: BTreeMap<&'static str, Vec<String>>,
+    flags: BTreeSet<&'static str>,
+    /// The argv after `--`, for commands that run one (`sgp test -- cargo test`).
+    passthrough: Option<Vec<String>>,
+}
+
+impl Parsed {
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(name)
+    }
+
+    /// The value of a non-repeatable option (the parser rejects a repeat).
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .get(name)
+            .and_then(|values| values.last())
+            .map(String::as_str)
+    }
+
+    /// Every value of a repeatable option, in order.
+    fn values(&self, name: &str) -> &[String] {
+        self.values.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A usage error: printed with a pointer to `sgp --help`, exit code 2.
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (see `sgp --help`)", self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn usage(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(UsageError(message.into()))
+}
+
+fn find_opt<'a>(command: Option<&'a Command>, long: &str) -> Option<&'a Opt> {
+    command
+        .into_iter()
+        .flat_map(|command| command.opts)
+        .chain(GLOBAL_OPTS)
+        .find(|opt| opt.long == long)
+}
+
+fn find_short(command: Option<&Command>, short: char) -> Option<&Opt> {
+    command
+        .into_iter()
+        .flat_map(|command| command.opts)
+        .chain(GLOBAL_OPTS)
+        .find(|opt| opt.short == Some(short))
+}
+
+/// The index of the subcommand word: the first argument that is neither an option nor the value
+/// of a global option. `None` when there is none (e.g. `sgp --help`).
+fn command_index(raw: &[String]) -> Option<usize> {
+    let mut index = 0;
+    while index < raw.len() {
+        let arg = raw[index].as_str();
+        if arg == "--" {
+            return None;
+        }
+        let takes_value = if let Some(long) = arg.strip_prefix("--") {
+            !long.contains('=') && find_opt(None, long).is_some_and(|opt| opt.takes_value)
+        } else if let Some(short) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            let mut chars = short.chars();
+            let first = chars.next();
+            chars.as_str().is_empty()
+                && first
+                    .and_then(|short| find_short(None, short))
+                    .is_some_and(|opt| opt.takes_value)
+        } else {
+            return Some(index);
+        };
+        index += if takes_value { 2 } else { 1 };
+    }
+    None
+}
+
+/// Parse `raw` (the arguments after the program name). `hook-guard` is not parsed here: its
+/// arguments are forwarded verbatim (see [`sgp_entry`]).
+fn parse(raw: &[String]) -> Result<Parsed> {
+    let command_at = command_index(raw);
+    let command = match command_at {
+        Some(at) => {
+            let name = raw[at].as_str();
+            let found = COMMANDS
+                .iter()
+                .find(|command| command.name == name)
+                .ok_or_else(|| usage(format!("unknown command `{name}`")))?;
+            Some(found)
+        }
+        None => None,
+    };
+    let mut parsed = Parsed {
+        command: command.map_or("help", |command| command.name),
+        ..Parsed::default()
+    };
+    let mut args = raw
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != command_at)
+        .map(|(_, arg)| arg);
+    let context = command.map_or_else(|| "sgp".to_string(), |c| format!("sgp {}", c.name));
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            let rest: Vec<String> = args.by_ref().cloned().collect();
+            if command.is_some_and(|command| command.passthrough) {
+                parsed.passthrough = Some(rest);
+            } else {
+                parsed.positional.extend(rest);
+            }
+            break;
+        }
+        let (opt, inline, spelled) = if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            let opt = find_opt(command, name)
+                .ok_or_else(|| usage(format!("unknown option --{name} for `{context}`")))?;
+            (opt, inline, format!("--{name}"))
+        } else if let Some(short) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            let mut chars = short.chars();
+            let letter = chars.next().unwrap_or('-');
+            let opt = find_short(command, letter)
+                .ok_or_else(|| usage(format!("unknown option -{letter} for `{context}`")))?;
+            let attached = chars.as_str();
+            let inline = (!attached.is_empty())
+                .then(|| attached.strip_prefix('=').unwrap_or(attached).to_string());
+            (opt, inline, format!("-{letter}"))
+        } else {
+            parsed.positional.push(arg.clone());
+            continue;
+        };
+        if opt.takes_value {
+            // The next argument is the value even when it starts with a dash.
+            let value = match inline {
+                Some(value) => value,
+                None => args
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| usage(format!("{spelled} needs a value")))?,
+            };
+            let values = parsed.values.entry(opt.long).or_default();
+            if !values.is_empty() && !opt.repeatable {
+                return Err(usage(format!("{spelled} given more than once")));
+            }
+            values.push(value);
+        } else if inline.is_some() {
+            return Err(usage(format!("{spelled} takes no value")));
+        } else {
+            parsed.flags.insert(opt.long);
+        }
+    }
+    if let Some(command) = command {
+        let count = parsed.positional.len();
+        if count < command.min_positional {
+            return Err(usage(format!("`{context}` is missing an argument")));
+        }
+        if count > command.max_positional {
+            let extra = &parsed.positional[command.max_positional];
+            return Err(usage(format!(
+                "unexpected argument `{extra}` for `{context}`"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+/// The global options of one invocation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Global {
+    json: bool,
+    no_tx: bool,
+    tx: Option<u64>,
+    ref_name: Option<String>,
+    repo: Option<String>,
+    server: Option<String>,
+    token: Option<String>,
+    token_file: Option<String>,
+    session: Option<String>,
+}
+
+impl Global {
+    fn from_parsed(parsed: &Parsed) -> Result<Self> {
+        let tx = parsed
+            .value("tx")
+            .map(|id| {
+                id.parse::<u64>()
+                    .map_err(|_| usage(format!("--tx must be a transaction number, not `{id}`")))
+            })
+            .transpose()?;
+        if tx.is_some() && parsed.flag("no-tx") {
+            return Err(usage("choose one of --tx and --no-tx"));
+        }
+        if parsed.value("token").is_some() && parsed.value("token-file").is_some() {
+            return Err(usage("choose one of --token and --token-file"));
+        }
+        let owned = |name: &str| parsed.value(name).map(str::to_string);
+        Ok(Self {
+            // `sgp run --json <pipeline>` takes a value: raw output is implied there.
+            json: parsed.flag("json") || parsed.command == "run",
+            no_tx: parsed.flag("no-tx"),
+            tx,
+            ref_name: owned("ref"),
+            repo: owned("repo"),
+            server: owned("server"),
+            token: owned("token"),
+            token_file: owned("token-file"),
+            session: owned("session"),
+        })
+    }
+}
+
+/// `--session` > `$SACE_SGP_SESSION` > `$CLAUDE_SESSION_ID` > `default` (empty values skipped).
+fn session_key(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> String {
+    explicit
+        .map(str::to_string)
+        .into_iter()
+        .chain(env(SESSION_ENV))
+        .chain(env(CLAUDE_SESSION_ENV))
+        .map(|key| key.trim().to_string())
+        .find(|key| !key.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// Lowercase hex SHA-256 of `origin \0 repo \0 session_key`: the sticky-session file stem.
+fn session_digest(origin: &str, repo: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(origin.as_bytes());
+    hasher.update([0]);
+    hasher.update(repo.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.as_bytes());
+    let mut hex = String::with_capacity(64);
+    let digest = hasher.finalize();
+    for byte in digest.as_slice() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// `<home>/sgp-sessions/<sha256(origin \0 repo \0 key)>.json`.
+fn session_path(home: &Path, origin: &str, repo: &str, key: &str) -> PathBuf {
+    home.join(SESSIONS_DIR)
+        .join(format!("{}.json", session_digest(origin, repo, key)))
+}
+
+/// What one sticky session remembers between invocations. `tx_id` and `repo_id` are read by
+/// `sgp hook-guard` to detect an open transaction for the hook's repository.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionState {
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    tx_id: Option<u64>,
+    ref_name: Option<String>,
+    repo_id: String,
+    origin: String,
+    session_key: String,
+    updated_at_ms: u64,
+}
+
+impl SessionState {
+    /// The state saved at `path`; a missing or unreadable file starts a fresh session.
+    fn load(path: &Path) -> Option<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                eprintln!("sgp: warning: ignoring {}: {error}", path.display());
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(state) => Some(state),
+            Err(error) => {
+                eprintln!("sgp: warning: ignoring corrupt {}: {error}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Write the state atomically, owner-only (`0600`).
+    fn save(&mut self, path: &Path) -> Result<()> {
+        self.updated_at_ms = now_ms();
+        super::write_private(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Record what a pipeline reply says about the transaction and branch. A reply only clears
+    /// the saved `tx_id` when the request ran in that transaction.
+    fn absorb(&mut self, payload: &Value, body: &Value, record_ref: bool) {
+        let result = &body["result"];
+        match result["tx_alive"].as_bool() {
+            Some(true) => {
+                if let Some(id) = result["tx_id"].as_u64() {
+                    self.tx_id = Some(id);
+                }
+            }
+            Some(false) => {
+                let sent = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
+                if sent.is_some() && sent == self.tx_id {
+                    self.tx_id = None;
+                }
+            }
+            None => {}
+        }
+        if record_ref && let Some(ref_name) = payload.pointer("/tx/ref").and_then(Value::as_str) {
+            self.ref_name = Some(ref_name.to_string());
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    use sace_engine::Clock as _;
+    sace_mcp::SystemClock.now_ms()
+}
+
+/// Starting JSON-RPC request id for this CLI process.
+///
+/// The HTTP proxy hashes `(session_id, id, params)` into `Idempotency-Key`, so resetting `id` to
+/// `1` on every `sgp` invocation would cause the server to replay stale responses for repeated
+/// commands (`sgp diff`, `sgp test`, `sgp read`) within a sticky session. Seeding from wall time,
+/// process id, and an atomic counter keeps sequential and concurrent invocations distinct while
+/// staying inside IEEE-754 safe integer range (`1..=2^53-1`).
+fn fresh_request_id() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const MAX_SAFE_ID: u64 = (1u64 << 53) - 1;
+
+    let mut hasher = Sha256::new();
+    hasher.update(now_ms().to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    (u64::from_le_bytes(bytes) & MAX_SAFE_ID).max(1)
+}
+
+/// How to (re)build a client for the repository's MCP endpoint.
+#[derive(Debug, Clone)]
+enum Endpoint {
+    Local {
+        token: String,
+        repo: String,
+    },
+    Remote {
+        url: String,
+        token: String,
+        ca: Option<PathBuf>,
+    },
+}
+
+impl Endpoint {
+    fn client(&self) -> Result<LocalDaemonClient> {
+        match self {
+            Self::Local { token, repo } => LocalDaemonClient::local_with_token(token, Some(repo)),
+            Self::Remote { url, token, ca } => {
+                Ok(LocalDaemonClient::remote(url, token, ca.clone())?.with_token_file_hint())
+            }
+        }
+    }
+}
+
+/// The resolved server, repository and endpoint of one invocation.
+#[derive(Debug)]
+struct Target {
+    endpoint: Endpoint,
+    origin: String,
+    repo: String,
+}
+
+/// `--token`, else `--token-file`, else a non-empty `$SACE_TOKEN`.
+fn explicit_token(global: &Global) -> Result<Option<String>> {
+    if let Some(token) = &global.token {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(usage("--token is empty"));
+        }
+        return Ok(Some(token.to_string()));
+    }
+    if let Some(path) = &global.token_file {
+        return Ok(Some(client::read_token_file(Path::new(path))?));
+    }
+    Ok(std::env::var(client::TOKEN_ENV)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty()))
+}
+
+/// `scheme://authority` of `server`, and the repository named by a `/v1/repos/<id>/mcp` path.
+fn split_server(server: &str) -> Result<(String, Option<String>)> {
+    let uri: http::Uri = server
+        .parse()
+        .map_err(|_| usage(format!("--server `{server}` is not a URL")))?;
+    let scheme = uri
+        .scheme_str()
+        .filter(|scheme| matches!(*scheme, "http" | "https"))
+        .ok_or_else(|| usage("--server must start with http:// or https://"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| usage("--server needs a host"))?;
+    let origin = format!("{scheme}://{authority}");
+    if let Some(id) = uri
+        .path()
+        .strip_prefix("/v1/repos/")
+        .and_then(|path| path.strip_suffix("/mcp"))
+    {
+        return Ok((origin, Some(id.to_string())));
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(usage(
+            "--server must be a server origin or a repository MCP URL",
+        ));
+    }
+    Ok((origin, None))
+}
+
+/// Resolve where this invocation goes. Without `--server`, the local daemon is started first
+/// when it is down; a remote `--server` is never started.
+async fn resolve_target(home: &Path, global: &Global) -> Result<Target> {
+    let token = explicit_token(global)?;
+    if let Some(server) = &global.server {
+        let token =
+            token.ok_or_else(|| usage("--server needs --token, --token-file or $SACE_TOKEN"))?;
+        let (origin, url_repo) = split_server(server)?;
+        let ca = std::env::var_os("SACE_CA_PEM").map(PathBuf::from);
+        if let (Some(url_repo), Some(repo)) = (&url_repo, &global.repo)
+            && url_repo != repo
+        {
+            return Err(usage("--repo must match the repository in --server"));
+        }
+        let repo = match url_repo.or_else(|| global.repo.clone()) {
+            Some(repo) => repo,
+            None => {
+                LocalDaemonClient::remote(&origin, &token, ca.clone())?
+                    .with_token_file_hint()
+                    .repo(None)
+                    .await?
+            }
+        };
+        crate::registry::validate_repo_id(&repo)?;
+        return Ok(Target {
+            endpoint: Endpoint::Remote {
+                url: format!("{origin}/v1/repos/{repo}/mcp"),
+                token,
+                ca,
+            },
+            origin,
+            repo,
+        });
+    }
+    let api = super::daemon::ensure_local_started(home).await?;
+    let repo = match &global.repo {
+        Some(repo) => repo.clone(),
+        None => api.repo(None).await?,
+    };
+    crate::registry::validate_repo_id(&repo)?;
+    let token = match token {
+        Some(token) => token,
+        None => client::read_admin_token(home)?,
+    };
+    Ok(Target {
+        endpoint: Endpoint::Local {
+            token,
+            repo: repo.clone(),
+        },
+        origin: format!("http://{}", client::bind()?),
+        repo,
+    })
+}
+
+/// Whether `reply` is the server's `SESSION_NOT_FOUND` refusal.
+fn is_session_not_found(reply: &Value) -> bool {
+    reply.pointer("/error/code").and_then(Value::as_i64) == Some(SESSION_NOT_FOUND)
+}
+
+/// The reply answering request `id`, else the first JSON-RPC error (a transport-level refusal
+/// such as `SESSION_NOT_FOUND` may carry a null id).
+fn pick_reply(replies: Vec<Value>, id: u64) -> Result<Value> {
+    let mut fallback = None;
+    for reply in replies {
+        if reply["id"].as_u64() == Some(id) {
+            return Ok(reply);
+        }
+        if fallback.is_none() && reply.get("error").is_some() {
+            fallback = Some(reply);
+        }
+    }
+    fallback.ok_or_else(|| "server did not return an MCP response".into())
+}
+
+/// A sticky MCP session on one repository endpoint.
+#[derive(Debug)]
+struct McpSession {
+    endpoint: Endpoint,
+    client: LocalDaemonClient,
+    state: SessionState,
+    path: PathBuf,
+    next_id: u64,
+}
+
+impl McpSession {
+    /// Restore the saved session for `(origin, repo, key)`, or initialize a new one.
+    async fn open(home: &Path, target: Target, key: &str) -> Result<Self> {
+        let path = session_path(home, &target.origin, &target.repo, key);
+        let state = SessionState::load(&path).unwrap_or_else(|| SessionState {
+            repo_id: target.repo.clone(),
+            origin: target.origin.clone(),
+            session_key: key.to_string(),
+            ..SessionState::default()
+        });
+        let mut session = Self {
+            client: target.endpoint.client()?,
+            endpoint: target.endpoint,
+            state,
+            path,
+            next_id: fresh_request_id(),
+        };
+        match session.state.session_id.clone().filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let version = session.state.protocol_version.clone();
+                session.client.http_mut().restore_session(id, version);
+            }
+            None => {
+                let _ = session.initialize().await?;
+            }
+        }
+        Ok(session)
+    }
+
+    fn next_id(&mut self) -> u64 {
+        const MAX_SAFE_ID: u64 = (1u64 << 53) - 1;
+        let id = self.next_id;
+        self.next_id = if id >= MAX_SAFE_ID { 1 } else { id + 1 };
+        id
+    }
+
+    /// Start a fresh MCP session (a new client carries no stale `Mcp-Session-Id`) and persist
+    /// it. The old session's transaction is not ours any more, so its `tx_id` is dropped and
+    /// returned to the caller.
+    async fn initialize(&mut self) -> Result<Option<u64>> {
+        self.client = self.endpoint.client()?;
+        let id = self.next_id();
+        let request = super::sgp_cmd::initialize_request(id, "sgp");
+        let reply = pick_reply(self.client.send(&request).await?, id)?;
+        if let Some(message) = reply.pointer("/error/message").and_then(Value::as_str) {
+            return Err(format!("initialize failed: {message}").into());
+        }
+        self.client
+            .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await?;
+        let http = self.client.http_mut();
+        let session_id = http
+            .session_id()
+            .ok_or("the server did not assign an MCP session")?
+            .to_string();
+        self.state.protocol_version = http.protocol_version().map(str::to_string);
+        self.state.session_id = Some(session_id);
+        let dropped_tx = self.state.tx_id.take();
+        if let Some(tx_id) = dropped_tx {
+            eprintln!("sgp: warning: tx {tx_id} belonged to the expired session; starting over");
+        }
+        self.state.save(&self.path)?;
+        Ok(dropped_tx)
+    }
+
+    /// Call the `sgp` tool with the pipeline `build` makes from the current state, recovering
+    /// once from `SESSION_NOT_FOUND`. Returns the decoded `{ok, result, warnings}` body and
+    /// whether the pipeline passed.
+    async fn call(
+        &mut self,
+        build: &dyn Fn(&SessionState) -> Result<Value>,
+        record_tx: bool,
+        record_ref: bool,
+        allow_retry_without_tx: bool,
+        command: &str,
+    ) -> Result<(Value, bool)> {
+        for attempt in 0..2 {
+            let payload = build(&self.state)?;
+            let id = self.next_id();
+            let request = json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": "sgp", "arguments": payload},
+            });
+            let reply = pick_reply(self.client.send(&request).await?, id)?;
+            if is_session_not_found(&reply) {
+                if attempt > 0 {
+                    break;
+                }
+                eprintln!("sgp: MCP session expired; starting a new one");
+                let sent_tx = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
+                let dropped_tx = self.initialize().await?;
+                if let Some(old_tx) = dropped_tx.or(sent_tx)
+                    && !allow_retry_without_tx
+                {
+                    return Err(format!(
+                        "MCP session expired and tx {old_tx} was discarded; a fresh session has been saved — re-stage your edits before running `sgp {command}`"
+                    )
+                    .into());
+                }
+                continue;
+            }
+            if let Some(message) = reply.pointer("/error/message").and_then(Value::as_str) {
+                return Err(message.to_string().into());
+            }
+            let (body, passed) = super::sgp_cmd::decode_reply(&reply["result"])?;
+            if record_tx {
+                self.state.absorb(&payload, &body, record_ref);
+            }
+            self.state.save(&self.path)?;
+            return Ok((body, passed));
+        }
+        Err("the server keeps refusing new MCP sessions".into())
+    }
+}
+
+/// The `tx` block of a pipeline: the sticky (or `--tx`) transaction and branch. Failed steps
+/// keep the transaction open so one typo never discards staged work (`sgp tx abort` does).
+fn tx_block(global: &Global, state: &SessionState, ref_override: Option<&str>) -> Value {
+    let mut tx = Map::new();
+    tx.insert("auto_rebase".into(), json!(true));
+    tx.insert("auto_abort_on_error".into(), json!(false));
+    if !global.no_tx
+        && let Some(id) = global.tx.or(state.tx_id)
+    {
+        tx.insert("tx_id".into(), json!(id));
+    }
+    if let Some(ref_name) = ref_override
+        .or(global.ref_name.as_deref())
+        .or(state.ref_name.as_deref())
+    {
+        tx.insert("ref".into(), json!(ref_name));
+    }
+    Value::Object(tx)
+}
+
+/// Commands that do not depend on a discarded transaction and can safely retry on a fresh session.
+fn can_retry_after_tx_loss(parsed: &Parsed) -> bool {
+    match parsed.command {
+        "list" | "grep" | "search" | "callers" | "export-git" => true,
+        "read" => parsed.positional.iter().all(|arg| !arg.starts_with('@')),
+        "diff" => !parsed.positional.is_empty(),
+        _ => false,
+    }
+}
+
+/// Read a body / file content: `--body` / `--json` inline, else `--file`, else piped stdin.
+/// An interactive terminal on stdin fails fast instead of waiting for input forever.
+fn read_input(
+    what: &str,
+    inline: Option<&str>,
+    file: Option<&str>,
+    stdin_is_terminal: bool,
+    stdin: &mut dyn Read,
+) -> Result<String> {
+    if let Some(inline) = inline {
+        return Ok(inline.to_string());
+    }
+    if let Some(file) = file {
+        return std::fs::read_to_string(file)
+            .map_err(|error| format!("cannot read {file}: {error}").into());
+    }
+    if stdin_is_terminal {
+        return Err(usage(format!(
+            "{what}: stdin is a terminal; pass the content with --file <path> or pipe it in, \
+             e.g. sgp {what} ... <<'EOF'"
+        )));
+    }
+    let mut input = String::new();
+    stdin.read_to_string(&mut input)?;
+    Ok(input)
+}
+
+fn read_stdin_input(what: &str, inline: Option<&str>, file: Option<&str>) -> Result<String> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    read_input(what, inline, file, terminal, &mut stdin.lock())
+}
+
+/// Whether `target` names a file rather than a symbol (`@sN`, `path::Name`, `sym_…`).
+fn is_file_target(target: &str) -> bool {
+    !(target.starts_with("@s") || target.starts_with("sym_") || target.contains("::"))
+}
+
+/// An absolute `out_dir` for `export_git` (the daemon resolves paths from its own cwd).
+fn absolute(path: &str) -> Result<String> {
+    Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
+}
+
+/// What one plain-text command sends.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// SGP steps under the sticky `tx` block.
+    Steps(Vec<Value>),
+    /// A raw pipeline (`sgp run`); a missing `tx` block gets the sticky one.
+    Raw(Value),
+    /// Print the saved session (`sgp tx status`); no server call.
+    TxStatus,
+}
+
+/// Where a command's body or file content comes from: `(command, inline, file) -> content`.
+type InputSource<'a> = dyn Fn(&str, Option<&str>, Option<&str>) -> Result<String> + 'a;
+
+/// Translate a parsed command into SGP steps. `input` supplies piped/heredoc content.
+fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> {
+    let pos = |index: usize| parsed.positional.get(index).map_or("", String::as_str);
+    let mut step = Map::new();
+    let mut put = |key: &str, value: Value| {
+        step.insert(key.to_string(), value);
+    };
+    let prefix = parsed.value("prefix");
+    match parsed.command {
+        "grep" => {
+            put("op", json!("grep"));
+            put("pattern", json!(pos(0)));
+            if let Some(prefix) = prefix {
+                put("prefix", json!(prefix));
+            }
+        }
+        "search" => {
+            put("op", json!("search"));
+            put("query", json!(pos(0)));
+            if let Some(prefix) = prefix {
+                put("prefix", json!(prefix));
+            }
+            if let Some(kind) = parsed.value("kind") {
+                put("kind", json!(kind));
+            }
+        }
+        "list" => {
+            put("op", json!("list"));
+            if let Some(prefix) = prefix {
+                put("prefix", json!(prefix));
+            }
+            if parsed.flag("paths-only") {
+                put("paths_only", json!(true));
+            }
+            if let Some(limit) = parsed.value("limit") {
+                let limit: u64 = limit
+                    .parse()
+                    .map_err(|_| usage(format!("--limit must be a number, not `{limit}`")))?;
+                put("limit", json!(limit));
+            }
+        }
+        "callers" => {
+            put("op", json!("callers"));
+            put("target", json!(pos(0)));
+        }
+        "read" => {
+            let targets: Vec<&String> = parsed
+                .positional
+                .iter()
+                .chain(parsed.values("target"))
+                .collect();
+            let Some(first) = targets.first() else {
+                return Err(usage("`sgp read` needs a target"));
+            };
+            let scope = match parsed.value("scope") {
+                Some(scope @ ("file" | "symbol")) => scope,
+                Some(other) => {
+                    return Err(usage(format!(
+                        "--scope must be file or symbol, not `{other}`"
+                    )));
+                }
+                None if targets.iter().all(|target| is_file_target(target)) => "file",
+                None => "symbol",
+            };
+            put("op", json!("read"));
+            put("scope", json!(scope));
+            if targets.len() == 1 {
+                put("target", json!(first));
+            } else {
+                put("targets", json!(targets));
+            }
+            if parsed.flag("no-bodies") {
+                put("bodies", json!(false));
+            }
+        }
+        "edit" => {
+            let target = pos(0);
+            put("op", json!("edit"));
+            match (parsed.value("old"), parsed.value("new")) {
+                (Some(old), Some(new)) => {
+                    if parsed.value("body").is_some() || parsed.value("file").is_some() {
+                        return Err(usage("--old/--new cannot be combined with a body"));
+                    }
+                    let key = if is_file_target(target) {
+                        "path"
+                    } else {
+                        "target"
+                    };
+                    put(key, json!(target));
+                    put("old", json!(old));
+                    put("new", json!(new));
+                }
+                (None, None) => {
+                    if is_file_target(target) {
+                        return Err(usage(
+                            "a file takes --old/--new; use `sgp write-file` to replace it whole",
+                        ));
+                    }
+                    if parsed.value("body").is_some() && parsed.value("file").is_some() {
+                        return Err(usage("choose one of --body and --file"));
+                    }
+                    let body = input("edit", parsed.value("body"), parsed.value("file"))?;
+                    put("target", json!(target));
+                    put("body", json!(body));
+                }
+                _ => return Err(usage("--old and --new go together")),
+            }
+        }
+        "write-file" => {
+            let content = input("write-file", None, parsed.value("file"))?;
+            put("op", json!("write_file"));
+            put("path", json!(pos(0)));
+            put("content", json!(content));
+            if parsed.flag("overwrite") {
+                put("overwrite", json!(true));
+            }
+        }
+        "move" => {
+            put("op", json!("move"));
+            put("moves", json!([{"from_path": pos(0), "to_path": pos(1)}]));
+            if parsed.flag("dry-run") {
+                put("dry_run", json!(true));
+            }
+        }
+        "diff" => {
+            put("op", json!("diff"));
+            let range = parsed.positional.first();
+            match range.map(|range| range.split_once("..")) {
+                Some(Some((from, to))) => {
+                    if !from.is_empty() {
+                        put("from", json!(from));
+                    }
+                    if !to.is_empty() {
+                        put("to", json!(to));
+                    }
+                }
+                Some(None) => put("commit_id", json!(pos(0))),
+                None => {}
+            }
+            let tx_diff = range.is_none() && has_tx;
+            if let Some(prefix) = prefix {
+                put(if tx_diff { "path" } else { "path_prefix" }, json!(prefix));
+            }
+            if parsed.flag("seam-signals") {
+                if tx_diff {
+                    return Err(usage(
+                        "--seam-signals needs a <from>..<to> range or a commit",
+                    ));
+                }
+                put("seam_signals", json!(true));
+            }
+        }
+        "preview" => {
+            return Ok(Plan::Steps(vec![
+                json!({"op": "diff"}),
+                json!({"op": "preview"}),
+            ]));
+        }
+        "test" => {
+            put("op", json!("test"));
+            match (parsed.value("suite"), &parsed.passthrough) {
+                (Some(_), Some(_)) => return Err(usage("choose one of --suite and -- <cmd>")),
+                (Some(suite), None) => put("suite", json!(suite)),
+                (None, Some(argv)) if !argv.is_empty() => put("command", json!(argv)),
+                _ => return Err(usage("`sgp test` needs --suite <s> or -- <cmd>...")),
+            }
+            if parsed.flag("impacted-only") {
+                put("impacted_only", json!(true));
+            }
+        }
+        "commit" => {
+            if !has_tx {
+                return Err("no open transaction to commit; stage an edit first".into());
+            }
+            put("op", json!("commit"));
+            if let Some(message) = parsed.value("message") {
+                put("message", json!(message));
+            }
+        }
+        "pr" => {
+            put("op", json!("pr"));
+            for (flag, key) in [
+                ("stack", "stack"),
+                ("draft", "draft"),
+                ("dry-run", "dry_run"),
+            ] {
+                if parsed.flag(flag) {
+                    put(key, json!(true));
+                }
+            }
+            if let Some(title) = parsed.value("title") {
+                put("title", json!(title));
+            }
+        }
+        "export-git" => {
+            let out = parsed
+                .value("out")
+                .ok_or_else(|| usage("`sgp export-git` needs --out <dir>"))?;
+            put("op", json!("export_git"));
+            put("out_dir", json!(absolute(out)?));
+            if parsed.flag("surgical") {
+                put("surgical", json!(true));
+            }
+        }
+        "run" => {
+            if parsed.value("file").is_some() && parsed.value("json").is_some() {
+                return Err(usage("choose one of --file, --json and stdin"));
+            }
+            let text = input("run", parsed.value("json"), parsed.value("file"))?;
+            let payload: Value = serde_json::from_str(&text)
+                .map_err(|error| format!("the pipeline is not valid JSON: {error}"))?;
+            if !payload.is_object() {
+                return Err("the pipeline must be a JSON object".into());
+            }
+            return Ok(Plan::Raw(payload));
+        }
+        "tx" => match parsed.positional.first().map_or("status", String::as_str) {
+            "status" => return Ok(Plan::TxStatus),
+            action @ ("abort" | "rebase") => {
+                if !has_tx {
+                    return Err(format!("no open transaction to {action}").into());
+                }
+                put("op", json!(action));
+            }
+            other => {
+                return Err(usage(format!(
+                    "`sgp tx` takes status, abort or rebase, not `{other}`"
+                )));
+            }
+        },
+        other => return Err(usage(format!("unknown command `{other}`"))),
+    }
+    Ok(Plan::Steps(vec![Value::Object(step)]))
+}
+
+/// What a command prints and whether it succeeded.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Rendered {
+    stdout: String,
+    stderr: String,
+    ok: bool,
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+/// Collapse runs of whitespace (multi-line contracts) onto one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `path:line  @sN  name  detail`.
+fn row(out: &mut String, item: &Value, line: Option<u64>, detail: &str) {
+    let path = item["path"].as_str().unwrap_or("?");
+    let handle = item["handle"].as_str().unwrap_or("-");
+    let name = item["name"]
+        .as_str()
+        .or_else(|| item["display_name"].as_str())
+        .unwrap_or_default();
+    let line = line
+        .or_else(|| item["source_line"].as_u64())
+        .map_or_else(String::new, |line| format!(":{line}"));
+    let _ = writeln!(out, "{path}{line}  {handle}  {name}  {}", one_line(detail));
+}
+
+fn render_grep(result: &Value, out: &mut String) {
+    for hit in result["hits"].as_array().into_iter().flatten() {
+        let lines: Vec<&Value> = hit["lines"].as_array().into_iter().flatten().collect();
+        if lines.is_empty() {
+            row(out, hit, None, "");
+        }
+        for line in lines {
+            row(out, hit, line["file_line"].as_u64(), text(line, "text"));
+        }
+    }
+}
+
+fn render_search(result: &Value, out: &mut String) {
+    for item in result["matches"].as_array().into_iter().flatten() {
+        row(out, item, None, text(item, "contract"));
+    }
+}
+
+fn render_callers(result: &Value, out: &mut String) {
+    for item in result["callers"].as_array().into_iter().flatten() {
+        let site = &item["call_site"];
+        let detail = site["text"]
+            .as_str()
+            .unwrap_or_else(|| text(item, "contract"));
+        row(out, item, site["file_line"].as_u64(), detail);
+    }
+}
+
+fn render_list(result: &Value, out: &mut String) {
+    for item in result["containers"].as_array().into_iter().flatten() {
+        if let Some(path) = item.as_str() {
+            let _ = writeln!(out, "{path}");
+        } else {
+            let members = item["member_count"].as_u64().unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{}  {}  {members} symbols",
+                text(item, "path"),
+                text(item, "language")
+            );
+        }
+    }
+}
+
+fn render_outline(container: &Value, out: &mut String) {
+    let _ = writeln!(out, "// {}", text(container, "path"));
+    for import in container["external_imports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let _ = writeln!(out, "{}", import.as_str().unwrap_or_default());
+    }
+    for item in container["outline"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "{}  {}  {}",
+            item["handle"].as_str().unwrap_or("-"),
+            text(item, "name"),
+            one_line(text(item, "contract"))
+        );
+    }
+}
+
+fn render_read(result: &Value, out: &mut String) {
+    if result.get("outline").is_some() {
+        render_outline(result, out);
+        return;
+    }
+    if let Some(containers) = result["containers"].as_array() {
+        for container in containers {
+            render_outline(container, out);
+        }
+        return;
+    }
+    for (index, entry) in result["symbols"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let symbol = &entry["symbol"];
+        if index > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(
+            out,
+            "// {}:{}  {}  {}",
+            text(entry, "path"),
+            entry["source_line"].as_u64().unwrap_or_default(),
+            symbol["handle"].as_str().unwrap_or("-"),
+            text(symbol, "display_name")
+        );
+        if let Some(body) = symbol["body"].as_str() {
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            let surface = symbol
+                .pointer("/contract/surface")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let _ = writeln!(out, "{}", one_line(surface));
+        }
+    }
+}
+
+/// The unified diff of a `diff_tx` / `diff_refs` result; `None` when nothing changed.
+fn render_diff(result: &Value, out: &mut String) -> bool {
+    let start = out.len();
+    if let Some(unified) = result["unified_diff"]
+        .as_str()
+        .filter(|diff| !diff.is_empty())
+    {
+        out.push_str(unified);
+    } else {
+        for key in ["symbols", "imports", "files"] {
+            for entry in result[key].as_array().into_iter().flatten() {
+                if let Some(diff) = entry["diff"].as_str().filter(|diff| !diff.is_empty()) {
+                    out.push_str(diff);
+                    if !diff.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    if let Some(signals) = result
+        .get("seam_signals")
+        .filter(|signals| !signals.is_null())
+    {
+        let _ = writeln!(
+            out,
+            "# seam signals\n{}",
+            serde_json::to_string_pretty(signals).unwrap_or_default()
+        );
+    }
+    out.len() > start
+}
+
+fn render_diagnostics(result: &Value, err: &mut String) {
+    for key in ["diagnostics", "head_diagnostics"] {
+        for item in result[key].as_array().into_iter().flatten() {
+            let message = item["message"]
+                .as_str()
+                .map_or_else(|| item.to_string(), str::to_string);
+            let severity = item["severity"].as_str().unwrap_or("diagnostic");
+            let place = match (item["path"].as_str(), item["line"].as_u64()) {
+                (Some(path), Some(line)) => format!("{path}:{line}: "),
+                (Some(path), None) => format!("{path}: "),
+                _ => String::new(),
+            };
+            let _ = writeln!(err, "{severity}: {place}{message}");
+        }
+    }
+}
+
+/// The last `lines` lines of `text`.
+fn tail(text: &str, lines: usize) -> &str {
+    let body = text.trim_end_matches('\n');
+    match body.rmatch_indices('\n').nth(lines.saturating_sub(1)) {
+        Some((index, _)) => &text[index + 1..],
+        None => text,
+    }
+}
+
+/// `test passed` / `test failed` and the tail of each command's output.
+fn render_test(result: &Value, out: &mut String) -> bool {
+    if matches!(result["status"].as_str(), Some("queued" | "running")) {
+        let _ = writeln!(
+            out,
+            "test {}: job {}",
+            text(result, "status"),
+            result["job_id"].as_str().unwrap_or("?")
+        );
+        return true;
+    }
+    let passed = result["passed"] == true;
+    let commands: Vec<&Value> = match result["commands"].as_array() {
+        Some(commands) => commands.iter().collect(),
+        None => vec![result],
+    };
+    for command in commands {
+        if let Some(argv) = command["argv"]
+            .as_array()
+            .or_else(|| command["command"].as_array())
+        {
+            let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+            let _ = writeln!(out, "$ {}", words.join(" "));
+        }
+        for stream in ["stdout", "stderr"] {
+            let output = text(command, stream);
+            if !output.trim().is_empty() {
+                out.push_str(tail(output, TEST_TAIL_LINES));
+                if !output.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let _ = writeln!(out, "test {}", if passed { "passed" } else { "failed" });
+    passed
+}
+
+/// The commit id a `commit` result names.
+fn commit_id(result: &Value) -> Option<&str> {
+    ["commit_id", "commit", "head", "new_head"]
+        .iter()
+        .find_map(|key| result[*key].as_str())
+}
+
+fn render_warnings(body: &Value, err: &mut String) {
+    let warnings = &body["warnings"];
+    for key in [
+        "shown",
+        "sibling_additions",
+        "branch_additions",
+        "in_flight_overlap",
+    ] {
+        for item in warnings[key].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                err,
+                "warning: {}",
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_string)
+            );
+        }
+    }
+    if let Some(more) = warnings["overflow_count"].as_u64().filter(|more| *more > 0) {
+        let _ = writeln!(err, "warning: {more} more not shown");
+    }
+}
+
+/// Render one pipeline reply for `command`.
+fn render(command: &str, body: &Value, passed: bool, json_output: bool) -> Rendered {
+    let mut rendered = Rendered {
+        ok: passed,
+        ..Rendered::default()
+    };
+    render_warnings(body, &mut rendered.stderr);
+    if json_output {
+        rendered.stdout = format!("{body}\n");
+        if !passed {
+            render_error(command, &body["result"], &mut rendered);
+        }
+        return rendered;
+    }
+    let result = &body["result"];
+    if !passed {
+        render_error(command, result, &mut rendered);
+        return rendered;
+    }
+    let steps: Vec<&Value> = result["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|step| &step["result"])
+        .collect();
+    let last = steps.last().copied().unwrap_or(&Value::Null);
+    let out = &mut rendered.stdout;
+    match command {
+        "grep" => render_grep(last, out),
+        "search" => render_search(last, out),
+        "callers" => render_callers(last, out),
+        "list" => render_list(last, out),
+        "read" => render_read(last, out),
+        "diff" => {
+            if !render_diff(last, out) {
+                rendered.stderr.push_str("no changes\n");
+            }
+        }
+        "preview" => {
+            if let Some(diff) = steps.first().filter(|_| steps.len() > 1) {
+                render_diff(diff, out);
+            }
+            render_diagnostics(last, &mut rendered.stderr);
+            let would_commit = last["would_commit"] == true;
+            let _ = writeln!(out, "would_commit: {would_commit}");
+            if last["base_stale"] == true {
+                let _ = writeln!(out, "base_stale: true (sgp tx rebase)");
+            }
+            rendered.ok = would_commit;
+        }
+        "test" => rendered.ok = render_test(last, out),
+        "commit" => {
+            let _ = writeln!(out, "{}", commit_id(last).unwrap_or("committed"));
+        }
+        "edit" | "write-file" | "move" | "tx" => {
+            if command == "move" {
+                // The move plan (new paths, rewritten callers, advisory warnings) is the review.
+                let plan = serde_json::to_string_pretty(last).unwrap_or_default();
+                let _ = writeln!(out, "{plan}");
+            }
+            render_diagnostics(last, &mut rendered.stderr);
+            if let Some(handle) = last["handle"].as_str() {
+                let _ = writeln!(out, "{handle}");
+            }
+            match result["tx_id"].as_u64() {
+                Some(id) if result["tx_alive"] == true => {
+                    let _ = writeln!(out, "tx {id} open");
+                }
+                _ => {
+                    let _ = writeln!(out, "ok");
+                }
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(last).unwrap_or_default()
+            );
+        }
+    }
+    rendered
+}
+
+/// `sgp: <op> failed (<code>): <reason>` + hint; a failed test also shows its output tail.
+fn render_error(command: &str, result: &Value, rendered: &mut Rendered) {
+    let error = &result["error"];
+    let err = &mut rendered.stderr;
+    if command == "test" && error["code"] == "test_failed" {
+        let mut out = String::new();
+        render_test(&error["detail"], &mut out);
+        err.push_str(&out);
+    }
+    let _ = writeln!(
+        err,
+        "sgp: {} failed ({}): {}",
+        error["op"].as_str().unwrap_or(command),
+        error["code"].as_str().unwrap_or("error"),
+        error["reason"].as_str().unwrap_or("the pipeline failed")
+    );
+    if let Some(hint) = error["fix_hint"].as_str() {
+        let _ = writeln!(err, "hint: {hint}");
+    }
+    if error["code"] == "conflict" {
+        let detail = error["detail"].to_string();
+        let shown: String = detail.chars().take(2000).collect();
+        let _ = writeln!(err, "detail: {shown}");
+    }
+    if let Some(id) = result["tx_id"]
+        .as_u64()
+        .filter(|_| result["tx_alive"] == true)
+    {
+        let _ = writeln!(err, "tx {id} is still open (sgp tx abort discards it)");
+    }
+}
+
+fn render_tx_status(state: Option<&SessionState>, key: &str) -> String {
+    let Some(state) = state else {
+        return format!("session {key}: not started\nno open transaction\n");
+    };
+    let mut out = format!(
+        "session {key}: {} on {} ({})\n",
+        state.session_id.as_deref().unwrap_or("-"),
+        state.repo_id,
+        state.origin
+    );
+    match state.tx_id {
+        Some(id) => {
+            let _ = writeln!(out, "tx {id} open");
+        }
+        None => out.push_str("no open transaction\n"),
+    }
+    if let Some(ref_name) = &state.ref_name {
+        let _ = writeln!(out, "ref {ref_name}");
+    }
+    out
+}
+
+async fn run(parsed: &Parsed) -> Result<bool> {
+    let global = Global::from_parsed(parsed)?;
+    let home = super::home()?;
+    let key = session_key(global.session.as_deref(), |name| std::env::var(name).ok());
+    let target = resolve_target(&home, &global).await?;
+    if parsed.command == "tx"
+        && parsed
+            .positional
+            .first()
+            .is_none_or(|action| action == "status")
+    {
+        let path = session_path(&home, &target.origin, &target.repo, &key);
+        let state = SessionState::load(&path);
+        if global.json {
+            println!("{}", serde_json::to_string(&state)?);
+        } else {
+            print!("{}", render_tx_status(state.as_ref(), &key));
+        }
+        return Ok(true);
+    }
+    let export_branch = if parsed.command == "export-git" {
+        parsed.value("branch")
+    } else {
+        None
+    };
+    if export_branch.is_some() && global.ref_name.is_some() {
+        return Err(usage(
+            "use either --branch or --ref with `sgp export-git`, not both",
+        ));
+    }
+    let mut session = McpSession::open(&home, target, &key).await?;
+    let has_tx = !global.no_tx && (global.tx.is_some() || session.state.tx_id.is_some());
+    let plan = plan(parsed, has_tx, &read_stdin_input)?;
+    let build = |state: &SessionState| -> Result<Value> {
+        let tx = tx_block(&global, state, export_branch);
+        Ok(match &plan {
+            Plan::Steps(steps) => json!({"tx": tx, "steps": steps}),
+            Plan::Raw(payload) => {
+                let mut payload = payload.clone();
+                if let Some(fields) = payload.as_object_mut() {
+                    fields.entry("tx").or_insert(tx);
+                }
+                payload
+            }
+            Plan::TxStatus => json!({"tx": tx, "steps": []}),
+        })
+    };
+    let allow_retry_without_tx = can_retry_after_tx_loss(parsed);
+    let record_ref = export_branch.is_none();
+    let (body, pipeline_ok) = session
+        .call(
+            &build,
+            !global.no_tx,
+            record_ref,
+            allow_retry_without_tx,
+            parsed.command,
+        )
+        .await?;
+    let rendered = render(parsed.command, &body, pipeline_ok, global.json);
+    print!("{}", rendered.stdout);
+    eprint!("{}", rendered.stderr);
+    Ok(rendered.ok)
+}
+
+/// `sgp [options] <command> [args]`: the native SGP terminal client.
+pub fn sgp_entry(args: &[String]) -> ExitCode {
+    if let Some(at) = command_index(args)
+        && args[at] == "hook-guard"
+    {
+        return super::hook_guard::entry(&args[at + 1..]);
+    }
+    if args.iter().any(|arg| arg == "-V" || arg == "--version") && command_index(args).is_none() {
+        println!("sgp {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match parse(args) {
+        Ok(parsed) if parsed.command == "help" || parsed.flag("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("sgp: {error}");
+            return ExitCode::from(USAGE_EXIT);
+        }
+    };
+    crate::tls::install_crypto_provider();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("sgp: cannot start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(&parsed)) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("sgp: {error}");
+            if error.is::<UsageError>() {
+                ExitCode::from(USAGE_EXIT)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Global, Parsed, Plan, SessionState, UsageError, can_retry_after_tx_loss, command_index,
+        fresh_request_id, is_file_target, parse, plan, read_input, render, render_tx_status,
+        session_digest, session_key, session_path, split_server, tail, tx_block,
+    };
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    fn parsed(args: &[&str]) -> Result<Parsed, Box<dyn std::error::Error + Send + Sync>> {
+        parse(&argv(args))
+    }
+
+    /// Inline content, else `piped body`; a `--file missing` fails like an unreadable file.
+    fn no_input(
+        _: &str,
+        inline: Option<&str>,
+        file: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        if file == Some("missing") {
+            return Err("cannot read missing".into());
+        }
+        Ok(inline.unwrap_or("piped body\n").to_string())
+    }
+
+    fn steps(plan: Plan) -> Result<Vec<Value>, Box<dyn std::error::Error + Send + Sync>> {
+        match plan {
+            Plan::Steps(steps) => Ok(steps),
+            other => Err(format!("expected steps, got {other:?}").into()),
+        }
+    }
+
+    fn plan_of(
+        args: &[&str],
+        has_tx: bool,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let steps = steps(plan(&parsed(args)?, has_tx, &no_input)?)?;
+        Ok(json!(steps))
+    }
+
+    #[test]
+    fn sgp_parser_splits_passthrough_after_double_dash() -> TestResult {
+        let args = parsed(&[
+            "test",
+            "--impacted-only",
+            "--",
+            "cargo",
+            "test",
+            "-p",
+            "foo",
+            "--",
+            "x",
+        ])?;
+        assert_eq!(args.command, "test");
+        assert!(args.flag("impacted-only"));
+        assert_eq!(
+            args.passthrough,
+            Some(argv(&["cargo", "test", "-p", "foo", "--", "x"]))
+        );
+        // Commands without a passthrough argv take `--` as "the rest is positional".
+        let args = parsed(&["grep", "--", "--not-a-flag"])?;
+        assert_eq!(args.positional, argv(&["--not-a-flag"]));
+        assert_eq!(args.passthrough, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_parser_reads_short_and_inline_values() -> TestResult {
+        let args = parsed(&["commit", "-m", "land the slice"])?;
+        assert_eq!(args.value("message"), Some("land the slice"));
+        assert_eq!(parsed(&["commit", "-mfix"])?.value("message"), Some("fix"));
+        assert_eq!(parsed(&["commit", "-m=fix"])?.value("message"), Some("fix"));
+        assert_eq!(
+            parsed(&["commit", "--message=a=b"])?.value("message"),
+            Some("a=b")
+        );
+        let args = parsed(&["list", "--prefix=crates/", "-n", "5", "--paths-only"])?;
+        assert_eq!(args.value("prefix"), Some("crates/"));
+        assert_eq!(args.value("limit"), Some("5"));
+        assert!(args.flag("paths-only"));
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_parser_takes_dash_leading_values_verbatim() -> TestResult {
+        let args = parsed(&["edit", "@s1", "--old", "--flag", "--new", "--other"])?;
+        assert_eq!(args.positional, argv(&["@s1"]));
+        assert_eq!(args.value("old"), Some("--flag"));
+        assert_eq!(args.value("new"), Some("--other"));
+        let args = parsed(&["edit", "@s1", "--old", "-x", "--new", "-"])?;
+        assert_eq!(args.value("old"), Some("-x"));
+        assert_eq!(args.value("new"), Some("-"));
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_parser_accepts_globals_anywhere_and_repeatable_options() -> TestResult {
+        let args = parsed(&[
+            "--repo",
+            "demo",
+            "--json",
+            "read",
+            "a.rs",
+            "--target",
+            "b.rs",
+            "--target=c.rs",
+            "--tx",
+            "7",
+        ])?;
+        assert_eq!(args.command, "read");
+        assert!(args.flag("json"));
+        assert_eq!(args.value("repo"), Some("demo"));
+        assert_eq!(args.value("tx"), Some("7"));
+        assert_eq!(args.positional, argv(&["a.rs"]));
+        assert_eq!(args.values("target"), argv(&["b.rs", "c.rs"]).as_slice());
+        assert_eq!(command_index(&argv(&["-r", "feature", "diff"])), Some(2));
+        assert_eq!(command_index(&argv(&["--ref=feature", "diff"])), Some(1));
+        assert_eq!(command_index(&argv(&["--json"])), None);
+        // `run --json` is the inline pipeline, not the raw-output flag.
+        let args = parsed(&["run", "--json", "{\"steps\":[]}"])?;
+        assert_eq!(args.value("json"), Some("{\"steps\":[]}"));
+        assert!(Global::from_parsed(&args)?.json);
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_parser_rejects_unknown_and_malformed_options() {
+        for args in [
+            &["grep"][..],
+            &["grep", "a", "b"],
+            &["grep", "x", "--bogus"],
+            &["grep", "x", "-z"],
+            &["list", "--paths-only=yes"],
+            &["edit", "@s1", "--old"],
+            &["commit", "-m", "a", "-m", "b"],
+            &["frobnicate"],
+            &["read", "a", "--repo", "x", "--repo", "y"],
+            &["move", "a"],
+        ] {
+            let error = parse(&argv(args)).err();
+            assert!(
+                error.as_ref().is_some_and(|error| error.is::<UsageError>()),
+                "{args:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sgp_global_options_validate_tx_and_tokens() -> TestResult {
+        let global = Global::from_parsed(&parsed(&[
+            "diff",
+            "--tx",
+            "12",
+            "--ref",
+            "feat",
+            "--session",
+            "s",
+        ])?)?;
+        assert_eq!(global.tx, Some(12));
+        assert_eq!(global.ref_name.as_deref(), Some("feat"));
+        assert_eq!(global.session.as_deref(), Some("s"));
+        for args in [
+            &["diff", "--tx", "twelve"][..],
+            &["diff", "--tx", "1", "--no-tx"],
+            &["diff", "--token", "a", "--token-file", "b"],
+        ] {
+            assert!(Global::from_parsed(&parsed(args)?).is_err(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_session_key_precedence() {
+        let env: BTreeMap<&str, &str> = [
+            ("SACE_SGP_SESSION", "shell"),
+            ("CLAUDE_SESSION_ID", "claude"),
+        ]
+        .into();
+        let lookup = |name: &str| env.get(name).map(|value| (*value).to_string());
+        assert_eq!(session_key(Some("flag"), lookup), "flag");
+        assert_eq!(session_key(None, lookup), "shell");
+        assert_eq!(session_key(Some("  "), lookup), "shell");
+        let claude_only = |name: &str| (name == "CLAUDE_SESSION_ID").then(|| "claude".to_string());
+        assert_eq!(session_key(None, claude_only), "claude");
+        assert_eq!(session_key(None, |_| None), "default");
+    }
+
+    #[test]
+    fn sgp_session_files_are_keyed_by_hashed_origin_repo_and_key() {
+        let digest = session_digest("http://127.0.0.1:8442", "demo", "default");
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+        // The NUL separators keep ("ab", "c") and ("a", "bc") apart.
+        assert_ne!(
+            session_digest("o", "ab", "c"),
+            session_digest("o", "a", "bc")
+        );
+        assert_ne!(
+            digest,
+            session_digest("http://127.0.0.1:8442", "demo", "other")
+        );
+        let path = session_path(std::path::Path::new("/h"), "o", "r", "k");
+        assert_eq!(
+            path,
+            std::path::Path::new("/h/sgp-sessions")
+                .join(format!("{}.json", session_digest("o", "r", "k")))
+        );
+    }
+
+    #[test]
+    fn sgp_session_state_persists_atomically_and_privately() -> TestResult {
+        let dir = std::env::temp_dir().join(format!("sgp-cli-state-{}", std::process::id()));
+        let path = session_path(&dir, "http://h", "demo", "default");
+        assert_eq!(SessionState::load(&path), None);
+        let mut state = SessionState {
+            session_id: Some("sid".into()),
+            protocol_version: Some("2025-03-26".into()),
+            tx_id: Some(4),
+            ref_name: Some("feat".into()),
+            repo_id: "demo".into(),
+            origin: "http://h".into(),
+            session_key: "default".into(),
+            updated_at_ms: 0,
+        };
+        state.save(&path)?;
+        assert!(state.updated_at_ms > 0);
+        assert_eq!(SessionState::load(&path), Some(state.clone()));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(saved["tx_id"], 4);
+        assert_eq!(saved["repo_id"], "demo");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftovers = std::fs::read_dir(path.parent().ok_or("no parent")?)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        std::fs::write(&path, b"{not json")?;
+        assert_eq!(SessionState::load(&path), None);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_session_state_tracks_tx_alive() {
+        let mut state = SessionState::default();
+        let sticky = json!({"tx": {"tx_id": 9, "ref": "feat"}, "steps": []});
+        state.absorb(
+            &json!({"tx": {}}),
+            &json!({"result": {"tx_alive": true, "tx_id": 9}}),
+            true,
+        );
+        assert_eq!(state.tx_id, Some(9));
+        // A read with --no-tx says nothing about the sticky transaction.
+        state.absorb(
+            &json!({"tx": {}}),
+            &json!({"result": {"tx_alive": false}}),
+            true,
+        );
+        assert_eq!(state.tx_id, Some(9));
+        state.absorb(&sticky, &json!({"result": {"tx_alive": false}}), true);
+        assert_eq!(state.tx_id, None);
+        assert_eq!(state.ref_name.as_deref(), Some("feat"));
+    }
+
+    #[test]
+    fn sgp_tx_block_uses_the_sticky_tx_unless_overridden() {
+        let state = SessionState {
+            tx_id: Some(3),
+            ref_name: Some("feat".into()),
+            ..SessionState::default()
+        };
+        let global = Global::default();
+        let tx = tx_block(&global, &state, None);
+        assert_eq!(tx["tx_id"], 3);
+        assert_eq!(tx["ref"], "feat");
+        assert_eq!(tx["auto_rebase"], true);
+        assert_eq!(tx["auto_abort_on_error"], false);
+        let tx = tx_block(
+            &Global {
+                tx: Some(8),
+                ref_name: Some("main".into()),
+                ..Global::default()
+            },
+            &state,
+            None,
+        );
+        assert_eq!(
+            (tx["tx_id"].clone(), tx["ref"].clone()),
+            (json!(8), json!("main"))
+        );
+        let tx = tx_block(
+            &Global {
+                no_tx: true,
+                ..Global::default()
+            },
+            &state,
+            None,
+        );
+        assert!(tx.get("tx_id").is_none());
+    }
+
+    #[test]
+    fn sgp_input_refuses_an_interactive_terminal() -> TestResult {
+        let mut empty: &[u8] = b"";
+        let error = read_input("edit", None, None, true, &mut empty)
+            .err()
+            .ok_or("a terminal must not block")?;
+        assert!(error.is::<UsageError>());
+        assert!(error.to_string().contains("--file"), "{error}");
+        let mut piped: &[u8] = b"fn body() {}\n";
+        assert_eq!(
+            read_input("edit", None, None, false, &mut piped)?,
+            "fn body() {}\n"
+        );
+        // Inline content wins without touching stdin, even on a terminal.
+        assert_eq!(read_input("edit", Some("x"), None, true, &mut empty)?, "x");
+        assert!(
+            read_input(
+                "edit",
+                None,
+                Some("/nonexistent/sgp-body"),
+                true,
+                &mut empty
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_verbs_build_canonical_steps() -> TestResult {
+        assert_eq!(
+            plan_of(&["grep", "fn main", "--prefix", "src/"], false)?,
+            json!([{"op": "grep", "pattern": "fn main", "prefix": "src/"}])
+        );
+        assert_eq!(
+            plan_of(&["search", "Options", "--kind", "struct"], false)?,
+            json!([{"op": "search", "query": "Options", "kind": "struct"}])
+        );
+        assert_eq!(
+            plan_of(&["list", "--paths-only", "--limit", "3"], false)?,
+            json!([{"op": "list", "paths_only": true, "limit": 3}])
+        );
+        assert_eq!(
+            plan_of(&["read", "src/lib.rs"], false)?,
+            json!([{"op": "read", "scope": "file", "target": "src/lib.rs"}])
+        );
+        assert_eq!(
+            plan_of(&["read", "@s1", "src/a.rs::f", "--no-bodies"], false)?,
+            json!([{"op": "read", "scope": "symbol", "targets": ["@s1", "src/a.rs::f"], "bodies": false}])
+        );
+        assert_eq!(
+            plan_of(&["edit", "@s2", "--old", "--a", "--new", "--b"], true)?,
+            json!([{"op": "edit", "target": "@s2", "old": "--a", "new": "--b"}])
+        );
+        assert_eq!(
+            plan_of(&["edit", "src/a.rs", "--old", "x", "--new", "y"], true)?,
+            json!([{"op": "edit", "path": "src/a.rs", "old": "x", "new": "y"}])
+        );
+        assert_eq!(
+            plan_of(&["edit", "@s2"], true)?,
+            json!([{"op": "edit", "target": "@s2", "body": "piped body\n"}])
+        );
+        assert_eq!(
+            plan_of(&["write-file", "notes/a.txt", "--overwrite"], true)?,
+            json!([{"op": "write_file", "path": "notes/a.txt", "content": "piped body\n", "overwrite": true}])
+        );
+        assert_eq!(
+            plan_of(&["move", "a.rs", "b.rs", "--dry-run"], false)?,
+            json!([{"op": "move", "moves": [{"from_path": "a.rs", "to_path": "b.rs"}], "dry_run": true}])
+        );
+        assert_eq!(
+            plan_of(&["diff", "--prefix", "src/"], true)?,
+            json!([{"op": "diff", "path": "src/"}])
+        );
+        assert_eq!(
+            plan_of(
+                &[
+                    "diff",
+                    "origin-main..feat",
+                    "--seam-signals",
+                    "--prefix",
+                    "src/"
+                ],
+                true
+            )?,
+            json!([{"op": "diff", "from": "origin-main", "to": "feat", "path_prefix": "src/", "seam_signals": true}])
+        );
+        assert_eq!(
+            plan_of(&["diff", "abc123"], false)?,
+            json!([{"op": "diff", "commit_id": "abc123"}])
+        );
+        assert_eq!(
+            plan_of(&["preview"], true)?,
+            json!([{"op": "diff"}, {"op": "preview"}])
+        );
+        assert_eq!(
+            plan_of(
+                &[
+                    "test",
+                    "--impacted-only",
+                    "--",
+                    "cargo",
+                    "test",
+                    "-p",
+                    "foo"
+                ],
+                true
+            )?,
+            json!([{"op": "test", "command": ["cargo", "test", "-p", "foo"], "impacted_only": true}])
+        );
+        assert_eq!(
+            plan_of(&["test", "--suite", "rust"], false)?,
+            json!([{"op": "test", "suite": "rust"}])
+        );
+        assert_eq!(
+            plan_of(&["commit", "-m", "msg"], true)?,
+            json!([{"op": "commit", "message": "msg"}])
+        );
+        assert_eq!(
+            plan_of(&["pr", "--stack", "--dry-run", "--title", "T"], false)?,
+            json!([{"op": "pr", "stack": true, "dry_run": true, "title": "T"}])
+        );
+        assert_eq!(plan_of(&["tx", "abort"], true)?, json!([{"op": "abort"}]));
+        assert_eq!(plan_of(&["tx", "rebase"], true)?, json!([{"op": "rebase"}]));
+        assert_eq!(plan(&parsed(&["tx"])?, false, &no_input)?, Plan::TxStatus);
+        assert_eq!(
+            plan(
+                &parsed(&["run", "--json", "{\"steps\":[{\"op\":\"head\"}]}"])?,
+                false,
+                &no_input
+            )?,
+            Plan::Raw(json!({"steps": [{"op": "head"}]}))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_verbs_reject_incomplete_requests() -> TestResult {
+        for (args, has_tx) in [
+            (&["commit"][..], false),
+            (&["tx", "abort"], false),
+            (&["tx", "explode"], true),
+            (&["test"], true),
+            (&["test", "--suite", "a", "--", "cargo"], true),
+            (&["edit", "@s1", "--old", "x"], true),
+            (&["edit", "src/a.rs"], true),
+            (&["edit", "@s1", "--body", "a", "--file", "b"], true),
+            (&["read", "x", "--scope", "galaxy"], false),
+            (&["diff", "--seam-signals"], true),
+            (&["export-git"], false),
+            (&["edit", "@s1", "--file", "missing"], true),
+            (&["run", "--json", "[1]"], false),
+            (&["run", "--json", "{", "--file", "x"], false),
+        ] {
+            assert!(plan(&parsed(args)?, has_tx, &no_input).is_err(), "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sgp_targets_and_servers_are_classified() -> TestResult {
+        assert!(is_file_target("crates/a/src/lib.rs"));
+        assert!(is_file_target("ctr_crates_a"));
+        assert!(!is_file_target("@s12"));
+        assert!(!is_file_target("src/lib.rs::main"));
+        assert!(!is_file_target("sym_x"));
+        assert_eq!(
+            split_server("http://127.0.0.1:9/")?,
+            ("http://127.0.0.1:9".into(), None)
+        );
+        assert_eq!(
+            split_server("https://sace.example:8443/v1/repos/demo/mcp")?,
+            ("https://sace.example:8443".into(), Some("demo".into()))
+        );
+        for bad in ["ftp://x", "http://x/other", "not a url", "http://x/?q=1"] {
+            assert!(split_server(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    fn reply(steps: &[Value], tx_alive: bool) -> Value {
+        let steps: Vec<Value> = steps
+            .iter()
+            .map(|result| json!({"result": result}))
+            .collect();
+        let mut result = json!({"steps": steps, "tx_alive": tx_alive});
+        if tx_alive {
+            result["tx_id"] = json!(5);
+        }
+        json!({"ok": true, "result": result})
+    }
+
+    #[test]
+    fn sgp_plain_text_formatters() {
+        let grep = reply(
+            &[
+                json!({"hits": [{"path": "src/a.rs", "handle": "@s1", "name": "parse",
+            "lines": [{"file_line": 12, "text": "pub fn parse("}]}]}),
+            ],
+            false,
+        );
+        assert_eq!(
+            render("grep", &grep, true, false).stdout,
+            "src/a.rs:12  @s1  parse  pub fn parse(\n"
+        );
+        let search = reply(
+            &[
+                json!({"matches": [{"path": "src/a.rs", "source_line": 4, "handle": "@s2",
+            "name": "Options", "contract": "pub struct Options {\n  a: u8,\n}"}]}),
+            ],
+            false,
+        );
+        assert_eq!(
+            render("search", &search, true, false).stdout,
+            "src/a.rs:4  @s2  Options  pub struct Options { a: u8, }\n"
+        );
+        let callers = reply(
+            &[
+                json!({"callers": [{"path": "src/b.rs", "source_line": 40, "handle": "@s3",
+            "name": "run", "call_site": {"file_line": 42, "text": "Options::parse(args)"}}]}),
+            ],
+            false,
+        );
+        assert_eq!(
+            render("callers", &callers, true, false).stdout,
+            "src/b.rs:42  @s3  run  Options::parse(args)\n"
+        );
+        let list = reply(
+            &[
+                json!({"containers": ["a.rs", {"path": "b.rs", "language": "rust", "member_count": 2}]}),
+            ],
+            false,
+        );
+        assert_eq!(
+            render("list", &list, true, false).stdout,
+            "a.rs\nb.rs  rust  2 symbols\n"
+        );
+        let read = reply(
+            &[json!({"symbols": [{"path": "src/a.rs", "source_line": 3,
+            "symbol": {"handle": "@s1", "display_name": "f", "body": "fn f() {}"}}]})],
+            false,
+        );
+        assert_eq!(
+            render("read", &read, true, false).stdout,
+            "// src/a.rs:3  @s1  f\nfn f() {}\n"
+        );
+        let outline = reply(
+            &[
+                json!({"path": "src/a.rs", "external_imports": ["use std::fmt;"],
+            "outline": [{"handle": "@s1", "name": "f", "contract": "fn f();"}]}),
+            ],
+            false,
+        );
+        assert_eq!(
+            render("read", &outline, true, false).stdout,
+            "// src/a.rs\nuse std::fmt;\n@s1  f  fn f();\n"
+        );
+        let diff = reply(&[json!({"unified_diff": "--- a\n+++ b\n"})], true);
+        assert_eq!(render("diff", &diff, true, false).stdout, "--- a\n+++ b\n");
+        let empty = render("diff", &reply(&[json!({})], false), true, false);
+        assert_eq!(
+            (empty.stdout.as_str(), empty.stderr.as_str()),
+            ("", "no changes\n")
+        );
+        let edit = reply(&[json!({"handle": "@s1"})], true);
+        assert_eq!(
+            render("edit", &edit, true, false).stdout,
+            "@s1\ntx 5 open\n"
+        );
+        let commit = reply(&[json!({"commit_id": "abc123"})], false);
+        assert_eq!(render("commit", &commit, true, false).stdout, "abc123\n");
+        let preview = render(
+            "preview",
+            &reply(
+                &[
+                    json!({"unified_diff": "+x\n"}),
+                    json!({"would_commit": false,
+            "diagnostics": [{"severity": "error", "path": "a.rs", "line": 2, "message": "E0425"}]}),
+                ],
+                true,
+            ),
+            true,
+            false,
+        );
+        assert_eq!(preview.stdout, "+x\nwould_commit: false\n");
+        assert_eq!(preview.stderr, "error: a.rs:2: E0425\n");
+        assert!(!preview.ok);
+    }
+
+    #[test]
+    fn sgp_test_output_shows_verdict_and_tail() {
+        let mut long = String::new();
+        for line in 1..=100 {
+            let _ = writeln!(long, "line {line}");
+        }
+        assert_eq!(tail(&long, 2), "line 99\nline 100\n");
+        assert_eq!(tail("a\nb", 5), "a\nb");
+        let passed = reply(
+            &[json!({"passed": true, "commands": [{"argv": ["cargo", "test"], "stdout": long}]})],
+            true,
+        );
+        let rendered = render("test", &passed, true, false);
+        assert!(rendered.ok);
+        assert!(
+            rendered.stdout.starts_with("$ cargo test\nline 61\n"),
+            "{}",
+            rendered.stdout
+        );
+        assert!(rendered.stdout.ends_with("line 100\ntest passed\n"));
+        let failed = json!({"ok": false, "result": {"tx_alive": true, "tx_id": 5, "error": {
+            "code": "test_failed", "op": "test", "reason": "tests failed", "fix_hint": "fix it",
+            "detail": {"passed": false, "stderr": "boom\n"}}}});
+        let rendered = render("test", &failed, false, false);
+        assert!(!rendered.ok);
+        assert_eq!(rendered.stdout, "");
+        assert_eq!(
+            rendered.stderr,
+            "boom\ntest failed\nsgp: test failed (test_failed): tests failed\nhint: fix it\n\
+             tx 5 is still open (sgp tx abort discards it)\n"
+        );
+    }
+
+    #[test]
+    fn sgp_json_mode_prints_the_raw_reply_and_warnings_go_to_stderr() {
+        let body = json!({"ok": true, "result": {"steps": [], "tx_alive": false},
+            "warnings": {"shown": ["stale contract a::b"], "overflow_count": 2}});
+        let rendered = render("list", &body, true, true);
+        assert_eq!(rendered.stdout, format!("{body}\n"));
+        assert_eq!(
+            rendered.stderr,
+            "warning: stale contract a::b\nwarning: 2 more not shown\n"
+        );
+    }
+
+    #[test]
+    fn sgp_tx_status_renders_saved_state() {
+        assert_eq!(
+            render_tx_status(None, "k"),
+            "session k: not started\nno open transaction\n"
+        );
+        let state = SessionState {
+            session_id: Some("sid".into()),
+            tx_id: Some(7),
+            ref_name: Some("feat".into()),
+            repo_id: "demo".into(),
+            origin: "http://h".into(),
+            ..SessionState::default()
+        };
+        assert_eq!(
+            render_tx_status(Some(&state), "k"),
+            "session k: sid on demo (http://h)\ntx 7 open\nref feat\n"
+        );
+    }
+    #[test]
+    fn fresh_request_ids_are_distinct_and_safe_integers() {
+        let a = fresh_request_id();
+        let b = fresh_request_id();
+        let c = fresh_request_id();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        let max_safe = (1u64 << 53) - 1;
+        assert!((1..=max_safe).contains(&a));
+        assert!((1..=max_safe).contains(&b));
+        assert!((1..=max_safe).contains(&c));
+    }
+
+    #[test]
+    fn export_git_branch_overrides_ref_without_mutating_sticky_ref() {
+        let global = Global::default();
+        let mut state = SessionState {
+            ref_name: Some("main".into()),
+            ..SessionState::default()
+        };
+        let tx = tx_block(&global, &state, Some("release-1.0"));
+        assert_eq!(tx["ref"], "release-1.0");
+        let payload = json!({"tx": tx, "steps": []});
+        let body = json!({"ok": true, "result": {"tx_alive": false}});
+        state.absorb(&payload, &body, false);
+        assert_eq!(state.ref_name.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn stale_session_retry_policy_blocks_tx_dependent_commands() -> TestResult {
+        let parse_one = |argv: &[&str]| -> super::Result<Parsed> {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            parse(&owned)
+        };
+        assert!(can_retry_after_tx_loss(&parse_one(&["list"])?));
+        assert!(can_retry_after_tx_loss(&parse_one(&[
+            "read",
+            "src/lib.rs"
+        ])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&["read", "@s1"])?));
+        assert!(can_retry_after_tx_loss(&parse_one(&[
+            "diff",
+            "main..feat"
+        ])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&["diff"])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&[
+            "diff", "--prefix", "src/"
+        ])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&[
+            "commit", "-m", "msg"
+        ])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&[
+            "test", "--", "true"
+        ])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&["tx", "rebase"])?));
+        assert!(!can_retry_after_tx_loss(&parse_one(&["preview"])?));
+        Ok(())
+    }
+}

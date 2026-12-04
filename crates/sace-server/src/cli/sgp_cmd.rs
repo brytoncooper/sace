@@ -86,7 +86,9 @@ async fn rpc(client: &mut LocalDaemonClient, id: u64, request: &Value) -> Result
     Ok(reply["result"].take())
 }
 
-fn decode_reply(response: &Value) -> Result<(Value, bool)> {
+/// The `{ok, result, warnings}` body of an `sgp` `tools/call` result, and whether both the tool
+/// call and its pipeline passed.
+pub(super) fn decode_reply(response: &Value) -> Result<(Value, bool)> {
     let text = response["content"]
         .as_array()
         .and_then(|items| items.iter().find(|item| item["type"] == "text"))
@@ -99,6 +101,18 @@ fn decode_reply(response: &Value) -> Result<(Value, bool)> {
         && body["result"]["ok"] != false
         && response["isError"] != true;
     Ok((body, passed))
+}
+
+/// The MCP `initialize` request (JSON-RPC `id`) of a client named `client`.
+pub(super) fn initialize_request(id: u64, client: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id, "method": "initialize",
+        "params": {
+            "protocolVersion": crate::mcp_http::PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": client, "version": env!("CARGO_PKG_VERSION")},
+        },
+    })
 }
 
 pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
@@ -117,19 +131,7 @@ pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
         return Err("SGP input must be a JSON object".into());
     }
     let mut client = connect(home, &options).await?;
-    rpc(
-        &mut client,
-        1,
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": crate::mcp_http::PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "sace sgp", "version": env!("CARGO_PKG_VERSION")},
-            },
-        }),
-    )
-    .await?;
+    rpc(&mut client, 1, &initialize_request(1, "sace sgp")).await?;
     client
         .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .await?;
