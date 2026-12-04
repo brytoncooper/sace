@@ -488,6 +488,11 @@ Mirrors `crates/sace-engine/src/dag.rs` / `merge.rs` and `models/merge.qnt` (`se
  10. `own_revert_not_undone_merge`: `PreviouslyUndoneMerge` never fires for the target's own
      (first-parent) change, and `undone_merge_is_dominated` shows why the check is needed: the
      undoing commit causally dominates the branch change, so plain causal merge keeps the undo.
+ 11. `mergePointWalk_sound` (issue #257): the walk `CommitGraph::first_parent_merge_point`
+     returns the first-parent-chain commit `m` that brought `lb` into the target (`lb` reaches
+     `m` but not `m`'s first parent), so `undone_merges` compares the target against the
+     PRE-MERGE target version (`m`'s first parent), which also detects the revert of a
+     multi-commit branch.
 -/
 
 /-- Reflexive-transitive closure of the parent relation: `Reach parent b a` iff `a ∈ ancestors(b)`. -/
@@ -693,6 +698,65 @@ theorem undone_merge_is_dominated {parent : CommitId → CommitId → Prop}
     {fp : CommitId → Option CommitId} {t b lb u : CommitId}
     (h : UndoneMerge parent fp t b lb u) : lb ≠ u ∧ Reach parent u lb :=
   ⟨h.1, h.2.1⟩
+
+/-- `MergePoint parent fp t lb m`: `m` is on `t`'s first-parent chain, `lb` reaches `m`, and
+    `lb` does not reach `m`'s first parent (the target's pre-merge HEAD, if any). -/
+def MergePoint (parent : CommitId → CommitId → Prop) (fp : CommitId → Option CommitId)
+    (t lb m : CommitId) : Prop :=
+  FirstParentChain fp t m ∧ Reach parent m lb ∧ ∀ p, fp m = some p → ¬ Reach parent p lb
+
+/-- The production walk (`CommitGraph::first_parent_merge_point`): from `c`, follow `parents[0]`
+    while it still reaches `lb` (`reaches`), with `fuel` bounding the chain length. -/
+def mergePointWalk (fp : CommitId → Option CommitId) (reaches : CommitId → Bool) :
+    Nat → CommitId → Option CommitId
+  | 0, _ => none
+  | n + 1, c =>
+    match fp c with
+    | none => some c
+    | some p => if reaches p then mergePointWalk fp reaches n p else some c
+
+/-- **Theorem 11 (`mergePointWalk_sound`)**: started at a target HEAD `t` that `lb` reaches,
+    any result of the walk is the merge point of `lb` on `t`'s first-parent chain. -/
+theorem mergePointWalk_sound {parent : CommitId → CommitId → Prop}
+    {fp : CommitId → Option CommitId} {reaches : CommitId → Bool} {lb : CommitId}
+    (hReaches : ∀ c, reaches c = true ↔ Reach parent c lb) :
+    ∀ (fuel : Nat) (t m : CommitId), Reach parent t lb →
+      mergePointWalk fp reaches fuel t = some m → MergePoint parent fp t lb m := by
+  intro fuel
+  induction fuel with
+  | zero => intro t m _ h; simp [mergePointWalk] at h
+  | succ n ih =>
+    intro t m hStart h
+    cases hfp : fp t with
+    | none =>
+      simp only [mergePointWalk, hfp, Option.some.injEq] at h
+      subst h
+      refine ⟨FirstParentChain.refl _, hStart, ?_⟩
+      intro p hp
+      rw [hfp] at hp
+      exact absurd hp (by simp)
+    | some p =>
+      by_cases hp : reaches p = true
+      · simp only [mergePointWalk, hfp, hp, ite_true] at h
+        obtain ⟨hChain, hReach, hFirst⟩ := ih p m ((hReaches p).mp hp) h
+        exact ⟨FirstParentChain.step hfp hChain, hReach, hFirst⟩
+      · simp only [mergePointWalk, hfp, hp] at h
+        simp only [Bool.false_eq_true, ite_false, Option.some.injEq] at h
+        subst h
+        refine ⟨FirstParentChain.refl _, hStart, ?_⟩
+        intro p' hp'
+        rw [hfp] at hp'
+        cases hp'
+        intro hR
+        exact hp ((hReaches p).mpr hR)
+
+/-- The merge point lies on the target's own (first-parent) history and is a descendant of the
+    branch change: the version it replaced (its first parent) predates that change. -/
+theorem mergePoint_on_history {parent : CommitId → CommitId → Prop}
+    {fp : CommitId → Option CommitId} (hFp : ∀ c p, fp c = some p → parent c p)
+    {t lb m : CommitId} (h : MergePoint parent fp t lb m) :
+    Reach parent t m ∧ Reach parent m lb :=
+  ⟨fp_chain_ancestor hFp h.1, h.2.1⟩
 
 end DagHardening
 

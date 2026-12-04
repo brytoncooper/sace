@@ -48,6 +48,13 @@ fn commit_error(error: &CommitError) -> &'static str {
         CommitError::EmptyTransaction(_) => "EmptyTransaction",
         CommitError::PolicyDenied(_) => "PolicyDenied",
         CommitError::PolicyUnavailable(_) => "PolicyUnavailable",
+        // Guarded `delete_ref` (issue #256): `models/gc.qnt` `bugDeleteMain` /
+        // `bugDeleteRefWithOpenTx` are exactly what these refusals prevent.
+        CommitError::ProtectedRef(_) => "ProtectedRef",
+        CommitError::RefInUse {
+            ref_name: _,
+            tx_ids: _,
+        } => "RefInUse",
     }
 }
 
@@ -59,6 +66,9 @@ fn merge_conflict(conflict: &MergeConflict) -> &'static str {
         } => "SymbolConflict",
         MergeConflict::SemanticConflict(_) => "SemanticConflict",
         MergeConflict::PreviouslyUndoneMerge { .. } => "PreviouslyUndoneMerge",
+        // Issue #212 (`models/policy_gate.qnt` `merge`): never produced by the policy-free
+        // conformance schedules, which merge under `PolicyContext::TrustedImport`.
+        MergeConflict::PolicyDenied(_) => "PolicyDenied",
     }
 }
 
@@ -665,6 +675,7 @@ impl MergeReplay {
                     &[source],
                     branch,
                     "merge",
+                    &sace_engine::PolicyContext::TrustedImport,
                 )
                 .map_err(|error| format!("{context}: merge store error: {error}"))?
                 {

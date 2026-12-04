@@ -79,7 +79,22 @@ pub enum CommitError {
         "transaction {0} has no staged changes: nothing to commit (stage a write or abort the transaction)"
     )]
     EmptyTransaction(TxId),
+    /// [`CommitEngine::delete_ref`] of the protected default ref ([`PROTECTED_REF`]).
+    #[error("refusing to delete protected ref `{0}`")]
+    ProtectedRef(RefName),
+    /// [`CommitEngine::delete_ref`] of a ref that open transactions still target.
+    #[error(
+        "ref `{ref_name}` has open transaction(s) {tx_ids:?} (conflict): commit or abort them before deleting it"
+    )]
+    RefInUse {
+        ref_name: RefName,
+        tx_ids: Vec<TxId>,
+    },
 }
+
+/// The protected default ref: [`CommitEngine::delete_ref`] never removes it (`mainExists`,
+/// `models/gc.qnt` / `proofs/SACE/GC.lean`).
+pub const PROTECTED_REF: &str = "main";
 
 /// Report returned by interactive `rebase_tx` (§4.2, §5.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -899,6 +914,12 @@ impl CommitEngine {
             caller_policy_scope: sace_model::CallerPolicyScope::unrestricted_admin(),
             unresolved_ratchet: UnresolvedRatchet::Off,
         }
+    }
+
+    /// The application-owned test recognition of the edit policy.
+    #[must_use]
+    pub fn test_classifier(&self) -> crate::policy::TestClassifier {
+        self.test_classifier
     }
 
     /// Supply application-owned test recognition for the edit policy.
@@ -3461,6 +3482,32 @@ impl CommitEngine {
             .filter(|tx| tx.target_ref == ref_name)
             .map(|tx| tx.tx_id)
             .collect()
+    }
+
+    /// Guarded ref deletion (issue #256), the ONLY way a host deletes a branch: refuses
+    /// [`PROTECTED_REF`] (`mainExists`) and any ref an open transaction of this engine targets
+    /// (`openTxTargetRefExists`), then drops the ref so `gc_sweep` may reclaim snapshots only it
+    /// reached (`proofs/SACE/GC.lean`). Returns the deleted ref's head commit.
+    ///
+    /// # Errors
+    /// [`CommitError::ProtectedRef`], [`CommitError::RefInUse`], or the store's error
+    /// (`RefNotFound` for a missing ref).
+    pub fn delete_ref(
+        &self,
+        store: &mut dyn ObjectStore,
+        ref_name: &str,
+    ) -> Result<CommitId, CommitError> {
+        if ref_name == PROTECTED_REF {
+            return Err(CommitError::ProtectedRef(ref_name.to_string()));
+        }
+        let tx_ids = self.open_txs_on_ref(ref_name);
+        if !tx_ids.is_empty() {
+            return Err(CommitError::RefInUse {
+                ref_name: ref_name.to_string(),
+                tx_ids,
+            });
+        }
+        Ok(store.delete_ref(ref_name)?)
     }
 }
 

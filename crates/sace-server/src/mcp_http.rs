@@ -39,6 +39,7 @@ use axum::{Extension, Json, Router, routing::post};
 use futures_util::stream::BoxStream;
 use sace_mcp::ToolProfile;
 use sace_mcp::tool_profiles::ParseToolProfileError;
+use sace_mcp::tool_registry::{ToolDescriptor, ToolRole};
 use sace_model::sha256_hex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -308,55 +309,14 @@ pub trait McpEnv: Clone + Send + Sync + 'static {
 /// caller-chosen host paths), so it stays `Admin`. The REST pull only ever fetches and syncs the
 /// repo's REGISTERED `repo_root` with validated ref / remote names, so it needs just `Commit`.
 /// Agents without `Admin` pull through REST, never by widening the MCP tool.
+///
+/// The role comes from the single exhaustive tool registry ([`sace_mcp::tool_registry`],
+/// issue #215); an unregistered name fails closed (`Admin`).
 pub fn required_role(tool: &str) -> Role {
-    match tool {
-        // SGP authorizes each canonical subcall independently.
-        "sgp"
-        | "head"
-        | "list_containers"
-        | "search_symbols"
-        | "grep_graph"
-        | "read_symbol"
-        | "read_symbols"
-        | "read_neighborhood"
-        | "read_dependency"
-        | "read_container"
-        | "callers"
-        | "preview_merge"
-        | "log_commits"
-        | "commit_info"
-        | "diff_refs"
-        | "find_impacted_tests"
-        | "graph_health"
-        | "list_unresolved"
-        | "list_branches" => Role::Read,
-        "begin_tx"
-        | "write_symbol"
-        | "write_file"
-        | "replace_in_symbol"
-        | "rename_symbol"
-        | "move_symbol"
-        | "delete_symbol"
-        | "rebase_tx"
-        | "commit"
-        | "apply_edits"
-        | "abort"
-        | "merge_branches"
-        | "create_branch"
-        | "delete_branch"
-        | "create_container"
-        | "delete_container"
-        | "update_container_imports"
-        | "move_containers"
-        | "plan_move_containers"
-        | "create_symbol"
-        | "stage_batch"
-        | "diff_tx"
-        | "preview_tx"
-        | "run_tests"
-        | "test_status"
-        | "export_pr" => Role::Commit,
-        _ => Role::Admin,
+    match ToolDescriptor::of(tool).required_role {
+        ToolRole::Read => Role::Read,
+        ToolRole::Commit => Role::Commit,
+        ToolRole::Admin => Role::Admin,
     }
 }
 
@@ -1395,11 +1355,17 @@ fn prepare_tool_call<E: McpEnv>(
         );
     }
     let args = Value::Object(args);
-    let mut fingerprint_input = json!({ "name": tool, "arguments": args });
-    if tool == "sgp" {
-        // A token with fewer permissions cannot replay replies from privileged subcalls.
-        fingerprint_input["role"] = json!(ctx.claims.role);
-    }
+    // The caller's full authorization is part of the fingerprint: a token with fewer
+    // permissions (a lower role, OR the same role with a narrower path scope or no protected
+    // grant) can never replay a reply recorded for a wider token's `Idempotency-Key` (#215).
+    let fingerprint_input = json!({
+        "name": tool,
+        "arguments": args,
+        "role": ctx.claims.role,
+        "allow_paths": ctx.claims.allow_paths,
+        "deny_paths": ctx.claims.deny_paths,
+        "allow_protected": ctx.claims.allow_protected,
+    });
     let fingerprint = sha256_hex(fingerprint_input.to_string().as_bytes());
     // Model 20: an `Idempotency-Key` is scoped to the session that sent it, so another session of
     // the same Bearer agent can never replay (or collide with) this session's replies.
@@ -2290,23 +2256,7 @@ impl McpEnv for AppState {
         } else if required_role(tool) == Role::Read {
             ServerMetrics::inc(&metrics.reads_total);
             metrics.read_duration_ms.observe_ms(elapsed_ms);
-        } else if ok
-            && matches!(
-                tool,
-                "write_symbol"
-                    | "replace_in_symbol"
-                    | "rename_symbol"
-                    | "move_symbol"
-                    | "delete_symbol"
-                    | "create_symbol"
-                    | "create_container"
-                    | "delete_container"
-                    | "update_container_imports"
-                    | "move_containers"
-                    | "stage_batch"
-                    | "write_file"
-            )
-        {
+        } else if ok && ToolDescriptor::of(tool).is_tx_stage_tool {
             ServerMetrics::inc(&metrics.writes_total);
         }
     }
@@ -2515,6 +2465,22 @@ mod tests {
             (
                 "t-alice-read".to_string(),
                 claims("alice", Role::Read, &[REPO]),
+            ),
+            (
+                // Same agent and role as `t-alice`, narrower path scope (#215).
+                "t-alice-narrow".to_string(),
+                AgentClaims {
+                    deny_paths: vec!["src/**".into()],
+                    ..claims("alice", Role::Commit, &[REPO])
+                },
+            ),
+            (
+                // Same agent and role as `t-alice`, wider protected grant (#215).
+                "t-alice-protected".to_string(),
+                AgentClaims {
+                    allow_protected: true,
+                    ..claims("alice", Role::Commit, &[REPO])
+                },
             ),
             ("t-bob".to_string(), claims("bob", Role::Commit, &["*"])),
             (
@@ -2815,6 +2781,8 @@ mod tests {
                 "{admin_only}"
             );
         }
+        // #215: `run_codegen` is a commit-role tool (it never falls through to `Admin`).
+        assert_eq!(super::required_role("run_codegen"), Role::Commit);
 
         let head = call(&app, "t-reader", &reader, "head", json!({})).await;
         assert_eq!(head.status, StatusCode::OK);
@@ -3409,6 +3377,27 @@ protected_paths = ["src/api.rs"]
         )
         .await;
         assert_eq!(reduced_role.status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Same role, different authorization (#215): a narrower path scope or a different
+        // protected grant never replays the recorded reply.
+        for token in ["t-alice-narrow", "t-alice-protected"] {
+            let rescoped = send(
+                &app,
+                request(
+                    Method::POST,
+                    Some(token),
+                    Some(&alice),
+                    &[(IDEMPOTENCY_HEADER, "sgp-commit")],
+                    Some(&commit),
+                ),
+            )
+            .await;
+            assert_eq!(
+                rescoped.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{token}: {}",
+                rescoped.text
+            );
+        }
         let head = call(&app, "t-bob", &bob, "head", json!({})).await.tool();
         assert_eq!(
             head["result"]["commit_id"],

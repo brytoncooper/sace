@@ -6,11 +6,11 @@
 //! only it reached (`refs ∪ gc_pins` roots, `proofs/SACE/GC.lean`).
 
 use crate::McpServer;
-use sace_engine::{ObjectStore, StoreError};
+use sace_engine::{CommitError, ObjectStore, StoreError};
 use serde_json::{Value, json};
 
-/// The protected default ref: `delete_branch` never removes it.
-pub const MAIN_REF: &str = "main";
+/// The protected default ref: `delete_branch` never removes it ([`sace_engine::PROTECTED_REF`]).
+pub const MAIN_REF: &str = sace_engine::PROTECTED_REF;
 
 /// Tools served by this module (`McpServer::handle` routes them here).
 pub const BRANCH_TOOLS: [&str; 3] = ["create_branch", "list_branches", "delete_branch"];
@@ -129,26 +129,21 @@ impl McpServer {
             }
             "delete_branch" => {
                 let name = name()?;
-                if name == MAIN_REF {
-                    return Err(format!("refusing to delete protected ref `{MAIN_REF}`"));
-                }
-                let previous = store.get_ref(name).map_err(|e| match e {
-                    StoreError::RefNotFound(_) => format!("branch not found: {name}"),
-                    other => other.to_string(),
-                })?;
-                let open = self.commit_engine.open_txs_on_ref(name);
-                if !open.is_empty() {
-                    return Err(format!(
-                        "branch `{name}` has open transaction(s) {open:?} (conflict): commit or abort them before delete_branch"
-                    ));
-                }
+                // The guard (protected `main`, no open tx on the ref) lives in the engine
+                // (issue #256): `CommitEngine::delete_ref` is the only way to delete a branch.
                 let previous_snapshot_id = store
-                    .get_commit(&previous)
+                    .get_ref(name)
+                    .and_then(|head| store.get_commit(&head))
                     .map_or(Value::Null, |c| Value::String(c.snapshot_id));
-                let deleted = store.delete_ref(name).map_err(|e| match e {
-                    StoreError::RefNotFound(_) => format!("branch not found: {name}"),
-                    other => other.to_string(),
-                })?;
+                let deleted = self
+                    .commit_engine
+                    .delete_ref(store, name)
+                    .map_err(|e| match e {
+                        CommitError::Store(StoreError::RefNotFound(_)) => {
+                            format!("branch not found: {name}")
+                        }
+                        other => other.to_string(),
+                    })?;
                 Ok(json!({
                     "deleted": name,
                     "previous_commit_id": deleted,

@@ -23,6 +23,7 @@ pub mod stage_batch;
 pub mod test_runner;
 pub mod token_budget;
 pub mod tool_profiles;
+pub mod tool_registry;
 pub mod tx_diff;
 pub mod tx_preview;
 
@@ -1628,22 +1629,8 @@ impl McpServer {
         if req.tool == "apply_edits" {
             return self.apply_edits(store, adapter, req);
         }
-        if matches!(
-            req.tool.as_str(),
-            "write_symbol"
-                | "replace_in_symbol"
-                | "rename_symbol"
-                | "move_symbol"
-                | "delete_symbol"
-                | "move_containers"
-                | "create_container"
-                | "delete_container"
-                | "update_container_imports"
-                | "create_symbol"
-                | "write_file"
-                | "rebase_tx"
-                | "commit"
-        ) && let Some(tx) = self.commit_engine.active_tx(tx_param(&req.params))
+        if tool_registry::ToolDescriptor::of(&req.tool).requires_repo_policy
+            && let Some(tx) = self.commit_engine.active_tx(tx_param(&req.params))
         {
             match Self::load_repo_policy_with_root(store, &tx.target_ref, self.repo_root.as_deref())
             {
@@ -2174,6 +2161,16 @@ impl McpServer {
                     // Malformed `resolutions` and unresolvable commits both fail before any merge.
                     resolutions_param(&req.params).and_then(|resolutions| {
                         let ids = Self::resolve_commit_ids(store, &commits)?;
+                        // Issue #212: the merge is checked against the TARGET ref's policy and
+                        // the authenticated caller's scope, like a commit to that ref.
+                        let policy = Self::load_repo_policy_with_root(
+                            store,
+                            target_ref,
+                            self.repo_root.as_deref(),
+                        )?;
+                        let caller = self.commit_engine.caller_policy_scope().clone();
+                        let context = sace_engine::PolicyContext::caller(&policy, &caller)
+                            .with_test_classifier(self.commit_engine.test_classifier());
                         match MergeEngine::merge_into_ref_with_resolutions(
                             store,
                             adapter,
@@ -2181,10 +2178,23 @@ impl McpServer {
                             target_ref,
                             self.author_for(&req.session_id),
                             &resolutions,
+                            &context,
                         ) {
                             Ok(Ok(commit)) => to_json(commit),
                             Ok(Err(conflicts)) => {
-                                Ok(json!({ "merged": false, "conflicts": conflicts }))
+                                if let Some(violation) = conflicts.iter().find_map(|c| match c {
+                                    sace_engine::MergeConflict::PolicyDenied(v) => Some(v),
+                                    _ => None,
+                                }) {
+                                    failure_detail = Some(json!({
+                                        "error_code": "POLICY_DENIED",
+                                        "policy_violation": violation,
+                                        "merged": false,
+                                    }));
+                                    Err(violation.to_string())
+                                } else {
+                                    Ok(json!({ "merged": false, "conflicts": conflicts }))
+                                }
                             }
                             Err(e) => Err(e.to_string()),
                         }

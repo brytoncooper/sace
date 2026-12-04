@@ -72,7 +72,8 @@ inductive Step {AgentId RefId : Type} [DecidableEq AgentId] [DecidableEq RefId] 
       Step main st
         { st with refs := fun r' => if r' = r then some s else st.refs r' }
 
-  /-- `delete_ref` / `delete_branch`: refuses `main` and any ref an open transaction targets. -/
+  /-- `delete_ref` / `delete_branch` (`CommitEngine::delete_ref`, the single engine-level guard,
+      #256): refuses `main` and any ref an open transaction targets. -/
   | deleteRef (st : State AgentId RefId) (r : RefId) (s : SnapId)
       (hNotMain : r ≠ main) (hRef : st.refs r = some s)
       (hNoOpenTx : ∀ a : AgentId, st.txRef a ≠ some r) :

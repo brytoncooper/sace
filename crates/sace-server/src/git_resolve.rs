@@ -1,5 +1,6 @@
 use sace_engine::{
-    Clock, LanguageAdapter, MergeConflict, MergeEngine, MergeOutcome, ObjectStore, StoreError,
+    Clock, LanguageAdapter, MergeConflict, MergeEngine, MergeOutcome, ObjectStore, PolicyContext,
+    StoreError,
 };
 use sace_mcp::SystemClock;
 use sace_model::{CommitId, SymbolId};
@@ -148,6 +149,9 @@ fn merge_keeping_sace(
         target_ref,
         agent_id,
         &resolutions,
+        // Reconciling the Git-mirroring tracking ref: its side is already-published Git
+        // history, and every resolution re-selects the target's own body (no caller content).
+        &PolicyContext::TrustedImport,
     )
     .map_err(|error| format!("cannot merge into target ref {target_ref:?}: {error}"))?
     .map_err(|conflicts| {

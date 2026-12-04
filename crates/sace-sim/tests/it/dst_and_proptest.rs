@@ -895,9 +895,16 @@ fn merge_tolerates_baseline_scope_collision_but_rejects_new_duplicates() {
         );
     }
     assert!(merged.symbols["dup_a"].alive && merged.symbols["dup_b"].alive);
-    let commit = MergeEngine::merge_into_ref(&mut store, &adapter, &[c1, c2], "main", "merger")
-        .unwrap()
-        .expect("merge_into_ref over a baseline collision");
+    let commit = MergeEngine::merge_into_ref(
+        &mut store,
+        &adapter,
+        &[c1, c2],
+        "main",
+        "merger",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .expect("merge_into_ref over a baseline collision");
     assert_eq!(store.get_ref("main").unwrap(), commit.commit_id);
 
     // (b) Two branches concurrently adding the same name still fail closed, and only the new
@@ -935,9 +942,16 @@ fn merge_tolerates_baseline_scope_collision_but_rejects_new_duplicates() {
         MergeOutcome::Merged(_) => panic!("a new cross-branch duplicate was merged"),
     }
     assert!(
-        MergeEngine::merge_into_ref(&mut store, &adapter, &[c3, c4], "main", "merger")
-            .unwrap()
-            .is_err()
+        MergeEngine::merge_into_ref(
+            &mut store,
+            &adapter,
+            &[c3, c4],
+            "main",
+            "merger",
+            &sace_engine::PolicyContext::TrustedImport
+        )
+        .unwrap()
+        .is_err()
     );
 }
 

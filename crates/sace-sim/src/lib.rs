@@ -751,8 +751,14 @@ pub fn run_seeded_dst(
                         .map_err(|e| violated(step, format!("merged snapshot invalid: {e:?}")))?;
                 }
                 summary.merges += 1;
-                let _ =
-                    MergeEngine::merge_into_ref(&mut store, &adapter, &chosen, "main", "merger");
+                let _ = MergeEngine::merge_into_ref(
+                    &mut store,
+                    &adapter,
+                    &chosen,
+                    "main",
+                    "merger",
+                    &sace_engine::PolicyContext::TrustedImport,
+                );
             }
             // 6: Concurrent offline GC sweep!
             6 => {

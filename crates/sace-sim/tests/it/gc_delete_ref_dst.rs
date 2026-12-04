@@ -1,13 +1,14 @@
 //! DST for guarded `delete_ref` / `delete_branch` + `gc_sweep` (issue #27), matching
 //! `models/gc.qnt` and `proofs/SACE/GC.lean`.
 //!
-//! Random seeds drive `create_branch` / `begin_tx` / commit / abort / guarded `delete_ref` /
-//! `gc_sweep` over many refs of one store. After EVERY step the four `refSafety` invariants of
+//! Random seeds drive `create_branch` / `begin_tx` / commit / abort / the engine's guarded
+//! [`CommitEngine::delete_ref`] (the same call `delete_branch` makes, issue #256) / `gc_sweep`
+//! over many refs of one store. After EVERY step the four `refSafety` invariants of
 //! the model hold (`noDanglingRef`, `noDanglingTxBase`, `openTxTargetRefExists`, `mainExists`),
 //! and after every sweep a deleted branch's head is reclaimed exactly when nothing else (another
 //! ref or an open tx pin) reaches it (`deletedHead_reclaimable` / `deletedHead_kept_if_live`).
 
-use sace_engine::{CommitEngine, MemoryStore, ObjectStore, StoreError, TxId};
+use sace_engine::{CommitEngine, CommitError, MemoryStore, ObjectStore, StoreError, TxId};
 use sace_model::{Container, Snapshot};
 use sace_sim::{MockAdapter, MockBody, make_symbol};
 use sace_store_sqlite::SqliteStore;
@@ -40,29 +41,6 @@ fn root_snapshot() -> Snapshot {
         );
     }
     Snapshot::from_maps(syms, ctrs)
-}
-
-/// The `delete_branch` guard (`sace-mcp/src/branches.rs`): refuse `main` and any ref an open
-/// transaction targets, then `delete_ref`. Returns the deleted head snapshot.
-fn guarded_delete(
-    engine: &CommitEngine,
-    store: &mut dyn ObjectStore,
-    name: &str,
-) -> Result<String, String> {
-    if name == MAIN {
-        return Err(format!("refusing to delete protected ref `{MAIN}`"));
-    }
-    let open = engine.open_txs_on_ref(name);
-    if !open.is_empty() {
-        return Err(format!("branch `{name}` has open transaction(s) {open:?}"));
-    }
-    let head = store.get_ref(name).map_err(|e| e.to_string())?;
-    let snapshot = store
-        .get_commit(&head)
-        .map_err(|e| e.to_string())?
-        .snapshot_id;
-    store.delete_ref(name).map_err(|e| e.to_string())?;
-    Ok(snapshot)
 }
 
 fn head_snapshot(store: &dyn ObjectStore, r: &str) -> String {
@@ -119,18 +97,33 @@ fn run_walks<S: ObjectStore>(
                 5..=7 => {
                     let victim = refs[pick(refs.len())].clone();
                     let has_open = open_txs.values().any(|(t, _)| *t == victim);
-                    match guarded_delete(&engine, &mut store, &victim) {
-                        Ok(snapshot) => {
+                    let snapshot = head_snapshot(&store, &victim);
+                    match engine.delete_ref(&mut store, &victim) {
+                        Ok(head) => {
                             assert!(victim != MAIN && !has_open, "{ctx}: guard let {victim} go");
+                            assert_eq!(store.get_commit(&head).unwrap().snapshot_id, snapshot);
                             assert!(
                                 matches!(store.get_ref(&victim), Err(StoreError::RefNotFound(_))),
                                 "{ctx}: {victim} still exists"
                             );
                             deleted_heads.insert(snapshot);
                         }
-                        Err(e) => {
-                            assert!(victim == MAIN || has_open, "{ctx}: spurious refusal {e}");
+                        Err(CommitError::ProtectedRef(name)) => {
+                            assert_eq!(name, MAIN, "{ctx}: spurious protected refusal");
                         }
+                        Err(CommitError::RefInUse { ref_name, tx_ids }) => {
+                            assert!(
+                                has_open && ref_name == victim,
+                                "{ctx}: spurious in-use refusal"
+                            );
+                            assert!(
+                                tx_ids
+                                    .iter()
+                                    .all(|tx| open_txs.get(tx).is_some_and(|(t, _)| *t == victim)),
+                                "{ctx}: {tx_ids:?}"
+                            );
+                        }
+                        Err(e) => panic!("{ctx}: unexpected delete_ref error {e}"),
                     }
                 }
                 8 | 9 => {
@@ -232,17 +225,29 @@ fn delete_ref_guards_are_load_bearing() {
     let main_head = store.get_ref(MAIN).unwrap();
     store.cas_ref("feat", None, main_head).unwrap();
 
-    let e = guarded_delete(&engine, &mut store, MAIN).unwrap_err();
-    assert!(e.contains("protected ref `main`"), "{e}");
+    let e = engine.delete_ref(&mut store, MAIN).unwrap_err();
+    assert_eq!(e, CommitError::ProtectedRef(MAIN.into()));
+    assert!(e.to_string().contains("protected ref `main`"), "{e}");
     assert!(store.get_ref(MAIN).is_ok());
 
     let tx = engine.begin_tx(&mut store, "a", "feat").unwrap();
     let base = engine.active_tx(tx).unwrap().base_snapshot_id.clone();
-    let e = guarded_delete(&engine, &mut store, "feat").unwrap_err();
+    let e = engine.delete_ref(&mut store, "feat").unwrap_err();
+    assert_eq!(
+        e,
+        CommitError::RefInUse {
+            ref_name: "feat".into(),
+            tx_ids: vec![tx],
+        }
+    );
     assert!(
-        e.contains("open transaction") && e.contains(&tx.to_string()),
+        e.to_string().contains("open transaction") && e.to_string().contains(&tx.to_string()),
         "{e}"
     );
+    assert!(matches!(
+        engine.delete_ref(&mut store, "missing"),
+        Err(CommitError::Store(StoreError::RefNotFound(_)))
+    ));
     assert!(
         store.get_ref("feat").is_ok(),
         "refused delete must keep the ref"

@@ -129,6 +129,7 @@ check_merge() {
   sim $f "bug: lowest-id parents[0]  -> target not first"  bugLowestFirstParent "dagHardeningRules" 1 1 violation
   sim $f "bug: any-ancestor fast-forward -> FP rewritten"  bugAncestorFf        "dagHardeningRules" 1 1 violation
   sim $f "bug: undone merge kept silently on re-merge"     bugKeepUndone        "dagHardeningRules" 1 1 violation
+  sim $f "bug: lb first parent -> multi-commit revert missed" bugLbFirstParent   "dagHardeningRules" 1 1 violation
   obs $f "reachable: N-way merge lands"                        sim6  "obsMerged"
   obs $f "reachable: 3-way merge commit created"               sim6  "obsThreeWayMerge"
   obs $f "reachable: 4-way+ merge commit created"              sim6  "obsFourWayMerge"
@@ -920,10 +921,14 @@ PY
 
 check_policy_gate() {
   local f=policy_gate.qnt
-  echo "#### Model 31: repository policy at commit and after rebase ($f)"
+  echo "#### Model 31: repository policy at commit, after rebase and on merge_branches ($f)"
   tlc "$f" "real: published changes satisfy all policy rules" policy_gate_real "NoPolicyViolationCommitted DenyPrecedence ProtectedRequiresPrivilege" ok
   tlc "$f" "bug: trusting stale approval violates policy" policy_gate_bug "NoPolicyViolationCommitted" violation
   obs "$f" "reachable: a valid rebased transaction lands" policy_gate_real "obsRebasedCommit"
+  tlc "$f" "bug: merge_branches skips policy -> violation lands" policy_gate_merge_bug "NoPolicyViolationCommitted" violation
+  tlc "$f" "bug: merge_branches skips policy -> denied path lands" policy_gate_merge_bug "DenyPrecedence" violation
+  obs "$f" "reachable: a policy-checked merge lands" policy_gate_real "obsMergeLanded"
+  obs "$f" "reachable: admin with protected grant deletes a test" policy_gate_real "obsAdminDeletedTest"
   echo
 }
 

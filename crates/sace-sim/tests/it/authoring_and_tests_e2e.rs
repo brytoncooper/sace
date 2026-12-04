@@ -2007,9 +2007,16 @@ fn merge_suite(kind: StoreKind) {
         merged.containers["m0"].external_imports,
         vec!["import a".to_string(), "import b".to_string()]
     );
-    let merge_commit = MergeEngine::merge_into_ref(st, &ad, &[c1, c2], "main", "merger")
-        .unwrap()
-        .unwrap();
+    let merge_commit = MergeEngine::merge_into_ref(
+        st,
+        &ad,
+        &[c1, c2],
+        "main",
+        "merger",
+        &sace_engine::PolicyContext::TrustedImport,
+    )
+    .unwrap()
+    .unwrap();
     let head = st.get_snapshot(&merge_commit.snapshot_id).unwrap();
     assert_head_sound(&head, "merge/into_ref");
     assert!(head.containers.contains_key("x") && head.containers.contains_key("y"));

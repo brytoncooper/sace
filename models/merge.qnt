@@ -479,14 +479,26 @@ module merge {
     else if (d.get(c).ancestors.contains(target)) 2
     else 3
 
+  /// `CommitGraph::first_parent_merge_point`: the commit `m` on `target`'s first-parent chain
+  /// that brought `lb` in (`lb` reaches `m` but not `m`'s first parent). Its first parent is
+  /// the target's pre-merge HEAD.
+  pure def mergePoint(d: CommitId -> Commit, fp: CommitId -> CommitId,
+                      target: CommitId, lb: CommitId): CommitId =
+    fpChain(fp, target).fold(target, (acc, m) =>
+      if (d.get(m).ancestors.contains(lb) and
+          (fp.get(m) == m or not(d.get(fp.get(m)).ancestors.contains(lb)))) m else acc)
+
   /// `PreviouslyUndoneMerge` (`undone_merges`) for one symbol with per-commit `body` and body
   /// provenance `bv`: the branch's body commit reached the target through a second parent, the
-  /// target then restored the pre-merge body, and the branch has not seen that undo.
+  /// target then restored the body it had BEFORE that merge (the merge point's first parent,
+  /// issue #257: also after a multi-commit branch), and the branch has not seen that undo.
+  /// Planted bug `lb first parent`: the old rule compared against `lb`'s own first parent.
   pure def undoneMerge(d: CommitId -> Commit, fp: CommitId -> CommitId,
                        body: CommitId -> int, bv: CommitId -> CommitId,
                        target: CommitId, branch: CommitId): bool = {
     val lb = bv.get(branch)
     val u = bv.get(target)
+    val preMerge = if (BUG == "lb first parent") fp.get(lb) else fp.get(mergePoint(d, fp, target, lb))
     and {
       BUG != "silently keep undone",
       body.get(target) != body.get(branch),
@@ -495,7 +507,7 @@ module merge {
       d.get(target).ancestors.contains(lb),
       not(d.get(branch).ancestors.contains(u)),
       not(fpChain(fp, target).contains(lb)),
-      body.get(target) == body.get(fp.get(lb)),
+      body.get(target) == body.get(preMerge),
     }
   }
 
@@ -544,6 +556,19 @@ module merge {
     val ownFp = Map(0 -> 0, 1 -> 0, 2 -> 1, 3 -> 1)
     val body = Map(0 -> 0, 1 -> 1, 2 -> 1, 3 -> 0, 4 -> 1)
     val bv = Map(0 -> 0, 1 -> 1, 2 -> 1, 3 -> 3, 4 -> 1)
+    // Multi-commit revert (issue #257): the feature edits the symbol in 1 and again in 2, main
+    // merges 2 as 3 (first parent 0), reverts to 0's body in 4, the feature goes on in 5.
+    val multi = Map(
+      0 -> node(Set(), Set(0)),
+      1 -> node(Set(0), Set(0, 1)),
+      2 -> node(Set(1), Set(0, 1, 2)),
+      3 -> node(Set(0, 2), Set(0, 1, 2, 3)),
+      4 -> node(Set(3), Set(0, 1, 2, 3, 4)),
+      5 -> node(Set(2), Set(0, 1, 2, 5)),
+    )
+    val multiFp = Map(0 -> 0, 1 -> 0, 2 -> 1, 3 -> 0, 4 -> 3, 5 -> 2)
+    val multiBody = Map(0 -> 0, 1 -> 1, 2 -> 2, 3 -> 2, 4 -> 0, 5 -> 2)
+    val multiBv = Map(0 -> 0, 1 -> 1, 2 -> 2, 3 -> 2, 4 -> 4, 5 -> 2)
     and {
       bases == Set(1, 2),
       not(disagree.ok),
@@ -556,6 +581,8 @@ module merge {
       classifyFf(side, sideFp, 4, 3) == 3,
       undoneMerge(rev, revFp, body, bv, 3, 4),
       not(undoneMerge(own, ownFp, body, bv, 3, 2)),
+      mergePoint(multi, multiFp, 4, 2) == 3,
+      undoneMerge(multi, multiFp, multiBody, multiBv, 4, 5),
     }
   }
 
@@ -610,6 +637,12 @@ module bugAncestorFf {
 
 module bugKeepUndone {
   import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "silently keep undone").*
+}
+
+// Issue #257: comparing against the branch commit's own first parent misses the revert of a
+// multi-commit branch.
+module bugLbFirstParent {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "lb first parent").*
 }
 
 module mergeConformance {

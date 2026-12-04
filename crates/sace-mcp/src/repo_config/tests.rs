@@ -504,6 +504,169 @@ fn mcp_policy_checks_structural_edits_batch_rollback_and_commit() {
     assert_eq!(store.get_ref("main").expect("head"), root);
 }
 
+/// Issue #212: `merge_branches` cannot bypass the target ref's `sace.toml` policy or the
+/// caller's path scope, neither by a clean merge of a branch touching protected / denied paths
+/// nor by caller-supplied conflict `resolutions` with forbidden content. An admin (or in-scope
+/// caller) merges cleanly; a denial never moves the target ref.
+#[test]
+fn mcp_merge_branches_enforces_policy_and_caller_scope() {
+    use crate::{McpServer, ToolRequest};
+    use sace_adapter_text::TextAdapter;
+    use sace_engine::{MemoryStore, ObjectStore};
+    use sace_model::{CallerPolicyScope, Snapshot};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    let mut containers = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    for (path, body, slug) in [
+        (
+            "sace.toml",
+            "[policy]\nprotected_paths = [\"protected/**\"]\n[[policy.forbid_pattern]]\nid = \"no-secrets\"\npaths = [\"src/**\"]\npatterns = [\"SECRET\"]\n",
+            "config",
+        ),
+        ("src/lib.txt", "library\n", "src"),
+        ("protected/rules.txt", "rules\n", "protected"),
+        ("denied/notes.txt", "notes\n", "denied"),
+    ] {
+        let (container, members) = TextAdapter::build_file(path, body, slug);
+        containers.insert(container.container_id.clone(), container);
+        symbols.extend(
+            members
+                .into_iter()
+                .map(|symbol| (symbol.symbol_id.clone(), symbol)),
+        );
+    }
+    let (mut store, root) =
+        MemoryStore::init_with_root(Snapshot::from_maps(symbols, containers), "main");
+    let mut server = McpServer::new(2, 10);
+    let adapter = TextAdapter::new();
+    let call = |server: &mut McpServer, store: &mut MemoryStore, tool: &str, params: Value| {
+        server.handle(
+            store,
+            &adapter,
+            &ToolRequest {
+                session_id: "caller".into(),
+                tool: tool.to_string(),
+                params,
+            },
+        )
+    };
+    // An admin prepares branches: each edits one symbol on its own ref.
+    server.set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+    let branch =
+        |server: &mut McpServer, store: &mut MemoryStore, name: &str, sid: &str, body: &str| {
+            store.cas_ref(name, None, root.clone()).expect("fork");
+            let begin = call(server, store, "begin_tx", json!({ "ref": name }));
+            let tx_id = begin.result["tx_id"].as_u64().expect("begin");
+            let staged = call(
+                server,
+                store,
+                "write_symbol",
+                json!({ "tx_id": tx_id, "symbol_id": sid, "body": body }),
+            );
+            assert!(staged.ok, "{:?}", staged.result);
+            let commit = call(server, store, "commit", json!({ "tx_id": tx_id }));
+            assert!(commit.ok, "{:?}", commit.result);
+            commit.result["commit_id"]
+                .as_str()
+                .expect("commit id")
+                .to_string()
+        };
+    let protected = branch(
+        &mut server,
+        &mut store,
+        "feat/protected",
+        "sym_txt_protected",
+        "changed rules\n",
+    );
+    let denied = branch(
+        &mut server,
+        &mut store,
+        "feat/denied",
+        "sym_txt_denied",
+        "changed notes\n",
+    );
+    let left = branch(
+        &mut server,
+        &mut store,
+        "feat/left",
+        "sym_txt_src",
+        "left\n",
+    );
+    let right = branch(
+        &mut server,
+        &mut store,
+        "feat/right",
+        "sym_txt_src",
+        "right\n",
+    );
+
+    let scoped = CallerPolicyScope {
+        agent_id: "scoped".into(),
+        allow_paths: vec!["src/**".into(), "protected/**".into(), "denied/**".into()],
+        deny_paths: vec!["denied/**".into()],
+        ..CallerPolicyScope::default()
+    };
+    server.set_caller_policy_scope(scoped.clone());
+    for (commit, code) in [(&protected, "protected_path"), (&denied, "path_denied")] {
+        let merged = call(
+            &mut server,
+            &mut store,
+            "merge_branches",
+            json!({ "commits": [commit], "target_ref": "main" }),
+        );
+        assert!(!merged.ok, "{code}: {:?}", merged.result);
+        assert_eq!(merged.result["error_code"], "POLICY_DENIED");
+        assert_eq!(merged.result["policy_violation"]["code"], code);
+        assert_eq!(store.get_ref("main").expect("head"), root);
+    }
+    // Resolutions are caller content: forbidden text is denied, even though the clean
+    // branches never contained it.
+    let forbidden = call(
+        &mut server,
+        &mut store,
+        "merge_branches",
+        json!({
+            "commits": [left, right],
+            "target_ref": "main",
+            "resolutions": { "sym_txt_src": "left SECRET right\n" },
+        }),
+    );
+    assert!(!forbidden.ok, "{:?}", forbidden.result);
+    assert_eq!(
+        forbidden.result["policy_violation"]["code"],
+        "forbidden_pattern"
+    );
+    assert_eq!(store.get_ref("main").expect("head"), root);
+
+    // In scope: the resolved merge lands.
+    let resolved = call(
+        &mut server,
+        &mut store,
+        "merge_branches",
+        json!({
+            "commits": [left, right],
+            "target_ref": "main",
+            "resolutions": { "sym_txt_src": "left right\n" },
+        }),
+    );
+    assert!(resolved.ok, "{:?}", resolved.result);
+    assert_ne!(store.get_ref("main").expect("head"), root);
+
+    // An admin token merges the protected and denied branches cleanly.
+    server.set_caller_policy_scope(CallerPolicyScope::unrestricted_admin());
+    for commit in [&protected, &denied] {
+        let merged = call(
+            &mut server,
+            &mut store,
+            "merge_branches",
+            json!({ "commits": [commit], "target_ref": "main" }),
+        );
+        assert!(merged.ok, "{:?}", merged.result);
+    }
+}
+
 #[test]
 fn policy_supports_protected_paths_and_rule_tables() {
     let config = RepoConfig::parse(
