@@ -5,7 +5,7 @@ use sace_engine::Clock;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -145,7 +145,7 @@ fn fetch(
     let target_ref = format!("refs/sace/remotes/{}/{}", target.remote, target.branch);
     let url = crate::cli::git::origin_url(root, &target.remote)
         .map_err(|error| format!("unknown git remote `{}`: {error}", target.remote))?;
-    let mut command = Command::new("git");
+    let mut command = sace_host::command("git");
     command
         .current_dir(root)
         .env_remove("GIT_DIR")
@@ -189,7 +189,7 @@ fn fetch(
             .map_err(|error| format!("wait for git fetch: {error}"))?
         {
             if status.success() {
-                let rev = Command::new("git")
+                let rev = sace_host::command("git")
                     .current_dir(root)
                     .env_remove("GIT_DIR")
                     .env_remove("GIT_WORK_TREE")
@@ -265,7 +265,7 @@ mod tests {
     use sace_engine::Clock;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::watch;
@@ -279,7 +279,10 @@ mod tests {
     }
 
     fn git(path: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-        let output = Command::new("git").current_dir(path).args(args).output()?;
+        let output = sace_host::command("git")
+            .current_dir(path)
+            .args(args)
+            .output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }

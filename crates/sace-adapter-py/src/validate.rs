@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -430,7 +430,7 @@ fn check_project(
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
         let workdir = plain_path(scratch.path());
-        let mut command = Command::new(program);
+        let mut command = sace_host::command(program);
         command
             .current_dir(&workdir)
             .args(checker.flags())

@@ -1019,7 +1019,7 @@ mod tests {
 
     /// `git -C dir <args>` with a fixed identity; panics with stderr on failure.
     fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = sace_host::command("git")
             .arg("-C")
             .arg(dir)
             .args([

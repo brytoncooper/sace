@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -151,7 +150,7 @@ fn rs_adapter_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let root = workspace_root();
-        let status = Command::new(cargo())
+        let status = sace_host::command(cargo())
             .args(["build", "--quiet", "--manifest-path"])
             .arg(root.join("adapters/rs/Cargo.toml"))
             .env_remove("CARGO_TARGET_DIR")
@@ -196,7 +195,7 @@ fn pytest_python() -> String {
         candidates
             .into_iter()
             .find(|py| {
-                Command::new(py)
+                sace_host::command(py)
                     .args(["-c", "import pytest"])
                     .output()
                     .is_ok_and(|o| o.status.success())
@@ -566,7 +565,7 @@ fn run_lifecycle(case: &LangCase, adapter: &StdioAdapter, repo: &Path, kind: Sto
     );
     assert_eq!(new_text, case.expected_new_file, "{ctx} exported new file");
     // The exported tree passes the real test suite natively, outside SACE.
-    let mut native = Command::new(prog);
+    let mut native = sace_host::command(prog);
     native.args(args).current_dir(&out);
     if prog == "cargo" {
         native.env("CARGO_TARGET_DIR", tmp.join("native-target"));
@@ -2109,7 +2108,7 @@ fn nway_merge_of_container_ops_sqlite_store() {
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args([

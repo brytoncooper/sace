@@ -36,7 +36,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Test-local Rust block adapter: one symbol per blank-line-separated block of a canonical file
 /// (blocks joined by exactly one blank line, one trailing `\n`), so projection is byte-exact.
@@ -544,7 +543,7 @@ fn write_fixture(tag: &str) -> PathBuf {
 
 /// Run git hermetically (no global hooks, no signing, fixed identity).
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

@@ -581,11 +581,11 @@ pub fn niced_command(
 ) -> Command {
     match niceness {
         Some(n) if cfg!(unix) && nice_bin.is_file() => {
-            let mut cmd = Command::new(nice_bin);
+            let mut cmd = sace_host::command(nice_bin);
             cmd.arg("-n").arg(n.to_string()).arg(program);
             cmd
         }
-        _ => Command::new(program),
+        _ => sace_host::command(program),
     }
 }
 
@@ -2729,9 +2729,10 @@ fn ignored_base_files(dir: &Path) -> Vec<String> {
         "all" => (u64::MAX, usize::MAX, u64::MAX),
         _ => (1 << 20, 512, 8 << 20),
     };
-    let Some(listed) = import::git_ls(
+    let Some(listed) = sace_host::git_ls_files(
         dir,
         &["--others", "--ignored", "--exclude-standard", "--directory"],
+        sace_host::DEFAULT_GIT_TIMEOUT,
     ) else {
         return Vec::new();
     };
@@ -2744,7 +2745,7 @@ fn ignored_base_files(dir: &Path) -> Vec<String> {
             .filter(|n| *n <= file_cap)
     };
     let mut out = Vec::new();
-    for rel in listed {
+    for rel in listed.paths {
         let trimmed = rel.trim_end_matches('/');
         if trimmed.is_empty()
             || hidden(trimmed)
@@ -3062,7 +3063,7 @@ mod tests {
             "{walked:?}"
         );
         let git = |args: &[&str]| {
-            Command::new("git")
+            sace_host::command("git")
                 .arg("-C")
                 .arg(&dir)
                 .args(args)
@@ -3289,7 +3290,7 @@ mod tests {
 
     fn git_init(dir: &Path) -> bool {
         let ok = |args: &[&str]| {
-            Command::new("git")
+            sace_host::command("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
@@ -3646,7 +3647,7 @@ mod budget_tests {
                 .unwrap();
             String::from_utf8_lossy(&o.stdout).trim().parse().unwrap()
         };
-        let base = level(&mut Command::new("sh"));
+        let base = level(&mut sace_host::command("sh"));
         let lowered = level(&mut niced_command("sh", Some(7), nice));
         // The kernel clamps at its maximum niceness (19 on Linux, 20 on macOS).
         assert!(

@@ -317,7 +317,7 @@ async fn idle_maintenance_reaps_child_and_next_request_respawns() {
     assert_eq!(sleeping["last_used_ms"], active["last_used_ms"]);
     #[cfg(unix)]
     {
-        let process = std::process::Command::new("ps")
+        let process = sace_host::command("ps")
             .args(["-o", "stat=", "-p", &pids[0].to_string()])
             .output()
             .unwrap();
@@ -343,18 +343,16 @@ async fn idle_maintenance_reaps_child_and_next_request_respawns() {
 
 #[test]
 fn adapter_idle_ttl_cli_validates_values_and_prefers_the_flag() {
-    use std::process::Command;
-
     assert_eq!(ServerConfig::default().adapter_idle_secs, 600);
     let binary = env!("CARGO_BIN_EXE_sace-server");
-    let help = Command::new(binary).arg("--help").output().unwrap();
+    let help = sace_host::command(binary).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("--adapter-idle-secs <secs>"));
     assert!(help.contains("SACE_ADAPTER_IDLE_SECS, default 600, 0=off"));
 
     let validate = |environment: &str, flag: Option<&str>| {
-        let output = Command::new(binary)
+        let output = sace_host::command(binary)
             .env("SACE_ADAPTER_IDLE_SECS", environment)
             .args(["serve", "--insecure-http", "--test-slots=0"])
             .args(flag)

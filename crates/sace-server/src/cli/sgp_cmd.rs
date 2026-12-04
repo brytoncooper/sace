@@ -1,5 +1,5 @@
-use super::{Result, daemon, options::Options, select_repo};
-use crate::proxy::{HttpMcpClient, ProxyConfig};
+use super::client::{self, LocalDaemonClient};
+use super::{Result, options::Options};
 use serde_json::{Value, json};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -17,73 +17,63 @@ fn parse_args(args: &[String]) -> Result<Options<'_>> {
     Ok(options)
 }
 
-fn client(server: &str, token: &str) -> Result<HttpMcpClient> {
-    Ok(HttpMcpClient::try_from(ProxyConfig {
-        endpoint_url: server.to_string(),
-        bearer_token: token.to_string(),
-        ca_pem: std::env::var_os("SACE_CA_PEM").map(PathBuf::from),
-        max_retries: 0,
-    })?)
-}
-
-async fn connect(home: &Path, options: &Options<'_>) -> Result<HttpMcpClient> {
+async fn connect(home: &Path, options: &Options<'_>) -> Result<LocalDaemonClient> {
     let repo = options.value("repo");
     if let Some(repo) = repo {
         crate::registry::validate_repo_id(repo)?;
     }
-    let token_path = match (options.value("token-file"), options.value("server")) {
-        (Some(path), _) => PathBuf::from(path),
-        (None, None) => home.join("local-admin.token"),
-        (None, Some(_)) => return Err("--server requires --token-file".into()),
-    };
-    let token = std::fs::read_to_string(token_path)?;
-    let token = token.trim();
-    if token.is_empty() {
-        return Err("the token file is empty".into());
-    }
-    if let Some(server) = options.value("server") {
-        let uri: http::Uri = server.parse()?;
-        if let Some(id) = uri
-            .path()
-            .strip_prefix("/v1/repos/")
-            .and_then(|path| path.strip_suffix("/mcp"))
-        {
-            crate::registry::validate_repo_id(id)?;
-            if repo.is_some_and(|repo| repo != id) {
-                return Err("--repo must match the repository in --server".into());
-            }
-            return client(server, token);
-        }
-        if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
-            return Err("--server must be a server origin or repository MCP URL".into());
-        }
-        let rpc = client(server, token)?;
-        let status;
-        let repo = if let Some(repo) = repo {
-            repo
-        } else {
-            status = daemon::request(&rpc, "/v1/repos", None).await?;
-            select_repo(&status, None)?
+    let token_file = options.value("token-file").map(Path::new);
+    let Some(server) = options.value("server") else {
+        let token = match token_file {
+            Some(path) => client::read_token_file(path)?,
+            None => client::read_admin_token(home)?,
         };
-        crate::registry::validate_repo_id(repo)?;
-        return client(
-            &format!("{}/v1/repos/{repo}/mcp", server.trim_end_matches('/')),
-            token,
-        );
-    }
-    let status;
-    let repo = if let Some(repo) = repo {
-        repo
-    } else {
-        let rpc = daemon::local_client(token.to_string(), None)?;
-        status = daemon::request(&rpc, "/v1/repos", None).await?;
-        select_repo(&status, None)?
+        let repo = match repo {
+            Some(repo) => repo.to_string(),
+            None => {
+                LocalDaemonClient::local_with_token(&token, None)?
+                    .repo(None)
+                    .await?
+            }
+        };
+        let client = LocalDaemonClient::local_with_token(&token, Some(&repo))?;
+        return Ok(match token_file {
+            Some(_) => client.with_token_file_hint(),
+            None => client,
+        });
     };
-    crate::registry::validate_repo_id(repo)?;
-    daemon::local_client(token.to_string(), Some(repo))
+    let token = client::read_token_file(token_file.ok_or("--server requires --token-file")?)?;
+    let ca = std::env::var_os("SACE_CA_PEM").map(PathBuf::from);
+    let remote = |url: &str| -> Result<LocalDaemonClient> {
+        Ok(LocalDaemonClient::remote(url, &token, ca.clone())?.with_token_file_hint())
+    };
+    let uri: http::Uri = server.parse()?;
+    if let Some(id) = uri
+        .path()
+        .strip_prefix("/v1/repos/")
+        .and_then(|path| path.strip_suffix("/mcp"))
+    {
+        crate::registry::validate_repo_id(id)?;
+        if repo.is_some_and(|repo| repo != id) {
+            return Err("--repo must match the repository in --server".into());
+        }
+        return remote(server);
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err("--server must be a server origin or repository MCP URL".into());
+    }
+    let repo = match repo {
+        Some(repo) => repo.to_string(),
+        None => remote(server)?.repo(None).await?,
+    };
+    crate::registry::validate_repo_id(&repo)?;
+    remote(&format!(
+        "{}/v1/repos/{repo}/mcp",
+        server.trim_end_matches('/')
+    ))
 }
 
-async fn rpc(client: &mut HttpMcpClient, id: u64, request: &Value) -> Result<Value> {
+async fn rpc(client: &mut LocalDaemonClient, id: u64, request: &Value) -> Result<Value> {
     let mut reply = client
         .send(request)
         .await?

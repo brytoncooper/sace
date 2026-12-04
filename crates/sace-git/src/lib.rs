@@ -1976,18 +1976,8 @@ pub fn worktree_file_list(root: &Path) -> Result<Option<Vec<String>>, GitBridgeE
         .filter_map(|path| std::str::from_utf8(path).ok())
         .map(str::to_owned)
         .collect();
-    paths.retain(|relative| {
-        sace_engine::adapter::check_import_path(relative, &[], |path, directory| {
-            let path = root.join(path);
-            fs::symlink_metadata(&path).is_ok_and(|meta| {
-                if directory {
-                    meta.is_dir() && fs::symlink_metadata(path.join(".git")).is_err()
-                } else {
-                    meta.is_file()
-                }
-            })
-        })
-    });
+    let discovery = sace_host::WorkspaceDiscovery::new(root);
+    paths.retain(|relative| discovery.check_path(relative).is_ok());
     Ok(Some(paths.into_iter().collect()))
 }
 

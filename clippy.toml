@@ -17,4 +17,5 @@ disallowed-types = [
 disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "wall-clock breaks deterministic replay; inject `sace_engine::Clock` (only xtask/benchmarks may opt out with a reasoned #[expect])" },
   { path = "std::time::Instant::now", reason = "monotonic clock reads break deterministic replay; only benchmark timing may opt out with a reasoned #[expect]" },
+  { path = "std::process::Command::new", reason = "start external tools through `sace_host::command` / `sace_host::program_command` (#135, #237): plain child paths, PATHEXT, bounded tree-kill live there" },
 ]

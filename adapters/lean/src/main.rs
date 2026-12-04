@@ -667,60 +667,25 @@ mod lean_sidecar {
                     .is_some_and(|name| CONFIG.contains(&name))
         }
 
-        fn walk(
-            root: &Path,
-            dir: &Path,
-            result: &mut BTreeMap<String, PathBuf>,
-        ) -> Result<(), String> {
-            for entry in fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))? {
-                let entry = entry.map_err(|error| error.to_string())?;
-                let ty = entry.file_type().map_err(|error| error.to_string())?;
-                let path = entry.path();
-                if ty.is_dir()
-                    && !entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| SKIP.contains(&name))
-                {
-                    walk(root, &path, result)?;
-                } else if ty.is_file() && selected(&path) {
-                    let relative = path.strip_prefix(root).map_err(|error| error.to_string())?;
-                    let relative = relative
-                        .to_str()
-                        .ok_or_else(|| "non-UTF-8 Lean path".to_string())?;
-                    result.insert(relative.replace(std::path::MAIN_SEPARATOR, "/"), path);
-                }
-            }
-            Ok(())
-        }
-
+        /// Every Lean source and Lake configuration file under `root` (the shared
+        /// `sace_host::WorkspaceDiscovery`: Git's view of the work tree inside one, else a walk;
+        /// [`SKIP`], symlinks and nested repositories never followed), keyed by its relative path.
         pub(crate) fn source_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-            let listing = bounded_output(
-                Command::new("git")
-                    .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
-                    .current_dir(root),
-                Duration::from_secs(10),
-            );
-            if let Ok(listing) = listing
-                && listing.status.success()
-            {
-                let listing =
-                    String::from_utf8(listing.stdout).map_err(|error| error.to_string())?;
-                let mut result = BTreeMap::new();
-                for name in listing.split('\0').filter(|name| !name.is_empty()) {
-                    let relative = relative_path(name)?;
-                    let path = root.join(relative);
-                    if selected(relative)
-                        && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
-                    {
-                        result.insert(name.to_owned(), path);
-                    }
-                }
-                return Ok(result);
-            }
-            let mut result = BTreeMap::new();
-            walk(root, root, &mut result)?;
-            Ok(result)
+            let listing = sace_host::WorkspaceDiscovery::new(root)
+                .select(|relative| selected(Path::new(relative)))
+                .skip_dirs(SKIP)
+                .filter_ignored(false)
+                .root_gitignore(false)
+                .git_timeout(Duration::from_secs(10))
+                .discover()?;
+            Ok(listing
+                .paths
+                .into_iter()
+                .map(|relative| {
+                    let path = root.join(&relative);
+                    (relative, path)
+                })
+                .collect())
         }
 
         #[derive(Debug)]
@@ -857,12 +822,11 @@ mod lean_sidecar {
         mod tests {
             use super::bounded_output;
             use std::io;
-            use std::process::Command;
             use std::time::Duration;
 
             #[test]
             fn terminates_a_stalled_validation_command() {
-                let mut command = Command::new("sh");
+                let mut command = sace_host::command("sh");
                 command.args(["-c", "exec sleep 15"]);
                 let error = bounded_output(&mut command, Duration::from_millis(50))
                     .expect_err("command should time out");
@@ -876,7 +840,7 @@ mod lean_sidecar {
                 let pid_file =
                     std::env::temp_dir().join(format!("sace-lean-tree-{}.pid", std::process::id()));
                 let _ = std::fs::remove_file(&pid_file);
-                let mut command = Command::new("sh");
+                let mut command = sace_host::command("sh");
                 command
                     .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
                     .arg(&pid_file);
@@ -886,7 +850,7 @@ mod lean_sidecar {
                 let grandchild = std::fs::read_to_string(&pid_file).expect("pid file");
                 let grandchild = grandchild.trim().to_string();
                 let alive = || {
-                    Command::new("kill")
+                    sace_host::command("kill")
                         .args(["-0", &grandchild])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
@@ -1062,14 +1026,14 @@ mod lean_sidecar {
                         let path = path
                             .strip_prefix(package)
                             .map_err(|error| error.to_string())?;
-                        let mut command = Command::new(lean_tool("lake"));
+                        let mut command = sace_host::command(lean_tool("lake"));
                         command.args(["--wfail", "--no-ansi", "build"]);
                         if path.file_name() != Some(OsStr::new("lakefile.lean")) {
                             command.arg(path);
                         }
                         (package.as_path(), command)
                     } else {
-                        let mut command = Command::new(lean_tool("lean"));
+                        let mut command = sace_host::command(lean_tool("lean"));
                         command.arg("-DwarningAsError=true").arg(relative);
                         (self.path.as_path(), command)
                     };

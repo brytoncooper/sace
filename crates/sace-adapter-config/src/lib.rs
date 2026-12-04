@@ -149,106 +149,37 @@ impl ConfigAdapter {
         Contract::new(LANGUAGE, surface)
     }
 
-    /// Every config file under `root` (repo-relative, `/`-separated, sorted), skipping
-    /// [`SKIP_DIRS`] and symlinks: Git's view of the work tree (tracked and untracked files
-    /// minus every exclude rule) inside one, else a plain walk.
-    pub fn discover(root: &Path) -> Result<Vec<String>, String> {
-        if let Ok(listed) = std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ])
-            .stderr(std::process::Stdio::null())
-            .output()
-            && listed.status.success()
-        {
-            let mut paths: Vec<_> = listed
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter_map(|path| std::str::from_utf8(path).ok())
-                .filter(|path| Format::for_path(path).is_some())
-                .filter(|relative| {
-                    sace_engine::adapter::check_import_path(
-                        relative,
-                        &SKIP_DIRS,
-                        |path, directory| {
-                            let path = root.join(path);
-                            std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                                if directory {
-                                    meta.is_dir()
-                                        && std::fs::symlink_metadata(path.join(".git")).is_err()
-                                } else {
-                                    meta.is_file()
-                                }
-                            })
-                        },
-                    )
-                })
-                .map(str::to_owned)
-                .collect();
-            paths.sort_unstable();
-            paths.dedup();
-            return Ok(paths);
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = std::fs::read_dir(&dir)
-                .map_err(|e| format!("cannot list `{}`: {e}", dir.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("cannot list `{}`: {e}", dir.display()))?;
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().to_string();
-                if meta.is_dir() {
-                    if !SKIP_DIRS.contains(&name.as_str()) {
-                        stack.push(path);
-                    }
-                } else if meta.is_file()
-                    && let Ok(rel) = path.strip_prefix(root)
-                {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if Format::for_path(&rel).is_some() {
-                        out.push(rel);
-                    }
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
+    /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for config files under
+    /// `root`: Git's view of the work tree (tracked and untracked files minus every exclude rule)
+    /// inside one, else a plain walk; [`SKIP_DIRS`], symlinks and nested repositories skipped,
+    /// files over [`Self::MAX_FILE_BYTES`] left out.
+    fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
+        sace_host::WorkspaceDiscovery::new(root)
+            .select(|path| Format::for_path(path).is_some())
+            .skip_dirs(&SKIP_DIRS)
+            .root_gitignore(false)
+            .max_file_bytes(Self::MAX_FILE_BYTES)
     }
 
-    fn import_paths(root: &Path, rels: &[String]) -> Result<Snapshot, String> {
+    /// Every config file under `root` (repo-relative, `/`-separated, sorted) [`Self::discovery`]
+    /// lists.
+    pub fn discover(root: &Path) -> Result<Vec<String>, String> {
+        Self::discovery(root)
+            .discover()
+            .map(|listing| listing.paths)
+    }
+
+    /// Import the files [`Self::discovery`] loaded (a non-UTF-8 file cannot round-trip through a
+    /// `String` body, so it stays out).
+    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-config");
         let mut snap = Snapshot::default();
-        let mut sorted: Vec<String> = rels
-            .iter()
-            .map(|r| r.trim_start_matches("./").replace('\\', "/"))
-            .collect();
-        sorted.sort();
-        sorted.dedup();
-        for rel in sorted {
-            let Some(format) = Format::for_path(&rel) else {
-                continue;
-            };
-            let file = root.join(&rel);
-            let meta = std::fs::metadata(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            if meta.len() > Self::MAX_FILE_BYTES {
-                continue;
-            }
-            let bytes = std::fs::read(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // A non-UTF-8 file cannot round-trip through a `String` body: leave it out.
-            let Ok(text) = String::from_utf8(bytes) else {
+        for (rel, text) in &loaded.files {
+            let Some(format) = Format::for_path(rel) else {
                 continue;
             };
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(&rel, &text, format, &path_slug);
+            let (ctr, syms) = Self::build_file(rel, text, format, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
@@ -256,7 +187,7 @@ impl ConfigAdapter {
         }
         Self::link_workflows(&mut snap);
         snap.compute_id();
-        Ok(snap)
+        snap
     }
 
     /// Live members of container `cid` in projection order `(order_rank, symbol_id)`, with
@@ -899,33 +830,13 @@ impl LanguageAdapter for ConfigAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let files = Self::discover(root)?;
-        Self::import_paths(root, &files)
+        let loaded = Self::discovery(Path::new(repo_root)).load_repo()?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let mut present: Vec<_> = rel_paths
-            .iter()
-            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
-            .filter(|relative| {
-                sace_engine::adapter::check_import_path(relative, &SKIP_DIRS, |path, directory| {
-                    let path = root.join(path);
-                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        if directory {
-                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
-                        } else {
-                            meta.is_file()
-                        }
-                    })
-                })
-            })
-            .collect();
-        if let Some(ignored) = git_ignored(root, &present) {
-            present.retain(|path| !ignored.contains(path));
-        }
-        Self::import_paths(root, &present)
+        let loaded = Self::discovery(Path::new(repo_root)).load_files(rel_paths)?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {
@@ -1050,44 +961,4 @@ fn yaml_env_names(body: &str) -> BTreeSet<String> {
         }
     }
     out
-}
-
-/// The `paths` Git's exclude rules hide (nested `.gitignore` files with `!` negations,
-/// `.git/info/exclude`, `core.excludesFile`) exactly as `git ls-files --exclude-standard` omits
-/// them from [`ConfigAdapter::discover`]; tracked files are never ignored. `None` outside a Git
-/// work tree.
-fn git_ignored(root: &Path, paths: &[String]) -> Option<BTreeSet<String>> {
-    if paths.is_empty() {
-        return Some(BTreeSet::new());
-    }
-    let mut child = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["check-ignore", "-z", "--stdin"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let input: Vec<u8> = paths
-        .iter()
-        .flat_map(|path| path.bytes().chain([0]))
-        .collect();
-    // Feed stdin from another thread so a large answer cannot fill the pipe and deadlock.
-    let writer = child
-        .stdin
-        .take()
-        .map(|mut stdin| std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input)));
-    let output = child.wait_with_output().ok()?;
-    writer?.join().ok()?.ok()?;
-    // 0: some paths are ignored, 1: none are; anything else is not a usable work tree.
-    matches!(output.status.code(), Some(0 | 1)).then(|| {
-        output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter_map(|path| std::str::from_utf8(path).ok())
-            .filter(|path| !path.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    })
 }

@@ -1334,7 +1334,7 @@ pub fn pull_with_host(
 }
 
 pub(crate) fn checkout_command(dir: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = sace_host::command("git");
     command
         .arg("-C")
         .arg(dir)
@@ -1592,7 +1592,7 @@ impl CommandRunner for BridgeRunner<'_> {
             program: program.to_owned(),
             message: error.to_string(),
         };
-        let mut command = Command::new(program);
+        let mut command = sace_host::command(program);
         command
             .current_dir(self.dir)
             .args(args)
@@ -2368,11 +2368,11 @@ mod forge_publish_tests {
 mod bridge_command_tests {
     use super::run_bridge_command_within;
     use std::fs;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Duration;
 
     fn alive(pid: &str) -> bool {
-        Command::new("kill")
+        sace_host::command("kill")
             .args(["-0", pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2388,7 +2388,7 @@ mod bridge_command_tests {
         let pid_file =
             std::env::temp_dir().join(format!("sace-git-bridge-tree-{}.pid", std::process::id()));
         let _ = fs::remove_file(&pid_file);
-        let mut command = Command::new("sh");
+        let mut command = sace_host::command("sh");
         command
             .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
             .arg(&pid_file);
@@ -2412,13 +2412,13 @@ mod bridge_command_tests {
 
     #[test]
     fn a_quick_bridge_command_returns_its_stdout_and_failures_their_stderr() {
-        let mut ok = Command::new("sh");
+        let mut ok = sace_host::command("sh");
         ok.args(["-c", "printf hello"]);
         assert_eq!(
             run_bridge_command_within(ok, "echo", Duration::from_secs(30)).unwrap(),
             "hello"
         );
-        let mut failing = Command::new("sh");
+        let mut failing = sace_host::command("sh");
         failing.args(["-c", "echo boom >&2; exit 3"]);
         let error = run_bridge_command_within(failing, "fail", Duration::from_secs(30))
             .unwrap_err()

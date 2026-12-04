@@ -2594,7 +2594,7 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
     assert_eq!(response.json()["containers"], 1);
 
     let cli_data = server.dir.join("cli-data");
-    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_sace-server"))
+    let cli = sace_host::command(env!("CARGO_BIN_EXE_sace-server"))
         .args(["repo", "register", "--id", "mixed", "--data-dir"])
         .arg(&cli_data)
         .arg("--root")
@@ -2673,7 +2673,7 @@ async fn git_stub_pull(
 async fn run_cli(args: Vec<String>, env_token: Option<&str>) -> std::process::Output {
     let env_token = env_token.map(ToString::to_string);
     tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sace-server"));
+        let mut cmd = sace_host::command(env!("CARGO_BIN_EXE_sace-server"));
         cmd.args(&args).env_remove("SACE_TOKEN");
         if let Some(token) = env_token {
             cmd.env("SACE_TOKEN", token);
@@ -2853,7 +2853,7 @@ async fn git_status_and_pull_cli_use_bearer_https_and_exit_2_on_conflicts() {
 
 /// Run `git` in `dir` with a fixed identity and no prompts; returns trimmed stdout.
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args([

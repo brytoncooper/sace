@@ -17,7 +17,7 @@
 //! is missing (`npm ci && npm run build`).
 //!
 //! The routes use `SoundnessMode::DynamicPartial` explicitly (templates are not fully typed), the
-//! same mode `sace-mcp`'s `default_mode()` gives `vue` / `svelte` / `astro`.
+//! same mode `sace_mcp::adapter_catalog::soundness()` gives `vue` / `svelte` / `astro`.
 
 use sace_adapter_stdio::StdioAdapter;
 use sace_engine::{CommitEngine, CommitError, LanguageAdapter, RouterAdapter, SoundnessMode};
@@ -26,7 +26,6 @@ use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 const FIXTURES_REL_PATH: &str = "adapters/sfc/fixtures";
@@ -144,7 +143,7 @@ fn sfc_sidecar_script() -> &'static Path {
                 &["ci", "--no-audit", "--no-fund"][..],
                 &["run", "build"][..],
             ] {
-                let out = Command::new(npm)
+                let out = sace_host::command(npm)
                     .args(args)
                     .current_dir(&dir)
                     .output()

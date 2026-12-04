@@ -25,7 +25,6 @@ use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Commit A `src/lib.rs` (owned by the Rust route).
 const LIB_V1: &str = "pub fn spec_version() -> u32 {\n    1 // LIB_V1\n}\n";
@@ -47,7 +46,7 @@ const UNTRACKED_WIP: &str = "untracked scratch notes\n";
 
 /// Run git hermetically (fixed identity, no signing); panics with stderr on failure.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args([

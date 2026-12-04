@@ -1,25 +1,10 @@
+use super::client::{self, LocalDaemonClient};
 use crate::auth::{Role, TokenStore};
-use crate::proxy::{HttpMcpClient, ProxyConfig};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
-
-const BIND: &str = "127.0.0.1:8442";
-
-pub(super) fn local_client(token: String, repo: Option<&str>) -> super::Result<HttpMcpClient> {
-    let path = repo.map_or_else(
-        || "/v1/repos".into(),
-        |repo| format!("/v1/repos/{repo}/mcp"),
-    );
-    Ok(HttpMcpClient::try_from(ProxyConfig {
-        endpoint_url: format!("http://{}{path}", bind()?),
-        bearer_token: token,
-        ca_pem: None,
-        max_retries: 0,
-    })?)
-}
 
 pub(super) fn lock(home: &Path) -> super::Result<File> {
     fs::create_dir_all(home)?;
@@ -33,54 +18,9 @@ pub(super) fn lock(home: &Path) -> super::Result<File> {
     Ok(file)
 }
 
-pub(super) async fn request(
-    client: &HttpMcpClient,
-    path: &str,
-    body: Option<&Value>,
-) -> super::Result<Value> {
-    let (status, response) = client.request_json(path, body).await?;
-    if !status.is_success() {
-        let message = response
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("request failed");
-        return Err(format!("{status}: {message}").into());
-    }
-    Ok(response)
-}
-
-pub(super) fn read_admin_token(home: &Path) -> super::Result<String> {
-    match fs::read_to_string(home.join("local-admin.token")) {
-        Ok(token) => Ok(token),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err("not connected to SACE — run `sace up` in this repository first".into())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn is_daemon_unreachable(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    matches!(
-        error.downcast_ref::<crate::proxy::ProxyError>(),
-        Some(crate::proxy::ProxyError::Transport(_))
-    )
-}
-
+/// The local daemon's repository listing, or why it is not reachable.
 pub(super) async fn status(home: &Path) -> super::Result<Value> {
-    let token = read_admin_token(home)?;
-    let client = local_client(token, None)?;
-    match tokio::time::timeout(Duration::from_secs(2), request(&client, "/v1/repos", None)).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) if is_daemon_unreachable(error.as_ref()) => Err(
-            "not connected to SACE — local daemon is not running; run `sace up` in this repository first"
-                .into(),
-        ),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(
-            "not connected to SACE — local daemon did not respond; run `sace up` in this repository first"
-                .into(),
-        ),
-    }
+    LocalDaemonClient::local(home)?.probe().await
 }
 
 pub(super) async fn down(home: &Path) -> super::Result<()> {
@@ -106,8 +46,9 @@ pub(super) fn mint(home: &Path, agent: &str, role: Role, repo: &str) -> super::R
     Ok(token)
 }
 
-pub(super) async fn start(home: &Path) -> super::Result<HttpMcpClient> {
-    let admin_file = home.join("local-admin.token");
+/// The local daemon, started (with a freshly minted admin token on first use) if it is down.
+pub(super) async fn start(home: &Path) -> super::Result<LocalDaemonClient> {
+    let admin_file = client::admin_token_path(home);
     let token = match fs::read_to_string(&admin_file) {
         Ok(token) => token,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -117,11 +58,8 @@ pub(super) async fn start(home: &Path) -> super::Result<HttpMcpClient> {
         }
         Err(error) => return Err(error.into()),
     };
-    let api = local_client(token, None)?;
-    if tokio::time::timeout(Duration::from_secs(1), request(&api, "/v1/repos", None))
-        .await
-        .is_ok_and(|result| result.is_ok())
-    {
+    let api = LocalDaemonClient::local_with_token(&token, None)?;
+    if api.is_live(Duration::from_secs(1)).await {
         return Ok(api);
     }
     let stop = home.join("stop");
@@ -134,8 +72,8 @@ pub(super) async fn start(home: &Path) -> super::Result<HttpMcpClient> {
         .create(true)
         .append(true)
         .open(home.join("daemon.log"))?;
-    let mut command = Command::new(std::env::current_exe()?);
-    let bind = bind()?.to_string();
+    let mut command = sace_host::command(std::env::current_exe()?);
+    let bind = client::bind()?.to_string();
     command
         .args([
             "server",
@@ -161,10 +99,7 @@ pub(super) async fn start(home: &Path) -> super::Result<HttpMcpClient> {
             if child.try_wait()?.is_some() {
                 return Err("the SACE daemon exited during startup".into());
             }
-            let response =
-                tokio::time::timeout(Duration::from_secs(1), request(&api, "/v1/repos", None))
-                    .await;
-            if response.is_ok_and(|result| result.is_ok()) {
+            if api.is_live(Duration::from_secs(1)).await {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -180,13 +115,4 @@ pub(super) async fn start(home: &Path) -> super::Result<HttpMcpClient> {
             Err("the SACE daemon did not become ready. Check ~/.sace/daemon.log".into())
         }
     }
-}
-
-pub(super) fn bind() -> super::Result<std::net::SocketAddr> {
-    let addr = std::env::var("SACE_LOCAL_BIND").unwrap_or_else(|_| BIND.into());
-    let addr: std::net::SocketAddr = addr.parse()?;
-    if !addr.ip().is_loopback() || addr.port() == 0 {
-        return Err("SACE_LOCAL_BIND must be a loopback address and a nonzero port".into());
-    }
-    Ok(addr)
 }

@@ -1,7 +1,8 @@
 //! Discovery, import (`build_file`) and lossless projection (owner: HCL agent 37).
 //!
 //! Seam contract used by `lib.rs`:
-//! - [`discover`] lists every HCL file under a root ([`SKIP_DIRS`] and symlinks never followed).
+//! - [`discover`] lists every HCL file under a root (the shared [`sace_host::WorkspaceDiscovery`]:
+//!   [`SKIP_DIRS`], symlinks and nested repositories never followed).
 //! - [`build_file`] partitions one file ([`crate::parse::partition`]) into a container plus one
 //!   symbol per chunk. Chunks are contiguous, so every byte (comments, blank lines, CRLF line
 //!   breaks, a BOM, a missing final newline) belongs to exactly one symbol body.
@@ -36,34 +37,20 @@ pub const SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-/// Sorted repo-relative paths of every HCL file under `root` (symlinks never followed).
+/// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for HCL under `root`:
+/// Git's view of the work tree inside one, else a plain walk; [`SKIP_DIRS`], symlinks and nested
+/// repositories skipped.
+pub(crate) fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
+    sace_host::WorkspaceDiscovery::new(root)
+        .select(is_hcl_path)
+        .skip_dirs(SKIP_DIRS)
+        .filter_ignored(false)
+        .root_gitignore(false)
+}
+
+/// Sorted repo-relative paths of every HCL file [`discovery`] lists under `root`.
 pub fn discover(root: &Path) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push((entry.path(), child));
-                }
-            } else if ft.is_file() && is_hcl_path(&child) {
-                out.push(child);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
+    discovery(root).discover().map(|listing| listing.paths)
 }
 
 /// The bodies import stores for `text`, in order (no bodies for empty text).

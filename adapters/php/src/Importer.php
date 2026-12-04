@@ -341,9 +341,9 @@ final class Importer
     {
         $out = [];
         $seen = [$cid => true];
-        $view->scopeToPath((string) ($view->containers[$cid]['path_meta'] ?? ''));
+        $scope = (string) ($view->containers[$cid]['path_meta'] ?? '');
         foreach (self::headerImports($view->containers[$cid]['external_imports'] ?? []) as $fqcn) {
-            $sid = $view->classSymbol($fqcn);
+            $sid = $view->classSymbol($fqcn, $scope);
             if ($sid === null) {
                 continue;
             }
@@ -353,7 +353,6 @@ final class Importer
                 $out[] = ['container_id' => $target, 'side_effect_only' => false];
             }
         }
-        $view->scopeTo(null);
         return $out;
     }
 

@@ -2016,6 +2016,7 @@ name = "sace-adapter-config"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
  "serde_json",
 ]
@@ -2025,6 +2026,7 @@ name = "sace-adapter-css"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
 ]
 
@@ -2043,6 +2045,7 @@ name = "sace-adapter-html"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
 ]
 
@@ -2051,6 +2054,7 @@ name = "sace-adapter-md"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
 ]
 
@@ -2095,6 +2099,7 @@ name = "sace-adapter-sql"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
 ]
 
@@ -2114,6 +2119,7 @@ name = "sace-adapter-text"
 version = "0.1.0"
 dependencies = [
  "sace-engine",
+ "sace-host",
  "sace-model",
 ]
 
@@ -2244,6 +2250,7 @@ dependencies = [
  "sace-adapter-text",
  "sace-engine",
  "sace-git",
+ "sace-host",
  "sace-mcp",
  "sace-model",
  "sace-server",

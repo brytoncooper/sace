@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
 };
 use tower_service::Service as _;
@@ -24,7 +23,7 @@ impl Drop for Scratch {
 }
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .current_dir(root)
         .args(args)
         .output()

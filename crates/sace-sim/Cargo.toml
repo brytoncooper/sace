@@ -35,6 +35,7 @@ sace-mcp.workspace = true
 sace-server.workspace = true
 sace-adapter-sql.workspace = true
 sace-adapter-md.workspace = true
+sace-host.workspace = true
 
 [lints]
 workspace = true

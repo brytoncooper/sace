@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct Adapter {
     child: Child,
@@ -18,7 +18,7 @@ struct Adapter {
 
 impl Adapter {
     fn spawn(state_dir: &Path) -> Adapter {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sace-adapter-rs"))
+        let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-adapter-rs"))
             .env_remove("SACE_RS_CAPTURE_OUT")
             .env_remove("SACE_RS_ENGINE")
             .env_remove("SACE_RS_SCOPE")

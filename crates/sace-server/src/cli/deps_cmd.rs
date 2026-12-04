@@ -3,7 +3,7 @@
 //! workspace projected from the branch; the updated manifest and lockfile land as one SACE commit.
 
 use super::Result;
-use super::new_cmd::{REMOTE_VALUES, Remote, post};
+use super::client::{LocalDaemonClient, REMOTE_VALUES, Remote};
 use super::options::Options;
 use sace_mcp::deps::{
     DepsAction, InstallPackagesRequest, MAX_PACKAGES, PackageManager, validate_request,
@@ -118,18 +118,13 @@ fn summary(reply: &Value) -> String {
 /// `sace deps`.
 pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
     let parsed = parse(args)?;
-    let client = parsed.remote.client(home)?;
-    let repo = if let Some(repo) = parsed.repo {
-        repo.to_string()
-    } else {
-        let (status, listing) = client.request_json("/v1/repos", None).await?;
-        if !status.is_success() {
-            return Err(format!("{status}: cannot list repositories").into());
-        }
-        super::select_repo(&listing, None)?.to_string()
+    let client = LocalDaemonClient::connect(home, &parsed.remote)?;
+    let repo = match parsed.repo {
+        Some(repo) => repo.to_string(),
+        None => client.repo(None).await?,
     };
     let path = format!("/v1/repos/{repo}/deps");
-    let reply = post(&client, &path, &payload(&parsed.request)?).await?;
+    let reply = client.post(&path, &payload(&parsed.request)?).await?;
     if parsed.json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     } else {

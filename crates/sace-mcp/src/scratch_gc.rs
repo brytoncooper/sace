@@ -608,7 +608,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
 
@@ -991,7 +991,7 @@ mod tests {
     #[test]
     fn real_os_probe_reaps_a_target_dir_of_an_exited_child() {
         let exe = std::env::current_exe().unwrap();
-        let mut child = Command::new(exe)
+        let mut child = sace_host::command(exe)
             .arg("--list")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -180,15 +180,12 @@ pub(crate) fn callers_coverage(
         "php",
         "ruby",
     ];
-    /// Languages served by `DynamicPartial` adapters (references matched by name / selector,
-    /// never type-checked; SFC templates are not fully typed).
-    const PARTIAL_ADAPTER_LANGUAGES: [&str; 9] = [
-        "markdown", "css", "html", "config", "sql", "hcl", "vue", "svelte", "astro",
-    ];
     let dynamic_dispatch = |lang: &str| DYNAMIC_DISPATCH_LANGUAGES.contains(&lang);
+    // Languages served by `DynamicPartial` adapters (references matched by name / selector,
+    // never type-checked; SFC templates are not fully typed) come from the adapter catalog.
     let partial = |lang: &str| {
         dynamic_dispatch(lang)
-            || PARTIAL_ADAPTER_LANGUAGES.contains(&lang)
+            || crate::adapter_catalog::soundness(lang) == SoundnessMode::DynamicPartial
             || (adapter.language() == lang
                 && adapter.soundness_mode() == SoundnessMode::DynamicPartial)
     };

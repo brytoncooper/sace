@@ -1,17 +1,7 @@
+use sace_mcp::adapter_catalog::{self, BuiltinAdapterSpec, Detection as Trigger};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-const BUILT_INS: [&str; 7] = [
-    "markdown=builtin",
-    "html=builtin",
-    "css=builtin",
-    "config=builtin",
-    "sql=builtin",
-    "hcl=builtin",
-    "text=builtin:**",
-];
 
 #[derive(Debug, serde::Serialize)]
 pub(super) struct Detection {
@@ -33,54 +23,70 @@ impl Detection {
 }
 
 pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .args(["ls-files", "-z"])
         .current_dir(root)
         .output()?;
     if !output.status.success() {
         return Err("git ls-files failed while detecting adapters".into());
     }
-    let mut languages = BTreeSet::new();
-    let mut project_roots = BTreeSet::new();
-    let mut enable_typescript = false;
-    let mut enable_sfc = false;
-    let mut enable_python = false;
     let paths = String::from_utf8_lossy(&output.stdout);
-    for path in paths.split_terminator('\0').map(Path::new) {
-        match path.extension().and_then(|value| value.to_str()) {
-            Some("rs") => {
-                languages.insert(("rust", "sace-adapter-rs", "", ""));
-            }
-            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => {
-                enable_typescript = true;
-            }
-            Some("vue" | "svelte" | "astro") => {
-                enable_sfc = true;
-            }
-            Some("py" | "pyi") => enable_python = true,
-            Some("qnt") => {
-                languages.insert((
-                    "quint",
-                    "sace-adapter-quint",
-                    "node",
-                    "sace-adapter-quint.js",
-                ));
-            }
-            Some("lean") => {
-                languages.insert(("lean", "sace-adapter-lean", "", ""));
-            }
-            _ => {}
+    let (enabled, project_roots) = detect_paths(paths.split_terminator('\0').map(Path::new));
+    let bin = home.join("bin");
+    let mut adapters = Vec::new();
+    let mut missing_adapters = Vec::new();
+    for spec in enabled {
+        if let Some(command) = spec.builtin_command() {
+            adapters.push(format!("{}={command}", spec.language));
+            continue;
         }
-        if matches!(
-            path.file_name().and_then(|value| value.to_str()),
-            Some(
-                "Cargo.toml"
-                    | "package.json"
-                    | "tsconfig.json"
-                    | "pyproject.toml"
-                    | "lakefile.lean"
-            )
-        ) && let Some(parent) = path.parent()
+        let Some(launcher) = spec.sidecar else {
+            continue;
+        };
+        let command = if let Some(executable) = program(&bin, launcher.executable) {
+            Some(json!([executable]))
+        } else if let Some((runtime, script)) = launcher.script
+            && bin.join(script).is_file()
+        {
+            program(&bin, runtime).map(|runtime| json!([runtime, bin.join(script)]))
+        } else {
+            None
+        };
+        if let Some(command) = command {
+            adapters.push(format!("{}={command}", spec.language));
+        } else {
+            missing_adapters.push(spec.language.into());
+        }
+    }
+    Ok(Detection {
+        adapters,
+        missing_adapters,
+        project_roots,
+    })
+}
+
+/// The catalog adapters a checkout holding `paths` needs (in catalog order: always-on
+/// built-ins, then those a tracked file's extension claims) and its project roots (the
+/// directories of catalog project markers, `.` for the top level).
+fn detect_paths<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+) -> (Vec<&'static BuiltinAdapterSpec>, BTreeSet<PathBuf>) {
+    let mut claimed = BTreeSet::new();
+    let mut project_roots = BTreeSet::new();
+    for path in paths {
+        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+            claimed.extend(
+                adapter_catalog::CATALOG
+                    .iter()
+                    .filter(|spec| spec.claims_extension(extension))
+                    .map(|spec| spec.language),
+            );
+        }
+        if path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .is_some_and(adapter_catalog::is_project_marker)
+            && let Some(parent) = path.parent()
         {
             project_roots.insert(if parent.as_os_str().is_empty() {
                 PathBuf::from(".")
@@ -89,40 +95,15 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
             });
         }
     }
-    let bin = home.join("bin");
-    let mut adapters = BUILT_INS
+    let enabled = adapter_catalog::CATALOG
         .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    if enable_typescript {
-        adapters.push("typescript=builtin".into());
-    }
-    if enable_sfc {
-        adapters.push("sfc=builtin".into());
-    }
-    if enable_python {
-        adapters.push("python=builtin".into());
-    }
-    let mut missing_adapters = Vec::new();
-    for (language, executable, runtime, script) in languages {
-        let command = if let Some(executable) = program(&bin, executable) {
-            Some(json!([executable]))
-        } else if !script.is_empty() && bin.join(script).is_file() {
-            program(&bin, runtime).map(|runtime| json!([runtime, bin.join(script)]))
-        } else {
-            None
-        };
-        if let Some(command) = command {
-            adapters.push(format!("{language}={command}"));
-        } else {
-            missing_adapters.push(language.into());
-        }
-    }
-    Ok(Detection {
-        adapters,
-        missing_adapters,
-        project_roots,
-    })
+        .filter(|spec| match spec.detection {
+            Trigger::Always => true,
+            Trigger::OnExtensions => claimed.contains(spec.language),
+            Trigger::Explicit => false,
+        })
+        .collect();
+    (enabled, project_roots)
 }
 
 /// `name` in `bin`, else on `PATH`, as the absolute path it was FOUND at: never canonicalized,
@@ -151,13 +132,12 @@ mod tests {
     use super::detect;
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
 
     fn git_init_with_files(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("sace-detect-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let init = Command::new("git")
+        let init = sace_host::command("git")
             .args(["init", "-q"])
             .current_dir(&root)
             .output()
@@ -170,7 +150,7 @@ mod tests {
             }
             fs::write(full, body).unwrap();
         }
-        let add = Command::new("git")
+        let add = sace_host::command("git")
             .args(["add", "--all"])
             .current_dir(&root)
             .output()
@@ -231,6 +211,63 @@ mod tests {
         assert!(!docs.adapters.iter().any(|a| a == "python=builtin"));
         assert!(docs.missing_adapters.is_empty());
         fs::remove_dir_all(&docs_repo).unwrap();
+    }
+
+    /// #248 / #200: every catalog extension enables exactly its catalog spec, and every
+    /// built-in route detection writes is one the registry parses and wires.
+    #[test]
+    fn detection_is_driven_by_the_adapter_catalog() {
+        use super::detect_paths;
+        use crate::registry::{parse_adapter_spec, spawn_adapters_checked};
+        use sace_mcp::adapter_catalog::{CATALOG, Detection};
+
+        let always: Vec<&str> = CATALOG
+            .iter()
+            .filter(|spec| spec.detection == Detection::Always)
+            .map(|spec| spec.language)
+            .collect();
+        let (none, roots) = detect_paths(std::iter::empty());
+        assert_eq!(
+            none.iter().map(|spec| spec.language).collect::<Vec<_>>(),
+            always
+        );
+        assert!(roots.is_empty());
+        for spec in CATALOG {
+            for ext in spec.extensions {
+                let file = format!("src/file.{ext}");
+                let (enabled, _) = detect_paths(std::iter::once(Path::new(&file)));
+                let extra: Vec<&str> = enabled
+                    .iter()
+                    .map(|enabled| enabled.language)
+                    .filter(|language| !always.contains(language))
+                    .collect();
+                assert_eq!(extra, [spec.language], "{file}");
+            }
+            for marker in spec.project_markers {
+                let file = format!("pkg/{marker}");
+                let (_, roots) = detect_paths(std::iter::once(Path::new(&file)));
+                assert!(roots.contains(Path::new("pkg")), "{marker}");
+            }
+        }
+        let all_files: Vec<String> = CATALOG
+            .iter()
+            .flat_map(|spec| spec.extensions.iter().map(|ext| format!("a.{ext}")))
+            .collect();
+        let (enabled, _) = detect_paths(all_files.iter().map(Path::new));
+        let routes: Vec<(String, Vec<String>)> = enabled
+            .iter()
+            .filter_map(|spec| {
+                spec.builtin_command()
+                    .map(|command| format!("{}={command}", spec.language))
+            })
+            .map(|raw| parse_adapter_spec(&raw).unwrap())
+            .collect();
+        assert!(
+            routes
+                .iter()
+                .any(|(language, argv)| language == "text" && argv == &["builtin:**".to_owned()])
+        );
+        spawn_adapters_checked(&routes, None, false).unwrap();
     }
 
     /// #221: a PATH hit is stored as found (the Homebrew / Volta symlink), not its target.

@@ -13,7 +13,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct McpClient {
     child: Child,
@@ -24,7 +24,7 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+        let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
             .args(args)
             .env_remove("SACE_MD_LINK_RATCHET")
             .stdin(Stdio::piped())
@@ -198,7 +198,7 @@ fn builtin_is_only_for_markdown() {
     let base = std::env::temp_dir().join(format!("sace-mcp-md-bad-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+    let out = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
         .args([
             "--db",
             base.join("x.db").to_str().unwrap(),
@@ -505,7 +505,7 @@ fn git_discovery_routes_only_visible_and_admitted_paths() {
     let root = std::env::temp_dir().join(format!("sace-routed-git-{}", std::process::id()));
     fs::create_dir_all(root.join("pkg")).unwrap();
     assert!(
-        Command::new("git")
+        sace_host::command("git")
             .args(["init", "-q"])
             .current_dir(&root)
             .status()

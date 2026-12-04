@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt as _;
@@ -178,7 +177,7 @@ fn rust_adapter_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
     let adapter_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/rs");
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let status = sace_host::command(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["build", "--quiet", "--locked"])
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
@@ -739,7 +738,7 @@ async fn export_pr_endpoint_enforces_commit_role_and_returns_report_for_ui() {
     let root = server.scratch.0.join("fixture");
     std::fs::create_dir(&root).expect("create git fixture root");
     let git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git")
+        let out = sace_host::command("git")
             .current_dir(dir)
             .args(args)
             .output()

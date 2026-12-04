@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::iter::Peekable;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::str::Chars;
 use thiserror::Error;
 
@@ -133,7 +133,7 @@ impl CommandRunner for SystemRunner {
             program: program.to_owned(),
             message,
         };
-        let output = Command::new(program)
+        let output = sace_host::command(program)
             .args(args)
             .stdin(Stdio::null())
             .env("GH_PROMPT_DISABLED", "1")

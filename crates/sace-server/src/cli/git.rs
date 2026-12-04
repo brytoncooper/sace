@@ -17,7 +17,7 @@ pub(super) fn checkout(
     home: &Path,
 ) -> super::Result<(String, PathBuf)> {
     if Path::new(target).exists() {
-        let output = Command::new("git")
+        let output = sace_host::command("git")
             .current_dir(target)
             .args(["rev-parse", "--show-toplevel"])
             .output()?;
@@ -68,7 +68,7 @@ pub(super) fn checkout(
             return Err("another clone already uses this repo id. Choose --repo <id>".into());
         }
     } else {
-        let mut command = Command::new("git");
+        let mut command = sace_host::command("git");
         command
             .args([
                 "-c",
@@ -101,7 +101,7 @@ fn repo_id(explicit: Option<&str>, fallback: Option<&str>) -> super::Result<Stri
 }
 
 pub(crate) fn origin_url(root: &Path, remote: &str) -> super::Result<String> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .current_dir(root)
         .args(["config", "--get", &format!("remote.{remote}.url")])
         .output()?;
@@ -156,7 +156,7 @@ pub(crate) fn upstream_remote(root: &Path, configured: Option<&str>) -> super::R
     if origin_url(root, "origin").is_ok() {
         return Ok("origin".into());
     }
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .current_dir(root)
         .arg("remote")
         .output()?;
@@ -228,7 +228,7 @@ fn prompt_credential(url: &str, username: Option<&str>) -> super::Result<Credent
     if username.is_some_and(|name| name.chars().any(char::is_control)) {
         return Err("Git username contains a control character".into());
     }
-    let mut child = Command::new("git")
+    let mut child = sace_host::command("git")
         .args(["credential", "fill"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -351,7 +351,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     struct Scratch(PathBuf);
 
@@ -362,7 +362,7 @@ mod tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) -> super::super::Result<()> {
-        let status = Command::new("git")
+        let status = sace_host::command("git")
             .current_dir(dir)
             .args(args)
             .stdout(Stdio::null())
@@ -407,7 +407,7 @@ mod tests {
             false,
             None,
         )?;
-        let mut fetch = Command::new("git");
+        let mut fetch = sace_host::command("git");
         configure_auth(&dir.0, &credential_url, &mut fetch)?;
         assert!(
             fetch
@@ -499,7 +499,7 @@ mod tests {
             false,
             Some("fixture-user"),
         )?;
-        let mut git = Command::new("git");
+        let mut git = sace_host::command("git");
         git.args(["credential", "fill"])
             .current_dir(&dir.0)
             .env("GIT_CONFIG_NOSYSTEM", "1")

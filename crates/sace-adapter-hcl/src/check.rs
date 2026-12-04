@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -1644,7 +1644,7 @@ fn run_cmd(
 ) -> io::Result<(ExitStatus, String, String)> {
     let out_p = scratch.join("stdout.txt");
     let err_p = scratch.join("stderr.txt");
-    let mut command = Command::new(bin);
+    let mut command = sace_host::command(bin);
     command
         .args(args)
         .current_dir(cwd)

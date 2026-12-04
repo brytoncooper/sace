@@ -31,7 +31,6 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -93,7 +92,7 @@ fn import_py(rel: &str, text: &str) -> Snapshot {
 fn assert_python_compiles(rel: &str, text: &str) {
     let dir = scratch("py-compile");
     write(&dir, rel, text);
-    let Ok(out) = Command::new("python3")
+    let Ok(out) = sace_host::command("python3")
         .arg("-c")
         .arg("import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')")
         .arg(dir.join(rel))

@@ -81,11 +81,11 @@ pub(crate) fn tsgo_command() -> std::process::Command {
     let bin = ts.join(".bin/tsgo");
     assert!(bin.exists(), "missing tsgo binary at {}", bin.display());
     if cfg!(windows) {
-        let mut cmd = std::process::Command::new("node");
+        let mut cmd = sace_host::command("node");
         cmd.arg(ts.join("@typescript/native-preview/bin/tsgo"));
         cmd
     } else {
-        std::process::Command::new(bin)
+        sace_host::command(bin)
     }
 }
 
@@ -102,7 +102,7 @@ pub(crate) fn symlink(target: impl AsRef<std::path::Path>, link: impl AsRef<std:
         let resolved = link.parent().unwrap().join(target);
         if resolved.is_dir() {
             if symlink_dir(target, link).is_err() {
-                let status = std::process::Command::new("cmd")
+                let status = sace_host::command("cmd")
                     .args(["/D", "/C", "mklink", "/J"])
                     .arg(link)
                     .arg(&resolved)

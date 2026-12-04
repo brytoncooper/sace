@@ -58,11 +58,11 @@ pub fn kill_descendants() {
         return;
     }
     let mut cmd = if cfg!(windows) {
-        let mut taskkill = Command::new("taskkill");
+        let mut taskkill = sace_host::command("taskkill");
         taskkill.args(taskkill_args(&pids));
         taskkill
     } else {
-        let mut kill = Command::new("kill");
+        let mut kill = sace_host::command("kill");
         kill.arg("-KILL").args(pids.iter().map(u32::to_string));
         kill
     };
@@ -203,7 +203,7 @@ pub fn live_descendants(root: u32, rows: &[ProcessRow]) -> Vec<u32> {
 /// The process table and the pid of the lister that produced it (it shows up as our child).
 fn process_table() -> Option<(Vec<ProcessRow>, u32)> {
     let mut cmd = if cfg!(windows) {
-        let mut ps = Command::new("powershell");
+        let mut ps = sace_host::command("powershell");
         ps.args([
             "-NoProfile",
             "-NonInteractive",
@@ -212,7 +212,7 @@ fn process_table() -> Option<(Vec<ProcessRow>, u32)> {
         ]);
         ps
     } else {
-        let mut ps = Command::new("ps");
+        let mut ps = sace_host::command("ps");
         ps.args(["-axo", "pid=,ppid="]);
         ps
     };
@@ -326,7 +326,7 @@ pub fn parse_tasklist_image(csv: &str, pid: u32) -> Option<String> {
 /// Both streams are read because the "no tasks" notice goes to stderr on some Windows builds:
 /// with stderr dropped, a dead parent would look like an empty, inconclusive answer forever.
 fn tasklist(pid: u32) -> Option<String> {
-    let mut cmd = Command::new("tasklist");
+    let mut cmd = sace_host::command("tasklist");
     cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
     let out = quiet(&mut cmd).stderr(Stdio::piped()).output().ok()?;
     if !out.status.success() {

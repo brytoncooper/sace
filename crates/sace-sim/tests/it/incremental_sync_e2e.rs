@@ -23,7 +23,6 @@ use sace_store_sqlite::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Line-oriented test language over `src/fNNN.txt`: each line `NAME CALLEE_ID...` is symbol
 /// `fNNN::NAME` of container `fNNN` with one `Calls` edge per callee id. Everything except
@@ -173,7 +172,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

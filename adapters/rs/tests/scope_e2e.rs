@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct Adapter {
     child: Child,
@@ -20,7 +20,7 @@ impl Adapter {
     }
 
     fn spawn_with(state_dir: &Path, env: &[(&str, &str)]) -> Adapter {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sace-adapter-rs"))
+        let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-adapter-rs"))
             .env_remove("SACE_RS_CAPTURE_OUT")
             .env_remove("SACE_RS_ENGINE")
             .env_remove("SACE_RS_SCOPE")

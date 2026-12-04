@@ -72,31 +72,21 @@ impl HclAdapter {
         snapshot.compute_id();
     }
 
-    fn import_paths(root: &Path, rels: &[String]) -> Result<Snapshot, String> {
+    /// Import the files [`project::discovery`] loaded (a non-UTF-8 file cannot round-trip
+    /// through a `String` body, so it stays out).
+    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-hcl");
         let mut snap = Snapshot::default();
-        let mut sorted: Vec<String> = rels
-            .iter()
-            .map(|r| r.trim_start_matches("./").replace('\\', "/"))
-            .filter(|r| is_hcl_path(r))
-            .collect();
-        sorted.sort();
-        sorted.dedup();
-        for rel in sorted {
-            let bytes =
-                std::fs::read(root.join(&rel)).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // A non-UTF-8 file cannot round-trip through a `String` body: leave it out.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
+        for (rel, text) in &loaded.files {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = project::build_file(&rel, &text, &path_slug);
+            let (ctr, syms) = project::build_file(rel, text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         Self::relink(&mut snap, None);
-        Ok(snap)
+        snap
     }
 
     /// Refs, contract and doc of `symbol` against `overlay`.
@@ -248,30 +238,13 @@ impl LanguageAdapter for HclAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let files = discover(root)?;
-        Self::import_paths(root, &files)
+        let loaded = project::discovery(Path::new(repo_root)).load_repo()?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let present: Vec<_> = rel_paths
-            .iter()
-            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
-            .filter(|relative| {
-                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
-                    let path = root.join(path);
-                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        if directory {
-                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
-                        } else {
-                            meta.is_file()
-                        }
-                    })
-                })
-            })
-            .collect();
-        Self::import_paths(root, &present)
+        let loaded = project::discovery(Path::new(repo_root)).load_files(rel_paths)?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

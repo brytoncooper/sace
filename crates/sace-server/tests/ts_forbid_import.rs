@@ -17,7 +17,7 @@ use sace_mcp::{McpServer, ToolRequest};
 use sace_model::Snapshot;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const POLICY: &str = "[policy]\n\n[[policy.forbid_import]]\nid = \"no-node-builtins\"\nfrom = [\"src/**\"]\nto = [\"node:\", \"child_process\"]\n";
 
@@ -138,7 +138,7 @@ impl Harness {
 
 fn checker_available() -> bool {
     ["tsgo", "tsc"].into_iter().any(|bin| {
-        Command::new(bin)
+        sace_host::command(bin)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

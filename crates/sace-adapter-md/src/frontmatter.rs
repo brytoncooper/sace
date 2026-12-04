@@ -258,43 +258,6 @@ pub(crate) fn scalar<'a>(fm: &'a FrontMatter, key: &str) -> Option<&'a str> {
     }
 }
 
-/// Minimal glob matcher (`*` within a segment, `**` across segments, `?` one char) used to
-/// list which snapshot files a Cursor rule applies to. Patterns without `/` match the file
-/// name at any depth (Cursor / gitignore behavior).
-pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.trim().trim_start_matches("./");
-    if pattern.is_empty() {
-        return false;
-    }
-    if !pattern.contains('/') {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        return match_here(pattern.as_bytes(), name.as_bytes());
-    }
-    match_here(pattern.as_bytes(), path.as_bytes())
-}
-
-fn match_here(p: &[u8], s: &[u8]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some(b'*') if p.get(1) == Some(&b'*') => {
-            // `**/` matches zero or more whole segments; a bare `**` matches anything.
-            let rest = if p.get(2) == Some(&b'/') {
-                &p[3..]
-            } else {
-                &p[2..]
-            };
-            (0..=s.len()).any(|k| {
-                (k == 0 || s[k - 1] == b'/' || p.get(2) != Some(&b'/')) && match_here(rest, &s[k..])
-            })
-        }
-        Some(b'*') => (0..=s.len())
-            .take_while(|k| *k == 0 || s[k - 1] != b'/')
-            .any(|k| match_here(&p[1..], &s[k..])),
-        Some(b'?') => !s.is_empty() && s[0] != b'/' && match_here(&p[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && match_here(&p[1..], &s[1..]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,15 +288,5 @@ mod tests {
         assert_eq!(lines, [2, 3, 4, 5], "{:?}", fm.errors);
         let fm = parse("---\ndescription: [a, b]\nalwaysApply: \"true\"\n---\n");
         assert_eq!(cursor_rule_errors(&fm).len(), 2);
-    }
-
-    #[test]
-    fn globs_match_paths() {
-        assert!(glob_matches("crates/**/*.rs", "crates/a/src/lib.rs"));
-        assert!(glob_matches("crates/**/*.rs", "crates/lib.rs"));
-        assert!(!glob_matches("crates/*.rs", "crates/a/lib.rs"));
-        assert!(glob_matches("*.php", "app/Http/Routes.php"));
-        assert!(glob_matches("docs/**", "docs/a/b.md"));
-        assert!(!glob_matches("src/?.ts", "src/ab.ts"));
     }
 }

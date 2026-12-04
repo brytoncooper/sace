@@ -860,7 +860,7 @@ mod pipeline {
         use std::fs::File;
         use std::io::{self, Read};
         use std::path::{Component, Path, PathBuf};
-        use std::process::{Command, ExitStatus};
+        use std::process::ExitStatus;
         use std::time::Duration;
 
         /// File name of the synthetic validation config, written beside the project's config.
@@ -1039,7 +1039,7 @@ mod pipeline {
             };
             let out = scratch.join("tool.stdout");
             let err = scratch.join("tool.stderr");
-            let mut command = Command::new(executable);
+            let mut command = sace_host::command(executable);
             command
                 .args(args)
                 .current_dir(sace_host::plain_path(root))

@@ -2,7 +2,6 @@ use sace_server::registry::{RegistryConfig, RepoHandle, RepoRegistry};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 const APP: &str =
@@ -21,7 +20,7 @@ impl Drop for Fixture {
 
 #[allow(clippy::unwrap_used)]
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .args(["-c", "color.ui=false", "-c", "core.hooksPath=/dev/null"])
         .args(args)
         .current_dir(root)

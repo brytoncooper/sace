@@ -1223,7 +1223,7 @@ fn warm_tsgo_server_crash_falls_back_to_cli() {
     let check = ids(&[&fp]);
     adapter.validate_scoped(&snap, &check).unwrap();
 
-    let killed = std::process::Command::new("pkill")
+    let killed = sace_host::command("pkill")
         .args(["-f", &format!("tsgo --api --cwd .*{token}")])
         .status()
         .unwrap();

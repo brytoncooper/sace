@@ -23,6 +23,35 @@ final class Composer
     public static int $reads = 0;
 
     /**
+     * Composer package root of repo-relative `$relPath`: the nearest directory at or above the
+     * file's own that holds a `composer.json`, never above `$root`. Returned repo-relative with a
+     * trailing `/` (`packages/billing/`), '' for the repo root itself, and null when there is no
+     * `composer.json` anywhere up the chain (or no root to look under).
+     *
+     * This is how monorepos of any framework (Laravel, Symfony, Drupal, plain Composer
+     * workspaces) are split into packages: each `composer.json` owns the files below it up to
+     * the next nested one.
+     */
+    public static function packageRoot(?string $root, string $relPath): ?string
+    {
+        if ($root === null || $root === '') {
+            return null;
+        }
+        $root = rtrim($root, '/');
+        $dir = dirname($relPath);
+        while (true) {
+            $dir = $dir === '.' || $dir === '/' ? '' : $dir;
+            if (is_file(($dir === '' ? $root : $root . '/' . $dir) . '/composer.json')) {
+                return $dir === '' ? '' : $dir . '/';
+            }
+            if ($dir === '') {
+                return null;
+            }
+            $dir = dirname($dir);
+        }
+    }
+
+    /**
      * Namespace prefix (with trailing `\`) => repo-relative directories (no trailing `/`),
      * longest prefix first. Empty when there is no readable `composer.json`.
      *

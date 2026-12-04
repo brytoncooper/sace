@@ -568,7 +568,7 @@ fn spawn_supervised(
 /// `kill -9 pid` (a crash / OOM-kill the supervisor did not cause).
 #[cfg(unix)]
 fn kill_pid(pid: u32) {
-    let status = std::process::Command::new("kill")
+    let status = sace_host::command("kill")
         .args(["-9", &pid.to_string()])
         .status()
         .unwrap();

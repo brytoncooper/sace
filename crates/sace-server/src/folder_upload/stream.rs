@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::OwnedMutexGuard;
@@ -1039,7 +1038,7 @@ fn initialize_git(dest_dir: &Path) -> Result<(), StreamUploadError> {
 }
 
 fn run_git(dest_dir: &Path, args: &[&str]) -> Result<(), StreamUploadError> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .args(args)
         .current_dir(dest_dir)
         .env("GIT_TERMINAL_PROMPT", "0")

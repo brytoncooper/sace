@@ -144,7 +144,7 @@ final class Renamer
             self::$methodRename = null;
             $qualified = null;
             if (Layout::isMethodSnippet($body)) {
-                $host = View::learnedHost($body);
+                $host = View::learnedHost($body)['fqcn'] ?? null;
                 $qualified = ($host ?? (str_contains($old, '::') ? substr($old, 0, (int) strrpos($old, '::')) : '?')) . '::' . Model::methodName($old);
             } elseif (str_contains($old, '::')) {
                 $qualified = $old;
@@ -200,7 +200,10 @@ final class Renamer
             return ['body' => $body, 'replacements' => 0];
         }
         $nodes = Parsing::flatten($parsed['stmts']);
-        $host = View::learnedHost($body);
+        $learned = View::learnedHost($body);
+        $host = $learned['fqcn'] ?? null;
+        // Classes are looked up in the package that declares the body's class (when known).
+        $scope = $learned['scope'] ?? null;
         if ($snippet) {
             foreach ($nodes as $n) {
                 if ($n instanceof Node\Stmt\Class_ && $n->name?->toString() === Layout::HOST) {
@@ -222,7 +225,7 @@ final class Renamer
                 $local[strtolower($cl->namespacedName->toString())] = ClassInfo::fromNode($cl, $cl->namespacedName->toString());
             }
         }
-        $lookup = static fn (string $fq) => $local[strtolower(ltrim($fq, '\\'))] ?? View::learnedClass($fq);
+        $lookup = static fn (string $fq) => $local[strtolower(ltrim($fq, '\\'))] ?? View::learnedClass($fq, $scope);
         $info = $host !== null ? $lookup($host) : null;
         $walker = CodeWalker::runWithScope($nodes, $host, $info?->parent, $info?->kind === 'trait', $lookup);
 
@@ -236,7 +239,7 @@ final class Renamer
                 continue;
             }
             // Calls through `$this` inside a closure count, exactly as they do for `refs`.
-            if ($isClass($f['fqcn']) || ($host !== null && strcasecmp(ltrim($f['fqcn'], '\\'), ltrim($host, '\\')) === 0 && self::sameHierarchy($host, $classPart))) {
+            if ($isClass($f['fqcn']) || ($host !== null && strcasecmp(ltrim($f['fqcn'], '\\'), ltrim($host, '\\')) === 0 && self::sameHierarchy($host, $classPart, $scope))) {
                 $at($f['node']->name->getStartFilePos(), $methodLen);
             }
         }
@@ -293,8 +296,8 @@ final class Renamer
         $at($start + 1 + $offset, $len);
     }
 
-    /** `$host` is `$class` or (by learned ClassInfo) extends / uses it. */
-    private static function sameHierarchy(string $host, string $class): bool
+    /** `$host` is `$class` or (by ClassInfo learned for package scope `$scope`) extends / uses it. */
+    private static function sameHierarchy(string $host, string $class, ?string $scope): bool
     {
         $want = strtolower(substr($class, (int) strrpos('\\' . $class, '\\')));
         $queue = [$host];
@@ -308,7 +311,7 @@ final class Renamer
             if (strtolower(substr($cls, (int) strrpos('\\' . $cls, '\\'))) === $want) {
                 return true;
             }
-            $info = View::learnedClass($cls);
+            $info = View::learnedClass($cls, $scope);
             if ($info === null) {
                 continue;
             }

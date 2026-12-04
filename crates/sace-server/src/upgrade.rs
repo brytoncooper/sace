@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 /// Runtime record `serve` writes into its data dir after binding (removed on clean exit).
@@ -544,7 +544,7 @@ fn usage_kind(usage: &str) -> Option<bool> {
 }
 
 fn cli_kind(binary: &Path) -> Result<bool, String> {
-    let out = Command::new(binary)
+    let out = sace_host::command(binary)
         .arg("--help")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1085,7 +1085,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Run an operator command (`--stop-command`) to completion; `Err` unless it exits 0.
 fn run_to_completion(command: &[String]) -> Result<(), String> {
     let (program, args) = command.split_first().ok_or("empty --stop-command")?;
-    let out = Command::new(program)
+    let out = sace_host::command(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1201,7 +1201,7 @@ fn spawn_detached(
         "cwd": cwd.to_string_lossy(),
         "env": env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
     });
-    let mut child = Command::new("powershell")
+    let mut child = sace_host::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1302,7 +1302,7 @@ fn spawn_detached(
         .open(log)
         .map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let child = Command::new(program)
+    let child = sace_host::command(program)
         .args(args)
         .current_dir(cwd)
         .env_clear()
@@ -1349,7 +1349,7 @@ fn wait_exit(pid: u32, timeout: Duration) -> bool {
 fn force_kill(pid: u32) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = sace_host::command("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1359,7 +1359,7 @@ fn force_kill(pid: u32) {
     #[cfg(unix)]
     {
         for signal in ["-TERM", "-KILL"] {
-            let _ = Command::new("kill")
+            let _ = sace_host::command("kill")
                 .args([signal, &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1375,14 +1375,14 @@ fn force_kill(pid: u32) {
 /// Stop one proxy (it has no children); `true` when it is gone.
 fn terminate(pid: u32) -> bool {
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
+    let _ = sace_host::command("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     #[cfg(unix)]
-    let _ = Command::new("kill")
+    let _ = sace_host::command("kill")
         .args(["-TERM", &pid.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1477,7 +1477,7 @@ fn host_processes() -> Vec<HostProcess> {
                   ForEach-Object { [pscustomobject]@{ pid = $_.ProcessId; exe = $_.ExecutablePath; \
                   command = $_.CommandLine; age_ms = [int64]((Get-Date) - $_.CreationDate).TotalMilliseconds } } | \
                   ConvertTo-Json -Compress";
-    let Ok(out) = Command::new("powershell")
+    let Ok(out) = sace_host::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1521,7 +1521,7 @@ fn host_processes() -> Vec<HostProcess> {
     ]
     .into_iter()
     .find_map(|(args, with_etime)| {
-        let out = Command::new("ps")
+        let out = sace_host::command("ps")
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())

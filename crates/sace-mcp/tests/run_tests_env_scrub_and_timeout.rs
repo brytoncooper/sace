@@ -32,7 +32,6 @@ use sace_model::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::Command;
 
 /// Set (to `1`) only in the re-exec'd probe child.
 const PROBE_ENV: &str = "SACE97_SCRUB_PROBE_CHILD";
@@ -263,7 +262,7 @@ fn scrub_probe_child() {
 #[test]
 fn run_tests_child_never_sees_server_secrets() {
     let exe = std::env::current_exe().expect("current test binary");
-    let out = Command::new(exe)
+    let out = sace_host::command(exe)
         .args([
             "scrub_probe_child",
             "--exact",
@@ -439,7 +438,7 @@ fn timeout_probe_child() {
 /// to observe `expected_ms` as the default timeout (and a killed `sleep 30`).
 fn run_timeout_probe(knobs: &[(&str, &str)], expected_ms: u64) {
     let exe = std::env::current_exe().expect("current test binary");
-    let out = Command::new(exe)
+    let out = sace_host::command(exe)
         .args([
             "timeout_probe_child",
             "--exact",

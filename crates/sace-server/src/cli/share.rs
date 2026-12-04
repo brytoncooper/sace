@@ -1,6 +1,6 @@
+use super::client::LocalDaemonClient;
 use super::{Options, Result, daemon, project, write_private};
 use crate::auth::{Role, TOKEN_PREFIX};
-use crate::proxy::HttpMcpClient;
 use crate::tls::serve_https;
 use axum::Router;
 use http::uri::Authority;
@@ -9,7 +9,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sace_model::sha256_hex;
 use std::net::{IpAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -69,23 +68,17 @@ impl<'a> Invite<'a> {
         })
     }
 
-    fn client(&self) -> Result<HttpMcpClient> {
+    fn client(&self) -> Result<LocalDaemonClient> {
         let url = format!("https://{}/v1/repos/{}/mcp", self.authority, self.repo);
-        Ok(HttpMcpClient::new_pinned(
-            &url,
-            self.token.into(),
-            self.fingerprint,
-        )?)
+        LocalDaemonClient::pinned(&url, self.token, self.fingerprint)
     }
 
     async fn verify(&self) -> Result<()> {
         let client = self.client()?;
         let path = format!("/v1/repos/{}/head", self.repo);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            daemon::request(&client, &path, None),
-        )
-        .await??;
+        tokio::time::timeout(Duration::from_secs(5), client.get(&path))
+            .await
+            .map_err(|_| format!("{} did not respond", self.authority))??;
         Ok(())
     }
 }
@@ -108,7 +101,7 @@ fn host() -> Result<String> {
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ] {
-        if let Ok(output) = Command::new(cli).args(["ip", "-4"]).output()
+        if let Ok(output) = sace_host::command(cli).args(["ip", "-4"]).output()
             && output.status.success()
             && let Ok(payload) = String::from_utf8(output.stdout)
             && let Ok(ip) = payload.trim().parse::<IpAddr>()
@@ -151,8 +144,8 @@ fn port() -> Result<u16> {
 pub(super) async fn share(home: &Path, options: &Options<'_>) -> Result<()> {
     let _lock = daemon::lock(home)?;
     let api = daemon::start(home).await?;
-    let status = daemon::request(&api, "/v1/repos", None).await?;
-    let repo = super::select_repo(&status, options.value("repo"))?;
+    let repo = api.repo(options.value("repo")).await?;
+    let repo = repo.as_str();
     let host = options
         .value("host")
         .map_or_else(host, |host| Ok(host.into()))?;
@@ -225,7 +218,7 @@ pub(super) async fn mcp(home: &Path, key: &str) -> Result<()> {
         .find_map(|line| line.strip_prefix(&prefix))
         .ok_or("saved remote not found")?;
     let uri: String = serde_json::from_str(uri).map_err(|_| "invalid saved remote")?;
-    crate::proxy::run_stdio_client(Invite::parse(&uri)?.client()?).await?;
+    crate::proxy::run_stdio_client(Invite::parse(&uri)?.client()?.into_http()).await?;
     Ok(())
 }
 

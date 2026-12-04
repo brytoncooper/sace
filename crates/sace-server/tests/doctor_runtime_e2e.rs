@@ -7,7 +7,6 @@
 use sace_server::{AppState, ServerConfig, auth, build_router, metrics, registry, tls};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -18,7 +17,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
 }
 
 fn git(root: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(root)
         .args([
@@ -119,7 +118,7 @@ async fn doctor(url: &str, token: &str, extra: &[&str]) -> (i32, Value) {
     args.extend(extra.iter().map(ToString::to_string));
     let token = token.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_sace-server"))
+        sace_host::command(env!("CARGO_BIN_EXE_sace-server"))
             .args(&args)
             .env("SACE_TOKEN", token)
             .output()
@@ -279,7 +278,7 @@ async fn run_tests_timeout_flag_is_accepted_and_rejects_zero() {
     // Zero is rejected at CLI validation before any network call.
     let url = server.url.clone();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_sace-server"))
+        sace_host::command(env!("CARGO_BIN_EXE_sace-server"))
             .args([
                 "doctor",
                 "--runtime",

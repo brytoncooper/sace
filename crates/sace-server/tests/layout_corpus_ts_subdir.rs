@@ -36,7 +36,7 @@ mod corpus {
 
     fn git(root: &Path, args: &[&str]) -> Vec<u8> {
         output(
-            Command::new("git")
+            sace_host::command("git")
                 .current_dir(root)
                 .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
                 .args(args),
@@ -163,7 +163,7 @@ mod corpus {
         fs::write(root.join(target), original).unwrap();
 
         let registered: Value = serde_json::from_slice(&output(
-            Command::new(env!("CARGO_BIN_EXE_sace-server"))
+            sace_host::command(env!("CARGO_BIN_EXE_sace-server"))
                 .args(["repo", "register", "--id", "corpus", "--data-dir"])
                 .arg(&data)
                 .arg("--root")

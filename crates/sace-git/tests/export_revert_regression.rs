@@ -79,7 +79,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -768,7 +768,7 @@ fn bridge_git_ignores_inherited_checkout_environment() {
 
     let co = Checkout::new("hostile-git-env");
     write_files(&co.repo, &[("a.txt", "modified\n")]);
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = sace_host::command(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "bridge_git_ignores_inherited_checkout_environment",
@@ -1316,7 +1316,7 @@ fn network_git_enforces_the_configured_deadline() {
         &co.repo,
         &["remote", "add", "origin", "ssh://example.invalid/repo"],
     );
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = sace_host::command(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "network_git_enforces_the_configured_deadline",
@@ -1731,7 +1731,7 @@ fn changed_files_report_non_utf8_paths_instead_of_mangling_them() {
 
     let checkout = Checkout::new("non-utf8");
     let plumbing = |args: &[&str], input: &[u8]| {
-        let mut child = Command::new("git")
+        let mut child = sace_host::command("git")
             .arg("-C")
             .arg(&checkout.repo)
             .args(args)

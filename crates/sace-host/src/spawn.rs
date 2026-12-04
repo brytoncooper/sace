@@ -103,7 +103,7 @@ pub fn spawn_bounded(command: &mut Command, timeout: Duration) -> io::Result<Bou
 pub fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
+        let _ = crate::command("kill")
             .args(kill_group_args(child.id()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -113,7 +113,7 @@ pub fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         if matches!(child.try_wait(), Ok(None)) {
-            let _ = Command::new("taskkill")
+            let _ = crate::command("taskkill")
                 .args(["/T", "/F", "/PID", &child.id().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -199,12 +199,12 @@ mod tests {
 mod unix_tests {
     use super::{spawn_bounded, spawn_in_group, wait_bounded};
     use std::fs;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::thread;
     use std::time::{Duration, Instant};
 
     fn alive(pid: &str) -> bool {
-        Command::new("kill")
+        crate::command("kill")
             .args(["-0", pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -214,7 +214,7 @@ mod unix_tests {
 
     #[test]
     fn a_quick_child_reports_its_own_status() {
-        let mut command = Command::new("sh");
+        let mut command = crate::command("sh");
         command.args(["-c", "exit 3"]);
         let exit = spawn_bounded(&mut command, Duration::from_secs(30)).unwrap();
         assert!(!exit.timed_out);
@@ -224,7 +224,7 @@ mod unix_tests {
 
     #[test]
     fn stdin_is_null_so_a_reader_never_blocks() {
-        let mut command = Command::new("sh");
+        let mut command = crate::command("sh");
         command.args(["-c", "cat >/dev/null"]);
         let exit = spawn_bounded(&mut command, Duration::from_secs(30)).unwrap();
         assert!(exit.success());
@@ -235,7 +235,7 @@ mod unix_tests {
         let pid_file =
             std::env::temp_dir().join(format!("sace-host-tree-{}.pid", std::process::id()));
         let _ = fs::remove_file(&pid_file);
-        let mut command = Command::new("sh");
+        let mut command = crate::command("sh");
         command
             .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
             .arg(&pid_file);
@@ -264,7 +264,7 @@ mod unix_tests {
         reason = "the test measures the real wall time the bounded wait took"
     )]
     fn a_timed_out_wait_ends_near_its_wall_clock_deadline() {
-        let mut command = Command::new("sh");
+        let mut command = crate::command("sh");
         command.args(["-c", "exec sleep 30"]);
         let mut child = spawn_in_group(&mut command).unwrap();
         let start = Instant::now();

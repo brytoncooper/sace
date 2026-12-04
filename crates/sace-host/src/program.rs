@@ -69,7 +69,23 @@ pub fn resolve_program(name: &str, project: Option<ProjectBins<'_>>) -> Option<P
 
 /// A `Command` for `name` ([`resolve_program`]), else for `name` itself.
 pub fn program_command(name: &str, project: Option<ProjectBins<'_>>) -> Command {
-    Command::new(resolve_program(name, project).unwrap_or_else(|| PathBuf::from(name)))
+    command(resolve_program(name, project).unwrap_or_else(|| PathBuf::from(name)))
+}
+
+/// The ONE place a [`Command`] is constructed (#135, #237).
+///
+/// `std::process::Command::new` is a `disallowed-methods` entry in every `clippy.toml`, so every
+/// external tool SACE starts goes through `sace-host`: the program is handed over as a
+/// [`plain_path`] (never a verbatim `\\?\` path, which `cmd.exe` silently mis-resolves). Use
+/// [`program_command`] to also resolve a bare name through a project's own tool directories and
+/// `PATHEXT`, and [`crate::spawn_bounded`] / [`crate::spawn_in_group`] to run it with a deadline
+/// and whole-tree kill.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sace-host is the single sanctioned constructor of std::process::Command (#237)"
+)]
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    Command::new(plain_path(Path::new(program.as_ref())))
 }
 
 /// [`resolve_program`] over explicit inputs: `path_var` / `pathext` are the `PATH` / `PATHEXT`

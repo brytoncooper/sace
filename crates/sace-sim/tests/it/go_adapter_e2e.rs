@@ -33,7 +33,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 const FIXTURE_REL: &str = "adapters/go/testdata/sample-mod";
@@ -1028,7 +1027,7 @@ fn go_bin() -> Option<String> {
     static GO: OnceLock<Option<String>> = OnceLock::new();
     GO.get_or_init(|| {
         let bin = std::env::var("SACE_GO").unwrap_or_else(|_| "go".to_string());
-        let ok = Command::new(&bin)
+        let ok = sace_host::command(&bin)
             .arg("version")
             .output()
             .is_ok_and(|o| o.status.success());
@@ -1046,7 +1045,7 @@ fn go_bin() -> Option<String> {
 
 /// Run `go <args>` natively in `dir` (outside SACE) and assert success.
 fn go_native_ok(go: &str, dir: &Path, args: &[&str]) {
-    let out = Command::new(go)
+    let out = sace_host::command(go)
         .args(args)
         .current_dir(dir)
         .env("GOFLAGS", "-mod=mod")
@@ -1999,7 +1998,7 @@ fn go_adapter_real_sidecar_imports_fixture_when_go_is_installed() {
         };
         let out_dir = unique_tmp("go_sidecar_bin");
         let bin = out_dir.join("sace-adapter-go");
-        let build = Command::new(&go)
+        let build = sace_host::command(&go)
             .args(["build", "-o", bin.to_str().unwrap(), "."])
             .current_dir(&main_dir)
             .output()

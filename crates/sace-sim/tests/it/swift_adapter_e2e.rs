@@ -35,7 +35,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const FIXTURE_REL: &str = "adapters/swift/Tests/Fixtures/SamplePkg";
 const MANIFEST: &str = "Package.swift";
@@ -943,7 +942,7 @@ fn swift_adapter_xcodebuild_narrows_to_core_tests_target() {
 
 /// `swift --version` succeeds: a Swift toolchain is installed.
 fn swift_toolchain() -> Option<String> {
-    let out = Command::new("swift").arg("--version").output().ok()?;
+    let out = sace_host::command("swift").arg("--version").output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -978,7 +977,7 @@ fn swift_adapter_live_toolchain_builds_tests_and_imports_fixture() {
     copy_tree(&fixture_dir(), &scratch);
 
     let run = |args: &[&str]| {
-        let out = Command::new("swift")
+        let out = sace_host::command("swift")
             .args(args)
             .current_dir(&scratch)
             .output()

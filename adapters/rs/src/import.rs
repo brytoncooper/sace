@@ -67,28 +67,6 @@ fn respect_gitignore() -> bool {
     )
 }
 
-pub fn git_ls(root: &Path, args: &[&str]) -> Option<BTreeSet<String>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z"])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(
-        out.stdout
-            .split(|b| *b == 0)
-            .filter(|n| !n.is_empty())
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .collect(),
-    )
-}
-
 /// What git knows under `root`, as `root`-relative `/` paths.
 #[derive(Debug, Default)]
 pub struct GitFiles {
@@ -106,8 +84,11 @@ pub fn git_files(root: &Path) -> Option<GitFiles> {
     if !respect_gitignore() {
         return None;
     }
-    let tracked = git_ls(root, &["--cached"])?;
-    let untracked = git_ls(root, &["--others", "--exclude-standard"])?;
+    let ls = |args: &[&str]| {
+        sace_host::git_ls_files(root, args, sace_host::DEFAULT_GIT_TIMEOUT).map(|l| l.paths)
+    };
+    let tracked = ls(&["--cached"])?;
+    let untracked = ls(&["--others", "--exclude-standard"])?;
     if tracked.is_empty() && untracked.is_empty() {
         return None;
     }
@@ -146,6 +127,7 @@ pub fn untracked_in_skipped_dir(root: &Path, rel: &str) -> bool {
 pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
     let user = user_excluded_dirs();
     if let Some(git) = git_files(root) {
+        let safe = sace_host::WorkspaceDiscovery::new(root);
         let keep = |rel: &String, tracked: bool| {
             let parts: Vec<&str> = rel.split('/').collect();
             let Some((file, dirs)) = parts.split_last() else {
@@ -154,8 +136,9 @@ pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
             file.ends_with(".rs")
                 && !dirs.iter().any(|d| d.starts_with('.') || user.contains(*d))
                 && (tracked || !untracked_in_skipped_dir(root, rel))
-                // `--cached` also lists files deleted from the working tree.
-                && fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.is_file())
+                // `--cached` also lists files deleted from the working tree; symlinks and files
+                // inside nested repositories are refused.
+                && safe.check_path(rel).is_ok()
         };
         let mut out: BTreeSet<String> = git
             .tracked
@@ -166,30 +149,13 @@ pub fn walk_rs_files(root: &Path) -> Result<Vec<String>, String> {
         out.extend(git.untracked.iter().filter(|rel| keep(rel, false)).cloned());
         return Ok(out.into_iter().collect());
     }
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rd = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            let ft = match ent.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let path = ent.path();
-            if ft.is_dir() {
-                if skip_walked_dir(&path, &name, &user) {
-                    continue;
-                }
-                stack.push(path);
-            } else if ft.is_file() && name.ends_with(".rs") {
-                let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
+    sace_host::WorkspaceDiscovery::new(root)
+        .select(|rel| rel.ends_with(".rs"))
+        .git(false)
+        .root_gitignore(false)
+        .skip_dir_if(|dir, rel| skip_walked_dir(dir, rel.rsplit('/').next().unwrap_or(rel), &user))
+        .discover()
+        .map(|listing| listing.paths)
 }
 
 fn unique_id(taken: &mut BTreeSet<String>, candidates: &[String], salt: &str) -> String {
@@ -487,7 +453,7 @@ mod tests {
         write(&root, "target/debug/build.rs", "fn main() {}\n");
         write(&root, ".gitignore", "generated/\n");
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            sace_host::command("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)
@@ -524,7 +490,7 @@ mod tests {
         );
         write(&root, ".gitignore", "**/target/\n!src/target/mod.rs\n");
         let git = |args: &[&str]| {
-            std::process::Command::new("git")
+            sace_host::command("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)

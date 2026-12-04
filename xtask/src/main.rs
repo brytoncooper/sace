@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 /// Lean tokens that weaken a proof: `sorry`/`admit` leave goals open; a user `axiom` adds an
@@ -355,7 +355,7 @@ fn check_ui(root: &Path) -> Result<usize> {
             findings.join(", ")
         ));
     }
-    let status = Command::new("node")
+    let status = sace_host::command("node")
         .arg(ui.join("build.mjs"))
         .arg("--check")
         .current_dir(root)

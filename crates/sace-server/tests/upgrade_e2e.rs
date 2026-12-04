@@ -8,7 +8,7 @@ use sace_server::{auth, registry, upgrade};
 use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ fn scratch_dir(tag: &str) -> PathBuf {
 }
 
 fn git(root: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(root)
         .args(["-c", "user.name=up", "-c", "user.email=up@example.invalid"])
@@ -50,7 +50,7 @@ fn free_port() -> u16 {
 /// there the copy is re-signed ad hoc under another identifier, which keeps it valid.
 fn make_distinct_build(binary: &Path) {
     if cfg!(target_os = "macos") {
-        let out = Command::new("codesign")
+        let out = sace_host::command("codesign")
             .args([
                 "--force",
                 "--sign",
@@ -140,7 +140,7 @@ impl Fixture {
     /// and answers.
     fn start_server(&self, env: &[(&str, &Path)]) -> u32 {
         let bind = self.url.trim_start_matches("http://").to_string();
-        let child = Command::new(&self.installed)
+        let child = sace_host::command(&self.installed)
             .envs(env.iter().copied())
             .args([
                 "serve",
@@ -185,7 +185,7 @@ impl Fixture {
 
     /// A long-lived `proxy` of the installed binary (an MCP client that is still connected).
     fn start_proxy(&self) -> Child {
-        Command::new(&self.installed)
+        sace_host::command(&self.installed)
             .args(["proxy", "--url", &format!("{}/v1/repos/live/mcp", self.url)])
             .env("SACE_TOKEN", &self.token)
             .stdin(Stdio::piped())
@@ -197,7 +197,7 @@ impl Fixture {
 
     /// Run `upgrade --json` FROM the installed binary; returns (exit code, report).
     fn upgrade(&self, extra: &[&str]) -> (i32, Value) {
-        let out = Command::new(&self.installed)
+        let out = sace_host::command(&self.installed)
             .args(["upgrade", "--json", "--repo", "live", "--url", &self.url])
             .arg("--from")
             .arg(&self.new_binary)

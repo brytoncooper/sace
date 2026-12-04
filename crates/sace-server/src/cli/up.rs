@@ -1,3 +1,4 @@
+use super::client::{self, LocalDaemonClient};
 use super::{Options, Result, daemon, detection, git, project, write_private};
 use crate::auth::Role;
 use serde_json::{Value, json};
@@ -9,11 +10,11 @@ pub(super) fn project_token(home: &Path, repo: &str) -> Result<PathBuf> {
     Ok(home.join("projects").join(format!("{repo}.token")))
 }
 
-async fn wait_import(api: &crate::proxy::HttpMcpClient, repo: &str) -> Result<()> {
+async fn wait_import(api: &LocalDaemonClient, repo: &str) -> Result<()> {
     let url = format!("/v1/repos/{repo}/import-status");
     tokio::time::timeout(Duration::from_mins(30), async {
         loop {
-            let status = daemon::request(api, &url, None).await?;
+            let status = api.get(&url).await?;
             match status.pointer("/import/state").and_then(Value::as_str) {
                 Some("succeeded") => return Ok(()),
                 Some("failed") => {
@@ -75,7 +76,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
         (repo, root, bridge_remote)
     };
     let api = daemon::start(home).await?;
-    let count = daemon::request(&api, "/v1/repos", None).await?;
+    let count = api.get("/v1/repos").await?;
     let found = count["repos"].as_array().and_then(|rows| {
         rows.iter().find(|row| {
             row["repo_id"]
@@ -113,7 +114,7 @@ pub(super) async fn up(home: &Path, args: &Options<'_>) -> Result<()> {
             "async_import": true,
             "auto_sync_secs": auto_sync_secs,
         });
-        daemon::request(&api, "/v1/repos", Some(&request)).await?;
+        api.post("/v1/repos", &request).await?;
         wait_import(&api, &repo).await?;
     }
     connect(home, &root, &repo, None, profile, !args.flag("no-agent-md"))?;
@@ -148,7 +149,7 @@ pub(super) async fn mcp(
 ) -> Result<()> {
     let token = std::fs::read_to_string(project_token(home, repo)?)?;
     crate::proxy::run_stdio_proxy(crate::proxy::ProxyConfig {
-        endpoint_url: mcp_endpoint(daemon::bind()?, repo, profile),
+        endpoint_url: mcp_endpoint(client::bind()?, repo, profile),
         bearer_token: token,
         ca_pem: None,
         max_retries: 3,
