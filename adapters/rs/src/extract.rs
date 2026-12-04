@@ -242,7 +242,8 @@ pub fn collapse(s: &str) -> String {
 /// `order_rank` carries the number of slot imports before it, and the last item's the number
 /// after it (see [`crate::project::IMPORT_SLOT_SHIFT`]); a file whose imports all precede its
 /// items keeps the dense ranks `0..n`. In a run of `use` items, a blank-line gap is
-/// kept as leading whitespace on the following import.
+/// kept as leading whitespace on the following import. Trivia after the last element (an
+/// appended comment) stays attached to that element, so it round-trips byte-exactly (#260).
 pub fn extract_file(src: &str) -> RawFile {
     let (base, shebang, file) = match parse_source(src) {
         Ok(v) => v,
@@ -284,7 +285,7 @@ pub fn extract_file(src: &str) -> RawFile {
     let mut slots_before = 0u64;
     let mut rank = 0usize;
     let mut prev_is_use = false;
-    for item in &file.items {
+    for (index, item) in file.items.iter().enumerate() {
         let (s, e) = span_range(item.span(), base);
         let a = attach_start(src, prev_end, s);
         let is_use = matches!(item, Item::Use(_));
@@ -295,7 +296,10 @@ pub fn extract_file(src: &str) -> RawFile {
             } else {
                 a
             };
-        let text = src[start..e].to_string();
+        let mut text = src[start..e].to_string();
+        if index + 1 == file.items.len() {
+            text.push_str(src[e..].trim_end());
+        }
         prev_end = e;
         prev_is_use = is_use;
         match item_info(item, rank) {
@@ -340,6 +344,15 @@ pub fn extract_file(src: &str) -> RawFile {
     header.append(&mut pending);
     out.external_imports.extend(slotted);
     out.external_imports.extend(header);
+    if file.items.is_empty() {
+        // No item: the trivia joins the last shebang / inner attribute, else stands alone.
+        let tail = src[prev_end..].trim_end();
+        match out.external_imports.last_mut() {
+            Some(last) => last.push_str(tail),
+            None if !tail.is_empty() => out.external_imports.push(tail.trim_start().to_string()),
+            None => {}
+        }
+    }
     out
 }
 

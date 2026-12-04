@@ -453,6 +453,13 @@ impl McpServer {
         let reordered = rewritten(|r| !r.content);
         let deleted = ids(&plan.deletes);
         let overwritten = plan.create_container.is_none();
+        // Content that re-imports to the live file stages nothing: report a no-op, never
+        // `staged: true` followed by an empty commit (#260).
+        let changed = !overwritten
+            || plan.imports.is_some()
+            || !plan.deletes.is_empty()
+            || !plan.rewrites.is_empty()
+            || !plan.creates.is_empty();
         let imports_updated = plan.imports.is_some();
         let cid = plan.container_id.clone();
         let touched = BTreeSet::from([cid.clone()]);
@@ -490,7 +497,8 @@ impl McpServer {
         let diagnostics = self.commit_engine.validate_staged(store, adapter, tx_id)?;
         Ok(json!({
             "ok": true,
-            "staged": true,
+            "staged": changed,
+            "no_op": !changed,
             "path": plan.path,
             "container_id": cid,
             "language": plan.language,
