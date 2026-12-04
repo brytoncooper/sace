@@ -25,7 +25,7 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  # Decide which path-filtered formal jobs (lean4, quint) must run.
+  # Decide which path-filtered jobs must run (formal suites: lean4, quint).
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
