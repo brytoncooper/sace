@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
-use crate::registry::{RepoEntry, TRACKING_REF};
+use crate::registry::RepoEntry;
 use crate::rest::{RestError, authorize};
 use crate::scheduler::JobLane;
 use crate::telemetry::{self, MetricEvent, StatsFilter};
@@ -439,11 +439,13 @@ impl StatusRuntime {
         &self,
         entry: &RepoEntry,
         store: &SqliteStore,
+        tracking_ref: &str,
     ) -> Result<GraphStatus, StoreError> {
         let key = GraphKey {
             db_path: entry.db_path.clone(),
             target: store.status_ref_head(TARGET_REF)?,
-            tracking: store.status_ref_head(TRACKING_REF)?,
+            tracking: store.status_ref_head(tracking_ref)?,
+            tracking_ref: tracking_ref.to_owned(),
             refs: store.list_refs(),
         };
         let cached = self
@@ -508,6 +510,9 @@ struct GraphKey {
     db_path: PathBuf,
     target: Option<String>,
     tracking: Option<String>,
+    /// The resolved `[bridges.git]` tracking ref (#194): part of the key, so editing
+    /// `sace.toml` / `local.toml` re-ranks the branches.
+    tracking_ref: String,
     refs: BTreeMap<String, String>,
 }
 
@@ -640,7 +645,7 @@ fn graph_status(
     key: &GraphKey,
     branch_stats: &crate::branch_stats::BranchStatsCache,
 ) -> Result<GraphStatus, StoreError> {
-    let mut branches = collect_branches(&key.refs);
+    let mut branches = collect_branches(&key.refs, &key.tracking_ref);
     for branch in &mut branches {
         let stats = branch_stats.get_or_compute(store, &branch.commit_id, key.target.as_deref());
         branch.symbols_added = stats.symbols_added;
@@ -769,7 +774,7 @@ fn recent_commits_use_sequence_before_timestamp() -> Result<(), Box<dyn std::err
     let upstream_id = store.put_commit(upstream)?;
     let refs = BTreeMap::from([
         (TARGET_REF.to_owned(), local_id),
-        (TRACKING_REF.to_owned(), upstream_id.clone()),
+        ("origin-main".to_owned(), upstream_id.clone()),
     ]);
 
     let commits = collect_recent_commits(&store, &refs);
@@ -807,12 +812,12 @@ fn append_trunk_anchor(
     }
 }
 
-fn collect_branches(refs: &BTreeMap<String, String>) -> Vec<BranchStatus> {
+fn collect_branches(refs: &BTreeMap<String, String>, tracking_ref: &str) -> Vec<BranchStatus> {
     let mut branches: Vec<BranchStatus> = refs
         .iter()
         .map(|(name, commit_id)| BranchStatus {
             is_default: name == TARGET_REF,
-            is_tracking: name == TRACKING_REF,
+            is_tracking: name == tracking_ref,
             name: name.clone(),
             commit_id: commit_id.clone(),
             ..BranchStatus::default()
@@ -1143,7 +1148,8 @@ fn repo_status(
     let (db_health, graph, leases, lease_agents, git_sync, policy) =
         match SqliteStore::open_status_reader(&entry.db_path) {
             Ok(store) => {
-                let graph = state.status.repo_graph(entry, &store);
+                let target = resolved_git_target(state, entry, &store);
+                let graph = state.status.repo_graph(entry, &store, &target.tracking_ref);
                 let leases = store.status_live_leases(now_ms).ok();
                 let lease_agents = store
                     .list_active_txs(None)
@@ -1163,7 +1169,7 @@ fn repo_status(
                     .unwrap_or_default();
                 let git_sync = graph.as_ref().map_or_else(
                     |_| json!({"state": "unavailable"}),
-                    |graph| git_sync_status(state, entry, &store, graph),
+                    |graph| git_sync_status(state, entry, &store, graph, &target),
                 );
                 let health = if graph.is_ok() && leases.is_some() {
                     "healthy"
@@ -1356,10 +1362,51 @@ fn adapter_status(
         .collect()
 }
 
+/// The repo's resolved `[bridges.git]` target (#193, #194): what the UI draws as the Git row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedGitTarget {
+    remote: String,
+    branch: String,
+    tracking_ref: String,
+    /// Why `sace.toml` / `local.toml` could not be resolved; the built-in target is shown then.
+    config_error: Option<String>,
+}
+
+/// `[bridges.git]` through the one strict resolver shared with `export_pr`, `git pull` and the
+/// background sync ([`crate::repo_layout::git_bridge_strict`]). Status never fails on a bad
+/// config: it reports the built-in `origin` / `main` / `origin-main` plus `config_error`.
+fn resolved_git_target(
+    state: &AppState,
+    entry: &RepoEntry,
+    store: &SqliteStore,
+) -> ResolvedGitTarget {
+    let resolved = crate::repo_layout::git_bridge_strict(
+        store,
+        &state.registry.config().data_dir,
+        &entry.repo_id,
+    );
+    let (bridge, config_error) = match resolved {
+        Ok(bridge) => (bridge, None),
+        Err(error) => (sace_mcp::repo_config::GitBridge::default(), Some(error)),
+    };
+    let target = bridge.export_target();
+    ResolvedGitTarget {
+        remote: target.remote,
+        branch: target.branch,
+        tracking_ref: target.tracking_ref,
+        config_error,
+    }
+}
+
 #[derive(Serialize)]
 struct GitSyncStatus<'a> {
     state: &'static str,
-    tracking_ref: &'static str,
+    /// The resolved `[bridges.git]` remote / branch / SACE tracking ref (#194).
+    remote: &'a str,
+    branch: &'a str,
+    tracking_ref: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_error: Option<&'a str>,
     last_synced_git_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_synced_at_ms: Option<u64>,
@@ -1376,9 +1423,10 @@ fn git_sync_status(
     entry: &RepoEntry,
     store: &SqliteStore,
     graph: &GraphStatus,
+    target: &ResolvedGitTarget,
 ) -> Value {
     let git_sha = store
-        .get_git_ref_cursor(TRACKING_REF)
+        .get_git_ref_cursor(&target.tracking_ref)
         .ok()
         .flatten()
         .map(|(sha, _)| sha);
@@ -1390,7 +1438,7 @@ fn git_sync_status(
         .and_then(|last| last["conflicts"].as_array())
         .map(Vec::len);
     let conflicts = store
-        .status_ref_head(TRACKING_REF)
+        .status_ref_head(&target.tracking_ref)
         .ok()
         .flatten()
         .and_then(|tracking| state.status.conflict_count(&entry.repo_id, &tracking))
@@ -1405,7 +1453,10 @@ fn git_sync_status(
         .or(auto_sync_last_attempt_ms);
     json!(GitSyncStatus {
         state: sync_state(graph.ahead, graph.behind, conflicts),
-        tracking_ref: TRACKING_REF,
+        remote: &target.remote,
+        branch: &target.branch,
+        tracking_ref: &target.tracking_ref,
+        config_error: target.config_error.as_deref(),
         last_synced_git_sha: git_sha,
         last_synced_at_ms,
         auto_sync_interval_seconds: auto_sync
@@ -2201,7 +2252,7 @@ mod tests {
             .expect("main ref");
 
         let refs = store.list_refs();
-        let branches = collect_branches(&refs);
+        let branches = collect_branches(&refs, "origin-main");
         assert_eq!(branches.len(), 3);
         assert_eq!(branches[0].name, "main");
         assert!(branches[0].is_default);

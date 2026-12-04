@@ -62,6 +62,10 @@ tower-service = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pemfile = "2"
+# #244: the OS trust store in process, honoring macOS keychain trust settings (std cannot read
+# them; the old `/usr/bin/security find-certificate -a -p` export re-trusted *Never Trust* roots)
+# and the Windows ROOT stores without a PowerShell child. Apache-2.0 OR ISC OR MIT.
+rustls-native-certs = "0.8"
 
 
 

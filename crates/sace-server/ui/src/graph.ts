@@ -599,11 +599,21 @@ function saceBranches(repo: RepoStatus): GraphBranch[] {
   return branches;
 }
 
+/** The repo's resolved `[bridges.git]` target from `/v1/status` (issue 194); empty strings when the
+ *  server reports none, so no remote or branch name is ever assumed. */
+function gitTarget(repo: RepoStatus | undefined): { remote: string; branch: string; trackingRef: string; remoteRef: string } {
+  const sync = repo?.git_sync;
+  const remote = sync?.remote || "";
+  const branch = sync?.branch || "";
+  return { remote, branch, trackingRef: sync?.tracking_ref || "", remoteRef: remote && branch ? remote + "/" + branch : "" };
+}
+
 function gitBranches(repo: RepoStatus, history: readonly CommitEntry[]): { branches: GraphBranch[]; mainName: string } {
   const state = historyFor(repo.repo_id).git;
   const branches: GraphBranch[] = Array.from(state.branches, ([name, commitId]) => ({ name, commit_id: commitId, git: true }));
   const names = new Set(branches.map(branch => branch.name));
-  const mainName = [state.defaultBranch, "main", "master", "origin/main", "origin/master"]
+  const target = gitTarget(repo);
+  const mainName = [state.defaultBranch, target.branch, target.remoteRef, "main", "master"]
     .find((name): name is string => !!name && names.has(name)) || state.defaultBranch || "main";
   if (!names.has(mainName)) {
     const head: GraphBranch = { name: mainName, git: true };
@@ -647,15 +657,17 @@ function buildLayout(repo: RepoStatus, viewportWidth: number, query: string): La
   const main: GraphBranch = branches.find(branch => branch.name === mainName)
     || { name: mainName, ...(fallbackHead ? { commit_id: fallbackHead } : {}), git: gitMode };
   const pinGit = source === "combined";
-  const tracking = branches.find(branch => branch.name === (repo.git_sync?.tracking_ref || "origin-main"))
+  const target = gitTarget(repo);
+  const tracking = (target.trackingRef ? branches.find(branch => branch.name === target.trackingRef) : undefined)
     || branches.find(branch => isGitTracking(branch, repo));
   const others = branches.filter(branch => branch.name !== main.name && !(pinGit && isGitTracking(branch, repo)));
   const gitRefs = historyFor(repo.repo_id).git.branches;
-  const originSha = gitRefs.get("origin/main") || gitRefs.get("origin-main") || repo.git_sync?.last_synced_git_sha;
+  const originSha = (target.remoteRef ? gitRefs.get(target.remoteRef) : undefined)
+    || (target.trackingRef ? gitRefs.get(target.trackingRef) : undefined) || repo.git_sync?.last_synced_git_sha;
   const gitCommits = new Map(git.map(commit => [commit.commit_id, commit]));
   const originHistory = ancestry(gitCommits, originSha ?? undefined, false);
   const zoneCommits = pinGit ? git.filter(commit => originHistory.has(commit.commit_id) && !commits.has(commit.commit_id)) : [];
-  const origin: GraphBranch = { name: tracking?.name || "origin-main", git: true,
+  const origin: GraphBranch = { name: tracking?.name || target.trackingRef || target.remoteRef || "Git", git: true,
     ...(originSha || tracking?.commit_id ? { commit_id: originSha || tracking?.commit_id } : {}) };
   const gitLane: Lane | null = pinGit && matches(origin) ? {
     branch: origin,
@@ -817,8 +829,8 @@ function buildLayout(repo: RepoStatus, viewportWidth: number, query: string): La
 
 function isGitTracking(branch: GraphBranch | undefined, repo: RepoStatus | undefined): boolean {
   if (!branch) return false;
-  const tracking = repo?.git_sync?.tracking_ref;
-  return Boolean(branch.is_tracking || branch.name === "origin-main" || (tracking && branch.name === tracking));
+  const tracking = gitTarget(repo).trackingRef;
+  return Boolean(branch.is_tracking || (tracking && branch.name === tracking));
 }
 
 function renderRails(layout: Layout): void {
@@ -842,7 +854,8 @@ function renderRails(layout: Layout): void {
       subtitle = layout.gitMode ? "Git default branch" : "Remote history";
     } else if (pinned) {
       const { mainAhead } = layout;
-      subtitle = "tracks " + (graphRepo?.git_sync?.tracking_ref || "origin-main");
+      const target = gitTarget(graphRepo);
+      subtitle = "tracks " + (target.remoteRef || target.trackingRef || "Git");
       if (mainAhead != null) {
         const badge = mainAhead > 0 ? "+" + fmtCount(mainAhead) + " ahead of Git" : "in sync with Git";
         row.append(html("span", "rail-stat rail-sync-badge", badge));

@@ -44,7 +44,10 @@ pub use rename::rename_identifier_in_code;
 pub use router::{PathFilter, RouterAdapter, scope_snapshot};
 pub use search::{ScoredSymbol, SearchFilter};
 pub use slice::{MemberIndex, PrSlice, SliceError, SlicePlan};
-pub use store::{DeltaCommit, ExportProvenance, MemoryStore, ObjectStore, StoreError};
+pub use store::{
+    DeltaCommit, ExportProvenance, GitSyncLanding, MemoryStore, ObjectStore, StoreError,
+    normalized_git_sha,
+};
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 
 pub mod adapter;

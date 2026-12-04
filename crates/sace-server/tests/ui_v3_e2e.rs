@@ -447,6 +447,13 @@ async fn commit_history_dag_view_and_git_log_contracts() {
         fixture["git_sync"]["tracking_ref"], "origin-main",
         "{fixture}"
     );
+    // #194: the resolved `[bridges.git]` target (built-in defaults here) is part of the status.
+    assert_eq!(fixture["git_sync"]["remote"], "origin", "{fixture}");
+    assert_eq!(fixture["git_sync"]["branch"], "main", "{fixture}");
+    assert!(
+        fixture["git_sync"].get("config_error").is_none(),
+        "{fixture}"
+    );
     assert_eq!(fixture["git_sync"]["ahead"], 1, "{fixture}");
     assert_eq!(fixture["git_sync"]["behind"], 0, "{fixture}");
     assert_eq!(fixture.get("policy"), Some(&Value::Null), "{fixture}");
@@ -858,5 +865,69 @@ async fn export_pr_endpoint_enforces_commit_role_and_returns_report_for_ui() {
             .as_str()
             .is_some_and(|text| text.contains("Dry run")),
         "{body}"
+    );
+}
+
+/// #193 / #194: `/v1/status` reports the repo's resolved `[bridges.git]` (the same strict resolver
+/// as `export_pr` and `git pull`), so the dashboard's Git row follows `upstream/master` instead of
+/// a hard-coded `origin-main`; an invalid `local.toml` is reported, never silently ignored.
+#[tokio::test]
+async fn status_reports_the_resolved_bridges_git_target() {
+    let server = TestServer::new();
+    let reader = server.token("target-reader", Role::Read);
+    let (mut store, _helper_id, _caller_id) = seed_rust_repo(&server);
+    let tracking = store.get_ref("main").expect("fixture main");
+    store
+        .cas_ref("upstream-master", None, tracking)
+        .expect("seed the configured tracking ref");
+    let local = server
+        .scratch
+        .0
+        .join("data")
+        .join(sace_mcp::repo_config::local_file_name("fixture"));
+    std::fs::write(
+        &local,
+        "[bridges.git]\nremote = \"upstream\"\nbranch = \"master\"\n",
+    )
+    .expect("write local.toml");
+
+    let git_sync = |status: &Value| {
+        status["repos"]
+            .as_array()
+            .expect("status repositories")
+            .iter()
+            .find(|repo| repo["repo_id"] == "fixture")
+            .expect("status includes fixture")["git_sync"]
+            .clone()
+    };
+    let status = get_json(&server, &reader, "/v1/status").await;
+    let sync = git_sync(&status);
+    assert_eq!(sync["remote"], "upstream", "{sync}");
+    assert_eq!(sync["branch"], "master", "{sync}");
+    assert_eq!(sync["tracking_ref"], "upstream-master", "{sync}");
+    assert!(sync.get("config_error").is_none(), "{sync}");
+    let branches = status["repos"]
+        .as_array()
+        .and_then(|repos| repos.iter().find(|repo| repo["repo_id"] == "fixture"))
+        .map(|repo| repo["branches"].clone())
+        .expect("fixture branches");
+    let tracked: Vec<&str> = branches
+        .as_array()
+        .expect("branch list")
+        .iter()
+        .filter(|branch| branch["is_tracking"] == true)
+        .filter_map(|branch| branch["name"].as_str())
+        .collect();
+    assert_eq!(tracked, ["upstream-master"], "{branches}");
+
+    std::fs::write(&local, "[bridges.git\n").expect("break local.toml");
+    let status = get_json(&server, &reader, "/v1/status").await;
+    let sync = git_sync(&status);
+    assert_eq!(sync["tracking_ref"], "origin-main", "{sync}");
+    assert!(
+        sync["config_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("local.toml")),
+        "{sync}"
     );
 }

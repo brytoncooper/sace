@@ -183,12 +183,14 @@ impl Fixture {
         store
             .record_git_ref_cursor("origin-main", &seed, &root)
             .unwrap();
+        // #234: pull_from_git only pulls into the server's registered checkout.
+        let server = McpServer::new(3, 64).with_repo_root(&repo);
         Self {
             repo,
             origin,
             store,
             adapter,
-            server: McpServer::new(3, 64),
+            server,
             tag: tag.to_string(),
         }
     }

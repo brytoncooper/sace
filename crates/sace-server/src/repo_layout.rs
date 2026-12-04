@@ -298,6 +298,23 @@ pub fn snapshot_config_text(
     Ok((text, paths))
 }
 
+/// The repo's resolved `[bridges.git]`: the one strict resolver
+/// ([`sace_mcp::repo_config::resolve_git_bridge`], #193) over `main` of `store` and
+/// `{data_dir}/{repo_id}.local.toml`, for hosts that hold no `McpServer` (the `/v1/status`
+/// reader, `sace pr`).
+///
+/// # Errors
+///
+/// An invalid or unreadable `sace.toml` / `local.toml`.
+pub fn git_bridge_strict(
+    store: &dyn ObjectStore,
+    data_dir: &Path,
+    repo_id: &str,
+) -> Result<sace_mcp::repo_config::GitBridge, String> {
+    let local = data_dir.join(sace_mcp::repo_config::local_file_name(repo_id));
+    sace_mcp::repo_config::resolve_git_bridge(store, Some(&local))
+}
+
 /// `{data_dir}/{repo_id}.local.toml` text, `None` when it does not exist.
 pub fn read_local_text(data_dir: &Path, repo_id: &str) -> Result<Option<String>, String> {
     let path = data_dir.join(sace_mcp::repo_config::local_file_name(repo_id));

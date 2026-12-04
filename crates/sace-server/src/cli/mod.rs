@@ -321,17 +321,9 @@ async fn local_pr(
         let adapter = crate::registry::spawn_adapters_checked(&entry.adapters, Some(root), false)?;
         let request = serde_json::from_value(request)?;
         // `[bridges.git]` overlaid by local.toml; either file being invalid refuses the export.
-        let committed = sace_mcp::repo_config::snapshot::load_at_ref(&store, "main")
-            .map_err(|e| e.to_string())?
-            .map(|c| c.git)
-            .unwrap_or_default();
-        let local = crate::repo_layout::read_local_text(&registry.config().data_dir, &repo)?
-            .map(|text| sace_mcp::repo_config::LocalConfig::parse(&text))
-            .transpose()
-            .map_err(|issues| sace_mcp::repo_config::render_issues("local.toml", &issues))?;
-        let defaults = local
-            .map_or(committed.clone(), |l| committed.overlaid(&l.git))
-            .export_target();
+        let defaults =
+            crate::repo_layout::git_bridge_strict(&store, &registry.config().data_dir, &repo)?
+                .export_target();
         let report =
             sace_git::pr::export_pr(&mut store, adapter.as_ref(), root, &request, &defaults)?;
         Ok(serde_json::json!({ "ok": true, "repo": repo, "report": report }))

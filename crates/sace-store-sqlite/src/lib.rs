@@ -7,7 +7,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sace_engine::{
-    DeltaCommit, ExportProvenance, ObjectStore, ScoredSymbol, SearchFilter, StoreError,
+    DeltaCommit, ExportProvenance, GitSyncLanding, ObjectStore, ScoredSymbol, SearchFilter,
+    StoreError,
 };
 use sace_model::{
     Commit, CommitId, Container, ContainerId, EdgeKind, RefName, ScopeKey, Snapshot, SnapshotId,
@@ -396,7 +397,7 @@ impl SqliteStore {
         Self::init_conn(conn, cache_cap)
     }
 
-    fn init_conn(conn: Connection, cache_cap: usize) -> Result<Self, StoreError> {
+    fn init_conn(mut conn: Connection, cache_cap: usize) -> Result<Self, StoreError> {
         // Fail closed BEFORE `PRAGMA journal_mode = WAL` or any DDL so a database created by a
         // newer version of SACE is never mutated on disk.
         let existing_version = check_schema_version(&conn)?;
@@ -676,6 +677,7 @@ impl SqliteStore {
         )
         .map_err(|e| StoreError::SnapshotNotFound(format!("sqlite schema init failed: {e}")))?;
         durable_tx::init_schema(&conn)?;
+        Self::retire_legacy_git_sync_intents(&mut conn)?;
         if existing_version < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
                 .map_err(backend)?;
@@ -3203,39 +3205,7 @@ impl ObjectStore for SqliteStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT commit_id FROM refs WHERE name = ?1",
-                params![name],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
-
-        if current.as_deref() != expected {
-            return Err(StoreError::CasFailed {
-                ref_name: name.to_string(),
-                expected: expected.map(ToString::to_string),
-                actual: current,
-            });
-        }
-
-        let old_head = match current.as_deref() {
-            Some(cid) => Self::commit_snapshot(&tx, cid)?,
-            None => None,
-        };
-        tx.execute(
-            "INSERT INTO refs(name, commit_id) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET commit_id = excluded.commit_id",
-            params![name, new_commit],
-        )
-        .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
-
-        // Synchronize materialized HEAD indexes (`head_symbols`, `head_containers`, `head_edges`,
-        // FTS5), shared zero-copy by every ref at the same snapshot (#74).
-        if let Some(new_head) = Self::commit_snapshot(&tx, &new_commit)? {
-            Self::repoint_head_index_in_tx(&tx, name, old_head.as_deref(), &new_head)?;
-        }
-
+        Self::cas_ref_in(&tx, name, expected, &new_commit)?;
         tx.commit()
             .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
         Ok(())
@@ -4747,20 +4717,8 @@ impl ObjectStore for SqliteStore {
     }
 
     fn record_git_sha(&mut self, git_sha: &str, commit_id: &str) -> Result<(), StoreError> {
-        let sha = git_sha.trim().to_ascii_lowercase();
-        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StoreError::Backend(format!(
-                "not a git commit SHA: `{git_sha}`"
-            )));
-        }
-        self.conn()
-            .execute(
-                "INSERT INTO git_commits(git_sha, commit_id) VALUES (?1, ?2) \
-                 ON CONFLICT(git_sha) DO UPDATE SET commit_id = excluded.commit_id",
-                params![sha, commit_id],
-            )
-            .map_err(backend)?;
-        Ok(())
+        let sha = sace_engine::normalized_git_sha(git_sha)?;
+        Self::record_git_sha_in(&self.conn(), &sha, commit_id)
     }
 
     fn resolve_git_sha(&self, sha_or_prefix: &str) -> Result<Option<CommitId>, StoreError> {
@@ -4801,21 +4759,8 @@ impl ObjectStore for SqliteStore {
         git_sha: &str,
         commit_id: &str,
     ) -> Result<(), StoreError> {
-        let sha = git_sha.trim().to_ascii_lowercase();
-        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StoreError::Backend(format!(
-                "not a git commit SHA: `{git_sha}`"
-            )));
-        }
-        self.conn()
-            .execute(
-                "INSERT INTO git_ref_cursors(ref_name, git_sha, commit_id) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(ref_name) DO UPDATE SET git_sha = excluded.git_sha, \
-                 commit_id = excluded.commit_id",
-                params![ref_name, sha, commit_id],
-            )
-            .map_err(backend)?;
-        Ok(())
+        let sha = sace_engine::normalized_git_sha(git_sha)?;
+        Self::record_git_ref_cursor_in(&self.conn(), ref_name, &sha, commit_id)
     }
 
     fn get_git_ref_cursor(&self, ref_name: &str) -> Result<Option<(String, CommitId)>, StoreError> {
@@ -4852,6 +4797,61 @@ impl ObjectStore for SqliteStore {
     }
 
     fn commit_delta_full(&mut self, delta: DeltaCommit<'_>) -> Result<CommitId, StoreError> {
+        // `seq` is the commit generation number the bounded DAG walks rely on (#26).
+        sace_engine::dag::check_commit_seq(self, delta.commit)?;
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+        let cid = Self::commit_delta_in_tx(&tx, delta)?;
+        tx.commit()
+            .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+        Ok(cid)
+    }
+
+    /// ONE `BEGIN IMMEDIATE ... COMMIT` (#246): the delta commit (or the ref CAS of an
+    /// already-stored commit), `git_sha -> commit` and the landed ref's Git cursor. A lost CAS or
+    /// any failed write rolls all of it back (the transaction is dropped uncommitted), so the
+    /// store never holds a ref ahead of its cursor or a cursor naming an unreachable commit.
+    fn commit_git_sync(
+        &mut self,
+        landing: GitSyncLanding<'_>,
+        git_sha: &str,
+    ) -> Result<CommitId, StoreError> {
+        let sha = sace_engine::normalized_git_sha(git_sha)?;
+        if let GitSyncLanding::Delta(delta) = landing {
+            sace_engine::dag::check_commit_seq(self, delta.commit)?;
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let commit_id = match landing {
+            GitSyncLanding::Delta(delta) => Self::commit_delta_in_tx(&tx, delta)?,
+            GitSyncLanding::Ref {
+                ref_name,
+                expected,
+                commit_id,
+            } => {
+                Self::cas_ref_in(&tx, ref_name, expected, commit_id)?;
+                commit_id.to_owned()
+            }
+        };
+        Self::record_git_sha_in(&tx, &sha, &commit_id)?;
+        Self::record_git_ref_cursor_in(&tx, landing.ref_name(), &sha, &commit_id)?;
+        tx.commit().map_err(backend)?;
+        Ok(commit_id)
+    }
+}
+
+impl SqliteStore {
+    /// The body of [`ObjectStore::commit_delta_full`] inside the caller's open `IMMEDIATE`
+    /// transaction `tx` (committed by the caller, so [`ObjectStore::commit_git_sync`] can add its
+    /// Git rows to the same transaction).
+    fn commit_delta_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delta: DeltaCommit<'_>,
+    ) -> Result<CommitId, StoreError> {
         let DeltaCommit {
             ref_name,
             expected_parent_commit,
@@ -4862,12 +4862,6 @@ impl ObjectStore for SqliteStore {
             delta_containers,
             deleted_containers,
         } = delta;
-        // `seq` is the commit generation number the bounded DAG walks rely on (#26).
-        sace_engine::dag::check_commit_seq(self, commit)?;
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
 
         // 1. Atomic CAS check on `refs`
         let current: Option<String> = tx
@@ -4902,7 +4896,7 @@ impl ObjectStore for SqliteStore {
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
             for (sym_id, sv) in delta_symbols {
                 let bytes = encode_blob(sv)?;
-                let key = Self::symbol_blob_key(&tx, sv)?;
+                let key = Self::symbol_blob_key(tx, sv)?;
                 sym_blob
                     .execute(params![key, bytes])
                     .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
@@ -4952,8 +4946,8 @@ impl ObjectStore for SqliteStore {
                         "container `{ctr_id}` is both written and deleted in one delta"
                     )));
                 }
-                let old_path: String = Self::resolve_ctr_hash(&tx, parent_snapshot_id, ctr_id)?
-                    .map(|ch| Self::load_ctr_blob(&tx, &ch).map(|c| c.path_meta))
+                let old_path: String = Self::resolve_ctr_hash(tx, parent_snapshot_id, ctr_id)?
+                    .map(|ch| Self::load_ctr_blob(tx, &ch).map(|c| c.path_meta))
                     .transpose()?
                     .unwrap_or_default();
                 ctr_delta
@@ -4996,9 +4990,9 @@ impl ObjectStore for SqliteStore {
         //    - The parent is served by an overlay: it moves along (copied first when other refs
         //      stay behind on it); one that outgrew its base is materialized.
         //    - The parent has no index (legacy database): materialize the new snapshot.
-        let parent_keys = Self::index_keys_at(&tx, parent_snapshot_id)?;
-        let left_behind = Self::refs_at_snapshot(&tx, parent_snapshot_id)?;
-        if !Self::index_keys_at(&tx, new_snapshot_id)?.is_empty() {
+        let parent_keys = Self::index_keys_at(tx, parent_snapshot_id)?;
+        let left_behind = Self::refs_at_snapshot(tx, parent_snapshot_id)?;
+        if !Self::index_keys_at(tx, new_snapshot_id)?.is_empty() {
             // Shared in O(1).
         } else if let [first, .., last] = parent_keys.as_slice() {
             let taken = parent_keys
@@ -5012,7 +5006,7 @@ impl ObjectStore for SqliteStore {
             )
             .map_err(backend)?;
             Self::apply_delta_to_head_in_tx(
-                &tx,
+                tx,
                 taken,
                 parent_snapshot_id,
                 new_snapshot_id,
@@ -5025,18 +5019,18 @@ impl ObjectStore for SqliteStore {
             && !left_behind.contains(PRIMARY_REF)
         {
             if let Some(stayer) = left_behind.iter().next() {
-                let ov = Self::fresh_index_key(&tx, stayer)?;
-                Self::register_overlay_in_tx(&tx, &ov, key, parent_snapshot_id)?;
+                let ov = Self::fresh_index_key(tx, stayer)?;
+                Self::register_overlay_in_tx(tx, &ov, key, parent_snapshot_id)?;
             }
             Self::rebase_overlays_in_tx(
-                &tx,
+                tx,
                 key,
                 delta_symbols,
                 delta_containers,
                 deleted_containers,
             )?;
             Self::apply_delta_to_head_in_tx(
-                &tx,
+                tx,
                 key,
                 parent_snapshot_id,
                 new_snapshot_id,
@@ -5045,23 +5039,23 @@ impl ObjectStore for SqliteStore {
                 deleted_containers,
                 &blob_keys,
             )?;
-        } else if Self::head_idx(&tx, new_snapshot_id)?.is_some() {
+        } else if Self::head_idx(tx, new_snapshot_id)?.is_some() {
             // An overlay already serves the new snapshot: shared in O(1).
-        } else if let Some(HeadIdx { key: base, ov }) = Self::head_idx(&tx, parent_snapshot_id)? {
+        } else if let Some(HeadIdx { key: base, ov }) = Self::head_idx(tx, parent_snapshot_id)? {
             let target = match ov {
                 Some(ov) if left_behind.is_empty() => ov,
                 ov => {
-                    let target = Self::fresh_index_key(&tx, ref_name)?;
-                    Self::register_overlay_in_tx(&tx, &target, &base, new_snapshot_id)?;
+                    let target = Self::fresh_index_key(tx, ref_name)?;
+                    Self::register_overlay_in_tx(tx, &target, &base, new_snapshot_id)?;
                     if let Some(ov) = ov {
-                        Self::copy_overlay_in_tx(&tx, &ov, &target, &base)?;
+                        Self::copy_overlay_in_tx(tx, &ov, &target, &base)?;
                     }
                     target
                 }
             };
-            Self::register_overlay_in_tx(&tx, &target, &base, new_snapshot_id)?;
+            Self::register_overlay_in_tx(tx, &target, &base, new_snapshot_id)?;
             Self::apply_delta_to_overlay_in_tx(
-                &tx,
+                tx,
                 &target,
                 &base,
                 delta_symbols,
@@ -5069,16 +5063,155 @@ impl ObjectStore for SqliteStore {
                 deleted_containers,
                 &blob_keys,
             )?;
-            Self::materialize_large_overlay_in_tx(&tx, &target, &base, new_snapshot_id)?;
+            Self::materialize_large_overlay_in_tx(tx, &target, &base, new_snapshot_id)?;
         } else {
-            let key = Self::fresh_index_key(&tx, ref_name)?;
-            Self::rebuild_head_index_in_tx(&tx, &key, new_snapshot_id)?;
+            let key = Self::fresh_index_key(tx, ref_name)?;
+            Self::rebuild_head_index_in_tx(tx, &key, new_snapshot_id)?;
         }
-        Self::prune_head_indexes_in_tx(&tx, Dedupe::At(parent_snapshot_id))?;
-
-        tx.commit()
-            .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
+        Self::prune_head_indexes_in_tx(tx, Dedupe::At(parent_snapshot_id))?;
         Ok(cid)
+    }
+
+    /// The body of [`ObjectStore::cas_ref`] inside the caller's open `IMMEDIATE` transaction.
+    fn cas_ref_in(
+        tx: &rusqlite::Transaction<'_>,
+        name: &str,
+        expected: Option<&str>,
+        new_commit: &str,
+    ) -> Result<(), StoreError> {
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT commit_id FROM refs WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
+
+        if current.as_deref() != expected {
+            return Err(StoreError::CasFailed {
+                ref_name: name.to_string(),
+                expected: expected.map(ToString::to_string),
+                actual: current,
+            });
+        }
+
+        let old_head = match current.as_deref() {
+            Some(cid) => Self::commit_snapshot(tx, cid)?,
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO refs(name, commit_id) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET commit_id = excluded.commit_id",
+            params![name, new_commit],
+        )
+        .map_err(|e| StoreError::RefNotFound(e.to_string()))?;
+
+        // Synchronize materialized HEAD indexes (`head_symbols`, `head_containers`, `head_edges`,
+        // FTS5), shared zero-copy by every ref at the same snapshot (#74).
+        if let Some(new_head) = Self::commit_snapshot(tx, new_commit)? {
+            Self::repoint_head_index_in_tx(tx, name, old_head.as_deref(), &new_head)?;
+        }
+
+        Ok(())
+    }
+
+    /// One-time cleanup of the pre-#246 `sync_from_git` recovery rows: `git_ref_cursors` entries
+    /// keyed `\0sace.git-sync:<commit>:<ref>`, written before every Git-sync CAS and never
+    /// collected. Git syncs now land atomically ([`ObjectStore::commit_git_sync`]) and never write
+    /// such a row. A leftover whose commit is still its ref's HEAD while the ref's cursor lags (a
+    /// crash between the old CAS and its cursor write) is promoted to that cursor first, exactly
+    /// as the old lazy recovery would have; every leftover is then deleted. Idempotent and O(1)
+    /// once clean.
+    fn retire_legacy_git_sync_intents(conn: &mut Connection) -> Result<(), StoreError> {
+        const PREFIX: &str = "\0sace.git-sync:";
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let legacy: Vec<(String, String, String)> = {
+            // `ref_name` is never NUL-prefixed otherwise; compare bytes so no SQL text function
+            // ever sees the embedded NUL.
+            let mut stmt = tx
+                .prepare(
+                    "SELECT ref_name, git_sha, commit_id FROM git_ref_cursors \
+                     WHERE substr(CAST(ref_name AS BLOB), 1, 1) = X'00'",
+                )
+                .map_err(backend)?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(backend)?
+                .collect::<Result<_, _>>()
+                .map_err(backend)?
+        };
+        for (key, sha, commit) in &legacy {
+            let Some((intent_commit, ref_name)) = key
+                .strip_prefix(PREFIX)
+                .and_then(|rest| rest.split_once(':'))
+            else {
+                continue;
+            };
+            if intent_commit != commit {
+                continue;
+            }
+            let head: Option<String> = tx
+                .query_row(
+                    "SELECT commit_id FROM refs WHERE name = ?1",
+                    params![ref_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(backend)?;
+            let cursor: Option<String> = tx
+                .query_row(
+                    "SELECT commit_id FROM git_ref_cursors WHERE ref_name = ?1",
+                    params![ref_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(backend)?;
+            if head.as_deref() == Some(commit.as_str())
+                && cursor.is_some()
+                && cursor.as_deref() != Some(commit.as_str())
+            {
+                Self::record_git_sha_in(&tx, sha, commit)?;
+                Self::record_git_ref_cursor_in(&tx, ref_name, sha, commit)?;
+            }
+        }
+        for (key, _, _) in &legacy {
+            tx.execute(
+                "DELETE FROM git_ref_cursors WHERE ref_name = ?1",
+                params![key],
+            )
+            .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(())
+    }
+
+    /// Upsert `git_sha` (normalized) -> `commit_id` on `conn` (a connection or open transaction).
+    fn record_git_sha_in(conn: &Connection, sha: &str, commit_id: &str) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT INTO git_commits(git_sha, commit_id) VALUES (?1, ?2) \
+             ON CONFLICT(git_sha) DO UPDATE SET commit_id = excluded.commit_id",
+            params![sha, commit_id],
+        )
+        .map_err(backend)?;
+        Ok(())
+    }
+
+    /// Upsert the Git cursor of `ref_name` on `conn` (a connection or open transaction).
+    fn record_git_ref_cursor_in(
+        conn: &Connection,
+        ref_name: &str,
+        sha: &str,
+        commit_id: &str,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT INTO git_ref_cursors(ref_name, git_sha, commit_id) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(ref_name) DO UPDATE SET git_sha = excluded.git_sha, \
+             commit_id = excluded.commit_id",
+            params![ref_name, sha, commit_id],
+        )
+        .map_err(backend)?;
+        Ok(())
     }
 }
 
@@ -7347,3 +7480,290 @@ mod schema_version_tests {
 }
 
 mod status;
+
+#[cfg(test)]
+mod git_sync_atomic_tests {
+    //! #246: `commit_git_sync` lands the commit, the ref CAS, `git_sha -> commit` and the Git
+    //! cursor in ONE `BEGIN IMMEDIATE` transaction: all of it or none of it.
+
+    use super::*;
+    use sace_engine::store::commit_snapshot_onto_recording_git;
+    use sace_model::Contract;
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const TRACKING: &str = "origin-main";
+
+    fn snapshot(body: &str) -> Snapshot {
+        let mut sv = SymbolVersion {
+            symbol_id: "sym_alpha".into(),
+            alive: true,
+            language: "rust".into(),
+            kind: "function".into(),
+            display_name: "alpha_fn".into(),
+            namespace: "value".into(),
+            container_id: "ctr_a".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("rust", "fn alpha_fn();"),
+            refs: BTreeSet::new(),
+            order_rank: 0,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 0,
+            source_line: None,
+        };
+        sv.rehash();
+        let mut ctr = Container::new("ctr_a", "rust", "module", "src/a.rs", false);
+        ctr.members.push(sv.symbol_id.clone());
+        ctr.rehash();
+        Snapshot::from_maps(
+            BTreeMap::from([(sv.symbol_id.clone(), sv)]),
+            BTreeMap::from([(ctr.container_id.clone(), ctr)]),
+        )
+    }
+
+    /// A store whose tracking ref sits at a root commit synced from Git `SHA_A`.
+    fn synced_store() -> (SqliteStore, Commit, Snapshot) {
+        let mut store = SqliteStore::open_in_memory(4).unwrap();
+        let root_snap = snapshot("fn alpha_fn() {}");
+        let root = store.ensure_root(root_snap, TRACKING).unwrap();
+        store.record_git_sha(SHA_A, &root).unwrap();
+        store.record_git_ref_cursor(TRACKING, SHA_A, &root).unwrap();
+        let (commit, snap) = store.head_snapshot(TRACKING).unwrap();
+        (store, commit, snap)
+    }
+
+    fn next_commit(parent: &Commit) -> (Snapshot, Commit) {
+        let next = snapshot("fn alpha_fn() { changed(); }");
+        let commit = Commit::new(
+            vec![parent.commit_id.clone()],
+            next.snapshot_id.clone(),
+            "git-sync:bbbbbbb",
+            parent.seq + 1,
+            BTreeSet::from(["sym_alpha".to_string()]),
+        );
+        (next, commit)
+    }
+
+    /// Nothing of the second sync is visible: ref, cursor and SHA map are exactly as before.
+    fn assert_untouched(store: &SqliteStore, head: &str, root: &str, attempted: &str) {
+        assert_eq!(store.get_ref(TRACKING).unwrap(), head);
+        assert_eq!(
+            store.get_git_ref_cursor(TRACKING).unwrap(),
+            Some((SHA_A.to_string(), root.to_string()))
+        );
+        assert_eq!(store.resolve_git_sha(SHA_B).unwrap(), None);
+        assert!(store.get_commit(attempted).is_err(), "commit row leaked");
+    }
+
+    #[test]
+    fn a_successful_sync_moves_ref_cursor_and_sha_together() {
+        let (mut store, root, root_snap) = synced_store();
+        let (next, commit) = next_commit(&root);
+        let landed = commit_snapshot_onto_recording_git(
+            &mut store,
+            TRACKING,
+            Some((&root, &root_snap)),
+            next,
+            commit,
+            Some(SHA_B),
+        )
+        .unwrap();
+        assert_eq!(store.get_ref(TRACKING).unwrap(), landed.commit_id);
+        assert_eq!(
+            store.get_git_ref_cursor(TRACKING).unwrap(),
+            Some((SHA_B.to_string(), landed.commit_id.clone()))
+        );
+        assert_eq!(
+            store.resolve_git_sha(SHA_B).unwrap(),
+            Some(landed.commit_id)
+        );
+    }
+
+    #[test]
+    fn a_lost_cas_records_nothing() {
+        let (mut store, root, root_snap) = synced_store();
+        // Another writer moved the tracking ref after this sync read its HEAD.
+        let other = Commit::new(
+            vec![root.commit_id.clone()],
+            root.snapshot_id.clone(),
+            "other",
+            root.seq + 1,
+            BTreeSet::new(),
+        );
+        let other_id = store.put_commit(other).unwrap();
+        store
+            .cas_ref(TRACKING, Some(&root.commit_id), other_id.clone())
+            .unwrap();
+        let (next, commit) = next_commit(&root);
+        let attempted = commit.commit_id.clone();
+        let error = commit_snapshot_onto_recording_git(
+            &mut store,
+            TRACKING,
+            Some((&root, &root_snap)),
+            next,
+            commit,
+            Some(SHA_B),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StoreError::CasFailed { .. }), "{error:?}");
+        assert_untouched(&store, &other_id, &root.commit_id, &attempted);
+
+        // The plain-CAS landing (snapshot and commit already stored) rolls back the same way.
+        let (next, commit) = next_commit(&root);
+        store.put_snapshot(next).unwrap();
+        let cid = store.put_commit(commit).unwrap();
+        let error = store
+            .commit_git_sync(
+                GitSyncLanding::Ref {
+                    ref_name: TRACKING,
+                    expected: Some(&root.commit_id),
+                    commit_id: &cid,
+                },
+                SHA_B,
+            )
+            .unwrap_err();
+        assert!(matches!(error, StoreError::CasFailed { .. }), "{error:?}");
+        assert_eq!(store.get_ref(TRACKING).unwrap(), other_id);
+        assert_eq!(store.resolve_git_sha(SHA_B).unwrap(), None);
+    }
+
+    /// A failure AFTER the ref CAS inside the transaction (here an injected abort on the cursor
+    /// write, standing in for a crash) rolls the commit and the ref back with it: the old
+    /// two-step code left the ref moved with a stale cursor (and an un-GC'd `\0` intent row).
+    #[test]
+    fn a_failure_after_the_cas_rolls_everything_back() {
+        let (mut store, root, root_snap) = synced_store();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER inject_crash BEFORE INSERT ON git_ref_cursors \
+                 BEGIN SELECT RAISE(ABORT, 'injected crash'); END;",
+            )
+            .unwrap();
+        let (next, commit) = next_commit(&root);
+        let attempted = commit.commit_id.clone();
+        let error = commit_snapshot_onto_recording_git(
+            &mut store,
+            TRACKING,
+            Some((&root, &root_snap)),
+            next.clone(),
+            commit.clone(),
+            Some(SHA_B),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected crash"), "{error}");
+        assert_untouched(&store, &root.commit_id, &root.commit_id, &attempted);
+        assert_eq!(
+            store.head_snapshot(TRACKING).unwrap().1.snapshot_id,
+            root_snap.snapshot_id,
+            "the HEAD index moved without its ref"
+        );
+
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER inject_crash;")
+            .unwrap();
+        let landed = commit_snapshot_onto_recording_git(
+            &mut store,
+            TRACKING,
+            Some((&root, &root_snap)),
+            next,
+            commit,
+            Some(SHA_B),
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_git_ref_cursor(TRACKING).unwrap(),
+            Some((SHA_B.to_string(), landed.commit_id))
+        );
+    }
+
+    #[test]
+    fn a_malformed_sha_is_refused_before_anything_lands() {
+        let (mut store, root, root_snap) = synced_store();
+        let (next, commit) = next_commit(&root);
+        let attempted = commit.commit_id.clone();
+        let error = commit_snapshot_onto_recording_git(
+            &mut store,
+            TRACKING,
+            Some((&root, &root_snap)),
+            next,
+            commit,
+            Some("not-a-sha"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a git commit SHA"),
+            "{error}"
+        );
+        assert_untouched(&store, &root.commit_id, &root.commit_id, &attempted);
+    }
+
+    /// Pre-#246 databases hold `\0sace.git-sync:<commit>:<ref>` rows. Opening retires them: one
+    /// whose commit is its ref's HEAD while the cursor lags is promoted first; every one is
+    /// deleted, and no Git sync writes a new one.
+    #[test]
+    fn legacy_intent_rows_are_promoted_then_deleted_on_open() {
+        let path =
+            std::env::temp_dir().join(format!("sace-git-sync-legacy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (root, next_id) = {
+            let mut store = SqliteStore::open(&path, 4).unwrap();
+            let root = store
+                .ensure_root(snapshot("fn alpha_fn() {}"), TRACKING)
+                .unwrap();
+            store.record_git_ref_cursor(TRACKING, SHA_A, &root).unwrap();
+            let root_commit = store.get_commit(&root).unwrap();
+            let (next, commit) = next_commit(&root_commit);
+            store.put_snapshot(next).unwrap();
+            let next_id = store.put_commit(commit).unwrap();
+            // The old code: intent row, CAS, then a crash before the cursor write.
+            store
+                .record_git_ref_cursor(
+                    &format!("\0sace.git-sync:{next_id}:{TRACKING}"),
+                    SHA_B,
+                    &next_id,
+                )
+                .unwrap();
+            store
+                .cas_ref(TRACKING, Some(&root), next_id.clone())
+                .unwrap();
+            // An abandoned attempt (lost CAS): never promoted.
+            store
+                .record_git_ref_cursor(&format!("\0sace.git-sync:{root}:other-ref"), SHA_B, &root)
+                .unwrap();
+            (root, next_id)
+        };
+        let store = SqliteStore::open(&path, 4).unwrap();
+        assert_eq!(
+            store.get_git_ref_cursor(TRACKING).unwrap(),
+            Some((SHA_B.to_string(), next_id.clone()))
+        );
+        assert_eq!(store.resolve_git_sha(SHA_B).unwrap(), Some(next_id.clone()));
+        let legacy: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM git_ref_cursors \
+                 WHERE substr(CAST(ref_name AS BLOB), 1, 1) = X'00'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, 0);
+        assert_eq!(store.get_git_ref_cursor("other-ref").unwrap(), None);
+        drop(store);
+        let _ = root;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}

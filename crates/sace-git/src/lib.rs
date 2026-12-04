@@ -661,13 +661,25 @@ fn git_ok(dir: &Path, args: &[&str]) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn rev_parse_commit(repo: &Path, rev: &str) -> Result<String, GitBridgeError> {
+/// The commit `rev` names. `rev` is a validated [`GitRev`] AND follows `--end-of-options`, so
+/// even a revision starting with `-` could never be parsed as an option (#234).
+fn rev_parse_commit(repo: &Path, rev: &GitRev) -> Result<String, GitBridgeError> {
     Ok(git(
         repo,
-        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
     )?
     .trim()
     .to_string())
+}
+
+/// [`rev_parse_commit`] of a revision this crate has not validated yet.
+fn rev_parse_str(repo: &Path, rev: &str) -> Result<String, GitBridgeError> {
+    rev_parse_commit(repo, &GitRev::new(rev)?)
 }
 
 /// Identity flags used only when the repository has no configured committer identity.
@@ -804,7 +816,7 @@ pub fn materialize_slices_git(
     message_prefix: &str,
 ) -> Result<Vec<MaterializedSlice>, GitBridgeError> {
     ensure_plan_valid(plan)?;
-    let mut start = rev_parse_commit(repo, base_rev)?;
+    let mut start = rev_parse_str(repo, base_rev)?;
     let prefix = pr::git_line(repo, &["rev-parse", "--show-prefix"])?;
     let prefix = prefix.as_str();
     let ident = identity_args(repo);
@@ -932,8 +944,8 @@ pub fn git_changed_files(
     from: &str,
     to: Option<&str>,
 ) -> Result<GitChanges, GitBridgeError> {
-    let from_sha = rev_parse_commit(repo, from)?;
-    let to_sha = to.map(|to| rev_parse_commit(repo, to)).transpose()?;
+    let from_sha = rev_parse_str(repo, from)?;
+    let to_sha = to.map(|to| rev_parse_str(repo, to)).transpose()?;
     // Decoded strictly: a lossy `git()` would turn a non-UTF-8 path into one that does not exist.
     let mut ch = if let Some(to_sha) = &to_sha {
         parse_name_status_z(&pr::git_utf8(
@@ -1085,20 +1097,17 @@ fn commit_rewrite(
             sv.last_commit.clone_from(&prov.last_commit);
         }
     }
-    if let Some(sha) = git_sha {
-        // Persist recovery metadata before the graph CAS. A failed CAS leaves the intent
-        // unreachable from the ref, and a crash after CAS can recover the exact mapping.
-        let id = &provisional_commit.commit_id;
-        store.record_git_ref_cursor(&git_sync_intent_key(target_ref, id), sha, id)?;
-    }
     // O(k) delta commit onto `expected` (#79): only the rewritten symbols / containers reach the
-    // store, so `SqliteStore` advances its HEAD indexes instead of rebuilding them.
-    Ok(sace_engine::store::commit_snapshot_onto(
+    // store, so `SqliteStore` advances its HEAD indexes instead of rebuilding them. With a Git
+    // SHA the commit, the ref CAS, `git_sha -> commit` and the cursor of `target_ref` land in ONE
+    // store transaction (#246): a lost CAS or a crash leaves none of them behind.
+    Ok(sace_engine::store::commit_snapshot_onto_recording_git(
         store,
         target_ref,
         Some((expected, head_snap)),
         final_snap,
         provisional_commit,
+        git_sha,
     )?)
 }
 
@@ -1279,11 +1288,14 @@ pub fn sync_from_git_with_options(
     options: SyncOptions,
 ) -> Result<SyncReport, GitBridgeError> {
     let repo = fs::canonicalize(repo)?;
-    let from_sha = rev_parse_commit(&repo, from)?;
-    let to_sha = to.map(|t| rev_parse_commit(&repo, t)).transpose()?;
-    if store.get_git_ref_cursor(target_ref)?.is_some() {
-        recover_git_sync_cursor(store, target_ref)?;
-    }
+    // #234: both revisions are validated before they reach `git` (never an option like `--all`).
+    let from = GitRev::new(from)?;
+    let to = to.map(GitRev::new).transpose()?;
+    let from_sha = rev_parse_commit(&repo, &from)?;
+    let to_sha = to
+        .as_ref()
+        .map(|t| rev_parse_commit(&repo, t))
+        .transpose()?;
     if !options.allow_clobber {
         clobber_guard(store, target_ref, &from_sha)?;
     }
@@ -1295,7 +1307,7 @@ pub fn sync_from_git_with_options(
     let import_root: PathBuf = match &to_sha {
         None => repo.clone(),
         Some(sha) => {
-            let head = rev_parse_commit(&repo, "HEAD").ok();
+            let head = rev_parse_str(&repo, "HEAD").ok();
             let clean = git_ok(&repo, &["diff", "--quiet", "HEAD", "--", "."]);
             if head.as_deref() == Some(sha.as_str()) && clean {
                 repo.clone()
@@ -1490,7 +1502,7 @@ pub fn sync_from_git_with_options(
 
 /// Full SHA of Git `HEAD` when the registered directory has no local changes or untracked files.
 pub fn clean_head_sha(dir: &Path) -> Option<String> {
-    let sha = rev_parse_commit(dir, "HEAD").ok()?;
+    let sha = rev_parse_str(dir, "HEAD").ok()?;
     let dirty = git(
         dir,
         &[
@@ -1648,11 +1660,11 @@ pub fn advance_worktree(repo: &Path, to: &str, remote: &str, branch: &str) -> Wo
             "branch `{current}` does not track `{remote}/{branch}`"
         ));
     }
-    let head = match rev_parse_commit(repo, "HEAD") {
+    let head = match rev_parse_str(repo, "HEAD") {
         Ok(head) => head,
         Err(e) => return skipped(format!("cannot resolve HEAD: {e}")),
     };
-    let to = match rev_parse_commit(repo, to) {
+    let to = match rev_parse_str(repo, to) {
         Ok(to) => to,
         Err(e) => return skipped(format!("cannot resolve the pulled commit: {e}")),
     };
@@ -2018,46 +2030,11 @@ fn git_command(dir: &Path) -> Command {
 
 pub mod forge;
 
+pub mod names;
+
 pub mod pr_template;
 
-/// Recovery records are private metadata keyed by the exact graph commit and ref. An abandoned
-/// attempt can never be mistaken for another writer's committed snapshot.
-fn git_sync_intent_key(ref_name: &str, commit_id: &str) -> String {
-    format!("\0sace.git-sync:{commit_id}:{ref_name}")
-}
-
-/// Repair an interrupted Git sync only when its prepared commit is the current ref HEAD.
-pub fn recover_git_sync_cursor(
-    store: &mut dyn ObjectStore,
-    ref_name: &str,
-) -> Result<Option<(String, CommitId)>, GitBridgeError> {
-    if ref_name.contains('\0') {
-        return Err(GitBridgeError::Invalid(
-            "invalid Git tracking ref".to_owned(),
-        ));
-    }
-    let cursor = store.get_git_ref_cursor(ref_name)?;
-    let head = match store.get_ref(ref_name) {
-        Ok(head) => head,
-        Err(StoreError::RefNotFound(_)) => return Ok(cursor),
-        Err(error) => return Err(error.into()),
-    };
-    if cursor.as_ref().is_some_and(|(_, commit)| commit == &head) {
-        return Ok(cursor);
-    }
-    let key = git_sync_intent_key(ref_name, &head);
-    let Some((sha, commit)) = store.get_git_ref_cursor(&key)? else {
-        return Ok(cursor);
-    };
-    if commit != head {
-        return Err(GitBridgeError::Invalid(format!(
-            "Git sync recovery record does not match the HEAD of `{ref_name}`"
-        )));
-    }
-    store.record_git_sha(&sha, &head)?;
-    store.record_git_ref_cursor(ref_name, &sha, &head)?;
-    Ok(Some((sha, head)))
-}
+pub use names::{GitRefName, GitRemote, GitRev};
 
 #[cfg(test)]
 mod first_parent_pull_tests {

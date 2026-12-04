@@ -275,17 +275,9 @@ impl McpServer {
 
     /// The repo's `local.toml`: `Ok(None)` when none is configured or the file does not exist.
     pub fn local_config(&self) -> Result<Option<repo_config::LocalConfig>, String> {
-        let Some(path) = &self.local_config_path else {
-            return Ok(None);
-        };
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("cannot read `{}`: {e}", path.display())),
-        };
-        repo_config::LocalConfig::parse(&text)
-            .map(Some)
-            .map_err(|issues| repo_config::render_issues(&path.display().to_string(), &issues))
+        self.local_config_path
+            .as_deref()
+            .map_or(Ok(None), repo_config::read_local_config)
     }
 
     /// `[bridges.git]` of `main`'s `sace.toml` overlaid by `local.toml` (#142); empty (built-in
@@ -308,14 +300,7 @@ impl McpServer {
         &self,
         store: &dyn ObjectStore,
     ) -> Result<repo_config::GitBridge, String> {
-        let committed = repo_config::snapshot::load_at_ref(store, "main")
-            .map_err(|e| e.to_string())?
-            .map(|c| c.git)
-            .unwrap_or_default();
-        Ok(match self.local_config()? {
-            Some(local) => committed.overlaid(&local.git),
-            None => committed,
-        })
+        repo_config::resolve_git_bridge(store, self.local_config_path.as_deref())
     }
 
     /// The `sace.toml` commit check (#142) of open tx `tx_id` against the head of its target ref.
@@ -2493,7 +2478,8 @@ impl McpServer {
                 // Explicit `from` > the Git cursor recorded for `target_ref` (#55).
                 let from = match req.params.get("from").and_then(Value::as_str) {
                     Some(f) if !f.is_empty() => Ok(Some(f.to_string())),
-                    _ => sace_git::recover_git_sync_cursor(store, target_ref)
+                    _ => store
+                        .get_git_ref_cursor(target_ref)
                         .map(|cursor| cursor.map(|(sha, _)| sha))
                         .map_err(|error| error.to_string()),
                 };

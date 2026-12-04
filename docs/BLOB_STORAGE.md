@@ -155,7 +155,7 @@ Besides the flag twins above, `sace-server` reads:
 
 | Variable | Meaning |
 |---|---|
-| `SACE_S3_CA_PEM` | Path to the PEM CA bundle trusted for an `https://` S3 endpoint (for example a private CA). It replaces the default roots. Without it, `SSL_CERT_FILE` is used when set, then the first readable well-known system bundle; with none of them, `https://` endpoints fail to start. A set variable that holds no certificate is an error. Verification is never disabled. |
+| `SACE_S3_CA_PEM` | Path to the PEM CA bundle trusted for an `https://` S3 endpoint (for example a private CA). It replaces the default roots. Without it, `SSL_CERT_FILE` is used when set, then the OS trust store (read in process by `rustls-native-certs`: the macOS keychains with their per-certificate trust settings, so a root marked *Never Trust* stays untrusted; the Windows `ROOT` stores; the `ca-certificates` bundle elsewhere), then the first readable well-known system bundle; with none of them, `https://` endpoints fail to start. A set variable that holds no certificate is an error. Verification is never disabled. |
 
 `serve` records its argv and environment in `<data-dir>/serve.json` (mode `0600`) so `sace-server upgrade` can restart it with the same blob-store settings. Like `SACE_WORKER_TOKEN`, a secret key passed by flag or variable is stored there; protect the data directory accordingly.
 

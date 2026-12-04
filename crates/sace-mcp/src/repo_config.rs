@@ -1590,6 +1590,48 @@ fn parse_repo_config(
     }
 }
 
+/// The repo's `local.toml` at `path`: `Ok(None)` when the file does not exist; an unreadable or
+/// invalid file is an error naming it.
+///
+/// # Errors
+///
+/// The read error, or the rendered [`ConfigIssue`]s of an invalid file.
+pub fn read_local_config(path: &std::path::Path) -> Result<Option<LocalConfig>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read `{}`: {e}", path.display())),
+    };
+    LocalConfig::parse(&text)
+        .map(Some)
+        .map_err(|issues| render_issues(&path.display().to_string(), &issues))
+}
+
+/// THE strict `[bridges.git]` resolver (#142, #193) every host shares (MCP `export_pr`, REST
+/// `git/*`, `sace pr`, the background sync, `/v1/status`): `main`'s committed `sace.toml` overlaid
+/// by the repo's `local.toml` at `local_path` (`None` or a missing file: no overlay). An invalid or
+/// unreadable file is an error, never a silent fall back to the built-in `origin` / `main` /
+/// `origin-main`.
+///
+/// # Errors
+///
+/// The `sace.toml` load error at `main`, or [`read_local_config`]'s.
+pub fn resolve_git_bridge(
+    store: &dyn sace_engine::ObjectStore,
+    local_path: Option<&std::path::Path>,
+) -> Result<GitBridge, String> {
+    let committed = snapshot::load_at_ref(store, "main")
+        .map_err(|e| e.to_string())?
+        .map(|c| c.git)
+        .unwrap_or_default();
+    Ok(
+        match local_path.map(read_local_config).transpose()?.flatten() {
+            Some(local) => committed.overlaid(&local.git),
+            None => committed,
+        },
+    )
+}
+
 /// Resolve the MCP pull arguments and fetch outside the supplied host's store writer.
 pub fn run_hosted_pull(
     bridge: &GitBridge,
@@ -1633,12 +1675,19 @@ pub fn run_hosted_pull(
             .and_then(|count| usize::try_from(count).ok())
             .unwrap_or(8),
     };
-    let backs_run_tests = repo_root
-        .and_then(|root| std::fs::canonicalize(root).ok())
-        .is_some_and(|root| std::fs::canonicalize(repo).is_ok_and(|pulled| pulled == root));
-    // #223: a server with a registered repo_root pulls into nothing else, so `repo` never names
-    // another host path.
-    if let Some(root) = repo_root.filter(|_| !backs_run_tests) {
+    // #223 / #234: pull_from_git only ever pulls into the server's registered checkout. A server
+    // without one fails closed: an unregistered server must not become a way to run `git` on an
+    // arbitrary host path.
+    let Some(root) = repo_root else {
+        return Err(format!(
+            "pull_from_git needs a registered repo_root; this server has none, so it refuses \
+             to pull into `{}`",
+            repo.display()
+        ));
+    };
+    let backs_run_tests = std::fs::canonicalize(root)
+        .is_ok_and(|root| std::fs::canonicalize(repo).is_ok_and(|pulled| pulled == root));
+    if !backs_run_tests {
         return Err(format!(
             "repo `{}` is not this server's registered repo_root `{}`; \
              pull_from_git only pulls into that checkout",
@@ -1646,14 +1695,8 @@ pub fn run_hosted_pull(
             root.display()
         ));
     }
-    let report = sace_git::pr::pull_with_host(
-        host,
-        adapter,
-        repo,
-        &opts,
-        backs_run_tests.then_some("main"),
-    )
-    .map_err(|error| error.to_string())?;
+    let report = sace_git::pr::pull_with_host(host, adapter, repo, &opts, Some("main"))
+        .map_err(|error| error.to_string())?;
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
 

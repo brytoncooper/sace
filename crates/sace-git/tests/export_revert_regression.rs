@@ -2042,7 +2042,11 @@ fn crlf_registration_pr_export_commits_normalized_blobs() {
 }
 
 #[test]
-fn pull_recovers_a_committed_ref_with_an_unpublished_git_cursor() {
+/// #246: `sync_from_git` publishes its Git SHA mapping and the tracking ref's cursor in the SAME
+/// store step as the graph commit, so a sync can no longer stop "after graph publication, before
+/// the caller writes the cursor" (the torn state the old `\0` intent rows recovered lazily). The
+/// next pull resumes from that cursor.
+fn pull_resumes_from_the_cursor_a_sync_published_with_its_commit() {
     use sace_engine::{MemoryStore, ObjectStore};
     use sace_git::{PullOptions, pull_from_git, sync_from_git};
     use sace_model::Commit;
@@ -2074,7 +2078,7 @@ fn pull_recovers_a_committed_ref_with_an_unpublished_git_cursor() {
     git(&co.repo, &["add", "transient.txt"]);
     git(&co.repo, &["commit", "-qm", "first upstream commit"]);
     let first = git(&co.repo, &["rev-parse", "HEAD"]);
-    // Stop after graph publication, before the caller writes the Git SHA mapping and cursor.
+    // No caller-side cursor write after this: the sync itself published it with the commit.
     let interrupted = sync_from_git(
         &mut store,
         &co.adapter,
@@ -2090,10 +2094,14 @@ fn pull_recovers_a_committed_ref_with_an_unpublished_git_cursor() {
     .commit_id;
     assert_eq!(
         store.get_git_ref_cursor("origin-main").unwrap(),
-        Some((base.trim().to_owned(), root))
+        Some((first.trim().to_owned(), interrupted.clone()))
     );
     assert_eq!(store.get_ref("origin-main").unwrap(), interrupted);
-    assert!(store.resolve_git_sha(first.trim()).unwrap().is_none());
+    assert_eq!(
+        store.resolve_git_sha(first.trim()).unwrap(),
+        Some(interrupted.clone())
+    );
+    assert_ne!(interrupted, root);
 
     git(&co.repo, &["rm", "transient.txt"]);
     git(&co.repo, &["commit", "-qm", "second upstream commit"]);

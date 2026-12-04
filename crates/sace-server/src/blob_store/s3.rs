@@ -20,7 +20,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -667,9 +667,9 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_mins(5);
 /// `SSL_CERT_FILE`, the well-known system bundle paths and the OS trust store).
 pub const CA_BUNDLE_ENV: &str = "SACE_S3_CA_PEM";
 
-/// Well-known system CA bundle paths (Linux distributions, BSDs, Homebrew). This build bundles
-/// no public root store; when none of these loads, the OS trust store is exported instead
-/// ([`native_ca_command`]: macOS keychains, Windows `Root` stores).
+/// Well-known system CA bundle paths (Linux distributions, BSDs, Homebrew): the last fallback,
+/// read only when the OS trust store ([`native_ca_certs`]) yields no certificate (e.g. a minimal
+/// container whose `ca-certificates` lives at a path `openssl-probe` does not know).
 const SYSTEM_CA_BUNDLES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -908,7 +908,7 @@ fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, BlobError> {
     let roots = load_ca_roots(
         &|var| std::env::var_os(var),
         SYSTEM_CA_BUNDLES,
-        &native_ca_pem,
+        &native_ca_certs,
     )?;
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -921,16 +921,21 @@ fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, BlobError> {
     Ok(Arc::new(config))
 }
 
+/// The OS trust store: what [`native_ca_certs`] reads.
+type NativeCerts<'a> = dyn Fn() -> Result<Vec<CertificateDer<'static>>, String> + 'a;
+
 /// Trust roots for `https://` endpoints, in precedence order: `SACE_S3_CA_PEM`, else
-/// `SSL_CERT_FILE` (an explicitly set variable must load), else the first readable PEM bundle in
-/// `bundles`, else the OS trust store read by `native` ([`native_ca_pem`]: the macOS system
-/// keychains, the Windows `Root` stores). Never disables verification. The sources are injected
+/// `SSL_CERT_FILE` (an explicitly set variable must load), else the OS trust store read by
+/// `native` ([`native_ca_certs`]), else the first readable PEM bundle in `bundles`. Never
+/// disables verification. The OS store comes before the well-known bundles because only it
+/// applies per-certificate trust settings: on macOS `/etc/ssl/cert.pem` is a static root copy that
+/// still holds a root an administrator marked *Never Trust* (#244). The sources are injected
 /// (`env` looks up a variable) so precedence and errors are testable without touching the
-/// process environment.
+/// process environment or the host's trust store.
 fn load_ca_roots(
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     bundles: &[&str],
-    native: &dyn Fn() -> Result<Vec<u8>, String>,
+    native: &NativeCerts<'_>,
 ) -> Result<rustls::RootCertStore, BlobError> {
     for var in [CA_BUNDLE_ENV, "SSL_CERT_FILE"] {
         if let Some(value) = env(var).filter(|value| !value.is_empty()) {
@@ -940,21 +945,21 @@ fn load_ca_roots(
             });
         }
     }
+    let native_detail = match native() {
+        Ok(certs) => match roots_from_certs(certs) {
+            Some(roots) => return Ok(roots),
+            None => "it holds no usable certificate".to_string(),
+        },
+        Err(detail) => detail,
+    };
     for candidate in bundles {
         if let Ok(Some(roots)) = read_ca_bundle(Path::new(candidate)) {
             return Ok(roots);
         }
     }
-    let native_detail = match native() {
-        Ok(pem) => match roots_from_pem(&pem) {
-            Some(roots) => return Ok(roots),
-            None => "it returned no certificate".to_string(),
-        },
-        Err(detail) => detail,
-    };
     Err(BlobError::Config(format!(
         "https:// S3 endpoints need CA roots: set {CA_BUNDLE_ENV} or SSL_CERT_FILE to a PEM \
-         bundle (none of {} is readable, and the OS trust store is unavailable: {native_detail})",
+         bundle (the OS trust store is unavailable: {native_detail}; and none of {} is readable)",
         bundles.join(", ")
     )))
 }
@@ -967,141 +972,55 @@ fn read_ca_bundle(path: &Path) -> Result<Option<rustls::RootCertStore>, BlobErro
 }
 
 /// Every parsable `CERTIFICATE` block of `pem` (LF or CRLF line endings; text between blocks is
-/// ignored), each distinct DER added once: a root present in two OS stores is trusted once.
-/// `None` when no certificate parses.
+/// ignored), each distinct DER added once. `None` when no certificate parses.
 fn roots_from_pem(pem: &[u8]) -> Option<rustls::RootCertStore> {
     let mut reader = pem;
+    roots_from_certs(rustls_pemfile::certs(&mut reader).filter_map(Result::ok))
+}
+
+/// A root store of `certs`, each distinct DER added once (a root present in two OS stores is
+/// trusted once). `None` when no certificate parses.
+fn roots_from_certs(
+    certs: impl IntoIterator<Item = CertificateDer<'static>>,
+) -> Option<rustls::RootCertStore> {
     let mut seen = std::collections::BTreeSet::new();
-    let unique = rustls_pemfile::certs(&mut reader)
-        .filter_map(Result::ok)
+    let unique = certs
+        .into_iter()
         .filter(|der| seen.insert(der.as_ref().to_vec()));
     let mut roots = rustls::RootCertStore::empty();
     let (added, _ignored) = roots.add_parsable_certificates(unique);
     (added > 0).then_some(roots)
 }
 
-/// The OS trust store as PEM, exported by [`native_ca_command`] for this OS; `Err` says why it is
-/// unavailable. Only consulted when no explicit or well-known PEM bundle loads.
-fn native_ca_pem() -> Result<Vec<u8>, String> {
-    /// A cold Windows PowerShell start can take several seconds on a loaded host.
-    const TIMEOUT: Duration = Duration::from_secs(30);
-    /// A full trust store exports to well under 1 MiB of PEM.
-    const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
-    let os = std::env::consts::OS;
-    let system_root = std::env::var_os("SystemRoot");
-    let (program, args) = native_ca_command(os, system_root.as_deref())
-        .ok_or_else(|| format!("SACE has no trust store exporter for {os}"))?;
-    capture_stdout(&program, &args, TIMEOUT, OUTPUT_LIMIT)
-}
-
-/// Program and arguments printing the trust store of `os` (a `std::env::consts::OS` value) as
-/// PEM, or `None` where SACE knows no exporter (Linux and the BSDs ship the PEM bundles of
-/// [`SYSTEM_CA_BUNDLES`]). Absolute program paths only, never a `PATH` lookup.
-///
-/// - macOS: `/usr/bin/security find-certificate -a -p` over the system root keychain and the
-///   admin `System` keychain (where MDM / enterprise roots are installed). Per-certificate trust
-///   overrides are not consulted.
-/// - Windows: Windows `PowerShell` 5.1 under `system_root` (`%SystemRoot%`, default `C:\Windows`)
-///   exporting the `LocalMachine` and `CurrentUser` `Root` stores (Group Policy roots included).
-///   The script has no double quotes, so Windows command-line quoting cannot split it.
-fn native_ca_command(
-    os: &str,
-    system_root: Option<&std::ffi::OsStr>,
-) -> Option<(PathBuf, Vec<String>)> {
-    const MACOS_KEYCHAINS: [&str; 2] = [
-        "/System/Library/Keychains/SystemRootCertificates.keychain",
-        "/Library/Keychains/System.keychain",
-    ];
-    const WINDOWS_EXPORT: &str = "$ErrorActionPreference = 'SilentlyContinue'; \
-         foreach ($location in 'LocalMachine', 'CurrentUser') { \
-         foreach ($cert in Get-ChildItem -Path ('Cert:\\' + $location + '\\Root')) { \
-         '-----BEGIN CERTIFICATE-----'; \
-         [Convert]::ToBase64String($cert.RawData, 'InsertLineBreaks'); \
-         '-----END CERTIFICATE-----' } }";
-    match os {
-        "macos" => {
-            let mut args = vec![
-                "find-certificate".to_string(),
-                "-a".to_string(),
-                "-p".to_string(),
-            ];
-            args.extend(MACOS_KEYCHAINS.map(String::from));
-            Some((PathBuf::from("/usr/bin/security"), args))
-        }
-        "windows" => {
-            let root = system_root
-                .filter(|root| !root.is_empty())
-                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-            let powershell = root
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-            let args = [
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                WINDOWS_EXPORT,
-            ]
-            .map(String::from)
-            .to_vec();
-            Some((powershell, args))
-        }
-        _ => None,
+/// The OS trust store through `rustls-native-certs`, in process, never by shelling out (#244):
+/// macOS reads the keychains through `Security.framework` AND applies their trust settings (a
+/// root an administrator or user marked *Never Trust* is excluded, which
+/// the old shell-out keychain export ignored); Windows reads the `ROOT` system stores through
+/// `CryptoAPI`; other Unix hosts read the `openssl-probe` bundle locations (and `SSL_CERT_DIR`).
+/// `Err` says why it is unavailable.
+fn native_ca_certs() -> Result<Vec<CertificateDer<'static>>, String> {
+    let result = rustls_native_certs::load_native_certs();
+    if !result.certs.is_empty() {
+        return Ok(result.certs);
     }
-}
-
-/// Run `program args` (stdin null, stderr discarded, own process group) and return its stdout,
-/// killing the whole process tree after `timeout`. stdout drains on its own thread, so output
-/// larger than the pipe buffer cannot stall the child; at most `limit` bytes are kept.
-fn capture_stdout(
-    program: &Path,
-    args: &[String],
-    timeout: Duration,
-    limit: u64,
-) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let shown = program.display();
-    let mut command = std::process::Command::new(program);
-    command
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child =
-        sace_host::spawn_in_group(&mut command).map_err(|e| format!("cannot run {shown}: {e}"))?;
-    let Some(stdout) = child.stdout.take() else {
-        sace_host::kill_tree(&mut child);
-        let _reaped = child.wait();
-        return Err(format!("{shown}: stdout was not captured"));
-    };
-    let reader = std::thread::spawn(move || {
-        let mut output = Vec::new();
-        stdout.take(limit).read_to_end(&mut output).map(|_| output)
-    });
-    let exit = sace_host::wait_bounded(&mut child, timeout)
-        .map_err(|e| format!("waiting for {shown}: {e}"))?;
-    let output = reader
-        .join()
-        .map_err(|_| format!("{shown}: stdout reader panicked"))?
-        .map_err(|e| format!("reading {shown} output: {e}"))?;
-    if exit.timed_out {
-        return Err(format!(
-            "{shown} timed out after {} ms",
-            timeout.as_millis()
-        ));
-    }
-    if !exit.status.success() {
-        return Err(format!("{shown} failed ({})", exit.status));
-    }
-    Ok(output)
+    let detail = result
+        .errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(if detail.is_empty() {
+        "it holds no certificate".to_string()
+    } else {
+        detail
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        S3BlobStore, capture_stdout, load_ca_roots, multipart_part_size, native_ca_command,
-        native_ca_pem, roots_from_pem, validate_object_key,
+        S3BlobStore, load_ca_roots, multipart_part_size, native_ca_certs, roots_from_pem,
+        validate_object_key,
     };
     use crate::blob_store::sigv4::{self, sign_request_at};
     use crate::blob_store::{BlobError, DEFAULT_STREAM_CHUNK_BYTES, S3Config, object_key};
@@ -1111,13 +1030,13 @@ mod tests {
     use axum::response::Response;
     use http::header::{CONTENT_LENGTH, ETAG};
     use http::{HeaderMap, Method, StatusCode};
+    use rustls::pki_types::CertificateDer;
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     const ACCESS_KEY: &str = "AKTESTEXAMPLE";
     const SECRET_KEY: &str = "mock/secret+key-do-not-leak";
@@ -1518,8 +1437,21 @@ mod tests {
     }
 
     /// Native store reader that fails the test when consulted.
-    fn native_unreachable() -> Result<Vec<u8>, String> {
+    fn native_unreachable() -> Result<Vec<CertificateDer<'static>>, String> {
         panic!("the OS trust store must not be consulted")
+    }
+
+    /// Native store reader that holds no certificate (e.g. a minimal container).
+    fn native_empty() -> Result<Vec<CertificateDer<'static>>, String> {
+        Err("it holds no certificate".to_string())
+    }
+
+    /// The DER certificates of a PEM text.
+    fn ders(pem: &str) -> Vec<CertificateDer<'static>> {
+        let mut reader = pem.as_bytes();
+        rustls_pemfile::certs(&mut reader)
+            .map(Result::unwrap)
+            .collect()
     }
 
     #[test]
@@ -1569,8 +1501,30 @@ mod tests {
         }
     }
 
+    /// #244: the OS store (which applies per-certificate trust settings) wins over the static
+    /// well-known bundles, so a macOS root marked *Never Trust* in the keychain is not
+    /// re-trusted through `/etc/ssl/cert.pem`. Each distinct root is trusted once.
     #[test]
-    fn first_readable_well_known_bundle_wins_before_the_native_store() {
+    fn the_native_store_wins_over_well_known_bundles_and_duplicates_are_trusted_once() {
+        let bundle = pem_file(
+            "bundle.pem",
+            &format!("{}{}{}", ca_pem("b1"), ca_pem("b2"), ca_pem("b3")),
+        );
+        let shared = ca_pem("in both stores");
+        let only_system = ca_pem("system store only");
+        let native_pem = format!("{shared}{only_system}{shared}");
+        let called = Cell::new(false);
+        let native = || {
+            called.set(true);
+            Ok(ders(&native_pem))
+        };
+        let roots = load_ca_roots(&no_env, &[bundle.as_str()], &native).unwrap();
+        assert!(called.get());
+        assert_eq!(roots.len(), 2);
+    }
+
+    #[test]
+    fn first_readable_well_known_bundle_is_the_fallback_without_a_native_store() {
         let missing = temp_dir().join("missing.pem");
         let missing = missing.to_string_lossy().into_owned();
         let junk = pem_file("junk.pem", "# no certificates here\n");
@@ -1582,25 +1536,11 @@ mod tests {
             first.as_str(),
             second.as_str(),
         ];
-        let roots = load_ca_roots(&no_env, &bundles, &native_unreachable).unwrap();
+        let roots = load_ca_roots(&no_env, &bundles, &native_empty).unwrap();
         assert_eq!(roots.len(), 2);
-    }
-
-    #[test]
-    fn native_store_is_the_last_fallback_and_duplicates_are_trusted_once() {
-        let missing = temp_dir().join("missing.pem");
-        let missing = missing.to_string_lossy().into_owned();
-        let shared = ca_pem("in both keychains");
-        let only_system = ca_pem("system keychain only");
-        // `security find-certificate -p` concatenates blocks; PowerShell writes CRLF.
-        let export = format!("{shared}{only_system}{}", shared.replace('\n', "\r\n"));
-        let called = Cell::new(false);
-        let native = || {
-            called.set(true);
-            Ok(export.clone().into_bytes())
-        };
-        let roots = load_ca_roots(&no_env, &[missing.as_str()], &native).unwrap();
-        assert!(called.get());
+        // A native store returning only unparsable DER also falls back.
+        let garbage = || Ok(vec![CertificateDer::from(vec![0_u8, 1, 2])]);
+        let roots = load_ca_roots(&no_env, &bundles, &garbage).unwrap();
         assert_eq!(roots.len(), 2);
     }
 
@@ -1621,125 +1561,50 @@ mod tests {
     fn no_roots_anywhere_reports_every_source_tried() {
         let missing = temp_dir().join("missing.pem");
         let missing = missing.to_string_lossy().into_owned();
-        let unavailable = || Err("SACE has no trust store exporter for plan9".to_string());
+        let unavailable = || Err("could not load platform certs: plan9".to_string());
         let message = config_error(load_ca_roots(&no_env, &[missing.as_str()], &unavailable));
         for needle in [
             "SACE_S3_CA_PEM",
             "SSL_CERT_FILE",
             missing.as_str(),
-            "no trust store exporter for plan9",
+            "could not load platform certs: plan9",
         ] {
             assert!(message.contains(needle), "{needle} missing from: {message}");
         }
 
-        let empty_export = || Ok(b"no certificates\n".to_vec());
-        let message = config_error(load_ca_roots(&no_env, &[], &empty_export));
-        assert!(message.contains("it returned no certificate"), "{message}");
+        let empty = || Ok(Vec::new());
+        let message = config_error(load_ca_roots(&no_env, &[], &empty));
+        assert!(message.contains("no usable certificate"), "{message}");
     }
 
+    /// The real OS trust store on this host, read in process by `rustls-native-certs` (no
+    /// `/usr/bin/security` or PowerShell child): every CI runner (Linux `ca-certificates`, the
+    /// macOS keychains, the Windows `ROOT` store) has public roots.
     #[test]
-    fn native_ca_command_uses_absolute_os_exporters() {
-        let (program, args) = native_ca_command("macos", None).unwrap();
-        assert_eq!(program, PathBuf::from("/usr/bin/security"));
-        assert_eq!(
-            args,
-            [
-                "find-certificate",
-                "-a",
-                "-p",
-                "/System/Library/Keychains/SystemRootCertificates.keychain",
-                "/Library/Keychains/System.keychain",
-            ]
-        );
+    fn native_ca_certs_loads_the_host_trust_store_in_process() {
+        let certs = native_ca_certs().unwrap();
+        assert!(!certs.is_empty());
+        let roots = load_ca_roots(&no_env, &[], &native_ca_certs).unwrap();
+        assert!(!roots.is_empty());
+    }
 
-        let custom = OsString::from(r"D:\Win");
-        for (root, expected) in [(Some(custom.as_os_str()), r"D:\Win"), (None, r"C:\Windows")] {
-            let (program, args) = native_ca_command("windows", root).unwrap();
-            assert!(program.starts_with(expected), "{}", program.display());
-            assert!(program.ends_with("powershell.exe"), "{}", program.display());
-            assert_eq!(
-                args[..4],
-                ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+    /// #244: the trust-store code never shells out again.
+    #[test]
+    fn the_trust_store_is_never_read_by_a_child_process() {
+        let source = include_str!("s3.rs");
+        let (production, _tests) = source.split_once("#[cfg(test)]\nmod tests").unwrap();
+        for exporter in [
+            "/usr/bin/security",
+            "find-certificate",
+            "powershell",
+            "Cert:",
+            "Command::new",
+        ] {
+            assert!(
+                !production.contains(exporter),
+                "s3.rs production code mentions `{exporter}`"
             );
-            let script = &args[4];
-            assert!(!script.contains('"'), "{script}");
-            for needle in [
-                "LocalMachine",
-                "CurrentUser",
-                r"'Cert:\'",
-                r"'\Root'",
-                "RawData",
-            ] {
-                assert!(script.contains(needle), "{needle} missing from: {script}");
-            }
         }
-        let empty = OsString::new();
-        let (program, _args) = native_ca_command("windows", Some(empty.as_os_str())).unwrap();
-        assert!(program.starts_with(r"C:\Windows"), "{}", program.display());
-
-        for os in ["linux", "freebsd", "android"] {
-            assert!(native_ca_command(os, None).is_none(), "{os}");
-        }
-    }
-
-    #[cfg(unix)]
-    fn sh(script: &str) -> Vec<String> {
-        vec!["-c".to_string(), script.to_string()]
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn capture_stdout_drains_output_larger_than_a_pipe_buffer() {
-        // ~400 KiB: a child writing more than the 64 KiB pipe buffer must not deadlock.
-        let script = "i=0; while [ $i -lt 4000 ]; do \
-                      echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789; \
-                      i=$((i + 1)); done";
-        let output = capture_stdout(
-            Path::new("/bin/sh"),
-            &sh(script),
-            Duration::from_mins(1),
-            16 * 1024 * 1024,
-        )
-        .unwrap();
-        assert_eq!(output.len(), 4000 * 101);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn capture_stdout_reports_failures_timeouts_and_missing_programs() {
-        let limit = 1024 * 1024;
-        let failed = capture_stdout(
-            Path::new("/bin/sh"),
-            &sh("exit 3"),
-            Duration::from_secs(30),
-            limit,
-        )
-        .unwrap_err();
-        assert!(failed.contains("failed"), "{failed}");
-
-        let slow = capture_stdout(
-            Path::new("/bin/sh"),
-            &sh("sleep 30"),
-            Duration::from_millis(200),
-            limit,
-        )
-        .unwrap_err();
-        assert!(slow.contains("timed out"), "{slow}");
-
-        let missing = temp_dir().join("no-such-exporter");
-        let absent = capture_stdout(&missing, &[], Duration::from_secs(5), limit).unwrap_err();
-        assert!(absent.contains("cannot run"), "{absent}");
-    }
-
-    /// The real OS exporter on this host, where SACE has one (macOS / Windows CI runners).
-    #[test]
-    fn native_ca_pem_loads_roots_where_an_exporter_exists() {
-        if native_ca_command(std::env::consts::OS, None).is_none() {
-            assert!(native_ca_pem().is_err());
-            return;
-        }
-        let pem = native_ca_pem().unwrap();
-        assert!(roots_from_pem(&pem).is_some_and(|roots| !roots.is_empty()));
     }
 
     fn pattern_bytes(len: usize, seed: usize) -> Vec<u8> {

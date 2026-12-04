@@ -8,7 +8,7 @@ use crate::pr_template::{
 };
 use crate::{
     GitBridgeError, SyncOptions, ensure_plan_valid, export_receipts, export_surgical, git, git_ok,
-    identity_args, rev_parse_commit, scratch_dir, sync_from_git_with_options,
+    identity_args, rev_parse_commit, rev_parse_str, scratch_dir, sync_from_git_with_options,
 };
 use sace_engine::merge::{MergeEngine, MergeOutcome};
 use sace_engine::slice::{
@@ -78,13 +78,13 @@ impl GitTarget {
     /// lookup: `[bridges.git]` comes from the agent-editable `sace.toml`.
     fn check(&self, repo: &Path) -> Result<(), GitBridgeError> {
         let plain = is_plain_git_name;
-        if !plain(&self.remote) {
+        if crate::GitRemote::new(&self.remote).is_err() {
             return Err(GitBridgeError::Invalid(format!(
                 "invalid remote `{}`",
                 self.remote
             )));
         }
-        if !plain(&self.branch)
+        if crate::GitRefName::new(&self.branch).is_err()
             || !git_ok(
                 repo,
                 &["check-ref-format", &format!("refs/heads/{}", self.branch)],
@@ -193,19 +193,25 @@ pub(crate) fn scrub_git_error(stderr: &[u8]) -> String {
 
 /// Run a network Git or forge process with a wall-clock deadline. Capture to files so a
 /// descendant holding a pipe open cannot keep the caller blocked after a timeout.
-fn run_bridge_command(mut command: Command, operation: &str) -> Result<String, GitBridgeError> {
+fn run_bridge_command(command: Command, operation: &str) -> Result<String, GitBridgeError> {
+    let timeout =
+        sace_host::timeout_from_env("SACE_GIT_TIMEOUT_MS", std::time::Duration::from_mins(1));
+    run_bridge_command_within(command, operation, timeout)
+}
+
+/// [`run_bridge_command`] with an explicit deadline. The child leads its own process group
+/// ([`sace_host::spawn_in_group`]) and a timeout kills the WHOLE tree
+/// ([`sace_host::wait_bounded`] -> `kill_tree`), so a `git` that started `ssh`, a credential
+/// helper or `gh` never leaves those grandchildren running (#236).
+fn run_bridge_command_within(
+    mut command: Command,
+    operation: &str,
+    timeout: std::time::Duration,
+) -> Result<String, GitBridgeError> {
     use std::io::{Read, Seek, SeekFrom};
-    use std::process::Stdio;
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::Duration;
 
     const ERROR_BYTES: u64 = 8192;
 
-    let timeout = std::env::var("SACE_GIT_TIMEOUT_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(60_000);
     let scratch = scratch_dir("git-output");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -218,40 +224,21 @@ fn run_bridge_command(mut command: Command, operation: &str) -> Result<String, G
     let stdout = capture.0.join("stdout");
     let stderr = capture.0.join("stderr");
     command
-        .stdin(Stdio::null())
         .stdout(fs::File::create_new(&stdout)?)
         .stderr(fs::File::create_new(&stderr)?);
 
-    let (done, finished) = mpsc::channel::<()>();
-    let (expired, timeout_signal) = mpsc::channel();
-    let _timer = std::thread::Builder::new().spawn(move || {
-        if let Err(RecvTimeoutError::Timeout) =
-            finished.recv_timeout(Duration::from_millis(timeout))
-        {
-            let _ = expired.send(());
-        }
-    })?;
-    let mut child = command
-        .spawn()
+    let mut child = sace_host::spawn_in_group(&mut command)
         .map_err(|error| GitBridgeError::Git(format!("{operation}: {error}")))?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if timeout_signal.try_recv().is_err() => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            outcome => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let detail = outcome.err().map_or_else(
-                    || format!("timed out after {timeout} ms"),
-                    |error| format!("cannot wait for command: {error}"),
-                );
-                return Err(GitBridgeError::Git(format!("{operation}: {detail}")));
-            }
-        }
-    };
-    drop(done);
+    let exit = sace_host::wait_bounded(&mut child, timeout).map_err(|error| {
+        GitBridgeError::Git(format!("{operation}: cannot wait for command: {error}"))
+    })?;
+    if exit.timed_out {
+        return Err(GitBridgeError::Git(format!(
+            "{operation}: timed out after {} ms",
+            timeout.as_millis()
+        )));
+    }
+    let status = exit.status;
     if status.success() {
         return Ok(String::from_utf8_lossy(&fs::read(stdout)?).into_owned());
     }
@@ -289,7 +276,7 @@ fn refresh_pr_base(
     target: &GitTarget,
 ) -> Result<String, GitBridgeError> {
     let tracking = target.tracking_ref.as_str();
-    let (from_sha, parent) = match super::recover_git_sync_cursor(store, tracking)? {
+    let (from_sha, parent) = match store.get_git_ref_cursor(tracking)? {
         Some(cursor) => cursor,
         None => (
             git_sha.to_owned(),
@@ -433,7 +420,7 @@ fn push_pr_stack(
                 push_url,
                 configure,
             )?;
-            if rev_parse_commit(dir, &tracking)? != existing {
+            if rev_parse_str(dir, &tracking)? != existing {
                 return Err(GitBridgeError::Invalid(format!(
                     "remote branch `{}` changed while checking its ownership",
                     slice.branch
@@ -488,7 +475,7 @@ fn retain_pr_stack(
             )));
         }
         updates.push("option no-deref".into());
-        if let Ok(existing) = rev_parse_commit(repo, &branch) {
+        if let Ok(existing) = rev_parse_str(repo, &branch) {
             check_pr_ownership(repo, base, &existing, marker, &slice.branch)?;
             updates.push(format!("update {branch} {} {existing}", slice.git_sha));
         } else {
@@ -598,7 +585,7 @@ fn prepare_pr_checkout(
         url,
         configure,
     )?;
-    let base_git_sha = rev_parse_commit(&work, &base)?;
+    let base_git_sha = rev_parse_str(&work, &base)?;
     git(&work, &["checkout", "--quiet", "--detach", &base_git_sha])?;
     let work_root = fs::canonicalize(work.join(&subdir))?;
     if !work_root.starts_with(fs::canonicalize(&work)?) {
@@ -757,7 +744,7 @@ fn write_pr_stack(
         let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
         args.extend(["commit", "--quiet", "-m", &message]);
         remote_git(work, &args, "commit the PR slice")?;
-        let git_sha = rev_parse_commit(work, "HEAD")?;
+        let git_sha = rev_parse_str(work, "HEAD")?;
         receipts.extend(export_receipts(&slice.snapshot, &files_written));
         slices.push(ExportedPr {
             branch: branch.clone(),
@@ -890,6 +877,10 @@ pub fn fetch_branch(
     branch: &str,
     configure_auth: impl FnOnce(&str, &mut Command) -> Result<(), GitBridgeError>,
 ) -> Result<String, GitBridgeError> {
+    // #234: only validated names reach `git remote get-url` / `git fetch`.
+    let remote = crate::GitRemote::new(remote)?;
+    let branch = crate::GitRefName::new(branch)?;
+    let (remote, branch) = (remote.as_str(), branch.as_str());
     let source_ref = format!("refs/heads/{branch}");
     let target_ref = format!("refs/sace/remotes/{remote}/{branch}");
     if !git_ok(repo, &["check-ref-format", &source_ref])
@@ -915,7 +906,7 @@ pub fn fetch_branch(
         &refspec,
     ]);
     run_bridge_command(command, "fetch the configured Git branch")?;
-    rev_parse_commit(repo, &target_ref)
+    rev_parse_str(repo, &target_ref)
 }
 
 /// Gitlinks are commit pointers. The bridge must never read or overwrite their checkout paths.
@@ -1207,14 +1198,13 @@ fn apply_pulled_tip(
     opts: &crate::PullOptions<'_>,
     tip: &str,
 ) -> Result<crate::PullReport, GitBridgeError> {
-    let tip = rev_parse_commit(repo, tip)?;
-    let from_rev = match (
-        opts.from,
-        super::recover_git_sync_cursor(store, opts.tracking_ref)?,
-    ) {
-        (Some(from), _) => from.to_owned(),
-        (None, Some((sha, _))) => sha,
-        (None, None) => initial_pull_base(store, repo, opts, &tip)?,
+    let tip = rev_parse_str(repo, tip)?;
+    // #234: an explicit `from` is validated (never an option such as `--all`) before any `git`.
+    let explicit_from = opts.from.map(crate::GitRev::new).transpose()?;
+    let from_rev = match (explicit_from, store.get_git_ref_cursor(opts.tracking_ref)?) {
+        (Some(from), _) => from,
+        (None, Some((sha, _))) => crate::GitRev::new(&sha)?,
+        (None, None) => crate::GitRev::new(&initial_pull_base(store, repo, opts, &tip)?)?,
     };
     let from_sha = rev_parse_commit(repo, &from_rev)?;
     if opts.from.is_none()
@@ -1335,7 +1325,7 @@ pub fn pull_with_host(
             host.configure_git(url, command)
         })?
     } else {
-        rev_parse_commit(
+        rev_parse_str(
             &repo,
             &format!("refs/remotes/{}/{}", opts.remote, opts.remote_branch),
         )?
@@ -1367,18 +1357,7 @@ pub(crate) fn checkout_command(dir: &Path) -> Command {
     command
 }
 
-/// Whether `name` is a plain Git remote / branch / ref name (#223): non-empty ASCII letters,
-/// digits, `.`, `_`, `/` and `-`, never starting with `-`. Such a name can never be read by `git`
-/// as an option (`--upload-pack=...`), a URL (`ext::...`, `host:path`) or a revision expression
-/// (`main^{tree}`, `@{-1}`).
-#[must_use]
-pub fn is_plain_git_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('-')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-}
+pub use crate::names::is_plain_git_name;
 
 /// Refuse `opts`' remote, branch and tracking ref before any of them reaches `git` (#223): each
 /// must be a plain name ([`is_plain_git_name`], the same check as an `export_pr` target) and
@@ -1395,6 +1374,10 @@ pub(crate) fn check_pull_target(
         ..GitTarget::default()
     }
     .check(repo)?;
+    // #234: `from` reaches `git rev-parse`; refuse an option-like value before any fetch.
+    if let Some(from) = opts.from {
+        crate::GitRev::new(from)?;
+    }
     if git(repo, &["remote"])?
         .lines()
         .any(|name| name == opts.remote)
@@ -1525,7 +1508,7 @@ pub(crate) fn git_line(dir: &Path, args: &[&str]) -> Result<String, GitBridgeErr
 
 /// Find the common Git commit with the configured branch for a clean registration.
 pub fn import_merge_base(repo: &Path, target: &GitTarget, head: &str) -> Option<String> {
-    let head = rev_parse_commit(repo, head).ok()?;
+    let head = rev_parse_str(repo, head).ok()?;
     let refs = [
         format!("refs/sace/remotes/{}/{}", target.remote, target.branch),
         format!("refs/remotes/{}/{}", target.remote, target.branch),
@@ -1533,7 +1516,7 @@ pub fn import_merge_base(repo: &Path, target: &GitTarget, head: &str) -> Option<
     ];
     let branch = refs
         .iter()
-        .find_map(|name| rev_parse_commit(repo, name).ok())?;
+        .find_map(|name| rev_parse_str(repo, name).ok())?;
     git(repo, &["merge-base", &head, &branch])
         .ok()
         .map(|sha| sha.trim().to_owned())
@@ -2377,6 +2360,72 @@ mod forge_publish_tests {
         assert_eq!(
             *seen.lock().unwrap(),
             ["https://github.com/acme/widgets.git"; 2]
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bridge_command_tests {
+    use super::run_bridge_command_within;
+    use std::fs;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    fn alive(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// #236: a timed-out bridge command loses its WHOLE process tree. The old runner only
+    /// `child.kill()`ed the direct child, so a `git` that started `ssh` (here: a `sleep`
+    /// grandchild) kept running after the timeout.
+    #[test]
+    fn a_timed_out_bridge_command_reaps_its_grandchildren() {
+        let pid_file =
+            std::env::temp_dir().join(format!("sace-git-bridge-tree-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
+            .arg(&pid_file);
+        let error = run_bridge_command_within(command, "fake fetch", Duration::from_millis(400))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out after 400 ms"), "{error}");
+        let grandchild = fs::read_to_string(&pid_file).unwrap();
+        let grandchild = grandchild.trim();
+        let mut gone = false;
+        for _ in 0..200 {
+            if !alive(grandchild) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_file(&pid_file);
+        assert!(gone, "grandchild {grandchild} survived the bridge timeout");
+    }
+
+    #[test]
+    fn a_quick_bridge_command_returns_its_stdout_and_failures_their_stderr() {
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf hello"]);
+        assert_eq!(
+            run_bridge_command_within(ok, "echo", Duration::from_secs(30)).unwrap(),
+            "hello"
+        );
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo boom >&2; exit 3"]);
+        let error = run_bridge_command_within(failing, "fail", Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("fail failed") && error.contains("boom"),
+            "{error}"
         );
     }
 }

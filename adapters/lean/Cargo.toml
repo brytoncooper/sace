@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 description = "Lean 4 stdio adapter for SACE"
 [dependencies]
+sace-host = { path = "../../crates/sace-host" }
 sace-model = { path = "../../crates/sace-model" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
