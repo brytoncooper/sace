@@ -8,7 +8,7 @@
 
 use sace_engine::{
     CommitEngine, CompatClass, ContainerOps, LanguageAdapter, RouterAdapter, SoundnessMode,
-    ValidationHints,
+    StageMode, ValidationHints,
 };
 use sace_model::{
     Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -332,9 +332,10 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
     );
 }
 
-/// #281: interactive checks (`stage_write`, `validate_staged`, used by `preview_tx` and
-/// multi-step tools) are marked `advisory` so an adapter may narrow them; `commit`'s Phase 1
-/// is never advisory, so it keeps the full check.
+/// #281: interactive checks (`stage_write`, and `validate_staged`, used by multi-step tools) are
+/// marked `advisory` so an adapter may narrow them; `commit`'s Phase 1 is never advisory, so it
+/// keeps the full check. #296: neither is `phase1_check_delta`, the Phase 1 `preview_tx` runs, so
+/// `would_commit` predicts exactly what `commit` will check.
 #[test]
 fn interactive_checks_are_advisory_and_commit_is_not() {
     let (snap, sv, _) = base_snapshot();
@@ -370,10 +371,203 @@ fn interactive_checks_are_advisory_and_commit_is_not() {
         "validate_staged: {previewed:?}"
     );
 
+    let handle = engine.active_tx(tx).expect("open tx").clone();
+    sace_engine::phase1_check_delta(&store, &adapter, &handle, &handle.base_snapshot_id)
+        .expect("phase1_check_delta");
+    let predicted: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert!(
+        !predicted.is_empty() && predicted.iter().all(|h| !h.advisory),
+        "preview_tx's Phase 1 must run the commit's full check: {predicted:?}"
+    );
+
     engine.commit(&mut store, &adapter, tx).expect("commit");
     let committed: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
     assert!(
         !committed.is_empty() && committed.iter().all(|h| !h.advisory),
         "commit must run the full (non-advisory) check: {committed:?}"
     );
+    assert_eq!(
+        committed, predicted,
+        "preview_tx and commit check the same way"
+    );
+}
+
+fn recording_engine() -> (
+    sace_engine::MemoryStore,
+    CommitEngine,
+    RecordingAdapter,
+    Arc<Mutex<Vec<ValidationHints>>>,
+    SymbolVersion,
+) {
+    let (snap, sv, _) = base_snapshot();
+    let (store, _) = sace_engine::MemoryStore::init_with_root(snap, "main");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let adapter = RecordingAdapter {
+        lang: "rust",
+        compat: CompatClass::Compatible,
+        aux: Vec::new(),
+        seen: Arc::clone(&seen),
+    };
+    (store, CommitEngine::new(2), adapter, seen, sv)
+}
+
+/// #296: a deferred multi-step unit stages every step without a per-step (compiler) check,
+/// validates the finished tx ONCE on request, and `commit` still runs the full check.
+#[test]
+fn deferred_staging_validates_once_and_commit_still_checks() {
+    let (mut store, mut engine, adapter, seen, sv) = recording_engine();
+    let tx = engine
+        .begin_tx(&mut store, "agent", "main")
+        .expect("begin_tx");
+    let stage = engine.begin_deferred(tx).expect("begin_deferred");
+    assert_eq!(engine.stage_mode(), StageMode::Deferred);
+    for (n, body) in ["pub fn f() -> u32 { 2 }", "pub fn f() -> u32 { 3 }"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut edited = sv.clone();
+        edited.body = body.into();
+        let diags = engine
+            .stage_write(&store, &adapter, tx, edited, BTreeSet::new())
+            .expect("deferred stage_write");
+        assert!(diags.is_empty(), "step {n}: {diags:?}");
+    }
+    let mut created = make_symbol("a::g", "g", "pub fn g() {}", "pub fn g()", 2);
+    created.rehash();
+    engine
+        .stage_create_symbol(&store, &adapter, tx, created, None)
+        .expect("deferred create");
+    assert!(
+        seen.lock().expect("lock").is_empty(),
+        "no per-step check while deferred"
+    );
+    let diags = engine
+        .finish_deferred(&store, &adapter, stage, true)
+        .expect("finish_deferred");
+    assert_eq!(diags, Some(Vec::new()));
+    let once: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert_eq!(once.len(), 1, "one validation of the finished tx: {once:?}");
+    assert!(once[0].advisory);
+    assert_eq!(engine.stage_mode(), StageMode::Validate);
+    assert_eq!(engine.active_tx(tx).expect("open").writes.len(), 2);
+
+    engine.commit(&mut store, &adapter, tx).expect("commit");
+    let committed: Vec<ValidationHints> = seen.lock().expect("lock").drain(..).collect();
+    assert!(
+        !committed.is_empty() && committed.iter().all(|h| !h.advisory),
+        "a deferred tx still commits through the full check: {committed:?}"
+    );
+}
+
+/// #296: nested units (a `write_file` op inside a `stage_batch`) leave the policy check and the
+/// validation to the outermost unit; abandoning restores the tx and the mode.
+#[test]
+fn nested_deferred_units_defer_to_the_outermost() {
+    let (mut store, mut engine, adapter, seen, sv) = recording_engine();
+    let tx = engine
+        .begin_tx(&mut store, "agent", "main")
+        .expect("begin_tx");
+    let outer = engine.begin_deferred(tx).expect("outer");
+    assert!(!outer.is_nested());
+    let inner = engine.begin_deferred(tx).expect("inner");
+    assert!(inner.is_nested());
+    let mut edited = sv.clone();
+    edited.body = "pub fn f() -> u32 { 2 }".into();
+    engine
+        .stage_write(&store, &adapter, tx, edited, BTreeSet::new())
+        .expect("stage");
+    assert_eq!(
+        engine
+            .finish_deferred(&store, &adapter, inner, true)
+            .expect("inner finish"),
+        None,
+        "the inner unit never validates"
+    );
+    assert_eq!(engine.stage_mode(), StageMode::Deferred);
+    assert!(seen.lock().expect("lock").is_empty());
+
+    let abandoned = engine.begin_deferred(tx).expect("third");
+    let mut more = sv;
+    more.body = "pub fn f() -> u32 { 9 }".into();
+    engine
+        .stage_write(&store, &adapter, tx, more, BTreeSet::new())
+        .expect("stage");
+    engine.abandon_deferred(abandoned).expect("abandon");
+    let staged = &engine.active_tx(tx).expect("open").writes["a::f"].body;
+    assert_eq!(
+        staged, "pub fn f() -> u32 { 2 }",
+        "abandon restores its checkpoint"
+    );
+    assert_eq!(engine.stage_mode(), StageMode::Deferred);
+
+    let diags = engine
+        .finish_deferred(&store, &adapter, outer, false)
+        .expect("outer finish");
+    assert_eq!(diags, None, "validate: false");
+    assert_eq!(engine.stage_mode(), StageMode::Validate);
+    assert!(seen.lock().expect("lock").is_empty());
+}
+
+/// #296: a deferred unit checks the repository policy ONCE, on the finished write set with its
+/// re-extracted refs, and a denial rolls the whole unit back before any validation runs.
+#[test]
+fn deferred_units_check_policy_once_and_roll_back_on_denial() {
+    let (mut store, mut engine, adapter, seen, sv) = recording_engine();
+    engine.set_policy(sace_model::RepoPolicy {
+        forbid_patterns: vec![sace_model::ForbidPatternRule {
+            id: "no-forbidden".into(),
+            paths: vec!["crates/**".into()],
+            exclude: Vec::new(),
+            patterns: vec!["FORBIDDEN".into()],
+        }],
+        ..sace_model::RepoPolicy::default()
+    });
+    let tx = engine
+        .begin_tx(&mut store, "agent", "main")
+        .expect("begin_tx");
+    let mut allowed = sv.clone();
+    allowed.body = "pub fn f() -> u32 { 2 }".into();
+    engine
+        .stage_write(&store, &adapter, tx, allowed, BTreeSet::new())
+        .expect("allowed");
+    seen.lock().expect("lock").clear();
+
+    let stage = engine.begin_deferred(tx).expect("begin_deferred");
+    let mut denied = sv.clone();
+    denied.body = "pub fn f() -> u32 { FORBIDDEN }".into();
+    engine
+        .stage_write(&store, &adapter, tx, denied, BTreeSet::new())
+        .expect("the step defers its policy check");
+    let error = engine
+        .finish_deferred(&store, &adapter, stage, true)
+        .expect_err("policy denial");
+    assert!(
+        matches!(error, sace_engine::CommitError::PolicyDenied(_)),
+        "{error:?}"
+    );
+    assert!(
+        seen.lock().expect("lock").is_empty(),
+        "denied before validation"
+    );
+    assert_eq!(engine.stage_mode(), StageMode::Validate);
+    let staged = &engine.active_tx(tx).expect("open").writes["a::f"].body;
+    assert_eq!(
+        staged, "pub fn f() -> u32 { 2 }",
+        "rolled back to the checkpoint"
+    );
+    assert!(
+        matches!(
+            engine.check_staged_policy(&store, Some(&adapter), tx),
+            Ok(())
+        ),
+        "the restored tx is admitted"
+    );
+
+    // Outside a unit the same write is still denied at once (per-step policy).
+    let mut denied = sv;
+    denied.body = "pub fn f() -> u32 { FORBIDDEN }".into();
+    assert!(matches!(
+        engine.stage_write(&store, &adapter, tx, denied, BTreeSet::new()),
+        Err(sace_engine::CommitError::PolicyDenied(_))
+    ));
 }

@@ -21,7 +21,7 @@
 use crate::adapter::LanguageAdapter;
 use crate::commit::{same_container_meta, same_record_but_rank};
 use crate::dag::CommitGraph;
-use crate::merge3::{merge_text, merge3, squeeze_blank_lines, unordered_chunk_merge};
+use crate::merge3::{merge_text, merge3, unordered_chunk_merge};
 use crate::policy::PolicyContext;
 use crate::store::{ObjectStore, StoreError};
 use sace_model::{
@@ -192,14 +192,11 @@ impl MergeEngine {
         parents: &BTreeMap<CommitId, Snapshot>,
     ) -> Vec<Diagnostic> {
         // Members of different parents (e.g. two `impl` blocks, two classes) never share a
-        // scope, even in one container (issue #280); a real duplicate inside one parent, or at
-        // the top level, is still a collision.
-        let mut by_scope: BTreeMap<(ScopeKey, Option<&SymbolId>), Vec<&SymbolId>> = BTreeMap::new();
+        // scope, even in one container (issue #280): `ScopeKey` carries the `parent_id`. A real
+        // duplicate inside one parent, or at the top level, is still a collision.
+        let mut by_scope: BTreeMap<ScopeKey, Vec<&SymbolId>> = BTreeMap::new();
         for (sid, sv) in merged.live_symbols() {
-            by_scope
-                .entry((sv.scope_key(), sv.parent_id.as_ref()))
-                .or_default()
-                .push(sid);
+            by_scope.entry(sv.scope_key()).or_default().push(sid);
         }
         let mut diags = Vec::new();
         for (sid, sv) in merged.live_symbols() {
@@ -215,7 +212,7 @@ impl MergeEngine {
                 }
             }
             let key = sv.scope_key();
-            let Some(peers) = by_scope.get(&(key.clone(), sv.parent_id.as_ref())) else {
+            let Some(peers) = by_scope.get(&key) else {
                 continue;
             };
             for other_id in peers
@@ -1061,9 +1058,9 @@ fn pick_changed<'a, V: PartialEq>(
 ///   have moved, i.e. changed `order_rank`, or been re-analysed); delete vs. modify conflicts.
 /// - Metadata (`kind`, name, namespace, container, parent, visibility, doc): one distinct change
 ///   wins; two different changes conflict.
-/// - Body: one distinct change wins; several changes that differ only in blank-line spacing take
-///   the canonical one (fewest lines, then lexicographically smallest); otherwise the bodies are
-///   `diff3` line-merged in sorted order ([`merge_text`]), and overlapping line edits conflict.
+/// - Body: one distinct change wins; otherwise the bodies are `diff3` line-merged in sorted order
+///   ([`merge_text`]), and overlapping line edits conflict, blank lines included: they are content
+///   (a Markdown paragraph break, a line of a string literal; issue #296), never canonicalised.
 /// - `refs` / `contract` follow the chosen body when the versions holding it agree, and are
 ///   re-extracted otherwise (always for a line-merged body).
 /// - `order_rank` is the layout merge `rank`, never part of the decision.
@@ -1124,19 +1121,6 @@ fn three_way_symbol(
     let (body, fresh_body) = match changed.as_slice() {
         [] => (base.body.clone(), false),
         [only] => (only.body.clone(), false),
-        [first, rest @ ..]
-            if rest
-                .iter()
-                .all(|v| squeeze_blank_lines(&v.body) == squeeze_blank_lines(&first.body)) =>
-        {
-            let canonical = changed
-                .iter()
-                .min_by(|a, b| {
-                    (a.body.lines().count(), &a.body).cmp(&(b.body.lines().count(), &b.body))
-                })
-                .map_or_else(String::new, |v| v.body.clone());
-            (canonical, false)
-        }
         [first, rest @ ..] => {
             let mut acc = first.body.clone();
             for v in rest {
@@ -3334,25 +3318,99 @@ mod tests {
     /// Two reduced parent shells that differ only in blank-line spacing merge cleanly to the
     /// canonical (shortest) one, in either order.
     #[test]
-    fn blank_line_only_shell_differences_do_not_conflict() {
+    fn blank_line_edits_are_content_and_conflict() {
+        let adapter = BodyAdapter::default();
+        let cases: [(&'static str, &'static str, &'static str); 3] = [
+            // Markdown: one side keeps two paragraphs apart, the other joins them (the old rule
+            // took the version with the fewest lines and silently joined them).
+            ("para1\n\n\npara2\n", "para1\n\npara2\n", "para1\npara2\n"),
+            // A multi-line string literal: each side widens its blank line differently (the old
+            // rule kept both insertions and silently rewrote the literal).
+            (
+                "fn g() {\n    let s = \"x\n\ny\";\n}",
+                "fn g() {\n    let s = \"x\n\n\ny\";\n}",
+                "fn g() {\n    let s = \"x\n\n\n\ny\";\n}",
+            ),
+            // The pre-#296 reduced parent shell: no longer canonicalised either.
+            (
+                "impl G {\n    fn a() {}\n\n    fn b() {}\n}",
+                "impl G {\n\n}",
+                "impl G {\n}",
+            ),
+        ];
+        for (base_body, left_body, right_body) in cases {
+            let (mut store, root) = resolution_repo();
+            let base = dag_commit(&mut store, &[&root], "base", set_body("g", base_body));
+            let left = dag_commit(&mut store, &[&base], "left", set_body("g", left_body));
+            let right = dag_commit(&mut store, &[&base], "right", set_body("g", right_body));
+            for tips in [[left.clone(), right.clone()], [right, left]] {
+                let outcome = MergeEngine::merge_commits(&store, &adapter, &tips).unwrap();
+                assert!(
+                    matches!(outcome, MergeOutcome::Conflicts(_)),
+                    "{base_body:?}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Issue #296: methods added under one parent on two branches (the adapter keeps the
+    /// parent's text unchanged, see `sace_host::cut_children`) merge cleanly with no layout rule
+    /// in the engine: both members land, the parent body is untouched, in either order.
+    #[test]
+    fn member_additions_under_one_parent_on_both_sides_merge_cleanly() {
         let adapter = BodyAdapter::default();
         let (mut store, root) = resolution_repo();
-        let base = dag_commit(
+        let shell = "impl G {\n    const X: u32 = 1;\n\n    \n}";
+        let base = dag_commit(&mut store, &[&root], "base", |snap| {
+            let mut written = set_body("g", shell)(snap);
+            written.extend(add_member("ga", "g", 1 << 52)(snap));
+            written
+        });
+        let left = dag_commit(
             &mut store,
-            &[&root],
-            "base",
-            set_body("g", "impl G {\n    fn a() {}\n\n    fn b() {}\n}"),
+            &[&base],
+            "left",
+            add_member("gb", "g", (1 << 52) | 1),
         );
-        let left = dag_commit(&mut store, &[&base], "left", set_body("g", "impl G {\n\n}"));
-        let right = dag_commit(&mut store, &[&base], "right", set_body("g", "impl G {\n}"));
+        let right = dag_commit(&mut store, &[&base], "right", |snap| {
+            let mut written = add_member("gc", "g", (1 << 52) | 1)(snap);
+            written.extend(add_member("gd", "g", (1 << 52) | 2)(snap));
+            written
+        });
         let out = merged(
             MergeEngine::merge_commits(&store, &adapter, &[left.clone(), right.clone()]).unwrap(),
         );
-        assert_eq!(out.symbols["g"].body, "impl G {\n}");
+        assert_eq!(out.symbols["g"].body, shell);
+        for member in ["ga", "gb", "gc", "gd"] {
+            let sv = &out.symbols[member];
+            assert!(sv.alive, "{member}");
+            assert_eq!(sv.parent_id.as_deref(), Some("g"), "{member}");
+        }
         assert_eq!(
             MergeEngine::merge_commits(&store, &adapter, &[right, left]).unwrap(),
             MergeOutcome::Merged(out)
         );
+    }
+
+    /// A member `new_id` of `parent` in container `m1` at `rank`.
+    fn add_member(
+        new_id: &'static str,
+        parent: &'static str,
+        rank: u64,
+    ) -> impl FnOnce(&mut Snapshot) -> Vec<SymbolId> {
+        move |snap| {
+            let mut sv = sym(new_id, new_id, "m1");
+            sv.parent_id = Some(parent.into());
+            sv.order_rank = rank;
+            sv.rehash();
+            snap.symbols.insert(new_id.into(), sv);
+            snap.containers
+                .get_mut("m1")
+                .unwrap()
+                .members
+                .push(new_id.into());
+            vec![new_id.into()]
+        }
     }
 
     /// A delete-vs-modify conflict resolves by DELETION (no forced resurrection); deleting a

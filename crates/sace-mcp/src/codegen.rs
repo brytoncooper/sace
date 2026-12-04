@@ -141,24 +141,33 @@ impl McpServer {
         original: &Snapshot,
         imported: Snapshot,
     ) -> Result<(usize, usize), String> {
-        let checkpoint = self
+        // One deferred unit (#296): the outputs are staged without a per-symbol check, then
+        // admitted by the repository policy ONCE (all-or-nothing); commit validates them.
+        let stage = self
             .commit_engine
-            .checkpoint_tx(tx_id)
+            .begin_deferred(tx_id)
             .map_err(|e| e.to_string())?;
-        let result = stage_outputs(
+        match stage_outputs(
             &mut self.commit_engine,
             store,
             adapter,
             tx_id,
             original,
             imported,
-        );
-        if result.is_err() {
-            self.commit_engine
-                .restore_tx(checkpoint)
-                .map_err(|e| e.to_string())?;
+        ) {
+            Ok(staged) => {
+                self.commit_engine
+                    .finish_deferred(store, adapter, stage, false)
+                    .map_err(|e| e.to_string())?;
+                Ok(staged)
+            }
+            Err(error) => {
+                self.commit_engine
+                    .abandon_deferred(stage)
+                    .map_err(|e| e.to_string())?;
+                Err(error)
+            }
         }
-        result
     }
 }
 

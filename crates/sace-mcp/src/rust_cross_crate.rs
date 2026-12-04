@@ -4,38 +4,50 @@
 //! re-exports, globs) when it imports with the Cargo workspace, and records every crate's
 //! workspace dependencies in its containers' `dep_order`. The reverse walk then reaches callers in
 //! dependent crates through ordinary edges, so a `pub` item of a library crate no longer forces a
-//! full run by itself. What the graph cannot vouch for still fails closed, per library package `P`
-//! whose crate-visible items the walk visited:
+//! full run by itself.
 //!
-//! 1. the graph holds no resolved cross-crate dependency at all (a synthetic or legacy snapshot,
-//!    or an import without `Cargo.toml` / `cargo metadata`): nothing says who uses `P`;
+//! Which crates exist, which of them is a library, and what each dependent CALLS a library are
+//! read from the `Cargo.toml` manifests in the graph (never guessed from directory names): the
+//! `[package] name`, `[lib] name` / `path`, the root package of a repository (`""`), renamed
+//! dependencies (`alias = { package = "real" }`), `key.workspace = true` inheritance and
+//! `extern crate real as alias;`. What the graph cannot vouch for still fails closed, per library
+//! package `P` whose library items the walk visited:
+//!
+//! 1. the graph holds no `Cargo.toml` while its Rust files span several packages, a visited item
+//!    lies in a file no manifest owns, or a manifest cannot be read: nothing says who uses `P`;
+//!    and per dependent: a crate whose manifest depends on `P` but whose files hold no resolved
+//!    `dep_order` entry into `P` (an import without `cargo metadata`, a build-only dependency);
 //! 2. `P` has dependent crates and a visited item is a macro (`macro_rules!` / `#[proc_macro*]`),
 //!    a trait or a trait impl: macro expansion sites and trait-method calls (the trait is in scope
 //!    through a file-level `use`, never a symbol edge) are invisible to the graph;
-//! 3. another crate glob-imports `P` (`use p::*`, `use p::prelude::*`). A glob through a renamed
-//!    dependency still resolves as edges, and the trait / macro items it could bring into scope
-//!    are rule 2;
-//! 4. a visited `pub` method's name is called with method syntax (`.name(`) by a symbol of
-//!    another crate that the walk did not reach;
-//! 5. a symbol of another crate that the walk did not reach names a visited item through a `p::`
-//!    path, or a file of another crate imports one from `p` without a resolved dependency on it
-//!    (an edge the adapter could not resolve: generated modules, renamed or unknown packages).
+//! 3. a dependent glob-imports `P` (`use p::*`, `use p::prelude::*`) under any of its names for
+//!    `P`. A glob through a renamed dependency still resolves as edges, and the trait / macro
+//!    items it could bring into scope are rule 2;
+//! 4. a visited `pub` method's name is called with method syntax (`.name(`, `. name (`,
+//!    `.name::<T>(`, across line breaks) by a symbol of another crate that the walk did not reach;
+//! 5. a symbol of a dependent that the walk did not reach names a visited item through a path
+//!    rooted at one of its names for `P` and the graph resolved fewer edges into `P`'s items of
+//!    that name than distinct such paths, or a file of a dependent imports one from `P` without
+//!    a resolved dependency on it (an edge the adapter could not resolve: generated modules,
+//!    unknown packages).
 //!
-//! Unresolved edges naming a visited symbol are checked separately by the engine
-//! (`coverage_gap`).
+//! Rust files no manifest owns can belong to any crate (`#[path]` modules): they are scanned as
+//! dependents under every name of `P`. Unresolved edges naming a visited symbol are checked
+//! separately by the engine (`coverage_gap`).
 
+use crate::cargo_manifest::{CargoManifest, CargoManifests};
 use crate::runner_impact::impl_type_names;
 use sace_engine::{ObjectStore, StoreError};
-use sace_model::{Container, EdgeKind, SymbolId, SymbolVersion};
+use sace_model::{Container, EdgeKind, Snapshot, SymbolId, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// At most this many distinct visited `pub` method names are checked for hidden method calls;
 /// beyond it the plan falls back.
 pub(crate) const MAX_METHOD_NAMES: usize = 256;
 
-/// Package prefix (`""` or `crates/x/`) of a Rust LIBRARY source file `path` (`<pkg>src/...`),
-/// or `None` for files outside a `src/` dir (integration tests, benches, examples, build scripts),
-/// which no other crate can import.
+/// Package prefix (`""` or `crates/x/`) of a Rust LIBRARY source file `path` (`<pkg>src/...`)
+/// by Cargo's default layout, or `None` for files outside a `src/` dir. Only used for graphs that
+/// hold no `Cargo.toml` at all, to tell whether their Rust files span more than one package.
 pub(crate) fn rust_src_package(path: &str) -> Option<&str> {
     let at = if path.starts_with("src/") {
         0
@@ -45,9 +57,10 @@ pub(crate) fn rust_src_package(path: &str) -> Option<&str> {
     Some(&path[..at])
 }
 
-/// Package prefix (`""` or `crates/x/`) of any Rust source `path`: the directory holding its last
-/// `src/` component, else its last `tests/` / `examples/` / `benches/` component, else the
-/// directory of a `build.rs`. `None` for a file outside every Cargo target layout.
+/// Package prefix (`""` or `crates/x/`) of any Rust source `path` by Cargo's default layout: the
+/// directory holding its last `src/` component, else its last `tests/` / `examples/` / `benches/`
+/// component, else the directory of a `build.rs`. `None` for a file outside every Cargo target
+/// layout. Only used for graphs that hold no `Cargo.toml` at all.
 pub(crate) fn rust_package(path: &str) -> Option<&str> {
     let comps: Vec<&str> = path.split('/').collect();
     let (file, dirs) = comps.split_last()?;
@@ -61,13 +74,6 @@ pub(crate) fn rust_package(path: &str) -> Option<&str> {
         None => return None,
     };
     Some(&path[..len])
-}
-
-/// The identifier other crates most likely name package `pkg` by (`crates/sace-mcp/` ->
-/// `sace_mcp`), or `None` for the root package (its directory name is not in the graph).
-fn crate_ident(pkg: &str) -> Option<String> {
-    let dir = pkg.trim_end_matches('/').rsplit('/').next()?;
-    (!dir.is_empty()).then(|| dir.replace('-', "_"))
 }
 
 /// A display name without the adapter's `#n` duplicate suffix.
@@ -95,13 +101,18 @@ fn word_ends<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> + 
     })
 }
 
-/// Identifiers of the path / use-tree starting at `rest` (`a::b::{c, d::e}`), stopping at the
-/// first character that cannot continue it.
-fn path_words(rest: &str) -> BTreeSet<&str> {
+/// The path / use-tree text starting at `rest` (`a::b::{c, d::e}`), up to the first character
+/// that cannot continue it.
+fn path_span(rest: &str) -> &str {
     let end = rest
         .find(|c: char| !(is_ident_char(c) || matches!(c, ':' | '{' | '}' | ',' | '*' | ' ')))
         .unwrap_or(rest.len());
-    rest[..end]
+    rest[..end].trim_end()
+}
+
+/// Identifiers of the path / use-tree starting at `rest` (`a::b::{c, d::e}`).
+fn path_words(rest: &str) -> BTreeSet<&str> {
+    path_span(rest)
         .split(|c: char| !is_ident_char(c))
         .filter(|w| !w.is_empty())
         .collect()
@@ -124,44 +135,103 @@ fn use_root(tree: &str) -> &str {
     &tree[..end]
 }
 
+/// `(crate, alias)` of every `extern crate crate as alias;` in `text`.
+fn extern_crate_aliases(text: &str) -> Vec<(&str, &str)> {
+    word_ends(text, "extern")
+        .filter_map(|end| {
+            let rest = text[end..].trim_start().strip_prefix("crate")?;
+            let stop = rest.find(';')?;
+            let mut words = rest[..stop].split_whitespace();
+            let name = words.next()?;
+            (words.next()? == "as").then_some(())?;
+            Some((name, words.next()?))
+        })
+        .collect()
+}
+
+/// Whether `text` calls a method named `method` with method-call syntax: a `.` (not `..`), the
+/// name, then `(` or a `::<…>` turbofish, with any whitespace (line breaks included) between.
+fn calls_method(text: &str, method: &str) -> bool {
+    word_ends(text, method).any(|end| {
+        let before = text[..end - method.len()].trim_end();
+        let after = text[end..].trim_start();
+        before.ends_with('.')
+            && !before.ends_with("..")
+            && (after.starts_with('(') || after.starts_with("::"))
+    })
+}
+
+/// Which package a Rust file belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owner {
+    /// The package at this prefix (`""` or `crates/x/`).
+    Package(String),
+    /// No (readable) manifest owns the file: it may belong to any crate.
+    Unknown,
+}
+
+/// Where the graph's crate structure comes from.
+enum Layout {
+    /// The `Cargo.toml` manifests in the graph.
+    Manifests {
+        manifests: CargoManifests,
+        /// Prefixes of manifests that could not be read, with why.
+        unreadable: Vec<(String, String)>,
+    },
+    /// The graph holds no manifest: only Cargo's default layout tells packages apart.
+    NoManifests,
+}
+
 /// One Rust workspace as the graph sees it.
 struct Workspace<'a> {
     /// Rust containers by id.
     containers: BTreeMap<&'a str, &'a Container>,
-    /// Package of each Rust container in a Cargo target layout.
-    package_of: BTreeMap<&'a str, &'a str>,
-    /// Package -> the packages it reaches through resolved `dep_order` entries.
-    deps: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// Owner of each Rust container.
+    owner: BTreeMap<&'a str, Owner>,
+    /// Every path in the graph (to find a default `src/lib.rs`).
+    paths: BTreeSet<&'a str>,
+    layout: Layout,
 }
 
 impl<'a> Workspace<'a> {
-    fn new(all: &'a [Container]) -> Self {
+    fn new(all: &'a [Container], layout: Layout) -> Self {
         let containers: BTreeMap<&str, &Container> = all
             .iter()
             .filter(|c| c.language == "rust" || crate::runner_port::has_ext(&c.path_meta, &["rs"]))
             .map(|c| (c.container_id.as_str(), c))
             .collect();
-        let package_of: BTreeMap<&str, &str> = containers
+        let owner = containers
             .iter()
-            .filter_map(|(id, c)| Some((*id, rust_package(&c.path_meta)?)))
+            .map(|(id, c)| (*id, Self::owner_in(&layout, &c.path_meta)))
             .collect();
-        let mut deps: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (id, c) in &containers {
-            let Some(from) = package_of.get(id) else {
-                continue;
-            };
-            for entry in &c.dep_order {
-                if let Some(to) = package_of.get(entry.container_id.as_str())
-                    && to != from
-                {
-                    deps.entry(from).or_default().insert(to);
-                }
-            }
-        }
         Self {
             containers,
-            package_of,
-            deps,
+            owner,
+            paths: all.iter().map(|c| c.path_meta.as_str()).collect(),
+            layout,
+        }
+    }
+
+    fn owner_in(layout: &Layout, path: &str) -> Owner {
+        match layout {
+            Layout::NoManifests => {
+                rust_package(path).map_or(Owner::Unknown, |p| Owner::Package(p.to_owned()))
+            }
+            Layout::Manifests {
+                manifests,
+                unreadable,
+            } => {
+                let package = manifests.package_of(path);
+                // A closer manifest that could not be read may define the file's real package.
+                let shadowed = unreadable.iter().any(|(prefix, _)| {
+                    path.starts_with(prefix.as_str())
+                        && package.is_none_or(|p| prefix.len() > p.len())
+                });
+                match package {
+                    Some(prefix) if !shadowed => Owner::Package(prefix.to_owned()),
+                    _ => Owner::Unknown,
+                }
+            }
         }
     }
 
@@ -171,38 +241,148 @@ impl<'a> Workspace<'a> {
             .map_or("", |c| c.path_meta.as_str())
     }
 
-    fn package(&self, container_id: &str) -> Option<&'a str> {
-        self.package_of.get(container_id).copied()
+    fn owner(&self, container_id: &str) -> Option<&Owner> {
+        self.owner.get(container_id)
+    }
+
+    fn manifests(&self) -> Option<&CargoManifests> {
+        match &self.layout {
+            Layout::Manifests { manifests, .. } => Some(manifests),
+            Layout::NoManifests => None,
+        }
+    }
+
+    /// Whether the symbol in `container_id` is Rust code outside package `pkg`.
+    fn foreign(&self, container_id: &str, pkg: &str) -> bool {
+        self.owner(container_id)
+            .is_some_and(|owner| *owner != Owner::Package(pkg.to_owned()))
     }
 
     /// Whether `container` has a resolved `dep_order` entry into package `to`.
     fn depends(&self, container: &Container, to: &str) -> bool {
+        let to = Owner::Package(to.to_owned());
         container
             .dep_order
             .iter()
-            .any(|entry| self.package(&entry.container_id) == Some(to))
+            .any(|entry| self.owner(&entry.container_id) == Some(&to))
     }
 
-    /// Whether the symbol in `container_id` belongs to a crate other than `pkg`'s.
-    fn foreign(&self, container_id: &str, pkg: &str) -> bool {
-        self.containers.contains_key(container_id) && self.package(container_id) != Some(pkg)
+    /// Whether library package `pkg` (a `manifest`) has a library target.
+    fn has_library(&self, pkg: &str, manifest: &CargoManifest) -> bool {
+        manifest.declares_lib() || self.paths.contains(format!("{pkg}src/lib.rs").as_str())
     }
 }
 
+/// Whether `path` of package `pkg` is a file of one of its non-library targets (binaries,
+/// integration tests, benches, examples, the build script), which no other crate can import.
+fn non_library_target(pkg: &str, path: &str) -> bool {
+    let Some(rel) = path.strip_prefix(pkg) else {
+        return false;
+    };
+    rel == "build.rs"
+        || rel == "src/main.rs"
+        || ["src/bin/", "tests/", "benches/", "examples/"]
+            .iter()
+            .any(|dir| rel.starts_with(dir))
+}
+
+/// The parsed manifests of a graph by directory prefix, and the unreadable ones with why.
+type GraphManifests = (BTreeMap<String, CargoManifest>, Vec<(String, String)>);
+
+/// Every `Cargo.toml` of `snapshot_id` (imported by the `config` or `text` adapter), parsed;
+/// the ones that cannot be projected or parsed are returned apart, with why.
+fn graph_manifests(
+    store: &dyn ObjectStore,
+    snapshot_id: &str,
+    all: &[Container],
+) -> Result<GraphManifests, StoreError> {
+    let mut manifests = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    for container in all {
+        let Some(prefix) = container
+            .path_meta
+            .strip_suffix("Cargo.toml")
+            .filter(|p| p.is_empty() || p.ends_with('/'))
+        else {
+            continue;
+        };
+        let members = store.container_members_in_snapshot(snapshot_id, &container.container_id)?;
+        let snap = Snapshot::from_maps(
+            members
+                .into_iter()
+                .map(|sv| (sv.symbol_id.clone(), sv))
+                .collect(),
+            BTreeMap::from([(container.container_id.clone(), container.clone())]),
+        );
+        let parsed = crate::repo_config::snapshot::project_text(&snap, &container.container_id)
+            .and_then(|text| CargoManifest::parse(&text));
+        match parsed {
+            Ok(manifest) => {
+                manifests.insert(prefix.to_owned(), manifest);
+            }
+            Err(error) => unreadable.push((prefix.to_owned(), error)),
+        }
+    }
+    Ok((manifests, unreadable))
+}
+
 /// `Some(reason)` when a caller of a visited crate-visible Rust item may hide in another
-/// workspace crate (see the module docs). `exported`: library package -> visited items.
+/// workspace crate (see the module docs). `exported`: any key (the engine's external scope) ->
+/// visited crate-visible items; they are regrouped by the package their file belongs to.
 pub(crate) fn cross_crate_gap(
     store: &dyn ObjectStore,
     snapshot_id: &str,
     exported: &BTreeMap<String, Vec<SymbolVersion>>,
     visited: &BTreeSet<SymbolId>,
 ) -> Result<Option<String>, StoreError> {
-    if exported.is_empty() {
+    if exported.values().all(Vec::is_empty) {
         return Ok(None);
     }
     let all = store.list_containers_in_snapshot(snapshot_id, "")?;
-    let ws = Workspace::new(&all);
-    for (pkg, items) in exported {
+    let (manifests, unreadable) = graph_manifests(store, snapshot_id, &all)?;
+    let layout = if manifests.is_empty() && unreadable.is_empty() {
+        Layout::NoManifests
+    } else {
+        Layout::Manifests {
+            manifests: CargoManifests::new(manifests),
+            unreadable,
+        }
+    };
+    let ws = Workspace::new(&all, layout);
+    let items: Vec<&SymbolVersion> = exported.values().flatten().collect();
+    if ws.manifests().is_none() {
+        return Ok(no_manifest_gap(&ws, &items));
+    }
+    let mut libraries: BTreeMap<String, Vec<&SymbolVersion>> = BTreeMap::new();
+    for sv in items {
+        let path = ws.path(&sv.container_id);
+        match ws.owner(&sv.container_id) {
+            Some(Owner::Package(pkg)) => {
+                if !non_library_target(pkg, path) {
+                    libraries.entry(pkg.clone()).or_default().push(sv);
+                }
+            }
+            Some(Owner::Unknown) => {
+                let why = match &ws.layout {
+                    Layout::Manifests { unreadable, .. } => unreadable
+                        .iter()
+                        .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+                        .map(|(prefix, error)| {
+                            format!(": `{prefix}Cargo.toml` is unreadable ({error})")
+                        })
+                        .unwrap_or_default(),
+                    Layout::NoManifests => String::new(),
+                };
+                return Ok(Some(format!(
+                    "`pub` item `{}` in `{path}` belongs to no Cargo package the graph's manifests \
+                     describe{why}, so its callers in other crates cannot be ruled out",
+                    sv.display_name
+                )));
+            }
+            None => {}
+        }
+    }
+    for (pkg, items) in &libraries {
         let check = PackageCheck {
             store,
             snapshot_id,
@@ -217,6 +397,30 @@ pub(crate) fn cross_crate_gap(
     Ok(None)
 }
 
+/// Without any `Cargo.toml` in the graph, a visited library item is safe only when every Rust
+/// file of the graph lies in its own package (by Cargo's default layout).
+fn no_manifest_gap(ws: &Workspace<'_>, items: &[&SymbolVersion]) -> Option<String> {
+    items.iter().find_map(|sv| {
+        let path = ws.path(&sv.container_id);
+        let pkg = rust_src_package(path)?;
+        if non_library_target(pkg, path) {
+            return None;
+        }
+        let other = ws.owner.values().find_map(|owner| match owner {
+            Owner::Package(p) if p != pkg => Some(p.as_str()),
+            _ => None,
+        })?;
+        let shown = if pkg.is_empty() { "." } else { pkg };
+        let other = if other.is_empty() { "." } else { other };
+        Some(format!(
+            "`pub` item `{}` of library package `{shown}` may be used by other workspace crates \
+             (such as `{other}`), but the graph holds no `Cargo.toml` to tell which ones depend on \
+             it",
+            sv.display_name
+        ))
+    })
+}
+
 /// The cross-crate checks of one library package.
 struct PackageCheck<'s> {
     store: &'s dyn ObjectStore,
@@ -226,79 +430,165 @@ struct PackageCheck<'s> {
     visited: &'s BTreeSet<SymbolId>,
 }
 
+/// Who may name a library package, and by which names.
+struct Namers {
+    /// Dependent package prefix -> the names it uses for the library.
+    dependents: BTreeMap<String, BTreeSet<String>>,
+    /// Every name any namer uses (what Rust files no manifest owns are scanned for).
+    all: BTreeSet<String>,
+    /// Whether the graph holds Rust files no manifest owns.
+    unknown: bool,
+}
+
+impl Namers {
+    /// The names `owner`'s code may use for the library (empty: it cannot name it).
+    fn of(&self, owner: Option<&Owner>) -> Option<&BTreeSet<String>> {
+        match owner? {
+            Owner::Package(pkg) => self.dependents.get(pkg),
+            Owner::Unknown => Some(&self.all),
+        }
+    }
+}
+
 impl PackageCheck<'_> {
     fn shown(&self) -> &str {
         if self.pkg.is_empty() { "." } else { self.pkg }
     }
 
-    fn gap(&self, items: &[SymbolVersion]) -> Result<Option<String>, StoreError> {
-        let pkg = self.pkg;
-        let library = self
-            .ws
-            .containers
-            .values()
-            .any(|c| c.path_meta == format!("{pkg}src/lib.rs"));
-        // Binary targets (`src/main.rs`, `src/bin/**`) are their own crates: nothing imports them.
-        let items: Vec<&SymbolVersion> = items
-            .iter()
-            .filter(|sv| {
-                let path = self.ws.path(&sv.container_id);
-                path != format!("{pkg}src/main.rs") && !path.starts_with(&format!("{pkg}src/bin/"))
-            })
-            .collect();
-        let Some(first) = items.first() else {
+    fn gap(&self, items: &[&SymbolVersion]) -> Result<Option<String>, StoreError> {
+        let Some(manifests) = self.ws.manifests() else {
             return Ok(None);
         };
-        let others: BTreeSet<&str> = self
-            .ws
-            .package_of
-            .values()
-            .copied()
-            .filter(|p| *p != pkg)
-            .collect();
-        if !library || others.is_empty() {
+        let Some(manifest) = manifests.get(self.pkg) else {
+            return Ok(None);
+        };
+        if items.is_empty() || !self.ws.has_library(self.pkg, manifest) {
+            return Ok(None);
+        }
+        let namers = self.namers(manifests, manifest)?;
+        if namers.dependents.is_empty() && !namers.unknown {
             return Ok(None);
         }
         let shown = self.shown();
-        if self.ws.deps.is_empty() {
-            return Ok(Some(format!(
-                "`pub` item `{}` of library package `{shown}` may be used by other workspace \
-                 crates, whose cross-crate edges the graph does not resolve",
-                first.display_name
-            )));
-        }
-        let dependents: BTreeSet<&str> = others
-            .iter()
-            .copied()
-            .filter(|q| self.ws.deps.get(q).is_some_and(|d| d.contains(pkg)))
-            .collect();
-        if let Some(q) = dependents.first()
-            && let Some(reason) = opaque_item(&items, shown, q)
-        {
+        if let Some(reason) = self.uncovered_dependent(&namers) {
             return Ok(Some(reason));
         }
-        let ident = crate_ident(pkg);
-        if let Some(reason) = self.glob_import(ident.as_deref())? {
+        let dependent = namers
+            .dependents
+            .keys()
+            .next()
+            .map_or("a file no manifest owns", |q| {
+                if q.is_empty() { "." } else { q }
+            });
+        if let Some(reason) = opaque_item(items, shown, dependent) {
             return Ok(Some(reason));
         }
-        if let Some(reason) = self.method_calls(&items)? {
+        if let Some(reason) = self.glob_import(&namers)? {
             return Ok(Some(reason));
         }
-        if let Some(ident) = ident {
-            return self.unresolved_paths(&items, &ident);
+        if let Some(reason) = self.method_calls(items)? {
+            return Ok(Some(reason));
         }
-        Ok(None)
+        self.unresolved_paths(items, &namers)
     }
 
-    /// Rule 3: a glob import of this package in another crate (file-level or in a body).
-    fn glob_import(&self, ident: Option<&str>) -> Result<Option<String>, StoreError> {
+    /// The dependents of this package (from the manifests, plus `extern crate … as …` aliases
+    /// in their files) and the names each uses for it.
+    fn namers(
+        &self,
+        manifests: &CargoManifests,
+        manifest: &CargoManifest,
+    ) -> Result<Namers, StoreError> {
+        let mut dependents: BTreeMap<String, BTreeSet<String>> = manifests
+            .dependents_of(self.pkg)
+            .into_iter()
+            .map(|(q, names)| (q.to_owned(), names))
+            .collect();
+        let unknown = self.ws.owner.values().any(|o| *o == Owner::Unknown);
+        let mut all: BTreeSet<String> = dependents.values().flatten().cloned().collect();
+        all.extend(manifest.crate_name());
+        // `extern crate real as alias;` adds `alias` to the extern prelude of its whole crate.
+        for sv in self
+            .store
+            .grep_in_snapshot(self.snapshot_id, "extern", usize::MAX)?
+        {
+            Self::add_aliases(
+                &sv.body,
+                self.ws.owner(&sv.container_id),
+                &mut dependents,
+                &mut all,
+            );
+        }
+        for (id, container) in &self.ws.containers {
+            for import in &container.external_imports {
+                Self::add_aliases(import, self.ws.owner(id), &mut dependents, &mut all);
+            }
+        }
+        Ok(Namers {
+            dependents,
+            all,
+            unknown,
+        })
+    }
+
+    fn add_aliases(
+        text: &str,
+        owner: Option<&Owner>,
+        dependents: &mut BTreeMap<String, BTreeSet<String>>,
+        all: &mut BTreeSet<String>,
+    ) {
+        for (name, alias) in extern_crate_aliases(text) {
+            let alias = alias.to_owned();
+            match owner {
+                Some(Owner::Package(q)) => {
+                    if let Some(names) = dependents.get_mut(q)
+                        && names.contains(name)
+                    {
+                        names.insert(alias.clone());
+                        all.insert(alias);
+                    }
+                }
+                Some(Owner::Unknown) if all.contains(name) => {
+                    all.insert(alias);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rule 1 per dependent: a crate whose manifest depends on this package must hold at least
+    /// one resolved `dep_order` entry into it, or its cross-crate edges were never resolved.
+    fn uncovered_dependent(&self, namers: &Namers) -> Option<String> {
+        namers.dependents.keys().find_map(|q| {
+            let own = Owner::Package(q.clone());
+            let covered = self
+                .ws
+                .containers
+                .iter()
+                .any(|(id, c)| self.ws.owner(id) == Some(&own) && self.ws.depends(c, self.pkg));
+            (!covered).then(|| {
+                let q = if q.is_empty() { "." } else { q.as_str() };
+                format!(
+                    "package `{q}` depends on library package `{}` in its `Cargo.toml`, but the \
+                     graph holds no resolved cross-crate edge from it into `{}` (an import \
+                     without the Cargo workspace, or a build-script-only dependency)",
+                    self.shown(),
+                    self.shown()
+                )
+            })
+        })
+    }
+
+    /// Rule 3: a glob import of this package in a dependent (file-level or in a body).
+    fn glob_import(&self, users: &Namers) -> Result<Option<String>, StoreError> {
         let pkg = self.pkg;
-        let hazard = |text: &str, container: &Container| {
+        let hazard = |text: &str, id: &str, container: &Container| {
+            let names = users.of(self.ws.owner(id))?;
             use_statements(text).find_map(|tree| {
                 // A root the scan cannot name (`use {a::*};`) counts when the file depends on us.
                 let root = use_root(tree);
                 let names_us =
-                    ident == Some(root) || (root.is_empty() && self.ws.depends(container, pkg));
+                    names.contains(root) || (root.is_empty() && self.ws.depends(container, pkg));
                 (tree.contains('*') && names_us).then(|| root.to_string())
             })
         };
@@ -307,7 +597,7 @@ impl PackageCheck<'_> {
                 continue;
             }
             for import in &container.external_imports {
-                if let Some(root) = hazard(import, container) {
+                if let Some(root) = hazard(import, id, container) {
                     return Ok(Some(self.glob_reason(&container.path_meta, &root)));
                 }
             }
@@ -320,7 +610,7 @@ impl PackageCheck<'_> {
                 continue;
             };
             if self.ws.foreign(&sv.container_id, pkg)
-                && let Some(root) = hazard(&sv.body, container)
+                && let Some(root) = hazard(&sv.body, &sv.container_id, container)
             {
                 return Ok(Some(self.glob_reason(&container.path_meta, &root)));
             }
@@ -351,20 +641,124 @@ impl PackageCheck<'_> {
             )));
         }
         for method in methods {
-            for pattern in [format!(".{method}("), format!(".{method}::<")] {
-                for sv in self
-                    .store
-                    .grep_in_snapshot(self.snapshot_id, &pattern, usize::MAX)?
+            for sv in self
+                .store
+                .grep_in_snapshot(self.snapshot_id, method, usize::MAX)?
+            {
+                if self.ws.foreign(&sv.container_id, self.pkg)
+                    && !self.visited.contains(&sv.symbol_id)
+                    && calls_method(&sv.body, method)
                 {
-                    if self.ws.foreign(&sv.container_id, self.pkg)
-                        && !self.visited.contains(&sv.symbol_id)
-                    {
+                    return Ok(Some(format!(
+                        "`{}` in `{}` calls a method `{method}` that may be the visited `pub` \
+                         method of library package `{}` (method calls are not resolved across \
+                         crates)",
+                        sv.display_name,
+                        self.ws.path(&sv.container_id),
+                        self.shown()
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Rule 5: a dependent's `name::…::item` path or `use name::…::item` the graph did not
+    /// resolve to the visited item.
+    fn unresolved_paths(
+        &self,
+        items: &[&SymbolVersion],
+        users: &Namers,
+    ) -> Result<Option<String>, StoreError> {
+        let mut homes_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for sv in items {
+            homes_of
+                .entry(base_name(&sv.display_name))
+                .or_default()
+                .insert(sv.container_id.as_str());
+        }
+        // Visited name -> the distinct `name::…` paths (or use trees) in `text` mentioning it.
+        let mentioned =
+            |text: &str, names: &BTreeSet<String>| -> BTreeMap<String, BTreeSet<String>> {
+                let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for name in names {
+                    for end in word_ends(text, name) {
+                        let Some(rest) = text[end..].strip_prefix("::") else {
+                            continue;
+                        };
+                        let path = format!("{name}::{}", path_span(rest));
+                        for word in path_words(rest) {
+                            if homes_of.contains_key(word) {
+                                out.entry(word.to_owned()).or_default().insert(path.clone());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+        let mut seen = BTreeSet::new();
+        for name in &users.all {
+            for sv in
+                self.store
+                    .grep_in_snapshot(self.snapshot_id, &format!("{name}::"), usize::MAX)?
+            {
+                if !seen.insert(sv.symbol_id.clone())
+                    || !self.ws.foreign(&sv.container_id, self.pkg)
+                    || self.visited.contains(&sv.symbol_id)
+                {
+                    continue;
+                }
+                let Some(names) = users.of(self.ws.owner(&sv.container_id)) else {
+                    continue;
+                };
+                let mentions = mentioned(&sv.body, names);
+                if mentions.is_empty() {
+                    continue;
+                }
+                let resolved = self.resolved_into_package(&sv)?;
+                if let Some((item, paths)) = mentions.iter().find(|(item, paths)| {
+                    paths.len() > resolved.get(item.as_str()).map_or(0, BTreeSet::len)
+                }) {
+                    let root = paths
+                        .iter()
+                        .next()
+                        .and_then(|path| path.split("::").next())
+                        .unwrap_or(name);
+                    return Ok(Some(format!(
+                        "`{}` in `{}` names `{root}::…::{item}`, but the graph holds no edge from \
+                         it to the visited item of library package `{}`",
+                        sv.display_name,
+                        self.ws.path(&sv.container_id),
+                        self.shown()
+                    )));
+                }
+            }
+        }
+        for (id, container) in &self.ws.containers {
+            if !self.ws.foreign(id, self.pkg) {
+                continue;
+            }
+            let Some(names) = users.of(self.ws.owner(id)) else {
+                continue;
+            };
+            for import in &container.external_imports {
+                for tree in use_statements(import) {
+                    let root = use_root(tree);
+                    if !names.contains(root) {
+                        continue;
+                    }
+                    let unresolved = mentioned(tree, names).into_keys().find(|item| {
+                        !container.dep_order.iter().any(|entry| {
+                            homes_of
+                                .get(item.as_str())
+                                .is_some_and(|homes| homes.contains(entry.container_id.as_str()))
+                        })
+                    });
+                    if let Some(item) = unresolved {
                         return Ok(Some(format!(
-                            "`{}` in `{}` calls a method `{method}` that may be the visited `pub` \
-                             method of library package `{}` (method calls are not resolved \
-                             across crates)",
-                            sv.display_name,
-                            self.ws.path(&sv.container_id),
+                            "`{}` imports `{root}::…::{item}`, but the graph resolved no \
+                             dependency on the visited item of library package `{}`",
+                            container.path_meta,
                             self.shown()
                         )));
                     }
@@ -374,97 +768,39 @@ impl PackageCheck<'_> {
         Ok(None)
     }
 
-    /// Rule 5: a foreign `ident::…::name` path or `use ident::…::name` the graph did not
-    /// resolve to a visited item.
-    fn unresolved_paths(
+    /// Base name -> the distinct items OF THIS PACKAGE `sv` has a resolved edge to: a mention
+    /// is accounted for only by an edge into this package (`a::inner::f` resolved to `inner`'s
+    /// own `f`), never by an unrelated item that happens to share the name (`Vec::new`).
+    fn resolved_into_package(
         &self,
-        items: &[&SymbolVersion],
-        ident: &str,
-    ) -> Result<Option<String>, StoreError> {
-        let pkg = self.pkg;
-        let mut homes_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for sv in items {
-            homes_of
-                .entry(base_name(&sv.display_name))
-                .or_default()
-                .insert(sv.container_id.as_str());
-        }
-        // Visited names a `ident::…` path (or use tree) in `text` mentions.
-        let mentioned = |text: &str| -> BTreeSet<&str> {
-            word_ends(text, ident)
-                .filter_map(|end| text[end..].strip_prefix("::"))
-                .flat_map(path_words)
-                .filter_map(|word| homes_of.get_key_value(word).map(|(name, _)| *name))
-                .collect()
-        };
-        let prefix = format!("{ident}::");
-        for sv in self
+        sv: &SymbolVersion,
+    ) -> Result<BTreeMap<String, BTreeSet<SymbolId>>, StoreError> {
+        let targets: BTreeSet<SymbolId> = sv
+            .refs
+            .iter()
+            .filter(|edge| edge.kind != EdgeKind::Unresolved)
+            .map(|edge| edge.to.clone())
+            .collect();
+        let own = Owner::Package(self.pkg.to_owned());
+        let mut out: BTreeMap<String, BTreeSet<SymbolId>> = BTreeMap::new();
+        for target in self
             .store
-            .grep_in_snapshot(self.snapshot_id, &prefix, usize::MAX)?
+            .get_symbols_in_snapshot(self.snapshot_id, &targets)?
+            .into_values()
         {
-            if !self.ws.foreign(&sv.container_id, pkg) || self.visited.contains(&sv.symbol_id) {
-                continue;
-            }
-            let names = mentioned(&sv.body);
-            if names.is_empty() {
-                continue;
-            }
-            // An unvisited symbol has no edge to a visited item; a mention is still accounted
-            // for when it resolved to another item of that name (`Snapshot::new`, not the
-            // visited `Commit::new`).
-            let targets: BTreeSet<SymbolId> = sv
-                .refs
-                .iter()
-                .filter(|edge| edge.kind != EdgeKind::Unresolved)
-                .map(|edge| edge.to.clone())
-                .collect();
-            let resolved: BTreeSet<String> = self
-                .store
-                .get_symbols_in_snapshot(self.snapshot_id, &targets)?
-                .into_values()
-                .map(|target| base_name(&target.display_name).to_string())
-                .collect();
-            if let Some(name) = names.iter().find(|name| !resolved.contains(**name)) {
-                return Ok(Some(format!(
-                    "`{}` in `{}` names `{ident}::…::{name}`, but the graph holds no edge from it \
-                     to the visited item",
-                    sv.display_name,
-                    self.ws.path(&sv.container_id)
-                )));
+            if self.ws.owner(&target.container_id) == Some(&own) {
+                out.entry(base_name(&target.display_name).to_owned())
+                    .or_default()
+                    .insert(target.symbol_id);
             }
         }
-        for (id, container) in &self.ws.containers {
-            if !self.ws.foreign(id, pkg) {
-                continue;
-            }
-            for import in &container.external_imports {
-                if !use_statements(import).any(|tree| use_root(tree) == ident) {
-                    continue;
-                }
-                let unresolved = mentioned(import).into_iter().find(|name| {
-                    !container.dep_order.iter().any(|entry| {
-                        homes_of
-                            .get(name)
-                            .is_some_and(|homes| homes.contains(entry.container_id.as_str()))
-                    })
-                });
-                if let Some(name) = unresolved {
-                    return Ok(Some(format!(
-                        "`{}` imports `{ident}::…::{name}`, but the graph resolved no dependency \
-                         on the visited item",
-                        container.path_meta
-                    )));
-                }
-            }
-        }
-        Ok(None)
+        Ok(out)
     }
 }
 
 /// Rule 2: a visited macro, trait or trait impl of a package that dependent crate `dependent`
 /// (and maybe others) uses.
 fn opaque_item(items: &[&SymbolVersion], shown: &str, dependent: &str) -> Option<String> {
-    let dependent = if dependent.is_empty() { "." } else { dependent };
     items.iter().find_map(|sv| {
         let what = if sv.kind == "macro" || sv.body.contains("#[proc_macro") {
             "macro (its expansion sites"
@@ -499,8 +835,11 @@ mod tests {
         assert_eq!(rust_src_package("src/lib.rs"), Some(""));
         assert_eq!(rust_src_package("crates/x/src/bin/m.rs"), Some("crates/x/"));
         assert_eq!(rust_src_package("crates/x/tests/t.rs"), None);
-        assert_eq!(crate_ident("crates/sace-mcp/").as_deref(), Some("sace_mcp"));
-        assert_eq!(crate_ident(""), None);
+        assert!(non_library_target("crates/x/", "crates/x/src/bin/m.rs"));
+        assert!(non_library_target("", "tests/it.rs"));
+        assert!(non_library_target("", "build.rs"));
+        assert!(!non_library_target("crates/x/", "crates/x/lib/root.rs"));
+        assert!(!non_library_target("crates/x/", "crates/y/tests/t.rs"));
     }
 
     #[test]
@@ -518,5 +857,40 @@ mod tests {
         );
         let ends: Vec<usize> = word_ends("lib_a::f(); my_lib_a::g()", "lib_a").collect();
         assert_eq!(ends, [5]);
+        assert_eq!(path_span("a::b::c(1)"), "a::b::c");
+    }
+
+    #[test]
+    fn method_calls_are_found_across_whitespace_and_line_breaks() {
+        for text in [
+            "s.bump()",
+            "s\n    .bump()",
+            "s.bump ()",
+            "s.\n    bump\n    ()",
+            "s . bump::<u8>()",
+            "s.bump\n::<u8>\n()",
+        ] {
+            assert!(calls_method(text, "bump"), "{text:?}");
+        }
+        for text in [
+            "bump()",
+            "S::bump(&s)",
+            "s.bumped()",
+            "0..bump()",
+            "s.bump_more()",
+            "s.bump",
+        ] {
+            assert!(!calls_method(text, "bump"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn extern_crate_aliases_are_read() {
+        assert_eq!(
+            extern_crate_aliases(
+                "extern crate lib_a as la;\nextern crate core;\npub extern  crate x as y ;"
+            ),
+            [("lib_a", "la"), ("x", "y")]
+        );
     }
 }

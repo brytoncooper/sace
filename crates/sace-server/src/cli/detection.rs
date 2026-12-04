@@ -23,15 +23,7 @@ impl Detection {
 }
 
 pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
-    let output = sace_host::command("git")
-        .args(["ls-files", "-z"])
-        .current_dir(root)
-        .output()?;
-    if !output.status.success() {
-        return Err("git ls-files failed while detecting adapters".into());
-    }
-    let paths = String::from_utf8_lossy(&output.stdout);
-    let (enabled, project_roots) = detect_paths(paths.split_terminator('\0').map(Path::new));
+    let (enabled, project_roots) = tracked(root)?;
     let bin = home.join("bin");
     let mut adapters = Vec::new();
     let mut missing_adapters = Vec::new();
@@ -40,20 +32,11 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
             adapters.push(format!("{}={command}", spec.language));
             continue;
         }
-        let Some(launcher) = spec.sidecar else {
+        if spec.sidecar.is_none() {
             continue;
-        };
-        let command = if let Some(executable) = program(&bin, launcher.executable) {
-            Some(json!([executable]))
-        } else if let Some((runtime, script)) = launcher.script
-            && bin.join(script).is_file()
-        {
-            program(&bin, runtime).map(|runtime| json!([runtime, bin.join(script)]))
-        } else {
-            None
-        };
-        if let Some(command) = command {
-            adapters.push(format!("{}={command}", spec.language));
+        }
+        if let Some(command) = sidecar_command(spec, &bin) {
+            adapters.push(format!("{}={}", spec.language, json!(command)));
         } else {
             missing_adapters.push(spec.language.into());
         }
@@ -63,6 +46,84 @@ pub(super) fn detect(root: &Path, home: &Path) -> super::Result<Detection> {
         missing_adapters,
         project_roots,
     })
+}
+
+/// `(language, command)` of the CODE adapters the checkout at `root` calls for: the catalog
+/// languages a tracked file's extension claims (in catalog order), run in process
+/// (`builtin`) or by a packaged sidecar found in `home/bin` or on the `PATH` (skipped when
+/// missing). The always-on data adapters (markdown, config, text, ...) are left out.
+pub(super) fn code_adapters(root: &Path, home: &Path) -> super::Result<Vec<(String, Vec<String>)>> {
+    let (enabled, _) = tracked(root)?;
+    let bin = home.join("bin");
+    Ok(enabled
+        .into_iter()
+        .filter(|spec| spec.detection == Trigger::OnExtensions)
+        .filter_map(|spec| {
+            let command = match spec.builtin_command() {
+                Some(command) => vec![command.to_owned()],
+                None => sidecar_command(spec, &bin)?
+                    .iter()
+                    .map(|part| part.to_string_lossy().into_owned())
+                    .collect(),
+            };
+            Some((spec.language.to_owned(), command))
+        })
+        .collect())
+}
+
+/// The test suites a zero-argument `run_tests` and `sace impacted-tests` use in the checkout at
+/// `root` (`sace.toml` `[tests.*]`, else auto-detected), each with whether its program can start
+/// on this machine; an `{"error"}` object when `sace.toml` is invalid.
+pub(super) fn test_suites(root: &Path) -> serde_json::Value {
+    let layout = match crate::repo_layout::RepoLayout::for_import(root) {
+        Ok(layout) => layout,
+        Err(error) => return json!({ "error": error }),
+    };
+    let config = layout.config();
+    let source = if config.is_some_and(|config| !config.tests.is_empty()) {
+        "sace.toml"
+    } else {
+        "detected"
+    };
+    sace_mcp::runner_impact::discover_test_suites(root, config)
+        .iter()
+        .map(|suite| {
+            json!({
+                "name": suite.name,
+                "command": suite.command,
+                "cwd": suite.cwd,
+                "source": source,
+                "available": sace_mcp::runner_impact::suite_program_available(root, suite),
+            })
+        })
+        .collect()
+}
+
+/// [`detect_paths`] over the files Git tracks in `root`.
+fn tracked(root: &Path) -> super::Result<(Vec<&'static BuiltinAdapterSpec>, BTreeSet<PathBuf>)> {
+    let output = sace_host::command("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root)
+        .output()?;
+    if !output.status.success() {
+        return Err("git ls-files failed while detecting adapters".into());
+    }
+    let paths = String::from_utf8_lossy(&output.stdout);
+    Ok(detect_paths(paths.split_terminator('\0').map(Path::new)))
+}
+
+/// The command starting `spec`'s packaged sidecar: its executable, or its script under a
+/// runtime, found in `bin` or on the `PATH`.
+fn sidecar_command(spec: &BuiltinAdapterSpec, bin: &Path) -> Option<Vec<PathBuf>> {
+    let launcher = spec.sidecar?;
+    if let Some(executable) = program(bin, launcher.executable) {
+        return Some(vec![executable]);
+    }
+    let (runtime, script) = launcher.script?;
+    if !bin.join(script).is_file() {
+        return None;
+    }
+    program(bin, runtime).map(|runtime| vec![runtime, bin.join(script)])
 }
 
 /// The catalog adapters a checkout holding `paths` needs (in catalog order: always-on
@@ -129,7 +190,7 @@ fn program_in(bin: &Path, name: &str, path: &std::ffi::OsStr) -> Option<PathBuf>
 
 #[cfg(test)]
 mod tests {
-    use super::detect;
+    use super::{code_adapters, detect, test_suites};
     use std::fs;
     use std::path::Path;
 
@@ -163,6 +224,51 @@ mod tests {
         let home = root.join(".empty-sace-home");
         fs::create_dir_all(home.join("bin")).unwrap();
         detect(root, &home).unwrap()
+    }
+
+    #[test]
+    fn code_adapters_are_the_detected_code_languages_without_data_adapters() {
+        let root = git_init_with_files(
+            "code-adapters",
+            &[
+                ("Cargo.toml", "[package]\nname = \"x\"\n"),
+                ("src/lib.rs", "pub fn f() {}\n"),
+                ("tools/x.py", "x = 1\n"),
+                ("README.md", "# x\n"),
+                ("fixtures/data.json", "{}\n"),
+                ("spec/model.qnt", "module m {}\n"),
+            ],
+        );
+        let home = root.join(".empty-sace-home");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let adapters = code_adapters(&root, &home).unwrap();
+        // Quint has no built-in: its sidecar is not installed in the empty home (nor, in CI,
+        // on the PATH), so it is skipped rather than failing the run.
+        let languages: Vec<&str> = adapters
+            .iter()
+            .map(|(language, _)| language.as_str())
+            .filter(|language| *language != "quint")
+            .collect();
+        assert_eq!(languages, ["python", "rust"]);
+        assert!(
+            adapters
+                .iter()
+                .filter(|(language, _)| language != "quint")
+                .all(|(_, command)| command == &["builtin"]),
+            "{adapters:?}"
+        );
+
+        let suites = test_suites(&root);
+        let names: Vec<&str> = suites
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|suite| suite["name"].as_str())
+            .collect();
+        assert!(names.contains(&"rust"), "{suites}");
+        assert!(suites[0]["available"].is_boolean(), "{suites}");
+        assert_eq!(suites[0]["source"], "detected");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

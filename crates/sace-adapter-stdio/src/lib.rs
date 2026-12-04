@@ -383,16 +383,53 @@ impl StdioHealth {
 /// Override per adapter with [`StdioAdapter::with_probe_timeout`].
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Environment variable bounding every non-probe sidecar RPC, in milliseconds (#281); `0`
-/// disables the bound. Unset or unparsable means [`DEFAULT_RPC_TIMEOUT`].
+/// Environment variable bounding every [`RpcTimeoutClass::Fast`] sidecar RPC (AST and query
+/// work), in milliseconds (#281, #296); `0` disables the bound. Unset or unparsable means
+/// [`DEFAULT_RPC_TIMEOUT`]. A value explicitly set above [`DEFAULT_LONG_RPC_TIMEOUT`] also
+/// raises the [`RpcTimeoutClass::Long`] bound when [`LONG_RPC_TIMEOUT_ENV`] is unset.
 pub const RPC_TIMEOUT_ENV: &str = "SACE_ADAPTER_RPC_TIMEOUT_MS";
 
-/// Default bound of a non-probe sidecar RPC (#281): a hung sidecar used to wedge its worker
-/// slot, and every request queued behind it, forever. A call that misses it kills and reaps the
-/// worker and fails closed; the NEXT call respawns a fresh one.
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_mins(2);
+/// Default bound of a [`RpcTimeoutClass::Fast`] sidecar RPC (#281, #296): a hung sidecar used
+/// to wedge its worker slot, and every request queued behind it, forever. A call that misses it
+/// kills and reaps the worker and fails closed; the NEXT call respawns a fresh one.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_mins(1);
 
-/// The non-probe RPC bound for a raw [`RPC_TIMEOUT_ENV`] value (`None` = unbounded).
+/// Environment variable bounding every [`RpcTimeoutClass::Long`] sidecar RPC (whole-repo
+/// imports, scoped validation, move planning), in milliseconds (#296); `0` disables the bound.
+/// Unset or unparsable means [`DEFAULT_LONG_RPC_TIMEOUT`], or a larger explicit
+/// [`RPC_TIMEOUT_ENV`] (whose `0` leaves these unbounded too).
+pub const LONG_RPC_TIMEOUT_ENV: &str = "SACE_ADAPTER_LONG_RPC_TIMEOUT_MS";
+
+/// Default bound of a [`RpcTimeoutClass::Long`] sidecar RPC (#296): a cold `import_repo` or a
+/// cold-build `validate_scoped` on a large monorepo legitimately runs for minutes, and the
+/// fast-RPC bound used to kill it mid-build.
+pub const DEFAULT_LONG_RPC_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// Which deadline bounds a sidecar RPC (#296). Startup probes keep their own, shorter bound
+/// ([`DEFAULT_PROBE_TIMEOUT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcTimeoutClass {
+    /// AST and query work on a few symbols or files (`analyze_symbol`, `project_container`,
+    /// `parse_in_memory`, `parse_symbol`, `impacted`, …): [`RPC_TIMEOUT_ENV`].
+    Fast,
+    /// Whole-repo or build-backed work that can legitimately take minutes (`import_repo`,
+    /// `import_files`, `validate_scoped`, `plan_move_containers`): [`LONG_RPC_TIMEOUT_ENV`].
+    Long,
+}
+
+impl RpcTimeoutClass {
+    /// The class of sidecar method `method`; anything not known to be long is fast.
+    pub fn of(method: &str) -> Self {
+        match method {
+            "import_repo" | "import_files" | "validate_scoped" | "plan_move_containers" => {
+                Self::Long
+            }
+            _ => Self::Fast,
+        }
+    }
+}
+
+/// The [`RpcTimeoutClass::Fast`] bound for a raw [`RPC_TIMEOUT_ENV`] value (`None` = unbounded).
 fn parse_rpc_timeout(raw: Option<&str>) -> Option<Duration> {
     match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => Some(DEFAULT_RPC_TIMEOUT),
@@ -401,6 +438,24 @@ fn parse_rpc_timeout(raw: Option<&str>) -> Option<Duration> {
             Ok(ms) => Some(Duration::from_millis(ms)),
             Err(_) => Some(DEFAULT_RPC_TIMEOUT),
         },
+    }
+}
+
+/// The [`RpcTimeoutClass::Long`] bound (`None` = unbounded) for raw [`LONG_RPC_TIMEOUT_ENV`]
+/// (`long`) and [`RPC_TIMEOUT_ENV`] (`fast`) values. An explicit long value wins (`0` disables
+/// it). Otherwise an explicit fast value never SHORTENS long calls: a larger one raises them,
+/// `0` leaves them unbounded too, and anything else keeps [`DEFAULT_LONG_RPC_TIMEOUT`].
+fn parse_long_rpc_timeout(long: Option<&str>, fast: Option<&str>) -> Option<Duration> {
+    let explicit_ms = |raw: Option<&str>| {
+        raw.map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| raw.parse::<u64>().ok())
+    };
+    match (explicit_ms(long), explicit_ms(fast)) {
+        (Some(0), _) | (None, Some(0)) => None,
+        (Some(ms), _) => Some(Duration::from_millis(ms)),
+        (None, Some(ms)) => Some(Duration::from_millis(ms).max(DEFAULT_LONG_RPC_TIMEOUT)),
+        (None, None) => Some(DEFAULT_LONG_RPC_TIMEOUT),
     }
 }
 
@@ -428,8 +483,12 @@ pub struct StdioAdapter {
     health: StdioHealth,
     /// Deadline of the startup `validation_auxiliary_files` probe (issue #167).
     probe_timeout: Duration,
-    /// Deadline of every other RPC (#281; `None` = unbounded), from [`RPC_TIMEOUT_ENV`].
+    /// Deadline of a [`RpcTimeoutClass::Fast`] RPC (#281; `None` = unbounded), from
+    /// [`RPC_TIMEOUT_ENV`].
     rpc_timeout: Option<Duration>,
+    /// Deadline of a [`RpcTimeoutClass::Long`] RPC (#296; `None` = unbounded), from
+    /// [`LONG_RPC_TIMEOUT_ENV`].
+    long_rpc_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for StdioAdapter {
@@ -495,6 +554,7 @@ impl StdioAdapter {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         };
+        let fast = std::env::var(RPC_TIMEOUT_ENV).ok();
         Self {
             language: language.into(),
             mode,
@@ -514,7 +574,11 @@ impl StdioAdapter {
             last_used_ms: AtomicU64::new(0),
             health: StdioHealth::new(),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
-            rpc_timeout: parse_rpc_timeout(std::env::var(RPC_TIMEOUT_ENV).ok().as_deref()),
+            rpc_timeout: parse_rpc_timeout(fast.as_deref()),
+            long_rpc_timeout: parse_long_rpc_timeout(
+                std::env::var(LONG_RPC_TIMEOUT_ENV).ok().as_deref(),
+                fast.as_deref(),
+            ),
         }
     }
 
@@ -559,11 +623,19 @@ impl StdioAdapter {
         self
     }
 
-    /// Bound every non-probe RPC by `timeout` (`None` = unbounded) instead of the
-    /// [`RPC_TIMEOUT_ENV`] / [`DEFAULT_RPC_TIMEOUT`] bound (#281).
+    /// Bound every [`RpcTimeoutClass::Fast`] RPC by `timeout` (`None` = unbounded) instead of the
+    /// [`RPC_TIMEOUT_ENV`] / [`DEFAULT_RPC_TIMEOUT`] bound (#281, #296).
     #[must_use]
     pub fn with_rpc_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.rpc_timeout = timeout;
+        self
+    }
+
+    /// Bound every [`RpcTimeoutClass::Long`] RPC by `timeout` (`None` = unbounded) instead of the
+    /// [`LONG_RPC_TIMEOUT_ENV`] / [`DEFAULT_LONG_RPC_TIMEOUT`] bound (#296).
+    #[must_use]
+    pub fn with_long_rpc_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.long_rpc_timeout = timeout;
         self
     }
 
@@ -753,8 +825,9 @@ impl StdioAdapter {
         params: &P,
         deadline: Option<Duration>,
     ) -> Result<Value, CallError> {
-        // Probes pass their own (shorter) deadline; everything else is bounded too (#281).
-        let deadline = deadline.or(self.rpc_timeout);
+        // Probes pass their own (shorter) deadline; everything else is bounded by its timeout
+        // class (#281, #296): a cold whole-repo import or build must not die at the fast bound.
+        let deadline = deadline.or_else(|| self.rpc_deadline(method));
         let max_retries = u32::from(retry_safe(method));
         let mut st = self.lock_state();
         let mut attempts_left = max_retries;
@@ -806,6 +879,14 @@ impl StdioAdapter {
                     )));
                 }
             }
+        }
+    }
+
+    /// The deadline of a non-probe `method` call: its [`RpcTimeoutClass`] bound (#296).
+    fn rpc_deadline(&self, method: &str) -> Option<Duration> {
+        match RpcTimeoutClass::of(method) {
+            RpcTimeoutClass::Fast => self.rpc_timeout,
+            RpcTimeoutClass::Long => self.long_rpc_timeout,
         }
     }
 
@@ -1774,7 +1855,7 @@ mod tests {
             super::parse_rpc_timeout(Some("soon")),
             Some(super::DEFAULT_RPC_TIMEOUT)
         );
-        assert_eq!(super::DEFAULT_RPC_TIMEOUT, Duration::from_mins(2));
+        assert_eq!(super::DEFAULT_RPC_TIMEOUT, Duration::from_mins(1));
     }
 
     /// #281: a sidecar that hangs on an ordinary (non-probe) RPC used to block its worker slot,
@@ -1818,6 +1899,148 @@ mod tests {
         assert_ne!(pid, hung_pid);
         assert!(adapter.generation() >= 1);
         assert!(elapsed < PROMPT, "the next call waited {elapsed:?}");
+    }
+
+    /// #296: whole-repo / build-backed RPCs get the long class; AST and query RPCs the fast one.
+    #[test]
+    fn rpc_methods_map_to_their_timeout_class() {
+        use super::RpcTimeoutClass;
+        for method in [
+            "import_repo",
+            "import_files",
+            "validate_scoped",
+            "plan_move_containers",
+        ] {
+            assert_eq!(
+                RpcTimeoutClass::of(method),
+                RpcTimeoutClass::Long,
+                "{method}"
+            );
+        }
+        for method in [
+            "analyze_symbol",
+            "project_container",
+            "parse_in_memory",
+            "parse_symbol",
+            "impacted",
+            "compute_derived_writes",
+            "classify_compat",
+            "rename_symbol_body",
+            "validation_referenced_paths",
+            "some_future_method",
+        ] {
+            assert_eq!(
+                RpcTimeoutClass::of(method),
+                RpcTimeoutClass::Fast,
+                "{method}"
+            );
+        }
+    }
+
+    /// #296: the long bound defaults to 10 minutes, honors its own variable (`0` disables it),
+    /// and an explicit fast bound only ever RAISES it (never shortens long calls).
+    #[test]
+    fn long_rpc_timeout_env_parses_default_override_and_fast_fallback() {
+        use super::{DEFAULT_LONG_RPC_TIMEOUT, parse_long_rpc_timeout};
+        assert_eq!(DEFAULT_LONG_RPC_TIMEOUT, Duration::from_mins(10));
+        assert_eq!(
+            parse_long_rpc_timeout(None, None),
+            Some(DEFAULT_LONG_RPC_TIMEOUT)
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(Some(" "), Some("soon")),
+            Some(DEFAULT_LONG_RPC_TIMEOUT)
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(Some("900000"), None),
+            Some(Duration::from_mins(15))
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(Some("250"), Some("900000")),
+            Some(Duration::from_millis(250)),
+            "an explicit long bound wins"
+        );
+        assert_eq!(parse_long_rpc_timeout(Some("0"), Some("250")), None);
+        assert_eq!(
+            parse_long_rpc_timeout(None, Some("250")),
+            Some(DEFAULT_LONG_RPC_TIMEOUT),
+            "a short fast bound never shortens long calls"
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(None, Some("1200000")),
+            Some(Duration::from_mins(20)),
+            "a larger fast bound raises long calls"
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(None, Some("0")),
+            None,
+            "an unbounded fast class leaves long calls unbounded too"
+        );
+        assert_eq!(
+            parse_long_rpc_timeout(Some("soon"), Some("0")),
+            None,
+            "an unparsable long value falls back to the fast one"
+        );
+    }
+
+    /// #296: a slow `import_files` (a cold import on a large repo) outlives the fast-RPC bound
+    /// and still answers, while a fast-class RPC that stalls as long is killed at its bound.
+    #[test]
+    fn a_long_rpc_outlives_the_fast_bound_and_a_fast_one_does_not() {
+        // Answers every request; `import_files` and `analyze_symbol` first take ~3 fast bounds.
+        let script = r#"while IFS= read -r line; do
+            case "$line" in *'"method":"import_files"'*|*'"method":"analyze_symbol"'*) sleep 0.45;; esac
+            printf '{"id":1,"ok":true,"result":%s}\n' "$$"
+        done"#;
+        let adapter =
+            StdioAdapter::spawn("rust", SoundnessMode::StaticSound, "sh", &["-c", script])
+                .expect("spawn the scripted sidecar")
+                .with_rpc_timeout(Some(PROBE_TIMEOUT))
+                .with_long_rpc_timeout(Some(Duration::from_secs(5)));
+        let pid = adapter.child_pid().expect("a live child");
+
+        let (reply, elapsed) = timed(|| adapter.call_raw("import_files", json!({})));
+        assert_eq!(
+            reply.expect("a long RPC within its own bound answers"),
+            json!(pid)
+        );
+        assert!(
+            elapsed > PROBE_TIMEOUT,
+            "the sidecar did not stall: {elapsed:?}"
+        );
+        assert_eq!(
+            adapter.child_pid(),
+            Some(pid),
+            "the long call kept its worker"
+        );
+
+        let (reply, elapsed) = timed(|| adapter.call_raw("analyze_symbol", json!({})));
+        let err = reply.expect_err("a fast RPC past its bound fails closed");
+        assert!(err.contains("timed out during `analyze_symbol`"), "{err}");
+        assert!(elapsed < PROMPT, "the fast RPC hung for {elapsed:?}");
+        assert_eq!(adapter.child_pid(), None, "the stalled worker is retired");
+    }
+
+    /// #296: the long class has its own bound: a long RPC past it is killed too.
+    #[test]
+    fn a_long_rpc_past_its_own_bound_times_out() {
+        let script = r#"while IFS= read -r line; do
+            case "$line" in *'"method":"validate_scoped"'*) exec sleep 60;; esac
+            printf '{"id":1,"ok":true,"result":%s}\n' "$$"
+        done"#;
+        let adapter =
+            StdioAdapter::spawn("rust", SoundnessMode::StaticSound, "sh", &["-c", script])
+                .expect("spawn the scripted sidecar")
+                .with_rpc_timeout(None)
+                .with_long_rpc_timeout(Some(PROBE_TIMEOUT));
+        let (reply, elapsed) = timed(|| adapter.call_raw("validate_scoped", json!({})));
+        let err = reply.expect_err("a stalled long RPC must fail closed");
+        assert!(err.contains("timed out during `validate_scoped`"), "{err}");
+        assert!(
+            elapsed >= PROBE_TIMEOUT,
+            "returned before the deadline: {elapsed:?}"
+        );
+        assert!(elapsed < PROMPT, "the long RPC hung for {elapsed:?}");
     }
 
     #[test]

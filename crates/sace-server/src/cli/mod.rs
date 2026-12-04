@@ -189,6 +189,7 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "project": report,
+                    "test_suites": detection::test_suites(&root),
                     "daemon_live": live,
                 }))?
             );

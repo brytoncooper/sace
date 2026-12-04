@@ -84,6 +84,9 @@ fn project_impl(
         match offset {
             Some(offset) => {
                 emit_parent(text, map, *offset);
+                // The whitespace the child's cut took with it (a run's later members).
+                let separator = sace_host::slot_separator(child.order_rank);
+                append_mapped(text, map, &separator, None, 0);
                 append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
             }
             None => appended.push(*child),
@@ -676,10 +679,7 @@ mod tests {
     fn impl_parent_body_holds_only_its_own_text_and_round_trips() {
         let snap = import(IMPL_WITH_OWN);
         let parent = sym(&snap, "impl_Foo");
-        assert_eq!(
-            parent.body,
-            "impl Foo {\n    \n    \n\n    \n\n    // between\n    \n}"
-        );
+        assert_eq!(parent.body, "impl Foo {\n    \n\n    // between\n    \n}");
         assert!(!parent.body.contains("/*"), "{}", parent.body);
         assert_eq!(
             child_names(&snap, "impl_Foo"),

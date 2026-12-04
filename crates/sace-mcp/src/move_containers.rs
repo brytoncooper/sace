@@ -4,8 +4,7 @@
 
 use crate::{McpServer, str_param, tx_param};
 use sace_engine::{
-    CommitEngine, ContainerMoveRequest, DeferValidation, LanguageAdapter, MemberIndex, MovePlan,
-    ObjectStore,
+    CommitEngine, ContainerMoveRequest, LanguageAdapter, MemberIndex, MovePlan, ObjectStore,
 };
 use sace_model::{Container, Diagnostic, Snapshot};
 use serde_json::{Value, json};
@@ -110,39 +109,46 @@ impl McpServer {
         if dry_run {
             return Ok(json!({ "dry_run": true, "staged": false, "plan": plan }));
         }
-        let checkpoint = self
+        // One deferred unit (#281, #296): every step is re-analysed but never checked on its own
+        // (a 44-crate move ran one `cargo check` per moved symbol); the finished move is admitted
+        // by the repository policy ONCE and, on `validate: true`, validated ONCE. `commit` /
+        // `preview_tx` always check it.
+        let stage = self
             .commit_engine
-            .checkpoint_tx(tx_id)
+            .begin_deferred(tx_id)
             .map_err(|e| e.to_string())?;
-        // Every step stages through `DeferValidation` (#281): re-analysed and admitted by the
-        // full repository policy as before, but never a per-symbol compiler run (a 44-crate
-        // move ran one `cargo check` per moved symbol). The finished move is checked once
-        // below only on `validate: true`; `commit` / `preview_tx` always check it.
-        let staging = DeferValidation(adapter);
-        let applied = self.apply_move_plan(store, &staging, tx_id, &overlay, &plan, failure_detail);
+        let applied = self.apply_move_plan(store, adapter, tx_id, &overlay, &plan, failure_detail);
         // The whole language slice is not needed past staging: never hold it across a check.
         drop(overlay);
         let staged = match applied {
             Ok(staged) => staged,
             Err(e) => {
-                let _ = self.commit_engine.restore_tx(checkpoint);
-                return Err(format!("move_containers rolled back: {e}"));
+                return Err(match self.commit_engine.abandon_deferred(stage) {
+                    Ok(()) => format!("move_containers rolled back: {e}"),
+                    Err(restore) => {
+                        format!(
+                            "move_containers failed: {e} (the tx could not be restored: {restore})"
+                        )
+                    }
+                });
             }
         };
         // What a `commit` would report now (intermediate per-step states see half moves).
-        let diags = if validate {
-            self.commit_engine
-                .validate_staged(store, adapter, tx_id)
-                .map_err(|e| e.to_string())?
-        } else {
-            Vec::new()
-        };
+        let diags = self
+            .commit_engine
+            .finish_deferred(store, adapter, stage, validate)
+            .map_err(|e| {
+                format!(
+                    "move_containers rolled back: {}",
+                    Self::policy_tool_error(failure_detail, &e)
+                )
+            })?;
         let mut out = json!({
             "dry_run": false,
             "staged": true,
             "plan": plan,
-            "validated": validate,
-            "advisory_diagnostics": diags,
+            "validated": diags.is_some(),
+            "advisory_diagnostics": diags.unwrap_or_default(),
         });
         if let (Value::Object(o), Value::Object(s)) = (&mut out, staged) {
             o.extend(s);

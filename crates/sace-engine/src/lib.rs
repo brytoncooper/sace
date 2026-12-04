@@ -15,20 +15,19 @@
 //!   `std::thread::spawn`).
 
 pub use adapter::{
-    Clock, CompatClass, ContainerMoveRequest, ContainerRename, DeferValidation,
-    DynamicStringWarning, ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter,
-    LocalAnalysis, MovePlan, ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode,
-    SplicePolicy, SymbolAnalysis, SymbolRewrite, SyntaxError, ValidationHints, count_markers,
-    visibility_is_one_of,
+    Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
+    ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter, LocalAnalysis, MovePlan,
+    ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
+    SymbolRewrite, SyntaxError, ValidationHints, count_markers, visibility_is_one_of,
 };
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
     load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
 };
 pub use commit::{
-    CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, PROTECTED_REF, RebaseReport,
-    TxHandle, TxId, apply_overlay, apply_overlay_full, merge_imports, reconcile_members,
-    same_container_meta, validate_container_path,
+    CheckedTx, CommitEngine, CommitError, CommitMeta, ContainerOps, DeferredStage, PROTECTED_REF,
+    RebaseReport, StageMode, TxHandle, TxId, apply_overlay, apply_overlay_full, merge_imports,
+    reconcile_members, same_container_meta, validate_container_path,
 };
 pub use commit::{phase2_cas_delta_with_policy, reanalyze_tx_delta};
 pub use cross_lang::{

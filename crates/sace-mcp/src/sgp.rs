@@ -737,19 +737,17 @@ fn value_matches(value: &Value, schema: &Value) -> bool {
                     .all(|item| value_matches(item, &schema["items"]))
         }),
         Some("object") => value.as_object().is_some_and(|fields| {
-            // Free-form maps (`additionalProperties` only, e.g. merge resolutions) keep any shape.
-            let Some(properties) = schema["properties"].as_object() else {
-                return true;
-            };
+            let properties = schema["properties"].as_object();
             schema["required"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .all(|key| key.as_str().is_some_and(|key| fields.contains_key(key)))
                 && fields.iter().all(|(key, item)| {
-                    properties
-                        .get(key)
-                        .is_none_or(|rule| value_matches(item, rule))
+                    match properties.and_then(|properties| properties.get(key)) {
+                        Some(rule) => value_matches(item, rule),
+                        None => extra_property_matches(item, &schema["additionalProperties"]),
+                    }
                 })
         }),
         _ => true,
@@ -758,6 +756,18 @@ fn value_matches(value: &Value, schema: &Value) -> bool {
         && schema["enum"]
             .as_array()
             .is_none_or(|choices| choices.contains(value))
+}
+
+/// Whether `item`, a field its object schema does not declare in `properties`, is allowed by
+/// that schema's `additionalProperties`: `false` refuses it (a typoed optional key inside a
+/// nested object fails validation instead of vanishing silently), a schema object must match,
+/// and an absent (or `true`) rule keeps any shape (free-form maps, e.g. merge resolutions).
+fn extra_property_matches(item: &Value, additional: &Value) -> bool {
+    match additional {
+        Value::Bool(allowed) => *allowed,
+        Value::Object(_) => value_matches(item, additional),
+        _ => true,
+    }
 }
 
 fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Result<(), Failure> {
@@ -799,13 +809,6 @@ fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Resul
         return Err(Failure::input(format!(
             "{tool}: missing or mutually exclusive required fields"
         )));
-    }
-    if tool == "run_tests"
-        && !["command", "commands", "suite"]
-            .iter()
-            .any(|key| args.contains_key(*key))
-    {
-        return Err(Failure::input("test requires command, commands or suite"));
     }
     if tool == "find_impacted_tests"
         && !args.contains_key("tx_id")
@@ -3257,5 +3260,87 @@ mod hosted_queue_tests {
         );
         assert!(resumed.ok, "{:?}", resumed.result);
         assert_eq!(resumed.result["tx_alive"], false);
+    }
+}
+
+#[cfg(test)]
+mod additional_properties_tests {
+    use super::value_matches;
+    use serde_json::json;
+
+    /// #296: `additionalProperties: false` on a NESTED object refuses an undeclared (typoed)
+    /// key instead of silently accepting and then ignoring it.
+    #[test]
+    fn nested_additional_properties_false_refuses_a_typoed_key() {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "tx": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "auto_rebase": { "type": "boolean" }
+                    }
+                }
+            }
+        });
+        assert!(value_matches(
+            &json!({ "tx": { "ref": "main", "auto_rebase": true } }),
+            &schema
+        ));
+        assert!(
+            !value_matches(
+                &json!({ "tx": { "ref": "main", "auto_rebsae": true } }),
+                &schema
+            ),
+            "a typoed nested key must fail validation"
+        );
+        assert!(
+            !value_matches(&json!({ "tx": { "ref": "main" }, "stpes": [] }), &schema),
+            "a typoed top-level key must fail validation"
+        );
+    }
+
+    /// Objects without `additionalProperties: false` keep accepting extra keys; a schema-valued
+    /// `additionalProperties` (free-form maps) validates each extra value.
+    #[test]
+    fn open_objects_and_typed_free_form_maps_keep_their_shape() {
+        let open = json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } }
+        });
+        assert!(value_matches(&json!({ "name": "x", "extra": 1 }), &open));
+        let map = json!({
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+        });
+        assert!(value_matches(&json!({ "a": "x", "b": "y" }), &map));
+        assert!(!value_matches(&json!({ "a": 1 }), &map));
+        let free = json!({ "type": "object", "additionalProperties": true });
+        assert!(value_matches(&json!({ "anything": [1, 2] }), &free));
+    }
+}
+
+#[cfg(test)]
+mod zero_arg_test_regression {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_op_allows_zero_args_for_zero_config_discovery() {
+        let mut seen = Vec::new();
+        let reply = run(&json!({"steps": [{"op": "test"}]}), |tool, args| {
+            seen.push((tool.to_string(), args));
+            ToolResponse {
+                ok: true,
+                result: json!({"passed": true}),
+                warnings: WarningDelivery::default(),
+            }
+        });
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "run_tests");
     }
 }

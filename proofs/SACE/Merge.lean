@@ -934,4 +934,180 @@ theorem import_statement_edit_conflicts {V : Type} [DecidableEq V] (base a b : O
 
 end ContentRankSeparation
 
+section UnorderedChunkMerge
+
+/-!
+## Issue #296: `unordered_chunk_merge` (order-insensitive lists) fails closed
+
+`merge3.rs` `unordered_chunk_merge` resolves one `diff3` conflict chunk of an order-insensitive
+list (`external_imports`, `dep_order`). This is that function on lists with decidable equality:
+`aFirst` is its key comparison (`ka <= kb`), which only orders the two sides' additions.
+-/
+
+variable {T : Type} [DecidableEq T]
+
+/-- Base entries a side no longer holds (`removed`). -/
+def removedBy (base side : List T) : List T := base.filter (fun x => decide (x ∉ side))
+
+/-- Entries a side holds that the base does not (`added`). -/
+def addedBy (base side : List T) : List T := side.filter (fun x => decide (x ∉ base))
+
+/-- Push each entry not yet present (`if !out.contains(&x) { out.push(x) }`). -/
+def pushNew : List T → List T → List T
+  | out, [] => out
+  | out, x :: xs => pushNew (if x ∈ out then out else out ++ [x]) xs
+
+/-- Both sides added the same entries (`same_additions`). -/
+def sameAdditions (xs ys : List T) : Bool :=
+  xs.all (fun x => decide (x ∈ ys)) && ys.all (fun y => decide (y ∈ xs))
+
+/-- Some base entry was removed by BOTH sides. -/
+def bothRemoved (base a b : List T) : Bool :=
+  (removedBy base a).any (fun x => decide (x ∈ removedBy base b))
+
+/-- The kept base entries and the ordered additions of a clean chunk. -/
+def chunkResult (aFirst : Bool) (base a b : List T) : List T :=
+  pushNew (base.filter (fun x => decide (x ∉ removedBy base a ∧ x ∉ removedBy base b)))
+    (if aFirst then addedBy base a ++ addedBy base b else addedBy base b ++ addedBy base a)
+
+/-- `unordered_chunk_merge` (issue #296): `none` whenever an entry both sides removed was not
+    replaced identically by both. -/
+def unorderedChunkMerge (aFirst : Bool) (base a b : List T) : Option (List T) :=
+  if bothRemoved base a b && !sameAdditions (addedBy base a) (addedBy base b) then none
+  else some (chunkResult aFirst base a b)
+
+/-- The pre-#296 rule (planted as `import delete drop` in `models/merge.qnt`): it only failed
+    when BOTH sides also added something. -/
+def unorderedChunkMergeOld (aFirst : Bool) (base a b : List T) : Option (List T) :=
+  if bothRemoved base a b && !(addedBy base a).isEmpty && !(addedBy base b).isEmpty &&
+      !sameAdditions (addedBy base a) (addedBy base b) then none
+  else some (chunkResult aFirst base a b)
+
+theorem mem_removedBy {base side : List T} {z : T} :
+    z ∈ removedBy base side ↔ z ∈ base ∧ z ∉ side := by
+  simp [removedBy]
+
+theorem mem_addedBy {base side : List T} {z : T} :
+    z ∈ addedBy base side ↔ z ∈ side ∧ z ∉ base := by
+  simp [addedBy]
+
+theorem mem_pushNew (z : T) : ∀ (out xs : List T), z ∈ pushNew out xs ↔ z ∈ out ∨ z ∈ xs
+  | out, [] => by simp [pushNew]
+  | out, x :: xs => by
+    rw [pushNew, mem_pushNew z _ xs]
+    by_cases hx : x ∈ out
+    · simp only [hx, ite_true, List.mem_cons]
+      constructor
+      · rintro (h | h)
+        · exact Or.inl h
+        · exact Or.inr (Or.inr h)
+      · rintro (h | h | h)
+        · exact Or.inl h
+        · exact Or.inl (h ▸ hx)
+        · exact Or.inr h
+    · simp only [hx, ite_false, List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
+        or_assoc]
+
+theorem bothRemoved_iff {base a b : List T} :
+    bothRemoved base a b = true ↔ ∃ x, x ∈ base ∧ x ∉ a ∧ x ∉ b := by
+  simp only [bothRemoved, List.any_eq_true, mem_removedBy, decide_eq_true_eq]
+  constructor
+  · rintro ⟨x, ⟨hx, ha⟩, -, hb⟩
+    exact ⟨x, hx, ha, hb⟩
+  · rintro ⟨x, hx, ha, hb⟩
+    exact ⟨x, ⟨hx, ha⟩, hx, hb⟩
+
+theorem sameAdditions_iff {xs ys : List T} :
+    sameAdditions xs ys = true ↔ (∀ x, x ∈ xs ↔ x ∈ ys) := by
+  simp only [sameAdditions, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨h1, h2⟩ x
+    exact ⟨h1 x, h2 x⟩
+  · intro h
+    exact ⟨fun x hx => (h x).mp hx, fun y hy => (h y).mpr hy⟩
+
+/-- Exactly when the chunk conflicts. -/
+theorem unorderedChunkMerge_eq_none_iff {aFirst : Bool} {base a b : List T} :
+    unorderedChunkMerge aFirst base a b = none ↔
+      bothRemoved base a b = true ∧ sameAdditions (addedBy base a) (addedBy base b) = false := by
+  unfold unorderedChunkMerge
+  by_cases h1 : bothRemoved base a b = true <;>
+    by_cases h2 : sameAdditions (addedBy base a) (addedBy base b) = true <;> simp_all
+
+/-- Delete vs. modify fails closed (failing before #296): one side REWROTE base entry `x` (it
+    holds a new entry `y`), the other DELETED it (added nothing): never a silent pick. -/
+theorem unorderedChunkMerge_delete_vs_modify {aFirst : Bool} {base a b : List T} {x y : T}
+    (hx : x ∈ base) (hxa : x ∉ a) (hxb : x ∉ b) (hy : y ∈ a) (hyb : y ∉ base)
+    (hdel : addedBy base b = []) : unorderedChunkMerge aFirst base a b = none := by
+  rw [unorderedChunkMerge_eq_none_iff, bothRemoved_iff]
+  refine ⟨⟨x, hx, hxa, hxb⟩, ?_⟩
+  cases hs : sameAdditions (addedBy base a) (addedBy base b)
+  · rfl
+  · have h := (sameAdditions_iff.mp hs y).mp (mem_addedBy.mpr ⟨hy, hyb⟩)
+    simp [hdel] at h
+
+/-- Two different rewrites of one base entry fail closed (never both versions). -/
+theorem unorderedChunkMerge_divergent_rewrites {aFirst : Bool} {base a b : List T} {x y : T}
+    (hx : x ∈ base) (hxa : x ∉ a) (hxb : x ∉ b) (hy : y ∈ a) (hyb : y ∉ base) (hyb' : y ∉ b) :
+    unorderedChunkMerge aFirst base a b = none := by
+  rw [unorderedChunkMerge_eq_none_iff, bothRemoved_iff]
+  refine ⟨⟨x, hx, hxa, hxb⟩, ?_⟩
+  cases hs : sameAdditions (addedBy base a) (addedBy base b)
+  · rfl
+  · have h := (sameAdditions_iff.mp hs y).mp (mem_addedBy.mpr ⟨hy, hyb⟩)
+    exact absurd (mem_addedBy.mp h).1 hyb'
+
+/-- When no base entry was removed by both sides, the chunk always merges. -/
+theorem unorderedChunkMerge_isSome_of_disjoint {aFirst : Bool} {base a b : List T}
+    (h : ∀ x, x ∈ base → x ∈ a ∨ x ∈ b) : (unorderedChunkMerge aFirst base a b).isSome := by
+  cases hm : unorderedChunkMerge aFirst base a b with
+  | some _ => rfl
+  | none =>
+    obtain ⟨⟨x, hx, ha, hb⟩, -⟩ :=
+      (unorderedChunkMerge_eq_none_iff.mp hm).imp_left bothRemoved_iff.mp
+    exact absurd (h x hx) (by simp [ha, hb])
+
+/-- A clean chunk is exactly the 3-way set merge: a base entry stays iff both sides kept it, a
+    new entry is in iff either side added it (no lost addition, no resurrected deletion). -/
+theorem unorderedChunkMerge_mem {aFirst : Bool} {base a b out : List T}
+    (h : unorderedChunkMerge aFirst base a b = some out) (z : T) :
+    z ∈ out ↔ (z ∈ base ∧ z ∈ a ∧ z ∈ b) ∨ (z ∉ base ∧ (z ∈ a ∨ z ∈ b)) := by
+  unfold unorderedChunkMerge at h
+  split at h
+  · exact absurd h (by simp)
+  · injection h with h
+    subst h
+    rw [chunkResult, mem_pushNew]
+    by_cases hb : z ∈ base <;> by_cases ha : z ∈ a <;> by_cases hb' : z ∈ b <;>
+      cases aFirst <;> simp [List.mem_filter, mem_removedBy, mem_addedBy, ha, hb, hb']
+
+/-- Commutative: swapping the sides (and the key comparison) gives the same chunk. -/
+theorem unorderedChunkMerge_comm (aFirst : Bool) (base a b : List T) :
+    unorderedChunkMerge aFirst base a b = unorderedChunkMerge (!aFirst) base b a := by
+  have hr : bothRemoved base a b = bothRemoved base b a := by
+    apply Bool.eq_iff_iff.mpr
+    rw [bothRemoved_iff, bothRemoved_iff]
+    exact ⟨fun ⟨x, h1, h2, h3⟩ => ⟨x, h1, h3, h2⟩, fun ⟨x, h1, h2, h3⟩ => ⟨x, h1, h3, h2⟩⟩
+  have hs : sameAdditions (addedBy base a) (addedBy base b) =
+      sameAdditions (addedBy base b) (addedBy base a) := by
+    simp only [sameAdditions, Bool.and_comm]
+  have hk : base.filter (fun x => decide (x ∉ removedBy base a ∧ x ∉ removedBy base b)) =
+      base.filter (fun x => decide (x ∉ removedBy base b ∧ x ∉ removedBy base a)) := by
+    apply List.filter_congr
+    intro x _
+    simp only [and_comm]
+  unfold unorderedChunkMerge chunkResult
+  rw [hr, hs, hk]
+  cases aFirst <;> rfl
+
+/-- The pre-#296 rule silently resolves delete vs. modify to the edit: base `[1]`, one side
+    rewrites it to `2`, the other deletes it. The fixed rule conflicts. -/
+theorem unorderedChunkMergeOld_drops_the_deletion :
+    unorderedChunkMergeOld true [1] [2] ([] : List Nat) = some [2] := by decide
+
+theorem unorderedChunkMerge_keeps_the_conflict :
+    unorderedChunkMerge true [1] [2] ([] : List Nat) = none := by decide
+
+end UnorderedChunkMerge
+
 end SACE.Merge

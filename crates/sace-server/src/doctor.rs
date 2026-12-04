@@ -14,9 +14,11 @@
 //! |            | stale, and every `requires_local` value and `sandbox.reuse` dir is present      |
 //! | `path_headroom` | the longest repo path under the `run_tests` test-slot scratch prefix stays |
 //! |            | under Windows' 260-char `MAX_PATH` (#282; `LongPathsEnabled` lifts it)          |
+//! | `test_suites` | the suites a zero-argument `run_tests` runs (`sace.toml` `[tests.*]`, else |
+//! |            | auto-detected, #298) and that each one's test runner is installed               |
 //! | `run_tests`| a trivial command runs in the `run_tests` sandbox                              |
 //!
-//! `repo_root`, `adapters`, `repo_config` and `path_headroom` read the server's `--data-dir` (the
+//! `repo_root`, `adapters`, `repo_config`, `path_headroom` and `test_suites` read the server's `--data-dir` (the
 //! doctor runs on the server host); without it they are skipped. The token role is read from `tools/list` with the `full`
 //! profile, which lists exactly the tools the caller's role may call.
 
@@ -245,6 +247,11 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
         None => Check::skip(PATH_HEADROOM, "needs --data-dir <server data dir>"),
         Some(Err(_)) => Check::skip(PATH_HEADROOM, "the repo entry could not be read"),
         Some(Ok(entry)) => check_path_headroom(entry, cfg.step_timeout),
+    });
+    checks.push(match &entry {
+        None => Check::skip(TEST_SUITES, "needs --data-dir <server data dir>"),
+        Some(Err(_)) => Check::skip(TEST_SUITES, "the repo entry could not be read"),
+        Some(Ok(entry)) => check_test_suites(entry),
     });
     // Keep the documented order: run_tests last.
     if let Some(pos) = checks.iter().position(|c| c.name == "run_tests") {
@@ -613,6 +620,89 @@ pub fn evaluate_repo_config(report: &crate::repo_layout::ConfigReport) -> Check 
             ),
         ),
     }
+}
+
+/// Name of the `test_suites` check (issue #298).
+const TEST_SUITES: &str = "test_suites";
+
+/// The `test_suites` check of the repo `entry`: the suites `main`'s `sace.toml` declares (read
+/// from the repo DB), else the ones zero-config discovery finds in the host checkout, and
+/// whether each one's program can start on this host.
+fn check_test_suites(entry: &RepoEntry) -> Check {
+    let Some(root) = entry.repo_root.as_deref() else {
+        return Check::skip(TEST_SUITES, "repo has no repo_root");
+    };
+    let store = match sace_store_sqlite::SqliteStore::open(&entry.db_path, 64) {
+        Ok(store) => store,
+        Err(e) => return Check::fail(TEST_SUITES, format!("cannot open the repo DB: {e}")),
+    };
+    let config = match crate::repo_layout::snapshot_config_text(&store, "main") {
+        Ok((None, _)) => None,
+        Ok((Some(text), _)) => match sace_mcp::repo_config::RepoConfig::parse(&text) {
+            Ok(config) => Some(config),
+            Err(_) => return Check::skip(TEST_SUITES, "sace.toml is invalid (see repo_config)"),
+        },
+        Err(e) => return Check::fail(TEST_SUITES, format!("cannot read sace.toml: {e}")),
+    };
+    let declared = config
+        .as_ref()
+        .is_some_and(|config| !config.tests.is_empty());
+    let suites: Vec<_> = sace_mcp::runner_impact::discover_test_suites(root, config.as_ref())
+        .into_iter()
+        .map(|suite| {
+            let available = sace_mcp::runner_impact::suite_program_available(root, &suite);
+            (suite, available)
+        })
+        .collect();
+    evaluate_test_suites(&suites, declared)
+}
+
+/// The `test_suites` check from the suites a zero-argument `run_tests` would run (`declared`:
+/// from `sace.toml`, else auto-detected), each with whether its program is available.
+pub fn evaluate_test_suites(
+    suites: &[(sace_mcp::repo_config::ResolvedSuite, bool)],
+    declared: bool,
+) -> Check {
+    if suites.is_empty() {
+        return Check::warn(
+            TEST_SUITES,
+            "no test suites: none declared in sace.toml and no test runner detected",
+        )
+        .hint("declare [tests.<name>] in sace.toml, or pass run_tests an explicit command");
+    }
+    let source = if declared {
+        "declared in sace.toml"
+    } else {
+        "auto-detected"
+    };
+    let listed = suites
+        .iter()
+        .map(|(suite, _)| format!("{} (`{}`)", suite.name, suite.command.join(" ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let missing: Vec<String> = suites
+        .iter()
+        .filter(|(_, available)| !available)
+        .map(|(suite, _)| {
+            format!(
+                "{} needs `{}`",
+                suite.name,
+                suite.command.first().map_or("", String::as_str)
+            )
+        })
+        .collect();
+    let detail = format!("{} suite(s) {source}: {listed}", suites.len());
+    if missing.is_empty() {
+        return Check::ok(TEST_SUITES, detail);
+    }
+    Check::warn(
+        TEST_SUITES,
+        format!("{detail}; not installed: {}", missing.join(", ")),
+    )
+    .hint(
+        "install the missing test runner(s) on the server host, or declare the suite's command \
+         in sace.toml [tests.<name>]",
+    )
 }
 
 /// Name of the `path_headroom` check (issue #282).
@@ -1473,6 +1563,67 @@ mod tests {
         assert!(text.contains("FAIL repo_root"));
         assert!(text.contains("fix: git pull"));
         assert!(text.trim_end().ends_with("1 check(s) failed for `r`"));
+    }
+
+    #[test]
+    fn test_suites_check_lists_suites_and_warns_on_missing_runners_or_none() {
+        let suite = |name: &str, command: &[&str]| sace_mcp::repo_config::ResolvedSuite {
+            name: name.to_owned(),
+            matches: Vec::new(),
+            runner: None,
+            narrow: None,
+            command: command.iter().map(|word| (*word).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+        };
+        let none = evaluate_test_suites(&[], false);
+        assert_eq!(none.status, CheckStatus::Warn);
+        assert!(none.detail.contains("no test runner detected"), "{none:?}");
+
+        let rust = suite("rust", &["cargo", "nextest", "run", "--workspace"]);
+        let vitest = suite("vitest", &["pnpm", "exec", "vitest", "run"]);
+        let all = evaluate_test_suites(&[(rust.clone(), true), (vitest.clone(), true)], false);
+        assert_eq!(all.status, CheckStatus::Ok, "{all:?}");
+        assert!(
+            all.detail.starts_with(
+                "2 suite(s) auto-detected: rust (`cargo nextest run --workspace`), vitest"
+            ),
+            "{all:?}"
+        );
+
+        let declared = evaluate_test_suites(&[(rust.clone(), true)], true);
+        assert!(
+            declared.detail.contains("declared in sace.toml"),
+            "{declared:?}"
+        );
+
+        let missing = evaluate_test_suites(&[(rust, true), (vitest, false)], false);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(
+            missing
+                .detail
+                .ends_with("not installed: vitest needs `pnpm`"),
+            "{missing:?}"
+        );
+        assert!(missing.hint.is_some());
+    }
+
+    #[test]
+    fn the_repos_own_declared_suites_win_over_detection() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let config = sace_mcp::repo_config::RepoConfig::parse(
+            &std::fs::read_to_string(root.join("sace.toml")).unwrap(),
+        )
+        .unwrap();
+        let suites = sace_mcp::runner_impact::discover_test_suites(root, Some(&config));
+        assert_eq!(
+            suites.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            config.tests.keys().map(String::as_str).collect::<Vec<_>>(),
+            "explicit [tests.*] win over detection"
+        );
     }
 
     #[test]

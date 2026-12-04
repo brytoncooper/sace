@@ -27,7 +27,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const ADAPTER_SYM: &str = "__adapter__";
@@ -51,19 +50,9 @@ fn wall_now() -> SystemTime {
     SystemTime::now()
 }
 
-/// Start of the latest `cargo check` over any mirror in this process, in nanoseconds since the
-/// Unix epoch (#284). Cargo stamps a unit's dep-info with its build start and re-runs rustc only
-/// for sources strictly newer than that, so a changed mirror file must land past it.
-static LAST_MIRROR_MTIME: AtomicU64 = AtomicU64::new(0);
-
 fn epoch_nanos(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-}
-
-/// Raise [`LAST_MIRROR_MTIME`] to now: a `cargo check` is about to start.
-fn note_cargo_start() {
-    LAST_MIRROR_MTIME.fetch_max(epoch_nanos(wall_now()), Ordering::Relaxed);
 }
 
 /// Set `path`'s mtime (write handle first; a read-only mirror file still has an owner handle).
@@ -76,17 +65,12 @@ fn set_mtime(path: &Path, time: SystemTime) -> bool {
         .is_ok()
 }
 
-/// Make the changed (rewritten or touched) mirror file `path` look changed to cargo (#284): its
-/// mtime must end strictly past its `previous` mtime and the [`LAST_MIRROR_MTIME`] watermark.
-/// A filesystem with 1-2 s mtime granularity, a same-second rewrite or a clock step can leave it
-/// at or before either, and cargo would then replay a stale verdict for new content: it is then
-/// bumped to the next whole second past the later of the two. Unchanged files are never passed.
-fn ensure_mtime_advanced(path: &Path, previous: Option<SystemTime>) {
-    let watermark = UNIX_EPOCH + Duration::from_nanos(LAST_MIRROR_MTIME.load(Ordering::Relaxed));
-    advance_mtime_past(path, previous, watermark);
-}
-
-/// [`ensure_mtime_advanced`] against an explicit `watermark`.
+/// Make the changed (rewritten or touched) mirror file `path` look changed to cargo (#284,
+/// #296): its mtime must end strictly past its `previous` mtime and the `watermark` of its
+/// mirror ([`CheckState::mirror_mtime_floor`]). A filesystem with 1-2 s mtime granularity, a
+/// same-second rewrite or a clock step can leave it at or before either, and cargo would then
+/// replay a stale verdict for new content: it is then bumped to the next whole second past the
+/// later of the two. Unchanged files are never passed.
 fn advance_mtime_past(path: &Path, previous: Option<SystemTime>, watermark: SystemTime) {
     let Ok(current) = fs::metadata(path).and_then(|meta| meta.modified()) else {
         return;
@@ -100,6 +84,31 @@ fn advance_mtime_past(path: &Path, previous: Option<SystemTime>, watermark: Syst
         path,
         UNIX_EPOCH + Duration::from_secs(seconds.saturating_add(1)),
     );
+}
+
+/// Where the mtime watermark of `mirror` persists across adapter restarts (#296): a sibling
+/// `<mirror>.sace-mtime` file in the mirror's own scratch parent, outside every Cargo workspace.
+fn mirror_watermark_path(mirror: &Path) -> PathBuf {
+    let mut name = mirror
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".sace-mtime");
+    mirror.with_file_name(name)
+}
+
+/// The build-completion watermark persisted in `file` (nanoseconds since the Unix epoch);
+/// `None` when it is missing or unreadable.
+fn read_watermark(file: &Path) -> Option<SystemTime> {
+    let nanos = fs::read_to_string(file).ok()?.trim().parse::<u64>().ok()?;
+    Some(UNIX_EPOCH + Duration::from_nanos(nanos))
+}
+
+/// Persist `at` as the watermark in `file`, raising (never lowering) a newer one already there.
+/// Best effort, like the last-mirror marker.
+fn write_watermark(file: &Path, at: SystemTime) {
+    let at = read_watermark(file).map_or(at, |persisted| persisted.max(at));
+    let _ = fs::write(file, epoch_nanos(at).to_string());
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +275,12 @@ pub(crate) struct CheckState {
     flags: FlagCache,
     /// The (single) warm rust-analyzer daemon.
     ra: Option<RaSlot>,
+    /// Mtime watermark per mirror root (#296): when the latest `cargo check` over that mirror
+    /// finished (persisted beside it, see [`mirror_watermark_path`], so a restart keeps it).
+    /// Cargo stamps a unit with its build start and re-runs rustc only for sources strictly
+    /// newer, so a changed file of this mirror must land past it; other mirrors, slots and
+    /// repositories never move it.
+    mirror_mtimes: BTreeMap<PathBuf, SystemTime>,
 }
 
 impl std::fmt::Debug for CheckState {
@@ -310,6 +325,26 @@ impl CheckState {
     /// The Cargo target root: [`Self::target_dir`], else `SACE_RS_TARGET_DIR`, else a temp dir.
     fn target_root(&self) -> PathBuf {
         configured_dir(self.target_dir.as_deref(), "SACE_RS_TARGET_DIR", "target")
+    }
+
+    /// The mtime watermark of `mirror` (#296): when the latest `cargo check` over it finished,
+    /// from this state, else as an earlier process persisted it beside the mirror, else the
+    /// epoch. A changed file written into this mirror must land strictly past it.
+    fn mirror_mtime_floor(&mut self, mirror: &Path) -> SystemTime {
+        if let Some(at) = self.mirror_mtimes.get(mirror) {
+            return *at;
+        }
+        let at = read_watermark(&mirror_watermark_path(mirror)).unwrap_or(UNIX_EPOCH);
+        self.mirror_mtimes.insert(mirror.to_path_buf(), at);
+        at
+    }
+
+    /// Record that a `cargo check` over `mirror` finished at `finished` (#296): raises (never
+    /// lowers) its watermark, here and beside the mirror.
+    fn note_mirror_build(&mut self, mirror: &Path, finished: SystemTime) {
+        let at = self.mirror_mtime_floor(mirror).max(finished);
+        self.mirror_mtimes.insert(mirror.to_path_buf(), at);
+        write_watermark(&mirror_watermark_path(mirror), at);
     }
 }
 
@@ -1114,8 +1149,9 @@ fn mirror_base_files(dir: &Path) -> Vec<String> {
 }
 
 /// Write `bytes` to `path` only when they differ, so an unchanged mirror file keeps its mtime
-/// (and cargo its warm fingerprint); a changed one always advances its mtime (#284).
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+/// (and cargo its warm fingerprint); a changed one always advances its mtime past its previous
+/// one and its mirror's `watermark` ([`CheckState::mirror_mtime_floor`]; #284, #296).
+fn write_if_changed(path: &Path, bytes: &[u8], watermark: SystemTime) -> Result<bool, String> {
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(false);
     }
@@ -1124,17 +1160,18 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, String> {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    ensure_mtime_advanced(path, previous);
+    advance_mtime_past(path, previous, watermark);
     Ok(true)
 }
 
 /// Copy one base file into the mirror: bytes only when they differ (cargo fingerprints stay
 /// warm), and ALWAYS the permission bits, so an executable (a repo-local `linker = "scripts/…"`
 /// wrapper, a build helper) stays executable — including a stale `0644` copy left in a
-/// persistent scratch dir by an older adapter whose bytes already match.
-fn mirror_file(src: &Path, dst: &Path) -> Result<bool, String> {
+/// persistent scratch dir by an older adapter whose bytes already match. `watermark` is the
+/// mirror's ([`write_if_changed`]).
+fn mirror_file(src: &Path, dst: &Path, watermark: SystemTime) -> Result<bool, String> {
     let bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
-    let changed = write_if_changed(dst, &bytes)?;
+    let changed = write_if_changed(dst, &bytes, watermark)?;
     sync_permissions(src, dst)?;
     Ok(changed)
 }
@@ -1214,6 +1251,12 @@ impl Mirror {
                     .strip_prefix(directory)
                     .is_some_and(|tail| tail.starts_with('/'))
         })
+    }
+
+    /// The directory this mirror's files are written under: the repo-layout root when there is
+    /// one, else the scratch dir itself. Its mtime watermark is keyed by it (#296).
+    fn root(&self) -> &Path {
+        self.layout.as_deref().unwrap_or(&self.scratch)
     }
 
     /// Whether the snapshot changes a file of an external path package relative to `root` on
@@ -1629,9 +1672,10 @@ fn sync_mirror(
     let scratch = fs::canonicalize(&scratch).unwrap_or(scratch);
     let layout = layout.map(|layout| fs::canonicalize(&layout).unwrap_or(layout));
     let mirror_root = layout.as_deref().unwrap_or(&scratch);
+    let watermark = state.mirror_mtime_floor(mirror_root);
     let source = if repo_layout { root } else { manifest_dir };
     // A repo-layout mirror already contains the workspace's ancestor Cargo config.
-    sync_ancestor_config(&scratch_parent, root, source)?;
+    sync_ancestor_config(&scratch_parent, root, source, watermark)?;
     let source_paths = PathMap::new(root, source);
 
     let mut overlay: BTreeMap<String, Vec<u8>> = projections
@@ -1673,11 +1717,11 @@ fn sync_mirror(
             if state.lock_source.get(&scratch) == Some(&src) && dst.is_file() {
                 continue;
             }
-            write_if_changed(&dst, bytes)?;
+            write_if_changed(&dst, bytes, watermark)?;
             state.lock_source.insert(scratch.clone(), src);
             continue;
         }
-        write_if_changed(&mirror_root.join(rel), bytes)?;
+        write_if_changed(&mirror_root.join(rel), bytes, watermark)?;
     }
     for rel in &gone {
         let _ = fs::remove_file(mirror_root.join(rel));
@@ -1913,6 +1957,8 @@ struct CargoRun {
     diags: Vec<Diagnostic>,
     success: bool,
     stdout: String,
+    /// When cargo finished (`None`: it never ran): the mirror's new mtime watermark (#296).
+    finished: Option<SystemTime>,
 }
 
 /// One target dir per ORIGINAL manifest. Cargo's unit hash for a path package is relative to its
@@ -1953,6 +1999,10 @@ fn normalize_cache_path(path: &str, windows: bool) -> String {
 
 const LAST_MIRROR_MARKER: &str = ".sace-last-mirror";
 
+/// Build-completion watermark of a shared target dir (#296), beside [`LAST_MIRROR_MARKER`]:
+/// when the last `cargo check` into it finished, whichever mirror ran it.
+const LAST_BUILD_MARKER: &str = ".sace-last-build";
+
 /// Cargo's target lock is held by the caller. A mirror switch can change every package's
 /// sources. A recapture in the same mirror only needs to dirty the selected primary packages,
 /// so unchanged projected dependencies stay fresh.
@@ -1969,7 +2019,17 @@ fn prepare_shared_target(mirror: &Mirror, ctx: &Ctx<'_>, force: bool) {
         } else {
             None
         };
-        touch_overlay(mirror, ctx.projections, selected);
+        // Past this mirror's own last build AND the target dir's, whichever mirror ran it
+        // (#296): the target's units may come from another mirror's later build.
+        let watermark = [
+            read_watermark(&mirror_watermark_path(mirror.root())),
+            read_watermark(&ctx.target_dir.join(LAST_BUILD_MARKER)),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(UNIX_EPOCH);
+        touch_overlay(mirror, ctx.projections, selected, watermark);
     }
 }
 
@@ -2022,7 +2082,6 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
             }
         }
     }
-    note_cargo_start();
     let output = cmd.output();
     let output = match output {
         Ok(o) => o,
@@ -2034,13 +2093,17 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
                 ))],
                 success: false,
                 stdout: String::new(),
+                finished: None,
             };
         }
     };
+    let finished = wall_now();
     let _ = fs::write(
         target_dir.join(LAST_MIRROR_MARKER),
         cache_path_key(&mirror.scratch),
     );
+    // Whichever mirror builds into this target dir next must land past this build (#296).
+    write_watermark(&target_dir.join(LAST_BUILD_MARKER), finished);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let mut diags = Vec::new();
     let mut build_ok = None;
@@ -2080,6 +2143,7 @@ fn run_cargo(mirror: &Mirror, ctx: &Ctx<'_>, capture: Option<&Path>) -> CargoRun
         diags,
         success,
         stdout,
+        finished: Some(finished),
     }
 }
 
@@ -2103,17 +2167,21 @@ fn cargo_engine(state: &mut CheckState, ctx: &Ctx<'_>, v: &mut Validation) -> Ve
     v.packages = mirror.scope.as_ref().map(|s| s.selected.clone());
     let t = monotonic_now();
     let run = run_cargo(&mirror, ctx, None);
+    if let Some(finished) = run.finished {
+        state.note_mirror_build(mirror.root(), finished);
+    }
     v.rustc_ms = Some(millis_since(t));
     v.backend = "cargo".into();
     run.diags
 }
 
 /// Force cargo to re-run rustc for every unit that contains an overlay file (a capture needs the
-/// invocation even when cargo would consider the unit fresh).
+/// invocation even when cargo would consider the unit fresh); each lands past `watermark`.
 fn touch_overlay(
     mirror: &Mirror,
     projections: &BTreeMap<String, Projection>,
     selected: Option<&PackageScope>,
+    watermark: SystemTime,
 ) {
     let t = wall_now();
     for path in projections.keys() {
@@ -2135,7 +2203,7 @@ fn touch_overlay(
             let _ = f.set_modified(t);
             drop(f);
             // A touch must still move it forward when `t` does not (#284).
-            ensure_mtime_advanced(&p, previous);
+            advance_mtime_past(&p, previous, watermark);
         }
     }
 }
@@ -2208,6 +2276,9 @@ fn rustc_engine(state: &mut CheckState, ctx: &Ctx<'_>, v: &mut Validation) -> Ve
         ))];
     }
     let run = run_cargo(&mirror, ctx, Some(&cap_dir));
+    if let Some(finished) = run.finished {
+        state.note_mirror_build(mirror.root(), finished);
+    }
     v.rustc_ms = Some(millis_since(t));
     v.backend = "cargo-capture".into();
     // Primary = the selected packages' manifests; an unselected member is a prebuilt dependency.
@@ -3298,6 +3369,7 @@ fn sync_ancestor_config(
     scratch_parent: &Path,
     root: &Path,
     manifest_dir: &Path,
+    watermark: SystemTime,
 ) -> Result<(), String> {
     let dst = scratch_parent.join(".cargo").join("config.toml");
     match ancestor_cargo_config(root, manifest_dir) {
@@ -3305,7 +3377,11 @@ fn sync_ancestor_config(
             let text =
                 fs::read_to_string(&src).map_err(|e| format!("read {}: {e}", src.display()))?;
             let base = src.parent().and_then(Path::parent).unwrap_or(root);
-            write_if_changed(&dst, rewrite_config_paths(&text, base).as_bytes())?;
+            write_if_changed(
+                &dst,
+                rewrite_config_paths(&text, base).as_bytes(),
+                watermark,
+            )?;
         }
         None if dst.is_file() => {
             fs::remove_file(&dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
@@ -3410,21 +3486,24 @@ mod tests {
         write(&dir, "scripts/linker", "#!/bin/sh\nexec cc \"$@\"\n");
         fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
         let dst = dir.join("mirror/scripts/linker");
-        assert!(mirror_file(&src, &dst).unwrap());
+        assert!(mirror_file(&src, &dst, UNIX_EPOCH).unwrap());
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dst), 0o755);
         // A stale 0644 copy with identical bytes (an older adapter's scratch dir) is repaired
         // without rewriting the bytes.
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!mirror_file(&src, &dst).unwrap(), "bytes unchanged");
+        assert!(
+            !mirror_file(&src, &dst, UNIX_EPOCH).unwrap(),
+            "bytes unchanged"
+        );
         assert_eq!(mode(&dst), 0o755);
         // Read-only sources stay owner-writable in the mirror (overlays rewrite them in place).
         let ro = dir.join("ro.rs");
         write(&dir, "ro.rs", "fn a() {}\n");
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
-        mirror_file(&ro, &dir.join("mirror/ro.rs")).unwrap();
+        mirror_file(&ro, &dir.join("mirror/ro.rs"), UNIX_EPOCH).unwrap();
         assert_eq!(mode(&dir.join("mirror/ro.rs")), 0o644);
-        write_if_changed(&dir.join("mirror/ro.rs"), b"fn b() {}\n").unwrap();
+        write_if_changed(&dir.join("mirror/ro.rs"), b"fn b() {}\n", UNIX_EPOCH).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3772,9 +3851,9 @@ mod tests {
             )
         );
         let parent = root.join("scratch-parent");
-        sync_ancestor_config(&parent, &root, &nested).unwrap();
+        sync_ancestor_config(&parent, &root, &nested, UNIX_EPOCH).unwrap();
         assert!(parent.join(".cargo/config.toml").is_file());
-        sync_ancestor_config(&parent, &root, &root).unwrap();
+        sync_ancestor_config(&parent, &root, &root, UNIX_EPOCH).unwrap();
         assert!(
             !parent.join(".cargo/config.toml").exists(),
             "stale config removed"
@@ -4837,7 +4916,7 @@ mod scope_tests {
 
         // Unchanged bytes: no write, no new mtime.
         let same = fs::read(&path).unwrap();
-        assert!(!write_if_changed(&path, &same).unwrap());
+        assert!(!write_if_changed(&path, &same, UNIX_EPOCH).unwrap());
         assert_eq!(
             modified(&path),
             old,
@@ -4847,7 +4926,9 @@ mod scope_tests {
         // A previous mtime the clock has not reached yet (coarse granularity, a clock step).
         let ahead = wall_now() + Duration::from_hours(1);
         assert!(set_mtime(&path, ahead));
-        assert!(write_if_changed(&path, b"pub fn base() -> u32 {\n    2\n}\n").unwrap());
+        assert!(
+            write_if_changed(&path, b"pub fn base() -> u32 {\n    2\n}\n", UNIX_EPOCH).unwrap()
+        );
         assert!(
             modified(&path) > ahead,
             "a changed file must advance past its previous mtime"
@@ -4882,7 +4963,7 @@ mod scope_tests {
             external: BTreeSet::new(),
         };
         let before_touch = modified(&path);
-        touch_overlay(&mirror, &projections, None);
+        touch_overlay(&mirror, &projections, None, UNIX_EPOCH);
         assert!(
             modified(&path) > before_touch,
             "a capture touch never leaves an overlay file's mtime behind"
@@ -5039,6 +5120,93 @@ mod scope_tests {
         );
         assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
         assert_eq!(v.packages, None, "{:?}", v.to_json());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod mirror_watermark_tests {
+    use super::{CheckState, mirror_watermark_path, read_watermark, wall_now, write_if_changed};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sace-rs-watermark-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mkdirs(dirs: &[&Path]) {
+        for dir in dirs {
+            fs::create_dir_all(dir).unwrap();
+        }
+    }
+
+    /// #296: a build over one mirror raises only THAT mirror's watermark (never another
+    /// mirror's, slot's or repository's, as the old process-global did), the watermark survives
+    /// a restart (a fresh `CheckState`) through the file persisted beside the mirror, and it
+    /// never moves backwards.
+    #[test]
+    fn mirror_watermarks_are_per_mirror_persisted_and_monotonic() {
+        let dir = scratch("per_mirror");
+        let (a, b) = (dir.join("a/crate"), dir.join("b/crate"));
+        mkdirs(&[&a, &b]);
+        let built = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let mut state = CheckState::default();
+        assert_eq!(state.mirror_mtime_floor(&a), UNIX_EPOCH);
+        state.note_mirror_build(&a, built);
+        assert_eq!(state.mirror_mtime_floor(&a), built);
+        assert_eq!(
+            state.mirror_mtime_floor(&b),
+            UNIX_EPOCH,
+            "another mirror's build never moves this one"
+        );
+        state.note_mirror_build(&a, built - Duration::from_secs(5));
+        assert_eq!(state.mirror_mtime_floor(&a), built, "never moves backwards");
+        assert_eq!(mirror_watermark_path(&a), dir.join("a/crate.sace-mtime"));
+        assert_eq!(read_watermark(&mirror_watermark_path(&a)), Some(built));
+
+        let mut restarted = CheckState::default();
+        assert_eq!(
+            restarted.mirror_mtime_floor(&a),
+            built,
+            "persisted across a restart"
+        );
+        assert_eq!(restarted.mirror_mtime_floor(&b), UNIX_EPOCH);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #296: a changed file lands just past ITS mirror's last build (a coarse filesystem or a
+    /// clock step left the write at or before it), never dragged forward to another mirror's
+    /// later build.
+    #[test]
+    fn a_changed_file_lands_just_past_its_own_mirrors_watermark() {
+        let dir = scratch("own_floor");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        mkdirs(&[&a, &b]);
+        let now = wall_now();
+        let a_built = now + Duration::from_secs(30);
+        let b_built = now + Duration::from_hours(1);
+        let mut state = CheckState::default();
+        state.note_mirror_build(&a, a_built);
+        state.note_mirror_build(&b, b_built);
+
+        let file = a.join("src/lib.rs");
+        let floor = state.mirror_mtime_floor(&a);
+        assert!(write_if_changed(&file, b"pub fn a() {}\n", floor).unwrap());
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(mtime > a_built, "must land past its mirror's last build");
+        assert!(
+            mtime <= a_built + Duration::from_secs(1),
+            "at most one second past its own mirror's build: {mtime:?}"
+        );
+        assert!(
+            mtime < b_built,
+            "another mirror's later build never drags it forward"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -5389,6 +5557,7 @@ fn sync_base_tree(
     overlay: &BTreeMap<String, Vec<u8>>,
     deleted: &BTreeSet<String>,
 ) -> Result<(), String> {
+    let watermark = state.mirror_mtime_floor(mirror);
     if let Some(manifests) = state.mirrored_manifests.get(mirror) {
         let previous = state.last_overlay.get(mirror).into_iter().flatten();
         for relative in previous.chain(manifests) {
@@ -5398,7 +5567,7 @@ fn sync_base_tree(
             let from = source.join(relative);
             let to = mirror.join(relative);
             if from.is_file() {
-                mirror_file(&from, &to)?;
+                mirror_file(&from, &to, watermark)?;
             } else {
                 let _ = fs::remove_file(to);
             }
@@ -5418,7 +5587,7 @@ fn sync_base_tree(
         }
         for relative in &base {
             if !overlay.contains_key(relative) && !deleted.contains(relative) {
-                mirror_file(&source.join(relative), &mirror.join(relative))?;
+                mirror_file(&source.join(relative), &mirror.join(relative), watermark)?;
             }
         }
         let mut existing = Vec::new();
@@ -5506,6 +5675,7 @@ fn sync_snapshot_base(
     source: &Path,
     mirror: &Path,
     overlay: &BTreeMap<String, Option<String>>,
+    watermark: SystemTime,
 ) -> Result<(), String> {
     let base: BTreeSet<String> = mirror_base_files(source)
         .into_iter()
@@ -5513,7 +5683,7 @@ fn sync_snapshot_base(
         .collect();
     for path in &base {
         if !overlay.contains_key(path) {
-            mirror_file(&source.join(path), &mirror.join(path))?;
+            mirror_file(&source.join(path), &mirror.join(path), watermark)?;
         }
     }
     let mut existing = Vec::new();
@@ -5557,6 +5727,7 @@ fn sync_snapshot_mirror(
         .map_err(|e| format!("lock snapshot mirror: {e}"))?;
     let root = parent.join("repo");
     fs::create_dir_all(&root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
+    let watermark = state.mirror_mtime_floor(&root);
     // Forget the previous state until sync succeeds. A partial sync retries from the base.
     let previous = state.snapshot_mirrors.remove(&root);
     state.meta.mirror_keys.remove(&root);
@@ -5577,13 +5748,13 @@ fn sync_snapshot_mirror(
         for path in previous.overlays.keys().filter(|p| !next.contains_key(*p)) {
             let source = source_root.join(path);
             if !is_cargo_manifest(path) && source.is_file() {
-                mirror_file(&source, &root.join(path))?;
+                mirror_file(&source, &root.join(path), watermark)?;
             } else {
                 remove_mirror_file(&root.join(path))?;
             }
         }
     } else {
-        sync_snapshot_base(source_root, &root, &next)?;
+        sync_snapshot_base(source_root, &root, &next, watermark)?;
     }
     for (path, hash) in &next {
         if previous.as_ref().and_then(|p| p.overlays.get(path)) == Some(hash)
@@ -5593,7 +5764,7 @@ fn sync_snapshot_mirror(
         }
         let dest = root.join(path);
         if let Some(file) = projections.get(path) {
-            write_if_changed(&dest, file.text.as_bytes())?;
+            write_if_changed(&dest, file.text.as_bytes(), watermark)?;
         } else {
             remove_mirror_file(&dest)?;
         }

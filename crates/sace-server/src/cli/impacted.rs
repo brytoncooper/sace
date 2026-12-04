@@ -1,7 +1,9 @@
 //! `sace impacted-tests`: the tests SACE's symbol graph says a change can reach, per `sace.toml`
-//! suite, as ready-to-run narrowed commands (`--run` runs them).
+//! suite (or, without declared suites, per suite zero-config discovery finds), as ready-to-run
+//! narrowed commands (`--run` runs them).
 //!
-//! The graph is cached per checkout in `.sace/impact.db`:
+//! The graph is cached per checkout in `.sace/impact.db`, guarded by the advisory lock
+//! `.sace/impact.lock` (concurrent runs in one checkout take turns):
 //! - ref `base` is the import of the merge base of `HEAD` and `--base` (materialized with Git
 //!   plumbing into a scratch directory, never a worktree), rebuilt only when that merge base
 //!   moves or the adapter changes;
@@ -14,7 +16,8 @@
 //! the graph cannot vouch for fails closed: a changed global input, a changed file no adapter
 //! imported, a file the suite's sources mention by path, or a fallback walk runs the suite's FULL
 //! command (for Cargo suites: the reverse-dependency closure of the touched crates when every
-//! touched file is a crate's Rust source).
+//! touched file is a crate's Rust source). When the walk falls back, a Cargo suite none of whose
+//! own files changed still runs in full if a local path dependency of its workspace changed.
 
 use super::{Result, options::Options};
 use crate::registry::spawn_adapters_with_layout;
@@ -22,7 +25,8 @@ use crate::repo_layout::RepoLayout;
 use sace_engine::{CompatClass, LanguageAdapter, ObjectStore, SoundnessMode};
 use sace_mcp::repo_config::ResolvedSuite;
 use sace_mcp::runner_impact::{
-    ImpactTestPlan, find_impacted_tests_for_suites, is_fallback_path, suite_covers,
+    ImpactTestPlan, discover_test_suites, find_impacted_tests_for_suites, is_fallback_path,
+    suite_covers,
 };
 use sace_mcp::test_runner::{
     TestRunSpec, apply_in_suite, cargo_package_of, scope_to_packages, test_runner_kind,
@@ -162,6 +166,8 @@ fn run(args: &[String]) -> Result<ExitCode> {
     if !options.flag("run") {
         return Ok(ExitCode::SUCCESS);
     }
+    // Release the cache lock: the test runs below may be long and never read the cache.
+    drop(graph);
     for selection in &selections {
         let code = run_selection(&root, selection)?;
         if code != 0 {
@@ -185,12 +191,13 @@ fn default_base(root: &Path) -> String {
     }
 }
 
-/// The suites to report: every `sace.toml` `[tests.*]` suite (or only `only`), or, without a
-/// `sace.toml`, an implicit `rust` suite for a Cargo checkout.
+/// The suites to report: every `sace.toml` `[tests.*]` suite (or only `only`), or, without
+/// declared suites, every suite [`discover_test_suites`] finds in the checkout (a Cargo
+/// workspace, a Vitest/Jest/Bun/Deno package, pytest, Go, `PHPUnit`, Gradle, Swift, ...).
 fn load_suites(root: &Path, only: Option<&str>) -> Result<Vec<(String, ResolvedSuite)>> {
     let layout = RepoLayout::for_import(root)?;
     let mut suites = Vec::new();
-    if let Some(config) = layout.config() {
+    if let Some(config) = layout.config().filter(|config| !config.tests.is_empty()) {
         for name in config.tests.keys() {
             if only.is_some_and(|only| only != name) {
                 continue;
@@ -200,30 +207,20 @@ fn load_suites(root: &Path, only: Option<&str>) -> Result<Vec<(String, ResolvedS
                 Err(error) => eprintln!("sace impacted-tests: skipping suite `{name}`: {error}"),
             }
         }
-    } else if root.join("Cargo.toml").is_file() && only.is_none_or(|only| only == "rust") {
-        let nextest = sace_host::resolve_program("cargo-nextest", None).is_some();
-        let command: &[&str] = if nextest {
-            &["cargo", "nextest", "run", "--workspace"]
-        } else {
-            &["cargo", "test", "--workspace"]
-        };
-        suites.push((
-            "rust".to_owned(),
-            ResolvedSuite {
-                name: "rust".to_owned(),
-                matches: Vec::new(),
-                runner: None,
-                narrow: None,
-                command: command.iter().map(|a| (*a).to_owned()).collect(),
-                cwd: None,
-                env: Vec::new(),
-            },
-        ));
+    } else {
+        suites.extend(
+            discover_test_suites(root, None)
+                .into_iter()
+                .filter(|suite| only.is_none_or(|only| only == suite.name))
+                .map(|suite| (suite.name.clone(), suite)),
+        );
     }
     if suites.is_empty() {
         return Err(match only {
             Some(only) => format!("no test suite `{only}` (see sace.toml [tests.*])"),
-            None => "no test suites: declare [tests.<name>] in sace.toml".to_owned(),
+            None => "no test suites: declare [tests.<name>] in sace.toml (no test runner was \
+                     detected in the checkout)"
+                .to_owned(),
         }
         .into());
     }
@@ -238,6 +235,8 @@ struct Graph {
     seed_containers: BTreeSet<ContainerId>,
     /// `cold` (base imported), `synced` (changed files re-imported) or `hit` (nothing to do).
     cache: &'static str,
+    /// `.sace/impact.lock`, held (exclusively) while this graph is alive.
+    _lock: fs::File,
 }
 
 /// `.sace/impact.json`: what the cached refs were built from.
@@ -262,12 +261,15 @@ impl Graph {
     ) -> Result<Self> {
         let dir = root.join(CACHE_DIR);
         fs::create_dir_all(&dir)?;
+        let lock = lock_cache(&dir)?;
         // Self-ignoring, so the cache never shows up as untracked even without a `.gitignore`.
         let ignore = dir.join(".gitignore");
         if !ignore.is_file() {
-            fs::write(&ignore, "*\n")?;
+            write_atomic(&ignore, b"*\n")?;
         }
-        let adapters = adapter_specs();
+        // With the lock held no other run owns a scratch tree: any left is a killed run's.
+        sweep_scratch_trees(&dir)?;
+        let adapters = adapter_specs(root)?;
         let signature = adapter_signature(&adapters);
         let state_path = dir.join("impact.json");
         let mut state: CacheState = fs::read(&state_path)
@@ -321,9 +323,9 @@ impl Graph {
                 import_changed_containers(&store, &base, &report.snapshot_id, changes)?;
             state.seeds = report.symbols_written;
             state.fingerprint = fingerprint;
-            fs::write(&state_path, serde_json::to_vec_pretty(&state)?)?;
+            write_atomic(&state_path, &serde_json::to_vec_pretty(&state)?)?;
         } else if cache != "hit" {
-            fs::write(&state_path, serde_json::to_vec_pretty(&state)?)?;
+            write_atomic(&state_path, &serde_json::to_vec_pretty(&state)?)?;
         }
         let snapshot_id = store.get_commit(&store.get_ref(WORKTREE_REF)?)?.snapshot_id;
         Ok(Self {
@@ -332,6 +334,7 @@ impl Graph {
             seeds: state.seeds,
             seed_containers: state.seed_containers,
             cache,
+            _lock: lock,
         })
     }
 
@@ -353,6 +356,66 @@ fn remove_db(db: &Path) -> Result<()> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Take the cache's advisory lock `dir/impact.lock` (waiting for a concurrent run in the same
+/// checkout to finish with the cache); it is released when the returned file is dropped.
+fn lock_cache(dir: &Path) -> Result<fs::File> {
+    let path = dir.join("impact.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "sace impacted-tests: waiting for another run to release {}",
+                path.display()
+            );
+            lock.lock()?;
+        }
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    Ok(lock)
+}
+
+/// Replace `path` with `bytes` atomically (a sibling temporary file renamed over it): a reader,
+/// or a run killed mid-write, sees the old or the new contents, never a torn file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    let temporary = PathBuf::from(name);
+    fs::write(&temporary, bytes)?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Remove the `tree-*` scratch trees (and their `tree-*.index` files) and `*.tmp-*` files runs
+/// killed mid-import left in the cache directory `dir`. Call it with the cache lock held: no live
+/// run owns one then. Links are removed, never followed.
+fn sweep_scratch_trees(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with("tree-") || name.contains(".tmp-"))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
         }
     }
     Ok(())
@@ -496,21 +559,34 @@ fn fingerprint(
     Ok(out)
 }
 
-/// Adapters building the cache graph: the built-in (in-process) Rust, TypeScript and Python
-/// adapters. `SACE_ADAPTER_RS` still selects an external `sace-adapter-rs` sidecar binary.
-fn adapter_specs() -> Vec<(String, Vec<String>)> {
-    let rust = std::env::var_os("SACE_ADAPTER_RS")
+/// Adapters building the cache graph: the code adapters the checkout's tracked files call for
+/// ([`super::detection::code_adapters`]: in-process built-ins, and packaged sidecars found in
+/// `~/.sace/bin` or on the `PATH`). Data adapters (markdown, config, ...) stay out, so a changed
+/// fixture or document is "not in the symbol graph" and fails closed. `SACE_ADAPTER_RS` still
+/// selects an external `sace-adapter-rs` sidecar binary.
+fn adapter_specs(root: &Path) -> Result<Vec<(String, Vec<String>)>> {
+    let mut adapters = super::detection::code_adapters(root, &super::home()?)?;
+    if let Some(sidecar) = std::env::var_os("SACE_ADAPTER_RS")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
-        .map_or_else(
-            || BUILTIN.to_owned(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-    vec![
-        ("rust".to_owned(), vec![rust]),
-        ("typescript".to_owned(), vec![BUILTIN.to_owned()]),
-        ("python".to_owned(), vec![BUILTIN.to_owned()]),
-    ]
+    {
+        for (language, command) in &mut adapters {
+            if language == "rust" {
+                *command = vec![sidecar.to_string_lossy().into_owned()];
+            }
+        }
+    }
+    // Cross-crate Rust impact (#296) reads `Cargo.toml` manifests from the graph; import them
+    // alongside Rust code so multi-crate `pub` edits do not unconditionally hit `no_manifest_gap`.
+    let has_rust = adapters.iter().any(|(language, _)| language == "rust");
+    let has_text = adapters.iter().any(|(language, _)| language == "text");
+    if has_rust && !has_text {
+        adapters.push((
+            "text".to_owned(),
+            vec!["builtin:Cargo.toml".to_owned(), "**/Cargo.toml".to_owned()],
+        ));
+    }
+    Ok(adapters)
 }
 
 /// The `<lang>=builtin` adapter command.
@@ -594,8 +670,13 @@ impl Context<'_> {
         let graph = match graph {
             Ok(graph) => graph,
             Err(error) => {
-                return Ok((!touched.is_empty())
-                    .then(|| full(format!("the symbol graph is unavailable: {error}"))));
+                let reason = format!("the symbol graph is unavailable: {error}");
+                if touched.is_empty() {
+                    return Ok(self
+                        .upstream_change(suite, &spec)
+                        .map(|why| full(format!("{reason}; {why}"))));
+                }
+                return Ok(Some(full(reason)));
             }
         };
         if let Some(mention) = self.mentioned(suite, graph)? {
@@ -626,7 +707,11 @@ impl Context<'_> {
                 .clone()
                 .unwrap_or_else(|| "the impact walk fell back".to_owned());
             if touched.is_empty() && own.tests.is_empty() {
-                return Ok(None);
+                // None of the suite's own files changed, but its Cargo workspace may build one
+                // that did (an adapter workspace with a path dependency on a core crate).
+                return Ok(self
+                    .upstream_change(suite, &spec)
+                    .map(|why| full(format!("{reason}; {why}"))));
             }
             if let Some(scoped) = self.crate_closure(&spec, &touched)? {
                 return Ok(Some(Selection {
@@ -735,6 +820,43 @@ impl Context<'_> {
         }))
     }
 
+    /// Why Cargo suite `suite` (run as `spec`) is reached by a change outside the files it
+    /// covers: a changed file inside a local package its Cargo workspace builds ([`local_crates`]).
+    /// Fails closed (a reason) when that workspace's Cargo metadata cannot be read.
+    fn upstream_change(&self, suite: &ResolvedSuite, spec: &TestRunSpec) -> Option<String> {
+        if !matches!(test_runner_kind(spec), Some("nextest" | "cargo")) || self.changed.is_empty() {
+            return None;
+        }
+        let dir = suite
+            .cwd
+            .as_deref()
+            .map_or_else(|| self.root.to_path_buf(), |cwd| self.root.join(cwd));
+        let crates = match local_crates(&dir) {
+            Ok(crates) => crates,
+            Err(error) => {
+                return Some(format!(
+                    "cannot read the Cargo dependencies of the suite's workspace: {error}"
+                ));
+            }
+        };
+        let root = canonical(self.root);
+        self.changed.iter().find_map(|path| {
+            let file = root.join(path);
+            crates
+                .iter()
+                .filter(|dir| file.starts_with(dir))
+                .max_by_key(|dir| dir.components().count())
+                .map(|dir| {
+                    let package = dir.strip_prefix(&root).unwrap_or(dir);
+                    format!(
+                        "`{path}` changed in `{}`, a local package the suite's Cargo workspace \
+                         builds",
+                        package.display()
+                    )
+                })
+        })
+    }
+
     /// `spec` scoped to the touched crates and every workspace crate depending on them, when
     /// it is an unscoped Cargo workspace run and every touched file belongs to a crate.
     fn crate_closure(
@@ -788,18 +910,7 @@ fn reverse_dependency_closure(
     root: &Path,
     packages: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    let output = sace_host::program_command("cargo", None)
-        .current_dir(root)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    let metadata = cargo_metadata(root)?;
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let members = metadata["packages"].as_array().cloned().unwrap_or_default();
     for package in &members {
@@ -825,6 +936,87 @@ fn reverse_dependency_closure(
         }
     }
     Ok(closure)
+}
+
+/// `cargo metadata --no-deps` of the Cargo workspace holding `dir`.
+fn cargo_metadata(dir: &Path) -> Result<Value> {
+    let output = sace_host::program_command("cargo", None)
+        .current_dir(sace_host::plain_path(dir))
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// `path` canonicalized, or as given when it cannot be (it does not exist).
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The (canonical) directories of every local package the Cargo workspace holding `dir` builds:
+/// its members and, transitively, their path dependencies (the members' dev dependencies too,
+/// only normal and build dependencies past them), each read from the `cargo metadata` of the
+/// workspace it belongs to, so a dependency's own `workspace = true` paths resolve as Cargo
+/// resolves them.
+fn local_crates(dir: &Path) -> Result<BTreeSet<PathBuf>> {
+    /// Package directory -> its path dependencies (directory, whether a dev dependency).
+    type Packages = BTreeMap<PathBuf, Vec<(PathBuf, bool)>>;
+    fn load(dir: &Path, packages: &mut Packages) -> Result<Vec<PathBuf>> {
+        let metadata = cargo_metadata(dir)?;
+        let mut members = Vec::new();
+        for package in metadata["packages"].as_array().into_iter().flatten() {
+            let Some(manifest) = package["manifest_path"].as_str().map(Path::new) else {
+                continue;
+            };
+            let Some(home) = manifest.parent().map(canonical) else {
+                continue;
+            };
+            let dependencies = package["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|dependency| {
+                    let path = dependency["path"].as_str()?;
+                    Some((
+                        canonical(Path::new(path)),
+                        dependency["kind"].as_str() == Some("dev"),
+                    ))
+                })
+                .collect();
+            packages.insert(home.clone(), dependencies);
+            members.push(home);
+        }
+        Ok(members)
+    }
+    let mut packages = Packages::new();
+    let members: BTreeSet<PathBuf> = load(dir, &mut packages)?.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut queue: Vec<PathBuf> = members.iter().cloned().collect();
+    while let Some(package) = queue.pop() {
+        if !seen.insert(package.clone()) {
+            continue;
+        }
+        if !packages.contains_key(&package) {
+            load(&package, &mut packages)?;
+        }
+        let member = members.contains(&package);
+        queue.extend(
+            packages
+                .get(&package)
+                .into_iter()
+                .flatten()
+                .filter(|(_, dev)| member || !dev)
+                .map(|(dependency, _)| dependency.clone()),
+        );
+    }
+    Ok(seen)
 }
 
 /// Run one selection in its working directory, streaming its output; its exit code.
@@ -1104,13 +1296,42 @@ impl LanguageAdapter for Conventions {
 
 #[cfg(test)]
 mod tests {
-    use super::{Conventions, load_suites, program_dirs, shell_words};
+    use super::{
+        Context, Conventions, load_suites, local_crates, lock_cache, program_dirs, shell_words,
+        sweep_scratch_trees, write_atomic,
+    };
     use sace_engine::LanguageAdapter;
     use sace_mcp::repo_config::RepoConfig;
     use sace_mcp::repo_config::ResolvedSuite;
     use sace_mcp::test_runner::TestRunSpec;
     use std::collections::BTreeSet;
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("sace-impacted-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn repo_root() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1138,7 +1359,7 @@ mod tests {
     #[test]
     fn the_repos_own_sace_toml_parses_names_real_paths_and_matches_files() {
         let root = repo_root();
-        let text = std::fs::read_to_string(root.join("sace.toml")).unwrap();
+        let text = fs::read_to_string(root.join("sace.toml")).unwrap();
         let config = RepoConfig::parse(&text).unwrap();
         let files = tracked_files(root);
         assert_eq!(config.dangling_paths(&files), []);
@@ -1167,6 +1388,142 @@ mod tests {
             Some("nextest")
         );
         assert!(load_suites(root, Some("no-such-suite")).is_err());
+    }
+
+    #[test]
+    fn suites_are_discovered_without_declared_ones_and_declared_ones_win() {
+        let repo = Temp::new("discover");
+        repo.write("Cargo.toml", "[package]\nname = \"x\"\n");
+        repo.write("go.mod", "module example.com/x\n");
+        let names = |only: Option<&str>| -> Vec<String> {
+            load_suites(&repo.0, only)
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names(None), ["rust", "go"]);
+        assert_eq!(names(Some("go")), ["go"]);
+        assert!(load_suites(&repo.0, Some("vitest")).is_err());
+
+        // A sace.toml without suites still lets detection run; one with suites replaces it.
+        repo.write("sace.toml", "[tests]\n");
+        assert_eq!(names(None), ["rust", "go"]);
+        repo.write(
+            "sace.toml",
+            "[tests.unit]\ncommand = [\"cargo\", \"test\", \"--lib\"]\n",
+        );
+        assert_eq!(names(None), ["unit"]);
+        assert!(load_suites(&repo.0, Some("rust")).is_err());
+
+        let empty = Temp::new("discover-empty");
+        let error = load_suites(&empty.0, None).unwrap_err().to_string();
+        assert!(error.contains("no test runner was detected"), "{error}");
+    }
+
+    #[test]
+    fn the_cache_lock_is_exclusive_and_released_on_drop() {
+        let dir = Temp::new("lock");
+        let held = lock_cache(&dir.0).unwrap();
+        let other = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("impact.lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().unwrap();
+    }
+
+    #[test]
+    fn stale_scratch_trees_are_swept_and_state_is_replaced_atomically() {
+        let dir = Temp::new("sweep");
+        dir.write("tree-4242/src/lib.rs", "fn main() {}");
+        dir.write("tree-4242.index", "");
+        dir.write("impact.json.tmp-4242", "{");
+        dir.write("impact.db", "keep");
+        dir.write(".gitignore", "*\n");
+        sweep_scratch_trees(&dir.0).unwrap();
+        let mut left: Vec<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".gitignore", "impact.db"]);
+
+        let state = dir.0.join("impact.json");
+        write_atomic(&state, b"{\"version\":1}").unwrap();
+        write_atomic(&state, b"{\"version\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&state).unwrap(), "{\"version\":2}");
+        assert_eq!(
+            fs::read_dir(&dir.0).unwrap().count(),
+            3,
+            "no temporary file is left"
+        );
+    }
+
+    #[test]
+    fn a_cargo_suite_is_reached_through_its_workspaces_path_dependencies() {
+        let root = super::canonical(repo_root());
+        let crates = local_crates(&root.join("adapters/rs")).unwrap();
+        for reached in ["adapters/rs", "crates/sace-adapter-rs", "crates/sace-model"] {
+            assert!(
+                crates.contains(&root.join(reached)),
+                "{reached}: {crates:?}"
+            );
+        }
+        assert!(
+            !crates.contains(&root.join("crates/sace-mcp")),
+            "{crates:?}"
+        );
+
+        let suite = ResolvedSuite {
+            name: "rs-adapter".into(),
+            matches: vec!["adapters/rs/**".into()],
+            runner: None,
+            narrow: None,
+            command: ["cargo", "test", "--manifest-path", "Cargo.toml"]
+                .map(String::from)
+                .to_vec(),
+            cwd: Some("adapters/rs".into()),
+            env: Vec::new(),
+        };
+        let spec = TestRunSpec::new("cargo", suite.command[1..].to_vec(), None, None);
+        let upstream = |changed: &[&str]| {
+            let changed: BTreeSet<String> = changed.iter().map(|p| (*p).to_owned()).collect();
+            Context {
+                root: &root,
+                changed: &changed,
+                global: None,
+                programs: BTreeSet::new(),
+                graph: None,
+                plan: None,
+            }
+            .upstream_change(&suite, &spec)
+        };
+        let reason = upstream(&["docs/x.md", "crates/sace-model/src/lib.rs"]).unwrap();
+        assert!(reason.contains("`crates/sace-model`"), "{reason}");
+        assert_eq!(upstream(&["crates/sace-mcp/src/lib.rs"]), None);
+        // Not a Cargo run: path dependencies are not consulted.
+        let pytest = TestRunSpec::new("pytest", Vec::new(), None, None);
+        let changed = BTreeSet::from(["crates/sace-model/src/lib.rs".to_owned()]);
+        let context = Context {
+            root: &root,
+            changed: &changed,
+            global: None,
+            programs: BTreeSet::new(),
+            graph: None,
+            plan: None,
+        };
+        assert_eq!(context.upstream_change(&suite, &pytest), None);
+        // A workspace Cargo cannot read fails closed.
+        let broken = ResolvedSuite {
+            cwd: Some("no/such/dir".into()),
+            ..suite.clone()
+        };
+        assert!(context.upstream_change(&broken, &spec).is_some());
     }
 
     #[test]
@@ -1223,5 +1580,49 @@ mod tests {
         let markers = Conventions.test_probe_markers();
         assert!(!markers.is_empty());
         assert!(markers.iter().any(|m| m.contains("test")), "{markers:?}");
+    }
+}
+
+#[cfg(test)]
+mod manifest_adapter_regression {
+    use super::*;
+
+    #[test]
+    fn adapter_specs_includes_cargo_manifests_for_rust_repos() {
+        let tmp =
+            std::env::temp_dir().join(format!("sace-impacted-manifests-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        assert!(
+            sace_host::command("git")
+                .args(["init", "-q"])
+                .current_dir(&tmp)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            sace_host::command("git")
+                .args(["add", "."])
+                .current_dir(&tmp)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let specs = adapter_specs(&tmp).unwrap();
+        assert!(specs.iter().any(|(lang, _)| lang == "rust"), "{specs:?}");
+        assert!(
+            specs.iter().any(|(lang, cmd)| {
+                lang == "text" && cmd.iter().any(|a| a.contains("Cargo.toml"))
+            }),
+            "{specs:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

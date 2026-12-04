@@ -33,7 +33,7 @@ pub use discovery::{
 };
 pub use link::{junction, link_any};
 pub use member_slots::{
-    Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children,
+    Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children, slot_separator,
 };
 pub use path::{canonical_plain, home_dir, home_dir_from, plain_path, strip_verbatim_drive};
 pub use process::{PidLiveness, pid_alive, pid_liveness};

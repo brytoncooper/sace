@@ -34,7 +34,7 @@ use crate::extract::{line_of, parse, statement_start};
 use crate::header::{Group, Header, content_end, is_docstring, repo_modules};
 use ruff_python_ast::{Stmt, StmtClassDef};
 use ruff_text_size::Ranged;
-use sace_host::{MemberLayout, place_children};
+use sace_host::{MemberLayout, place_children, slot_separator};
 use sace_model::{Container, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -233,6 +233,7 @@ impl Projection {
                 continue;
             };
             self.parent_fragment(symbol, cursor, offset);
+            self.push(&slot_separator(child.order_rank), None, 0);
             self.method(child, body.get(offset..).unwrap_or_default());
             cursor = offset;
         }

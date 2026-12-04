@@ -1,5 +1,6 @@
 //! Quint: `quint test <module>.qnt` narrowed to the impacted `run` definitions of that module.
 use super::{Narrowed, RunnerBackend, ToolCall, join_rel, module_call};
+use crate::repo_config::ResolvedSuite;
 use crate::runner_impact::{ImpactTestPlan, runner_filter_args};
 use crate::test_runner::TestRunSpec;
 use std::collections::BTreeSet;
@@ -22,6 +23,10 @@ impl RunnerBackend for Quint {
 
     fn owner(&self) -> &'static str {
         "quint"
+    }
+
+    fn detect(&self, root: &Path) -> Vec<ResolvedSuite> {
+        super::discover::quint(root)
     }
 
     fn selects_by_name(&self) -> bool {
