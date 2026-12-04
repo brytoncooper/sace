@@ -8,8 +8,8 @@ use sace_engine::commit::{
     reanalyze_tx,
 };
 use sace_engine::{
-    CommitEngine, CommitError, CommitMeta, LanguageAdapter, ObjectStore, ParsedSymbol, StoreError,
-    TxHandle,
+    CommitEngine, CommitError, CommitMeta, CommitPins, LanguageAdapter, ObjectStore, ParsedSymbol,
+    StoreError, TxHandle,
 };
 use sace_model::{
     Commit, CommitId, ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer,
@@ -505,6 +505,12 @@ pub struct CommitPreconditions {
     /// A queued test passed on exactly this snapshot (the tx's base): the commit may only land
     /// on it, i.e. while the branch head is still that snapshot. Never auto-rebased past.
     pub required_tested_snapshot: Option<String>,
+    /// GC pins the committing tx owns and the landed commit releases atomically (the engine
+    /// tx's pin, #284): a refused commit keeps them.
+    pub release_pins: Vec<String>,
+    /// GC pins the committing tx owns that the host releases right after landing (its durable
+    /// lease row's pin): never released by the commit, never worth a pinned read index.
+    pub exclude_pins: Vec<String>,
 }
 
 /// Why [`CommitPreconditions`] refused a commit; nothing was written and the tx stays open.
@@ -830,6 +836,10 @@ impl RepoCommitter {
 
     /// Phase 2 of `checked` (the caller holds the commit lock): the `O(k)` [`phase2_cas_delta`]
     /// on a delta store, else the full-snapshot [`phase2_cas`] against `base`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the phase-2 inputs plus the committing tx's own pins; a struct would only rename them"
+    )]
     fn phase2(
         &self,
         store: &mut dyn ObjectStore,
@@ -841,6 +851,7 @@ impl RepoCommitter {
             &sace_model::policy::CallerPolicyScope,
             Option<&std::path::Path>,
         )>,
+        pins: CommitPins<'_>,
     ) -> Result<Landing, CommitError> {
         let adapter = self.guard_adapter.as_ref();
         let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
@@ -852,6 +863,7 @@ impl RepoCommitter {
                     checked,
                     meta,
                     caller,
+                    pins,
                     |store, snapshot_id| {
                         sace_mcp::McpServer::load_repo_policy_at_snapshot(
                             store,
@@ -867,7 +879,7 @@ impl RepoCommitter {
                     },
                 )
             } else {
-                phase2_cas_delta(store, adapter, tx, checked, meta)
+                phase2_cas_delta(store, adapter, tx, checked, meta, pins)
             }
         };
         if let (Some((caller, repo_root)), Checked::Full(checked)) = (policy, checked) {
@@ -1088,7 +1100,11 @@ impl RepoCommitter {
                             return Ok(Landing::PreconditionFailed(failed));
                         }
                     }
-                    self.phase2(store, &reanalyzed, &base, &checked, meta, policy)
+                    let pins = CommitPins {
+                        release: &preconditions.release_pins,
+                        exclude: &preconditions.exclude_pins,
+                    };
+                    self.phase2(store, &reanalyzed, &base, &checked, meta, policy, pins)
                 })?;
                 match &landed {
                     Err(CommitError::Store(e))
@@ -1531,6 +1547,7 @@ mod tests {
                     (&admin, &entry),
                     &super::CommitPreconditions {
                         required_tested_snapshot: Some(required.to_owned()),
+                        ..super::CommitPreconditions::default()
                     },
                 )
             };
