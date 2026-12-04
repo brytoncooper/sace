@@ -537,13 +537,16 @@ impl McpServer {
     /// default `main`), and it advances `cursor` the same way.
     pub fn piggyback_warnings(
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         cursor: &mut crate::apply_edits::SessionCursor,
         params: &Value,
         reads: &BTreeSet<SymbolId>,
     ) -> sace_engine::WarningDelivery {
         let ref_name = str_param(params, "ref").unwrap_or("main");
         Self::head_snapshot_id(store, ref_name)
-            .map(|snap_id| cursor.on_tool_call_store_for_ref(store, ref_name, &snap_id, reads))
+            .map(|snap_id| {
+                cursor.on_tool_call_store_for_ref(store, adapter, ref_name, &snap_id, reads)
+            })
             .unwrap_or_default()
     }
 

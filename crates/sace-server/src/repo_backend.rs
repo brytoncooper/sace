@@ -977,6 +977,7 @@ impl McpRuntime {
     /// other sessions on this repo. Refused while `tx_id` is committing.
     fn begin_run_tests(
         &self,
+        adapter: &dyn LanguageAdapter,
         session_key: &str,
         args: &Value,
         tx_id: Option<u64>,
@@ -988,7 +989,7 @@ impl McpRuntime {
         let mut store = self.store_lock();
         Ok(
             self.with_session_cursor(&mut inner.server, session_key, |server| {
-                server.begin_run_tests(&mut *store, session_key, args)
+                server.begin_run_tests(&mut *store, adapter, session_key, args)
             }),
         )
     }
@@ -2012,10 +2013,12 @@ impl RepoHandle {
                 json!({ "error": "server is shutting down" }),
             );
         };
-        let pending = match self
-            .mcp()
-            .begin_run_tests(session_key, call.args, call.tx_id)
-        {
+        let pending = match self.mcp().begin_run_tests(
+            self.adapter().as_ref(),
+            session_key,
+            call.args,
+            call.tx_id,
+        ) {
             Ok(pending) => pending,
             Err(TxBusy) => return tx_busy_error(call.id.clone(), call.tx_id.unwrap_or_default()),
         };
@@ -2148,7 +2151,8 @@ impl RepoHandle {
         if let Some(observed) = observed {
             cursor.merge_observations(observed);
         }
-        let mut warnings = McpServer::piggyback_warnings(store, &mut cursor, args, reads);
+        let mut warnings =
+            McpServer::piggyback_warnings(store, self.adapter().as_ref(), &mut cursor, args, reads);
         warnings.in_flight_overlap = response.warnings.in_flight_overlap;
         response.warnings = warnings;
         drop(cursor);
@@ -4706,12 +4710,12 @@ mod read_pool_tests {
         use std::sync::{Arc, Condvar, Mutex, mpsc};
         use std::time::Duration;
 
-        /// Budget of a call that must never wait for another agent's adapter call.
-        const FAST: Duration = Duration::from_millis(100);
-        /// Budget of the full tx-read sweep's heavier tools (still far below the gate's hold).
-        const SWEEP: Duration = Duration::from_secs(1);
         /// Bound on waiting for a gated call to be entered (or a reply to arrive).
         const PATIENCE: Duration = Duration::from_mins(1);
+        /// Hang guard of a call that must never wait for another agent's held adapter call:
+        /// half the gate's own bound (~[`PATIENCE`]), so a call queued behind the held one can
+        /// only answer after this guard has failed the test. Never a performance budget.
+        const UNBLOCKED: Duration = Duration::from_secs(30);
 
         /// Holds every gated adapter call until the test opens it.
         #[derive(Default)]
@@ -5004,24 +5008,25 @@ mod read_pool_tests {
                 });
                 received
             }
-        }
 
-        /// `call_as` on the test thread with a measured duration.
-        fn timed(h: &RepoHandle, session: &str, tool: &str, args: &Value) -> (Value, Duration) {
-            let started = tokio::time::Instant::now();
-            let reply = call_as(h, session, tool, args);
-            (reply, started.elapsed())
+            /// `tool`'s reply, run on its own thread while another agent's adapter call is held
+            /// at the gate (or holds the compiler pool). A call that waited for the held one
+            /// could not answer before the gate opens, which the test only does afterwards, so
+            /// it trips the [`UNBLOCKED`] hang guard instead of racing a wall-clock budget.
+            fn unblocked(&self, session: &'static str, tool: &'static str, args: &Value) -> Value {
+                std::thread::scope(|scope| {
+                    let reply = self.spawn_call(scope, session, tool, args.clone());
+                    reply.recv_timeout(UNBLOCKED).unwrap_or_else(|_| {
+                        // Let the stuck call (and this scope's join) finish, then fail.
+                        self.gate.release();
+                        panic!("{tool} waited for another agent's held adapter call");
+                    })
+                })
+            }
         }
 
         fn rpc_error_code(reply: &Value) -> Option<i64> {
             reply.pointer("/error/code").and_then(Value::as_i64)
-        }
-
-        fn assert_fast(tool: &str, elapsed: Duration) {
-            assert!(
-                elapsed < FAST,
-                "{tool} took {elapsed:?} while another agent's adapter call was in flight"
-            );
         }
 
         #[test]
@@ -5044,27 +5049,18 @@ mod read_pool_tests {
 
                 // Agent B: begin_tx, tx-scoped read, tx-free read, staging its OWN tx's
                 // bookkeeping and abort all answer at once.
-                let (begun, t) = timed(&g.h, "agent-b", "begin_tx", &json!({}));
-                assert_fast("begin_tx", t);
+                let begun = g.unblocked("agent-b", "begin_tx", &json!({}));
                 let tx_c = ok_response("begin_tx", &begun)["result"]["tx_id"]
                     .as_u64()
                     .unwrap();
-                let (read, t) = timed(
-                    &g.h,
+                let read = g.unblocked(
                     "agent-b",
                     "read_symbol",
                     &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
                 );
-                assert_fast("tx read_symbol", t);
                 let read = ok_response("read_symbol", &read);
                 assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() {}"));
-                let (read, t) = timed(
-                    &g.h,
-                    "agent-b",
-                    "read_symbol",
-                    &json!({ "symbol_id": "beta" }),
-                );
-                assert_fast("read_symbol", t);
+                let read = g.unblocked("agent-b", "read_symbol", &json!({ "symbol_id": "beta" }));
                 ok_response("read_symbol", &read);
                 for tool in registered_tools(ToolDescriptor::tx_detached_read) {
                     if tool == "read_dependency" {
@@ -5072,16 +5068,10 @@ mod read_pool_tests {
                     }
                     let args = json!({ "tx_id": tx_b, "symbol_id": "alpha", "symbol_ids": ["alpha"], "query": "alp",
                         "pattern": "alpha", "target": "main" });
-                    let (_, t) = timed(&g.h, "agent-b", tool, &args);
-                    // A lock wait would last until the gate opens; heavier reads (e.g.
-                    // `find_impacted_tests`) get CPU headroom under a loaded test run.
-                    assert!(
-                        t < SWEEP,
-                        "{tool} took {t:?} while A's adapter call was in flight"
-                    );
+                    // A lock wait would last until the gate opens.
+                    g.unblocked("agent-b", tool, &args);
                 }
-                let (aborted, t) = timed(&g.h, "agent-b", "abort", &json!({ "tx_id": tx_c }));
-                assert_fast("abort", t);
+                let aborted = g.unblocked("agent-b", "abort", &json!({ "tx_id": tx_c }));
                 ok_response("abort", &aborted);
                 // ... all while A's call is still blocked in the adapter.
                 assert!(
@@ -5150,8 +5140,7 @@ mod read_pool_tests {
                     ),
                     ("rebase_tx", json!({ "tx_id": tx })),
                 ] {
-                    let (reply, t) = timed(&g.h, "agent-a", tool, &args);
-                    assert_fast(tool, t);
+                    let reply = g.unblocked("agent-a", tool, &args);
                     assert_eq!(
                         rpc_error_code(&reply),
                         Some(rpc_code::TX_BUSY),
@@ -5159,13 +5148,11 @@ mod read_pool_tests {
                     );
                 }
                 // Reads of the same tx still answer (from the tx as it was before the stage).
-                let (read, t) = timed(
-                    &g.h,
+                let read = g.unblocked(
                     "agent-a",
                     "read_symbol",
                     &json!({ "symbol_id": "alpha", "tx_id": tx }),
                 );
-                assert_fast("tx read_symbol", t);
                 let read = ok_response("read_symbol", &read);
                 assert_eq!(read["result"]["symbol"]["body"], json!("fn alpha() {}"));
                 g.gate.release();
@@ -5229,8 +5216,7 @@ mod read_pool_tests {
                     json!({ "tx_id": tx, "symbol_id": "alpha", "body": "fn alpha() { 1 }" }),
                 );
                 g.next_entered();
-                let (aborted, t) = timed(&g.h, "agent-a", "abort", &json!({ "tx_id": tx }));
-                assert_fast("abort", t);
+                let aborted = g.unblocked("agent-a", "abort", &json!({ "tx_id": tx }));
                 ok_response("abort", &aborted);
                 assert_eq!(g.h.mcp().open_tx_count(), 0);
                 g.gate.release();
@@ -5289,21 +5275,17 @@ mod read_pool_tests {
                     g.spawn_call(scope, "agent-a", "preview_tx", json!({ "tx_id": tx_a }));
                 let (instance, method) = g.next_entered();
                 assert!(instance.starts_with("worker-"), "{instance} ran {method}");
-                let (begun, t) = timed(&g.h, "agent-b", "begin_tx", &json!({}));
-                assert_fast("begin_tx", t);
+                let begun = g.unblocked("agent-b", "begin_tx", &json!({}));
                 let tx_b = ok_response("begin_tx", &begun)["result"]["tx_id"]
                     .as_u64()
                     .unwrap();
-                let (read, t) = timed(
-                    &g.h,
+                let read = g.unblocked(
                     "agent-b",
                     "read_symbol",
                     &json!({ "symbol_id": "alpha", "tx_id": tx_b }),
                 );
-                assert_fast("tx read_symbol", t);
                 ok_response("read_symbol", &read);
-                let (aborted, t) = timed(&g.h, "agent-b", "abort", &json!({ "tx_id": tx_b }));
-                assert_fast("abort", t);
+                let aborted = g.unblocked("agent-b", "abort", &json!({ "tx_id": tx_b }));
                 ok_response("abort", &aborted);
                 assert!(preview.try_recv().is_err());
                 g.gate.release();
@@ -5426,13 +5408,11 @@ mod read_pool_tests {
             let held = g.rt.block_on(g.h.compiler_pool().acquire()).unwrap();
             // Issue #100: staging never takes a compiler worker (fast AST lane), so it lands
             // at once while the pool is saturated; only the compiler-bound preview is refused.
-            let (staged, t) = timed(
-                &g.h,
+            let staged = g.unblocked(
                 "agent-a",
                 "write_symbol",
                 &json!({ "tx_id": tx, "symbol_id": "beta", "body": "fn beta() { 2 }" }),
             );
-            assert_fast("write_symbol", t);
             ok_response("write_symbol", &staged);
             {
                 let (tool, args) = ("preview_tx", json!({ "tx_id": tx }));
@@ -7516,7 +7496,7 @@ pub(crate) mod queued_tests {
                 };
             }
             runtime.with_session_cursor(&mut inner.server, &key.owner, |server| {
-                server.begin_run_tests(&mut *store, &key.owner, args)
+                server.begin_run_tests(&mut *store, handle.adapter().as_ref(), &key.owner, args)
             })
         };
         let response = super::finish_warm_test(handle, pending, &slot);
@@ -7575,7 +7555,12 @@ pub(crate) mod queued_tests {
                     if let Some(cursor) = &cursor {
                         server.put_warning_cursor(session, cursor.clone());
                     }
-                    let pending = server.begin_run_tests(&mut *store, session, call.args);
+                    let pending = server.begin_run_tests(
+                        &mut *store,
+                        handle.adapter().as_ref(),
+                        session,
+                        call.args,
+                    );
                     // Resolved suites use the same Cargo lane and workspace as direct commands.
                     let is_cargo = super::planned_run_is_cargo(&pending);
                     let class = crate::scheduler::run_tests_class(call.args, is_cargo);

@@ -7,7 +7,7 @@
 //! newly introduced runtime glue. Callers in the target snapshot are looked up for thin wrappers
 //! and for overlapping names across package boundaries.
 
-use sace_engine::ObjectStore;
+use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_model::{Commit, EdgeKind, Snapshot, SymbolVersion};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -66,12 +66,25 @@ pub(crate) struct SeamSignal {
 }
 
 /// The pure input of [`analyze`]: both sides of the diff plus the wave's commits.
-#[derive(Debug)]
 pub(crate) struct Wave<'a> {
     pub(crate) before: &'a Snapshot,
     pub(crate) after: &'a Snapshot,
     pub(crate) commits: &'a [Commit],
     pub(crate) path_prefix: &'a str,
+    /// Recognizes test code by its language's syntax ([`LanguageAdapter::is_test`]).
+    pub(crate) adapter: &'a dyn LanguageAdapter,
+}
+
+impl std::fmt::Debug for Wave<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wave")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .field("commits", &self.commits)
+            .field("path_prefix", &self.path_prefix)
+            .field("adapter", &self.adapter.language())
+            .finish()
+    }
 }
 
 /// How a symbol differs between the two sides of the wave.
@@ -91,11 +104,14 @@ struct Changed<'a> {
     change: Change,
     /// Container path (the container id when the container is not loaded).
     path: &'a str,
+    /// The new side is test code ([`is_test_symbol`]): never a consolidation target.
+    test: bool,
 }
 
 /// [`analyze`] over the `base..target` wave of `store`, using callers in `target`.
 pub(crate) fn collect(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     base: Option<&Commit>,
     target: &Commit,
     before: &Snapshot,
@@ -108,6 +124,7 @@ pub(crate) fn collect(
         after,
         commits: &commits,
         path_prefix,
+        adapter,
     };
     analyze(&wave, &mut |symbol_id| {
         store
@@ -152,13 +169,14 @@ const MAX_EXPORT_SIGNALS: usize = 10;
 /// export and never reports a clean wave it could not check.
 pub(crate) fn export_consolidation(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     base_commit_id: &str,
     target_commit_id: &str,
 ) -> Option<serde_json::Value> {
     let base = store.get_commit(base_commit_id).ok()?;
     let target = store.get_commit(target_commit_id).ok()?;
     let (before, after) = crate::diff_refs::diff_snapshots(store, Some(&base), &target).ok()?;
-    let mut signals = collect(store, Some(&base), &target, &before, &after, "").ok()?;
+    let mut signals = collect(store, adapter, Some(&base), &target, &before, &after, "").ok()?;
     let signal_count = signals.len();
     signals.truncate(MAX_EXPORT_SIGNALS);
     let seam_signals = serde_json::to_value(&signals).ok()?;
@@ -254,12 +272,13 @@ fn changed_symbols<'a>(wave: &Wave<'a>) -> Vec<Changed<'a>> {
                 }
             };
             let path = container_path(wave, new, old);
-            path.starts_with(wave.path_prefix).then_some(Changed {
+            path.starts_with(wave.path_prefix).then(|| Changed {
                 id: id.as_str(),
                 old,
                 new,
                 change,
                 path,
+                test: new.is_some_and(|version| is_test_symbol(wave.adapter, version, path)),
             })
         })
         .collect()
@@ -422,14 +441,10 @@ fn is_test_path(path: &str) -> bool {
         || stem == "conftest"
 }
 
-/// Test code by name, file or attribute: never a consolidation target.
-fn is_test_symbol(symbol: &SymbolVersion, path: &str) -> bool {
-    let head = symbol.body.trim_start();
-    is_test_name(&symbol.display_name)
-        || is_test_path(path)
-        || head.starts_with("#[test]")
-        || head.starts_with("#[cfg(test)]")
-        || head.starts_with("#[tokio::test")
+/// Test code by name, file, or the adapter's own syntax rules ([`LanguageAdapter::is_test`],
+/// e.g. a test attribute): never a consolidation target.
+fn is_test_symbol(adapter: &dyn LanguageAdapter, symbol: &SymbolVersion, path: &str) -> bool {
+    is_test_name(&symbol.display_name) || is_test_path(path) || adapter.is_test(symbol)
 }
 
 /// Functions and methods.
@@ -521,9 +536,7 @@ fn overlapping_new_symbols(
         .iter()
         .filter(|symbol| symbol.change == Change::Created)
         .filter_map(|symbol| symbol.new.map(|version| (symbol, version)))
-        .filter(|(symbol, version)| {
-            is_callable(&version.kind) && !is_test_symbol(version, symbol.path)
-        })
+        .filter(|(symbol, version)| is_callable(&version.kind) && !symbol.test)
         .take(MAX_NEW_CALLABLES)
         .collect();
     let mut groups: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
@@ -632,7 +645,7 @@ fn thin_forwarding_wrappers(
         let Some(version) = symbol.new else {
             continue;
         };
-        if !is_callable(&version.kind) || is_test_symbol(version, symbol.path) {
+        if !is_callable(&version.kind) || symbol.test {
             continue;
         }
         let lines = version
@@ -729,7 +742,7 @@ fn runtime_glue_smells(
         .iter()
         .filter_map(|symbol| {
             let version = symbol.new?;
-            if is_test_symbol(version, symbol.path) {
+            if symbol.test {
                 return None;
             }
             let old_body = symbol.old.map_or("", |old| old.body.as_str());
@@ -868,6 +881,7 @@ mod tests {
             after: &after,
             commits,
             path_prefix: "",
+            adapter: &OpenAdapter,
         };
         analyze(&wave, &mut |_| {
             Ok((0..callers).map(|id| id.to_string()).collect())
@@ -1272,6 +1286,72 @@ mod tests {
         assert_eq!(new_glue(timer, timer), Vec::<&str>::new());
     }
 
+    /// Test code recognized only by the adapter's syntax rules (no test name, no test path) is
+    /// never a consolidation target: the seam detector asks [`LanguageAdapter::is_test`].
+    #[test]
+    fn adapter_recognized_tests_are_never_flagged() {
+        /// Accept-everything adapter whose language marks tests with a leading `@@check`.
+        struct Checked;
+        impl LanguageAdapter for Checked {
+            fn language(&self) -> &'static str {
+                "typescript"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                OpenAdapter.soundness_mode()
+            }
+            fn compute_derived_writes(
+                &self,
+                snapshot: &Snapshot,
+                writes: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                OpenAdapter.compute_derived_writes(snapshot, writes)
+            }
+            fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+                OpenAdapter.classify_compat(old, new)
+            }
+            fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
+                OpenAdapter.impacted(snapshot, target)
+            }
+            fn validate_scoped(
+                &self,
+                snapshot: &Snapshot,
+                to_check: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                OpenAdapter.validate_scoped(snapshot, to_check)
+            }
+            fn project_container(
+                &self,
+                snapshot: &Snapshot,
+                id: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                OpenAdapter.project_container(snapshot, id)
+            }
+            fn is_test(&self, symbol: &SymbolVersion) -> bool {
+                symbol.body.trim_start().starts_with("@@check")
+            }
+        }
+
+        let glue = "@@check\nfunction observeHooks() {\n  return new MutationObserver(sync);\n}";
+        let after = [sym("s_glue", "observeHooks", "hooks", glue)];
+        let commits = [commit("alice", &["s_glue"])];
+        let (before, after) = (snapshot(&[]), snapshot(&after));
+        let wave = |adapter: &'static dyn LanguageAdapter| {
+            let wave = Wave {
+                before: &before,
+                after: &after,
+                commits: &commits,
+                path_prefix: "",
+                adapter,
+            };
+            analyze(&wave, &mut |_| Ok(BTreeSet::new())).expect("analyze")
+        };
+        assert_eq!(
+            kinds(&wave(&OpenAdapter)),
+            [SeamSignalKind::RuntimeGlueSmell]
+        );
+        assert!(wave(&Checked).is_empty());
+    }
+
     #[test]
     fn test_paths_are_recognized() {
         for path in [
@@ -1477,7 +1557,8 @@ mod tests {
         let second = land(&mut store, &first, "bob", &[load2, save2], &["s_save"]);
 
         // alice and bob both changed `src/users.ts`: one multi-agent seam.
-        let messy = crate::export_pr_reply(&store, export_report(&root, &second)).expect("reply");
+        let messy = crate::export_pr_reply(&store, &OpenAdapter, export_report(&root, &second))
+            .expect("reply");
         let advisory = &messy["consolidation"];
         assert_eq!(advisory["needs_consolidation"], json!(true), "{messy}");
         assert_eq!(advisory["signal_count"], json!(1), "{messy}");
@@ -1493,7 +1574,8 @@ mod tests {
         assert_eq!(messy["target_commit_id"], json!(second), "{messy}");
 
         // alice's commit alone is a clean single-agent wave.
-        let clean = crate::export_pr_reply(&store, export_report(&root, &first)).expect("reply");
+        let clean = crate::export_pr_reply(&store, &OpenAdapter, export_report(&root, &first))
+            .expect("reply");
         assert_eq!(
             clean["consolidation"],
             json!({ "needs_consolidation": false, "signal_count": 0, "seam_signals": [] }),
@@ -1503,7 +1585,8 @@ mod tests {
         // Fail-open: an unknown base omits the advisory instead of failing the export or
         // claiming a clean wave it never checked.
         let unknown =
-            crate::export_pr_reply(&store, export_report("missing", &second)).expect("reply");
+            crate::export_pr_reply(&store, &OpenAdapter, export_report("missing", &second))
+                .expect("reply");
         assert!(unknown.get("consolidation").is_none(), "{unknown}");
         assert_eq!(unknown["base_commit_id"], "missing", "{unknown}");
     }
@@ -1548,7 +1631,8 @@ mod tests {
         let first = land(&mut store, &root, "alice", &alice_state, &loads);
         let second = land(&mut store, &first, "bob", &all_edited, &saves);
 
-        let advisory = super::export_consolidation(&store, &root, &second).expect("advisory");
+        let advisory =
+            super::export_consolidation(&store, &OpenAdapter, &root, &second).expect("advisory");
         assert_eq!(advisory["needs_consolidation"], json!(true), "{advisory}");
         assert_eq!(advisory["signal_count"], json!(12), "{advisory}");
         assert_eq!(

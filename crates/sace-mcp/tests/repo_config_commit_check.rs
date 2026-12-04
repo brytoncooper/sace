@@ -394,7 +394,7 @@ fn a_named_suite_exposes_its_command_and_runs_warm_in_a_slot() {
     let params = json!({ "suite": "web" });
     let program = h
         .server
-        .begin_run_tests(&mut h.store, "agent", &params)
+        .begin_run_tests(&mut h.store, &h.adapter, "agent", &params)
         .command_words()
         .next()
         .map(str::to_string);
@@ -404,7 +404,7 @@ fn a_named_suite_exposes_its_command_and_runs_warm_in_a_slot() {
     for state in ["cold", "warm"] {
         let resp = h
             .server
-            .begin_run_tests(&mut h.store, "agent", &params)
+            .begin_run_tests(&mut h.store, &h.adapter, "agent", &params)
             .with_warm_workspace_slot(&slot, &warm)
             .finish(&h.adapter);
         assert!(resp.ok, "{}", resp.result);

@@ -234,7 +234,13 @@ pub fn preview_tx_report(
         }
     }
     let (tests_count, fallback, fallback_reason) =
-        match crate::runner_impact::find_impacted_tests_in_tx(store, tx, &BTreeSet::new(), &[]) {
+        match crate::runner_impact::find_impacted_tests_in_tx(
+            store,
+            adapter,
+            tx,
+            &BTreeSet::new(),
+            &[],
+        ) {
             Ok(plan) => (
                 Some(plan.tests.len()),
                 plan.fallback_to_full,

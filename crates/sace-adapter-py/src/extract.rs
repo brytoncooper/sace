@@ -1,11 +1,11 @@
-use crate::{LANGUAGE, boundary, contract, project::METHOD_MARKER};
+use crate::{LANGUAGE, boundary, contract, project::class_header_end};
 use ruff_python_ast::{Expr, ModModule, PythonVersion, Stmt, StmtClassDef};
 use ruff_python_parser::{Mode, ParseOptions, Parsed, parse_unchecked};
 use ruff_text_size::{Ranged, TextRange};
 use sace_engine::{ParsedSymbol, SyntaxError};
+use sace_host::{MemberLayout, cut_children};
 use sace_model::{Container, Contract, Snapshot, SymbolVersion, sha256_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 pub(crate) fn parse(source: &str) -> Option<Parsed<ModModule>> {
     u32::try_from(source.len()).ok()?;
@@ -49,7 +49,7 @@ pub(crate) fn slice(source: &str, range: TextRange) -> &str {
         .unwrap_or_default()
 }
 
-fn statement_start(statement: &Stmt) -> usize {
+pub(crate) fn statement_start(statement: &Stmt) -> usize {
     let decorators = match statement {
         Stmt::FunctionDef(node) => node.decorator_list.as_slice(),
         Stmt::ClassDef(node) => node.decorator_list.as_slice(),
@@ -424,28 +424,52 @@ impl<'a> ModuleBuilder<'a> {
         self.container.members[first_child..].rotate_right(1);
     }
 
+    /// Cut every method that sits on its own lines out of the class text (see
+    /// `crate::project`): the class keeps its own statements, each method becomes a child
+    /// whose `order_rank` is its structural slot. A class whose methods cannot be slotted keeps
+    /// them inline.
     fn class_body(&mut self, parent: &str, class: &StmtClassDef, range: &SourceRange) -> String {
-        let mut output = String::new();
-        let mut cursor = range.start;
+        let text = self.source.get(range.start..range.end).unwrap_or_default();
+        let mut cuts = Vec::new();
+        let mut own = Vec::new();
+        let mut methods = Vec::new();
         for statement in &class.body {
-            let Stmt::FunctionDef(method) = statement else {
-                continue;
-            };
             let start = statement_start(statement);
             let end = usize::from(statement.end());
-            let before = self.source.get(cursor..start).unwrap_or_default();
-            let indent_start = before.rfind(['\n', '\r']).map_or(0, |index| index + 1);
-            let indent = before.get(indent_start..).unwrap_or_default();
-            if indent.is_empty()
-                || !indent
+            let line_start = self
+                .source
+                .get(..start)
+                .and_then(|before| before.rfind(['\n', '\r']))
+                .map_or(0, |index| index + 1);
+            let indent = self.source.get(line_start..start).unwrap_or_default();
+            let own_lines = !indent.is_empty()
+                && indent
                     .bytes()
                     .all(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'))
-            {
-                continue;
+                && line_start >= range.start;
+            match statement {
+                Stmt::FunctionDef(method) if own_lines => {
+                    // The method's whole lines, up to (not including) the line break that ends
+                    // its last line: a trailing comment there belongs to the method.
+                    let line_end = self
+                        .source
+                        .get(end..range.end)
+                        .and_then(|rest| rest.find(['\n', '\r']))
+                        .map_or(range.end, |index| end + index);
+                    cuts.push(line_start - range.start..line_end - range.start);
+                    methods.push((statement, method));
+                }
+                _ => own.push(start.saturating_sub(range.start)..end.saturating_sub(range.start)),
             }
-            let Some(body) = self.source.get(start - indent.len()..end) else {
-                continue;
-            };
+        }
+        let layout = MemberLayout {
+            region: class_header_end(class).saturating_sub(range.start)..text.len(),
+            own,
+        };
+        let Some(cut) = cut_children(text, &layout, &cuts) else {
+            return text.to_string();
+        };
+        for (((statement, method), span), rank) in methods.into_iter().zip(&cuts).zip(cut.ranks) {
             let display = self.unique_display(method.name.as_str(), parent);
             let id = self.unique_id(&format!("{}__{display}", class.name.as_str()));
             let mut facts = Facts::of(self.source, statement);
@@ -454,22 +478,21 @@ impl<'a> ModuleBuilder<'a> {
             } else {
                 "method"
             };
-            let symbol = self.symbol(
+            let body = text.get(span.clone()).unwrap_or_default().to_string();
+            let mut symbol = self.symbol(
                 id.clone(),
                 display,
                 facts,
-                body.to_string(),
-                start,
+                body,
+                statement_start(statement),
                 Some(parent),
             );
-            self.container.members.push(id.clone());
+            symbol.order_rank = rank;
+            symbol.rehash();
+            self.container.members.push(id);
             self.symbols.push(symbol);
-            output.push_str(before);
-            let _ = write!(output, "{METHOD_MARKER}{id}");
-            cursor = end;
         }
-        output.push_str(self.source.get(cursor..range.end).unwrap_or_default());
-        output
+        cut.reduced
     }
 
     fn unique_display(&mut self, name: &str, namespace: &str) -> String {

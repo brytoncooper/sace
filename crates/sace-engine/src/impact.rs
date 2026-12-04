@@ -48,7 +48,9 @@ pub trait ImpactPolicy {
     fn opaque_expansion(&self, symbol: &SymbolVersion, is_test: bool) -> bool;
     fn global_input(&self, path: &str) -> bool;
     fn test_path(&self, path: &str) -> bool;
-    fn probe_markers(&self) -> &[&str];
+    /// Body substrings probed for test symbols when the walk reached none (typically the
+    /// adapter's [`crate::LanguageAdapter::test_probe_markers`]).
+    fn probe_markers(&self) -> Vec<String>;
     fn structural_types<'a>(&self, symbol: &'a SymbolVersion) -> Vec<&'a str>;
     fn external_scope<'a>(&self, symbol: &SymbolVersion, path: &'a str) -> Option<&'a str>;
     fn external_gap(
@@ -452,7 +454,7 @@ fn snapshot_has_tests(walk: &mut Walk<'_>) -> Result<bool, StoreError> {
     for marker in walk.policy.probe_markers() {
         candidates.extend(walk.store.grep_in_snapshot(
             walk.snapshot_id,
-            marker,
+            &marker,
             TEST_PROBE_LIMIT,
         )?);
     }

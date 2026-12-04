@@ -5,6 +5,7 @@
 //! 2. Runs on EVERY tool call, including reads.
 //! 3. Same `(symbol_id, version_hash)` is never reported twice to the same session.
 
+use crate::adapter::LanguageAdapter;
 use crate::store::ObjectStore;
 use sace_model::{ContainerId, Snapshot, SymbolId, SymbolVersion, VersionHash};
 use serde::{Deserialize, Serialize};
@@ -41,11 +42,6 @@ pub const MAX_SIBLING_SIGNATURE_CHARS: usize = 120;
 
 /// The one-line note a delivery carries only when `sibling_additions` is non-empty.
 pub const SIBLING_ADDITIONS_NOTE: &str = "Informational: new public symbols landed in containers you read; reuse if overlapping, otherwise ignore.";
-
-/// Adapter `SymbolVersion::visibility` values meaning "visible outside its module / package".
-/// Every other value (`private`, `internal`, `crate`, `pub(crate)`, `pub(super)`, `package`,
-/// `protected`, `local`, empty or unknown) is never reported.
-const PUBLIC_VISIBILITIES: [&str; 5] = ["pub", "public", "export", "exported", "open"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WarningDelivery {
@@ -252,26 +248,29 @@ impl WarningCursor {
     pub fn on_tool_call_store(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         snapshot_id: &str,
         reads_returned: &BTreeSet<SymbolId>,
     ) -> WarningDelivery {
-        self.on_tool_call_store_for_ref(store, None, snapshot_id, reads_returned)
+        self.on_tool_call_store_for_ref(store, adapter, None, snapshot_id, reads_returned)
     }
 
     /// Like [`Self::on_tool_call_store`], and when `ref_name` is a branch ref, also piggybacks
     /// capped `branch_additions` (public exports from newly created containers on that branch,
-    /// #196) and passive metadata-only `sibling_additions_reused` count (#198).
+    /// #196) and passive metadata-only `sibling_additions_reused` count (#198). Whether an
+    /// addition is public is the adapter's call ([`LanguageAdapter::is_public`]).
     pub fn on_tool_call_store_for_ref(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         ref_name: Option<&str>,
         snapshot_id: &str,
         reads_returned: &BTreeSet<SymbolId>,
     ) -> WarningDelivery {
         let reused_delta = self.record_symbol_reuse(reads_returned);
-        let siblings = self.sibling_additions_store(store);
+        let siblings = self.sibling_additions_store(store, adapter);
         let branch = ref_name
-            .map(|r| self.branch_additions_store(store, r, snapshot_id))
+            .map(|r| self.branch_additions_store(store, adapter, r, snapshot_id))
             .unwrap_or_default();
         for item in siblings.iter().chain(&branch) {
             self.shown_additions.insert(item.symbol_id.clone());
@@ -475,6 +474,7 @@ impl WarningCursor {
     pub fn branch_additions_store(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         ref_name: &str,
         head: &str,
     ) -> Vec<SiblingAddition> {
@@ -485,7 +485,7 @@ impl WarningCursor {
             .branch_heads
             .insert(ref_name.to_string(), head.to_string());
         if let Some(previous) = previous.filter(|previous| previous != head) {
-            self.collect_branch_additions(store, ref_name, &previous, head);
+            self.collect_branch_additions(store, adapter, ref_name, &previous, head);
         }
         let mut out = Vec::new();
         while out.len() < MAX_SIBLING_ADDITIONS {
@@ -511,7 +511,7 @@ impl WarningCursor {
             if let Ok(Some(symbol)) = store.get_symbol_in_snapshot(head, &addition.symbol_id)
                 && symbol.alive
                 && symbol.container_id == addition.container_id
-                && is_public_visibility(&symbol.visibility)
+                && adapter.is_public(&symbol)
             {
                 self.reported_branch_additions
                     .insert(symbol.symbol_id.clone(), key.0);
@@ -524,6 +524,7 @@ impl WarningCursor {
     fn collect_branch_additions(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         ref_name: &str,
         previous: &str,
         head: &str,
@@ -555,7 +556,7 @@ impl WarningCursor {
             };
             for symbol in members
                 .into_iter()
-                .filter(|symbol| symbol.alive && is_public_visibility(&symbol.visibility))
+                .filter(|symbol| symbol.alive && adapter.is_public(symbol))
             {
                 self.pending_branch_additions.insert(
                     (ref_name.to_string(), symbol.symbol_id.clone()),
@@ -578,7 +579,11 @@ impl WarningCursor {
     /// Public symbols that landed, since this session read them, in its tracked containers on
     /// each tracked ref's HEAD: at most [`MAX_SIBLING_ADDITIONS`], each at most once. A ref whose
     /// HEAD did not move since its last scan costs no container read.
-    fn sibling_additions_store(&mut self, store: &dyn ObjectStore) -> Vec<SiblingAddition> {
+    fn sibling_additions_store(
+        &mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+    ) -> Vec<SiblingAddition> {
         let refs: BTreeSet<String> = self
             .siblings
             .containers
@@ -609,7 +614,7 @@ impl WarningCursor {
                     };
                 if due {
                     entry.pending_scan =
-                        !scan_container(store, &head, container_id, entry, &mut out);
+                        !scan_container(store, adapter, &head, container_id, entry, &mut out);
                 }
             }
             self.siblings.scanned.insert(ref_name, head);
@@ -623,6 +628,7 @@ impl WarningCursor {
 /// `false` when the cap left public additions for the next call or the store failed.
 fn scan_container(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     head: &str,
     container_id: &ContainerId,
     entry: &mut ReadContainer,
@@ -646,7 +652,7 @@ fn scan_container(
     let mut path: Option<String> = None;
     let mut settled = true;
     for sv in fresh {
-        if !is_public_visibility(&sv.visibility) {
+        if !adapter.is_public(&sv) {
             entry.known.insert(sv.symbol_id);
             continue;
         }
@@ -661,17 +667,6 @@ fn scan_container(
         out.push(WarningCursor::format_addition(sv, path));
     }
     settled
-}
-
-/// Whether an adapter `visibility` value means the symbol is visible outside its module or
-/// package: an exact, case-insensitive match against [`PUBLIC_VISIBILITIES`], so restricted
-/// forms such as `pub(crate)` are not public.
-#[must_use]
-pub fn is_public_visibility(visibility: &str) -> bool {
-    let visibility = visibility.trim();
-    PUBLIC_VISIBILITIES
-        .iter()
-        .any(|public| public.eq_ignore_ascii_case(visibility))
 }
 
 /// `surface` (else `fallback`) with all whitespace runs collapsed to one space, cut to at most
@@ -723,10 +718,21 @@ mod sibling_tests {
     //! Issue #184: passive, container-scoped, signature-only `sibling_additions`.
 
     use super::*;
+    use crate::adapter::test_support::VocabAdapter;
     use crate::store::MemoryStore;
     use sace_model::{Commit, Container, Contract};
 
     const READ: &str = "c_read";
+
+    /// The mock language's public visibilities: the engine itself knows none.
+    const TOY_PUBLIC: &[&str] = &["pub", "public", "export", "exported", "open"];
+
+    fn toy() -> VocabAdapter {
+        VocabAdapter {
+            public: TOY_PUBLIC,
+            ..VocabAdapter::default()
+        }
+    }
     const OTHER: &str = "c_other";
 
     fn sym(id: &str, container: &str, visibility: &str) -> SymbolVersion {
@@ -838,13 +844,13 @@ mod sibling_tests {
                 .get_symbols_in_snapshot(&head, &ids)
                 .expect("read");
             cursor.track_read_containers(&self.store, ref_name, &head, &read);
-            let delivery = cursor.on_tool_call_store(&self.store, &head, &ids);
+            let delivery = cursor.on_tool_call_store(&self.store, &toy(), &head, &ids);
             assert!(delivery.sibling_additions.is_empty(), "{delivery:?}");
         }
 
         /// Any later tool call that returns no symbol.
         fn call(&self, cursor: &mut WarningCursor) -> WarningDelivery {
-            cursor.on_tool_call_store(&self.store, &self.head("main"), &BTreeSet::new())
+            cursor.on_tool_call_store(&self.store, &toy(), &self.head("main"), &BTreeSet::new())
         }
     }
 
@@ -925,14 +931,37 @@ mod sibling_tests {
         repo.add("main", &added);
         assert!(repo.call(&mut cursor).is_empty());
         for vis in hidden {
-            assert!(!is_public_visibility(vis), "{vis}");
+            assert!(!toy().is_public(&sym("h", READ, vis)), "{vis}");
         }
         for vis in ["pub", "Public", " export ", "exported", "open"] {
-            assert!(is_public_visibility(vis), "{vis}");
+            assert!(toy().is_public(&sym("p", READ, vis)), "{vis}");
         }
 
         repo.add("main", &[sym("shown", READ, "public")]);
         assert_eq!(ids(&repo.call(&mut cursor)), vec!["shown"]);
+    }
+
+    /// The engine knows no visibility keyword: an adapter whose language does not call `pub`
+    /// public never reports it, while its own vocabulary is reported.
+    #[test]
+    fn publicity_is_the_adapters_call() {
+        let other = VocabAdapter::default();
+        let mut repo = Repo::with(&[sym("a", READ, "pub")]);
+        let mut cursor = WarningCursor::new(5);
+        let head = repo.head("main");
+        let read_ids = BTreeSet::from(["a".to_string()]);
+        let read = repo
+            .store
+            .get_symbols_in_snapshot(&head, &read_ids)
+            .expect("read");
+        cursor.track_read_containers(&repo.store, "main", &head, &read);
+        cursor.on_tool_call_store(&repo.store, &other, &head, &read_ids);
+        let head = repo.add(
+            "main",
+            &[sym("rusty", READ, "pub"), sym("own", READ, "visible")],
+        );
+        let delivery = cursor.on_tool_call_store(&repo.store, &other, &head, &BTreeSet::new());
+        assert_eq!(ids(&delivery), vec!["own"]);
     }
 
     #[test]
@@ -1027,7 +1056,7 @@ mod sibling_tests {
             .get_symbols_in_snapshot(&old, &ids_read)
             .expect("read");
         scratch.track_read_containers(&repo.store, "main", &old, &read);
-        let discarded = scratch.on_tool_call_store(&repo.store, &old, &ids_read);
+        let discarded = scratch.on_tool_call_store(&repo.store, &toy(), &old, &ids_read);
         assert_eq!(ids(&discarded), vec!["fresh"]);
         scratch.unreport_sibling_additions(&discarded.sibling_additions);
 
@@ -1071,7 +1100,7 @@ mod sibling_tests {
         for branch in ["main", "feat"] {
             assert!(
                 cursor
-                    .branch_additions_store(&repo.store, branch, &repo.head(branch))
+                    .branch_additions_store(&repo.store, &toy(), branch, &repo.head(branch))
                     .is_empty()
             );
         }
@@ -1086,13 +1115,13 @@ mod sibling_tests {
         cursor.note_own_writes(&repo.store, &snapshot, &BTreeSet::from(["own".into()]));
         assert!(
             cursor
-                .branch_additions_store(&repo.store, "feat", &repo.head("feat"))
+                .branch_additions_store(&repo.store, &toy(), "feat", &repo.head("feat"))
                 .is_empty()
         );
 
-        let first = cursor.branch_additions_store(&repo.store, "main", &snapshot);
+        let first = cursor.branch_additions_store(&repo.store, &toy(), "main", &snapshot);
         assert_eq!(first.len(), MAX_SIBLING_ADDITIONS);
-        let second = cursor.branch_additions_store(&repo.store, "main", &snapshot);
+        let second = cursor.branch_additions_store(&repo.store, &toy(), "main", &snapshot);
         assert_eq!(second.len(), 2);
         let unique: BTreeSet<_> = first
             .iter()
@@ -1106,7 +1135,7 @@ mod sibling_tests {
         assert_eq!(unique.len(), MAX_SIBLING_ADDITIONS + 2);
         assert!(
             cursor
-                .branch_additions_store(&repo.store, "main", &snapshot)
+                .branch_additions_store(&repo.store, &toy(), "main", &snapshot)
                 .is_empty()
         );
     }
@@ -1118,6 +1147,7 @@ mod sibling_tests {
         let init_snap = repo.head("main");
         let first = cursor.on_tool_call_store_for_ref(
             &repo.store,
+            &toy(),
             Some("main"),
             &init_snap,
             &BTreeSet::new(),
@@ -1126,14 +1156,20 @@ mod sibling_tests {
         assert_eq!(first.sibling_additions_reused, None);
 
         let snap = repo.add("main", &[sym("brand_new", "ctr_fresh", "pub")]);
-        let delivered =
-            cursor.on_tool_call_store_for_ref(&repo.store, Some("main"), &snap, &BTreeSet::new());
+        let delivered = cursor.on_tool_call_store_for_ref(
+            &repo.store,
+            &toy(),
+            Some("main"),
+            &snap,
+            &BTreeSet::new(),
+        );
         assert_eq!(delivered.branch_additions.len(), 1);
         assert_eq!(delivered.branch_additions[0].symbol_id, "brand_new");
         assert_eq!(delivered.sibling_additions_reused, None);
 
         let reused = cursor.on_tool_call_store_for_ref(
             &repo.store,
+            &toy(),
             Some("main"),
             &snap,
             &BTreeSet::from(["brand_new".to_string()]),
@@ -1142,6 +1178,7 @@ mod sibling_tests {
 
         let second_read = cursor.on_tool_call_store_for_ref(
             &repo.store,
+            &toy(),
             Some("main"),
             &snap,
             &BTreeSet::from(["brand_new".to_string()]),

@@ -7,6 +7,7 @@ use sace_model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub mod conventions;
 mod extract;
 
 mod lsp;
@@ -187,6 +188,47 @@ impl TsAdapter {
     }
 }
 
+impl TsAdapter {
+    /// `project::import` of a root holding only `content` at `path`, read from memory. Such a
+    /// root has no `node_modules` and no JSON configuration, so resolution reads no disk either
+    /// (`link_snapshot` without a root never touches the file system).
+    fn import_in_memory(&self, path: &str, content: &str) -> Result<Snapshot, String> {
+        /// `project::import`'s per-file byte cap.
+        const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        // `project::source_type` already refuses every skipped directory.
+        let loaded = sace_host::WorkspaceDiscovery::new(Path::new(""))
+            .select(|relative| project::source_type(relative).is_some())
+            .filter_ignored(false)
+            .root_gitignore(false)
+            .max_file_bytes(MAX_FILE_BYTES)
+            .load_in_memory(path, content);
+        loaded.report("sace-adapter-ts");
+        let mut snapshot = Snapshot::default();
+        for (relative, text) in loaded.files {
+            let Some(source_type) = project::source_type(&relative) else {
+                continue;
+            };
+            let (container, symbols) = project::build_file(&relative, &text, source_type);
+            snapshot
+                .containers
+                .insert(container.container_id.clone(), container);
+            snapshot.symbols.extend(
+                symbols
+                    .into_iter()
+                    .map(|symbol| (symbol.symbol_id.clone(), symbol)),
+            );
+        }
+        resolve::link_snapshot(
+            &mut snapshot,
+            None,
+            self.layout_project(),
+            &project::project,
+        )?;
+        snapshot.compute_id();
+        Ok(snapshot)
+    }
+}
+
 impl LanguageAdapter for TsAdapter {
     fn language(&self) -> &str {
         LANGUAGE
@@ -336,6 +378,31 @@ impl LanguageAdapter for TsAdapter {
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         project::import(Path::new(repo_root), Some(rel_paths), self.layout_project())
+    }
+
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        self.import_in_memory(path, content)
+            .map_err(sace_engine::InMemoryParseError::Failed)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        conventions::is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        conventions::is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        conventions::skipped_test_markers(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        conventions::test_probe_markers()
     }
 
     fn link_partial_import(
@@ -670,9 +737,180 @@ mod tests {
 
     #[test]
     fn class_members_do_not_consume_slot_like_user_text() {
-        let text = "class Box { label = '/*__sace_ts_method:sym_0123456789ab__*/'; method() {} }";
+        // Source text that looks like the retired per-method marker comment is plain text: it
+        // stays literally in the class's own body and round-trips byte-for-byte.
+        let tag = ["", "", "sace", "ts", "method"].join("_");
+        let marker = format!("/*{tag}:sym_0123456789ab__*/");
+        let text = format!("class Box {{ label = '{marker}'; method() {{}} {marker} }}");
+        let (snapshot, id) = imported("box.ts", &text);
+        assert_eq!(projection(&snapshot, &id, "box.ts"), text);
+        let method = symbol(&snapshot, "Box.method");
+        assert_eq!(method.kind, "method");
+        assert_eq!(method.body, "method() {}");
+        let class = symbol(&snapshot, "Box");
+        assert_eq!(
+            class.body,
+            format!("class Box {{ label = '{marker}';  {marker} }}")
+        );
+    }
+
+    #[test]
+    fn class_parent_holds_only_its_own_text_and_round_trips() {
+        let text = concat!(
+            "/** A box. */\n",
+            "export class Box<T> extends Base {\n",
+            "  static count = 0;\n",
+            "\n",
+            "  /** Make one. */\n",
+            "  constructor(private value: T) { super(); }\n",
+            "\n",
+            "  // between\n",
+            "  label = 'x';\n",
+            "  get size(): number { return 1; }\n",
+            "  read(): T;\n",
+            "  read(): T { return this.value; }\n",
+            "  @log run() {}\n",
+            "}\n",
+        );
         let (snapshot, id) = imported("box.ts", text);
         assert_eq!(projection(&snapshot, &id, "box.ts"), text);
-        assert_eq!(symbol(&snapshot, "Box.method").kind, "method");
+        let class = symbol(&snapshot, "Box");
+        assert_eq!(
+            class.body,
+            concat!(
+                "/** A box. */\n",
+                "export class Box<T> extends Base {\n",
+                "  static count = 0;\n",
+                "\n",
+                "  \n",
+                "\n",
+                "  // between\n",
+                "  label = 'x';\n",
+                "  \n",
+                "  \n",
+                "  \n",
+                "}",
+            )
+        );
+        let methods: Vec<&SymbolVersion> = snapshot
+            .symbols
+            .values()
+            .filter(|symbol| symbol.parent_id.as_ref() == Some(&class.symbol_id))
+            .collect();
+        assert_eq!(methods.len(), 4);
+        assert!(
+            methods
+                .iter()
+                .all(|method| sace_host::is_slot_rank(method.order_rank))
+        );
+        assert_eq!(
+            symbol(&snapshot, "Box.read").body,
+            "read(): T;\n  read(): T { return this.value; }"
+        );
+        // Fixed point: importing the projection gives the same symbols.
+        let (again, _) = imported("box.ts", &projection(&snapshot, &id, "box.ts"));
+        assert_eq!(again.symbols, snapshot.symbols);
+    }
+
+    #[test]
+    fn editing_the_class_header_or_adding_a_property_keeps_methods_in_place() {
+        let text =
+            "export class Box {\n  label = 'x';\n\n  read() { return 1; }\n\n  write() {}\n}\n";
+        let (mut snapshot, id) = imported("box.ts", text);
+        let class_id = symbol(&snapshot, "Box").symbol_id.clone();
+        let class = snapshot.symbols.get_mut(&class_id).expect("class");
+        class.body = class.body.replace(
+            "export class Box {\n  label = 'x';\n",
+            "export class Crate<T> implements Sized {\n  label = 'x';\n  size: number = 2;\n",
+        );
+        class.rehash();
+        assert_eq!(
+            projection(&snapshot, &id, "box.ts"),
+            "export class Crate<T> implements Sized {\n  label = 'x';\n  size: number = 2;\n\n  read() { return 1; }\n\n  write() {}\n}\n"
+        );
+    }
+
+    #[test]
+    fn created_methods_land_before_the_closing_brace_and_deletes_stay_valid() {
+        let text =
+            "class Box {\n  label = 'x';\n  read() { return 1; }\n}\nexport const after = 1;\n";
+        let (mut snapshot, id) = imported("box.ts", text);
+        let read = symbol(&snapshot, "Box.read").clone();
+        let mut created = read.clone();
+        created.symbol_id = "sym_created".into();
+        created.display_name = "Box.write".into();
+        created.body = "write() {}".into();
+        created.source_line = None;
+        // A rank from `next_order_rank` (max + 1) or an older adapter: not a slot rank.
+        created.order_rank = 7 * 1024;
+        created.rehash();
+        snapshot.symbols.insert(created.symbol_id.clone(), created);
+        snapshot
+            .containers
+            .get_mut(&id)
+            .expect("module")
+            .members
+            .push("sym_created".into());
+        let projected = projection(&snapshot, &id, "box.ts");
+        assert_eq!(
+            projected,
+            "class Box {\n  label = 'x';\n  read() { return 1; }\nwrite() {}\n}\nexport const after = 1;\n"
+        );
+        let checked = crate::extract::inspect(&projected, oxc_span::SourceType::ts(), true);
+        assert!(checked.error.is_none(), "{projected}");
+        let removed = snapshot.symbols.get_mut(&read.symbol_id).expect("read");
+        *removed = removed.deleted();
+        let projected = projection(&snapshot, &id, "box.ts");
+        assert_eq!(
+            projected,
+            "class Box {\n  label = 'x';\n  \nwrite() {}\n}\nexport const after = 1;\n"
+        );
+    }
+
+    #[test]
+    fn binding_groups_add_and_remove_bindings_structurally() {
+        let text = "export const a = 1, /* x, y */ b = 2, c = 3;\n";
+        let (mut snapshot, id) = imported("bindings.ts", text);
+        assert_eq!(projection(&snapshot, &id, "bindings.ts"), text);
+        let group = snapshot
+            .symbols
+            .values()
+            .find(|symbol| symbol.kind == "binding_group")
+            .expect("group")
+            .clone();
+        // A binding's leading comment travels with it.
+        assert_eq!(group.body, "export const , , ;");
+        assert_eq!(symbol(&snapshot, "b").body, "/* x, y */ b = 2");
+        let b = symbol(&snapshot, "b").clone();
+        let mut d = b.clone();
+        d.symbol_id = "sym_d".into();
+        d.display_name = "d".into();
+        d.body = "d = 4".into();
+        d.order_rank = 1;
+        d.rehash();
+        snapshot.symbols.insert(d.symbol_id.clone(), d);
+        snapshot
+            .containers
+            .get_mut(&id)
+            .expect("module")
+            .members
+            .push("sym_d".into());
+        assert_eq!(
+            projection(&snapshot, &id, "bindings.ts"),
+            "export const a = 1, /* x, y */ b = 2, c = 3, d = 4;\n"
+        );
+        let removed = snapshot.symbols.get_mut(&b.symbol_id).expect("b");
+        *removed = removed.deleted();
+        assert_eq!(
+            projection(&snapshot, &id, "bindings.ts"),
+            "export const a = 1,  c = 3, d = 4;\n"
+        );
+        for name in ["a", "c"] {
+            let sid = symbol(&snapshot, name).symbol_id.clone();
+            let removed = snapshot.symbols.get_mut(&sid).expect("binding");
+            *removed = removed.deleted();
+        }
+        let projected = projection(&snapshot, &id, "bindings.ts");
+        assert_eq!(projected, "export const   d = 4;\n");
     }
 }

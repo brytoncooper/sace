@@ -1,5 +1,5 @@
 use crate::{McpServer, tx_diff::unified_diff};
-use sace_engine::ObjectStore;
+use sace_engine::{LanguageAdapter, ObjectStore};
 use sace_model::{Commit, Container, Snapshot, SymbolVersion};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -190,7 +190,11 @@ impl McpServer {
         })
     }
 
-    pub(crate) fn diff_refs(store: &dyn ObjectStore, params: &Value) -> Result<Value, String> {
+    pub(crate) fn diff_refs(
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        params: &Value,
+    ) -> Result<Value, String> {
         let options: DiffOptions =
             serde_json::from_value(params.clone()).map_err(|err| err.to_string())?;
         let (base, target) = if let Some(commit_id) = options.commit_id {
@@ -223,6 +227,7 @@ impl McpServer {
         let signals = if options.seam_signals {
             let signals = crate::seam_signals::collect(
                 store,
+                adapter,
                 base.as_ref(),
                 &target,
                 &before,

@@ -36,7 +36,8 @@ pub use slug::github_slug;
 use model::{BrokenLink, Ctx, baseline_keys, members, refs_with_baseline};
 use parse::PartKind;
 use sace_engine::{
-    CompatClass, LanguageAdapter, ParsedSymbol, SoundnessMode, SymbolAnalysis, SyntaxError,
+    CompatClass, LanguageAdapter, ParsedSymbol, SoundnessMode, SplicePolicy, SymbolAnalysis,
+    SyntaxError,
 };
 use sace_model::{
     Container, ContainerId, Contract, DependencyEdge, Diagnostic, EdgeKind, ProjectedContainer,
@@ -88,6 +89,15 @@ impl LinkRatchet {
 pub struct MarkdownAdapter {
     ratchet: LinkRatchet,
     repo_root: Option<PathBuf>,
+}
+
+/// Which files exist besides the snapshot's own while relinking.
+#[derive(Clone, Copy)]
+enum Disk<'a> {
+    /// The files under this root (none without one).
+    Root(Option<&'a Path>),
+    /// None at all: an in-memory import (see [`Ctx::for_in_memory_import`]).
+    Empty,
 }
 
 impl MarkdownAdapter {
@@ -235,8 +245,20 @@ impl MarkdownAdapter {
         root: Option<&Path>,
     ) {
         let root = root.or(self.repo_root.as_deref());
+        Self::relink_with(snapshot, containers, Disk::Root(root));
+    }
+
+    /// [`Self::relink`] against the files `disk` describes.
+    fn relink_with(
+        snapshot: &mut Snapshot,
+        containers: Option<&BTreeSet<ContainerId>>,
+        disk: Disk<'_>,
+    ) {
         let updates: Vec<(SymbolId, BTreeSet<DependencyEdge>, Contract, String)> = {
-            let ctx = Ctx::for_import(snapshot, root);
+            let ctx = match disk {
+                Disk::Root(root) => Ctx::for_import(snapshot, root),
+                Disk::Empty => Ctx::for_in_memory_import(snapshot),
+            };
             snapshot
                 .live_symbols()
                 .filter(|(_, sv)| sv.language == LANGUAGE)
@@ -269,6 +291,22 @@ impl MarkdownAdapter {
     /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (non-UTF-8 documents cannot
     /// round-trip through a `String` body, so they stay out).
     fn import_loaded(&self, root: &Path, loaded: &sace_host::Loaded) -> Snapshot {
+        let mut snap = Self::build_loaded(loaded);
+        self.relink(&mut snap, None, Some(root));
+        snap
+    }
+
+    /// [`Self::import_files`] of a root holding only `content` at `path`, read from memory: an
+    /// off-snapshot link target does not exist, exactly as under such a scratch root.
+    pub(crate) fn import_in_memory(path: &str, content: &str) -> Snapshot {
+        let loaded = discover::discovery(Path::new("")).load_in_memory(path, content);
+        let mut snap = Self::build_loaded(&loaded);
+        Self::relink_with(&mut snap, None, Disk::Empty);
+        snap
+    }
+
+    /// The unlinked containers and symbols of `loaded`.
+    fn build_loaded(loaded: &sace_host::Loaded) -> Snapshot {
         loaded.report("sace-adapter-md");
         let mut snap = Snapshot::default();
         for (rel, text) in &loaded.files {
@@ -279,7 +317,6 @@ impl MarkdownAdapter {
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
-        self.relink(&mut snap, None, Some(root));
         snap
     }
 
@@ -684,6 +721,12 @@ impl LanguageAdapter for MarkdownAdapter {
         })
     }
 
+    /// Section bodies own their separators: write the whole projection when it covers the exact
+    /// base file (#230).
+    fn splice_policy(&self, _language: &str) -> SplicePolicy {
+        SplicePolicy::WholeProjection
+    }
+
     fn analyze_symbol(
         &self,
         overlay_snapshot: &Snapshot,
@@ -778,6 +821,18 @@ impl LanguageAdapter for MarkdownAdapter {
         let root = Path::new(repo_root);
         let loaded = discover::discovery(root).load_files(rel_paths)?;
         Ok(self.import_loaded(root, &loaded))
+    }
+
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        Ok(Self::import_in_memory(path, content))
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        sace_engine::visibility_is_one_of(&symbol.visibility, &["public"])
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

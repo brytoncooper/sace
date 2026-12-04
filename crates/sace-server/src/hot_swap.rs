@@ -6,7 +6,7 @@
 
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
-    SymbolAnalysis,
+    SplicePolicy, SymbolAnalysis,
 };
 use sace_model::{
     ContainerId, Contract, DependencyEdge, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
@@ -123,6 +123,10 @@ impl LanguageAdapter for AdapterSlot {
         self.current().project_container(snapshot, container_id)
     }
 
+    fn splice_policy(&self, language: &str) -> SplicePolicy {
+        self.current().splice_policy(language)
+    }
+
     fn analyze_symbol(
         &self,
         overlay_snapshot: &Snapshot,
@@ -209,6 +213,34 @@ impl LanguageAdapter for AdapterSlot {
         self.current()
             .rename_symbol_body(language, body, old_name, new_name, is_definition)
     }
+
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        self.current().parse_in_memory(path, content)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        self.current().is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        self.current().is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        self.current().skipped_test_markers(symbol)
+    }
+
+    fn has_skipped_test(&self, symbol: &SymbolVersion) -> bool {
+        self.current().has_skipped_test(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        self.current().test_probe_markers()
+    }
 }
 
 #[cfg(test)]
@@ -233,5 +265,32 @@ mod tests {
             Some("sql")
         );
         assert_eq!(intern("sql"), intern("sql"));
+    }
+
+    /// The slot forwards the capability hooks to the current adapter: an in-memory parse and
+    /// the adapter's own visibility vocabulary survive hot swapping.
+    #[test]
+    fn slot_forwards_parse_in_memory_and_source_conventions() {
+        let sql: Arc<dyn LanguageAdapter> = Arc::new(
+            RouterAdapter::new().with("sql", Box::new(sace_adapter_sql::SqlAdapter::new())),
+        );
+        let slot = AdapterSlot::new(Arc::clone(&sql));
+        let text = "CREATE TABLE users (id INT);\n";
+        let parsed = slot
+            .parse_in_memory("db/schema.sql", text)
+            .expect("in-memory parse");
+        assert_eq!(
+            parsed,
+            sql.parse_in_memory("db/schema.sql", text).expect("direct")
+        );
+        let symbol = parsed.symbols.values().next().expect("one table").clone();
+        assert_eq!(slot.is_public(&symbol), sql.is_public(&symbol));
+        assert!(slot.is_public(&symbol), "{}", symbol.visibility);
+        assert_eq!(slot.is_test(&symbol), sql.is_test(&symbol));
+        assert_eq!(
+            slot.skipped_test_markers(&symbol),
+            sql.skipped_test_markers(&symbol)
+        );
+        assert_eq!(slot.test_probe_markers(), sql.test_probe_markers());
     }
 }

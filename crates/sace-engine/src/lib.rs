@@ -16,8 +16,9 @@
 
 pub use adapter::{
     Clock, CompatClass, ContainerMoveRequest, ContainerRename, DynamicStringWarning,
-    ExternalFileEdit, FileRewrite, LanguageAdapter, MovePlan, ParsedSymbol,
-    RuntimePersistenceWarning, SimClock, SoundnessMode, SymbolAnalysis, SymbolRewrite, SyntaxError,
+    ExternalFileEdit, FileRewrite, InMemoryParseError, LanguageAdapter, MovePlan, ParsedSymbol,
+    RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
+    SymbolRewrite, SyntaxError, count_markers, visibility_is_one_of,
 };
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,

@@ -294,20 +294,171 @@ fn classifies_cursor_visible_python_signature_changes() {
 
 #[test]
 fn projection_does_not_treat_string_content_as_an_anchor() {
-    let source = concat!(
-        "class Record:\n",
-        "    text = '''\n",
-        "    pass  # sace:python-method=sym_py_record__Record__read\n",
-        "'''\n",
-        "    def read(self):\n",
-        "        return self.text",
+    // Text that LOOKS like the retired per-method placeholder (built at runtime so production
+    // grep stays clean) is plain class text: kept literally, never treated as a slot.
+    let lookalike = format!(
+        "    pass  # sace:{}=sym_py_record__Record__read\n",
+        "python-method"
     );
-    let snapshot = fixture(&[("record.py", source)]);
+    let source = format!(
+        "class Record:\n    text = '''\n{lookalike}'''\n    def read(self):\n        return self.text"
+    );
+    let snapshot = fixture(&[("record.py", &source)]);
     let record = symbol(&snapshot, "record.py", "Record");
+    assert_eq!(
+        record.body,
+        format!("class Record:\n    text = '''\n{lookalike}'''\n")
+    );
     let projected = PyAdapter::new()
         .project_container(&snapshot, &record.container_id)
         .expect("projection");
     assert_eq!(projected.files["record.py"], source);
+}
+
+const PILLARS: &str = concat!(
+    "\"\"\"Pillars.\"\"\"\n",
+    "from dataclasses import dataclass\n",
+    "\n",
+    "\n",
+    "@dataclass(frozen=True)\n",
+    "class Spec:\n",
+    "    \"\"\"One pillar.\"\"\"\n",
+    "\n",
+    "    key: str\n",
+    "    title: str = 'x'\n",
+    "\n",
+    "    # Rendering.\n",
+    "    @property\n",
+    "    def label(self) -> str:\n",
+    "        return self.title  # shown\n",
+    "\n",
+    "    weight = 1.0\n",
+    "\n",
+    "    async def load(self):\n",
+    "        return self.key\n",
+    "\n",
+    "\n",
+    "SPECS = (Spec('a'),)\n",
+);
+
+#[test]
+fn class_body_holds_only_its_own_text_and_methods_are_slotted() {
+    let snapshot = fixture(&[("pillars.py", PILLARS)]);
+    let spec = symbol(&snapshot, "pillars.py", "Spec");
+    // No placeholder of any kind: the class keeps its own statements, comments and spacing.
+    assert_eq!(
+        spec.body,
+        concat!(
+            "@dataclass(frozen=True)\n",
+            "class Spec:\n",
+            "    \"\"\"One pillar.\"\"\"\n",
+            "\n",
+            "    key: str\n",
+            "    title: str = 'x'\n",
+            "\n",
+            "    # Rendering.\n",
+            "\n",
+            "\n",
+            "    weight = 1.0\n",
+            "\n",
+            "\n",
+            "\n",
+            "\n",
+        )
+    );
+    let label = symbol(&snapshot, "pillars.py", "label");
+    let load = symbol(&snapshot, "pillars.py", "load");
+    assert_eq!(
+        label.body,
+        "    @property\n    def label(self) -> str:\n        return self.title  # shown"
+    );
+    assert_eq!(
+        load.body,
+        "    async def load(self):\n        return self.key"
+    );
+    assert!(sace_host::is_slot_rank(label.order_rank));
+    assert!(sace_host::is_slot_rank(load.order_rank));
+    assert!(label.order_rank < load.order_rank);
+    let adapter = PyAdapter::new();
+    let projected = adapter
+        .project_container(&snapshot, &spec.container_id)
+        .expect("projection");
+    assert_eq!(projected.files["pillars.py"], PILLARS);
+    // Fixed point: importing the projection gives the same symbols.
+    let again = fixture(&[("pillars.py", &projected.files["pillars.py"])]);
+    let hashes = |snap: &Snapshot| -> Vec<(String, String)> {
+        snap.live_symbols()
+            .map(|(id, sv)| (id.clone(), sv.version_hash.clone()))
+            .collect()
+    };
+    assert_eq!(hashes(&again), hashes(&snapshot));
+}
+
+#[test]
+fn editing_the_class_header_or_adding_fields_keeps_methods_in_place() {
+    let mut snapshot = fixture(&[("pillars.py", PILLARS)]);
+    let spec_id = symbol(&snapshot, "pillars.py", "Spec").symbol_id.clone();
+    let container = symbol(&snapshot, "pillars.py", "Spec").container_id.clone();
+    let edit = |text: &str| {
+        text.replace(
+            "@dataclass(frozen=True)\nclass Spec:",
+            "@dataclass\nclass Spec(Base):",
+        )
+        .replace("    key: str\n", "    slug: str\n    key: str\n")
+        .replace(
+            "    title: str = 'x'\n",
+            "    title: str = 'x'\n    extra: int = 0\n",
+        )
+    };
+    let spec = snapshot.symbols.get_mut(&spec_id).expect("class");
+    spec.body = edit(&spec.body);
+    let projected = PyAdapter::new()
+        .project_container(&snapshot, &container)
+        .expect("projection");
+    assert_eq!(projected.files["pillars.py"], edit(PILLARS));
+}
+
+#[test]
+fn created_methods_land_inside_the_class_and_deleted_ones_leave_valid_code() {
+    let mut snapshot = fixture(&[("pillars.py", PILLARS)]);
+    let load = symbol(&snapshot, "pillars.py", "load").clone();
+    // A method created later carries no slot rank: appended at the end of the class suite.
+    let mut created = load.renamed("reset");
+    created.symbol_id = "sym_py_created_reset".into();
+    created.body = "    def reset(self):\n        return None".into();
+    created.order_rank = 1;
+    created.rehash();
+    let container = created.container_id.clone();
+    snapshot
+        .containers
+        .get_mut(&container)
+        .expect("container")
+        .members
+        .push(created.symbol_id.clone());
+    snapshot.symbols.insert(created.symbol_id.clone(), created);
+    // And `label` is deleted.
+    let label = symbol(&snapshot, "pillars.py", "label").symbol_id.clone();
+    snapshot.symbols.get_mut(&label).expect("label").alive = false;
+    let adapter = PyAdapter::new();
+    let projected = adapter
+        .project_container(&snapshot, &container)
+        .expect("projection");
+    assert_eq!(
+        projected.files["pillars.py"],
+        PILLARS
+            // The deleted method's lines go; the line break that ended them stays.
+            .replace(
+                "    @property\n    def label(self) -> str:\n        return self.title  # shown",
+                ""
+            )
+            .replace(
+                "        return self.key\n",
+                "        return self.key\n\n    def reset(self):\n        return None\n"
+            )
+    );
+    adapter
+        .validate_scoped(&snapshot, &snapshot.symbols.keys().cloned().collect())
+        .expect("projected module validates");
 }
 
 #[test]

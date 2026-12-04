@@ -19,6 +19,10 @@
 //!   symlink, nested-repository, non-UTF-8 and case-alias handling reported, never silent.
 //! - [`pid_liveness`]: whether a PID is running (`/proc`, `ps -p`, `tasklist`), with an explicit
 //!   `Unknown` so destructive callers fail safe.
+//! - [`cut_children`] / [`place_children`]: the ONE structural child-placement scheme the Rust,
+//!   TypeScript and Python adapters share (a parent body holds only its own text; each child's
+//!   slot lives in its `order_rank`, relative to the parent's own members), replacing the three
+//!   per-adapter marker-comment protocols.
 //!
 //! Std-only and `unsafe`-free. Unlike `sace-engine`, this crate exists to touch the host: it is
 //! never a dependency of `sace-model` or `sace-engine`.
@@ -28,6 +32,9 @@ pub use discovery::{
     git_check_ignore, git_ls_files, under_skipped_dir,
 };
 pub use link::{junction, link_any};
+pub use member_slots::{
+    Cut, MemberLayout, SLOT_RANK_FLAG, cut_children, is_slot_rank, place_children,
+};
 pub use path::{canonical_plain, home_dir, home_dir_from, plain_path, strip_verbatim_drive};
 pub use process::{PidLiveness, pid_alive, pid_liveness};
 pub use program::{ProjectBins, command, find_program, program_command, resolve_program};
@@ -38,6 +45,7 @@ pub use spawn::{
 
 mod discovery;
 mod link;
+mod member_slots;
 mod path;
 mod process;
 mod program;

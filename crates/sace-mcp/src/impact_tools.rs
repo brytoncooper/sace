@@ -7,7 +7,7 @@ use crate::runner_impact::{find_impacted_tests_in_tx, find_with_suites};
 use crate::runner_port;
 use crate::test_runner::{ImpactRun, TestRunSpec};
 use crate::{McpServer, repo_config, string_list, to_json};
-use sace_engine::ObjectStore;
+use sace_engine::{LanguageAdapter, ObjectStore};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,6 +30,7 @@ impl McpServer {
     pub(crate) fn find_impacted_tests_tool(
         &self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         params: &Value,
         ref_name: &str,
     ) -> Result<Value, String> {
@@ -57,7 +58,7 @@ impl McpServer {
                 .values()
                 .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
                 .collect();
-            let plan = find_impacted_tests_in_tx(store, tx, &symbols, &scopes);
+            let plan = find_impacted_tests_in_tx(store, adapter, tx, &symbols, &scopes);
             (plan, config, suites)
         } else {
             if symbols.is_empty() {
@@ -72,7 +73,14 @@ impl McpServer {
                 .values()
                 .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
                 .collect();
-            let plan = find_with_suites(store, &snapshot_id, &symbols, &BTreeSet::new(), &scopes);
+            let plan = find_with_suites(
+                store,
+                adapter,
+                &snapshot_id,
+                &symbols,
+                &BTreeSet::new(),
+                &scopes,
+            );
             (plan, config, suites)
         };
         let plan = plan.map_err(|e| e.to_string())?;
@@ -109,6 +117,7 @@ impl McpServer {
     pub(crate) fn impacted_run_spec(
         &self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         tx_id: Option<u64>,
         impacted_only: bool,
         spec: TestRunSpec,
@@ -128,7 +137,7 @@ impl McpServer {
             .into_iter()
             .map(|suite| runner_port::suite_scope(suite, self.repo_root()))
             .collect();
-        let plan = find_impacted_tests_in_tx(store, tx, &BTreeSet::new(), &scopes)
+        let plan = find_impacted_tests_in_tx(store, adapter, tx, &BTreeSet::new(), &scopes)
             .map_err(|e| e.to_string())?;
         Ok(runner_port::apply_in_suite(
             spec,

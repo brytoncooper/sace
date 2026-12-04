@@ -1,7 +1,8 @@
 //! Pure, I/O-free half of the PR-ready Git bridge (SACE v3 Workstream 1).
 //!
 //! - Snapshot diff ([`changed_symbols`], [`text_changed_containers`]).
-//! - Surgical text splice ([`splice_container_text`]) used by `sace-git::export_surgical`.
+//! - Structural surgical splice ([`splice_projection`] over [`projected_segments`]) used by
+//!   `sace-git::export_surgical`.
 //! - Stacked PR slicing ([`plan_slices`] / store-backed [`slice_pr`]): split `base..target` into
 //!   an ordered stack of dependency-closed intermediate snapshots, each validated with
 //!   `validate_scoped`.
@@ -16,7 +17,7 @@ use crate::adapter::LanguageAdapter;
 use crate::store::{ObjectStore, StoreError};
 use sace_model::{
     Commit, CommitId, Container, ContainerId, Diagnostic, EdgeKind, ProjectedContainer, Snapshot,
-    SymbolId, SymbolVersion,
+    SymbolId, SymbolMapEntry, SymbolVersion,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -335,56 +336,108 @@ pub fn text_changed_indexed(
 // Surgical splice (pure) — `proofs/SACE/Slice.lean::surgical_splice_preserves_untouched`
 // ─────────────────────────────────────────────────────────────────────────────────────────
 
-/// Header lines (imports / directives) of a projected container, excluding the SACE banner.
-pub fn projected_header_lines(proj: &ProjectedContainer, path: &str) -> Vec<String> {
-    let (Some(text), Some(map)) = (proj.files.get(path), proj.maps.get(path)) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in map {
-        if entry.symbol_id.is_some() {
-            continue;
+/// One contiguous chunk of a projected file, in byte order: a `SymbolMap` entry (`symbol_id` is
+/// the symbol owning those bytes: a whole declaration, a child, or a fragment of a parent's own
+/// text around its children) or a span the map leaves to the container (`None`: imports, header
+/// statements, separators).
+///
+/// These are the units of [`splice_projection`]: the adapter's own AST-driven rendering, so a
+/// multi-line `use a::{ … };` / `from a import ( … )`, an `impl` member or a class method is never
+/// split or re-assembled from text lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedSegment {
+    pub symbol_id: Option<SymbolId>,
+    pub text: String,
+}
+
+/// The segments of `path` in `proj` ([`ProjectedSegment`]): every map entry, plus each unmapped
+/// byte range as a `None` segment, with SACE banner lines ([`is_banner_line`]) and the blank lines
+/// right after a leading banner dropped. `None` when `path` is not projected, or its map overlaps
+/// itself or leaves the text (the caller falls back to a full projection).
+pub fn projected_segments(proj: &ProjectedContainer, path: &str) -> Option<Vec<ProjectedSegment>> {
+    let text = proj.files.get(path)?;
+    let mut entries: Vec<&SymbolMapEntry> = proj
+        .maps
+        .get(path)
+        .map(|map| map.iter().collect())
+        .unwrap_or_default();
+    entries.sort_by_key(|entry| (entry.start_byte, entry.end_byte));
+    let mut raw: Vec<(Option<&SymbolId>, &str)> = Vec::with_capacity(entries.len() * 2 + 1);
+    let mut cursor = 0;
+    for entry in entries {
+        if entry.start_byte < cursor || entry.end_byte < entry.start_byte {
+            return None;
         }
-        let Some(chunk) = text.get(entry.start_byte..entry.end_byte) else {
-            continue;
-        };
-        for line in chunk.lines() {
-            let l = line.trim_end();
-            if l.trim().is_empty() || is_banner_line(l) {
+        raw.push((None, text.get(cursor..entry.start_byte)?));
+        raw.push((
+            entry.symbol_id.as_ref(),
+            text.get(entry.start_byte..entry.end_byte)?,
+        ));
+        cursor = entry.end_byte;
+    }
+    raw.push((None, text.get(cursor..)?));
+
+    let mut out: Vec<ProjectedSegment> = Vec::with_capacity(raw.len());
+    let mut at_line_start = true;
+    let mut skipping_leading_blanks = false;
+    let mut emitted = false;
+    for (symbol_id, chunk) in raw {
+        let mut kept = String::with_capacity(chunk.len());
+        for piece in chunk.split_inclusive('\n') {
+            let line_start = at_line_start;
+            at_line_start = piece.ends_with('\n');
+            if line_start && is_banner_line(piece) {
+                skipping_leading_blanks = !emitted && kept.is_empty();
                 continue;
             }
-            out.push(l.to_string());
+            if line_start && skipping_leading_blanks && piece.trim().is_empty() {
+                continue;
+            }
+            skipping_leading_blanks = false;
+            kept.push_str(piece);
         }
-    }
-    out
-}
-
-/// Remove every SACE banner line ([`is_banner_line`]) from a projected file, plus the blank
-/// separator lines that directly follow a banner at the very top of the file (so a brand-new
-/// file starts with its first real line, not with leftover generated spacing). Source lines
-/// that merely MENTION the marker (a string literal, a constant, an assertion) are kept.
-pub fn strip_banner(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut skipping_leading_blanks = false;
-    for line in text.split_inclusive('\n') {
-        if is_banner_line(line) {
-            skipping_leading_blanks = out.is_empty();
+        if kept.is_empty() {
             continue;
         }
-        if skipping_leading_blanks && line.trim().is_empty() {
+        emitted = true;
+        if symbol_id.is_none() {
+            push_segment(&mut out, None, &kept);
             continue;
         }
-        skipping_leading_blanks = false;
-        out.push_str(line);
+        // Whole blank lines around a declaration are layout, not the declaration: they belong to
+        // the container, so a symbol aligns by its content whatever separator convention the
+        // adapter's map uses (`}\n\n` vs a human file ending in `}\n`).
+        let first = kept.find(|c: char| !c.is_whitespace());
+        let last = kept.rfind(|c: char| !c.is_whitespace());
+        let (lead, trail) = match (first, last) {
+            (Some(first), Some(last)) => (
+                kept[..first].rfind('\n').map_or(0, |n| n + 1),
+                kept[last..].find('\n').map_or(kept.len(), |n| last + n + 1),
+            ),
+            _ => (0, kept.len()),
+        };
+        push_segment(&mut out, None, &kept[..lead]);
+        push_segment(&mut out, symbol_id, &kept[lead..trail]);
+        push_segment(&mut out, None, &kept[trail..]);
     }
-    out
+    Some(out)
 }
 
-/// One member declaration for [`splice_container_text`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemberText {
-    pub symbol_id: SymbolId,
-    pub body: String,
+/// Append a segment; adjacent unmapped spans are one segment, empty text is dropped.
+fn push_segment(out: &mut Vec<ProjectedSegment>, symbol_id: Option<&SymbolId>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if symbol_id.is_none()
+        && let Some(last) = out.last_mut().filter(|last| last.symbol_id.is_none())
+    {
+        last.text.push_str(text);
+        return;
+    }
+    out.push(ProjectedSegment {
+        symbol_id: symbol_id.cloned(),
+        text: text.to_string(),
+    });
 }
 
 fn unique_find(hay: &str, needle: &str) -> Option<usize> {
@@ -399,165 +452,124 @@ fn unique_find(hay: &str, needle: &str) -> Option<usize> {
     Some(first)
 }
 
-/// Byte offset of the start of every line in `text`, paired with the line (without `\n`).
-fn line_spans(text: &str) -> Vec<(usize, usize, &str)> {
-    let mut out = Vec::new();
-    let mut off = 0;
-    for raw in text.split_inclusive('\n') {
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        out.push((off, off + raw.len(), line));
-        off += raw.len();
-    }
-    out
+/// Where the base projection's segments sit in the human base file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Region {
+    /// Base segment `.0` is verbatim at bytes `.1` of the base file.
+    Aligned(usize, std::ops::Range<usize>),
+    /// Base segments `.0` (possibly none) correspond to bytes `.1`, which the human file formats
+    /// differently from the projection (or, with no segments, holds and SACE does not model).
+    Drift(std::ops::Range<usize>, std::ops::Range<usize>),
 }
 
-/// Bracket / string state of a header scan, so a statement spanning several lines (a Rust
-/// `use a::{\n    b,\n};`, a Python `from a import (\n    b,\n)`, a multi-line docstring) is ONE
-/// unit of the header delta in [`splice_container_text`] and is never split by it (#262).
-#[derive(Debug, Default)]
-struct StatementScan {
-    depth: usize,
-    triple: Option<u8>,
-}
-
-impl StatementScan {
-    /// Feed the next header line; `true` when the statement it belongs to ends with it.
-    /// Quoted literals closed on the line, `//` and `#` comments (not `#[` / `#!` attributes) are
-    /// skipped; a lone quote (a Rust lifetime) is plain text; a trailing `\` continues the line.
-    fn ends_statement(&mut self, line: &str) -> bool {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut comment = false;
-        while let Some(&c) = bytes.get(i) {
-            let rest = bytes.get(i..).unwrap_or_default();
-            if let Some(q) = self.triple {
-                if rest.starts_with(&[q, q, q]) {
-                    self.triple = None;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            match c {
-                b'"' | b'\'' if rest.starts_with(&[c, c, c]) => {
-                    self.triple = Some(c);
-                    i += 3;
-                }
-                b'"' | b'\'' => {
-                    let mut escaped = false;
-                    let close = rest.iter().enumerate().skip(1).find(|&(_, &d)| {
-                        let hit = !escaped && d == c;
-                        escaped = !escaped && d == b'\\';
-                        hit
-                    });
-                    i += close.map_or(1, |(j, _)| j + 1);
-                }
-                b'#' if !matches!(rest.get(1), Some(b'[' | b'!')) => {
-                    comment = true;
-                    break;
-                }
-                b'/' if rest.get(1) == Some(&b'/') => {
-                    comment = true;
-                    break;
-                }
-                b'(' | b'[' | b'{' => {
-                    self.depth += 1;
-                    i += 1;
-                }
-                b')' | b']' | b'}' => {
-                    self.depth = self.depth.saturating_sub(1);
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        let continued = !comment && self.triple.is_none() && line.trim_end().ends_with('\\');
-        self.depth == 0 && self.triple.is_none() && !continued
-    }
-}
-
-/// Group projected header `lines` (already `trim_end`ed, blank lines dropped) into statements,
-/// each one's lines joined by `\n`.
-fn header_statements(lines: &[String]) -> Vec<String> {
-    let mut scan = StatementScan::default();
-    let mut out = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for line in lines {
-        current.push(line);
-        if scan.ends_statement(line) {
-            out.push(current.join("\n"));
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        out.push(current.join("\n"));
-    }
-    out
-}
-
-/// One header statement of the human base file: `start..end` spans its lines and the final
-/// newline, `start..text_end` stops before that newline, `first` is its first line and `norm`
-/// its non-blank lines `trim_end`ed and joined by `\n` (the form [`header_statements`] gives).
-#[derive(Debug)]
-struct HeaderStatement<'a> {
-    start: usize,
-    end: usize,
-    text_end: usize,
-    first: &'a str,
-    norm: String,
-}
-
-/// The header statements among `lines` (from [`line_spans`]) that start before `limit`.
-fn base_header_statements<'a>(
-    lines: &[(usize, usize, &'a str)],
-    limit: usize,
-) -> Vec<HeaderStatement<'a>> {
-    let mut scan = StatementScan::default();
-    let mut out = Vec::new();
-    let mut open: Option<HeaderStatement<'a>> = None;
-    for &(start, end, line) in lines.iter().filter(|(s, _, _)| *s < limit) {
-        let blank = line.trim().is_empty();
-        if blank && open.is_none() {
+/// Align `segments` (the base projection) to `text` (the base file) in order: each segment is
+/// verbatim at the cursor, or the run of segments up to the next one found exactly once ahead of
+/// the cursor is a [`Region::Drift`] over the bytes in between.
+fn align_segments(text: &str, segments: &[ProjectedSegment]) -> Vec<Region> {
+    let mut regions = Vec::new();
+    let mut cursor = 0;
+    let mut index = 0;
+    while index < segments.len() {
+        let rest = text.get(cursor..).unwrap_or_default();
+        let segment = &segments[index].text;
+        if rest.starts_with(segment.as_str()) {
+            regions.push(Region::Aligned(index, cursor..cursor + segment.len()));
+            cursor += segment.len();
+            index += 1;
             continue;
         }
-        let stmt = open.get_or_insert_with(|| HeaderStatement {
-            start,
-            end,
-            text_end: start,
-            first: line,
-            norm: String::new(),
-        });
-        stmt.end = end;
-        if !blank {
-            stmt.text_end = start + line.len();
-            if !stmt.norm.is_empty() {
-                stmt.norm.push('\n');
-            }
-            stmt.norm.push_str(line.trim_end());
-        }
-        if scan.ends_statement(line) {
-            out.extend(open.take());
+        let resync = (index..segments.len())
+            .find_map(|next| unique_find(rest, &segments[next].text).map(|at| (next, cursor + at)));
+        let (next, at) = resync.unwrap_or((segments.len(), text.len()));
+        regions.push(Region::Drift(index..next, cursor..at));
+        cursor = at;
+        index = next;
+    }
+    if cursor < text.len() {
+        regions.push(Region::Drift(
+            segments.len()..segments.len(),
+            cursor..text.len(),
+        ));
+    }
+    regions
+}
+
+/// One step of the base → target segment edit script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentOp {
+    /// Base segment kept unchanged.
+    Keep(usize),
+    /// Base segment removed.
+    Delete(usize),
+    /// Target segment added.
+    Insert(usize),
+}
+
+/// Middle sections larger than this (`base × target` segments) are not diffed: the caller falls
+/// back to a full projection rather than spend quadratic memory.
+const MAX_SEGMENT_DIFF_CELLS: usize = 4_000_000;
+
+/// Longest-common-subsequence edit script between two segment lists (equal = same symbol and same
+/// text), with the common prefix / suffix trimmed first.
+fn segment_edit_script(
+    base: &[ProjectedSegment],
+    target: &[ProjectedSegment],
+) -> Option<Vec<SegmentOp>> {
+    let prefix = base
+        .iter()
+        .zip(target)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = base[prefix..]
+        .iter()
+        .rev()
+        .zip(target[prefix..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let left = &base[prefix..base.len() - suffix];
+    let right = &target[prefix..target.len() - suffix];
+    let width = right.len() + 1;
+    if (left.len() + 1).saturating_mul(width) > MAX_SEGMENT_DIFF_CELLS {
+        return None;
+    }
+    // lcs[i * width + j]: LCS length of left[i..] and right[j..].
+    let mut lcs = vec![0u32; (left.len() + 1) * width];
+    for i in (0..left.len()).rev() {
+        for j in (0..right.len()).rev() {
+            lcs[i * width + j] = if left[i] == right[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
         }
     }
-    out.extend(open);
-    out
+    let mut ops: Vec<SegmentOp> = (0..prefix).map(SegmentOp::Keep).collect();
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() || j < right.len() {
+        if i < left.len() && j < right.len() && left[i] == right[j] {
+            ops.push(SegmentOp::Keep(prefix + i));
+            i += 1;
+            j += 1;
+        } else if j == right.len()
+            || (i < left.len() && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1])
+        {
+            ops.push(SegmentOp::Delete(prefix + i));
+            i += 1;
+        } else {
+            ops.push(SegmentOp::Insert(prefix + j));
+            j += 1;
+        }
+    }
+    let base_tail = base.len() - suffix;
+    ops.extend((0..suffix).map(|k| SegmentOp::Keep(base_tail + k)));
+    Some(ops)
 }
 
-/// The text before the first opening bracket of a header statement's first line
-/// (`pub use spawn::`, `from .runners import`), used to pair a removed statement with the added
-/// statement that rewrites it.
-fn statement_head(stmt: &str) -> Option<&str> {
-    let first = stmt.lines().next()?;
-    let head = first.get(..first.find(['{', '(', '['])?)?.trim();
-    (!head.is_empty()).then_some(head)
-}
-
-/// Tokens of one header line as `(start_byte, end_byte, is_identifier)`: maximal identifier
-/// runs (any language: `[A-Za-z0-9_$]` plus Unicode alphanumerics), whole quoted literals
-/// (`'…'`, `"…"`, `` `…` ``; an unterminated one runs to the end of the line) and every other
-/// non-blank char on its own. Quoted literals are opaque, so a module path is never mistaken
-/// for a renamed name.
+/// Tokens of a header / statement text as `(start_byte, end_byte, is_identifier)`: maximal
+/// identifier runs (any language: `[A-Za-z0-9_$]` plus Unicode alphanumerics), whole quoted
+/// literals (`'…'`, `"…"`, `` `…` ``; an unterminated one runs to the end) and every other
+/// non-blank char on its own. Quoted literals are opaque, so a module path is never mistaken for a
+/// renamed name.
 fn header_tokens(line: &str) -> Vec<(usize, usize, bool)> {
     fn is_ident_char(c: char) -> bool {
         c.is_alphanumeric() || c == '_' || c == '$'
@@ -598,375 +610,413 @@ fn header_tokens(line: &str) -> Vec<(usize, usize, bool)> {
     out
 }
 
-/// `(old, new)` when header line `removed` becomes `added` by renaming exactly ONE identifier
-/// (one occurrence each; every other token kept as a multiset, so a projection that re-sorts
-/// the imported names still pairs), else `None`.
-fn header_rename(removed: &str, added: &str) -> Option<(String, String)> {
+/// `(old, new)` when `after` is `before` with every occurrence of ONE identifier renamed (all
+/// other tokens kept as a multiset, so a projection that re-sorts the imported names still
+/// pairs), else `None`.
+fn identifier_rename(before: &str, after: &str) -> Option<(String, String)> {
     let mut delta: BTreeMap<(&str, bool), i64> = BTreeMap::new();
-    for (s, e, ident) in header_tokens(removed) {
-        *delta.entry((&removed[s..e], ident)).or_default() += 1;
+    for (s, e, ident) in header_tokens(before) {
+        *delta.entry((&before[s..e], ident)).or_default() += 1;
     }
-    for (s, e, ident) in header_tokens(added) {
-        *delta.entry((&added[s..e], ident)).or_default() -= 1;
+    for (s, e, ident) in header_tokens(after) {
+        *delta.entry((&after[s..e], ident)).or_default() -= 1;
     }
     delta.retain(|_, n| *n != 0);
     let mut old = None;
     let mut new = None;
     for ((tok, ident), n) in delta {
         match (ident, n) {
-            (true, 1) if old.is_none() => old = Some(tok.to_string()),
-            (true, -1) if new.is_none() => new = Some(tok.to_string()),
+            (true, n) if n > 0 && old.is_none() => old = Some((tok, n)),
+            (true, n) if n < 0 && new.is_none() => new = Some((tok, -n)),
             _ => return None,
         }
     }
-    old.zip(new)
+    let ((old, removed), (new, added)) = old.zip(new)?;
+    (removed == added).then(|| (old.to_string(), new.to_string()))
 }
 
-/// Edits renaming every identifier occurrence of `old` to `new` in the header statements `stmts`
-/// of `base_text` (outside quoted literals). `None` (caller falls back) when `old` never occurs,
-/// `new` already does, or an occurrence sits in a statement `kept` by both headers.
-fn header_rename_edits(
-    stmts: &[HeaderStatement<'_>],
-    base_text: &str,
-    kept: &BTreeSet<&str>,
-    old: &str,
-    new: &str,
-) -> Option<Vec<(usize, usize, String)>> {
-    let mut edits = Vec::new();
-    for stmt in stmts {
-        let text = base_text.get(stmt.start..stmt.text_end)?;
-        for (s, e, ident) in header_tokens(text) {
-            if !ident {
-                continue;
+/// A drifted region (`human`, formatted differently from its projection `before`) whose
+/// projection became `after` by one identifier rename, renamed in place: every occurrence of the
+/// old identifier in `human` (outside quoted literals), only when `human` holds exactly as many as
+/// `before`, none of the new one, and `after` none of the old one.
+fn rename_in_place(human: &str, before: &str, after: &str) -> Option<String> {
+    let (old, new) = identifier_rename(before, after)?;
+    let count = |text: &str, name: &str| {
+        header_tokens(text)
+            .into_iter()
+            .filter(|&(s, e, ident)| ident && &text[s..e] == name)
+            .count()
+    };
+    if count(human, &old) != count(before, &old)
+        || count(human, &new) != 0
+        || count(after, &old) != 0
+    {
+        return None;
+    }
+    let mut out = human.to_string();
+    for (s, e, ident) in header_tokens(human).into_iter().rev() {
+        if ident && human[s..e] == old {
+            out.replace_range(s..e, &new);
+        }
+    }
+    Some(out)
+}
+
+/// A drifted, container-owned region (imports / header statements the human file orders or
+/// formats differently from the projection, e.g. an adapter that sorts imports) whose projection
+/// went `before` → `after` by whole added / removed lines, merged into the human bytes: a removed
+/// line is dropped where the human file has it, an added line goes right after the human copy of
+/// the line it follows in `after` (or before the one it precedes), every other human byte stays.
+/// Blank lines are layout and never added or removed, except that a region left with only blank
+/// lines is emptied (its content is gone, so is its separator). `None` unless every removed line and every
+/// anchor occurs exactly once (the caller then emits the target rendering).
+fn merge_lines(human: &str, before: &str, after: &str) -> Option<String> {
+    fn key(line: &str) -> &str {
+        line.trim_end_matches(['\n', '\r'])
+    }
+    fn counts(text: &str) -> BTreeMap<&str, usize> {
+        let mut out = BTreeMap::new();
+        for line in text.split_inclusive('\n').map(key) {
+            if !line.trim().is_empty() {
+                *out.entry(line).or_default() += 1;
             }
-            let tok = &text[s..e];
-            if tok == new || (tok == old && kept.contains(stmt.norm.as_str())) {
+        }
+        out
+    }
+    let (in_human, in_before, in_after) = (counts(human), counts(before), counts(after));
+    let count = |map: &BTreeMap<&str, usize>, line: &str| map.get(line).copied().unwrap_or(0);
+    let unique = |line: &str| count(&in_human, line) == 1 && count(&in_after, line) == 1;
+    let mut removed = BTreeSet::new();
+    for (&line, &n) in &in_before {
+        if n > count(&in_after, line) {
+            if n != 1 || count(&in_after, line) != 0 || count(&in_human, line) != 1 {
                 return None;
             }
-            if tok == old {
-                edits.push((stmt.start + s, stmt.start + e, new.to_string()));
+            removed.insert(line);
+        }
+    }
+    let after_lines: Vec<&str> = after.split_inclusive('\n').map(key).collect();
+    let is_added = |line: &str| !line.trim().is_empty() && count(&in_before, line) == 0;
+    // Added lines grouped by the human line they follow (`true`) or precede (`false`).
+    let mut placed: BTreeMap<(&str, bool), Vec<&str>> = BTreeMap::new();
+    for (index, &line) in after_lines.iter().enumerate() {
+        if !is_added(line) {
+            continue;
+        }
+        if count(&in_after, line) != 1 || count(&in_human, line) != 0 {
+            return None;
+        }
+        let kept = |other: &&&str| !other.trim().is_empty() && !is_added(other);
+        let anchor = after_lines[..index]
+            .iter()
+            .rev()
+            .find(kept)
+            .map(|&prev| (prev, true))
+            .or_else(|| {
+                after_lines[index + 1..]
+                    .iter()
+                    .find(kept)
+                    .map(|&next| (next, false))
+            })?;
+        if !unique(anchor.0) {
+            return None;
+        }
+        placed.entry(anchor).or_default().push(line);
+    }
+    let mut out = String::with_capacity(human.len() + after.len());
+    let mut emitted = 0;
+    for line in human.split_inclusive('\n') {
+        let k = key(line);
+        if let Some(lines) = placed.get(&(k, false)) {
+            for added in lines {
+                out.push_str(added);
+                out.push('\n');
+                emitted += 1;
+            }
+        }
+        if removed.contains(k) {
+            continue;
+        }
+        out.push_str(line);
+        if let Some(lines) = placed.get(&(k, true)) {
+            if !line.ends_with('\n') {
+                return None;
+            }
+            for added in lines {
+                out.push_str(added);
+                out.push('\n');
+                emitted += 1;
             }
         }
     }
-    (!edits.is_empty()).then_some(edits)
+    if emitted != placed.values().map(Vec::len).sum::<usize>() {
+        return None;
+    }
+    // Blank lines only separate content: a region whose every line was removed (an import block
+    // emptied) takes its separator with it.
+    if out.trim().is_empty() {
+        out.clear();
+    }
+    Some(out)
 }
 
-/// Splice `target` member declarations into human-authored `base_text`.
+/// Splice a container's TARGET projection into its human-authored base file, structurally.
 ///
-/// Every base member must be found verbatim exactly once, in order, else `None` (caller falls
-/// back to a full projection). Modified members are replaced in place, deleted members are cut
-/// together with their trailing blank lines, added members are inserted right after their
-/// nearest preceding surviving member, and only the header DELTA (`base_header` vs
-/// `target_header`) is applied, one STATEMENT at a time (a multi-line `use a::{ … };` or
-/// `from a import ( … )` is one unit, #262): removed statements must exist verbatim, added
-/// statements go after the last recognised header statement. A removed statement paired with an
-/// added one that differs from it only by ONE renamed identifier (a symbol rename), or that
-/// shares its head (`pub use spawn::`) with no other changed statement, is rewritten in place
-/// instead: verbatim when the base file holds that exact statement, else (renames only) by
-/// renaming the identifier's occurrences in the header region, so headers the human file formats
-/// differently from the projection (quote style, multi-line lists, merged `type` specifiers)
-/// still splice. Every other byte of `base_text` is preserved.
-pub fn splice_container_text(
+/// `base` / `target` are the [`projected_segments`] of the base and target snapshots. The base
+/// segments are aligned to `base_text` ([`Region`]); a segment-level edit script (LCS over
+/// `(symbol, text)`) turns base into target; then every kept segment copies its human bytes,
+/// deleted segments vanish and inserted segments are emitted at the position the target
+/// projection gives them (inside their parent for a child, between the right two statements for an
+/// import). Regions the human file formats differently from the projection are copied verbatim
+/// when untouched, renamed in place when the change is a pure identifier rename, and otherwise
+/// replaced by their target rendering as whole segments. Human bytes SACE does not model (bytes
+/// between aligned segments) are kept.
+///
+/// When the base projection IS the base file (byte-exact adapters on an imported base), the
+/// result is exactly the target projection. `None` when no base segment is found verbatim, line
+/// endings are mixed, or the edit script is too large: the caller then writes a full projection.
+pub fn splice_projection(
     base_text: &str,
-    base_members: &[MemberText],
-    target_members: &[MemberText],
-    base_header: &[String],
-    target_header: &[String],
+    base: &[ProjectedSegment],
+    target: &[ProjectedSegment],
 ) -> Option<String> {
-    if base_text.contains('\r')
-        || base_members
-            .iter()
-            .chain(target_members)
-            .any(|member| member.body.contains("\r\n"))
-    {
+    let base_crlf = base_text.contains("\r\n");
+    let projected_crlf = base.iter().any(|segment| segment.text.contains('\r'));
+    if base_crlf && !projected_crlf {
+        // A CRLF checkout of an LF projection: splice on LF, restore CRLF.
         let normalized = base_text.replace("\r\n", "\n");
-        let crlf = normalized.len() != base_text.len();
         // Mixed line endings cannot be restored without altering untouched bytes.
         if normalized.contains('\r')
-            || crlf && normalized.matches('\n').count() != base_text.matches("\r\n").count()
+            || normalized.matches('\n').count() != base_text.matches("\r\n").count()
         {
             return None;
         }
-        let normalize = |members: &[MemberText]| -> Vec<MemberText> {
-            members
-                .iter()
-                .map(|member| MemberText {
-                    symbol_id: member.symbol_id.clone(),
-                    body: member.body.replace("\r\n", "\n"),
-                })
-                .collect()
+        return splice_projection(&normalized, base, target).map(|out| out.replace('\n', "\r\n"));
+    }
+    let regions = align_segments(base_text, base);
+    // At least one non-blank segment must be found verbatim to anchor the splice.
+    if !regions
+        .iter()
+        .any(|region| matches!(region, Region::Aligned(b, _) if !base[*b].text.trim().is_empty()))
+    {
+        return None;
+    }
+    let plan = SplicePlan::new(base, target, &segment_edit_script(base, target)?);
+    let mut out = String::with_capacity(base_text.len());
+    let mut head_emitted = false;
+    for region in regions {
+        match region {
+            Region::Drift(segments, bytes) if segments.is_empty() => {
+                out.push_str(base_text.get(bytes)?);
+            }
+            Region::Aligned(b, bytes) => {
+                if !head_emitted {
+                    plan.emit_head(&mut out);
+                    head_emitted = true;
+                }
+                match (plan.kept[b], plan.replaced[b]) {
+                    (true, _) => out.push_str(base_text.get(bytes)?),
+                    (false, Some(t)) => out.push_str(&target[t].text),
+                    (false, None) => {}
+                }
+                plan.emit_inserts(&mut out, Some(b));
+            }
+            Region::Drift(segments, bytes) => {
+                if !head_emitted {
+                    plan.emit_head(&mut out);
+                    head_emitted = true;
+                }
+                let last = segments.end - 1;
+                let untouched = segments.clone().all(|b| plan.kept[b])
+                    && (segments.start..last).all(|b| !plan.inserts.contains_key(&Some(b)));
+                let human = base_text.get(bytes)?;
+                if untouched {
+                    out.push_str(human);
+                } else {
+                    let before: String = segments.clone().map(|b| base[b].text.as_str()).collect();
+                    let mut after = String::new();
+                    for b in segments.clone() {
+                        match (plan.kept[b], plan.replaced[b]) {
+                            (true, _) => after.push_str(&base[b].text),
+                            (false, Some(t)) => after.push_str(&target[t].text),
+                            (false, None) => {}
+                        }
+                        if b != last {
+                            plan.emit_inserts(&mut after, Some(b));
+                        }
+                    }
+                    let container_owned = segments.clone().all(|b| base[b].symbol_id.is_none())
+                        && plan
+                            .region_targets(segments.clone(), last)
+                            .all(|t| target[t].symbol_id.is_none());
+                    let merged = rename_in_place(human, &before, &after).or_else(|| {
+                        container_owned
+                            .then(|| merge_lines(human, &before, &after))
+                            .flatten()
+                    });
+                    out.push_str(merged.as_deref().unwrap_or(&after));
+                }
+                plan.emit_inserts(&mut out, Some(last));
+            }
+        }
+    }
+    if !head_emitted {
+        plan.emit_inserts(&mut out, None);
+    }
+    Some(out)
+}
+
+/// What happens to each base segment, and where each new target segment goes.
+#[derive(Debug)]
+struct SplicePlan<'a> {
+    target: &'a [ProjectedSegment],
+    /// Base segment kept unchanged.
+    kept: Vec<bool>,
+    /// Base segment rewritten in place as this target segment (same symbol, or the same
+    /// container-owned slot, inside one change hunk).
+    replaced: Vec<Option<usize>>,
+    /// Target segments emitted right after a base segment (`None`: before the first one), in order.
+    inserts: BTreeMap<Option<usize>, Vec<usize>>,
+}
+
+impl<'a> SplicePlan<'a> {
+    fn new(base: &[ProjectedSegment], target: &'a [ProjectedSegment], ops: &[SegmentOp]) -> Self {
+        let mut plan = Self {
+            target,
+            kept: vec![false; base.len()],
+            replaced: vec![None; base.len()],
+            inserts: BTreeMap::new(),
         };
-        let text = splice_container_text(
-            &normalized,
-            &normalize(base_members),
-            &normalize(target_members),
-            base_header,
-            target_header,
-        )?;
-        return Some(if crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
+        // Base position of the previous target segment: a new segment goes right after it.
+        let mut anchor = None;
+        let mut k = 0;
+        while let Some(&op) = ops.get(k) {
+            if let SegmentOp::Keep(b) = op {
+                plan.kept[b] = true;
+                anchor = Some(b);
+                k += 1;
+                continue;
+            }
+            // One change hunk: every op up to the next `Keep`.
+            let end = ops[k..]
+                .iter()
+                .position(|op| matches!(op, SegmentOp::Keep(..)))
+                .map_or(ops.len(), |n| k + n);
+            let hunk = &ops[k..end];
+            let inserted: Vec<usize> = hunk
+                .iter()
+                .filter_map(|op| match op {
+                    SegmentOp::Insert(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            // Pair each deleted segment, in order, with the next inserted segment owned by the
+            // same symbol (or both container-owned): an in-place rewrite. Pairs never cross.
+            let mut paired: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut floor = 0;
+            for op in hunk {
+                let SegmentOp::Delete(b) = *op else { continue };
+                if let Some(&t) = inserted
+                    .iter()
+                    .find(|&&t| t >= floor && target[t].symbol_id == base[b].symbol_id)
+                {
+                    paired.insert(t, b);
+                    plan.replaced[b] = Some(t);
+                    floor = t + 1;
+                }
+            }
+            for t in inserted {
+                match paired.get(&t) {
+                    Some(&b) => anchor = Some(b),
+                    None => plan.inserts.entry(anchor).or_default().push(t),
+                }
+            }
+            k = end;
+        }
+        plan
+    }
+
+    /// Target segments rendered inside a drifted region over base segments `segments` (whose last
+    /// is `last`): in-place rewrites plus inserts anchored before the region's end.
+    fn region_targets(
+        &self,
+        segments: std::ops::Range<usize>,
+        last: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        segments.flat_map(move |b| {
+            let inserted = if b == last {
+                &[][..]
+            } else {
+                self.inserts
+                    .get(&Some(b))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            };
+            self.replaced[b].into_iter().chain(inserted.iter().copied())
+        })
+    }
+
+    /// The target segments that go before every base segment, followed by human content. A new
+    /// header block there (only container-owned segments: imports added to a file that had none)
+    /// has no human separator to keep, and the adapter's own blank-line convention after a header
+    /// (one line in TS / Rust, two in PEP 8 Python) is not the human file's: it is separated from
+    /// the existing code by exactly one blank line, as a header block always was by surgical export.
+    fn emit_head(&self, out: &mut String) {
+        let head = self
+            .inserts
+            .get(&None)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if head.is_empty() || head.iter().any(|&t| self.target[t].symbol_id.is_some()) {
+            self.emit_inserts(out, None);
+            return;
+        }
+        let mut block = String::new();
+        self.emit_inserts(&mut block, None);
+        let content = block.trim_end();
+        if content.is_empty() {
+            return;
+        }
+        let trailing = &block[content.len()..];
+        out.push_str(content);
+        out.push_str(match trailing.matches('\n').count() {
+            0 | 1 => trailing,
+            _ if trailing.contains('\r') => "\r\n\r\n",
+            _ => "\n\n",
         });
     }
 
-    // 1. Locate every base member as ordered, disjoint, unique spans.
-    let mut spans: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    let mut last_end = 0usize;
-    for m in base_members {
-        let start = unique_find(base_text, &m.body)?;
-        if start < last_end {
-            return None;
+    fn emit_inserts(&self, out: &mut String, anchor: Option<usize>) {
+        for &t in self
+            .inserts
+            .get(&anchor)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            out.push_str(&self.target[t].text);
         }
-        let end = start + m.body.len();
-        spans.insert(m.symbol_id.as_str(), (start, end));
-        last_end = end;
     }
-    let first_member_start = base_members
-        .first()
-        .and_then(|m| spans.get(m.symbol_id.as_str()))
-        .map_or(base_text.len(), |s| s.0);
+}
 
-    // Shared members must keep their relative order (reorders fall back to full projection).
-    let target_ids: BTreeSet<&str> = target_members
-        .iter()
-        .map(|m| m.symbol_id.as_str())
-        .collect();
-    let base_shared: Vec<&str> = base_members
-        .iter()
-        .map(|m| m.symbol_id.as_str())
-        .filter(|id| target_ids.contains(id))
-        .collect();
-    let target_shared: Vec<&str> = target_members
-        .iter()
-        .map(|m| m.symbol_id.as_str())
-        .filter(|id| spans.contains_key(id))
-        .collect();
-    if base_shared != target_shared {
-        return None;
-    }
-
-    // Edits are (start, end, replacement) on base_text.
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-
-    // 2. Header delta, one STATEMENT at a time: a multi-line `use a::{ … };` or
-    //    `from a import ( … )` is a single unit, so no edit lands inside it (#262).
-    let base_stmts = header_statements(base_header);
-    let target_stmts = header_statements(target_header);
-    let base_set: BTreeSet<&str> = base_stmts.iter().map(String::as_str).collect();
-    let target_set: BTreeSet<&str> = target_stmts.iter().map(String::as_str).collect();
-    let header_lines = base_header_statements(&line_spans(base_text), first_member_start);
-    let verbatim = |stmt: &str| -> Option<&HeaderStatement<'_>> {
-        let mut hits = header_lines.iter().filter(|h| h.norm == stmt);
-        let hit = hits.next()?;
-        hits.next().is_none().then_some(hit)
-    };
-    // Renamed header statements: pair each removed statement with the first unpaired added one
-    // that differs from it by exactly one identifier, and rewrite it in place.
-    let kept: BTreeSet<&str> = base_set.intersection(&target_set).copied().collect();
-    let mut paired_removed: BTreeSet<&str> = BTreeSet::new();
-    let mut paired_added: BTreeSet<&str> = BTreeSet::new();
-    for removed in base_stmts
-        .iter()
-        .filter(|l| !target_set.contains(l.as_str()))
-    {
-        let Some((added, (old, new))) = target_stmts
-            .iter()
-            .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
-            .find_map(|a| header_rename(removed, a).map(|r| (a, r)))
-        else {
+/// Remove every SACE banner line ([`is_banner_line`]) from a projected file, plus the blank
+/// separator lines that directly follow a banner at the very top of the file (so a brand-new
+/// file starts with its first real line, not with leftover generated spacing). Source lines
+/// that merely MENTION the marker (a string literal, a constant, an assertion) are kept.
+pub fn strip_banner(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut skipping_leading_blanks = false;
+    for line in text.split_inclusive('\n') {
+        if is_banner_line(line) {
+            skipping_leading_blanks = out.is_empty();
             continue;
-        };
-        if let Some(hit) = verbatim(removed) {
-            edits.push((hit.start, hit.text_end, added.clone()));
-        } else {
-            edits.extend(header_rename_edits(
-                &header_lines,
-                base_text,
-                &kept,
-                &old,
-                &new,
-            )?);
         }
-        paired_removed.insert(removed.as_str());
-        paired_added.insert(added.as_str());
-    }
-    // A statement rewritten under the same head (`pub use spawn::{` gaining a name, a Python
-    // `from m import (` list re-wrapped) is replaced in place when exactly one removed and one
-    // added statement share that head.
-    let unpaired_removed: Vec<&String> = base_stmts
-        .iter()
-        .filter(|l| !target_set.contains(l.as_str()) && !paired_removed.contains(l.as_str()))
-        .collect();
-    let unpaired_added: Vec<&String> = target_stmts
-        .iter()
-        .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
-        .collect();
-    for removed in &unpaired_removed {
-        let Some(head) = statement_head(removed) else {
+        if skipping_leading_blanks && line.trim().is_empty() {
             continue;
-        };
-        let same_head = |l: &&String| statement_head(l) == Some(head);
-        let mut removed_peers = unpaired_removed.iter().copied().filter(same_head);
-        let mut added_peers = unpaired_added.iter().copied().filter(same_head);
-        let (Some(_), None, Some(added), None) = (
-            removed_peers.next(),
-            removed_peers.next(),
-            added_peers.next(),
-            added_peers.next(),
-        ) else {
-            continue;
-        };
-        let Some(hit) = verbatim(removed) else {
-            continue;
-        };
-        edits.push((hit.start, hit.text_end, added.clone()));
-        paired_removed.insert(removed.as_str());
-        paired_added.insert(added.as_str());
-    }
-    for removed in base_stmts
-        .iter()
-        .filter(|l| !target_set.contains(l.as_str()) && !paired_removed.contains(l.as_str()))
-    {
-        let hit = verbatim(removed)?;
-        edits.push((hit.start, hit.end, String::new()));
-    }
-    // Removing the LAST header statement also drops the blank separator that adding a first
-    // header statement inserts (below), so add-then-remove round-trips byte-for-byte. Only when
-    // everything before the first member is header or blank (comments / docstrings are kept).
-    if target_stmts.is_empty()
-        && !base_stmts.is_empty()
-        && header_lines
-            .iter()
-            .all(|h| base_set.contains(h.norm.as_str()))
-    {
-        edits.retain(|(s, _, _)| *s >= first_member_start);
-        edits.push((0, first_member_start, String::new()));
-    }
-    let added: Vec<&String> = target_stmts
-        .iter()
-        .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
-        .collect();
-    if !added.is_empty() {
-        let is_inner = |l: &str| {
-            let t = l.trim_start();
-            t.starts_with("//!") || t.starts_with("/*!") || t.starts_with("#!")
-        };
-        // Rust inner doc comments (`//!`, `/*!`) and inner attributes (`#![...]`) MUST precede all
-        // `use` / item lines (else rustc E0753). Whenever an inner directive is added or edited,
-        // fall back to full projection so canonical inner-before-use ordering is guaranteed.
-        if added.iter().any(|l| is_inner(l)) {
-            return None;
         }
-        let mut block = String::new();
-        for l in &added {
-            block.push_str(l);
-            block.push('\n');
-        }
-        // Statement ends only: a new import never lands inside a multi-line one (#262).
-        let anchor = header_lines
-            .iter()
-            .filter(|h| base_set.contains(h.norm.as_str()) || target_set.contains(h.norm.as_str()))
-            .map(|h| h.end)
-            .max();
-        if let Some(pos) = anchor {
-            edits.push((pos, pos, block));
-        } else {
-            // Never insert new `use` / import lines above leading inner doc comments / attributes.
-            let inner_end = header_lines
-                .iter()
-                .filter(|h| is_inner(h.first))
-                .map(|h| h.end)
-                .max();
-            if let Some(pos) = inner_end {
-                edits.push((pos, pos, format!("\n{block}")));
-            } else {
-                if first_member_start < base_text.len() || !base_text.is_empty() {
-                    block.push('\n');
-                }
-                edits.push((0, 0, block));
-            }
-        }
+        skipping_leading_blanks = false;
+        out.push_str(line);
     }
-
-    // 3. Member edits.
-    let base_by_id: BTreeMap<&str, &MemberText> = base_members
-        .iter()
-        .map(|m| (m.symbol_id.as_str(), m))
-        .collect();
-    for m in base_members {
-        let (s, e) = spans[m.symbol_id.as_str()];
-        match target_members.iter().find(|t| t.symbol_id == m.symbol_id) {
-            Some(t) if t.body != m.body => edits.push((s, e, t.body.clone())),
-            Some(_) => {}
-            None => {
-                // Deleted: cut the declaration and the blank lines that follow it.
-                let rest = &base_text[e..];
-                let trailing = rest.len() - rest.trim_start_matches(['\n', ' ', '\t']).len();
-                edits.push((s, e + trailing, String::new()));
-            }
-        }
-    }
-    let mut prev_existing: Option<&str> = None;
-    let mut pending_before_first: Vec<&MemberText> = Vec::new();
-    let mut inserts_after: BTreeMap<&str, Vec<&MemberText>> = BTreeMap::new();
-    for t in target_members {
-        if base_by_id.contains_key(t.symbol_id.as_str()) {
-            prev_existing = Some(t.symbol_id.as_str());
-        } else if let Some(p) = prev_existing {
-            inserts_after.entry(p).or_default().push(t);
-        } else {
-            pending_before_first.push(t);
-        }
-    }
-    for (anchor, adds) in inserts_after {
-        let (_, e) = spans[anchor];
-        let mut text = String::new();
-        for a in adds {
-            text.push_str("\n\n");
-            text.push_str(&a.body);
-        }
-        edits.push((e, e, text));
-    }
-    if !pending_before_first.is_empty() {
-        let mut text = String::new();
-        let at = if base_members.is_empty() {
-            if !base_text.is_empty() && !base_text.ends_with('\n') {
-                text.push('\n');
-            }
-            if !base_text.trim().is_empty() {
-                text.push('\n');
-            }
-            base_text.len()
-        } else {
-            first_member_start
-        };
-        for (i, a) in pending_before_first.iter().enumerate() {
-            if i > 0 {
-                text.push_str("\n\n");
-            }
-            text.push_str(&a.body);
-        }
-        if base_members.is_empty() {
-            text.push('\n');
-        } else {
-            text.push_str("\n\n");
-        }
-        edits.push((at, at, text));
-    }
-
-    // 4. Apply non-overlapping edits from the end of the file backwards.
-    edits.sort_by_key(|e| (e.0, e.1));
-    for w in edits.windows(2) {
-        if w[0].1 > w[1].0 {
-            return None;
-        }
-    }
-    let mut out = base_text.to_string();
-    for (s, e, rep) in edits.into_iter().rev() {
-        out.replace_range(s..e, &rep);
-    }
-    Some(out)
+    out
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1729,30 +1779,67 @@ pub fn is_banner_line(line: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn m(id: &str, body: &str) -> MemberText {
-        MemberText {
-            symbol_id: id.into(),
-            body: body.into(),
+    /// A projection shaped like the Rust / TS / Python adapters' output: each header statement
+    /// one container-owned (`None`) map entry joined by `\n`, then every member as one symbol
+    /// entry after a blank line, then a final newline (the separators are unmapped bytes).
+    fn proj(header: &[&str], members: &[(&str, &str)]) -> Vec<ProjectedSegment> {
+        let mut text = String::new();
+        let mut map = Vec::new();
+        for (i, statement) in header.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            let start = text.len();
+            text.push_str(statement);
+            map.push(SymbolMapEntry {
+                start_byte: start,
+                end_byte: text.len(),
+                symbol_id: None,
+                line_offset: 0,
+            });
         }
+        for (id, body) in members {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            let start = text.len();
+            text.push_str(body);
+            map.push(SymbolMapEntry {
+                start_byte: start,
+                end_byte: text.len(),
+                symbol_id: Some((*id).to_string()),
+                line_offset: 1,
+            });
+        }
+        text.push('\n');
+        let projected = ProjectedContainer {
+            files: BTreeMap::from([("f".to_string(), text)]),
+            maps: BTreeMap::from([("f".to_string(), map)]),
+        };
+        projected_segments(&projected, "f").unwrap_or_default()
+    }
+
+    fn joined(segments: &[ProjectedSegment]) -> String {
+        segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
     }
 
     const BASE: &str = "import { a } from \"./a.js\";\n\n// keep me: header comment\nexport function f() {\n  return 1;\n}\n\n/** doc for g */\nexport function g() {\n  return   2; // odd spacing kept\n}\n";
+    const F: &str = "export function f() {\n  return 1;\n}";
+    const G: &str = "export function g() {\n  return   2; // odd spacing kept\n}";
+    const IMPORT_A: &str = "import { a } from \"./a.js\";";
 
     #[test]
     fn splice_replaces_only_modified_symbol() {
-        let base = [
-            m("f", "export function f() {\n  return 1;\n}"),
-            m(
-                "g",
-                "export function g() {\n  return   2; // odd spacing kept\n}",
-            ),
-        ];
-        let target = [
-            m("f", "export function f() {\n  return 42;\n}"),
-            base[1].clone(),
-        ];
-        let hdr = vec!["import { a } from \"./a.js\";".to_string()];
-        let out = splice_container_text(BASE, &base, &target, &hdr, &hdr).unwrap();
+        let base = proj(&[IMPORT_A], &[("f", F), ("g", G)]);
+        let target = proj(
+            &[IMPORT_A],
+            &[("f", "export function f() {\n  return 42;\n}"), ("g", G)],
+        );
+        // Human-only comments between the projected segments are kept byte for byte.
+        let out = splice_projection(BASE, &base, &target).unwrap();
         assert_eq!(out, BASE.replace("return 1;", "return 42;"));
         assert!(!out.contains(GENERATED_BANNER_MARKER));
     }
@@ -1782,32 +1869,82 @@ mod tests {
     }
 
     #[test]
+    fn projected_segments_tile_the_file_and_drop_banners() {
+        let m = GENERATED_BANNER_MARKER;
+        let text = format!("// {m} — do not edit\n\nuse a;\n\nfn f() {{}}\n");
+        let start = text.find("fn f").unwrap();
+        let projected = ProjectedContainer {
+            files: BTreeMap::from([("f.rs".to_string(), text.clone())]),
+            maps: BTreeMap::from([(
+                "f.rs".to_string(),
+                vec![SymbolMapEntry {
+                    start_byte: start,
+                    end_byte: start + "fn f() {}".len(),
+                    symbol_id: Some("f".into()),
+                    line_offset: 1,
+                }],
+            )]),
+        };
+        let segments = projected_segments(&projected, "f.rs").unwrap();
+        assert_eq!(joined(&segments), "use a;\n\nfn f() {}\n");
+        assert_eq!(
+            segments
+                .iter()
+                .map(|s| s.symbol_id.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("f"), None]
+        );
+        // Overlapping or out-of-range maps are rejected (full-projection fallback).
+        let mut bad = projected.clone();
+        if let Some(map) = bad.maps.get_mut("f.rs") {
+            map.push(SymbolMapEntry {
+                start_byte: start + 2,
+                end_byte: text.len() + 9,
+                symbol_id: None,
+                line_offset: 0,
+            });
+        }
+        assert!(projected_segments(&bad, "f.rs").is_none());
+        assert!(projected_segments(&projected, "missing.rs").is_none());
+    }
+
+    #[test]
     fn splice_adds_deletes_and_updates_imports() {
-        let base = [
-            m("f", "export function f() {\n  return 1;\n}"),
-            m(
-                "g",
-                "export function g() {\n  return   2; // odd spacing kept\n}",
-            ),
-        ];
-        let target = [base[0].clone(), m("h", "export function h() {}")];
-        let bh = vec!["import { a } from \"./a.js\";".to_string()];
-        let th = vec!["import { a, b } from \"./a.js\";".to_string()];
-        let out = splice_container_text(BASE, &base, &target, &bh, &th).unwrap();
+        // `g`'s doc comment is part of its declaration (as every adapter maps it).
+        let g = format!("/** doc for g */\n{G}");
+        let base = proj(&[IMPORT_A], &[("f", F), ("g", &g)]);
+        let target = proj(
+            &["import { a, b } from \"./a.js\";"],
+            &[("f", F), ("h", "export function h() {}")],
+        );
+        let out = splice_projection(BASE, &base, &target).unwrap();
         assert!(
             out.starts_with("import { a, b } from \"./a.js\";\n\n// keep me: header comment\n")
         );
         assert!(out.contains("export function f() {\n  return 1;\n}\n\nexport function h() {}"));
         assert!(!out.contains("function g"));
+        assert!(!out.contains("doc for g"));
     }
 
     #[test]
-    fn splice_falls_back_on_unmatched_header_or_missing_body() {
-        let base = [m("f", "export function f() { MISSING }")];
-        assert!(splice_container_text(BASE, &base, &base, &[], &[]).is_none());
-        let base = [m("f", "export function f() {\n  return 1;\n}")];
-        let bh = vec!["import { zzz } from \"./zzz.js\";".to_string()];
-        assert!(splice_container_text(BASE, &base, &base, &bh, &[]).is_none());
+    fn splice_copies_unmatched_untouched_regions_and_falls_back_when_nothing_aligns() {
+        // A base segment the human file does not hold verbatim is kept as the human wrote it
+        // while untouched.
+        let base = proj(
+            &[IMPORT_A],
+            &[("f", "export function f() { MISSING }"), ("g", G)],
+        );
+        assert_eq!(splice_projection(BASE, &base, &base).as_deref(), Some(BASE));
+        // Nothing of the projection is in the file: no anchor to splice against.
+        let base = proj(
+            &["import { zzz } from \"./zzz.js\";"],
+            &[("x", "const x = 1;")],
+        );
+        let target = proj(
+            &["import { zzz } from \"./zzz.js\";"],
+            &[("x", "const x = 2;")],
+        );
+        assert!(splice_projection("totally different\n", &base, &target).is_none());
     }
 
     /// A TSX importer of a renamed symbol. Its Git header formats the import the
@@ -1829,25 +1966,25 @@ mod tests {
         ]
     }
 
-    fn dashboard_page(name: &str) -> MemberText {
-        m(
-            "DashboardPage",
-            &format!(
-                "export function DashboardPage() {{\n  const [rows] = useState<DashboardRow[]>({name}());\n  return <ul>{{rows.map((r) => <li key={{r.id}}>{{formatDashboard(r)}}</li>)}}</ul>;\n}}"
-            ),
+    fn dashboard_page(name: &str) -> String {
+        format!(
+            "export function DashboardPage() {{\n  const [rows] = useState<DashboardRow[]>({name}());\n  return <ul>{{rows.map((r) => <li key={{r.id}}>{{formatDashboard(r)}}</li>)}}</ul>;\n}}"
         )
+    }
+
+    fn dashboard(name: &str, extra: &[&str]) -> Vec<ProjectedSegment> {
+        let mut headers = dashboard_headers(name);
+        headers.extend(extra.iter().map(ToString::to_string));
+        let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+        proj(&headers, &[("DashboardPage", &dashboard_page(name))])
     }
 
     #[test]
     fn splice_renames_an_import_the_git_header_formats_differently() {
-        let base = [dashboard_page("dashboardLoaderRows")];
-        let target = [dashboard_page("renamedDashboardLoaderRows")];
-        let out = splice_container_text(
+        let out = splice_projection(
             DASHBOARD_TSX,
-            &base,
-            &target,
-            &dashboard_headers("dashboardLoaderRows"),
-            &dashboard_headers("renamedDashboardLoaderRows"),
+            &dashboard("dashboardLoaderRows", &[]),
+            &dashboard("renamedDashboardLoaderRows", &[]),
         )
         .expect("a one-identifier header rename must splice, not fall back");
         // Exactly the two renamed identifiers change; the quoted module path, the multi-line
@@ -1867,17 +2004,23 @@ mod tests {
     #[test]
     fn splice_rewrites_a_verbatim_renamed_header_line_in_place() {
         let text = "import { a } from \"./a.js\";\nimport { rows } from \"./rows.js\";\nimport { z } from \"./z.js\";\n\nexport const f = () => rows();\n";
-        let hdr = |name: &str| {
-            vec![
-                "import { a } from \"./a.js\";".to_string(),
-                format!("import {{ {name} }} from \"./rows.js\";"),
-                "import { z } from \"./z.js\";".to_string(),
-            ]
+        let side = |name: &str, call: &str| {
+            let import = format!("import {{ {name} }} from \"./rows.js\";");
+            proj(
+                &[
+                    "import { a } from \"./a.js\";",
+                    &import,
+                    "import { z } from \"./z.js\";",
+                ],
+                &[("f", &format!("export const f = () => {call}();"))],
+            )
         };
-        let base = [m("f", "export const f = () => rows();")];
-        let target = [m("f", "export const f = () => dashboardRows();")];
-        let out = splice_container_text(text, &base, &target, &hdr("rows"), &hdr("dashboardRows"))
-            .unwrap();
+        let out = splice_projection(
+            text,
+            &side("rows", "rows"),
+            &side("dashboardRows", "dashboardRows"),
+        )
+        .unwrap();
         assert_eq!(
             out,
             text.replace("{ rows }", "{ dashboardRows }")
@@ -1886,183 +2029,152 @@ mod tests {
     }
 
     #[test]
-    fn splice_header_rename_falls_back_when_ambiguous() {
-        let base = [dashboard_page("dashboardLoaderRows")];
-        let target = [dashboard_page("renamedDashboardLoaderRows")];
-        let mut bh = dashboard_headers("dashboardLoaderRows");
-        let mut th = dashboard_headers("renamedDashboardLoaderRows");
-        // The old name also sits on a line both headers keep: renaming it there would diverge.
+    fn splice_header_rename_takes_the_target_rendering_when_ambiguous() {
+        // The old name also sits on a statement both headers keep: renaming it there would
+        // diverge, so the drifted header takes its target rendering (whole statements, never a
+        // half-renamed line) and every other byte is kept.
         let kept = "import { dashboardLoaderRows as legacyRows } from '@/legacy';";
-        bh.push(kept.to_string());
-        th.push(kept.to_string());
         let text = DASHBOARD_TSX.replace(
             "import { useState }",
             &format!("{kept}\nimport {{ useState }}"),
         );
-        assert!(splice_container_text(&text, &base, &target, &bh, &th).is_none());
-        // The new name is already bound in the Git header.
+        let base = dashboard("dashboardLoaderRows", &[kept]);
+        let target = dashboard("renamedDashboardLoaderRows", &[kept]);
+        let out = splice_projection(&text, &base, &target).unwrap();
+        let header_end = out.find("export function").unwrap();
+        assert_eq!(
+            &out[..header_end],
+            &joined(&target)[..joined(&target).find("export function").unwrap()]
+        );
+        assert!(
+            out.ends_with(&text[text.find("export function").unwrap()..].replace(
+                "useState<DashboardRow[]>(dashboardLoaderRows())",
+                "useState<DashboardRow[]>(renamedDashboardLoaderRows())"
+            ))
+        );
+        // The new name is already bound in the Git header: no in-place rename either.
         let text = DASHBOARD_TSX.replace(
             "import { useState }",
             "import { renamedDashboardLoaderRows as f } from '@/other';\nimport { useState }",
         );
-        assert!(
-            splice_container_text(
-                &text,
-                &base,
-                &target,
-                &dashboard_headers("dashboardLoaderRows"),
-                &dashboard_headers("renamedDashboardLoaderRows")
-            )
-            .is_none()
-        );
-        // Two renamed identifiers on one line are not a single rename.
+        let out = splice_projection(
+            &text,
+            &dashboard("dashboardLoaderRows", &[]),
+            &dashboard("renamedDashboardLoaderRows", &[]),
+        )
+        .unwrap();
+        assert!(!out.contains("'@/other'"), "{out}");
+        // Two renamed identifiers are not a single rename; a changed module path is no rename.
         assert_eq!(
-            header_rename("import { a, b } from 'x';", "import { c, d } from 'x';"),
+            identifier_rename("import { a, b } from 'x';", "import { c, d } from 'x';"),
             None
         );
         assert_eq!(
-            header_rename("import { a } from 'x';", "import { a } from 'y';"),
+            identifier_rename("import { a } from 'x';", "import { a } from 'y';"),
             None
+        );
+        assert_eq!(
+            identifier_rename("use a::{b, c};", "use a::{c, d};"),
+            Some(("b".into(), "d".into()))
         );
     }
 
     #[test]
     fn splice_noop_is_identity() {
-        let base = [m("f", "export function f() {\n  return 1;\n}")];
-        assert_eq!(
-            splice_container_text(BASE, &base, &base, &[], &[]).unwrap(),
-            BASE
-        );
-    }
-
-    /// `projected_header_lines` form of a header: one entry per non-blank line.
-    fn header_of(text: &str) -> Vec<String> {
-        text.lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.trim_end().to_string())
-            .collect()
+        let base = proj(&[IMPORT_A], &[("f", F), ("g", G)]);
+        assert_eq!(splice_projection(BASE, &base, &base).unwrap(), BASE);
     }
 
     #[test]
     fn splice_rewrites_a_multiline_rust_use_in_place() {
-        // #262: `crates/sace-host/src/lib.rs` on PR #258. The line-level delta cut the two
+        // #262: `crates/sace-host/src/lib.rs` on PR #258. A line-level delta cut the two
         // changed item lines and re-inserted them AFTER the block's `};`.
-        let header = |items: &str| {
-            format!(
-                "//! Host.\n\npub use program::{{ProjectBins, find_program}};\npub use spawn::{{\n{items}}};\n"
-            )
-        };
+        let use_spawn = |items: &str| format!("pub use spawn::{{\n{items}}};");
         let before = "    BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group, timeout_from_env,\n    timeout_from_value, wait_bounded,\n";
         let after = "    BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group,\n    spawn_in_group_with_stdin, timeout_from_env, timeout_from_value, wait_bounded,\n";
         let item = "pub fn host() -> u32 {\n    1\n}";
-        let file = |items: &str| format!("{}\n{item}\n", header(items));
-        let members = [m("host", item)];
-        let out = splice_container_text(
-            &file(before),
-            &members,
-            &members,
-            &header_of(&header(before)),
-            &header_of(&header(after)),
-        )
-        .expect("a rewritten multi-line use must splice");
+        let side = |items: &str| {
+            proj(
+                &[
+                    "//! Host.\n",
+                    "pub use program::{ProjectBins, find_program};",
+                    &use_spawn(items),
+                ],
+                &[("host", item)],
+            )
+        };
+        let file = |items: &str| joined(&side(items));
+        let out = splice_projection(&file(before), &side(before), &side(after))
+            .expect("a rewritten multi-line use must splice");
         assert!(!out.contains("pub use spawn::{\n};"), "{out}");
         assert_eq!(out, file(after));
     }
 
     #[test]
-    fn splice_keeps_python_multiline_imports_whole() {
+    fn splice_keeps_python_multiline_imports_whole_and_in_target_order() {
         // #262: a name added to a `from m import ( … )` block landed after the block's `)`
-        // (IndentationError); a new import must also land after the block, never inside it.
-        let base = "\"\"\"Bench CLI.\"\"\"\n\nfrom .runners import (\n    run_git,\n    run_sace,\n)\nimport os\n\n\ndef main():\n    return run_git, run_sace, os\n";
-        let target = base
-            .replace("    run_git,\n", "    run_git,\n    run_hybrid,\n")
-            .replace("import os\n", "import os\nimport json\n");
-        let header_end = base.find("\n\n\ndef").unwrap();
-        let members = [m("main", "def main():\n    return run_git, run_sace, os")];
-        let out = splice_container_text(
-            base,
-            &members,
-            &members,
-            &header_of(&base[..header_end]),
-            &header_of(&target[..target.find("\n\n\ndef").unwrap()]),
-        )
-        .expect("a rewritten multi-line from-import must splice");
-        assert_eq!(out, target);
-
-        // A new import beside an UNCHANGED multi-line block goes after the whole block.
-        let block_last =
-            "from os import (\n    path,\n    sep,\n)\n\n\ndef main():\n    return path, sep\n";
-        let target = block_last.replace(")\n", ")\nimport json\n");
-        let members = [m("main", "def main():\n    return path, sep")];
-        let bh = header_of("from os import (\n    path,\n    sep,\n)");
-        let mut th = bh.clone();
-        th.push("import json".to_string());
-        let out = splice_container_text(block_last, &members, &members, &bh, &th).unwrap();
-        assert_eq!(out, target);
-    }
-
-    #[test]
-    fn header_statements_group_brackets_docstrings_and_continuations() {
-        let lines = header_of(
-            "\"\"\"Doc with (an unclosed paren\n\nand more.\"\"\"\nfrom a import (\n    b,  # trailing ( comment\n)\nimport c, \\\n    d\nuse e::{f, g};\n#[cfg(test)]\nuse h::{\n    i,\n};\nfn x<'a>() {}\n",
-        );
-        assert_eq!(
-            header_statements(&lines),
-            vec![
-                "\"\"\"Doc with (an unclosed paren\nand more.\"\"\"",
-                "from a import (\n    b,  # trailing ( comment\n)",
-                "import c, \\\n    d",
-                "use e::{f, g};",
-                "#[cfg(test)]",
-                "use h::{\n    i,\n};",
-                "fn x<'a>() {}",
-            ]
-        );
-        assert_eq!(
-            statement_head("pub use spawn::{\n    a,\n};"),
-            Some("pub use spawn::")
-        );
-        assert_eq!(statement_head("import os"), None);
-        assert_eq!(statement_head("{ a }"), None);
+        // (IndentationError); a new import must land where the target has it, never inside
+        // a block and never appended after the last statement.
+        let side = |block: &str, extra: &[&str]| {
+            let mut header = vec!["\"\"\"Bench CLI.\"\"\"\n", "import json", block];
+            header.extend(extra);
+            header.push("import os");
+            proj(
+                &header,
+                &[("main", "\ndef main():\n    return run_git, run_sace, os")],
+            )
+        };
+        let before = "from .runners import (\n    run_git,\n    run_sace,\n)";
+        let after = "from .runners import (\n    run_git,\n    run_hybrid,\n    run_sace,\n)";
+        let base = side(before, &[]);
+        let target = side(after, &["import sys"]);
+        let out = splice_projection(&joined(&base), &base, &target).unwrap();
+        assert_eq!(out, joined(&target));
+        assert!(out.contains(")\nimport sys\nimport os\n"), "{out}");
     }
 
     #[test]
     fn splice_handles_multibyte_bodies() {
         let text = "// ünïcode header\n\nconst é = \"✓\";\n";
-        let base = [m("e", "const é = \"✓\";")];
-        let target = [m("e", "const é = \"✗\";")];
-        let out = splice_container_text(text, &base, &target, &[], &[]).unwrap();
+        let base = proj(&["// ünïcode header"], &[("e", "const é = \"✓\";")]);
+        let target = proj(&["// ünïcode header"], &[("e", "const é = \"✗\";")]);
+        let out = splice_projection(text, &base, &target).unwrap();
         assert_eq!(out, "// ünïcode header\n\nconst é = \"✗\";\n");
         assert!(unique_find("ééé", "é").is_none());
         assert_eq!(unique_find("aé", "é"), Some(1));
     }
 
     #[test]
-    fn splice_never_places_inner_docs_after_uses() {
+    fn splice_places_inner_docs_where_the_target_projection_does() {
+        // The adapter's projection orders inner docs before `use` (rustc E0753); the splice
+        // follows it instead of appending new header lines after the last one.
         let rust_base = "//! Module doc.\n\nuse std::path::Path;\n\nfn f() {}\n";
-        let base = [m("f", "fn f() {}")];
-        let bh = vec![
-            "//! Module doc.".to_string(),
-            "use std::path::Path;".to_string(),
-        ];
-        // Adding a new `//!` line must fall back (`None`) rather than splice after `use` (E0753).
-        let th_inner = vec![
-            "//! Module doc.".to_string(),
-            "//! Second doc line.".to_string(),
-            "use std::path::Path;".to_string(),
-        ];
-        assert!(splice_container_text(rust_base, &base, &base, &bh, &th_inner).is_none());
+        let base = proj(
+            &["//! Module doc.\n", "use std::path::Path;"],
+            &[("f", "fn f() {}")],
+        );
+        let target = proj(
+            &[
+                "//! Module doc.",
+                "//! Second doc line.\n",
+                "use std::path::Path;",
+            ],
+            &[("f", "fn f() {}")],
+        );
+        let out = splice_projection(rust_base, &base, &target).unwrap();
+        assert_eq!(
+            out,
+            "//! Module doc.\n//! Second doc line.\n\nuse std::path::Path;\n\nfn f() {}\n"
+        );
 
-        // Adding the first `use` to a file with only `//!` inner docs must place `use` AFTER `//!`.
+        // The first `use` of a file with only `//!` inner docs goes AFTER them.
         let doc_only = "//! Module doc.\n\nfn f() {}\n";
-        let out = splice_container_text(
-            doc_only,
-            &base,
-            &base,
-            &[],
-            &["use std::path::Path;".to_string()],
-        )
-        .unwrap();
+        let base = proj(&["//! Module doc."], &[("f", "fn f() {}")]);
+        let target = proj(
+            &["//! Module doc.\n", "use std::path::Path;"],
+            &[("f", "fn f() {}")],
+        );
+        let out = splice_projection(doc_only, &base, &target).unwrap();
         let doc_pos = out.find("//! Module doc.").unwrap();
         let use_pos = out.find("use std::path::Path;").unwrap();
         assert!(doc_pos < use_pos, "use landed before inner doc:\n{out}");
@@ -2070,21 +2182,97 @@ mod tests {
 
     #[test]
     fn splice_matches_crlf_members_in_both_checkout_styles() {
-        let before = "fn f() {\r\n    one();\r\n}";
+        let before = "fn f() {\n    one();\n}";
         let after = before.replace("one()", "two()");
-        let base = [m("f", before)];
-        let target = [m("f", &after)];
-        let text = format!("// retain this comment\r\n\r\n{before}\r\n");
+        let base = proj(&["// retain this comment"], &[("f", before)]);
+        let target = proj(&["// retain this comment"], &[("f", &after)]);
+        let text = format!(
+            "// retain this comment\r\n\r\n{}\r\n",
+            before.replace('\n', "\r\n")
+        );
         let expected = text.replace("one()", "two()");
-
+        // A CRLF checkout of an LF projection is spliced on LF and restored to CRLF.
         assert_eq!(
-            splice_container_text(&text, &base, &target, &[], &[]),
+            splice_projection(&text, &base, &target),
             Some(expected.clone())
         );
         assert_eq!(
-            splice_container_text(&text.replace("\r\n", "\n"), &base, &target, &[], &[]),
+            splice_projection(&text.replace("\r\n", "\n"), &base, &target),
             Some(expected.replace("\r\n", "\n"))
         );
+        // A CRLF projection splices a CRLF checkout directly.
+        let crlf = |body: &str| {
+            proj(
+                &["// retain this comment"],
+                &[("f", &body.replace('\n', "\r\n"))],
+            )
+            .into_iter()
+            .map(|mut segment| {
+                segment.text = segment.text.replace("\r\n", "\n").replace('\n', "\r\n");
+                segment
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            splice_projection(&text, &crlf(before), &crlf(&after)),
+            Some(expected)
+        );
+        // Mixed line endings cannot be restored without altering untouched bytes.
+        let mixed = format!("// retain this comment\r\n\n{before}\n");
+        assert!(splice_projection(&mixed, &base, &target).is_none());
+    }
+
+    #[test]
+    fn splice_keeps_new_children_inside_their_parent() {
+        // A parent's projection is fragments of its own text around its children; a new child
+        // sits between two parent fragments, so it is spliced inside the parent (#263).
+        let segment = |id: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: id.map(ToString::to_string),
+            text: text.to_string(),
+        };
+        let base = vec![
+            segment(Some("Impl"), "impl A {\n    "),
+            segment(Some("a"), "fn a() {}"),
+            segment(Some("Impl"), "\n}"),
+            segment(None, "\n\n"),
+            segment(Some("f"), "fn f() {}"),
+            segment(None, "\n"),
+        ];
+        let mut target = base.clone();
+        target.insert(2, segment(Some("Impl"), "\n\n    "));
+        target.insert(3, segment(Some("b"), "fn b() {}"));
+        let text = joined(&base);
+        let out = splice_projection(&text, &base, &target).unwrap();
+        assert_eq!(
+            out,
+            "impl A {\n    fn a() {}\n\n    fn b() {}\n}\n\nfn f() {}\n"
+        );
+    }
+
+    #[test]
+    fn splice_pairs_rewritten_segments_in_place_without_crossing() {
+        let segment = |id: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: id.map(ToString::to_string),
+            text: text.to_string(),
+        };
+        let base = vec![
+            segment(None, "use a;\n\n"),
+            segment(Some("x"), "fn x() {}"),
+            segment(None, "\n\n"),
+            segment(Some("y"), "fn y() {}"),
+            segment(None, "\n"),
+        ];
+        // Both declarations are rewritten AND swapped: pairs never cross, so the target order
+        // wins.
+        let target = vec![
+            segment(None, "use a;\n\n"),
+            segment(Some("y"), "fn y() { 2 }"),
+            segment(None, "\n\n"),
+            segment(Some("x"), "fn x() { 1 }"),
+            segment(None, "\n"),
+        ];
+        let out = splice_projection(&joined(&base), &base, &target).unwrap();
+        assert_eq!(out, joined(&target));
     }
 
     #[test]
@@ -2093,6 +2281,194 @@ mod tests {
         assert_eq!(ch.modified, vec!["src/a.ts"]);
         assert_eq!(ch.added, vec!["src/b.ts"]);
         assert_eq!(ch.deleted, vec!["src/c.ts"]);
+    }
+
+    /// Segments of a projection whose map gives each declaration its trailing blank line(s), the
+    /// way the TypeScript sidecar does (`}\n\n`), behind a sorted import block.
+    fn sorted_ts(imports: &[&str], decls: &[(&str, &str)]) -> Vec<ProjectedSegment> {
+        let mut text = format!("{}\n\n", imports.join("\n"));
+        let mut map = Vec::new();
+        for (id, body) in decls {
+            let start = text.len();
+            text.push_str(body);
+            text.push_str("\n\n");
+            map.push(SymbolMapEntry {
+                start_byte: start,
+                end_byte: text.len(),
+                symbol_id: Some((*id).to_string()),
+                line_offset: 1,
+            });
+        }
+        let projected = ProjectedContainer {
+            files: BTreeMap::from([("a.ts".to_string(), text)]),
+            maps: BTreeMap::from([("a.ts".to_string(), map)]),
+        };
+        projected_segments(&projected, "a.ts").unwrap_or_default()
+    }
+
+    #[test]
+    fn blank_lines_around_a_declaration_are_container_layout() {
+        let segments = sorted_ts(
+            &["import { a } from \"./a.js\";"],
+            &[("f", "function f() {}")],
+        );
+        assert_eq!(
+            segments,
+            vec![
+                ProjectedSegment {
+                    symbol_id: None,
+                    text: "import { a } from \"./a.js\";\n\n".into(),
+                },
+                ProjectedSegment {
+                    symbol_id: Some("f".into()),
+                    text: "function f() {}\n".into(),
+                },
+                ProjectedSegment {
+                    symbol_id: None,
+                    text: "\n".into(),
+                },
+            ]
+        );
+    }
+
+    /// sace-sim `slice_pr_splits_feature_into_two_stacked_typechecking_slices`: a human CRLF file
+    /// ending `}\r\n` whose adapter maps `}\n\n`, imports in human (unsorted) order. Before, no
+    /// segment aligned verbatim, the new function lost its blank line, and the import block was
+    /// re-rendered in projection order.
+    #[test]
+    fn a_new_declaration_and_import_follow_the_human_layout_of_a_sorted_projection() {
+        let total = "export function total(): number {\n  return 1;\n}";
+        let receipt = "export function receipt(): string {\n  return format(total());\n}";
+        let base = sorted_ts(
+            &[
+                "import { calc } from \"./calc.js\";",
+                "import { Money } from \"./money.js\";",
+            ],
+            &[("total", total)],
+        );
+        let target = sorted_ts(
+            &[
+                "import { calc } from \"./calc.js\";",
+                "import { format } from \"./format.js\";",
+                "import { Money } from \"./money.js\";",
+            ],
+            &[("total", total), ("receipt", receipt)],
+        );
+        let human = format!(
+            "import {{ Money }} from \"./money.js\";\nimport {{ calc }} from \"./calc.js\";\n\n{total}\n"
+        );
+        let expected = format!(
+            "import {{ Money }} from \"./money.js\";\nimport {{ calc }} from \"./calc.js\";\nimport {{ format }} from \"./format.js\";\n\n{total}\n\n{receipt}\n"
+        );
+        assert_eq!(
+            splice_projection(&human, &base, &target),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            splice_projection(&human.replace('\n', "\r\n"), &base, &target),
+            Some(expected.replace('\n', "\r\n"))
+        );
+    }
+
+    /// sace-sim `lifecycle_python_pytest_on_staged_tx`: an import added to a file with no header,
+    /// by an adapter whose projection puts two blank lines after its imports (PEP 8). Before, the
+    /// new header kept the adapter's two blank lines; a header block is joined to existing code
+    /// by exactly one, like the TS and Rust cases.
+    #[test]
+    fn a_header_added_to_a_headerless_file_is_separated_by_one_blank_line() {
+        let seg = |symbol_id: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: symbol_id.map(str::to_string),
+            text: text.to_string(),
+        };
+        let greet = "def greet(name: str) -> str:\n    return \"hello \" + name\n";
+        let edited = greet.replace("+ name", "+ shout(name)");
+        let base = vec![seg(Some("greet"), greet)];
+        for separator in ["\n\n\n", "\n\n"] {
+            let target = vec![
+                seg(None, &format!("from .strings import shout\n{separator}")),
+                seg(Some("greet"), &edited),
+            ];
+            assert_eq!(
+                splice_projection(greet, &base, &target),
+                Some(format!("from .strings import shout\n\n{edited}"))
+            );
+            assert_eq!(
+                splice_projection(&greet.replace('\n', "\r\n"), &base, &target),
+                Some(format!("from .strings import shout\n\n{edited}").replace('\n', "\r\n"))
+            );
+        }
+        // And back: removing that import from the exported file restores it byte-for-byte.
+        let exported = format!("from .strings import shout\n\n{edited}");
+        let with_import = vec![
+            seg(None, "from .strings import shout\n\n\n"),
+            seg(Some("greet"), &edited),
+        ];
+        assert_eq!(
+            splice_projection(&exported, &with_import, &[seg(Some("greet"), greet)]),
+            Some(greet.to_string())
+        );
+        // A new declaration at the head keeps the adapter's separator (it is not a header).
+        let first = "def first():\n    pass\n";
+        let target = vec![
+            seg(Some("first"), first),
+            seg(None, "\n\n"),
+            seg(Some("greet"), greet),
+        ];
+        assert_eq!(
+            splice_projection(greet, &base, &target),
+            Some(format!("{first}\n\n{greet}"))
+        );
+    }
+
+    #[test]
+    fn merge_lines_keeps_human_order_and_refuses_ambiguity() {
+        let before = "import a;\nimport b;\n";
+        // Added after the line it follows in the projection; removed where the human has it.
+        assert_eq!(
+            merge_lines(
+                "import b;\n// keep\nimport a;\n",
+                before,
+                "import a;\nimport ab;\nimport b;\n"
+            ),
+            Some("import b;\n// keep\nimport a;\nimport ab;\n".into())
+        );
+        assert_eq!(
+            merge_lines("import b;\nimport a;\n", before, "import b;\n"),
+            Some("import b;\n".into())
+        );
+        // Emptying the whole block removes the blank line that separated it from the code.
+        assert_eq!(
+            merge_lines("import b;\nimport a;\n\n", before, ""),
+            Some(String::new())
+        );
+        // First line added: before the line it precedes.
+        assert_eq!(
+            merge_lines(
+                "import b;\nimport a;\n",
+                before,
+                "import _;\nimport a;\nimport b;\n"
+            ),
+            Some("import b;\nimport _;\nimport a;\n".into())
+        );
+        // An anchor or removed line the human file holds twice (or not at all) is ambiguous.
+        assert_eq!(
+            merge_lines(
+                "import a;\nimport a;\nimport b;\n",
+                before,
+                "import a;\nimport c;\nimport b;\n"
+            ),
+            None
+        );
+        assert_eq!(merge_lines("import b;\n", before, "import b;\n"), None);
+        // An anchor on the region's unterminated last line cannot take a line after it.
+        assert_eq!(
+            merge_lines(
+                "import b;\nimport a;",
+                before,
+                "import b;\nimport a;\nimport c;\n"
+            ),
+            None
+        );
     }
 }
 
@@ -2106,27 +2482,23 @@ mod overload_splice_tests {
     fn splice_replaces_a_multi_statement_overload_group_member() {
         let group = "/** delay */\nexport function retry(a: number): number;\nexport function retry(a: string): string;\nexport function retry(a: number | string): number | string {\n  return a;\n}";
         let other = "export const limit = 3;";
-        let hdr = vec!["import { x } from \"./x.js\";".to_string()];
-        let base_text = format!("{}\n\n{group}\n\n{other}\n", hdr[0]);
-        let base = [
-            MemberText {
-                symbol_id: "retry".into(),
-                body: group.into(),
-            },
-            MemberText {
-                symbol_id: "limit".into(),
-                body: other.into(),
-            },
-        ];
+        let header = "import { x } from \"./x.js\";";
+        let segment = |id: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: id.map(ToString::to_string),
+            text: text.to_string(),
+        };
+        let side = |retry: &str| {
+            vec![
+                segment(None, &format!("{header}\n\n")),
+                segment(Some("retry"), retry),
+                segment(None, "\n\n"),
+                segment(Some("limit"), other),
+                segment(None, "\n"),
+            ]
+        };
+        let base_text = format!("{header}\n\n{group}\n\n{other}\n");
         let edited = group.replace("return a;", "return typeof a === \"number\" ? a * 2 : a;");
-        let target = [
-            MemberText {
-                symbol_id: "retry".into(),
-                body: edited.clone(),
-            },
-            base[1].clone(),
-        ];
-        let out = splice_container_text(&base_text, &base, &target, &hdr, &hdr);
-        assert_eq!(out, Some(format!("{}\n\n{edited}\n\n{other}\n", hdr[0])));
+        let out = splice_projection(&base_text, &side(group), &side(&edited));
+        assert_eq!(out, Some(format!("{header}\n\n{edited}\n\n{other}\n")));
     }
 }

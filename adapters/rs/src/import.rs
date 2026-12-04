@@ -227,33 +227,31 @@ pub fn import_files(root: &Path, wanted: &[String]) -> Result<Snapshot, String> 
     Ok(snap)
 }
 
-/// Keep inter-item trivia in the parent, with stable ID slots for its children.
+/// Split an `impl` into its own text and one child symbol per associated item.
+///
+/// The parent body keeps only its own source: every child's byte range is cut out and nothing is
+/// left in its place. Each child's `order_rank` is its structural slot
+/// ([`sace_host::cut_children`]): which gap between the impl's own items it sat in (counted from
+/// the closing brace), its line distance to the end of that gap and its column, so projection
+/// puts it back byte-exactly. An impl whose children cannot be encoded stays ONE symbol.
 fn impl_children(parent: &mut SymbolVersion, taken: &mut BTreeSet<String>) -> Vec<SymbolVersion> {
     let extracted = crate::extract::extract_impl_members(&parent.body);
     if extracted.is_empty() {
         return Vec::new();
     }
-    let prefix = crate::project::IMPL_LAYOUT_PREFIX;
-    let mut trivia = Vec::with_capacity(extracted.len() + 1);
-    let mut end = 0;
-    for member in &extracted {
-        trivia.push(&parent.body[end..member.range.start]);
-        end = member.range.end;
-    }
-    trivia.push(&parent.body[end..]);
-    let mut key = 0u64;
-    let marker = loop {
-        let candidate = format!("/*sace-rs-impl-slot-{key}:");
-        if !trivia.iter().any(|gap| gap.contains(&candidate)) {
-            break candidate;
-        }
-        key += 1;
+    let Some(layout) = crate::extract::impl_member_layout(&parent.body) else {
+        return Vec::new();
     };
-    let mut shell = format!("{prefix}{key}*/");
-    let mut previous_end = 0;
+    let ranges: Vec<_> = extracted
+        .iter()
+        .map(|member| member.range.clone())
+        .collect();
+    let Some(cut) = sace_host::cut_children(&parent.body, &layout, &ranges) else {
+        return Vec::new();
+    };
     let mut names = BTreeMap::new();
     let mut children = Vec::with_capacity(extracted.len());
-    for (index, member) in extracted.into_iter().enumerate() {
+    for (member, rank) in extracted.into_iter().zip(cut.ranks) {
         let info = member.info;
         let count = names
             .entry((info.namespace, info.name.clone()))
@@ -273,9 +271,6 @@ fn impl_children(parent: &mut SymbolVersion, taken: &mut BTreeSet<String>) -> Ve
             ],
             &format!("{}:{}:{name}", parent.symbol_id, info.namespace),
         );
-        shell.push_str(&parent.body[previous_end..member.range.start]);
-        shell.push_str(&format!("{marker}{id}*/"));
-        previous_end = member.range.end;
         let mut child = parent.clone();
         child.symbol_id = id;
         child.parent_id = Some(parent.symbol_id.clone());
@@ -286,11 +281,10 @@ fn impl_children(parent: &mut SymbolVersion, taken: &mut BTreeSet<String>) -> Ve
         child.body = parent.body[member.range].to_string();
         child.doc = member.doc;
         child.contract = Contract::new(LANGUAGE, &member.surface);
-        child.order_rank = index as u64;
+        child.order_rank = rank;
         children.push(child);
     }
-    shell.push_str(&parent.body[previous_end..]);
-    parent.body = shell;
+    parent.body = cut.reduced;
     parent.contract = Contract::new(LANGUAGE, &surface_for(&parent.body));
     children
 }

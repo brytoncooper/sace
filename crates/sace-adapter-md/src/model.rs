@@ -258,6 +258,9 @@ pub(crate) struct Ctx<'a> {
     code: OnceCell<CodeIndex<'a>>,
     /// Emit speculative edges for off-snapshot targets (`false` while importing).
     speculate: bool,
+    /// The disk under the (virtual) root holds nothing but the snapshot's own files: an
+    /// in-memory import, exactly like importing from a scratch root holding only them.
+    empty_disk: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -275,6 +278,7 @@ impl<'a> Ctx<'a> {
             disk_docs: RefCell::new(BTreeMap::new()),
             code: OnceCell::new(),
             speculate: true,
+            empty_disk: false,
         }
     }
 
@@ -283,6 +287,15 @@ impl<'a> Ctx<'a> {
         Self {
             speculate: false,
             ..Self::new(snap, root)
+        }
+    }
+
+    /// [`Self::for_import`] of files held in memory: no disk is read, and an off-snapshot target
+    /// does not exist (the root a scratch import would use holds only the snapshot's files).
+    pub(crate) fn for_in_memory_import(snap: &'a Snapshot) -> Self {
+        Self {
+            empty_disk: true,
+            ..Self::for_import(snap, None)
         }
     }
 
@@ -389,6 +402,14 @@ impl<'a> Ctx<'a> {
         if self.dir_in_snapshot(path) {
             return LinkCheck::Ok(None);
         }
+        if self.empty_disk {
+            // Only the root directory itself exists besides the snapshot's files.
+            return if path.is_empty() || path == "." {
+                LinkCheck::Ok(None)
+            } else {
+                Self::missing_on_disk(path, self.suggest_path(path))
+            };
+        }
         let Some(root) = self.root else {
             // No repo root: only a Markdown target can be known to be missing.
             return if is_markdown_path(path) && !is_dir {
@@ -402,12 +423,7 @@ impl<'a> Ctx<'a> {
         };
         let full = root.join(path);
         if !full.exists() {
-            return LinkCheck::Broken {
-                reason: format!(
-                    "`{path}` does not exist (neither in the SACE snapshot nor on disk)"
-                ),
-                suggestion: self.suggest_path(path),
-            };
+            return Self::missing_on_disk(path, self.suggest_path(path));
         }
         if !is_markdown_path(path) || crate::discover::skipped_path(path) {
             return LinkCheck::Ok(None);
@@ -436,6 +452,13 @@ impl<'a> Ctx<'a> {
                 .is_some_and(|r| crate::discover::importable(r, path));
         LinkCheck::OffSnapshot {
             speculative: target.filter(|_| importable),
+        }
+    }
+
+    fn missing_on_disk(path: &str, suggestion: String) -> LinkCheck {
+        LinkCheck::Broken {
+            reason: format!("`{path}` does not exist (neither in the SACE snapshot nor on disk)"),
+            suggestion,
         }
     }
 

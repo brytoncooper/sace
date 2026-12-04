@@ -285,12 +285,13 @@ impl SessionCursor {
     pub(crate) fn on_tool_call_store_for_ref(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
         ref_name: &str,
         snapshot: &str,
         reads: &BTreeSet<SymbolId>,
     ) -> WarningDelivery {
         self.warnings
-            .on_tool_call_store_for_ref(store, Some(ref_name), snapshot, reads)
+            .on_tool_call_store_for_ref(store, adapter, Some(ref_name), snapshot, reads)
     }
 
     /// Fold a detached read's observations (and the containers it read) into this session.
@@ -609,6 +610,10 @@ mod sibling_additions_tests {
             _container_id: &ContainerId,
         ) -> Result<ProjectedContainer, String> {
             Err("projection not needed".into())
+        }
+        /// The mock language calls its exported symbols public.
+        fn is_public(&self, symbol: &SymbolVersion) -> bool {
+            sace_engine::visibility_is_one_of(&symbol.visibility, &["exported"])
         }
     }
 

@@ -16,6 +16,8 @@
 //! deadline: a sidecar that stalls with its stdout open is killed and reaped instead of wedging
 //! repository startup forever.
 
+pub mod conventions;
+
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
     SymbolAnalysis,
@@ -954,6 +956,17 @@ impl StdioAdapter {
         Ok((new_body, replacements))
     }
 
+    /// The source conventions of `symbol`'s language, else of this sidecar's language
+    /// ([`conventions::for_language`]).
+    fn conventions_for(&self, symbol: &SymbolVersion) -> &'static conventions::Conventions {
+        let own = conventions::for_language(&symbol.language);
+        if *own == conventions::LEGACY {
+            conventions::for_language(&self.language)
+        } else {
+            own
+        }
+    }
+
     /// One-time import of an existing repository on disk into a SACE `Snapshot`.
     pub fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let val = self.call("import_repo", json!({ "repo_root": repo_root }))?;
@@ -1240,6 +1253,27 @@ impl LanguageAdapter for StdioAdapter {
             json!({ "repo_root": repo_root, "files": rel_paths }),
         )?;
         serde_json::from_value(val).map_err(|e| format!("failed to decode imported files: {e}"))
+    }
+
+    // `parse_in_memory` keeps the `RequiresDisk` default: the sidecar protocol's importers
+    // (`import_files`) read the checkout from disk (workspace manifests, module roots, include
+    // targets), so a sidecar has no single-file in-memory parse; callers fall back to a
+    // scratch-root `import_files`, which is exactly what a sidecar parse would need anyway.
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        self.conventions_for(symbol).is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        self.conventions_for(symbol).is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        self.conventions_for(symbol).skipped_test_markers(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        conventions::for_language(&self.language).test_probe_markers()
     }
 
     fn rename_symbol_body(

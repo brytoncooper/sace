@@ -1,10 +1,31 @@
-use crate::extract::{line_of, parse};
-use ruff_python_ast::token::TokenKind;
+//! Deterministic projection of a Python container back to source + a byte-exact `SymbolMap`.
+//!
+//! Child placement (methods inside their class) follows the shared structural scheme of
+//! [`sace_host::cut_children`] / [`sace_host::place_children`]: a class symbol's body is the
+//! class source with every extracted method's whole lines cut out (nothing left in their place),
+//! and each method's `order_rank` records its slot relative to the class's own statements
+//! (fields, docstring, nested classes). Projection re-parses the stored class body, places each
+//! method back at its slot, and appends a method without a slot rank (created later) at the end of
+//! the class suite after a blank line. A method always occupies whole lines: a line break is added
+//! before / after it only when its slot is not already at a line boundary, which never happens
+//! for an imported class, so `import(project(s))` is a fixed point and untouched files project
+//! byte-for-byte.
+//!
+//! Top-level declarations are concatenated; a line break separates two of them only when the
+//! projection does not already end a line AND the next declaration was not imported from the line
+//! the projection currently ends on (semicolon-joined statements, a BOM-prefixed first line), as
+//! recorded in its `source_line`.
+//!
+//! Migration: class bodies stored by adapter versions that embedded a per-method placeholder
+//! statement must be re-imported (`sync_from_git`, or re-promotion with `repo add-adapter`): this
+//! projector has no knowledge of the old placeholder text and would emit it verbatim.
+
+use crate::extract::{line_of, parse, statement_start};
+use ruff_python_ast::{Stmt, StmtClassDef};
 use ruff_text_size::Ranged;
+use sace_host::{MemberLayout, place_children};
 use sace_model::{Container, ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion};
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(crate) const METHOD_MARKER: &str = "pass  # sace:python-method=";
 
 pub(crate) fn members<'a>(snapshot: &'a Snapshot, container: &Container) -> Vec<&'a SymbolVersion> {
     let mut seen = BTreeSet::new();
@@ -19,6 +40,49 @@ pub(crate) fn members<'a>(snapshot: &'a Snapshot, container: &Container) -> Vec<
         (left.order_rank, &left.symbol_id).cmp(&(right.order_rank, &right.symbol_id))
     });
     members
+}
+
+/// End of a class statement's header (name, type parameters, bases): the member region of its
+/// suite starts right after it.
+pub(crate) fn class_header_end(class: &StmtClassDef) -> usize {
+    let mut end = class.name.end();
+    if let Some(params) = &class.type_params {
+        end = end.max(params.end());
+    }
+    if let Some(arguments) = &class.arguments {
+        end = end.max(arguments.end());
+    }
+    usize::from(end)
+}
+
+/// The member layout of a stored class body (its own statements; methods already cut out).
+fn stored_layout(body: &str) -> MemberLayout {
+    let whole = MemberLayout {
+        region: 0..body.len(),
+        own: Vec::new(),
+    };
+    let Some(parsed) = parse(body) else {
+        return whole;
+    };
+    let Some(Stmt::ClassDef(class)) = parsed.syntax().body.first() else {
+        return whole;
+    };
+    MemberLayout {
+        region: class_header_end(class).min(body.len())..body.len(),
+        own: class
+            .body
+            .iter()
+            .map(|statement| statement_start(statement)..usize::from(statement.end()))
+            .collect(),
+    }
+}
+
+/// Where methods without a slot rank go: after the last non-blank line of the class suite.
+fn suite_end(body: &str) -> usize {
+    let content = body.trim_end().len();
+    body.get(content..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(body.len(), |newline| content + newline + 1)
 }
 
 #[derive(Debug, Default)]
@@ -42,125 +106,99 @@ impl Projection {
         });
     }
 
-    fn line_boundary(&mut self, next: &str) {
-        if !self.text.is_empty()
-            && !self.text.ends_with('\n')
-            && !next.is_empty()
-            && !next.starts_with(['\n', '\r'])
-        {
+    fn ends_line(&self) -> bool {
+        self.text.is_empty() || self.text.ends_with(['\n', '\r'])
+    }
+
+    /// Start a new line unless the projection already ends one.
+    fn break_line(&mut self) {
+        if !self.ends_line() {
             self.push("\n", None, 0);
         }
     }
 
-    fn symbol(
-        &mut self,
-        symbol: &SymbolVersion,
-        children: &[&SymbolVersion],
-    ) -> Result<(), String> {
+    /// Separate the next top-level declaration (imported from `source_line`, if any).
+    fn separate(&mut self, source_line: Option<u32>) {
+        if source_line.is_some_and(|line| line == line_of(&self.text, self.text.len())) {
+            return;
+        }
+        self.break_line();
+    }
+
+    fn parent_fragment(&mut self, symbol: &SymbolVersion, from: usize, to: usize) {
         let body = &symbol.body;
-        let mut emitted = BTreeSet::new();
+        self.push(
+            body.get(from..to).unwrap_or_default(),
+            Some(&symbol.symbol_id),
+            line_of(body, from),
+        );
+    }
+
+    /// A method occupies whole lines; `rest` is the class text that follows its slot.
+    fn method(&mut self, child: &SymbolVersion, rest: &str) {
+        self.break_line();
+        self.push(&child.body, Some(&child.symbol_id), 1);
+        if !rest.is_empty() && !rest.starts_with(['\n', '\r']) {
+            self.break_line();
+        }
+    }
+
+    fn symbol(&mut self, symbol: &SymbolVersion, children: &[&SymbolVersion]) {
+        let body = &symbol.body;
+        if children.is_empty() {
+            self.push(body, Some(&symbol.symbol_id), 1);
+            return;
+        }
+        let ranks: Vec<u64> = children.iter().map(|child| child.order_rank).collect();
+        let offsets = place_children(body, &stored_layout(body), &ranks);
         let mut cursor = 0;
-        let comment_prefix = METHOD_MARKER
-            .strip_prefix("pass  ")
-            .ok_or("invalid Python anchor marker")?;
-        let parsed = parse(body).ok_or("Python symbol exceeds Ruff's byte limit")?;
-        let children: BTreeMap<_, _> = children
-            .iter()
-            .map(|child| (child.symbol_id.as_str(), *child))
-            .collect();
-        for comment in parsed
-            .tokens()
-            .iter()
-            .filter(|token| token.kind() == TokenKind::Comment)
-        {
-            let comment_start = usize::from(comment.start());
-            let Some(start) = comment_start.checked_sub(METHOD_MARKER.len() - comment_prefix.len())
-            else {
+        let mut unplaced = Vec::new();
+        for (child, offset) in children.iter().zip(offsets) {
+            let Some(offset) = offset else {
+                unplaced.push(*child);
                 continue;
             };
+            self.parent_fragment(symbol, cursor, offset);
+            self.method(child, body.get(offset..).unwrap_or_default());
+            cursor = offset;
+        }
+        if !unplaced.is_empty() {
+            let end = suite_end(body).max(cursor);
+            self.parent_fragment(symbol, cursor, end);
+            for child in unplaced {
+                self.break_line();
+                if !self.text.ends_with("\n\n") && !self.text.ends_with("\r\n\r\n") {
+                    self.push("\n", None, 0);
+                }
+                self.push(&child.body, Some(&child.symbol_id), 1);
+            }
             if !body
-                .get(start..)
-                .is_some_and(|remaining| remaining.starts_with(METHOD_MARKER))
+                .get(end..)
+                .unwrap_or_default()
+                .starts_with(['\n', '\r'])
             {
-                continue;
+                self.break_line();
             }
-            let tail = body.get(start + METHOD_MARKER.len()..).unwrap_or_default();
-            let length = tail
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count();
-            let id = tail.get(..length).unwrap_or_default();
-            let prefix = body.get(cursor..start).unwrap_or_default();
-            let indentation = prefix.rfind(['\n', '\r']).map_or(0, |index| index + 1);
-            let indent = prefix.get(indentation..).unwrap_or_default();
-            if !id.starts_with("sym_py_")
-                || indent.is_empty()
-                || !indent
-                    .bytes()
-                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\x0c'))
-            {
-                continue;
-            }
-            let line_offset = line_of(body, cursor);
-            cursor = start + METHOD_MARKER.len() + length;
-            if let Some(child) = children.get(id) {
-                if !emitted.insert(id) {
-                    return Err(format!(
-                        "duplicate Python method anchor {id} in {}",
-                        symbol.display_name
-                    ));
-                }
-                self.push(
-                    prefix.get(..indentation).unwrap_or_default(),
-                    Some(&symbol.symbol_id),
-                    line_offset,
-                );
-                self.push(&child.body, Some(id), 1);
-                // The native slice can begin with an inline comment after the method.
-                let next = body
-                    .get(cursor..)
-                    .unwrap_or_default()
-                    .trim_start_matches([' ', '\t', '\x0c']);
-                if !next.starts_with('#') {
-                    self.line_boundary(next);
-                }
-            } else {
-                self.push(prefix, Some(&symbol.symbol_id), line_offset);
-                self.push("pass", Some(&symbol.symbol_id), line_of(body, start));
-            }
+            cursor = end;
         }
-        self.push(
-            body.get(cursor..).unwrap_or_default(),
-            Some(&symbol.symbol_id),
-            line_of(body, cursor),
-        );
-        if let Some(child) = children
-            .values()
-            .find(|child| !emitted.contains(child.symbol_id.as_str()))
-        {
-            return Err(format!(
-                "missing Python method anchor {} in {}",
-                child.symbol_id, symbol.display_name
-            ));
-        }
-        Ok(())
+        self.parent_fragment(symbol, cursor, body.len());
     }
 }
 
-pub(crate) fn symbol_source(snapshot: &Snapshot, symbol: &SymbolVersion) -> Result<String, String> {
+pub(crate) fn symbol_source(snapshot: &Snapshot, symbol: &SymbolVersion) -> String {
     if symbol.kind != "class" {
-        return Ok(symbol.body.clone());
+        return symbol.body.clone();
     }
     let Some(container) = snapshot.containers.get(&symbol.container_id) else {
-        return Ok(symbol.body.clone());
+        return symbol.body.clone();
     };
     let children: Vec<_> = members(snapshot, container)
         .into_iter()
         .filter(|candidate| candidate.parent_id.as_deref() == Some(&symbol.symbol_id))
         .collect();
     let mut projected = Projection::default();
-    projected.symbol(symbol, &children)?;
-    Ok(projected.text)
+    projected.symbol(symbol, &children);
+    projected.text
 }
 
 pub(crate) fn project_container(
@@ -173,7 +211,7 @@ pub(crate) fn project_container(
         .ok_or_else(|| format!("Python container not found: {container_id}"))?;
     let mut projected = Projection::default();
     for header in &container.external_imports {
-        projected.line_boundary(header);
+        projected.break_line();
         projected.push(header, None, 0);
     }
     let ordered = members(snapshot, container);
@@ -187,21 +225,12 @@ pub(crate) fn project_container(
         .into_iter()
         .filter(|symbol| symbol.parent_id.is_none())
     {
-        // A BOM and semicolon-delimited native statements can share a source line.
-        let text = &projected.text;
-        let inline = text == "\u{feff}"
-            || (text.trim_end_matches([' ', '\t', '\x0c']).ends_with(';')
-                && symbol
-                    .source_line
-                    .is_some_and(|line| line == line_of(text, text.len())));
-        if !inline && !text.ends_with('\r') {
-            projected.line_boundary(&symbol.body);
-        }
+        projected.separate(symbol.source_line);
         if symbol.kind == "class" {
             let children = children
                 .remove(symbol.symbol_id.as_str())
                 .unwrap_or_default();
-            projected.symbol(symbol, &children)?;
+            projected.symbol(symbol, &children);
         } else {
             projected.push(&symbol.body, Some(&symbol.symbol_id), 1);
         }

@@ -18,7 +18,7 @@ pub(crate) fn no_test_classification(_: &sace_model::SymbolVersion, _: &str) -> 
 /// merge (clean, or with caller-supplied conflict `resolutions`) can never land a change that a
 /// staged commit of the same caller would be denied: the merged snapshot is checked against the
 /// target's pre-merge HEAD with exactly the rules of a commit ([`Self::check_change`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum PolicyContext<'a> {
     /// A write requested by an authenticated (or explicitly trusted) caller: every symbol and
     /// container the merge changes on the target is checked against `policy` and `caller`.
@@ -26,11 +26,33 @@ pub enum PolicyContext<'a> {
         policy: &'a RepoPolicy,
         caller: &'a CallerPolicyScope,
         classify: TestClassifier,
+        /// The adapter's own test recognition and test-disabling markers (`None`: no language
+        /// syntax is recognized, only kinds, paths and `classify`).
+        adapter: Option<&'a dyn crate::LanguageAdapter>,
     },
     /// Importing history that was already published outside SACE (a Git pull / sync of the
     /// tracking ref, or a host-driven `ours` auto-resolution of such an import). No caller
     /// authored the merged bodies, so there is no caller scope to check them against.
     TrustedImport,
+}
+
+impl std::fmt::Debug for PolicyContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Caller {
+                policy,
+                caller,
+                adapter,
+                ..
+            } => f
+                .debug_struct("Caller")
+                .field("policy", policy)
+                .field("caller", caller)
+                .field("adapter", &adapter.map(crate::LanguageAdapter::language))
+                .finish_non_exhaustive(),
+            Self::TrustedImport => f.write_str("TrustedImport"),
+        }
+    }
 }
 
 impl<'a> PolicyContext<'a> {
@@ -41,6 +63,7 @@ impl<'a> PolicyContext<'a> {
             policy,
             caller,
             classify: no_test_classification,
+            adapter: None,
         }
     }
 
@@ -48,10 +71,37 @@ impl<'a> PolicyContext<'a> {
     #[must_use]
     pub fn with_test_classifier(self, classify: TestClassifier) -> Self {
         match self {
-            Self::Caller { policy, caller, .. } => Self::Caller {
+            Self::Caller {
+                policy,
+                caller,
+                adapter,
+                ..
+            } => Self::Caller {
                 policy,
                 caller,
                 classify,
+                adapter,
+            },
+            Self::TrustedImport => Self::TrustedImport,
+        }
+    }
+
+    /// The same context with `adapter`'s own test recognition
+    /// ([`crate::LanguageAdapter::is_test`]) and test-disabling markers
+    /// ([`crate::LanguageAdapter::skipped_test_markers`]) for `deny_test_weakening`.
+    #[must_use]
+    pub fn with_adapter(self, adapter: &'a dyn crate::LanguageAdapter) -> Self {
+        match self {
+            Self::Caller {
+                policy,
+                caller,
+                classify,
+                ..
+            } => Self::Caller {
+                policy,
+                caller,
+                classify,
+                adapter: Some(adapter),
             },
             Self::TrustedImport => Self::TrustedImport,
         }
@@ -73,7 +123,10 @@ impl<'a> PolicyContext<'a> {
                 policy,
                 caller,
                 classify,
-            } => evaluation::check_snapshot_change(before, after, policy, caller, *classify),
+                adapter,
+            } => evaluation::check_snapshot_change(
+                before, after, policy, caller, *classify, *adapter,
+            ),
             Self::TrustedImport => Ok(()),
         }
     }
@@ -161,6 +214,10 @@ mod evaluation {
     /// A before/after view of one path or symbol touched by a transaction.
     pub(crate) struct PolicyEdit<'a> {
         pub(crate) classify: super::TestClassifier,
+        /// The adapter's own test recognition and test-disabling markers
+        /// ([`crate::LanguageAdapter::is_test`], [`crate::LanguageAdapter::skipped_test_markers`]).
+        /// `None` (container-only checks) recognizes no language syntax.
+        pub(crate) adapter: Option<&'a dyn crate::LanguageAdapter>,
         pub(crate) path: &'a str,
         pub(crate) before: Option<&'a SymbolVersion>,
         pub(crate) after: Option<&'a SymbolVersion>,
@@ -301,27 +358,27 @@ mod evaluation {
         Ok(())
     }
 
-    fn is_test(symbol: &SymbolVersion, path: &str, classify: super::TestClassifier) -> bool {
+    fn is_test(symbol: &SymbolVersion, path: &str, edit: &PolicyEdit<'_>) -> bool {
         symbol.kind.eq_ignore_ascii_case("test")
-            || classify(symbol, path)
+            || (edit.classify)(symbol, path)
+            || edit.adapter.is_some_and(|adapter| adapter.is_test(symbol))
             || path
                 .split('/')
                 .any(|part| matches!(part, "test" | "tests" | "__tests__"))
     }
 
-    fn weakens_test(before: &str, after: &str) -> bool {
-        const MARKERS: [&str; 5] = [
-            "#[ignore]",
-            ".skip(",
-            "pytest.mark.skip",
-            "xfail",
-            "#[ignore ",
-        ];
-        before != after
-            && ((!empty_body(before) && empty_body(after))
-                || MARKERS
-                    .iter()
-                    .any(|marker| after.matches(marker).count() > before.matches(marker).count()))
+    /// Whether `after` disables `before`'s test: it empties a non-empty executable body, or the
+    /// adapter counts more test-disabling markers in it ([`crate::LanguageAdapter::skipped_test_markers`]).
+    fn weakens_test(
+        adapter: Option<&dyn crate::LanguageAdapter>,
+        before: &SymbolVersion,
+        after: &SymbolVersion,
+    ) -> bool {
+        before.body != after.body
+            && ((!empty_body(&before.body) && empty_body(&after.body))
+                || adapter.is_some_and(|adapter| {
+                    adapter.skipped_test_markers(after) > adapter.skipped_test_markers(before)
+                }))
     }
 
     fn empty_body(body: &str) -> bool {
@@ -409,11 +466,9 @@ mod evaluation {
         };
         if policy.deny_test_weakening
             && before.is_some_and(|old| {
-                test_container
-                    || is_test(old, path, edit.classify)
-                    || is_test(after, path, edit.classify)
+                test_container || is_test(old, path, edit) || is_test(after, path, edit)
             })
-            && before.is_some_and(|old| weakens_test(&old.body, &after.body))
+            && before.is_some_and(|old| weakens_test(edit.adapter, old, after))
         {
             return Err(violation(
                 edit,
@@ -437,6 +492,7 @@ mod evaluation {
         }
         let edit = PolicyEdit {
             classify: crate::policy::no_test_classification,
+            adapter: None,
             path,
             before: None,
             after: None,
@@ -530,6 +586,7 @@ mod evaluation {
             {
                 let source = PolicyEdit {
                     classify,
+                    adapter,
                     path: &old.path_meta,
                     before,
                     after: Some(after),
@@ -566,6 +623,7 @@ mod evaluation {
             }
             let edit = PolicyEdit {
                 classify,
+                adapter,
                 path: &next.path_meta,
                 before,
                 after: Some(after),
@@ -585,6 +643,7 @@ mod evaluation {
             {
                 let edit = PolicyEdit {
                     classify,
+                    adapter,
                     path: &old.path_meta,
                     before: None,
                     after: None,
@@ -614,6 +673,7 @@ mod evaluation {
             };
             let edit = PolicyEdit {
                 classify,
+                adapter,
                 path: &after.path_meta,
                 before: None,
                 after: None,
@@ -646,6 +706,7 @@ mod evaluation {
         policy: &RepoPolicy,
         caller: &CallerPolicyScope,
         classify: super::TestClassifier,
+        adapter: Option<&dyn crate::LanguageAdapter>,
     ) -> Result<(), Box<PolicyViolation>> {
         use std::collections::BTreeSet;
 
@@ -669,6 +730,7 @@ mod evaluation {
                 {
                     let edit = PolicyEdit {
                         classify,
+                        adapter,
                         path: &container.path_meta,
                         before: Some(old),
                         after: None,
@@ -703,6 +765,7 @@ mod evaluation {
             {
                 let source = PolicyEdit {
                     classify,
+                    adapter,
                     path: &prev.path_meta,
                     before: old,
                     after: Some(new),
@@ -738,6 +801,7 @@ mod evaluation {
             };
             let edit = PolicyEdit {
                 classify,
+                adapter,
                 path: &next.path_meta,
                 before: old,
                 after: Some(new),
@@ -767,6 +831,7 @@ mod evaluation {
             if let Some(old) = old.filter(|old| new.is_none_or(|n| n.path_meta != old.path_meta)) {
                 let edit = PolicyEdit {
                     classify,
+                    adapter,
                     path: &old.path_meta,
                     before: None,
                     after: None,
@@ -786,6 +851,7 @@ mod evaluation {
                 .collect();
             let edit = PolicyEdit {
                 classify,
+                adapter,
                 path: &new.path_meta,
                 before: None,
                 after: None,
@@ -900,15 +966,28 @@ mod evaluation {
         }
 
         #[test]
-        fn test_weakening_reports_each_marker_and_body_removal() {
+        fn test_weakening_reports_adapter_markers_and_body_removal() {
+            use crate::adapter::test_support::VocabAdapter;
+            let toy = VocabAdapter::default();
             let original = "fn check() { assert!(valid()); }";
-            for marker in ["#[ignore]", ".skip(", "pytest.mark.skip", "xfail"] {
-                assert!(weakens_test(original, &format!("{marker} {original}")));
+            let before = symbol("function", original);
+            // Test-disabling markers are the adapter's call: the engine knows no syntax.
+            let skipped = symbol("function", &format!("@@skip {original}"));
+            assert!(weakens_test(Some(&toy), &before, &skipped));
+            assert!(!weakens_test(None, &before, &skipped));
+            let twice = symbol("function", &format!("@@skip @@skip {original}"));
+            assert!(weakens_test(Some(&toy), &skipped, &twice));
+            assert!(!weakens_test(Some(&toy), &twice, &skipped));
+            for foreign in ["#[ignore]", ".skip(", "pytest.mark.skip", "xfail"] {
+                let other = symbol("function", &format!("{foreign} {original}"));
+                assert!(!weakens_test(Some(&toy), &before, &other), "{foreign}");
             }
-            assert!(weakens_test(original, "fn check() { }"));
+            let emptied = symbol("function", "fn check() { }");
+            assert!(weakens_test(None, &before, &emptied));
             assert!(weakens_test(
-                "def test_check():\n    assert valid()",
-                "def test_check():\n    pass"
+                None,
+                &symbol("function", "def test_check():\n    assert valid()"),
+                &symbol("function", "def test_check():\n    pass")
             ));
             let before = symbol("function", original);
             let after = symbol("function", "");
@@ -922,6 +1001,42 @@ mod evaluation {
                     .expect_err("test container");
             assert_eq!(error.code, "test_weakening");
             assert!(error.fix_hint.contains("restore its executable body"));
+        }
+
+        /// Outside test directories, only the adapter knows a symbol is a test by its syntax.
+        #[test]
+        fn adapter_recognizes_tests_outside_test_paths() {
+            use crate::adapter::test_support::VocabAdapter;
+            let toy = VocabAdapter::default();
+            let before = symbol("function", "@@check fn check() { assert!(valid()); }");
+            let after = symbol(
+                "function",
+                "@@check @@skip fn check() { assert!(valid()); }",
+            );
+            let policy = RepoPolicy {
+                deny_test_weakening: true,
+                ..RepoPolicy::default()
+            };
+            let caller = CallerPolicyScope::unrestricted_admin();
+            let plain = test_edit("src/check.toy", Some(&before), Some(&after));
+            assert!(evaluate_stage_policy(&policy, &caller, &plain).is_ok());
+            let adapted = PolicyEdit {
+                adapter: Some(&toy),
+                ..test_edit("src/check.toy", Some(&before), Some(&after))
+            };
+            assert_eq!(
+                evaluate_stage_policy(&policy, &caller, &adapted)
+                    .expect_err("adapter test")
+                    .code,
+                "test_weakening"
+            );
+            let production = symbol("function", "fn check() { assert!(valid()); }");
+            let disabled = symbol("function", "@@skip fn check() { assert!(valid()); }");
+            let not_a_test = PolicyEdit {
+                adapter: Some(&toy),
+                ..test_edit("src/check.toy", Some(&production), Some(&disabled))
+            };
+            assert!(evaluate_stage_policy(&policy, &caller, &not_a_test).is_ok());
         }
 
         #[test]
@@ -946,12 +1061,14 @@ mod evaluation {
             for edit in [
                 PolicyEdit {
                     classify: crate::policy::no_test_classification,
+                    adapter: None,
                     imports: &imports,
                     ..test_edit("core/x", None, None)
                 },
                 test_edit("core/x", None, Some(&test)),
                 PolicyEdit {
                     classify: crate::policy::no_test_classification,
+                    adapter: None,
                     dependency_paths: &targets,
                     ..test_edit("core/x", None, None)
                 },
@@ -1033,6 +1150,7 @@ mod evaluation {
         ) -> PolicyEdit<'a> {
             PolicyEdit {
                 classify: crate::policy::no_test_classification,
+                adapter: None,
                 path,
                 before,
                 after,

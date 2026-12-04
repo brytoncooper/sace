@@ -11,6 +11,7 @@ use std::path::Path;
 mod boundary;
 mod compat;
 mod contract;
+pub mod conventions;
 mod discover;
 mod extract;
 mod project;
@@ -67,7 +68,7 @@ impl LanguageAdapter for PyAdapter {
                     return None;
                 }
                 let parent = overlay.symbols.get(id).filter(|symbol| symbol.alive)?;
-                let source = project::symbol_source(&overlay, parent).ok()?;
+                let source = project::symbol_source(&overlay, parent);
                 let parsed = extract::Facts::parse_one(&source).ok()?;
                 let contract = parsed.contract?;
                 if parent.contract == contract {
@@ -130,7 +131,7 @@ impl LanguageAdapter for PyAdapter {
         snapshot: &Snapshot,
         symbol: &SymbolVersion,
     ) -> Result<SymbolAnalysis, String> {
-        let body = project::symbol_source(snapshot, symbol)?;
+        let body = project::symbol_source(snapshot, symbol);
         let (source, parsed, offset) =
             extract::parse_body(&body).ok_or("Python symbol exceeds Ruff's byte limit")?;
         let statements = extract::declarations(parsed.syntax(), offset);
@@ -256,6 +257,39 @@ impl LanguageAdapter for PyAdapter {
             .retain(|_, symbol| snapshot.containers.contains_key(&symbol.container_id));
         resolve::link(None, &mut snapshot, &roots);
         Ok(snapshot)
+    }
+
+    /// [`Self::import_files`] of a root holding only `content` at `path`, read from memory. Such
+    /// a root has no `pyproject.toml`, so no source roots are configured either.
+    fn parse_in_memory(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Snapshot, sace_engine::InMemoryParseError> {
+        let files = discover::load_in_memory(path, content);
+        let mut snapshot = extract::import_texts(
+            files
+                .iter()
+                .map(|(path, source)| (path.as_str(), source.as_str())),
+        );
+        resolve::link(None, &mut snapshot, &BTreeSet::new());
+        Ok(snapshot)
+    }
+
+    fn is_public(&self, symbol: &SymbolVersion) -> bool {
+        conventions::is_public(symbol)
+    }
+
+    fn is_test(&self, symbol: &SymbolVersion) -> bool {
+        conventions::is_test(symbol)
+    }
+
+    fn skipped_test_markers(&self, symbol: &SymbolVersion) -> usize {
+        conventions::skipped_test_markers(symbol)
+    }
+
+    fn test_probe_markers(&self) -> Vec<String> {
+        conventions::test_probe_markers()
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

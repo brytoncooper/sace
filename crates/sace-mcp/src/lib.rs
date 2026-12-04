@@ -37,7 +37,6 @@ use sace_model::{Container, ContainerId, Contract, Diagnostic, EdgeKind, SymbolI
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use test_runner::{Materialization, ProjectionMode};
 
@@ -157,10 +156,15 @@ fn to_json<T: Serialize>(value: T) -> Result<Value, String> {
 /// `base..target` wave (omitted when it cannot be computed, so it never blocks an export).
 fn export_pr_reply(
     store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
     report: sace_git::pr::ExportPrReport,
 ) -> Result<Value, String> {
-    let consolidation =
-        seam_signals::export_consolidation(store, &report.base_commit_id, &report.target_commit_id);
+    let consolidation = seam_signals::export_consolidation(
+        store,
+        adapter,
+        &report.base_commit_id,
+        &report.target_commit_id,
+    );
     let mut reply = to_json(report)?;
     if let (Some(consolidation), Some(object)) = (consolidation, reply.as_object_mut()) {
         object.insert("consolidation".into(), consolidation);
@@ -371,8 +375,9 @@ impl McpServer {
     }
 
     /// The ids the adapter's OWN importer assigns to a file at `path` (and to the single
-    /// declaration `body` in it): `body` (or an empty file) is written to `path` in a scratch dir
-    /// and imported with `import_files`. Authored containers / symbols therefore get exactly the
+    /// declaration `body` in it): `body` (or an empty file) is parsed as `path`
+    /// ([`LanguageAdapter::parse_in_memory`], else `import_files` over a scratch dir for
+    /// adapters that need disk). Authored containers / symbols therefore get exactly the
     /// ids a later re-import (`sync_from_git` of the exported file) produces, so untouched
     /// callers keep resolving. `None` when the adapter cannot import (callers fall back).
     fn importer_ids(
@@ -381,13 +386,11 @@ impl McpServer {
         body: Option<(&str, &str, &str)>,
     ) -> Option<(String, Option<SymbolId>)> {
         sace_engine::validate_container_path(path).ok()?;
-        let scratch = test_runner::ScratchDir::create().ok()?;
-        let file = scratch.path().join(path);
-        fs::create_dir_all(file.parent()?).ok()?;
-        fs::write(&file, body.map_or("", |(text, _, _)| text)).ok()?;
-        let snap = adapter
-            .import_files(&scratch.path().to_string_lossy(), &[path.to_string()])
-            .ok()?;
+        let files = BTreeMap::from([(
+            path.to_string(),
+            body.map_or("", |(text, _, _)| text).to_string(),
+        )]);
+        let snap = write_file::parse_file(adapter, &files, path).ok()?;
         let cid = snap
             .containers
             .values()
@@ -450,16 +453,10 @@ impl McpServer {
             (overlay.symbols[a].order_rank, a).cmp(&(overlay.symbols[b].order_rank, b))
         });
         let projected = adapter.project_container(&overlay, cid).ok()?;
-        let scratch = test_runner::ScratchDir::create().ok()?;
-        for (rel, text) in projected.files {
-            sace_engine::validate_container_path(&rel).ok()?;
-            let file = scratch.path().join(rel);
-            fs::create_dir_all(file.parent()?).ok()?;
-            fs::write(file, text).ok()?;
+        for rel in projected.files.keys() {
+            sace_engine::validate_container_path(rel).ok()?;
         }
-        let imported = adapter
-            .import_files(&scratch.path().to_string_lossy(), &[path])
-            .ok()?;
+        let imported = write_file::parse_file(adapter, &projected.files, &path).ok()?;
         let mut matches = imported.symbols.values().filter(|candidate| {
             candidate.language == symbol.language
                 // Importers can suffix duplicate names to represent existing source.
@@ -2156,7 +2153,8 @@ impl McpServer {
                         )?;
                         let caller = self.commit_engine.caller_policy_scope().clone();
                         let context = sace_engine::PolicyContext::caller(&policy, &caller)
-                            .with_test_classifier(self.commit_engine.test_classifier());
+                            .with_test_classifier(self.commit_engine.test_classifier())
+                            .with_adapter(adapter);
                         match MergeEngine::merge_into_ref_with_resolutions(
                             store,
                             adapter,
@@ -2890,8 +2888,10 @@ impl McpServer {
                     })
             }
 
-            "find_impacted_tests" => self.find_impacted_tests_tool(store, &req.params, ref_name),
-            "diff_refs" => Self::diff_refs(store, &req.params),
+            "find_impacted_tests" => {
+                self.find_impacted_tests_tool(store, adapter, &req.params, ref_name)
+            }
+            "diff_refs" => Self::diff_refs(store, adapter, &req.params),
             "diff_tx" => self.diff_tx(store, adapter, &req.params),
             "preview_tx" => self.preview_tx(store, adapter, &req.params),
 
@@ -2999,7 +2999,13 @@ impl McpServer {
         let warnings = Self::head_snapshot_id(store, warning_ref)
             .map(|snap_id| {
                 self.session_cursor(&req.session_id)
-                    .on_tool_call_store_for_ref(store, warning_ref, &snap_id, &returned_reads)
+                    .on_tool_call_store_for_ref(
+                        store,
+                        adapter,
+                        warning_ref,
+                        &snap_id,
+                        &returned_reads,
+                    )
             })
             .unwrap_or_default();
 

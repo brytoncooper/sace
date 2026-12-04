@@ -3,16 +3,25 @@
 use axum::Router;
 use axum::body::Body;
 use http::{Request, Response, StatusCode};
+use sace_server::auth::AgentClaims;
+use sace_server::mcp_http::{self, McpBackend, McpEnv, McpSessionSeen};
 use sace_server::registry::{RegistryConfig, RepoRegistry};
-use sace_server::{AppState, ServerConfig, auth, build_router, metrics};
+use sace_server::{AppState, ServerConfig, auth, metrics};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use tower::ServiceExt as _;
+
+/// Hang guard of the test thread's waits. Only a regression (a request stuck behind the held
+/// cold open) gets near it; the proof itself is the gate's ordering, not elapsed time.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+/// Longest a held cold open waits for the gate: far beyond [`HANG_GUARD`], so a request that
+/// waited for it fails the guard first instead of passing late.
+const GATE_LIMIT: Duration = Duration::from_mins(2);
 
 const ADAPTER: &str = r"
 import json
@@ -68,7 +77,9 @@ impl Fixture {
         }
     }
 
-    fn router(&self) -> (Router, String) {
+    /// The MCP transport over the production [`AppState`] env, with every `repo-a` lookup held
+    /// at the returned gate (each reports itself on the receiver first).
+    fn gated_router(&self) -> (Router, String, Arc<Gate>, mpsc::Receiver<()>) {
         let auth = Arc::new(auth::TokenStore::new());
         let token = auth
             .mint_token(
@@ -87,7 +98,73 @@ impl Fixture {
             Arc::clone(&self.registry),
             Arc::new(metrics::ServerMetrics::new()),
         );
-        (build_router(state), token)
+        let gate = Arc::new(Gate::default());
+        let (entered, held) = mpsc::channel();
+        let env = GatedEnv {
+            inner: state,
+            gate: Arc::clone(&gate),
+            entered,
+        };
+        (
+            mcp_http::router::<GatedEnv>().with_state(env),
+            token,
+            gate,
+            held,
+        )
+    }
+}
+
+/// Holds every waiting call until the test opens it (bounded by [`GATE_LIMIT`]).
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn wait(&self) {
+        let open = self.open.lock().unwrap();
+        drop(
+            self.opened
+                .wait_timeout_while(open, GATE_LIMIT, |open| !*open)
+                .unwrap(),
+        );
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// The production env, except that `repo-a`'s repo lookup (its cold open, run by the transport)
+/// reports itself and then stays blocked until the test opens the gate.
+#[derive(Clone)]
+struct GatedEnv {
+    inner: AppState,
+    gate: Arc<Gate>,
+    entered: mpsc::Sender<()>,
+}
+
+impl McpEnv for GatedEnv {
+    fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
+        self.inner.authenticate(bearer_token)
+    }
+
+    fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
+        if repo_id == "repo-a" {
+            let _ = self.entered.send(());
+            self.gate.wait();
+        }
+        self.inner.repo_backend(repo_id)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
+    }
+
+    fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
+        self.inner.record_mcp_session(seen);
     }
 }
 
@@ -152,32 +229,44 @@ async fn initialize(router: Router, repo: &str, token: &str) -> Response<Body> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_cold_open_leaves_tokio_workers_available_for_another_repo() {
     let fixture = Fixture::new();
-    let (router, token) = fixture.router();
-    // Ensure both request tasks are on separate workers before starting either request.
-    let start = Arc::new(Barrier::new(3));
+    let (router, token, gate, held) = fixture.gated_router();
+    // As many held cold opens of `repo-a` as there are Tokio workers: if the transport ran the
+    // repo lookup on a worker instead of a blocking thread, these two would occupy both.
     let slow: Vec<_> = (0..2)
         .map(|_| {
-            let (router, token, start) = (router.clone(), token.clone(), Arc::clone(&start));
-            tokio::spawn(async move {
-                start.wait();
-                initialize(router, "repo-a", &token).await.status()
-            })
+            let (router, token) = (router.clone(), token.clone());
+            tokio::spawn(async move { initialize(router, "repo-a", &token).await.status() })
         })
         .collect();
+    // The test body runs on the runtime's own thread, not a worker, so these blocking waits
+    // (and the deadline below) still run if every worker is stuck.
+    for _ in 0..2 {
+        held.recv_timeout(HANG_GUARD)
+            .expect("repo-a's MCP initialize never reached its repo lookup");
+    }
 
-    start.wait();
-    // The test thread's deadline still runs if all Tokio workers are blocked.
-    let (completed, result) = std::sync::mpsc::sync_channel(1);
+    let (completed, result) = mpsc::sync_channel(1);
     let fast = tokio::spawn(async move {
         let status = initialize(router, "repo-b", &token).await.status();
         let _ = completed.send(status);
     });
-    let status = result.recv_timeout(Duration::from_millis(200));
+    // `repo-a` stays held until `repo-b` answered (or the guard trips): a `repo-b` request that
+    // waited for a worker held by `repo-a` cannot answer before the gate opens.
+    let status = result.recv_timeout(HANG_GUARD);
+    let slow_finished = slow.iter().filter(|task| task.is_finished()).count();
+    gate.open();
     for request in slow {
         assert_eq!(request.await.unwrap(), StatusCode::OK);
     }
     fast.await.unwrap();
-    assert_eq!(status.unwrap(), StatusCode::OK);
+    assert_eq!(
+        status.expect("repo-b's MCP initialize waited behind repo-a's held cold open"),
+        StatusCode::OK
+    );
+    assert_eq!(
+        slow_finished, 0,
+        "a held repo-a cold open finished before the gate opened"
+    );
     assert!(
         !fixture.startups.exists(),
         "initializing MCP started an adapter"

@@ -1,14 +1,28 @@
+//! TypeScript / JavaScript import and projection.
+//!
+//! Class methods and the bindings of a multi-binding `const a = 1, b = 2;` are child symbols of
+//! their class / binding group. A parent's stored body is its OWN source with every child cut
+//! out (no marker text); each child's slot is its `order_rank`, the shared structural scheme of
+//! [`sace_host::cut_children`] / [`sace_host::place_children`]: for a class, relative to the
+//! class body braces and its own (non-method) elements, re-derived by parsing the stored body;
+//! for a binding group, relative to the group text. A child without a slot rank (created later)
+//! is appended before the class's closing `}` / after the group's last binding.
+//!
+//! Migration: bodies stored by adapter versions that embedded per-method marker comments in the
+//! parent are not rewritten in place; re-import those containers (`sync_from_git`) so the stored
+//! parents and child ranks follow this scheme.
+
 use crate::LANGUAGE;
-use crate::extract::{DeclarationSpan, inspect, line_at};
+use crate::extract::{DeclarationSpan, inspect, line_at, stored_class_layout};
 use oxc_span::SourceType;
+use sace_host::{MemberLayout, cut_children, is_slot_rank, place_children};
 use sace_model::{
     Container, ContainerId, Contract, ProjectedContainer, Snapshot, SymbolId, SymbolMapEntry,
     SymbolVersion, sha256_hex,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Component, Path};
-
-const METHOD_SLOT: &str = "/*__sace_ts_method:";
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -84,47 +98,48 @@ impl ImportedFile<'_> {
 
     fn declaration(&mut self, mut declaration: DeclarationSpan) {
         let mut symbol = self.declaration_symbol(&declaration);
-        let mut children = Vec::new();
-        let mut cursor = declaration.start;
-        for child in declaration.children.drain(..) {
-            let Some(gap) = self.text.get(cursor as usize..child.start as usize) else {
-                continue;
-            };
-            let Some(body) = self.text.get(child.start as usize..child.span.end as usize) else {
-                continue;
-            };
-            let mut child_symbol = self.declaration_symbol(&child);
-            child_symbol.parent_id = Some(symbol.symbol_id.clone());
-            child_symbol.body = body.to_string();
-            Self::append_layout_text(&mut symbol.body, gap);
-            symbol.body.push_str(METHOD_SLOT);
-            symbol.body.push_str(&child_symbol.symbol_id);
-            symbol.body.push_str("__*/");
-            children.push(child_symbol);
-            cursor = child.span.end;
-        }
-        if let Some(rest) = self
+        let base = declaration.start as usize;
+        let text = self
             .text
-            .get(cursor as usize..declaration.span.end as usize)
-        {
-            if matches!(declaration.kind, "class" | "binding_group") {
-                Self::append_layout_text(&mut symbol.body, rest);
-            } else {
-                symbol.body.push_str(rest);
-            }
+            .get(base..declaration.span.end as usize)
+            .unwrap_or_default();
+        let spans = std::mem::take(&mut declaration.children);
+        let cut = declaration
+            .layout
+            .as_ref()
+            .filter(|_| !spans.is_empty())
+            .and_then(|layout| {
+                let local = |range: &Range<usize>| {
+                    Some(range.start.checked_sub(base)?..range.end.checked_sub(base)?)
+                };
+                let layout = MemberLayout {
+                    region: local(&layout.region)?,
+                    own: layout.own.iter().map(local).collect::<Option<_>>()?,
+                };
+                let ranges = spans
+                    .iter()
+                    .map(|child| local(&(child.start as usize..child.span.end as usize)))
+                    .collect::<Option<Vec<_>>>()?;
+                let cut = cut_children(text, &layout, &ranges)?;
+                Some((cut, ranges))
+            });
+        let Some((cut, ranges)) = cut else {
+            // No structural slot for some child: the declaration stays ONE symbol.
+            symbol.body = text.to_string();
+            self.push(symbol);
+            return;
+        };
+        symbol.body = cut.reduced;
+        let mut children = Vec::with_capacity(spans.len());
+        for ((child, range), rank) in spans.iter().zip(ranges).zip(cut.ranks) {
+            let mut child_symbol = self.declaration_symbol(child);
+            child_symbol.parent_id = Some(symbol.symbol_id.clone());
+            child_symbol.body = text.get(range).unwrap_or_default().to_string();
+            children.push((child_symbol, rank));
         }
         self.push(symbol);
-        for child in children {
-            self.push(child);
-        }
-    }
-
-    fn append_layout_text(body: &mut String, text: &str) {
-        // A marker-like substring in original source is always literal.
-        if text.contains(METHOD_SLOT) {
-            body.push_str(&text.replace(METHOD_SLOT, &format!("{METHOD_SLOT}!")));
-        } else {
-            body.push_str(text);
+        for (child, rank) in children {
+            self.push_ranked(child, Some(rank));
         }
     }
 
@@ -162,11 +177,18 @@ impl ImportedFile<'_> {
         symbol
     }
 
-    fn push(&mut self, mut symbol: SymbolVersion) {
-        symbol.order_rank = u64::try_from(self.symbols.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1)
-            .saturating_mul(1024);
+    fn push(&mut self, symbol: SymbolVersion) {
+        self.push_ranked(symbol, None);
+    }
+
+    /// Push `symbol` with its slot `rank` (a child), else the next sequential rank.
+    fn push_ranked(&mut self, mut symbol: SymbolVersion, rank: Option<u64>) {
+        symbol.order_rank = rank.unwrap_or_else(|| {
+            u64::try_from(self.symbols.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1)
+                .saturating_mul(1024)
+        });
         symbol.rehash();
         self.symbols.push(symbol);
     }
@@ -244,113 +266,135 @@ impl Projection {
         }
     }
 
-    fn class(&mut self, symbol: &SymbolVersion, children: &[&SymbolVersion]) {
-        let (slots, tail) = Self::child_slots(&symbol.body);
-        let mut line = 1u32;
-        let mut used = BTreeSet::new();
-        for (before, id) in slots {
-            self.push(&before, Some(symbol), line);
-            if let Some(child) = children.iter().find(|child| child.symbol_id == id) {
-                self.push(&child.body, Some(child), 1);
-                used.insert(id);
-            }
-            line = line.saturating_add(line_at(&before, before.len()).saturating_sub(1));
-        }
+    /// `body[from..to]`, a fragment of `parent`'s own text.
+    fn parent_text(&mut self, body: &str, range: Range<usize>, parent: &SymbolVersion) {
+        let line = line_at(body, range.start);
+        self.push(body.get(range).unwrap_or_default(), Some(parent), line);
+    }
 
-        let mut additions = children
+    /// The children with a slot rank at their placed offsets in `body`, then the others.
+    fn placed<'s>(
+        body: &str,
+        layout: &MemberLayout,
+        children: &[&'s SymbolVersion],
+    ) -> (Vec<(usize, &'s SymbolVersion)>, Vec<&'s SymbolVersion>) {
+        let (slotted, additions): (Vec<&SymbolVersion>, Vec<&SymbolVersion>) = children
             .iter()
-            .filter(|child| !used.contains(child.symbol_id.as_str()))
-            .peekable();
-        if additions.peek().is_none() {
-            self.push(&tail, Some(symbol), line);
-        } else if let Some(close) = tail.rfind('}') {
-            self.push(&tail[..close], Some(symbol), line);
+            .copied()
+            .partition(|child| is_slot_rank(child.order_rank));
+        let ranks: Vec<u64> = slotted.iter().map(|child| child.order_rank).collect();
+        let placed = place_children(body, layout, &ranks)
+            .into_iter()
+            .zip(slotted)
+            .filter_map(|(offset, child)| Some((offset?, child)))
+            .collect();
+        (placed, additions)
+    }
+
+    fn class(
+        &mut self,
+        symbol: &SymbolVersion,
+        children: &[&SymbolVersion],
+        source_type: SourceType,
+    ) {
+        let body = symbol.body.as_str();
+        let layout = stored_class_layout(body, source_type);
+        let close = layout
+            .as_ref()
+            .map(|layout| layout.region.end)
+            .or_else(|| body.rfind('}'));
+        let layout = layout.unwrap_or(MemberLayout {
+            region: 0..body.len(),
+            own: Vec::new(),
+        });
+        let (placed, additions) = Self::placed(body, &layout, children);
+        let mut cursor = 0;
+        for (offset, child) in placed {
+            self.parent_text(body, cursor..offset, symbol);
+            self.push(&child.body, Some(child), 1);
+            cursor = offset;
+        }
+        if !additions.is_empty() {
+            // New methods go before the class's closing `}`, each on its own line.
+            if let Some(close) = close.filter(|close| *close >= cursor) {
+                self.parent_text(body, cursor..close, symbol);
+                cursor = close;
+            }
             for child in additions {
                 self.line_boundary();
                 self.push(&child.body, Some(child), 1);
             }
             self.line_boundary();
-            let line = line.saturating_add(line_at(&tail, close).saturating_sub(1));
-            self.push(&tail[close..], Some(symbol), line);
-        } else {
-            self.push(&tail, Some(symbol), line);
         }
-    }
-
-    fn child_slots(mut body: &str) -> (Vec<(String, &str)>, String) {
-        let mut slots = Vec::new();
-        let mut raw = String::new();
-        while let Some((before, slot)) = body.split_once(METHOD_SLOT) {
-            raw.push_str(before);
-            if let Some((id, after)) = slot.split_once("__*/")
-                && id.len() == 16
-                && id.starts_with("sym_")
-                && id[4..].bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                slots.push((std::mem::take(&mut raw), id));
-                body = after;
-            } else {
-                raw.push_str(METHOD_SLOT);
-                body = slot.strip_prefix('!').unwrap_or(slot);
-            }
-        }
-        raw.push_str(body);
-        (slots, raw)
+        self.parent_text(body, cursor..body.len(), symbol);
     }
 
     fn binding_group(&mut self, body: &str, children: &[&SymbolVersion]) {
         if children.is_empty() {
             return;
         }
-        let (slots, tail) = Self::child_slots(body);
-        let mut has_binding = false;
-        let mut used = BTreeSet::new();
-        for (index, (before, id)) in slots.into_iter().enumerate() {
-            let child = children.iter().find(|child| child.symbol_id == id);
-            if index > 0
-                && !(has_binding && child.is_some())
-                && let Some(comma) = Self::separator_comma(&before)
-            {
-                self.push(&before[..comma], None, 0);
-                self.push(&before[comma + 1..], None, 0);
-            } else {
-                self.push(&before, None, 0);
-            }
-            if let Some(child) = child {
-                self.push(&child.body, Some(child), 1);
-                used.insert(id);
-                has_binding = true;
-            }
-        }
-        for child in children
-            .iter()
-            .filter(|child| !used.contains(child.symbol_id.as_str()))
-        {
-            if has_binding {
-                self.push(", ", None, 0);
-            }
+        let layout = MemberLayout {
+            region: 0..body.len(),
+            own: Vec::new(),
+        };
+        let (mut placed, additions) = Self::placed(body, &layout, children);
+        // New bindings follow the last placed one, else go before the statement's `;`.
+        let at = placed
+            .last()
+            .map(|(offset, _)| *offset)
+            .or_else(|| body.rfind(';'))
+            .unwrap_or(body.len());
+        placed.extend(additions.into_iter().map(|child| (at, child)));
+        // The group's own text holds one separator comma per original binding boundary:
+        // exactly one is kept between two live bindings, none before the first or after the last.
+        let mut cursor = 0;
+        for (index, (offset, child)) in placed.into_iter().enumerate() {
+            self.separator(body.get(cursor..offset).unwrap_or_default(), index > 0);
             self.push(&child.body, Some(child), 1);
-            has_binding = true;
+            cursor = offset;
         }
-        self.push(&tail, None, 0);
+        self.separator(body.get(cursor..).unwrap_or_default(), false);
     }
 
-    fn separator_comma(gap: &str) -> Option<usize> {
-        let mut rest = gap;
-        loop {
-            rest = rest.trim_start();
-            if rest.starts_with(',') {
-                return Some(gap.len() - rest.len());
+    /// Push a binding group's layout `gap`, keeping only its first separator comma when
+    /// `between` two bindings (adding one when it has none) and dropping every comma otherwise.
+    fn separator(&mut self, gap: &str, between: bool) {
+        let commas = Self::separator_commas(gap);
+        if between && commas.is_empty() {
+            self.push(", ", None, 0);
+        }
+        let mut cursor = 0;
+        for (index, comma) in commas.into_iter().enumerate() {
+            if between && index == 0 {
+                continue;
             }
-            if let Some(comment) = rest.strip_prefix("/*") {
-                rest = comment.split_once("*/")?.1;
-            } else if let Some(comment) = rest.strip_prefix("//") {
-                let end = comment.find(['\n', '\r', '\u{2028}', '\u{2029}'])?;
-                rest = &comment[end..];
+            self.push(gap.get(cursor..comma).unwrap_or_default(), None, 0);
+            cursor = comma + 1;
+        }
+        self.push(gap.get(cursor..).unwrap_or_default(), None, 0);
+    }
+
+    /// Byte offsets of the commas of a layout `gap`, outside comments.
+    fn separator_commas(gap: &str) -> Vec<usize> {
+        let mut commas = Vec::new();
+        let mut rest = gap;
+        while let Some(index) = rest.find([',', '/']) {
+            let tail = rest.get(index..).unwrap_or_default();
+            if tail.starts_with(',') {
+                commas.push(gap.len() - tail.len());
+                rest = tail.get(1..).unwrap_or_default();
+            } else if let Some(comment) = tail.strip_prefix("/*") {
+                rest = comment.split_once("*/").map_or("", |(_, after)| after);
+            } else if let Some(comment) = tail.strip_prefix("//") {
+                rest = comment
+                    .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                    .and_then(|end| comment.get(end..))
+                    .unwrap_or_default();
             } else {
-                return None;
+                rest = tail.get(1..).unwrap_or_default();
             }
         }
+        commas
     }
 }
 
@@ -376,6 +420,8 @@ pub(crate) fn project(
         }
     }
 
+    let source_type = SourceType::from_path(Path::new(&container.path_meta))
+        .unwrap_or_else(|_| SourceType::tsx());
     let mut result = Projection::default();
     let mut imports_pending = !container.external_imports.is_empty();
     let mut previous_authored = false;
@@ -402,7 +448,7 @@ pub(crate) fn project(
             if symbol.kind == "binding_group" {
                 result.binding_group(&symbol.body, children);
             } else if symbol.source_line.is_some() || !children.is_empty() {
-                result.class(symbol, children);
+                result.class(symbol, children, source_type);
             } else {
                 result.push(&symbol.body, Some(symbol), 1);
             }

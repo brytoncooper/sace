@@ -20,6 +20,10 @@ thiserror.workspace = true
 [dev-dependencies]
 # The real Python adapter drives the #262 / #263 surgical-export regression suite.
 sace-adapter-py.workspace = true
+# The real `adapters/rs` stdio sidecar drives the structural surgical-export regression suite.
+sace-adapter-stdio.workspace = true
+# Markdown's `SplicePolicy::WholeProjection` regression (#230).
+sace-adapter-md.workspace = true
 
 [lints]
 workspace = true

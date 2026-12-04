@@ -254,24 +254,9 @@ impl<'a> WorkspaceDiscovery<'a> {
     /// Git metadata and skipped directories whose directories are real (non-symlink) directories
     /// outside any nested repository and whose leaf is a regular (non-symlink) file.
     pub fn check_path(&self, rel: &str) -> Result<(), Rejection> {
-        if !plain_relative(rel) {
-            return Err(Rejection::InvalidPath);
-        }
+        self.check_path_lexically(rel)?;
         let segments: Vec<&str> = rel.split('/').collect();
-        if segments.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
-            return Err(Rejection::GitMetadata);
-        }
-        let mut prefix = String::new();
         let dirs = segments.len().saturating_sub(1);
-        for segment in segments.iter().take(dirs) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(segment);
-            if self.skips_dir(&prefix) {
-                return Err(Rejection::SkippedDir);
-            }
-        }
         let mut path = self.root.clone();
         for (i, segment) in segments.iter().enumerate() {
             path.push(segment);
@@ -288,6 +273,30 @@ impl<'a> WorkspaceDiscovery<'a> {
                 }
             } else if !meta.is_file() {
                 return Err(Rejection::NotRegularFile);
+            }
+        }
+        Ok(())
+    }
+
+    /// The part of [`Self::check_path`] that needs no file system: a plain relative path outside
+    /// Git metadata and skipped directories.
+    fn check_path_lexically(&self, rel: &str) -> Result<(), Rejection> {
+        if !plain_relative(rel) {
+            return Err(Rejection::InvalidPath);
+        }
+        let segments: Vec<&str> = rel.split('/').collect();
+        if segments.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
+            return Err(Rejection::GitMetadata);
+        }
+        let mut prefix = String::new();
+        let dirs = segments.len().saturating_sub(1);
+        for segment in segments.iter().take(dirs) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
+            if self.skips_dir(&prefix) {
+                return Err(Rejection::SkippedDir);
             }
         }
         Ok(())
@@ -468,6 +477,41 @@ impl<'a> WorkspaceDiscovery<'a> {
         let mut loaded = self.load(&listing.paths)?;
         merge(&mut loaded, listing);
         Ok(loaded)
+    }
+}
+
+impl WorkspaceDiscovery<'_> {
+    /// Exactly what [`Self::load_files`] returns for `[path]` under a fresh root (outside any
+    /// Git work tree) holding only that file with `content`: an `import_files` of a file that
+    /// lives in memory, with no file-system access. The root is never read (directory
+    /// predicates see paths under it, which hold nothing but this file).
+    pub fn load_in_memory(&self, path: &str, content: &str) -> Loaded {
+        let mut loaded = Loaded::default();
+        for rel in normalized(std::slice::from_ref(&path.to_string())) {
+            if !(self.select)(&rel) {
+                continue;
+            }
+            if let Err(why) = self.check_path_lexically(&rel) {
+                record(&mut loaded.rejected, rel, why);
+                continue;
+            }
+            // `check`: outside Git, the root `.gitignore` is the only exclude source, and it
+            // exists only when it is the file itself.
+            if self.filter_ignored
+                && self.root_gitignore
+                && rel == ".gitignore"
+                && RootGitignore::parse(content).ignores_path(&rel)
+            {
+                continue;
+            }
+            let len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+            if self.max_file_bytes.is_some_and(|max| len > max) {
+                record(&mut loaded.rejected, rel, Rejection::TooLarge);
+                continue;
+            }
+            loaded.files.push((rel, content.to_string()));
+        }
+        loaded
     }
 }
 
@@ -686,6 +730,11 @@ impl RootGitignore {
         let Ok(text) = std::fs::read_to_string(root.join(".gitignore")) else {
             return Self::default();
         };
+        Self::parse(&text)
+    }
+
+    /// The rules of a root `.gitignore` whose contents are `text`.
+    pub fn parse(text: &str) -> Self {
         let mut rules = Vec::new();
         for raw in text.lines() {
             let line = raw.trim();
@@ -942,6 +991,43 @@ mod tests {
                 "sub/shown.txt"
             ]
         );
+    }
+
+    #[test]
+    fn load_in_memory_matches_load_files_on_a_one_file_root() {
+        let build = |root: &Path| {
+            WorkspaceDiscovery::new(root)
+                .select(|rel| txt(rel) || rel == ".gitignore")
+                .skip_dirs(&["vendor"])
+                .max_file_bytes(8)
+        };
+        for (n, (path, content)) in [
+            ("sub/a.txt", "fine"),
+            ("vendor/a.txt", "skipped"),
+            ("./sub/b.txt", "dotted"),
+            ("big.txt", "0123456789"),
+            ("code.rs", "unselected"),
+            (".gitignore", ".gitignore"),
+            (".gitignore", "*.txt"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = Dir::new(&format!("in-memory-{n}"));
+            dir.write(path.trim_start_matches("./"), content.as_bytes());
+            let on_disk = build(&dir.0).load_files(&strings(&[path])).unwrap();
+            let in_memory = build(&dir.0).load_in_memory(path, content);
+            assert_eq!(in_memory, on_disk, "{path}");
+        }
+        for invalid in ["../x.txt", "/abs.txt", "a/.git/x.txt", ""] {
+            let dir = Dir::new("in-memory-invalid");
+            let on_disk = build(&dir.0).load_files(&strings(&[invalid])).unwrap();
+            assert_eq!(
+                build(&dir.0).load_in_memory(invalid, "x"),
+                on_disk,
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
