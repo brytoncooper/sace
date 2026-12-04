@@ -282,6 +282,8 @@ fn overwrite_stages_only_changed_added_and_removed_symbols() {
         json!({ "tx_id": tx, "path": "docs/guide.md", "content": content, "overwrite": true }),
     );
     assert_eq!(r["overwritten"], json!(true), "{r}");
+    assert_eq!(r["staged"], json!(true), "{r}");
+    assert_eq!(r["no_op"], json!(false), "{r}");
     assert_eq!(ids(&r["updated_symbols"]), [beta.symbol_id.as_str()], "{r}");
     assert_eq!(
         ids(&r["deleted_symbols"]),
@@ -338,6 +340,9 @@ fn identical_overwrite_stages_nothing() {
         json!({ "tx_id": tx, "path": "docs/guide.md", "content": GUIDE, "overwrite": true }),
     );
     assert_eq!(ids(&r["unchanged_symbols"]).len(), 4, "{r}");
+    // #260: a write that changes nothing says so instead of `staged: true` + empty commit.
+    assert_eq!(r["staged"], json!(false), "{r}");
+    assert_eq!(r["no_op"], json!(true), "{r}");
     assert_eq!(h.staged(tx), (BTreeSet::new(), 0));
 }
 

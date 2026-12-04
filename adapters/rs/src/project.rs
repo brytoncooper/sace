@@ -47,8 +47,9 @@ fn project_impl(
     text: &mut String,
     map: &mut Vec<SymbolMapEntry>,
 ) {
-    let layout = parent
-        .body
+    // Trailing whitespace belongs to the separator, never to a body (#261).
+    let body = parent.body.trim_end();
+    let layout = body
         .strip_prefix(IMPL_LAYOUT_PREFIX)
         .and_then(|body| body.split_once("*/"))
         .and_then(|(key, body)| {
@@ -56,10 +57,8 @@ fn project_impl(
             let marker = format!("/*sace-rs-impl-slot-{key}:");
             body.contains(&marker).then_some((marker, body))
         });
-    let (marker, mut rest) = layout.map_or_else(
-        || (String::new(), parent.body.as_str()),
-        |(marker, body)| (marker, body),
-    );
+    let (marker, mut rest) =
+        layout.map_or_else(|| (String::new(), body), |(marker, body)| (marker, body));
     let parent_id = Some(parent.symbol_id.as_str());
     let positions: BTreeMap<&str, usize> = children
         .iter()
@@ -81,7 +80,7 @@ fn project_impl(
             && position >= next
         {
             for child in &children[next..=position] {
-                append_mapped(text, map, &child.body, Some(&child.symbol_id), 1);
+                append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
                 if child.symbol_id != id {
                     append_mapped(text, map, "\n    ", parent_id, parent_line);
                 }
@@ -91,14 +90,14 @@ fn project_impl(
         rest = tail;
     }
     if next < children.len()
-        && let Ok(syn::Item::Impl(imp)) = crate::extract::parse_single_item(&parent.body)
+        && let Ok(syn::Item::Impl(imp)) = crate::extract::parse_single_item(body)
         && let Some(close) = imp
             .brace_token
             .span
             .close()
             .byte_range()
             .start
-            .checked_sub(parent.body.len() - rest.len())
+            .checked_sub(body.len() - rest.len())
     {
         let line_start = rest[..close].rfind('\n').map_or(0, |i| i + 1);
         let insert = if line_start > 0 && rest[line_start..close].trim().is_empty() {
@@ -114,7 +113,7 @@ fn project_impl(
         }
         for child in &children[next..] {
             append_mapped(text, map, "    ", parent_id, parent_line);
-            append_mapped(text, map, &child.body, Some(&child.symbol_id), 1);
+            append_mapped(text, map, child.body.trim_end(), Some(&child.symbol_id), 1);
             append_mapped(text, map, "\n", parent_id, parent_line);
         }
         rest = after;
@@ -154,15 +153,18 @@ pub fn project_with(
                 let members = children.get(sv.symbol_id.as_str()).map(Vec::as_slice);
                 project_impl(sv, members.unwrap_or_default(), &mut text, &mut map);
             }
+            // Trailing whitespace belongs to the separator, never to a body or an import: a
+            // body staged as `fn f() {}\n` must not project a stray blank line (#261).
             Element::Symbol(sv) => {
-                append_mapped(&mut text, &mut map, &sv.body, Some(&sv.symbol_id), 1);
+                let body = sv.body.trim_end();
+                append_mapped(&mut text, &mut map, body, Some(&sv.symbol_id), 1);
             }
             Element::Inner(source) => {
-                append_mapped(&mut text, &mut map, source, None, 0);
+                append_mapped(&mut text, &mut map, source.trim_end(), None, 0);
             }
             Element::Import(source) => {
                 let (_, source) = split_import_gap(source);
-                append_mapped(&mut text, &mut map, source, None, 0);
+                append_mapped(&mut text, &mut map, source.trim_end(), None, 0);
             }
         }
         text.push_str(sep);
@@ -307,10 +309,10 @@ fn separator<'a>(
     children: &BTreeMap<&str, Vec<&SymbolVersion>>,
 ) -> &'a str {
     let multiline = |sv: &SymbolVersion| {
-        sv.body.contains('\n')
+        sv.body.trim_end().contains('\n')
             || children.get(sv.symbol_id.as_str()).is_some_and(|members| {
                 members.iter().any(|member| {
-                    member.body.contains('\n') || !sv.body.contains(&member.symbol_id)
+                    member.body.trim_end().contains('\n') || !sv.body.contains(&member.symbol_id)
                 })
             })
     };
@@ -483,6 +485,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #260: trivia after the last element (an appended `// bench`) belongs to that element, so
+    /// appending it is a real symbol / import change and the file projects byte-exactly.
+    #[test]
+    fn trailing_comments_after_the_last_element_round_trip() {
+        for source in [
+            "pub fn f() {}\n// bench\n",
+            "pub fn f() {} // same line\n",
+            "pub fn f() {}\n\n/* block */\n// two\n",
+            "impl Foo {\n    fn m() {}\n}\n// after impl\n",
+            "mod a;\n\npub use a::X;\n// after a trailing import\n",
+            "use std::fmt;\n// header only\n",
+            "#![allow(dead_code)]\n// inner only\n",
+            "#!/usr/bin/env run-cargo-script\n// after shebang\n",
+            "// only a comment\n",
+        ] {
+            let snap = import(source);
+            assert_eq!(text(&snap), source, "{source:?}");
+            let reimported = import(&text(&snap));
+            assert_eq!(reimported.snapshot_id, snap.snapshot_id, "{source:?}");
+        }
+        let before = import("pub fn f() {}\n");
+        let after = import("pub fn f() {}\n// bench\n");
+        assert_eq!(sym(&after, "f").body, "pub fn f() {}\n// bench");
+        assert_ne!(sym(&before, "f").body, sym(&after, "f").body);
+    }
+
+    /// #261: a body staged with a trailing newline (the P8 benchmark's `create_symbol` body
+    /// `pub fn benchmark_onboarding() -> u16 { 204 }\n`) projects without a stray blank line.
+    #[test]
+    fn bodies_with_trailing_newlines_project_without_stray_blank_lines() {
+        let source = "pub fn benchmark_onboarding() -> u16 { 204 }\n";
+        let mut snap = import(source);
+        let id = sym(&snap, "benchmark_onboarding").symbol_id.clone();
+        snap.symbols.get_mut(&id).unwrap().body = source.into();
+        assert_eq!(text(&snap), source);
+
+        let source = "pub fn a() {}\n\nimpl Foo {\n    fn m() {}\n}\n";
+        let mut snap = import(source);
+        for name in ["a", "m", "impl_Foo"] {
+            let id = sym(&snap, name).symbol_id.clone();
+            snap.symbols.get_mut(&id).unwrap().body.push_str("\n\n");
+        }
+        assert_eq!(text(&snap), source);
     }
 
     #[test]
