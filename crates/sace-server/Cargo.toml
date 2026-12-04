@@ -25,6 +25,9 @@ path = "src/bin/sace_hammer.rs"
 [[bin]]
 name = "sace"
 path = "src/bin/sace.rs"
+[[bin]]
+name = "sgp"
+path = "src/bin/sgp.rs"
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true

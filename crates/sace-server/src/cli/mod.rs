@@ -1,9 +1,11 @@
 use std::process::ExitCode;
+pub use up::{AutoRepo, auto_repo_proxy_config};
 mod detection;
 use std::path::PathBuf;
 mod client;
 mod daemon;
 mod deps_cmd;
+mod hook_guard;
 mod impacted;
 mod new_cmd;
 use std::path::Path;
@@ -13,6 +15,7 @@ use options::Options;
 pub(crate) mod git;
 mod project;
 
+pub mod sgp_cli;
 mod sgp_cmd;
 mod share;
 mod ui;
@@ -53,7 +56,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn home() -> Result<PathBuf> {
+pub fn home() -> std::result::Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(path) = std::env::var_os("SACE_HOME") {
         return Ok(std::path::absolute(path)?);
     }
@@ -227,25 +230,12 @@ fn stats(home: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn select_repo<'a>(status: &'a serde_json::Value, explicit: Option<&str>) -> Result<&'a str> {
-    let rows = status["repos"]
-        .as_array()
-        .ok_or("could not read the daemon's repository list")?;
+pub(crate) fn select_repo<'a>(
+    status: &'a serde_json::Value,
+    explicit: Option<&str>,
+) -> Result<&'a str> {
     let root = std::env::current_dir()?.canonicalize()?;
-    let row = if let Some(repo) = explicit {
-        crate::registry::validate_repo_id(repo)?;
-        rows.iter()
-            .find(|row| row["repo_id"].as_str() == Some(repo))
-    } else {
-        rows.iter()
-            .filter_map(|row| row["repo_root"].as_str().map(|path| (Path::new(path), row)))
-            .filter(|(path, _)| root.starts_with(path))
-            .max_by_key(|(path, _)| path.components().count())
-            .map(|(_, row)| row)
-            .or_else(|| (rows.len() == 1).then(|| &rows[0]))
-    };
-    row.and_then(|row| row["repo_id"].as_str())
-        .ok_or_else(|| "choose a registered repository with --repo <id>".into())
+    select_repo_in(status, explicit, &root, true)
 }
 
 async fn pr(home: &Path, args: &[String]) -> Result<()> {
@@ -395,4 +385,46 @@ fn print_diff(result: &serde_json::Value) -> Result<()> {
         println!("No changes.");
     }
     Ok(())
+}
+
+/// The registered repository `explicit` names, else the one whose checkout most deeply
+/// contains `root`, else (only when `only_fallback`) the sole registered repository.
+pub(crate) fn select_repo_in<'a>(
+    status: &'a serde_json::Value,
+    explicit: Option<&str>,
+    root: &Path,
+    only_fallback: bool,
+) -> Result<&'a str> {
+    let rows = status["repos"]
+        .as_array()
+        .ok_or("could not read the daemon's repository list")?;
+    let row = if let Some(repo) = explicit {
+        crate::registry::validate_repo_id(repo)?;
+        rows.iter()
+            .find(|row| row["repo_id"].as_str() == Some(repo))
+    } else {
+        rows.iter()
+            .filter_map(|row| row["repo_root"].as_str().map(|path| (Path::new(path), row)))
+            .filter(|(path, _)| root.starts_with(path))
+            .max_by_key(|(path, _)| path.components().count())
+            .map(|(_, row)| row)
+            .or_else(|| (only_fallback && rows.len() == 1).then(|| &rows[0]))
+    };
+    if let Some(repo) = row.and_then(|row| row["repo_id"].as_str()) {
+        return Ok(repo);
+    }
+    Err(match explicit {
+        _ if only_fallback => "choose a registered repository with --repo <id>".into(),
+        Some(repo) => format!(
+            "repository `{repo}` is not registered with SACE; run `sace up` in this repository \
+             first"
+        )
+        .into(),
+        None => format!(
+            "no SACE repository is registered for {}; run `sace up` in this repository first \
+             (or pass --repo <id>)",
+            root.display()
+        )
+        .into(),
+    })
 }
