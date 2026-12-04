@@ -309,6 +309,50 @@ fn move_containers_stages_the_whole_plan_atomically_and_commits() {
     );
 }
 
+/// `sgp` `move`: `dry_run: true` routes to `plan_move_containers` and stages nothing (the tx
+/// stays open); `dry_run: false` (or omitted) stages the whole plan for the same pipeline's commit.
+#[test]
+fn sgp_move_dry_run_plans_and_a_real_move_commits() {
+    let mut h = Harness::new(true);
+    let planned = h.ok(
+        "sgp",
+        json!({ "steps": [{ "op": "move", "moves": moves("c/Foo.toy"), "dry_run": true }] }),
+    );
+    let plan = &planned["steps"][0]["result"];
+    assert_eq!(plan["staged"], json!(false), "{planned}");
+    assert_eq!(
+        plan["plan"]["container_renames"][0]["to_path"],
+        json!("c/Foo.toy")
+    );
+    assert_eq!(planned["tx_alive"], json!(true), "{planned}");
+    let tx = planned["tx_id"].clone();
+    let aborted = h.ok(
+        "sgp",
+        json!({ "tx": { "tx_id": tx }, "steps": [{ "op": "abort" }] }),
+    );
+    assert_eq!(aborted["tx_alive"], json!(false));
+    assert_eq!(h.paths(), vec!["README.md", "a/Foo.toy", "b/User.toy"]);
+
+    let moved = h.ok(
+        "sgp",
+        json!({ "steps": [
+            { "op": "move", "moves": moves("c/Foo.toy"), "dry_run": false },
+            { "op": "commit", "message": "move Foo over sgp" },
+        ] }),
+    );
+    assert_eq!(
+        moved["steps"][0]["result"]["staged"],
+        json!(true),
+        "{moved}"
+    );
+    assert!(
+        moved["steps"][1]["result"]["commit_id"].is_string(),
+        "{moved}"
+    );
+    assert_eq!(h.paths(), vec!["README.md", "b/User.toy", "c/Foo.toy"]);
+    assert_eq!(h.head_snapshot().symbols["user"].body, "uses c/Foo.toy");
+}
+
 #[test]
 fn polyglot_move_checks_destinations_owned_by_other_adapters() {
     let mut h = Harness::new(true);

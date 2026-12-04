@@ -158,6 +158,8 @@ async fn server_scheduler_lanes_http_gate_refuses_heavy_and_serves_fast() {
     let server = ServerConfig {
         data_dir: data,
         rate_limit_per_sec: 0,
+        // Raw canonical tools: opt out of the enforced default `sgp` profile.
+        tool_profile: sace_mcp::ToolProfile::Core,
         ..ServerConfig::default()
     };
     let metrics = Arc::new(ServerMetrics::new());

@@ -113,6 +113,9 @@ impl Server {
                 "--insecure-http",
                 "--workers",
                 "1",
+                // Raw canonical tools: opt out of the enforced default `sgp` profile.
+                "--tool-profile",
+                "core",
             ])
             .arg("--data-dir")
             .arg(&data)

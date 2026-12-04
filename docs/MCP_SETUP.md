@@ -364,7 +364,7 @@ For an agent system prompt, use:
 
 To install from a source checkout, run `cargo install --path crates/sace-server --bin sace --locked`. To build without installing, run `cargo build --release -p sace-server --bin sace` and put the binary on your PATH.
 
-MCP advertises the `core` tool profile by default. Set `--tool-profile full`, `SACE_TOOL_PROFILE=full`, or append `?profile=full` to the HTTP MCP URL to list every tool your role can call.
+MCP uses the `sgp` tool profile by default: `tools/list` advertises only the `sgp` pipeline tool, and both `sace-mcp` (stdio) and `sace-server`'s `/v1/repos/{repo}/mcp` refuse a `tools/call` of any other tool (HTTP `403`, JSON-RPC `-32003`). Pipeline steps keep their per-tool role checks; `export_git`, for example, still needs an `admin` token. To call canonical tools directly (diagnostics, load tests, benchmark harnesses), opt in with `--tool-profile full|core|graph`, `SACE_TOOL_PROFILE=full|core|graph`, or append `?profile=full|core|graph` to the HTTP MCP URL. `sace-server doctor --runtime` and `sace-hammer` already opt into `full`.
 
 ```bash
 sace up .

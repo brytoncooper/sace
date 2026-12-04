@@ -108,6 +108,8 @@ impl Fixture {
         let state = AppState::new(
             ServerConfig {
                 data_dir: dir.clone(),
+                // Raw canonical tools: opt out of the enforced default `sgp` profile.
+                tool_profile: sace_mcp::ToolProfile::Core,
                 ..ServerConfig::default()
             },
             auth,

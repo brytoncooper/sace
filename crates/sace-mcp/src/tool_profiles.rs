@@ -1,16 +1,20 @@
 //! MCP tool profiles (issue #72): shrink the `tools/list` payload every MCP client pays for
 //! (as cached context tokens) once per session.
 //!
-//! [`ToolProfile::Full`] advertises every tool; [`ToolProfile::Core`] (the default) only the
-//! daily coding loop ([`CORE_PROFILE_TOOLS`]); [`ToolProfile::Graph`] only tools for graph-native
-//! coding ([`GRAPH_PROFILE_TOOLS`]). A profile filters `tools/list` ONLY: hidden tools stay
-//! callable by name, and every role / tx-ownership check is unchanged.
+//! [`ToolProfile::Sgp`] (the default) advertises only the `sgp` pipeline tool;
+//! [`ToolProfile::Full`] every tool; [`ToolProfile::Core`] only the daily coding loop
+//! ([`CORE_PROFILE_TOOLS`]); [`ToolProfile::Graph`] only tools for graph-native coding
+//! ([`GRAPH_PROFILE_TOOLS`]). `full`, `core` and `graph` filter `tools/list` only: hidden tools
+//! stay callable by name. Under `sgp`, external MCP boundaries (the `sace-mcp` binary and
+//! `sace-server`'s `/v1/repos/{repo}/mcp`) also refuse every `tools/call` but `sgp`; explicit
+//! `full` / `core` / `graph` remain the escape hatch for diagnostics, load tests and benchmarks.
+//! Every role / tx-ownership check is unchanged.
 
 use serde_json::Value;
 use std::fmt;
 use std::str::FromStr;
 
-/// Environment variable naming the default profile (`full`, `core` or `graph`) when no
+/// Environment variable naming the default profile (`sgp`, `full`, `core` or `graph`) when no
 /// `--tool-profile` flag (or `?profile=` query parameter) is given.
 pub const TOOL_PROFILE_ENV: &str = "SACE_TOOL_PROFILE";
 
@@ -61,12 +65,13 @@ pub const GRAPH_PROFILE_TOOLS: &[&str] = &[
 pub enum ToolProfile {
     /// Every standalone tool.
     Full,
-    /// [`CORE_PROFILE_TOOLS`] only (the default).
-    #[default]
+    /// [`CORE_PROFILE_TOOLS`] only.
     Core,
     /// [`GRAPH_PROFILE_TOOLS`] only (graph-native coding).
     Graph,
-    /// The Symbol Graph Protocol pipeline only.
+    /// The Symbol Graph Protocol pipeline only (the default): external boundaries refuse every
+    /// other `tools/call`.
+    #[default]
     Sgp,
 }
 
@@ -104,7 +109,7 @@ impl ToolProfile {
 
     /// The effective profile: `explicit` (a `--tool-profile` flag or `?profile=` query
     /// parameter) wins, else a non-blank `env` value ([`TOOL_PROFILE_ENV`]), else
-    /// [`ToolProfile::Core`].
+    /// [`ToolProfile::Sgp`].
     ///
     /// # Errors
     ///
@@ -128,7 +133,7 @@ impl fmt::Display for ToolProfile {
     }
 }
 
-/// An unrecognised tool-profile name (expected `full`, `core` or `graph`).
+/// An unrecognised tool-profile name (expected `full`, `core`, `graph` or `sgp`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseToolProfileError(pub String);
 
@@ -187,8 +192,8 @@ impl crate::McpServer {
         }
     }
 
-    /// Advertise only `profile`'s tools in `tools/list` (default [`ToolProfile::Core`]). Never
-    /// changes which tools `tools/call` accepts.
+    /// Advertise only `profile`'s tools in `tools/list` (default [`ToolProfile::Sgp`]). Changes
+    /// which tools `tools/call` accepts only with [`Self::with_enforce_tool_profile`].
     #[must_use]
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
@@ -252,14 +257,15 @@ mod tests {
             "tiny".parse::<ToolProfile>(),
             Err(ParseToolProfileError("tiny".into()))
         );
-        assert_eq!(ToolProfile::default(), ToolProfile::Core);
+        assert_eq!(ToolProfile::default(), ToolProfile::Sgp);
     }
 
     #[test]
-    fn resolve_prefers_explicit_then_env_then_core_and_rejects_typos() {
-        assert_eq!(ToolProfile::resolve(None, None), Ok(ToolProfile::Core));
+    fn resolve_prefers_explicit_then_env_then_sgp_and_rejects_typos() {
+        assert_eq!(ToolProfile::resolve(None, None), Ok(ToolProfile::Sgp));
+        assert_eq!(ToolProfile::resolve(None, Some("  ")), Ok(ToolProfile::Sgp));
         assert_eq!(
-            ToolProfile::resolve(None, Some("  ")),
+            ToolProfile::resolve(None, Some("core")),
             Ok(ToolProfile::Core)
         );
         assert_eq!(
@@ -322,7 +328,13 @@ mod tests {
             full.tools_list(),
             json!({ "tools": McpServer::tool_schemas() })
         );
-        let core = McpServer::new(2, 10);
+        let default = McpServer::new(2, 10);
+        assert_eq!(default.tool_profile(), ToolProfile::Sgp);
+        assert_eq!(
+            names(&default.tools_list()["tools"]),
+            vec!["sgp".to_string()]
+        );
+        let core = McpServer::new(2, 10).with_tool_profile(ToolProfile::Core);
         assert_eq!(core.tool_profile(), ToolProfile::Core);
         let listed = names(&core.tools_list()["tools"]);
         assert_eq!(listed.len(), CORE_PROFILE_TOOLS.len());

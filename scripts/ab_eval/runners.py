@@ -885,8 +885,10 @@ class SaceRunner:
         _sh(register, cwd=work)
         with (work / "server.log").open("wb") as log:
             server = subprocess.Popen(
+                # Non-SGP tracks call canonical tools: keep the pre-`sgp` default `core`
+                # explicitly (the SGP track's agent URL opts into `?profile=sgp`).
                 [server_bin, "serve", "--bind", f"127.0.0.1:{port}", "--data-dir", str(data),
-                 "--insecure-http", "--workers", str(self.workers)],
+                 "--insecure-http", "--workers", str(self.workers), "--tool-profile", "core"],
                 stdout=log, stderr=subprocess.STDOUT,
                 env=dict(os.environ, TMPDIR=str(tmp),
                          SACE_TELEMETRY_PATH=str((data / "agent-metrics.jsonl").resolve())))

@@ -67,6 +67,10 @@ pub(crate) const REF_PARAM_DESC: &str =
     "Ref, SACE commit id or recorded Git SHA (>= 7 chars); default main";
 
 /// Shared `commits` parameter description of `merge_branches` / `preview_merge`.
+/// JSON-RPC error code of a `tools/call` refused because the `sgp` profile is enforced (the same
+/// `-32003` "forbidden" code `sace-server` returns for it).
+pub const SGP_ONLY_ERROR_CODE: i64 = -32003;
+
 const COMMITS_PARAM_DESC: &str =
     "Each a SACE commit id, ref (e.g. origin-main) or recorded Git SHA";
 
@@ -112,8 +116,12 @@ pub struct McpServer {
     /// `sace-server`), read on each `run_tests(suite)` so edits apply without a restart.
     local_config_path: Option<PathBuf>,
     /// Which tools `tools/list` advertises (`--tool-profile` / `SACE_TOOL_PROFILE`, #72);
-    /// `tools/call` accepts every tool regardless.
+    /// `tools/call` accepts every tool unless [`Self::enforce_tool_profile`] is set.
     tool_profile: ToolProfile,
+    /// External boundary (the `sace-mcp` stdio binary): under [`ToolProfile::Sgp`], JSON-RPC
+    /// `tools/call` refuses every tool but `sgp`. Off for embedded hosts such as `sace-server`,
+    /// which call [`Self::handle_jsonrpc`] internally for SGP steps and REST dry runs.
+    enforce_tool_profile: bool,
     /// Standalone dispatch owns every nested call. Policy-enforcing hosts supply their own dispatcher.
     standalone_sgp: bool,
     /// Server-wide response budget of the unbounded read tools (`SACE_MCP_MAX_RESPONSE_BYTES`,
@@ -248,9 +256,19 @@ impl McpServer {
             pending_export_receipts: Vec::new(),
             response_budget: token_budget::budget_from_env(),
             tool_profile: ToolProfile::default(),
+            enforce_tool_profile: false,
             standalone_sgp: false,
             local_config_path: None,
         }
+    }
+
+    /// Make JSON-RPC `tools/call` refuse every tool but `sgp` under [`ToolProfile::Sgp`]: set by
+    /// external boundaries only (the `sace-mcp` binary), never by hosts that dispatch canonical
+    /// tools through [`Self::handle_jsonrpc`] themselves.
+    #[must_use]
+    pub fn with_enforce_tool_profile(mut self, enforce: bool) -> Self {
+        self.enforce_tool_profile = enforce;
+        self
     }
 
     /// Opt this server in to sweeping `config`'s temp dir on every `gc_sweep` call (the
@@ -1428,6 +1446,21 @@ impl McpServer {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                if self.enforce_tool_profile
+                    && self.tool_profile == ToolProfile::Sgp
+                    && tool != "sgp"
+                {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": SGP_ONLY_ERROR_CODE,
+                            "message": format!(
+                                "tool `{tool}` is disabled under the `sgp` profile; use `sgp`"
+                            ),
+                        }
+                    }));
+                }
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let resp = self.handle(
                     store,
@@ -3328,7 +3361,7 @@ fn grep_graph_at(
 }
 
 pub(crate) fn sgp_tool_schema() -> Value {
-    json!({"name":"sgp","description":"Symbol-first pipeline on one shared SACE branch. Ref defaults to the session’s active ref, then main. Start with read(target) or search(query) then read(targets). Use symbol IDs, persistent @sN handles or path::Type::method. Use list(prefix,limit) for paths, grep(pattern,prefix) for text and read(scope:container) for outlines. $step.field binds earlier results. Use edit(target,body or old+new), edit(path,old,new), write_file(path,content), test(cmd or commands or suite), commit(message), pr and merge(commits). For queued hosted tests, reuse tx.tx_id and poll test_status(job_id,wait_ms) before commit. If stale, rebase and retest. Create branches with branch(action:create,name,from_ref). For conflicts set tx.keep_tx_on_error and inspect diff.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
+    json!({"name":"sgp","description":"Symbol-first pipeline on one shared SACE branch. Ref defaults to the session’s active ref, then main. Start with read(target) or search(query) then read(targets). Use symbol IDs, persistent @sN handles or path::Type::method. Use list(prefix,limit) for paths, grep(pattern,prefix) for text and read(scope:container) for outlines. $step.field binds earlier results. Use edit(target,body or old+new), edit(path,old,new), write_file(path,content), test(cmd or commands or suite), commit(message), pr and merge(commits). Also move(moves,dry_run), preview, impacted(targets), export_git(out_dir). For queued hosted tests, reuse tx.tx_id and poll test_status(job_id,wait_ms) before commit. If stale, rebase and retest. Create branches with branch(action:create,name,from_ref). For conflicts set tx.keep_tx_on_error and inspect diff.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
 }
 
 pub mod apply_edits;
@@ -3435,7 +3468,9 @@ mod agent_instructions_tests {
         let empty = Snapshot::from_maps(BTreeMap::new(), BTreeMap::new());
         let (mut store, _root) = MemoryStore::init_with_root(empty, "main");
         let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        // The canonical-tool guidance belongs to the explicit `core` profile (`sgp` is default).
         let reply = McpServer::new(2, 10)
+            .with_tool_profile(crate::ToolProfile::Core)
             .handle_jsonrpc(&mut store, &RouterAdapter::new(), "s", &msg)
             .expect("initialize replies");
         let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();

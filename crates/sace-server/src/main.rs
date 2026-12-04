@@ -50,9 +50,10 @@ Commands:
                  beyond it (reads and edits are never throttled)
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
-                 [--tool-profile core|full|graph]: MCP tools/list profile. Default: $SACE_TOOL_PROFILE,
-                   then core. Clients override it per request with ?profile=. Hidden
-                   tools stay callable and role checks are unchanged
+                 [--tool-profile sgp|core|full|graph]: MCP tool profile. Default: $SACE_TOOL_PROFILE,
+                   then sgp (only the `sgp` tool is listed and callable). Clients override it
+                   per request with ?profile=. Under core|full|graph, hidden tools stay
+                   callable; role checks are unchanged
                  [--group-commit-window-ms <ms> (0)] [--group-commit-max-batch <n> (16)]:
                    GroupCommitter config (RepoCommitter::group_committer); SqliteStore repos are
                    Ineligible and keep committing through the O(k) two-phase path

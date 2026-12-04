@@ -80,6 +80,11 @@ impl McpEnv for Env {
     fn progress_interval(&self) -> Duration {
         PROGRESS_INTERVAL
     }
+
+    /// The slow backend answers raw canonical tools: opt out of the enforced `sgp` default.
+    fn tool_profile(&self) -> sace_mcp::ToolProfile {
+        sace_mcp::ToolProfile::Core
+    }
 }
 
 /// Serve the MCP router on an ephemeral `127.0.0.1` port.

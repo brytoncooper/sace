@@ -128,6 +128,8 @@ async fn layout_mcp(root: &Path, data: PathBuf) -> (Router, String, String) {
     let mut router = build_router(AppState::new(
         ServerConfig {
             data_dir: data,
+            // Raw canonical tools: opt out of the enforced default `sgp` profile.
+            tool_profile: sace_mcp::ToolProfile::Core,
             ..ServerConfig::default()
         },
         Arc::new(tokens),

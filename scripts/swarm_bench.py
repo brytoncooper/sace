@@ -652,7 +652,9 @@ def main() -> int:
 
     def server_args(first: bool) -> list[str]:
         a = [str(args.bin), "--db", str(db), "--adapter-cmd", "node", "--adapter-arg", str(args.adapter),
-             "--cache-cap", str(args.cache_cap)]
+             "--cache-cap", str(args.cache_cap),
+             # Raw canonical tools: opt out of the enforced default `sgp` profile.
+             "--tool-profile", "full"]
         return a + (["--import", str(repo)] if first else ["--repo-root", str(repo)])
 
     agents: dict[str, McpAgent] = {}

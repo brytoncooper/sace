@@ -2432,6 +2432,10 @@ mod session_agent_tests {
         fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
             self.status.record_session_client(seen);
         }
+        /// The stub backend answers raw canonical tools: opt out of the enforced `sgp` default.
+        fn tool_profile(&self) -> sace_mcp::ToolProfile {
+            sace_mcp::ToolProfile::Core
+        }
     }
 
     /// `POST /v1/repos/demo/mcp` as the request middleware sees it: the bare token identity is

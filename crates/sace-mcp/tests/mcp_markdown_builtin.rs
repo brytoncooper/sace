@@ -24,8 +24,10 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(args: &[&str]) -> Self {
+        // Raw canonical tools need an explicit non-`sgp` profile (`sgp` is the enforced default).
         let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
             .args(args)
+            .args(["--tool-profile", "full"])
             .env_remove("SACE_MD_LINK_RATCHET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -131,6 +131,41 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(numeric({"value": 10}, "value", count=True), 10)
         self.assertEqual(numeric({"value": 1.5}, "value"), 1.5)
 
+    def test_harness_calls_opt_into_full_profile_while_agents_keep_sgp_url(self):
+        endpoint = runners.SaceEndpoint("http://127.0.0.1:9/v1/repos/benchmark/mcp", "test-token")
+        self.assertEqual(endpoint.url, "http://127.0.0.1:9/v1/repos/benchmark/mcp")
+        self.assertEqual(endpoint.harness_url, "http://127.0.0.1:9/v1/repos/benchmark/mcp?profile=full")
+        overridden = runners.SaceEndpoint("http://h/mcp?profile=sgp&x=1", "test-token")
+        self.assertEqual(overridden.harness_url, "http://h/mcp?x=1&profile=full")
+        seen = []
+
+        class Reply:
+            headers = Mock(get=lambda _key, default=None: default, get_content_type=lambda: "application/json")
+
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self, *_args):
+                return self.body
+
+        def urlopen(request, timeout):
+            seen.append(request.full_url)
+            message = json.loads(request.data)
+            result = ({"protocolVersion": "2025-03-26"} if message["method"] == "initialize"
+                      else {"content": [{"type": "text", "text": json.dumps({"ok": True, "result": {}})}]})
+            return Reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+
+        with patch.object(runners.urllib.request, "urlopen", urlopen):
+            self.assertEqual(sace_call(endpoint, "log_commits", {"ref": "main"}), {})
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all(url == endpoint.harness_url for url in seen), seen)
+
     def test_live_mcp_error_envelopes_are_not_measurements(self):
         endpoint = Mock()
         endpoint.call.return_value = {"ok": True, "result": {"passed": False}}

@@ -60,6 +60,8 @@ fn boot(data: &Path, clock: &Arc<SimClock>, tokens: &Arc<TokenStore>) -> Server 
         ServerConfig {
             data_dir: data.to_path_buf(),
             rate_limit_per_sec: 0,
+            // Raw canonical tools: opt out of the enforced default `sgp` profile.
+            tool_profile: sace_mcp::ToolProfile::Core,
             ..ServerConfig::default()
         },
         Arc::clone(tokens),

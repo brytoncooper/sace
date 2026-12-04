@@ -90,7 +90,7 @@ sace <command> [options]\n\n\
   join <invite>   Connect this project to a shared repository\n\
   connect [client] [--profile sgp|core|graph|full] [--no-agent-md]\n\
                   Refresh the registered project's MCP config\n\
-                  Both commands use SACE_TOOL_PROFILE or core when --profile is omitted.\n\
+                  Both commands use SACE_TOOL_PROFILE or sgp when --profile is omitted.\n\
                   --no-agent-md skips AGENTS.md and CLAUDE.md.\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
                   Run an SGP pipeline (uses stdin by default)\n\
