@@ -170,6 +170,8 @@ jobs:
       - name: Build TS adapter
         working-directory: adapters/ts
         run: npm ci --no-audit --no-fund && npm run build
+      - name: Expose pinned tsgo/tsc on PATH for TS LSP/validation tests
+        run: echo "$PWD/adapters/ts/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Build SFC adapter
         working-directory: adapters/sfc
         run: npm ci --no-audit --no-fund && npm run build
@@ -265,6 +267,8 @@ jobs:
           python-version: "3.12"
       - name: Python adapter unit tests
         run: python3 -m unittest adapters/py/test_sace_adapter_py.py
+      - name: Benchmark harness unit tests
+        run: python3 -m unittest scripts/bench_12_pillars/test_bench_12_pillars.py
 
   php-adapter:
     runs-on: ubuntu-latest
@@ -296,6 +300,45 @@ jobs:
           cache-on-failure: true
       - name: fuzz lib tests
         run: cargo test --manifest-path fuzz/Cargo.toml --lib --locked
+
+  macos-check:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-check
+          cache-on-failure: true
+      - name: Workspace check (macOS)
+        run: cargo check --workspace --all-targets --locked
+      - name: Host, Git, SQLite & TLS tests (macOS)
+        run: |
+          cargo test -p sace-host -p sace-git -p sace-store-sqlite --locked
+          cargo test -p sace-server --lib blob_store --locked
+
+  windows-check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-check
+          cache-on-failure: true
+      - name: Workspace check (Windows)
+        shell: bash
+        run: cargo check --workspace --all-targets --locked
+      - name: Host & TLS tests (Windows)
+        shell: bash
+        run: |
+          cargo test -p sace-host --locked
+          cargo test -p sace-server --lib blob_store --locked
 
   lean4:
     needs: changes

@@ -471,6 +471,8 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
         "py-adapter",
         "php-adapter",
         "fuzz-lib",
+        "macos-check",
+        "windows-check",
     ] {
         assert!(job_refs(&snap, ci, job).is_empty(), "{job}");
     }
