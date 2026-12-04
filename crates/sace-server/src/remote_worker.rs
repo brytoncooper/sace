@@ -418,6 +418,12 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn impacted(&self, snapshot: &Snapshot, target: &SymbolId) -> BTreeSet<SymbolId> {
         self.local.impacted(snapshot, target)
     }
+    fn validation_auxiliary_files(&self) -> Vec<String> {
+        self.local.validation_auxiliary_files()
+    }
+    fn known_validation_auxiliary_files(&self) -> Vec<String> {
+        self.local.known_validation_auxiliary_files()
+    }
     fn validation_referenced_paths(
         &self,
         snapshot: &Snapshot,
@@ -474,6 +480,13 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     }
     fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.local.analysis_seed_patterns(symbol)
+    }
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &sace_model::Container,
+    ) -> Option<sace_engine::LocalAnalysis> {
+        self.local.local_analysis(symbol, container)
     }
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.local.module_requests(symbol)

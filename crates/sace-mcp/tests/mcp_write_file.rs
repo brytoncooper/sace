@@ -273,26 +273,125 @@ fn write_file_defers_validation_to_commit_unless_requested() {
         "rejected by the counting adapter"
     );
 
-    // Multi-symbol file with `validate: true` still runs validation exactly once (not once per symbol).
-    let before = calls.load(Ordering::Relaxed);
-    let multi = h.ok(
+    // Multi-symbol file with `validate: false` skips validation; `validate: true` runs it once
+    // (not once per symbol).
+    let md_calls = Arc::new(AtomicUsize::new(0));
+    let md_adapter = RouterAdapter::new()
+        .with(
+            "markdown",
+            Box::new(CountingInnerAdapter {
+                inner: MarkdownAdapter::new(),
+                calls: Arc::clone(&md_calls),
+            }),
+        )
+        .with_fallback("text", Box::new(TextAdapter::new()));
+    let mut hm = Harness::with_adapter(512, md_adapter);
+    let md_tx = hm.begin();
+    let multi_deferred = hm.ok(
         "write_file",
         json!({
-            "tx_id": tx,
+            "tx_id": md_tx,
             "path": "docs/multi.md",
             "content": "# One\n\nA.\n\n## Two\n\nB.\n\n## Three\n\nC.\n",
-            "validate": true
         }),
     );
-    assert_eq!(ids(&multi["created_symbols"]).len(), 3, "{multi}");
-    assert_eq!(calls.load(Ordering::Relaxed), before + 1);
-    assert_eq!(multi["validated"], json!(true), "{multi}");
+    assert_eq!(
+        ids(&multi_deferred["created_symbols"]).len(),
+        3,
+        "{multi_deferred}"
+    );
+    assert_eq!(md_calls.load(Ordering::Relaxed), 0);
+    let multi_inline = hm.ok(
+        "write_file",
+        json!({
+            "tx_id": md_tx,
+            "path": "docs/multi.md",
+            "content": "# One\n\nA2.\n\n## Two\n\nB2.\n\n## Three\n\nC2.\n",
+            "overwrite": true,
+            "validate": true,
+        }),
+    );
+    assert_eq!(
+        ids(&multi_inline["updated_symbols"]).len(),
+        3,
+        "{multi_inline}"
+    );
+    assert_eq!(md_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(multi_inline["validated"], json!(true), "{multi_inline}");
 
     // Non-boolean `validate` parameter fails closed as `invalid_params`.
     h.refused(
         json!({ "tx_id": tx, "path": "bad.txt", "content": "x\n", "validate": "yes" }),
         "invalid_params",
     );
+}
+
+struct CountingInnerAdapter<A> {
+    inner: A,
+    calls: Arc<AtomicUsize>,
+}
+
+impl<A: LanguageAdapter> LanguageAdapter for CountingInnerAdapter<A> {
+    fn language(&self) -> &str {
+        self.inner.language()
+    }
+
+    fn soundness_mode(&self) -> SoundnessMode {
+        self.inner.soundness_mode()
+    }
+
+    fn compute_derived_writes(
+        &self,
+        snapshot: &Snapshot,
+        writes: &BTreeMap<String, SymbolVersion>,
+    ) -> BTreeMap<String, SymbolVersion> {
+        self.inner.compute_derived_writes(snapshot, writes)
+    }
+
+    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+        self.inner.classify_compat(old, new)
+    }
+
+    fn impacted(&self, snapshot: &Snapshot, target: &String) -> BTreeSet<String> {
+        self.inner.impacted(snapshot, target)
+    }
+
+    fn validate_scoped(
+        &self,
+        _snapshot: &Snapshot,
+        _to_check: &BTreeSet<String>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn project_container(
+        &self,
+        snapshot: &Snapshot,
+        container_id: &String,
+    ) -> Result<ProjectedContainer, String> {
+        self.inner.project_container(snapshot, container_id)
+    }
+
+    fn analyze_symbol(
+        &self,
+        overlay_snapshot: &Snapshot,
+        symbol: &SymbolVersion,
+    ) -> Result<(BTreeSet<sace_model::DependencyEdge>, Contract), String> {
+        self.inner.analyze_symbol(overlay_snapshot, symbol)
+    }
+
+    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        self.inner.import_repo(repo_root)
+    }
+
+    fn import_files(&self, repo_root: &str, paths: &[String]) -> Result<Snapshot, String> {
+        self.inner.import_files(repo_root, paths)
+    }
+
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        self.inner.language_for_path(path)
+    }
 }
 
 fn container_at<'a>(snap: &'a Snapshot, path: &str) -> &'a sace_model::Container {

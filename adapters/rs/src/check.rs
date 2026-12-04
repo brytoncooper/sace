@@ -2388,6 +2388,7 @@ fn ra_engine(
     Ok(diags)
 }
 
+#[cfg(test)]
 pub fn validate_scoped(
     state: &mut CheckState,
     snap: &Snapshot,

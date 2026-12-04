@@ -233,6 +233,19 @@ impl LanguageAdapter for MarkdownOverlay {
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped_with_hints(
+            overlay_snapshot,
+            to_check,
+            sace_engine::ValidationHints::default(),
+        )
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: sace_engine::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
         let (md, code): (BTreeSet<SymbolId>, BTreeSet<SymbolId>) = to_check
             .iter()
             .cloned()
@@ -254,7 +267,10 @@ impl LanguageAdapter for MarkdownOverlay {
                         &mut view,
                         &code,
                     ));
-                    if let Err(d) = inner.validate_scoped(&view, &code) {
+                    let inner_hints = sace_engine::ValidationHints {
+                        direct_packages_only: hints.direct_packages_only && md.is_empty(),
+                    };
+                    if let Err(d) = inner.validate_scoped_with_hints(&view, &code, inner_hints) {
                         diags.extend(d);
                     }
                 }

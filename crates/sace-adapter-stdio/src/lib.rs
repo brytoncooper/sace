@@ -1106,14 +1106,32 @@ impl LanguageAdapter for StdioAdapter {
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped_with_hints(
+            overlay_snapshot,
+            to_check,
+            sace_engine::ValidationHints::default(),
+        )
+    }
+
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        hints: sace_engine::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
         let seeds = self.validation_seeds(overlay_snapshot, to_check);
         let sliced = Self::slice_closure(overlay_snapshot, &seeds);
         let to_check_vec: Vec<&String> = to_check.iter().collect();
+        let rest = if hints.direct_packages_only {
+            json!({ "to_check": to_check_vec, "direct_packages_only": true })
+        } else {
+            json!({ "to_check": to_check_vec })
+        };
         match self.call(
             "validate_scoped",
             SnapshotParams {
                 snapshot: &sliced,
-                rest: json!({ "to_check": to_check_vec }),
+                rest,
             },
         ) {
             Ok(val) => {

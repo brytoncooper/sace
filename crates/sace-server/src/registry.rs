@@ -1547,7 +1547,10 @@ impl RepoHandle {
             .collect();
         let compiler_pool = CompilerPool::new(config.compiler.clone(), |i| {
             worker_slots.get(i).map_or_else(
-                || guard_slot.current(),
+                || {
+                    let adapter: Arc<dyn LanguageAdapter> = guard_slot.clone();
+                    adapter
+                },
                 |slot| {
                     let worker: Arc<dyn LanguageAdapter> = slot.clone();
                     let Some(remote) = &config.remote_workers else {

@@ -1208,10 +1208,11 @@ impl SqliteStore {
                 let matches = if let Some(matches) = matching_containers.get(&sv.container_id) {
                     *matches
                 } else {
-                    let matches = Self::resolve_ctr_hash(conn, snapshot_id, &sv.container_id)?
-                        .map(|hash| Self::load_ctr_blob(conn, &hash))
-                        .transpose()?
-                        .is_some_and(|c| c.path_meta.starts_with(prefix));
+                    let matches =
+                        Self::resolve_ctr_hash_on_chain(conn, &chain[depth..], &sv.container_id)?
+                            .map(|hash| Self::load_ctr_blob(conn, &hash))
+                            .transpose()?
+                            .is_some_and(|c| c.path_meta.starts_with(prefix));
                     matching_containers.insert(sv.container_id.clone(), matches);
                     matches
                 };
