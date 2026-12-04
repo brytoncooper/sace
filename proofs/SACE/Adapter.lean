@@ -19,11 +19,13 @@ structure Face (ContainerId Namespace Name Contract : Type) where
   contract : Contract
   deriving DecidableEq
 
-/-- Scope uniqueness key within a container + adapter-defined namespace (§3.3, §7). -/
+/-- Scope uniqueness key within a container + structural parent + adapter-defined namespace
+    (§3.3, §7). The parent keeps same-named members of distinct parents apart (issue #278). -/
 structure ScopeKey (ContainerId Namespace Name : Type) where
-  ctr  : ContainerId
-  ns   : Namespace
-  name : Name
+  ctr    : ContainerId
+  parent : Option Nat
+  ns     : Namespace
+  name   : Name
   deriving DecidableEq
 
 /-- A single versioned symbol record in a snapshot (§2.1).
@@ -55,7 +57,23 @@ def Entry.face {SymId ContainerId Namespace Name Contract Body : Type}
 def Entry.scopeKey {SymId ContainerId Namespace Name Contract Body : Type}
     (e : Entry SymId ContainerId Namespace Name Contract Body) :
     ScopeKey ContainerId Namespace Name :=
-  { ctr := e.ctr, ns := e.ns, name := e.name }
+  { ctr := e.ctr, parent := e.parent, ns := e.ns, name := e.name }
+
+/-- Issue #278: same-named members of DISTINCT structural parents never share a scope key, so
+    `scopeUnique` never rejects them (e.g. `new` in two `impl` blocks of one file). -/
+theorem scopeKey_ne_of_parent_ne {SymId ContainerId Namespace Name Contract Body : Type}
+    (a b : Entry SymId ContainerId Namespace Name Contract Body)
+    (h : a.parent ≠ b.parent) : a.scopeKey ≠ b.scopeKey := by
+  intro hk
+  exact h (congrArg ScopeKey.parent hk)
+
+/-- Issue #278: same-named members of ONE structural parent (in one container and namespace)
+    still share a scope key, so `scopeUnique` still rejects the duplicate. -/
+theorem scopeKey_eq_of_same_scope {SymId ContainerId Namespace Name Contract Body : Type}
+    (a b : Entry SymId ContainerId Namespace Name Contract Body)
+    (hCtr : a.ctr = b.ctr) (hParent : a.parent = b.parent)
+    (hNs : a.ns = b.ns) (hName : a.name = b.name) : a.scopeKey = b.scopeKey := by
+  simp [Entry.scopeKey, hCtr, hParent, hNs, hName]
 
 /-- Per-container ordering metadata (§2.2). -/
 structure ContainerState where

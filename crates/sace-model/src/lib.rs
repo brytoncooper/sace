@@ -97,12 +97,33 @@ pub struct DependencyEdge {
     pub kind: EdgeKind,
 }
 
-/// Namespace-aware scope uniqueness key (§3.3, §7).
+/// Namespace- and parent-aware scope uniqueness key (§3.3, §7).
+///
+/// Two live symbols collide only when they share the container, the structural parent, the
+/// adapter-defined namespace and the display name. `parent_id` keeps same-named members of
+/// distinct parents apart (e.g. `new` in two `impl` blocks of one file, issue #278) while two
+/// same-named members of ONE parent (or two top-level symbols, `parent_id: None`) still collide.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ScopeKey {
     pub container_id: ContainerId,
+    pub parent_id: Option<SymbolId>,
     pub namespace: Namespace,
     pub display_name: String,
+}
+
+/// `(container, namespace, name)`, followed by `under parent <id>` for a structural member.
+impl std::fmt::Display for ScopeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "({}, {}, {})",
+            self.container_id, self.namespace, self.display_name
+        )?;
+        if let Some(parent) = &self.parent_id {
+            write!(f, " under parent `{parent}`")?;
+        }
+        Ok(())
+    }
 }
 
 /// Public face of a symbol that callers & structural dependents may rely on (§5.1).
@@ -266,6 +287,7 @@ impl SymbolVersion {
     pub fn scope_key(&self) -> ScopeKey {
         ScopeKey {
             container_id: self.container_id.clone(),
+            parent_id: self.parent_id.clone(),
             namespace: self.namespace.clone(),
             display_name: self.display_name.clone(),
         }

@@ -149,6 +149,8 @@ check_commit() {
   tlc $f "bug: skip conflict check    -> lost update"          bugSkipConflict     "coreInvariants" violation
   tlc $f "bug: skip scope check       -> duplicate name"       bugSkipScope        "coreInvariants" violation
   tlc $f "bug: scope counts own       -> needless reject"      bugScopeCountsOwn   "coreInvariants" violation
+  tlc $f "bug: scope ignores parent   -> needless reject (#278)" bugScopeIgnoresParent "coreInvariants" violation
+  tlc $f "bug: scope skips members    -> dup in one parent (#278)" bugScopeSkipsMembers "coreInvariants" violation
   tlc $f "bug: skip callee check      -> contract skew"        bugSkipCallee       "mainIsSound"    violation
   tlc $f "bug: callee ignores name/ctr -> shadowed/moved"      bugCalleeNoNameCtr  "mainIsSound"    violation
   tlc $f "bug: skip caller check      -> contract skew"        bugSkipCaller       "mainIsSound"    violation
@@ -162,6 +164,7 @@ check_commit() {
   tlc $f "reachable: commit lands" realSound "not(obsLanded)" violation
   tlc $f "reachable: both c1 & c2 created" realSound "not(obsBothCreated)" violation
   tlc $f "reachable: same name in different namespaces" realSound "not(obsSameNameDiffNs)" violation
+  tlc $f "reachable: same name under different parents (#278)" realSound "not(obsSameNameDiffParent)" violation
   tlc $f "reachable: symbol moved between containers" realSound "not(obsMoved)" violation
   tlc $f "reachable: derived contract propagated" realSound "not(obsDerived)" violation
   tlc $f "reachable: interactive rebase_tx" realSound "not(obsRebased)" violation

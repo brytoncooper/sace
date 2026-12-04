@@ -4,7 +4,7 @@
 //! - Phase 1 (outside lock): scoped validation of `writes ∪ derived_writes ∪ impacted ∪ order_touched`
 //! - Phase 2 (atomic critical section):
 //!   1. Write conflict check (`HEAD[s].sym_ver == tx.base[s].sym_ver`)
-//!   2. Scope/namespace collision check (`(container_id, namespace, display_name)`)
+//!   2. Scope/namespace collision check (`(container_id, parent_id, namespace, display_name)`)
 //!   3. Container order-sensitivity staleness check (for `order_touched` + checked symbols' containers)
 //!   4. Outgoing dependency face & `order_rank` staleness check for BOTH written symbols AND
 //!      Phase-1-checked impacted dependents (Lean 4 multi-dependency interaction guard!)
@@ -39,8 +39,13 @@ pub enum CommitError {
     ValidationFailed(Vec<Diagnostic>),
     #[error("write conflict on symbols: {0:?}")]
     WriteConflict(Vec<SymbolId>),
-    #[error("scope collision on {key:?} with live symbol {existing}")]
-    ScopeCollision { key: ScopeKey, existing: SymbolId },
+    /// `key` is boxed: with `parent_id` (issue #278) an inline `ScopeKey` would make every
+    /// `Result<_, CommitError>` in the workspace large.
+    #[error("scope collision on {key} with live symbol {existing}")]
+    ScopeCollision {
+        key: Box<ScopeKey>,
+        existing: SymbolId,
+    },
     #[error("retries exhausted ({retries}) due to concurrent commits")]
     RetriesExhausted { retries: u32 },
     #[error("transaction {tx_id} exceeded max staged write limit ({limit})")]
@@ -1583,7 +1588,7 @@ impl CommitEngine {
     ///
     /// Validates that the target container is alive at `tx.base + staged`, that `symbol_id` is
     /// unused (`SymbolExists`) and that no live symbol at `tx.base + staged` owns the same
-    /// `(container_id, namespace, display_name)` (`ScopeCollision`), then stages it exactly like
+    /// `(container_id, parent_id, namespace, display_name)` (`ScopeCollision`), then stages it exactly like
     /// [`Self::stage_write_with_contract`] (refs + contract auto-extracted by `analyze_symbol`) and
     /// returns advisory diagnostics. Phase 2 re-checks scope uniqueness and the live container
     /// against `HEAD`, so a concurrent same-name create or container delete is still rejected.
@@ -1611,7 +1616,7 @@ impl CommitEngine {
             .find(|(_, sv)| sv.alive && sv.scope_key() == key)
         {
             return Err(CommitError::ScopeCollision {
-                key,
+                key: Box::new(key),
                 existing: existing.clone(),
             });
         }
@@ -1619,7 +1624,10 @@ impl CommitEngine {
         if let Some(existing) =
             store.find_scope_collision_in_snapshot(&tx.base_snapshot_id, &key, &exclude)?
         {
-            return Err(CommitError::ScopeCollision { key, existing });
+            return Err(CommitError::ScopeCollision {
+                key: Box::new(key),
+                existing,
+            });
         }
         if tx.writes.contains_key(&sid)
             || store
@@ -2206,7 +2214,7 @@ impl CommitEngine {
         let head = head?;
         (absent_at_base && staged.alive && head.alive && head.scope_key() == staged.scope_key())
             .then(|| CommitError::ScopeCollision {
-                key: staged.scope_key(),
+                key: Box::new(staged.scope_key()),
                 existing: sym_id.clone(),
             })
     }
@@ -2329,10 +2337,7 @@ impl CommitEngine {
                     core_diags.push(Diagnostic {
                         symbol_id: sym_id.clone(),
                         line: 1,
-                        message: format!(
-                            "scope collision on ({}, {}, {}) with `{other_id}`",
-                            key.container_id, key.namespace, key.display_name
-                        ),
+                        message: format!("scope collision on {key} with `{other_id}`"),
                         suggestion: Some("rename one of the symbols or change namespace".into()),
                     });
                 }
@@ -2608,7 +2613,7 @@ impl CommitEngine {
                         && other.scope_key() == key
                     {
                         let err = CommitError::ScopeCollision {
-                            key,
+                            key: Box::new(key),
                             existing: other_id.clone(),
                         };
                         return Err(err);
@@ -2877,7 +2882,7 @@ pub fn phase2_cas(
                 && other.scope_key() == key
             {
                 return Err(CommitError::ScopeCollision {
-                    key,
+                    key: Box::new(key),
                     existing: other_id.clone(),
                 });
             }
@@ -3747,7 +3752,10 @@ pub fn phase2_cas_delta_with_policy(
         if let Some(existing) =
             store.find_scope_collision_in_snapshot(&head_snap_id, &key, &all_written)?
         {
-            return Err(CommitError::ScopeCollision { key, existing });
+            return Err(CommitError::ScopeCollision {
+                key: Box::new(key),
+                existing,
+            });
         }
     }
 

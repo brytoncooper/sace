@@ -4209,7 +4209,7 @@ impl ObjectStore for SqliteStore {
         if let Some(idx) = Self::head_idx(&conn, snapshot_id)? {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT symbol_id FROM head_symbols \
+                    "SELECT symbol_id, version_hash FROM head_symbols \
                      WHERE ref_name = ?1 AND container_id = ?2 AND namespace = ?3 AND display_name = ?4 AND alive = 1",
                 )
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
@@ -4221,17 +4221,23 @@ impl ObjectStore for SqliteStore {
                 .into_iter()
                 .chain(std::iter::once((idx.key.as_str(), true)))
             {
-                let rows: Vec<String> = stmt
+                let rows: Vec<(String, String)> = stmt
                     .query_map(
                         params![layer, key.container_id, key.namespace, key.display_name],
-                        |r| r.get::<_, String>(0),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                     )
                     .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?
                     .flatten()
                     .collect();
-                for other_id in rows {
+                for (other_id, version_hash) in rows {
                     let hidden = is_base && Self::hides(&conn, &idx, MASK_SYM, &other_id)?;
-                    if !hidden && !exclude.contains(&other_id) {
+                    // `head_symbols` indexes `(container, namespace, name)`; the structural
+                    // parent (issue #278) is checked on the few same-named candidates' blobs, so
+                    // existing v1 databases need no new column or index.
+                    if !hidden
+                        && !exclude.contains(&other_id)
+                        && Self::load_sym_blob(&conn, &version_hash)?.parent_id == key.parent_id
+                    {
                         return Ok(Some(other_id));
                     }
                 }
@@ -7093,6 +7099,122 @@ mod overlay_head_index_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    /// Issue #278: the scope key includes `parent_id`, so the store's collision lookup (indexed
+    /// on `(container, namespace, name)`) must not report a same-named member of ANOTHER parent
+    /// (`new` in two `impl` blocks of `axum/src/util.rs`), on a materialized HEAD index, on a
+    /// diverged branch's overlay and on a historical (non-indexed) snapshot alike, while a
+    /// same-named member of the SAME parent still collides.
+    #[test]
+    fn scope_collision_lookup_is_parent_aware_on_every_read_path() {
+        const CTR: &str = "ctr_util";
+        let member = |id: &str, name: &str, parent: Option<&str>, rank: u64| {
+            let mut sv = sym(id, name, CTR, false, format!("fn {name}() {{}}"), rank);
+            sv.parent_id = parent.map(Into::into);
+            sv.rehash();
+            sv
+        };
+        let mut m0 = Model {
+            syms: BTreeMap::new(),
+            ctrs: BTreeMap::from([(
+                CTR.into(),
+                Container::new(CTR, "rust", "module", "axum/src/util.rs", false),
+            )]),
+        };
+        for sv in [
+            member("impl_percent", "PercentDecodedStr", None, 1),
+            member("percent_new", "new", Some("impl_percent"), 2),
+            member("impl_map", "MapIntoResponse", None, 3),
+            member("map_new", "new", Some("impl_map"), 4),
+        ] {
+            m0.syms.insert(sv.symbol_id.clone(), sv);
+        }
+        let s0 = m0.snapshot();
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let root = store.ensure_root(s0.clone(), "main").unwrap();
+        store.cas_ref("b1", None, root.clone()).unwrap();
+
+        // b1 diverges (overlay index): a third top-level `new` and a `from_parts` on impl_map.
+        let mut m1 = m0.clone();
+        for sv in [
+            member("free_new", "new", None, 5),
+            member("map_from_parts", "from_parts", Some("impl_map"), 6),
+        ] {
+            m1.syms.insert(sv.symbol_id.clone(), sv);
+        }
+        let s1 = m1.snapshot();
+        commit_on(&mut store, "b1", &root, &s0, &s1);
+        assert_eq!(overlays_at(&store, &s1.snapshot_id), ["b1"]);
+        // main moves on, so the root snapshot is no longer any ref's HEAD index.
+        let mut m2 = m0.clone();
+        m2.edit("impl_percent", "main");
+        let s2 = m2.snapshot();
+        commit_on(&mut store, "main", &root, &s0, &s2);
+
+        let key = |name: &str, parent: Option<&str>| ScopeKey {
+            container_id: CTR.into(),
+            parent_id: parent.map(Into::into),
+            namespace: "value".into(),
+            display_name: name.into(),
+        };
+        let own = |id: &str| BTreeSet::from([id.to_string()]);
+        for (label, sid) in [
+            ("historical root", &s0.snapshot_id),
+            ("main HEAD", &s2.snapshot_id),
+            ("b1 overlay", &s1.snapshot_id),
+        ] {
+            let hit = |k: &ScopeKey, exclude: &BTreeSet<SymbolId>| {
+                store
+                    .find_scope_collision_in_snapshot(sid, k, exclude)
+                    .unwrap()
+            };
+            // Editing either `new` in place: only its own row matches its key.
+            assert_eq!(
+                hit(&key("new", Some("impl_percent")), &own("percent_new")),
+                None,
+                "{label}: PercentDecodedStr::new vs MapIntoResponse::new"
+            );
+            assert_eq!(
+                hit(&key("new", Some("impl_map")), &own("map_new")),
+                None,
+                "{label}: MapIntoResponse::new vs PercentDecodedStr::new"
+            );
+            // A second `new` in the SAME impl still collides.
+            assert_eq!(
+                hit(&key("new", Some("impl_percent")), &BTreeSet::new()).as_deref(),
+                Some("percent_new"),
+                "{label}"
+            );
+            assert_eq!(
+                hit(&key("new", Some("impl_map")), &BTreeSet::new()).as_deref(),
+                Some("map_new"),
+                "{label}"
+            );
+        }
+        // Rows only the overlay holds are parent-checked too.
+        let at_b1 = |k: &ScopeKey| {
+            store
+                .find_scope_collision_in_snapshot(&s1.snapshot_id, k, &BTreeSet::new())
+                .unwrap()
+        };
+        assert_eq!(at_b1(&key("new", None)).as_deref(), Some("free_new"));
+        assert_eq!(
+            at_b1(&key("from_parts", Some("impl_map"))).as_deref(),
+            Some("map_from_parts")
+        );
+        assert_eq!(at_b1(&key("from_parts", Some("impl_percent"))), None);
+        assert_eq!(
+            store
+                .find_scope_collision_in_snapshot(
+                    &s2.snapshot_id,
+                    &key("new", None),
+                    &BTreeSet::new()
+                )
+                .unwrap(),
+            None,
+            "main never saw b1's top-level `new`"
+        );
     }
 
     /// Edge shapes on a small repository: identical edits on `main` and a branch (main ends up

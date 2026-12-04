@@ -23,7 +23,7 @@ flowchart TD
 
 - **Permanent `symbol_id`:** Assigned at creation and stable across renames and moves.
 - **Split hashing:** `body_hash` hashes normalized body text only (invariant under renames and moves). `version_hash` hashes `body_hash` plus metadata (name, namespace, container, visibility, parent, contract, order rank).
-- **Namespace-aware uniqueness:** Live symbols enforce uniqueness on `(container_id, namespace, display_name)`. TypeScript `const Money` (`value`) and `interface Money` (`type`) coexist cleanly in the same container.
+- **Namespace-aware uniqueness:** Live symbols enforce uniqueness on `(container_id, parent_id, namespace, display_name)`. TypeScript `const Money` (`value`) and `interface Money` (`type`) coexist cleanly in the same container, and same-named members of distinct parents (e.g. `new` in two Rust `impl` blocks of one file) do not collide.
 - **Containers:** Generic scopes holding ordered member IDs, intra-repo runtime `dep_order`, and language-agnostic `external_imports` (such as `node:fs`, npm packages, Go stdlib imports, or Python packages).
 - **Causal provenance:** Each `SymbolVersion` records `body_commit`, `meta_commit`, and `last_commit` so N-way merges resolve causal dominance and orthogonal body/metadata edits cleanly.
 

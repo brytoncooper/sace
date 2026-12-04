@@ -17,8 +17,8 @@ Builds all 42 jobs across 20 `.lean` files in ~5 seconds.
 
 | File | Key Theorems |
 |---|---|
-| `SACE/Adapter.lean` | `rename_preserves_body`, `move_preserves_body`, `LanguageAdapter` axiom boundary |
-| `SACE/Commit.lean` | `commit_preserves_fullValid`, `commit_preserves_coreValid`, `commit_no_lost_updates`, `commit_no_spurious_rejection` |
+| `SACE/Adapter.lean` | `rename_preserves_body`, `move_preserves_body`, parent-aware `ScopeKey` (`scopeKey_ne_of_parent_ne`, `scopeKey_eq_of_same_scope`, #278), `LanguageAdapter` axiom boundary |
+| `SACE/Commit.lean` | `commit_preserves_fullValid`, `commit_preserves_coreValid`, `commit_no_lost_updates`, `commit_no_spurious_rejection`, `noScopeCollision_of_distinct_parents` (#278) |
 | `SACE/Merge.lean` | `mergeN_set_invariant`, `mergeOneSym_ancestor_idempotent`, `mergeOneSym_dominance_unique`, `mergeN_sound`, `mergeN_no_silent_body_overwrite` |
 | `SACE/GC.lean` | `gc_noDanglingRef`, `gc_noDanglingTxBase`, `gc_openTxTargetRefExists`, `gc_mainExists`, `deleteRef_preserves_inv`, `deletedHead_reclaimable`, `deletedHead_kept_if_live` + counter-witnesses (`unguardedDelete_breaks_openTxTargetRefExists`, `delete_main_breaks_mainExists`) |
 | `SACE/Memory.lean` | `ram_strictly_bounded`, `incremental_storage_bound`, `cache_eviction_preserves_durability`, `no_pin_leak_and_exact_gc` |
