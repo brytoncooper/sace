@@ -491,7 +491,7 @@ pub fn evaluate_repo_root(state: &RepoRootState, last_synced: Option<&str>, repo
 
 /// Run `git -C root args...` with `timeout`, never prompting for credentials.
 fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = sace_host::command("git");
     cmd.arg("-C")
         .arg(root)
         .args(args)
@@ -928,7 +928,7 @@ impl ProxyChild {
             cfg.url.trim_end_matches('/'),
             cfg.repo
         );
-        let mut cmd = Command::new(&cfg.proxy_exe);
+        let mut cmd = sace_host::command(&cfg.proxy_exe);
         cmd.args(proxy_subcommand(&cfg.proxy_exe))
             .args(["--url", &url, "--max-retries", "0"])
             // The token travels in the environment, never on a command line.
@@ -1236,7 +1236,7 @@ mod tests {
         } else {
             ("sleep", &["30"])
         };
-        let mut cmd = Command::new(program);
+        let mut cmd = sace_host::command(program);
         cmd.args(args);
         let err = run_with_timeout(cmd, Duration::from_millis(300)).unwrap_err();
         assert!(err.contains("timed out"), "{err}");

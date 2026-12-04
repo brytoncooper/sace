@@ -55,7 +55,7 @@ pub fn junction(target: &Path, dst: &Path) -> io::Result<()> {
             format!("junction {d}: `%` or `\"` in the path cannot be passed to mklink"),
         ));
     }
-    let out = Command::new("cmd")
+    let out = crate::command("cmd")
         .raw_arg(format!("/D /C mklink /J \"{d}\" \"{t}\""))
         .stdin(Stdio::null())
         .output()?;

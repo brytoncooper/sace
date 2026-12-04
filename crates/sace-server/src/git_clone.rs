@@ -404,7 +404,7 @@ fn run_clone(
             CloneError::Failed(format!("cannot create `{}`: {e}", parent.display()))
         })?;
     }
-    let mut command = Command::new("git");
+    let mut command = sace_host::command("git");
     command.args(["-c", "protocol.ext.allow=never"]);
     if token.is_some() {
         command.args(["-c", "core.hooksPath=/dev/null", "-c", "credential.helper="]);
@@ -557,7 +557,7 @@ pub fn local_hostname() -> Option<String> {
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.trim().is_empty());
     let raw = from_env.or_else(|| {
-        Command::new("hostname")
+        sace_host::command("hostname")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -584,7 +584,7 @@ pub fn peer_label(ip: IpAddr) -> String {
 
 /// Populate the working tree only after the credential-bearing process has exited.
 fn checkout_without_token(dest: &Path, clock: &dyn Clock) -> Result<(), CloneError> {
-    let mut command = Command::new("git");
+    let mut command = sace_host::command("git");
     command
         .current_dir(dest)
         .args([
@@ -718,7 +718,7 @@ mod tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
+        let out = sace_host::command("git")
             .arg("-C")
             .arg(dir)
             .args([

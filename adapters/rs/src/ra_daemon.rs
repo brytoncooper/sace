@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -366,7 +366,7 @@ pub fn locate_rust_analyzer(cargo: &str, manifest_dir: &Path) -> PathBuf {
     {
         return sibling;
     }
-    if let Ok(out) = Command::new("rustup")
+    if let Ok(out) = sace_host::command("rustup")
         .args(["which", "rust-analyzer"])
         .current_dir(manifest_dir)
         .stdin(Stdio::null())
@@ -477,7 +477,7 @@ impl RaDaemon {
         if std::env::var_os("SACE_RS_RA_TRACE").is_some() {
             eprintln!("[ra] spawn {} in {}", bin.display(), root.display());
         }
-        let mut cmd = Command::new(bin);
+        let mut cmd = sace_host::command(bin);
         cmd.current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -838,7 +838,7 @@ impl Drop for RaDaemon {
 /// Resident set size of `pid` in KiB (on Windows its working set, from `tasklist`).
 pub fn rss_kib(pid: u32) -> Option<u64> {
     if cfg!(windows) {
-        let out = Command::new("tasklist")
+        let out = sace_host::command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -854,7 +854,7 @@ pub fn rss_kib(pid: u32) -> Option<u64> {
             .find_map(|l| l.strip_prefix("VmRSS:"))
             .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok());
     }
-    let out = Command::new("ps")
+    let out = sace_host::command("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

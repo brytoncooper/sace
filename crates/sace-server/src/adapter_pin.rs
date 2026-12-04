@@ -826,7 +826,7 @@ mod tests {
         {
             // `mklink` reads a `/` inside a path as a switch: hand it backslashes only.
             let native = |p: &Path| p.to_string_lossy().replace('/', "\\");
-            let out = std::process::Command::new("cmd")
+            let out = sace_host::command("cmd")
                 .args(["/C", "mklink", "/J", &native(link), &native(target)])
                 .output()
                 .unwrap();

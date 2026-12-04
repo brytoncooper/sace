@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 mod detection;
 use std::path::PathBuf;
+mod client;
 mod daemon;
 mod deps_cmd;
 mod new_cmd;
@@ -256,10 +257,8 @@ async fn pr(home: &Path, args: &[String]) -> Result<()> {
         ],
         0,
     )?;
-    let token = daemon::read_admin_token(home)?;
-    let api = daemon::local_client(token, None)?;
-    let status = daemon::request(&api, "/v1/repos", None).await?;
-    let repo = select_repo(&status, options.value("repo"))?;
+    let api = client::LocalDaemonClient::local(home)?;
+    let repo = api.repo(options.value("repo")).await?;
     let dry_run = options.flag("dry-run");
     let commits: Option<Vec<_>> = options
         .value("commits")
@@ -276,20 +275,10 @@ async fn pr(home: &Path, args: &[String]) -> Result<()> {
         "open_pr": !dry_run && !options.flag("no-push") && !options.flag("no-open-pr"),
     });
     let path = format!("/v1/repos/{repo}/git/pr");
-    let report = match api.request_json(&path, Some(&request)).await {
-        Ok((http::StatusCode::NOT_FOUND, _))
-        | Err(crate::proxy::ProxyError::Status { status: 404, .. }) => {
-            local_pr(home, repo, request).await?
-        }
-        Ok((status, report)) if status.is_success() => report,
-        Ok((status, response)) => {
-            let message = response
-                .pointer("/error/message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("PR export failed");
-            return Err(format!("{status}: {message}").into());
-        }
-        Err(error) => return Err(error.into()),
+    // An older daemon without the route answers 404: export in-process instead.
+    let report = match api.post_if_found(&path, &request).await? {
+        Some(report) => report,
+        None => local_pr(home, &repo, request).await?,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -358,16 +347,14 @@ async fn diff(home: &Path, args: &[String]) -> Result<()> {
         options.positional.first().copied(),
         options.value("path-prefix"),
     )?;
-    let token = daemon::read_admin_token(home)?;
-    let api = daemon::local_client(token, None)?;
-    let status = daemon::request(&api, "/v1/repos", None).await?;
-    let repo = select_repo(&status, options.value("repo"))?;
+    let api = client::LocalDaemonClient::local(home)?;
+    let repo = api.repo(options.value("repo")).await?;
     let path = if query.is_empty() {
         format!("/v1/repos/{repo}/diff")
     } else {
         format!("/v1/repos/{repo}/diff?{query}")
     };
-    let response = daemon::request(&api, &path, None).await?;
+    let response = api.get(&path).await?;
     print_diff(&response["result"])
 }
 

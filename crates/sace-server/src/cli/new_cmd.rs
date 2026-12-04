@@ -1,82 +1,12 @@
 //! `sace new <name>` (#160): create a zero-Git project from an offline template on the daemon
-//! (`POST /v1/repos/new`) and print where it lives. Also hosts the connection options shared with
-//! `sace deps` (`--url`, `--token`, `--ca`).
+//! (`POST /v1/repos/new`) and print where it lives.
 
 use super::Result;
-use super::daemon;
+use super::client::{LocalDaemonClient, REMOTE_VALUES, Remote};
 use super::options::Options;
 use crate::project_new::{NewProjectRequest, ProjectTemplate, validate_request};
-use crate::proxy::{HttpMcpClient, ProxyConfig};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-
-/// Environment variable holding a Bearer token when `--token` is not given.
-const TOKEN_ENV: &str = "SACE_TOKEN";
-
-/// Where a command sends its request: the local daemon (default) or `--url`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Remote<'a> {
-    pub url: Option<&'a str>,
-    pub token: Option<&'a str>,
-    pub ca: Option<&'a str>,
-}
-
-/// Value options every remote-capable command accepts.
-pub(super) const REMOTE_VALUES: [&str; 3] = ["url", "token", "ca"];
-
-impl<'a> Remote<'a> {
-    /// `--url` / `--token` / `--ca` of `options`; a `--url` must be `http(s)://`.
-    pub(super) fn from_options(options: &Options<'a>) -> Result<Self> {
-        let url = options.value("url");
-        if let Some(url) = url
-            && !(url.starts_with("http://") || url.starts_with("https://"))
-        {
-            return Err("--url must start with http:// or https://".into());
-        }
-        Ok(Self {
-            url,
-            token: options.value("token"),
-            ca: options.value("ca"),
-        })
-    }
-
-    /// An HTTP client for this remote. The token is `--token`, else `$SACE_TOKEN`, else the
-    /// local daemon's `local-admin.token`.
-    pub(super) fn client(&self, home: &Path) -> Result<HttpMcpClient> {
-        let token = match self.token {
-            Some(token) => token.to_string(),
-            None => match std::env::var(TOKEN_ENV) {
-                Ok(token) if !token.trim().is_empty() => token,
-                _ => std::fs::read_to_string(home.join("local-admin.token")).map_err(|e| {
-                    format!("no token: pass --token, set {TOKEN_ENV} or run `sace up` ({e})")
-                })?,
-            },
-        };
-        let token = token.trim().to_string();
-        match self.url {
-            None => daemon::local_client(token, None),
-            Some(url) => Ok(HttpMcpClient::try_from(ProxyConfig {
-                endpoint_url: format!("{}/v1/repos", url.trim_end_matches('/')),
-                bearer_token: token,
-                ca_pem: self.ca.map(PathBuf::from),
-                max_retries: 0,
-            })?),
-        }
-    }
-}
-
-/// POST `body` to `path`; a non-2xx reply becomes `<status>: <error.message>`.
-pub(super) async fn post(client: &HttpMcpClient, path: &str, body: &Value) -> Result<Value> {
-    let (status, reply) = client.request_json(path, Some(body)).await?;
-    if status.is_success() {
-        return Ok(reply);
-    }
-    let message = reply
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or("request failed");
-    Err(format!("{status}: {message}").into())
-}
+use std::path::Path;
 
 /// Parsed `sace new` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -142,8 +72,10 @@ fn summary(reply: &Value) -> String {
 /// `sace new`.
 pub(super) async fn run(home: &Path, args: &[String]) -> Result<()> {
     let parsed = parse(args)?;
-    let client = parsed.remote.client(home)?;
-    let reply = post(&client, "/v1/repos/new", &payload(&parsed.request)?).await?;
+    let client = LocalDaemonClient::connect(home, &parsed.remote)?;
+    let reply = client
+        .post("/v1/repos/new", &payload(&parsed.request)?)
+        .await?;
     if parsed.json {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     } else {

@@ -345,7 +345,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestRepo(PathBuf);
@@ -357,7 +357,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = sace_host::command("git")
             .current_dir(root)
             .args(args)
             .output()

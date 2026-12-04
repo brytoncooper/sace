@@ -3,7 +3,7 @@
 use sace_server::mcp_http::McpBackend as _;
 use sace_server::registry::{self, RegistryConfig, RepoHandle, RepoRegistry};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
 struct Scratch(std::path::PathBuf);
 
@@ -14,7 +14,7 @@ impl Drop for Scratch {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .arg("-C")
         .arg(root)
         .args([

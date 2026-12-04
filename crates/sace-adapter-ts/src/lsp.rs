@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -256,7 +256,7 @@ impl Session {
         root: &Path,
         modules: BTreeMap<PathBuf, Option<SystemTime>>,
     ) -> Result<Self, Failure> {
-        let mut command = Command::new(executable);
+        let mut command = sace_host::command(executable);
         command
             .args(["--lsp", "--stdio"])
             .current_dir(root)

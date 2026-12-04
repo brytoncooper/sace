@@ -292,7 +292,6 @@ mod linux {
     use std::fs;
     use std::io;
     use std::path::Path;
-    use std::process::Command;
 
     pub(super) const NAME: &str = "sace.service";
 
@@ -323,7 +322,7 @@ mod linux {
             Action::Stop => systemctl(&["stop", NAME])?,
             Action::Restart => systemctl(&["restart", NAME])?,
             Action::Status => {
-                let mut command = Command::new("systemctl");
+                let mut command = sace_host::command("systemctl");
                 command.args([
                     "--user",
                     "show",
@@ -341,7 +340,7 @@ mod linux {
                 }
             }
             Action::Logs => {
-                let output = checked(Command::new("journalctl").args([
+                let output = checked(sace_host::command("journalctl").args([
                     "--user",
                     "--user-unit=sace.service",
                     "--lines=100",
@@ -354,7 +353,7 @@ mod linux {
     }
 
     fn systemctl(args: &[&str]) -> io::Result<()> {
-        checked(Command::new("systemctl").arg("--user").args(args))?;
+        checked(sace_host::command("systemctl").arg("--user").args(args))?;
         Ok(())
     }
 
@@ -411,7 +410,6 @@ mod macos {
     use std::fs;
     use std::io;
     use std::path::Path;
-    use std::process::Command;
 
     pub(super) const LABEL: &str = "com.sace.server";
 
@@ -428,7 +426,7 @@ mod macos {
         }
 
         let plist = plist_path(home);
-        let uid = checked(Command::new("/usr/bin/id").arg("-u"))?;
+        let uid = checked(sace_host::command("/usr/bin/id").arg("-u"))?;
         let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
         // An Aqua login has `gui/<uid>`; an SSH-only or headless session does not, and the agent
         // lives in `user/<uid>` there. Status and stop search both, so an agent bootstrapped
@@ -494,7 +492,7 @@ mod macos {
 
     /// `launchctl print <domain>` succeeds (it exits `112` for a domain that does not exist).
     fn domain_exists(domain: &str) -> io::Result<bool> {
-        let output = Command::new("/bin/launchctl")
+        let output = sace_host::command("/bin/launchctl")
             .args(["print", domain])
             .output()?;
         Ok(output.status.success())
@@ -511,7 +509,7 @@ mod macos {
             && let Some(domain) = domains.first()
         {
             checked(
-                Command::new("/bin/launchctl")
+                sace_host::command("/bin/launchctl")
                     .args(["bootstrap", domain])
                     .arg(plist),
             )?;
@@ -523,7 +521,7 @@ mod macos {
         for domain in domains {
             let target = format!("{domain}/{LABEL}");
             if status(&target)?.is_some() {
-                checked(Command::new("/bin/launchctl").args(["bootout", &target]))?;
+                checked(sace_host::command("/bin/launchctl").args(["bootout", &target]))?;
             }
         }
         Ok(())
@@ -540,7 +538,7 @@ mod macos {
     }
 
     fn status(target: &str) -> io::Result<Option<std::process::Output>> {
-        let mut command = Command::new("/bin/launchctl");
+        let mut command = sace_host::command("/bin/launchctl");
         command.args(["print", target]);
         let output = command.output()?;
         if output.status.success() {
@@ -618,7 +616,6 @@ mod windows {
     use std::fs;
     use std::io;
     use std::path::Path;
-    use std::process::Command;
 
     const MANAGE_TASK: &str = r"
 $ErrorActionPreference = 'Stop'
@@ -721,7 +718,7 @@ switch ($env:SACE_SERVICE_ACTION) {
             Action::Logs => return print_logs(&[stdout, stderr]),
         };
         let output = checked(
-            Command::new("powershell.exe")
+            sace_host::command("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", MANAGE_TASK])
                 .env("SACE_SERVICE_ACTION", operation)
                 .env("SACE_SERVICE_SCRIPT", &script)

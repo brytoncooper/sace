@@ -103,11 +103,16 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sace-host",
  "serde",
  "serde_json",
  "sha2",
  "syn",
 ]
+
+[[package]]
+name = "sace-host"
+version = "0.1.0"
 
 [[package]]
 name = "serde"

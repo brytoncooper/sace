@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 const BEGIN: &str = "<!-- sace:begin -->";
 const END: &str = "<!-- sace:end -->";
@@ -150,7 +149,7 @@ fn replace_block(text: &str, begin: &str, end: &str, block: &str) -> super::Resu
 }
 
 fn exclude_configs(root: &Path, paths: &[&str]) -> super::Result<()> {
-    let tracked = Command::new("git")
+    let tracked = sace_host::command("git")
         .current_dir(root)
         .args(["ls-files", "--"])
         .args(paths)
@@ -158,7 +157,7 @@ fn exclude_configs(root: &Path, paths: &[&str]) -> super::Result<()> {
     if !tracked.status.success() || !tracked.stdout.is_empty() {
         return Err("project MCP configuration paths must be untracked".into());
     }
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .current_dir(root)
         .args(["rev-parse", "--git-path", "info/exclude"])
         .output()?;

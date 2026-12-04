@@ -24,16 +24,12 @@
 //! FALLBACK: it only gets files it selects that no configured specific adapter (`rust`, `config`,
 //! `markdown`, ...) owns. Without it, files and symbols of unconfigured languages fail closed.
 
-use sace_adapter_config::ConfigAdapter;
-use sace_adapter_css::CssAdapter;
-use sace_adapter_hcl::HclAdapter;
-use sace_adapter_html::HtmlAdapter;
 use sace_adapter_md::{MarkdownAdapter, MarkdownOverlay};
-use sace_adapter_sql::SqlAdapter;
 use sace_adapter_stdio::StdioAdapter;
 use sace_adapter_text::TextAdapter;
 use sace_engine::{LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
 use sace_mcp::McpServer;
+use sace_mcp::adapter_catalog::{self as catalog, Wiring};
 use sace_store_sqlite::SqliteStore;
 use serde_json::Value;
 use std::env;
@@ -85,14 +81,14 @@ fn parse_adapter_spec(raw: &str) -> Result<AdapterSpec, String> {
 }
 
 /// `--adapter <lang>=builtin`: an in-process pure-Rust adapter.
-const BUILTIN: &str = "builtin";
-
-const BUILTIN_LANGS: &[&str] = &["markdown", "css", "html", "config", "sql", "text", "hcl"];
+const BUILTIN: &str = catalog::BUILTIN_COMMAND;
 
 /// `text=builtin` or `text=builtin:<pattern>[,<pattern>...]` (the text fallback route).
 fn is_text_builtin(spec: &AdapterSpec) -> bool {
-    spec.language == sace_adapter_text::LANGUAGE
-        && (spec.program == BUILTIN || spec.program.starts_with("builtin:"))
+    matches!(
+        catalog::spec(&spec.language).and_then(|s| s.builtin),
+        Some(Wiring::TextFallback)
+    ) && (spec.program == BUILTIN || spec.program.starts_with("builtin:"))
 }
 
 fn is_builtin(spec: &AdapterSpec) -> bool {
@@ -126,17 +122,28 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
         if !is_builtin(spec) {
             continue;
         }
-        if spec.language == "markdown" {
-            markdown = true;
-            continue;
-        }
-        let child = build_router_builtin(&spec.language).ok_or_else(|| {
-            format!(
-                "--adapter {}=builtin: unsupported built-in adapter (supported: {})",
-                spec.language,
-                BUILTIN_LANGS.join(", ")
-            )
-        })?;
+        let child = match catalog::builtin_wiring(&spec.language) {
+            Some(Wiring::MarkdownOverlay) => {
+                markdown = true;
+                continue;
+            }
+            Some(Wiring::Router(build)) => build(),
+            Some(Wiring::TypeScript | Wiring::Python | Wiring::Sfc) => {
+                return Err(format!(
+                    "--adapter {}=builtin: this built-in adapter is served by `sace-server`; \
+                     run it as a sidecar here (supported built-ins: {})",
+                    spec.language,
+                    mcp_builtin_languages()
+                ));
+            }
+            Some(Wiring::TextFallback) | None => {
+                return Err(format!(
+                    "--adapter {}=builtin: unsupported built-in adapter (supported: {})",
+                    spec.language,
+                    mcp_builtin_languages()
+                ));
+            }
+        };
         router.register(spec.language.clone(), child);
         router.set_import_path_discovery(&spec.language, sace_mcp::git_import_candidates);
     }
@@ -146,24 +153,20 @@ fn register_builtins(router: &mut RouterAdapter, specs: &[AdapterSpec]) -> Resul
     Ok(markdown)
 }
 
-fn build_router_builtin(language: &str) -> Option<Box<dyn LanguageAdapter>> {
-    match language {
-        "css" => Some(Box::new(CssAdapter::new())),
-        "html" => Some(Box::new(HtmlAdapter::new())),
-        "config" => Some(Box::new(ConfigAdapter::new())),
-        "sql" => Some(Box::new(SqlAdapter::new())),
-        "hcl" => Some(Box::new(HclAdapter::new())),
-        _ => None,
-    }
-}
-
-/// Conservative default for routes with incomplete static dependency analysis.
-fn default_mode(language: &str) -> SoundnessMode {
-    match language {
-        "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-        | "sql" | "hcl" | "vue" | "svelte" | "astro" | "lean" => SoundnessMode::DynamicPartial,
-        _ => SoundnessMode::StaticSound,
-    }
+/// The catalog built-ins this binary constructs itself (the `Router` ones, the Markdown
+/// overlay and the text fallback; TypeScript / Python / SFC need `sace-server`).
+fn mcp_builtin_languages() -> String {
+    catalog::CATALOG
+        .iter()
+        .filter(|spec| {
+            matches!(
+                spec.builtin,
+                Some(Wiring::Router(_) | Wiring::MarkdownOverlay | Wiring::TextFallback)
+            )
+        })
+        .map(|spec| spec.language)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn run() -> Result<(), String> {
@@ -334,7 +337,7 @@ fn run() -> Result<(), String> {
         let builtin_md = register_builtins(&mut router, &specs)?;
         for spec in specs.iter().filter(|s| !is_builtin(s)) {
             let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-            let mode = default_mode(&spec.language);
+            let mode = catalog::soundness(&spec.language);
             let child = StdioAdapter::spawn_with_env(
                 spec.language.clone(),
                 mode,
@@ -483,7 +486,7 @@ fn import_root(
 /// (an import of a dirty tree is not that commit, so it is not mapped).
 fn git_head_sha(dir: &str) -> Option<String> {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        sace_host::command("git")
             .arg("-C")
             .arg(dir)
             .args(args)

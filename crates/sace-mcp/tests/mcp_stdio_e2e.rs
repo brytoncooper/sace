@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct McpClient {
     child: Child,
@@ -52,7 +52,7 @@ impl McpClient {
 
     fn spawn_args(args: &[&str]) -> Self {
         let bin = env!("CARGO_BIN_EXE_sace-mcp");
-        let mut child = Command::new(bin)
+        let mut child = sace_host::command(bin)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

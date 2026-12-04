@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -369,7 +369,7 @@ fn run_checker(
     let stdout = fs::File::create(&output)?;
     let stderr = stdout.try_clone()?;
     let home = sace_host::plain_path(scratch);
-    let mut command = Command::new(executable);
+    let mut command = sace_host::command(executable);
     command
         .args(tool.args())
         .current_dir(sace_host::plain_path(workdir))

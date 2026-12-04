@@ -25,6 +25,7 @@
 //!    on `main` never disagree.
 
 use sace_engine::{LanguageAdapter, ObjectStore, StoreError, apply_overlay};
+use sace_mcp::adapter_catalog;
 use sace_model::{Commit, Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,19 +34,6 @@ use std::path::{Component, Path, PathBuf};
 
 /// One adapter registration: `(language, [program, args...])`, `["builtin"]` for in-process ones.
 pub type AdapterSpec = (String, Vec<String>);
-
-/// Languages that have an in-process implementation (`lang=builtin`).
-pub const BUILTIN_ADAPTERS: &[&str] = &[
-    "markdown",
-    "css",
-    "html",
-    "config",
-    "sql",
-    "hcl",
-    "sfc",
-    "python",
-    "typescript",
-];
 
 /// Longest accepted adapter language name.
 pub const MAX_LANGUAGE_LEN: usize = 64;
@@ -192,10 +180,10 @@ pub fn parse_adapter_spec(spec: &str) -> Result<AdapterSpec, PromotionError> {
         if argv.len() != 1 {
             return Err(bad("`builtin` takes no arguments"));
         }
-        if !BUILTIN_ADAPTERS.contains(&language) {
+        if adapter_catalog::builtin_wiring(language).is_none() {
             return Err(bad(&format!(
                 "`{language}` has no builtin implementation (supported: {})",
-                BUILTIN_ADAPTERS.join(", ")
+                adapter_catalog::builtin_languages_list()
             )));
         }
     }
@@ -1279,17 +1267,7 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_builtin_comma_and_json_specs() {
-        for lang in [
-            "markdown",
-            "css",
-            "html",
-            "config",
-            "sql",
-            "hcl",
-            "sfc",
-            "python",
-            "typescript",
-        ] {
+        for lang in adapter_catalog::builtin_languages() {
             assert_eq!(
                 parse_adapter_spec(&format!("{lang}=builtin")).unwrap(),
                 spec(lang, &["builtin"])

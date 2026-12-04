@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 
 use sace_adapter_css::scan;
 use sace_adapter_html::discover::SKIP_DIRS;
-use sace_adapter_html::{Dialect, Discovery, Facts, lexer::Lexed};
+use sace_adapter_html::{Dialect, Facts, lexer::Lexed};
 use sace_model::{Container, Contract, Snapshot, SymbolVersion, sha256_hex};
 
 use crate::script::script_parts;
@@ -229,49 +229,16 @@ fn attributes_surface(block: &SfcBlock) -> String {
         .join("\n")
 }
 
+/// Every SFC under `root` (the shared [`sace_host::WorkspaceDiscovery`]: Git's view of the work
+/// tree inside one, else a walk honouring the root `.gitignore`), skipping the HTML adapter's
+/// directories and every dot-directory.
 pub(crate) fn discover(root: &Path) -> Result<Vec<String>, String> {
-    if !root.is_dir() {
-        return Err(format!(
-            "import root `{}` is not a directory",
-            root.display()
-        ));
-    }
-    let ignore = Discovery::load(root);
-    let mut pending = vec![String::new()];
-    let mut found = Vec::new();
-    while let Some(directory) = pending.pop() {
-        let absolute = root.join(&directory);
-        let entries = fs::read_dir(&absolute)
-            .map_err(|error| format!("cannot read `{}`: {error}", absolute.display()))?;
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let path = if directory.is_empty() {
-                name.clone()
-            } else {
-                format!("{directory}/{name}")
-            };
-            if file_type.is_dir() {
-                if !name.starts_with('.')
-                    && !SKIP_DIRS.contains(&name.as_str())
-                    && !ignore.ignored(&path, true)
-                {
-                    pending.push(path);
-                }
-            } else if file_type.is_file()
-                && crate::is_sfc_path(&path)
-                && !ignore.ignored(&path, false)
-            {
-                found.push(path);
-            }
-        }
-    }
-    found.sort_unstable();
-    Ok(found)
+    let listing = sace_host::WorkspaceDiscovery::new(root)
+        .select(crate::is_sfc_path)
+        .skip_dirs(SKIP_DIRS)
+        .skip_hidden_dirs(true)
+        .discover()?;
+    Ok(listing.paths)
 }
 
 pub(crate) fn import_paths<'a>(

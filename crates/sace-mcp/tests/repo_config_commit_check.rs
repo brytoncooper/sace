@@ -337,7 +337,7 @@ fn run_tests_refuses_an_uncommitted_suite_requiring_host_secrets() {
 /// `unsafe` `std::env::set_var`, so the values are planted by spawning the test binary).
 #[test]
 fn host_secrets_never_reach_an_uncommitted_suite() {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = sace_host::command(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "run_tests_refuses_an_uncommitted_suite_requiring_host_secrets",

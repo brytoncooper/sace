@@ -707,7 +707,7 @@ impl DepsRunner for ProcessRunner {
         let Some((program, rest)) = spawned.split_first() else {
             return Err("empty command".to_string());
         };
-        let mut command = Command::new(program);
+        let mut command = sace_host::command(program);
         command
             .args(rest)
             .current_dir(invocation.workspace)
@@ -2370,7 +2370,7 @@ mod tests {
         let bin = ScratchDir::create().unwrap();
         fs::write(bin.path().join("npm.cmd"), "").unwrap();
         fs::write(bin.path().join("py.exe"), "").unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = sace_host::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "deps::tests::windows_pip_uses_python_or_the_launcher_on_the_host_path",

@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -105,7 +105,7 @@ impl Server {
         let reader = mint("e2e-reader", auth::Role::Read);
         store.save_to_file(&tokens).unwrap();
         let addr = format!("127.0.0.1:{}", free_port());
-        let child = Command::new(env!("CARGO_BIN_EXE_sace-server"))
+        let child = sace_host::command(env!("CARGO_BIN_EXE_sace-server"))
             .args([
                 "serve",
                 "--bind",

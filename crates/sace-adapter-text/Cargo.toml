@@ -14,6 +14,7 @@ test = true
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true
+sace-host.workspace = true
 
 [lints]
 workspace = true

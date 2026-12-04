@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -31,7 +31,7 @@ impl Fixture {
     }
 
     fn cli_output(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_sace"))
+        Ok(sace_host::command(env!("CARGO_BIN_EXE_sace"))
             .current_dir(root)
             .env("SACE_HOME", self.root.join(home))
             .env("SACE_LOCAL_BIND", &self.bind)
@@ -88,7 +88,12 @@ fn checked(output: Output) -> TestResult<String> {
 }
 
 fn git(root: &Path, args: &[&str]) -> TestResult<String> {
-    checked(Command::new("git").current_dir(root).args(args).output()?)
+    checked(
+        sace_host::command("git")
+            .current_dir(root)
+            .args(args)
+            .output()?,
+    )
 }
 
 #[test]
@@ -455,5 +460,75 @@ fn status_when_disconnected_prints_friendly_error_and_exits_nonzero() -> TestRes
         !stderr.contains("transport:"),
         "raw transport error leaked into stderr: {stderr}"
     );
+    Ok(())
+}
+
+/// Every daemon-backed subcommand that does not auto-start the daemon (#251).
+const DAEMON_COMMANDS: [&[&str]; 10] = [
+    &["status"],
+    &["connect"],
+    &["down"],
+    &["pr", "--dry-run"],
+    &["diff"],
+    &["new", "demo"],
+    &["deps", "add", "left-pad"],
+    &["deps", "add", "left-pad", "--repo", "demo"],
+    &["sgp", "--json", "{}"],
+    &["sgp", "--json", "{}", "--repo", "demo"],
+];
+
+fn assert_friendly_failure(output: &Output, args: &[&str], expected: &[&str]) {
+    assert!(!output.status.success(), "`sace {args:?}` succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for text in expected {
+        assert!(
+            stderr.contains(text),
+            "`sace {args:?}`: expected `{text}`, got: {stderr}"
+        );
+    }
+    for raw in ["transport", "os error", "refused", "http 401"] {
+        assert!(
+            !stderr.contains(raw),
+            "`sace {args:?}` leaked `{raw}`: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn daemon_commands_share_friendly_stopped_daemon_and_bad_token_errors() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo("routed")?;
+    let token_path = fixture.root.join("owner/local-admin.token");
+
+    // A saved token but no daemon listening on SACE_LOCAL_BIND: every subcommand goes through
+    // the shared client and names the stopped daemon instead of `connection refused`.
+    fs::create_dir_all(fixture.root.join("owner"))?;
+    fs::write(&token_path, "sace_stale")?;
+    let not_running = format!("local daemon is not running at {}", fixture.bind);
+    for args in DAEMON_COMMANDS {
+        let output = fixture.cli_output(&repo, "owner", args)?;
+        assert_friendly_failure(
+            &output,
+            args,
+            &["not connected to SACE", &not_running, "sace up"],
+        );
+    }
+
+    // A live daemon that rejects the saved token: one consistent 401 message.
+    fs::remove_file(&token_path)?;
+    fixture.cli(&repo, "owner", &["up"])?;
+    let token = fs::read_to_string(&token_path)?;
+    fs::write(&token_path, format!("{}0", token.trim()))?;
+    for args in [
+        &["status"][..],
+        &["pr", "--dry-run"],
+        &["diff"],
+        &["new", "demo"],
+    ] {
+        let output = fixture.cli_output(&repo, "owner", args)?;
+        assert_friendly_failure(&output, args, &["rejected the token (401 Unauthorized)"]);
+    }
+    fs::write(&token_path, token)?;
+    fixture.cli(&repo, "owner", &["status"])?;
     Ok(())
 }

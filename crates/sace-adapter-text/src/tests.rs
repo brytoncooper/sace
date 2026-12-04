@@ -248,7 +248,7 @@ fn catch_all_respects_gitignore_and_keeps_tracked_files() {
     );
     for args in [&["init", "-q"][..], &["add", "-f", "tracked.cache"][..]] {
         assert!(
-            std::process::Command::new("git")
+            sace_host::command("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)
@@ -754,9 +754,12 @@ fn import_deduplicates_case_aliases() {
 
 #[test]
 fn partition_utf8_paths_keeps_valid_neighbors() {
-    let (paths, skipped) = partition_utf8_paths(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");
-    assert_eq!(paths, ["ok.txt", "also_ok.txt"]);
-    assert_eq!(skipped, 1);
+    let listing = sace_host::GitListing::parse(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");
+    assert_eq!(
+        listing.paths.into_iter().collect::<Vec<_>>(),
+        ["also_ok.txt", "ok.txt"]
+    );
+    assert_eq!(listing.non_utf8, 1);
 }
 
 #[test]

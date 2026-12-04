@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Subdirectory of the server data dir that holds every created project.
@@ -818,7 +818,7 @@ fn io_error(path: &Path, error: &std::io::Error) -> ProjectError {
 
 /// `git init` (default branch `main`, no commit, no identity needed) in `dir`.
 fn git_init(dir: &Path) -> Result<(), ProjectError> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .args(["-c", "init.defaultBranch=main", "init", "-q"])
         .arg(dir)
         .stdin(Stdio::null())
@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn init_git_creates_a_repository_only_when_asked() {
-        let git_available = Command::new("git")
+        let git_available = sace_host::command("git")
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -35,7 +35,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 /// Rust fixture file (hermetic [`BlockAdapter`]: one symbol per blank-line-separated block).
 const LIB: &str = "src/lib.rs";
@@ -562,7 +561,7 @@ fn tool_result(reply: &Value) -> Value {
 
 /// Runs `git` in `dir` with CRLF conversion off and a fixed identity; asserts success.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])

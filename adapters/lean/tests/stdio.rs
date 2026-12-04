@@ -4,7 +4,7 @@ mod tests {
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
     #[derive(Debug)]
     struct Sidecar {
@@ -15,7 +15,7 @@ mod tests {
 
     impl Sidecar {
         fn start() -> Self {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_sace-adapter-lean"))
+            let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-adapter-lean"))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()

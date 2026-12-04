@@ -914,7 +914,7 @@ fn standalone_import_files_honours_git_excludes_like_import_repo() {
     for dir in ["styles", "sub", "tmp", "node_modules/pkg"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let git = std::process::Command::new("git")
+    let git = sace_host::command("git")
         .args(["init", "-q"])
         .current_dir(&root)
         .status();

@@ -11,7 +11,8 @@ use crate::reload::{FileFingerprint, WatchState};
 use crate::repo_layout::RepoLayout;
 use crate::tx_store::DurableTxStore;
 use sace_adapter_stdio::StdioAdapter;
-use sace_engine::{Clock, LanguageAdapter, ObjectStore, RouterAdapter, SoundnessMode};
+use sace_engine::{Clock, LanguageAdapter, ObjectStore, RouterAdapter};
+use sace_mcp::adapter_catalog::{self, Wiring};
 use sace_mcp::repo_config::CONFIG_PATH;
 use sace_model::{Commit, Contract, Snapshot};
 use sace_store_sqlite::SqliteStore;
@@ -1224,7 +1225,7 @@ pub fn validate_repo_id(repo_id: &str) -> Result<(), RegistryError> {
 }
 
 /// Program of an in-process adapter route (`<lang>=builtin`, e.g. `markdown=builtin`).
-pub const BUILTIN_ADAPTER: &str = "builtin";
+pub const BUILTIN_ADAPTER: &str = adapter_catalog::BUILTIN_COMMAND;
 
 /// Parse one adapter route in the exact `--adapter` syntax shared by `sace-server repo register`
 /// and `POST /v1/repos` (`adapters`), so the two can never drift:
@@ -2230,9 +2231,9 @@ fn spawn_adapters_with_env(
                 sace_adapter_text::LANGUAGE
             )));
         }
-        if program == "builtin" && args.is_empty() {
-            match language.as_str() {
-                sace_adapter_ts::LANGUAGE => {
+        if program == BUILTIN_ADAPTER && args.is_empty() {
+            match adapter_catalog::builtin_wiring(language) {
+                Some(Wiring::TypeScript) => {
                     let mut adapter = repo_root
                         .map_or_else(sace_adapter_ts::TsAdapter::default, |root| {
                             sace_adapter_ts::TsAdapter::with_repo_root(root.to_path_buf())
@@ -2250,71 +2251,28 @@ fn spawn_adapters_with_env(
                         adapter = adapter.with_checker(checker);
                     }
                     router.register(language.clone(), Box::new(adapter));
-                    continue;
                 }
-                "markdown" => {
-                    enable_markdown = true;
-                    continue;
-                }
-                "css" => {
-                    router.register(
-                        language.clone(),
-                        Box::new(sace_adapter_css::CssAdapter::new()),
-                    );
-                    continue;
-                }
-                "html" => {
-                    router.register(
-                        language.clone(),
-                        Box::new(sace_adapter_html::HtmlAdapter::new()),
-                    );
-                    continue;
-                }
-                "config" => {
-                    router.register(
-                        language.clone(),
-                        Box::new(sace_adapter_config::ConfigAdapter::new()),
-                    );
-                    continue;
-                }
-                "sql" => {
-                    router.register(
-                        language.clone(),
-                        Box::new(sace_adapter_sql::SqlAdapter::new()),
-                    );
-                    continue;
-                }
-                "hcl" => {
-                    router.register(
-                        language.clone(),
-                        Box::new(sace_adapter_hcl::HclAdapter::new()),
-                    );
-                    continue;
-                }
-                sace_adapter_sfc::LANGUAGE => {
-                    register_sfc(&mut router, adapters, repo_root);
-                    continue;
-                }
-                "python" => {
+                Some(Wiring::MarkdownOverlay) => enable_markdown = true,
+                Some(Wiring::Router(build)) => router.register(language.clone(), build()),
+                Some(Wiring::Sfc) => register_sfc(&mut router, adapters, repo_root),
+                Some(Wiring::Python) => {
                     router.register(
                         language.clone(),
                         Box::new(sace_adapter_py::PyAdapter::new()),
                     );
-                    continue;
                 }
-                _ => {
+                // `text=builtin` was dispatched above (it is the router's fallback).
+                Some(Wiring::TextFallback) | None => {
                     return Err(RegistryError::Adapter(format!(
-                        "adapter {language} does not have a builtin implementation (supported: markdown, css, html, config, sql, text, hcl, sfc, python, typescript)"
+                        "adapter {language} does not have a builtin implementation (supported: {})",
+                        adapter_catalog::builtin_languages_list()
                     )));
                 }
             }
+            continue;
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mode = match language.as_str() {
-            "python" | "javascript" | "ruby" | "php" | "markdown" | "css" | "html" | "config"
-            | "sql" | "hcl" | "lean" => SoundnessMode::DynamicPartial,
-            _ => SoundnessMode::StaticSound,
-        };
+        let mode = adapter_catalog::soundness(language);
         let mut sidecar_env = owned_env.clone();
         sidecar_env.extend(layout.sidecar_env(language, repo_root));
         let envs: Vec<(&str, &str)> = sidecar_env
@@ -2325,34 +2283,12 @@ fn spawn_adapters_with_env(
             let slots = workers.entry(language.clone()).or_default();
             let child = if *slot != GUARD_SLOT
                 && *slot != FAST_SLOT
-                && matches!(
-                    language.as_str(),
-                    "python"
-                        | "javascript"
-                        | "quint"
-                        | "sfc"
-                        | "vue"
-                        | "svelte"
-                        | "astro"
-                        | "php"
-                        | "ruby"
-                )
+                && adapter_catalog::shared_across_workers(language)
                 && let Some(guard) = slots.first()
             {
                 Arc::clone(guard)
             } else {
-                let declared: &[&str] = if language == "rust" {
-                    &[
-                        "Cargo.toml",
-                        "Cargo.lock",
-                        "rust-toolchain",
-                        "rust-toolchain.toml",
-                        ".cargo/config",
-                        ".cargo/config.toml",
-                    ]
-                } else {
-                    &[]
-                };
+                let declared = adapter_catalog::auxiliary_files(language);
                 let child = Arc::new(
                     StdioAdapter::lazy_with_env(language.clone(), mode, program, &arg_refs, &envs)
                         .with_auxiliary_discovery(declared, slots.first().map(Arc::as_ref)),
@@ -2701,7 +2637,7 @@ mod tests {
         let repo = dir.join("repo");
         fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let output = sace_host::command("git")
                 .current_dir(&repo)
                 .args(["-c", "user.name=SACE", "-c", "user.email=test@sace.invalid"])
                 .args(["-c", "commit.gpgsign=false"])
@@ -2760,7 +2696,7 @@ mod tests {
         let repo = dir.join("repo");
         fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
+            let output = sace_host::command("git")
                 .current_dir(&repo)
                 .args(["-c", "user.name=SACE", "-c", "user.email=test@sace.invalid"])
                 .args(["-c", "commit.gpgsign=false"])
@@ -3762,5 +3698,136 @@ mod python_route_tests {
             matches!(result, Err(RegistryError::Adapter(message)) if message.contains("failed to spawn"))
         );
         Ok(())
+    }
+}
+
+/// #248 / #200: detection, `<lang>=builtin` validation (registration and live promotion) and
+/// registry wiring all read the ONE `sace_mcp::adapter_catalog`, so they cannot drift.
+#[cfg(test)]
+mod catalog_consistency_tests {
+    use super::{
+        BUILTIN_ADAPTER, RegistryError, adapter_catalog, parse_adapter_spec, spawn_adapters,
+        spawn_live_routers,
+    };
+    use crate::repo_layout::RepoLayout;
+    use sace_engine::{LanguageAdapter, SoundnessMode};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn catalog_languages_and_detection_extensions_are_unique() {
+        let mut languages = BTreeSet::new();
+        let mut extensions = BTreeSet::new();
+        for spec in adapter_catalog::CATALOG {
+            assert!(languages.insert(spec.language), "{} twice", spec.language);
+            for ext in spec.extensions {
+                assert!(extensions.insert(*ext), "extension `{ext}` claimed twice");
+                assert!(!ext.starts_with('.'), "{ext}");
+            }
+            match spec.detection {
+                adapter_catalog::Detection::Always => {
+                    assert!(spec.builtin.is_some(), "{}", spec.language);
+                }
+                adapter_catalog::Detection::OnExtensions => {
+                    assert!(!spec.extensions.is_empty(), "{}", spec.language);
+                    assert!(
+                        spec.builtin.is_some() || spec.sidecar.is_some(),
+                        "{} is detected but has nothing to register",
+                        spec.language
+                    );
+                }
+                adapter_catalog::Detection::Explicit => {
+                    assert!(spec.extensions.is_empty(), "{}", spec.language);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_catalog_builtin_is_accepted_by_promotion_and_spawned_by_the_registry() {
+        let builtins: Vec<&str> = adapter_catalog::builtin_languages().collect();
+        assert_eq!(
+            builtins.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "markdown",
+                "css",
+                "html",
+                "config",
+                "sql",
+                "hcl",
+                "sfc",
+                "python",
+                "typescript",
+            ]),
+        );
+        for language in builtins {
+            let raw = format!("{language}={BUILTIN_ADAPTER}");
+            let registered = parse_adapter_spec(&raw).unwrap();
+            let promoted = crate::promote::parse_adapter_spec(&raw).unwrap();
+            assert_eq!(registered, promoted, "{language}");
+            assert!(
+                spawn_adapters(&[promoted], None).is_ok(),
+                "registry cannot wire catalog builtin `{language}`"
+            );
+        }
+    }
+
+    #[test]
+    fn non_builtin_languages_are_refused_with_the_catalog_list() {
+        let supported = adapter_catalog::builtin_languages_list();
+        for language in ["rust", "lean", "quint", "go", "lua"] {
+            let raw = format!("{language}={BUILTIN_ADAPTER}");
+            let err = crate::promote::parse_adapter_spec(&raw).unwrap_err();
+            assert!(err.to_string().contains(&supported), "{err}");
+            let spec = (language.to_owned(), vec![BUILTIN_ADAPTER.to_owned()]);
+            match spawn_adapters(&[spec], None).err() {
+                Some(RegistryError::Adapter(message)) => {
+                    assert!(message.contains(&supported), "{message}");
+                }
+                other => panic!("`{language}=builtin` must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// Lightweight (shared) sidecars and their soundness come from the catalog: a shared
+    /// language keeps ONE process for guard + fast lane + workers' slots, an unshared one gets
+    /// a process per slot.
+    #[test]
+    fn sidecar_sharing_and_soundness_follow_the_catalog() {
+        let missing = "sace-test-nonexistent-sidecar".to_owned();
+        let specs: Vec<(String, Vec<String>)> = ["php", "rust", "go", "lean"]
+            .iter()
+            .map(|language| ((*language).to_owned(), vec![missing.clone()]))
+            .collect();
+        let (_routers, workers) =
+            spawn_live_routers(&specs, None, None, 3, &RepoLayout::default()).unwrap();
+        for (language, slots) in &workers {
+            let expected = if adapter_catalog::shared_across_workers(language) {
+                2 // guard + fast lane; workers reuse the guard
+            } else {
+                5 // guard + fast lane + 3 workers
+            };
+            assert_eq!(slots.len(), expected, "{language}");
+            for slot in slots {
+                assert_eq!(
+                    slot.soundness_mode(),
+                    adapter_catalog::soundness(language),
+                    "{language}"
+                );
+            }
+        }
+        assert_eq!(
+            adapter_catalog::soundness("php"),
+            SoundnessMode::DynamicPartial
+        );
+        assert_eq!(
+            adapter_catalog::soundness("rust"),
+            SoundnessMode::StaticSound
+        );
+        assert_eq!(
+            adapter_catalog::soundness("unknown-lang"),
+            SoundnessMode::StaticSound
+        );
+        assert!(adapter_catalog::auxiliary_files("rust").contains(&"Cargo.toml"));
+        assert!(adapter_catalog::auxiliary_files("go").is_empty());
     }
 }

@@ -210,24 +210,11 @@ impl CssAdapter {
         snapshot.compute_id();
     }
 
-    fn import_paths(self, root: &Path, rels: &[String]) -> Result<Snapshot, String> {
-        let mut sorted: Vec<String> = rels
-            .iter()
-            .filter(|r| is_stylesheet_path(r))
-            .map(|r| r.trim_start_matches("./").replace('\\', "/"))
-            .collect();
-        sorted.sort();
-        sorted.dedup();
-        let mut files = Vec::with_capacity(sorted.len());
-        for rel in sorted {
-            let bytes =
-                std::fs::read(root.join(&rel)).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // A non-UTF-8 stylesheet cannot round-trip through a `String` body: leave it out.
-            if let Ok(text) = String::from_utf8(bytes) {
-                files.push((rel, text));
-            }
-        }
-        Ok(self.import_texts(&files))
+    /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (a non-UTF-8 stylesheet cannot
+    /// round-trip through a `String` body, so it stays out).
+    fn import_loaded(self, loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-css");
+        self.import_texts(&loaded.files)
     }
 
     /// Import in-memory `(relative path, text)` files (sorted by path) into a linked snapshot.
@@ -665,31 +652,13 @@ impl LanguageAdapter for CssAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let files = discover(root)?;
-        self.import_paths(root, &files)
+        let loaded = discover::discovery(Path::new(repo_root)).load_repo()?;
+        Ok(self.import_loaded(&loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let mut present: Vec<_> = rel_paths
-            .iter()
-            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
-            .filter(|relative| {
-                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
-                    let path = root.join(path);
-                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        if directory {
-                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
-                        } else {
-                            meta.is_file()
-                        }
-                    })
-                })
-            })
-            .collect();
-        discover::retain_unignored(root, &mut present);
-        self.import_paths(root, &present)
+        let loaded = discover::discovery(Path::new(repo_root)).load_files(rel_paths)?;
+        Ok(self.import_loaded(&loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

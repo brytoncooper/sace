@@ -345,94 +345,43 @@ impl TextAdapter {
         (ctr, syms)
     }
 
-    /// Every selected file under `root` (repo-relative, `/`-separated, sorted), skipping
-    /// [`SKIP_DIRS`], symlinks and untracked Git-ignored files.
-    pub fn discover(&self, root: &Path) -> Result<Vec<String>, String> {
-        if let Some(paths) = git_visible_paths(root) {
-            return Ok(paths
-                .into_iter()
-                .filter(|rel| self.matches(rel))
-                .filter(|rel| {
-                    std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.is_file())
-                })
-                .collect());
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let entries = std::fs::read_dir(&dir)
-                .map_err(|e| format!("cannot list `{}`: {e}", dir.display()))?;
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("cannot list `{}`: {e}", dir.display()))?;
-                let path = entry.path();
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().to_string();
-                if meta.is_dir() {
-                    if !SKIP_DIRS.contains(&name.as_str()) {
-                        stack.push(path);
-                    }
-                } else if meta.is_file()
-                    && let Ok(rel) = path.strip_prefix(root)
-                    && let Some(rel) = rel.to_str()
-                {
-                    let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
-                    if !rel.contains('\\') && self.matches(&rel) {
-                        out.push(rel);
-                    }
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
+    /// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for the selected files
+    /// under `root`: Git's view of the work tree (tracked and unignored files) inside one, else a
+    /// plain walk; [`SKIP_DIRS`], symlinks and nested repositories skipped, files over the byte
+    /// cap left out.
+    fn discovery<'a>(&'a self, root: &Path) -> sace_host::WorkspaceDiscovery<'a> {
+        sace_host::WorkspaceDiscovery::new(root)
+            .select(|rel| self.matches(rel))
+            .skip_dirs(&SKIP_DIRS)
+            .filter_ignored(false)
+            .root_gitignore(false)
+            .max_file_bytes(self.max_file_bytes)
     }
 
-    fn import_paths(&self, root: &Path, rels: &[String]) -> Result<Snapshot, String> {
+    /// Every selected file under `root` (repo-relative, `/`-separated, sorted), skipping
+    /// [`SKIP_DIRS`], symlinks, nested repositories and untracked Git-ignored files.
+    pub fn discover(&self, root: &Path) -> Result<Vec<String>, String> {
+        self.discovery(root).discover().map(|listing| listing.paths)
+    }
+
+    /// Import the files [`Self::discovery`] loaded: binary or non-UTF-8 content cannot
+    /// round-trip through a `String` body, so it stays out.
+    fn import_loaded(&self, loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-text");
         let mut snap = Snapshot::default();
-        let mut sorted: Vec<String> = rels
-            .iter()
-            .map(|r| r.trim_start_matches("./").replace('\\', "/"))
-            .filter(|r| self.matches(r))
-            .collect();
-        sorted.sort();
-        sorted.dedup();
-        let mut seen = BTreeMap::new();
-        for rel in sorted {
-            let file = root.join(&rel);
-            let Ok(meta) = std::fs::symlink_metadata(&file) else {
-                continue;
-            };
-            if !meta.is_file()
-                || meta.len() > self.max_file_bytes
-                || Path::new(&rel)
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|parent| !parent.as_os_str().is_empty())
-                    .any(|parent| {
-                        !std::fs::symlink_metadata(root.join(parent))
-                            .is_ok_and(|meta| meta.is_dir())
-                    })
-            {
+        for (rel, text) in &loaded.files {
+            if self.check_bytes(text.as_bytes()).is_err() {
                 continue;
             }
-            if is_case_alias(root, &rel, &mut seen) {
-                continue;
-            }
-            let bytes = std::fs::read(&file).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // Binary or non-UTF-8 content cannot round-trip through a `String` body.
-            let Ok(text) = self.decode(bytes) else {
-                continue;
-            };
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(&rel, &text, &path_slug);
+            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         snap.compute_id();
-        Ok(snap)
+        snap
     }
 
     /// Live members of container `cid` in projection order `(order_rank, symbol_id)`.
@@ -564,38 +513,6 @@ impl TextAdapter {
     }
 }
 
-/// List tracked and unignored files in a Git worktree, or fall back to walking a plain directory.
-fn git_visible_paths(root: &Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-
-    let (mut paths, skipped) = partition_utf8_paths(&output.stdout);
-    if skipped > 0 {
-        eprintln!(
-            "sace-adapter-text: warning: skipped {skipped} non-UTF-8 paths from git ls-files"
-        );
-    }
-    paths.retain(|path| !path.contains('\\'));
-    paths.sort();
-    paths.dedup();
-    Some(paths)
-}
-
 impl LanguageAdapter for TextAdapter {
     fn language(&self) -> &str {
         LANGUAGE
@@ -725,13 +642,13 @@ impl LanguageAdapter for TextAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let files = self.discover(root)?;
-        self.import_paths(root, &files)
+        let loaded = self.discovery(Path::new(repo_root)).load_repo()?;
+        Ok(self.import_loaded(&loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        self.import_paths(Path::new(repo_root), rel_paths)
+        let loaded = self.discovery(Path::new(repo_root)).load(rel_paths)?;
+        Ok(self.import_loaded(&loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {
@@ -741,55 +658,3 @@ impl LanguageAdapter for TextAdapter {
 
 #[cfg(test)]
 mod tests;
-
-fn partition_utf8_paths(raw: &[u8]) -> (Vec<String>, usize) {
-    let mut paths = Vec::new();
-    let mut skipped = 0;
-    for bytes in raw
-        .split(|byte| *byte == 0)
-        .filter(|bytes| !bytes.is_empty())
-    {
-        match std::str::from_utf8(bytes) {
-            Ok(path) => paths.push(path.to_owned()),
-            Err(_) => skipped += 1,
-        }
-    }
-    (paths, skipped)
-}
-
-fn same_physical_file(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let (Ok(left), Ok(right)) = (
-            std::fs::symlink_metadata(left),
-            std::fs::symlink_metadata(right),
-        ) else {
-            return false;
-        };
-        (left.dev(), left.ino()) == (right.dev(), right.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) else {
-            return false;
-        };
-        left == right
-    }
-}
-
-fn is_case_alias(root: &Path, relative: &str, seen: &mut BTreeMap<String, Vec<String>>) -> bool {
-    let spellings = seen.entry(relative.to_ascii_lowercase()).or_default();
-    if let Some(first) = spellings
-        .iter()
-        .find(|first| same_physical_file(&root.join(first), &root.join(relative)))
-    {
-        eprintln!(
-            "sace-adapter-text: warning: skipping case alias {relative:?}; it resolves to the same file as {first:?}"
-        );
-        return true;
-    }
-    spellings.push(relative.to_owned());
-    false
-}

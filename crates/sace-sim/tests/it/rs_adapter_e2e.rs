@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 fn workspace_root() -> PathBuf {
@@ -56,7 +56,7 @@ pub(crate) fn adapter_bin() -> PathBuf {
         let bin = root
             .join("adapters/rs/target/debug")
             .join(format!("sace-adapter-rs{}", std::env::consts::EXE_SUFFIX));
-        let status = Command::new(cargo())
+        let status = sace_host::command(cargo())
             .args(["build", "--quiet", "--manifest-path"])
             .arg(&manifest)
             .env_remove("CARGO_TARGET_DIR")
@@ -307,7 +307,7 @@ fn project_all(adapter: &StdioAdapter, snap: &Snapshot, out_dir: &Path) {
 
 /// Run real `cargo check --message-format=json` on a projected crate; returns rustc error messages.
 fn cargo_check_errors(crate_dir: &Path) -> Vec<String> {
-    let out = Command::new(cargo())
+    let out = sace_host::command(cargo())
         .args(["check", "--quiet", "--message-format=json"])
         .current_dir(crate_dir)
         .env("CARGO_TARGET_DIR", check_target_dir())
@@ -334,7 +334,7 @@ fn cargo_check_errors(crate_dir: &Path) -> Vec<String> {
 /// Send raw JSON-RPC lines straight to the adapter binary (for the agent-helper methods that
 /// `StdioAdapter` does not expose).
 fn raw_calls(requests: &[(&str, Value)]) -> Vec<Value> {
-    let mut child = Command::new(adapter_bin())
+    let mut child = sace_host::command(adapter_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1253,7 +1253,7 @@ struct RawAdapter {
 
 impl RawAdapter {
     fn spawn(scratch: &Path, envs: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(adapter_bin());
+        let mut cmd = sace_host::command(adapter_bin());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1374,7 +1374,7 @@ fn assert_hit(report: &Value, sid: &str, line: u64, code: &str) {
 
 /// Alive and not a zombie.
 fn pid_alive(pid: u64) -> bool {
-    Command::new("ps")
+    sace_host::command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .is_ok_and(|o| {
@@ -1394,7 +1394,7 @@ fn wait_dead(pid: u64) -> bool {
 }
 
 fn rss_kib(pid: u64) -> u64 {
-    Command::new("ps")
+    sace_host::command("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()
@@ -1849,7 +1849,7 @@ fn rust_warm_ra_daemon_no_stale_diagnostics_crash_fallback_and_memory_bounds() {
     // Crash: SIGKILL the daemon. The next call fails closed onto direct rustc (never approves the
     // broken edit), the dead child is reaped, and the call after that runs on a fresh daemon.
     assert!(
-        Command::new("kill")
+        sace_host::command("kill")
             .args(["-9", &pid.to_string()])
             .status()
             .unwrap()
@@ -2146,7 +2146,7 @@ fn manifest_dirs(report: &Value) -> Vec<String> {
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -2272,7 +2272,7 @@ fn rust_mirror_keeps_repo_local_linker_executable() {
     use std::os::unix::fs::PermissionsExt;
     let _guard = engine_test_guard();
     let host = String::from_utf8(
-        Command::new("rustc")
+        sace_host::command("rustc")
             .arg("-vV")
             .output()
             .expect("rustc -vV")
@@ -2562,7 +2562,7 @@ fn rust_adapter_exits_and_kills_children_when_parent_dies_mid_request() {
     fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Parent = a shell that starts the adapter (stdin = our pipe, via fd 3) and then waits.
-    let mut parent = Command::new("sh")
+    let mut parent = sace_host::command("sh")
         .arg("-c")
         .arg("exec 3<&0; \"$0\" <&3 3<&- & echo $!; wait")
         .arg(adapter_bin())
@@ -2630,7 +2630,7 @@ fn rust_adapter_exits_and_kills_children_when_parent_dies_mid_request() {
     let ms = t.elapsed().as_millis();
     let (a_alive, c_alive) = (pid_alive(adapter_pid), pid_alive(cargo_pid));
     if !gone {
-        let _ = Command::new("kill")
+        let _ = sace_host::command("kill")
             .args(["-9", &adapter_pid.to_string(), &cargo_pid.to_string()])
             .status();
     }
@@ -2662,7 +2662,7 @@ fn rust_adapter_children_share_its_process_group_for_group_signals() {
     )
     .unwrap();
     fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = Command::new(adapter_bin())
+    let mut child = sace_host::command(adapter_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -2711,7 +2711,7 @@ fn rust_adapter_children_share_its_process_group_for_group_signals() {
     // is required: Linux procps-ng `kill` misreads a negative PID right after a signal option
     // (`kill -INT -6640` signals group 6, not 6640), so without it the group is never signalled.
     assert!(
-        Command::new("kill")
+        sace_host::command("kill")
             .args(["-s", "INT", "--", &format!("-{adapter_pid}")])
             .status()
             .unwrap()
@@ -2727,7 +2727,7 @@ fn rust_adapter_children_share_its_process_group_for_group_signals() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     if !gone {
-        let _ = Command::new("kill")
+        let _ = sace_host::command("kill")
             .args(["-9", &cargo_pid.to_string()])
             .status();
     }
@@ -2747,7 +2747,7 @@ fn rust_adapter_answers_queued_requests_after_clean_stdin_eof() {
     let tmp = unique_tmp("eof");
     let repo = tmp.join("repo");
     write_fixture_crate(&repo);
-    let mut child = Command::new(adapter_bin())
+    let mut child = sace_host::command(adapter_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

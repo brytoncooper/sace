@@ -24,7 +24,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Symbols `f0..f11` of `src/swarm.ts`: agents own `f0..f9`, the teammate `f10` / `f11`.
 const SYMBOLS: usize = 12;
@@ -79,7 +78,7 @@ fn spawn_tsgo(repo_root: &Path) -> StdioAdapter {
 
 /// Run git hermetically (fixed identity, no hooks, no signing, no prompts); returns stdout.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args([

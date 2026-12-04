@@ -19,35 +19,33 @@ final class Analyzer
         return $view->walker($sid);
     }
 
-    /** Resolve a function call name to a project function symbol (namespaced first, then global). */
-    public static function functionSymbol(View $view, array $fact): ?string
+    /**
+     * Resolve a function call name made from repo-relative path `$scope` to a project function
+     * symbol (namespaced first, then global; the declaration in the caller's own Composer package
+     * when several packages declare the name).
+     */
+    public static function functionSymbol(View $view, array $fact, ?string $scope): ?string
     {
-        $fns = $view->index()['functions'];
         $candidates = array_filter([$fact['namespaced'] !== null ? strtolower($fact['namespaced']) : null, strtolower(ltrim($fact['name'], '\\'))]);
-        foreach ($candidates as $c) {
-            if (isset($fns[$c])) {
-                return $fns[$c];
-            }
-        }
-        foreach ($candidates as $c) {
-            if (($k = $view->knownSymbol('functions', $c)) !== null) {
-                return $k;
-            }
-        }
-        return null;
+        return self::firstSymbol($view, 'functions', $candidates, $scope);
     }
 
-    public static function constantSymbol(View $view, array $fact): ?string
+    /** Resolve a constant name like `functionSymbol` (constant names are case-sensitive). */
+    public static function constantSymbol(View $view, array $fact, ?string $scope): ?string
     {
-        $consts = $view->index()['constants'];
-        $candidates = array_filter([$fact['namespaced'], ltrim($fact['name'], '\\')]);
+        return self::firstSymbol($view, 'constants', array_filter([$fact['namespaced'], ltrim($fact['name'], '\\')]), $scope);
+    }
+
+    /** First candidate name declared in the snapshot, else first one learned out of slice. @param array<string> $candidates */
+    private static function firstSymbol(View $view, string $kind, array $candidates, ?string $scope): ?string
+    {
         foreach ($candidates as $c) {
-            if (isset($consts[$c])) {
-                return $consts[$c];
+            if (($s = $view->indexedSymbol($kind, $c, $scope)) !== null) {
+                return $s;
             }
         }
         foreach ($candidates as $c) {
-            if (($k = $view->knownSymbol('constants', $c)) !== null) {
+            if (($k = $view->knownSymbol($kind, $c, $scope)) !== null) {
                 return $k;
             }
         }
@@ -55,17 +53,17 @@ final class Analyzer
     }
 
     /** Controller class symbol of a route action class name (`'C@m'` strings fall back to `App\Http\Controllers\C`). */
-    public static function routeClassSymbol(View $view, string $class): ?string
+    public static function routeClassSymbol(View $view, string $class, ?string $scope): ?string
     {
-        return $view->classTarget($class)
-            ?? (str_contains($class, '\\') ? null : $view->classTarget('App\\Http\\Controllers\\' . $class));
+        return $view->classTarget($class, $scope)
+            ?? (str_contains($class, '\\') ? null : $view->classTarget('App\\Http\\Controllers\\' . $class, $scope));
     }
 
     /** FQCN a route action class name denotes (same fallback as `routeClassSymbol`). */
-    public static function routeClassName(View $view, string $class): string
+    public static function routeClassName(View $view, string $class, ?string $scope): string
     {
-        if ($view->classTarget($class) === null && !str_contains($class, '\\')
-            && $view->classTarget('App\\Http\\Controllers\\' . $class) !== null) {
+        if ($view->classTarget($class, $scope) === null && !str_contains($class, '\\')
+            && $view->classTarget('App\\Http\\Controllers\\' . $class, $scope) !== null) {
             return 'App\\Http\\Controllers\\' . $class;
         }
         return ltrim($class, '\\');
@@ -79,6 +77,7 @@ final class Analyzer
             return [];
         }
         $edges = [];
+        $scope = $view->scopeOf($sid);
         // A method depends on its own class shell through `parent_id` already.
         $host = $view->hostOf($sid);
         $add = static function (?string $to, string $kind) use (&$edges, $sid, $host): void {
@@ -86,45 +85,45 @@ final class Analyzer
                 $edges[] = ['to' => $to, 'kind' => $kind];
             }
         };
-        $unresolved = static function (string $name) use (&$edges, $view): void {
+        $unresolved = static function (string $name) use (&$edges, $view, $scope): void {
             // A project-namespace name with no known symbol: an `Unresolved` edge records it
             // (SACE reports these as `callers` coverage) without claiming a symbol id.
-            if (Composer::isProjectName($view->scopedPsr4(), $name)) {
+            if (Composer::isProjectName($view->psr4For($scope), $name)) {
                 $edges[] = ['to' => ltrim($name, '\\'), 'kind' => 'Unresolved'];
             }
         };
         foreach ($walker->facts as $f) {
             switch ($f['type']) {
                 case 'class_ref':
-                    $target = $view->classTarget($f['fqcn']);
+                    $target = $view->classTarget($f['fqcn'], $scope);
                     $target !== null ? $add($target, $f['edge']) : $unresolved($f['fqcn']);
                     break;
                 case 'invoke_call':
                 case 'method_call':
-                    $add($view->classTarget($f['fqcn']), 'Calls');
-                    $add($view->methodTarget($f['fqcn'], $f['method']), 'Calls');
+                    $add($view->classTarget($f['fqcn'], $scope), 'Calls');
+                    $add($view->methodTarget($f['fqcn'], $f['method'], $scope), 'Calls');
                     if ($f['via_prop'] !== null) {
                         // `$this->prop->m()`: the receiver type comes from whoever declares `prop`.
-                        $add($view->propertyOwnerSymbol($f['via_prop'][0], $f['via_prop'][1]), 'References');
+                        $add($view->propertyOwnerSymbol($f['via_prop'][0], $f['via_prop'][1], $scope), 'References');
                     }
                     break;
                 case 'static_call':
-                    $add($view->methodTarget($f['fqcn'], $f['method']), 'Calls');
+                    $add($view->methodTarget($f['fqcn'], $f['method'], $scope), 'Calls');
                     break;
                 case 'new':
-                    $add($view->methodTarget($f['fqcn'], '__construct'), 'Calls');
+                    $add($view->methodTarget($f['fqcn'], '__construct', $scope), 'Calls');
                     break;
                 case 'func_call':
-                    $fn = self::functionSymbol($view, $f);
+                    $fn = self::functionSymbol($view, $f, $scope);
                     $fn !== null ? $add($fn, 'Calls') : ($f['qualified'] ? $unresolved($f['name']) : null);
                     break;
                 case 'const_ref':
-                    $add(self::constantSymbol($view, $f), 'References');
+                    $add(self::constantSymbol($view, $f, $scope), 'References');
                     break;
                 case 'ability':
                     // `authorize('update', $post)` / `->can(..)` / `Gate::allows(..)`: Laravel runs
                     // the model's policy method. Only an existing policy method gets an edge.
-                    [$policy, $method] = self::policyTarget($view, $f['model'], $f['ability']);
+                    [$policy, $method] = self::policyTarget($view, $f['model'], $f['ability'], $scope);
                     if ($method !== null) {
                         $add($policy, 'References');
                         $add($method, 'Calls');
@@ -134,10 +133,10 @@ final class Analyzer
         }
         foreach (self::routes($view, $sid) as $route) {
             if ($route['class'] !== null) {
-                $target = self::routeClassSymbol($view, $route['class']);
+                $target = self::routeClassSymbol($view, $route['class'], $scope);
                 $target !== null ? $add($target, 'Calls') : $unresolved($route['class']);
                 if ($target !== null && $route['class_method'] !== null) {
-                    $add($view->methodTarget(self::routeClassName($view, $route['class']), $route['class_method']), 'Calls');
+                    $add($view->methodTarget(self::routeClassName($view, $route['class'], $scope), $route['class_method'], $scope), 'Calls');
                 }
             }
         }
@@ -153,15 +152,15 @@ final class Analyzer
      *
      * @return array{0: ?string, 1: ?string}
      */
-    public static function policyTarget(View $view, string $model, string $ability): array
+    public static function policyTarget(View $view, string $model, string $ability, ?string $scope): array
     {
         $model = ltrim($model, '\\');
         $method = str_contains($ability, '-') ? lcfirst(str_replace(' ', '', ucwords(str_replace('-', ' ', $ability)))) : $ability;
         $registered = self::policyRegistrations($view)[strtolower($model)] ?? null;
         foreach ($registered !== null ? [$registered] : self::policyCandidates($model) as $policy) {
-            $sid = $view->classTarget($policy);
+            $sid = $view->classTarget($policy, $scope);
             if ($sid !== null) {
-                return [$sid, $view->methodTarget($policy, $method)];
+                return [$sid, $view->methodTarget($policy, $method, $scope)];
             }
         }
         return [null, null];
@@ -277,7 +276,7 @@ final class Analyzer
     /** Rows of `extract_routes` for one symbol. @return list<array> */
     public static function routeRows(View $view, string $sid): array
     {
-        $view->scopeTo($sid);
+        $scope = $view->scopeOf($sid);
         $routes = self::routes($view, $sid);
         if ($routes === []) {
             return [];
@@ -285,11 +284,11 @@ final class Analyzer
         $ast = $view->symbolAst($sid);
         $rows = [];
         foreach ($routes as $r) {
-            $class = $r['class'] !== null ? self::routeClassName($view, $r['class']) : null;
+            $class = $r['class'] !== null ? self::routeClassName($view, $r['class'], $scope) : null;
             $rows[] = [
                 'method' => $r['method'], 'uri' => $r['uri'], 'action' => $r['action'], 'name' => $r['name'],
-                'controller_symbol' => $r['class'] !== null ? self::routeClassSymbol($view, $r['class']) : null,
-                'action_symbol' => $class !== null && $r['class_method'] !== null ? $view->methodTarget($class, $r['class_method']) : null,
+                'controller_symbol' => $r['class'] !== null ? self::routeClassSymbol($view, $r['class'], $scope) : null,
+                'action_symbol' => $class !== null && $r['class_method'] !== null ? $view->methodTarget($class, $r['class_method'], $scope) : null,
                 'symbol_id' => $sid,
                 'line' => $ast !== null ? View::bodyLine($ast, $r['node']->getStartFilePos()) : 1,
             ];

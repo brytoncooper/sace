@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 struct McpClient {
     child: Child,
@@ -23,7 +23,7 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+        let mut child = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
             .args(args)
             .env_remove("SACE_MD_LINK_RATCHET")
             .stdin(Stdio::piped())
@@ -172,7 +172,7 @@ fn tx_warn_threshold_rejects_a_non_integer() {
     let base = std::env::temp_dir().join(format!("sace-mcp-batch-bad-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_sace-mcp"))
+    let out = sace_host::command(env!("CARGO_BIN_EXE_sace-mcp"))
         .args([
             "--db",
             base.join("x.db").to_str().unwrap(),

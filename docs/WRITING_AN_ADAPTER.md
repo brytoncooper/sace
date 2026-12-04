@@ -44,7 +44,7 @@ Register the repository with an opaque passthrough adapter for the files your la
 
 ### Build the adapter
 
-Pick built-in (pure-Rust crate under `crates/sace-adapter-<lang>/`, registered in `spawn_adapters` in `crates/sace-server/src/registry.rs` and `BUILTIN_ADAPTERS` in `crates/sace-server/src/promote.rs`) or stdio sidecar (`adapters/<lang>/`). Either way:
+Pick built-in (pure-Rust crate under `crates/sace-adapter-<lang>/`, declared ONCE in the `CATALOG` of `crates/sace-mcp/src/adapter_catalog.rs` — language, detection extensions, project markers, `Wiring`, soundness, worker sharing, auxiliary files — which detection, spec validation, live promotion and the registry all read) or stdio sidecar (`adapters/<lang>/`). Either way:
 
 1. **Protocol.** A stdio sidecar answers one JSON line per request on stdin (`{"id","method","params"}`) with one JSON line on stdout (`{"id","ok","result"|"error"}`); see `crates/sace-adapter-stdio/src/lib.rs`. The client sends `import_repo`, `import_files`, `project_container`, `validate_scoped`, `analyze_symbol`, `compute_derived_writes`, `classify_compat`, `impacted`, `parse_symbol`, `rename_symbol_body` and `plan_move_containers`. `classify_compat` must work from the first request: live promotion uses it as the sidecar's startup probe.
 2. **Byte-exact projection.** `project_container` of an untouched container must reproduce the file byte for byte (comments, blank lines, trailing newline, CRLF). This is exactly what the promotion gate checks; a fidelity gap here blocks Day 1.

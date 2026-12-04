@@ -301,7 +301,7 @@ fn handle(state: &mut CheckState, method: &str, params: &Value) -> Result<Value,
                 .unwrap_or(false)
             {
                 let secs = format!("{:.3}", ms as f64 / 1000.0);
-                let status = std::process::Command::new("sleep")
+                let status = sace_host::command("sleep")
                     .arg(secs)
                     .stdin(std::process::Stdio::null())
                     .status()

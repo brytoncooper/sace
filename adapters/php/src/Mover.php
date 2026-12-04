@@ -212,25 +212,16 @@ final class Mover
      */
     public static function psr4For(?string $root, string $relPath): array
     {
-        if ($root === null || $root === '') {
+        $pkg = Composer::packageRoot($root, $relPath);
+        if ($pkg === null) {
             return [];
         }
-        $dir = dirname($relPath);
-        while (true) {
-            $dir = $dir === '.' ? '' : $dir;
-            $base = $dir === '' ? $root : $root . '/' . $dir;
-            if (is_file($base . '/composer.json')) {
-                $out = [];
-                foreach (Composer::psr4($base) as $prefix => $dirs) {
-                    $out[$prefix] = array_map(static fn ($d) => $dir === '' ? $d : ($d === '' ? $dir : $dir . '/' . $d), $dirs);
-                }
-                return $out;
-            }
-            if ($dir === '') {
-                return [];
-            }
-            $dir = dirname($dir);
+        $dir = rtrim($pkg, '/');
+        $out = [];
+        foreach (Composer::psr4($dir === '' ? $root : $root . '/' . $dir) as $prefix => $dirs) {
+            $out[$prefix] = array_map(static fn ($d) => $dir === '' ? $d : ($d === '' ? $dir : $dir . '/' . $d), $dirs);
         }
+        return $out;
     }
 
     private function hasNamespaceLine(string $cid): bool

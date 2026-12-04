@@ -631,28 +631,3 @@ pub fn inject_referenced_validation_inputs(
     }
     materialize_validation_inputs(view.to_mut(), source, &candidates, project)
 }
-
-/// Check a repository-relative import path before reading its contents. The caller
-/// inspects each component in order and admits only real directories and regular files.
-pub fn check_import_path(
-    relative: &str,
-    skip_dirs: &[&str],
-    mut is_regular: impl FnMut(&std::path::Path, bool) -> bool,
-) -> bool {
-    if crate::validate_container_path(relative).is_err() || relative.contains(['\\', ':']) {
-        return false;
-    }
-    let mut parts = relative.split('/').peekable();
-    let mut path = std::path::PathBuf::new();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let directory = parts.peek().is_some();
-        if part.eq_ignore_ascii_case(".git")
-            || directory && skip_dirs.iter().any(|skip| path.ends_with(skip))
-            || !is_regular(&path, directory)
-        {
-            return false;
-        }
-    }
-    true
-}

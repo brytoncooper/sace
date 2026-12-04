@@ -1627,7 +1627,7 @@ fn kill_group_args(pid: u32) -> [String; 4] {
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
+        let _ = sace_host::command("kill")
             .args(kill_group_args(child.id()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1638,7 +1638,7 @@ fn kill_tree(child: &mut Child) {
     {
         // An exited child's tree can no longer be walked from its pid; skip the spawn then.
         if matches!(child.try_wait(), Ok(None)) {
-            let _ = Command::new("taskkill")
+            let _ = sace_host::command("taskkill")
                 .args(["/T", "/F", "/PID", &child.id().to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -2141,12 +2141,12 @@ fn child_command(
     let nice_bin = nice_bin.and_then(|path| std::path::absolute(path).ok());
     match (niceness, nice_bin) {
         (Some(n), Some(nice_bin)) if cfg!(unix) && program_resolves(program, cwd, path_var) => {
-            let mut cmd = Command::new(nice_bin);
+            let mut cmd = sace_host::command(nice_bin);
             cmd.arg("-n").arg(n.to_string()).arg(program);
             cmd
         }
         #[cfg(windows)]
-        _ => Command::new(
+        _ => sace_host::command(
             pathext_program(
                 program,
                 cwd,
@@ -2156,7 +2156,7 @@ fn child_command(
             .unwrap_or_else(|| PathBuf::from(program)),
         ),
         #[cfg(not(windows))]
-        _ => Command::new(program),
+        _ => sace_host::command(program),
     }
 }
 
@@ -2246,7 +2246,7 @@ pub fn fast_rust_flags(
 #[cfg(all(test, unix))]
 mod tests {
     use super::{ScratchDir, TestRunSpec, spawn_and_wait};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Duration;
 
     fn run_batch(params: &serde_json::Value) -> Result<super::TestRunReport, String> {
@@ -2330,7 +2330,7 @@ mod tests {
 
     /// `true` while `pid` still exists (a zombie counts until its new parent reaps it).
     fn pid_alive(pid: &str) -> bool {
-        Command::new("kill")
+        sace_host::command("kill")
             .args(["-0", pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2386,7 +2386,7 @@ mod windows_kill_tests {
 
     /// `true` while `pid` is listed by `tasklist`.
     fn pid_alive(pid: &str) -> bool {
-        Command::new("tasklist")
+        sace_host::command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .stderr(Stdio::null())
             .output()
@@ -2562,12 +2562,11 @@ mod isolation_tests {
         };
         use std::collections::BTreeMap;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
-        use std::process::Command;
 
         let repo = ScratchDir::create().unwrap();
         let root = repo.path();
         let git = |args: &[&str]| {
-            let output = Command::new("git")
+            let output = sace_host::command("git")
                 .args(args)
                 .current_dir(root)
                 .output()
@@ -3639,7 +3638,7 @@ mod build_budget_spawn_tests {
     fn inherited_cargo_config_survives_while_build_metadata_and_tokens_are_scrubbed() {
         const MARKER: &str = "SACE_TEST_CARGO_ENV_CHILD";
         if std::env::var_os(MARKER).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
+            let result = sace_host::command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "test_runner::build_budget_spawn_tests::inherited_cargo_config_survives_while_build_metadata_and_tokens_are_scrubbed",
@@ -3720,7 +3719,7 @@ mod build_budget_spawn_tests {
         let nice = bin.path().join("nice");
         std::fs::write(&nice, "#!/bin/sh\necho path-nice\nshift 2\nexec \"$@\"\n").unwrap();
         std::fs::set_permissions(&nice, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = sace_host::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "test_runner::build_budget_spawn_tests::niceness_wrapper_comes_from_the_host_path",
@@ -3744,7 +3743,7 @@ mod build_budget_spawn_tests {
         assert_eq!(out.exit_code, Some(7));
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
-        let parent = std::process::Command::new("sh")
+        let parent = sace_host::command("sh")
             .args(["-c", "ps -o nice= -p $$"])
             .output()
             .unwrap();
@@ -6789,7 +6788,7 @@ struct TrackedBuildInput {
 
 /// Read the backing checkout's committed tree and objects without inheriting a client Git override.
 fn build_input_git(root: &Path) -> Command {
-    let mut git = Command::new("git");
+    let mut git = sace_host::command("git");
     git.arg("-C").arg(root);
     for key in [
         "GIT_DIR",

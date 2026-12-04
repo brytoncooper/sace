@@ -9,7 +9,7 @@
 use proc_macro2::{Delimiter, LineColumn, Spacing, TokenStream, TokenTree};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Rewritten body and number of identifier occurrences replaced.
 #[derive(Debug, PartialEq, Eq)]
@@ -212,7 +212,7 @@ fn format_with(rustfmt: &str, original: &str, renamed: &str, cwd: Option<&Path>)
 /// One `rustfmt --edition <edition>` over `body` on stdin. The trailing newline rustfmt adds is
 /// dropped when `body` has none. `None` on any failure.
 fn run_rustfmt(rustfmt: &str, edition: &str, body: &str, cwd: Option<&Path>) -> Option<String> {
-    let mut cmd = Command::new(rustfmt);
+    let mut cmd = sace_host::command(rustfmt);
     cmd.args(["--edition", edition, "--emit", "stdout", "--quiet"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -356,7 +356,7 @@ mod tests {
     }
 
     fn rustfmt_available() -> bool {
-        Command::new("rustfmt")
+        sace_host::command("rustfmt")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())

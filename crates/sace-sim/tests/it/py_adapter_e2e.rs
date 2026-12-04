@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 const ADAPTER_REL_PATH: &str = "adapters/py/sace_adapter_py.py";
 const EXPECTED_RECEIPT: &str = "TOTAL 97.20 USD (pi=3.14)";
@@ -214,7 +214,7 @@ fn project_all(adapter: &StdioAdapter, snap: &Snapshot, out_dir: &Path) {
 
 /// Run a snippet of Python against a directory (proves projections are real, runnable Python).
 fn run_python(dir: &Path, code: &str) -> String {
-    let out = Command::new(python_bin())
+    let out = sace_host::command(python_bin())
         .args(["-B", "-c", code])
         .current_dir(dir)
         .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -694,7 +694,7 @@ fn sace_mcp_binary() -> PathBuf {
         bin.display(),
         target_dir.display()
     );
-    let status = Command::new(cargo)
+    let status = sace_host::command(cargo)
         .args([
             "build",
             "-p",
@@ -729,7 +729,7 @@ impl McpClient {
     /// from the workspace root, exactly as a user would.
     fn spawn(db_path: &Path, import_dir: &Path) -> Self {
         let python = python_bin();
-        let mut child = Command::new(sace_mcp_binary())
+        let mut child = sace_host::command(sace_mcp_binary())
             .args([
                 "--db",
                 db_path.to_str().unwrap(),

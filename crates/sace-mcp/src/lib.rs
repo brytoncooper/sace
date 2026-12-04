@@ -5,6 +5,7 @@
 
 pub use tool_profiles::ToolProfile;
 
+pub mod adapter_catalog;
 pub mod branches;
 pub mod deps;
 mod diff_refs;

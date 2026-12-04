@@ -92,6 +92,8 @@ A method has no edge to its own class shell: `parent_id` already makes it a depe
 
 Names resolve against the file's `namespace` and `use` table, and edges only point at project symbols. SACE hands adapters closure slices, so a name outside the slice resolves to the exact id this process learned from an earlier snapshot of the repo. A project-namespace name with no known id becomes an `Unresolved` edge to its FQCN, which SACE reports as `callers` coverage. The adapter never guesses an id, because a resolved edge to a missing symbol would fail the commit.
 
+**Monorepos.** Every directory holding a `composer.json` is a package that owns the files below it, up to the next nested `composer.json`. This works the same for Laravel apps, Symfony bundles, Drupal modules and plain Composer workspaces. `bootstrap/app.php` plays no part in it. When several packages declare the same class, method, function or constant name, every declaration is indexed. A reference resolves to the copy in its own package, then to the repo root package's copy, then to the first one seen. A package's own PSR-4 map applies inside it, ahead of the root's. The same name in two packages is not a duplicate declaration. Class hierarchies learned for `rename_symbol_body` are kept per package. The lookup scope is passed with every call, so no request inherits another's scope.
+
 **Contracts.** The contract surface is a stub with no bodies or attributes. A class shell's stub lists its header, traits, constants, cases, all properties and any unsplit public or protected methods. A method's contract is its own signature, whatever its visibility:
 
 ```text

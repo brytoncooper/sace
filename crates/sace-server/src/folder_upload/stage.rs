@@ -3,7 +3,6 @@ use super::types::{MAX_SESSION_FILES, MAX_SESSION_TOTAL_BYTES, STALE_SESSION_SEC
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
 pub(crate) fn stage_uploaded_checkout(
@@ -395,7 +394,7 @@ fn initialize_git(dest_dir: &Path) -> Result<(), UploadError> {
 }
 
 fn run_git(dest_dir: &Path, args: &[&str]) -> Result<(), UploadError> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .args(args)
         .current_dir(dest_dir)
         .env("GIT_TERMINAL_PROMPT", "0")

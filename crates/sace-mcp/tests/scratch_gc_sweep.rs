@@ -10,11 +10,11 @@ use serde_json::json;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// PID of a child that already exited and was reaped.
 fn exited_child_pid() -> io::Result<u32> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = sace_host::command(std::env::current_exe()?)
         .arg("--list")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

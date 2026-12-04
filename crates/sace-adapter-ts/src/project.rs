@@ -7,7 +7,6 @@ use sace_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
-use std::process::Command;
 
 const METHOD_SLOT: &str = "/*__sace_ts_method:";
 
@@ -436,53 +435,6 @@ pub(crate) fn source_type(relative: &str) -> Option<SourceType> {
     SourceType::from_path(path).ok()
 }
 
-fn discover(root: &Path) -> Result<Vec<String>, String> {
-    let files = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output();
-    if let Ok(files) = files
-        && files.status.success()
-    {
-        let (paths, skipped) = partition_utf8_paths(&files.stdout);
-        if skipped > 0 {
-            eprintln!(
-                "sace-adapter-ts: warning: skipped {skipped} non-UTF-8 paths from git ls-files"
-            );
-        }
-        return Ok(paths);
-    }
-
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
-            let kind = entry
-                .file_type()
-                .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
-            if kind.is_dir() && !SKIP_DIRS.iter().any(|skip| entry.file_name() == *skip) {
-                stack.push(entry.path());
-            } else if kind.is_file()
-                && let Ok(relative) = entry.path().strip_prefix(root)
-                && let Some(relative) = relative.to_str()
-            {
-                files.push(relative.replace('\\', "/"));
-            }
-        }
-    }
-    Ok(files)
-}
-
 pub(crate) fn import(
     root: &Path,
     paths: Option<&[String]>,
@@ -493,45 +445,21 @@ pub(crate) fn import(
     let root = root
         .canonicalize()
         .map_err(|error| format!("cannot open {}: {error}", root.display()))?;
-    let files = match paths {
-        Some(paths) => paths.to_vec(),
-        None => discover(&root)?,
+    // The shared workspace walk: Git's view of the work tree, symlinks and nested repositories
+    // (submodule / vendored checkouts) refused, non-UTF-8 files and case aliases reported.
+    let discovery = sace_host::WorkspaceDiscovery::new(&root)
+        .select(|relative| source_type(relative).is_some())
+        .skip_dirs(SKIP_DIRS)
+        .filter_ignored(false)
+        .root_gitignore(false)
+        .max_file_bytes(MAX_FILE_BYTES);
+    let loaded = match paths {
+        Some(paths) => discovery.load(paths)?,
+        None => discovery.load_repo()?,
     };
-    let mut seen = BTreeMap::new();
-    for relative in files.into_iter().collect::<BTreeSet<_>>() {
+    loaded.report("sace-adapter-ts");
+    for (relative, text) in loaded.files {
         let Some(source_type) = source_type(&relative) else {
-            continue;
-        };
-        let relative_path = Path::new(&relative);
-        if relative_path
-            .ancestors()
-            .skip(1)
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .any(|parent| {
-                !std::fs::symlink_metadata(root.join(parent)).is_ok_and(|meta| meta.is_dir())
-            })
-        {
-            continue;
-        }
-        let path = root.join(relative_path);
-        if !std::fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FILE_BYTES)
-        {
-            continue;
-        }
-        if is_case_alias(&root, &relative, &mut seen) {
-            continue;
-        }
-        let file = std::fs::File::open(&path)
-            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-        let mut bytes = Vec::new();
-        let mut limited = std::io::Read::take(file, MAX_FILE_BYTES + 1);
-        let len = std::io::Read::read_to_end(&mut limited, &mut bytes)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        if u64::try_from(len).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         let (container, symbols) = build_file(&relative, &text, source_type);
@@ -549,66 +477,15 @@ pub(crate) fn import(
     Ok(snapshot)
 }
 
-fn partition_utf8_paths(raw: &[u8]) -> (Vec<String>, usize) {
-    let mut paths = Vec::new();
-    let mut skipped = 0;
-    for bytes in raw
-        .split(|byte| *byte == 0)
-        .filter(|bytes| !bytes.is_empty())
-    {
-        match std::str::from_utf8(bytes) {
-            Ok(path) => paths.push(path.to_owned()),
-            Err(_) => skipped += 1,
-        }
-    }
-    (paths, skipped)
-}
-
-fn same_physical_file(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let (Ok(left), Ok(right)) = (
-            std::fs::symlink_metadata(left),
-            std::fs::symlink_metadata(right),
-        ) else {
-            return false;
-        };
-        (left.dev(), left.ino()) == (right.dev(), right.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) else {
-            return false;
-        };
-        left == right
-    }
-}
-
-fn is_case_alias(root: &Path, relative: &str, seen: &mut BTreeMap<String, Vec<String>>) -> bool {
-    let spellings = seen.entry(relative.to_ascii_lowercase()).or_default();
-    if let Some(first) = spellings
-        .iter()
-        .find(|first| same_physical_file(&root.join(first), &root.join(relative)))
-    {
-        eprintln!(
-            "sace-adapter-ts: warning: skipping case alias {relative:?}; it resolves to the same file as {first:?}"
-        );
-        return true;
-    }
-    spellings.push(relative.to_owned());
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::partition_utf8_paths;
-
     #[test]
     fn partition_utf8_paths_keeps_valid_neighbors() {
-        let (paths, skipped) = partition_utf8_paths(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");
-        assert_eq!(paths, ["ok.txt", "also_ok.txt"]);
-        assert_eq!(skipped, 1);
+        let listing = sace_host::GitListing::parse(b"ok.txt\0bad\xffname.txt\0also_ok.txt\0");
+        assert_eq!(
+            listing.paths.into_iter().collect::<Vec<_>>(),
+            ["also_ok.txt", "ok.txt"]
+        );
+        assert_eq!(listing.non_utf8, 1);
     }
 }

@@ -555,7 +555,7 @@ fn empty_git_file_list_does_not_fall_back_to_a_walk() {
     let directory = tempfile::tempdir().expect("temporary repository");
     let git_root = directory.path();
     assert!(
-        std::process::Command::new("git")
+        sace_host::command("git")
             .args(["init", "-q"])
             .current_dir(git_root)
             .status()

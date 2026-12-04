@@ -233,8 +233,8 @@ final class Validator
 
     private function checkSymbol(string $sid): void
     {
-        $this->view->scopeTo($sid);
         $sv = $this->view->symbols[$sid];
+        $scope = $this->view->scopeOf($sid);
         $ast = $this->view->symbolAst($sid);
         if ($ast === null || $ast['error'] !== null) {
             return;
@@ -264,14 +264,14 @@ final class Validator
             }
             $line = View::bodyLine($ast, $route['node']->getStartFilePos());
             $class = $route['class'];
-            if ($this->view->classSymbol($class) === null && !str_contains($class, '\\')
-                && $this->view->classSymbol('App\\Http\\Controllers\\' . $class) !== null) {
+            if ($this->view->classSymbol($class, $scope) === null && !str_contains($class, '\\')
+                && $this->view->classSymbol('App\\Http\\Controllers\\' . $class, $scope) !== null) {
                 $class = 'App\\Http\\Controllers\\' . $class;
             }
             if (!$this->checkClassRef($sid, $line, $class)) {
                 continue;
             }
-            $res = $this->resolveMethod($class, $route['class_method']);
+            $res = $this->resolveMethod($class, $route['class_method'], $scope);
             if ($res['status'] === 'missing') {
                 $this->diag($sid, $line, sprintf('route %s %s points at %s@%s, which does not exist', $route['method'], $route['uri'], $class, $route['class_method']), $this->didYouMean($route['class_method'], $res['candidates']));
             }
@@ -335,10 +335,10 @@ final class Validator
         }
         $ns = $this->view->namespaceOf((string) $sv['container_id']);
         $fq = ($ns === '' ? '' : $ns . '\\') . Model::baseName((string) $sv['display_name']);
-        // Sibling Laravel apps of a monorepo each declare their own `App\...` classes.
-        $pathOf = fn (string $o) => (string) ($this->view->containers[$this->view->symbols[$o]['container_id'] ?? '']['path_meta'] ?? '');
-        $app = $this->view->appOf($pathOf($sid));
-        $others = array_values(array_filter($this->declared[$group . ':' . strtolower($fq)] ?? [], fn ($o) => $o !== $sid && $this->view->appOf($pathOf((string) $o)) === $app));
+        // Each Composer package of a monorepo declares its own names (sibling Laravel apps'
+        // `App\...` classes, two packages' `helper()` functions): a duplicate is one in the same package.
+        $pkg = $this->view->packageOf((string) $this->view->scopeOf($sid));
+        $others = array_values(array_filter($this->declared[$group . ':' . strtolower($fq)] ?? [], fn ($o) => $o !== $sid && $this->view->packageOf((string) $this->view->scopeOf((string) $o)) === $pkg));
         if ($others === []) {
             return;
         }
@@ -354,18 +354,20 @@ final class Validator
     private function checkClassRef(string $sid, int $line, string $fqcn): bool
     {
         $fqcn = ltrim($fqcn, '\\');
-        if ($this->classKnown($fqcn) || !Composer::isProjectName($this->view->scopedPsr4(), $fqcn)) {
+        $scope = $this->view->scopeOf($sid);
+        $psr4 = $this->view->psr4For($scope);
+        if ($this->classKnown($fqcn, $scope) || !Composer::isProjectName($psr4, $fqcn)) {
             return true;
         }
-        $paths = Composer::candidatePaths($this->view->scopedPsr4(), $fqcn);
+        $paths = Composer::candidatePaths($psr4, $fqcn);
         $this->diag($sid, $line, sprintf('undefined class %s: no such class in the project%s', $fqcn, $paths !== [] ? ' (PSR-4 file ' . implode(' or ', $paths) . ' does not exist)' : ''), $this->suggestClass($fqcn));
         return false;
     }
 
-    private function classKnown(string $fqcn): bool
+    private function classKnown(string $fqcn, ?string $scope): bool
     {
         $lower = strtolower(ltrim($fqcn, '\\'));
-        if ($this->view->classSymbol($fqcn) !== null || isset(self::$seenClasses[$lower])
+        if ($this->view->classSymbol($fqcn, $scope) !== null || isset(self::$seenClasses[$lower])
             || KnownNames::has($this->view->repoRoot, 'classes', $lower)) {
             return true;
         }
@@ -382,7 +384,7 @@ final class Validator
         }
         $namespaceOwned = false;
         $ns = strtolower((string) substr(ltrim($fqcn, '\\'), 0, max(0, (int) strrpos(ltrim($fqcn, '\\'), '\\'))));
-        foreach (Composer::candidatePaths($this->view->scopedPsr4(), $fqcn) as $rel) {
+        foreach (Composer::candidatePaths($this->view->psr4For($scope), $fqcn) as $rel) {
             if (is_file($root . '/' . $rel)) {
                 return true;
             }
@@ -447,7 +449,7 @@ final class Validator
      * @return array{status: string, method?: array, owner?: string, candidates: list<string>}
      *   status `found`, `missing` (hierarchy fully known, no magic), or `unknown`
      */
-    private function resolveMethod(string $fqcn, string $method): array
+    private function resolveMethod(string $fqcn, string $method, ?string $scope): array
     {
         $lower = strtolower($method);
         $queue = [ltrim($fqcn, '\\')];
@@ -460,7 +462,7 @@ final class Validator
                 continue;
             }
             $seen[$key] = true;
-            $info = $this->view->classInfo($cls);
+            $info = $this->view->classInfo($cls, $scope);
             if ($info === null || $info->docMagic) {
                 return ['status' => 'unknown', 'candidates' => []];
             }
@@ -539,11 +541,12 @@ final class Validator
 
     private function checkCall(string $sid, int $line, string $fqcn, string $method, array $args, bool $static, array $fact): void
     {
-        $info = $this->view->classInfo($fqcn);
+        $scope = $this->view->scopeOf($sid);
+        $info = $this->view->classInfo($fqcn, $scope);
         if ($info === null) {
             return;
         }
-        $res = $this->resolveMethod($fqcn, $method);
+        $res = $this->resolveMethod($fqcn, $method, $scope);
         if ($res['status'] === 'missing') {
             // An interface- or abstract-typed receiver may be any implementation; a probed name may not exist by design.
             $open = $info->kind === 'interface' || ($info->abstract && (!$static || ($fact['special'] ?? false)));
@@ -560,7 +563,7 @@ final class Validator
         }
         if ($res['status'] === 'found') {
             // Implementations of an interface / abstract method may accept extra arguments.
-            $owner = $this->view->classInfo($res['owner']);
+            $owner = $this->view->classInfo($res['owner'], $scope);
             $method = $res['method'];
             if ($info->kind === 'interface' || $info->abstract || ($owner !== null && ($owner->kind === 'interface' || $method['abstract']))) {
                 $method['dynamic_args'] = true;
@@ -571,7 +574,8 @@ final class Validator
 
     private function checkNew(string $sid, int $line, array $f): void
     {
-        $info = $this->view->classInfo($f['fqcn']);
+        $scope = $this->view->scopeOf($sid);
+        $info = $this->view->classInfo($f['fqcn'], $scope);
         if ($info === null) {
             return;
         }
@@ -580,7 +584,7 @@ final class Validator
             $this->diag($sid, $line, sprintf('cannot instantiate %s %s', $what, $info->fqcn));
             return;
         }
-        $res = $this->resolveMethod($f['fqcn'], '__construct');
+        $res = $this->resolveMethod($f['fqcn'], '__construct', $scope);
         if ($res['status'] === 'found') {
             $this->checkArity($sid, $line, 'new ' . $info->fqcn . '()', $res['method'], $f['args']);
         } elseif ($res['status'] === 'missing') {
@@ -591,10 +595,11 @@ final class Validator
 
     private function checkFunction(string $sid, int $line, array $f): void
     {
-        $target = Analyzer::functionSymbol($this->view, $f);
+        $scope = $this->view->scopeOf($sid);
+        $target = Analyzer::functionSymbol($this->view, $f, $scope);
         if ($target === null) {
             $name = ltrim($f['name'], '\\');
-            if ($f['qualified'] && Composer::isProjectName($this->view->scopedPsr4(), $name) && !function_exists($name)
+            if ($f['qualified'] && Composer::isProjectName($this->view->psr4For($scope), $name) && !function_exists($name)
                 && $this->view->repoRoot !== null
                 && !KnownNames::has($this->view->repoRoot, 'functions', strtolower($name))
                 && !KnownNames::functionOnDisk($this->view->repoRoot, $name)) {
@@ -616,6 +621,7 @@ final class Validator
 
     private function checkConst(string $sid, int $line, string $fqcn, string $name): void
     {
+        $scope = $this->view->scopeOf($sid);
         $queue = [ltrim($fqcn, '\\')];
         $seen = [];
         $first = null;
@@ -625,7 +631,7 @@ final class Validator
                 continue;
             }
             $seen[strtolower($cls)] = true;
-            $info = $this->view->classInfo($cls);
+            $info = $this->view->classInfo($cls, $scope);
             if ($info === null || $info->docMagic) {
                 return;
             }

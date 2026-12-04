@@ -266,28 +266,21 @@ impl MarkdownAdapter {
         snapshot.compute_id();
     }
 
-    fn import_paths(&self, root: &Path, rels: &[String]) -> Result<Snapshot, String> {
+    /// Import the files [`sace_host::WorkspaceDiscovery`] loaded (non-UTF-8 documents cannot
+    /// round-trip through a `String` body, so they stay out).
+    fn import_loaded(&self, root: &Path, loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-md");
         let mut snap = Snapshot::default();
-        let mut sorted: Vec<&String> = rels.iter().filter(|r| is_markdown_path(r)).collect();
-        sorted.sort();
-        sorted.dedup();
-        for rel in sorted {
-            let rel = rel.trim_start_matches("./").replace('\\', "/");
-            let bytes =
-                std::fs::read(root.join(&rel)).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // A non-UTF-8 document cannot round-trip through a `String` body: leave it out.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
+        for (rel, text) in &loaded.files {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(&rel, &text, &path_slug);
+            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         self.relink(&mut snap, None, Some(root));
-        Ok(snap)
+        snap
     }
 
     /// Projected text of container `cid` plus its symbol map.
@@ -777,30 +770,14 @@ impl LanguageAdapter for MarkdownAdapter {
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let files = discover(root)?;
-        self.import_paths(root, &files)
+        let loaded = discover::discovery(root).load_repo()?;
+        Ok(self.import_loaded(root, &loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
         let root = Path::new(repo_root);
-        let mut present: Vec<_> = rel_paths
-            .iter()
-            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
-            .filter(|relative| {
-                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
-                    let path = root.join(path);
-                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        if directory {
-                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
-                        } else {
-                            meta.is_file()
-                        }
-                    })
-                })
-            })
-            .collect();
-        discover::retain_unignored(root, &mut present);
-        self.import_paths(root, &present)
+        let loaded = discover::discovery(root).load_files(rel_paths)?;
+        Ok(self.import_loaded(root, &loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

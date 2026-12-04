@@ -31,7 +31,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Path as FsPath, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::Duration;
 
 /// Default page size of both history endpoints.
@@ -1287,7 +1287,7 @@ fn git_error(error: GitError) -> RestError {
 /// `GIT_DIR` / `GIT_WORK_TREE`, [`GIT_TIMEOUT`], `stdout` capped at `cap` bytes (reading stops
 /// there and Git is cut off by the closed pipe).
 fn run_git(dir: &FsPath, args: &[&str], cap: usize) -> Result<GitOutput, GitError> {
-    let mut child = Command::new("git")
+    let mut child = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
@@ -1756,7 +1756,7 @@ Binary files /dev/null and b/img.png differ
     }
 
     fn git(dir: &FsPath, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = sace_host::command("git")
             .arg("-C")
             .arg(dir)
             .args([

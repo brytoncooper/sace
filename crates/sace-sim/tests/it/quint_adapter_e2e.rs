@@ -23,7 +23,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 const LANG: &str = "quint";
@@ -51,7 +50,7 @@ fn quint_sidecar_script() -> &'static Path {
                 &["ci", "--no-audit", "--no-fund"][..],
                 &["run", "build"][..],
             ] {
-                let out = Command::new(npm)
+                let out = sace_host::command(npm)
                     .args(args)
                     .current_dir(&dir)
                     .output()
@@ -113,7 +112,7 @@ fn quint_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    Command::new("quint")
+    sace_host::command("quint")
         .arg("--version")
         .output()
         .ok()
@@ -127,7 +126,7 @@ fn quint_ok(dir: &Path, args: &[&str], file: &str) {
         eprintln!("[quint-e2e] quint CLI unavailable: skipping `quint {args:?} {file}` oracle");
         return;
     };
-    let out = Command::new(&bin)
+    let out = sace_host::command(&bin)
         .args(args)
         .arg(file)
         .current_dir(dir)
@@ -151,7 +150,7 @@ fn unique_tmp(tag: &str) -> PathBuf {
 
 /// Run git hermetically (no global hooks, no signing, fixed identity).
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = sace_host::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

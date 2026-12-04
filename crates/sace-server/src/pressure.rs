@@ -202,7 +202,7 @@ pub fn detect_static_budget_mb() -> u64 {
 
 /// Host RAM via `sysctl -n hw.memsize` (bytes), for hosts without `/proc/meminfo`.
 fn host_total_mb_from_sysctl() -> Option<u64> {
-    let output = std::process::Command::new("sysctl")
+    let output = sace_host::command("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
         .ok()?;
@@ -604,7 +604,7 @@ fn host_total_mb_from_windows() -> Option<u64> {
     if !cfg!(windows) {
         return None;
     }
-    let output = std::process::Command::new("powershell")
+    let output = sace_host::command("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",

@@ -761,7 +761,7 @@ fn query_processes(#[cfg(windows)] pids: &[u32]) -> Option<(String, u32)> {
              Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | \
              ConvertTo-Json -Compress"
         );
-        let mut command = Command::new("powershell.exe");
+        let mut command = sace_host::command("powershell.exe");
         command
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdout(Stdio::piped())
@@ -780,7 +780,7 @@ fn query_processes(#[cfg(windows)] pids: &[u32]) -> Option<(String, u32)> {
     }
     #[cfg(not(windows))]
     {
-        let mut command = std::process::Command::new("ps");
+        let mut command = sace_host::command("ps");
         command.arg("-A");
         if cfg!(target_os = "linux") {
             command.arg("--cumulative");
@@ -918,7 +918,7 @@ pub(crate) fn adapter_rss_bytes(pids: &[u32]) -> u64 {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        std::process::Command::new("ps")
+        sace_host::command("ps")
             .args(["-o", "rss=", "-p", &ids])
             .output()
             .ok()
@@ -1519,7 +1519,7 @@ mod tests {
     fn live_process_rss_and_cpu_are_exported_and_refreshes_are_time_gated() {
         let metrics = ServerMetrics::new();
         // A live child must show up as a descendant, separate from the server's own RSS.
-        let mut child = std::process::Command::new("sleep")
+        let mut child = sace_host::command("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");

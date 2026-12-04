@@ -64,34 +64,20 @@ pub const SKIP_DIRS: &[&str] = &[
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SqlAdapter;
 
-/// Sorted repo-relative paths of every `.sql` file under `root` (symlinks never followed).
+/// The shared workspace discovery ([`sace_host::WorkspaceDiscovery`]) for `.sql` files under
+/// `root`: Git's view of the work tree inside one, else a plain walk; [`SKIP_DIRS`], symlinks and
+/// nested repositories skipped.
+fn discovery(root: &Path) -> sace_host::WorkspaceDiscovery<'static> {
+    sace_host::WorkspaceDiscovery::new(root)
+        .select(is_sql_path)
+        .skip_dirs(SKIP_DIRS)
+        .filter_ignored(false)
+        .root_gitignore(false)
+}
+
+/// Sorted repo-relative paths of every `.sql` file [`discovery`] lists under `root`.
 pub fn discover(root: &Path) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| format!("cannot read `{}`: {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push((entry.path(), child));
-                }
-            } else if ft.is_file() && is_sql_path(&child) {
-                out.push(child);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
+    discovery(root).discover().map(|listing| listing.paths)
 }
 
 impl SqlAdapter {
@@ -221,31 +207,21 @@ impl SqlAdapter {
         snapshot.compute_id();
     }
 
-    fn import_paths(root: &Path, rels: &[String]) -> Result<Snapshot, String> {
+    /// Import the files [`discovery`] loaded (a non-UTF-8 file cannot round-trip through a
+    /// `String` body, so it stays out).
+    fn import_loaded(loaded: &sace_host::Loaded) -> Snapshot {
+        loaded.report("sace-adapter-sql");
         let mut snap = Snapshot::default();
-        let mut sorted: Vec<String> = rels
-            .iter()
-            .map(|r| r.trim_start_matches("./").replace('\\', "/"))
-            .filter(|r| is_sql_path(r))
-            .collect();
-        sorted.sort();
-        sorted.dedup();
-        for rel in sorted {
-            let bytes =
-                std::fs::read(root.join(&rel)).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            // A non-UTF-8 file cannot round-trip through a `String` body: leave it out.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
+        for (rel, text) in &loaded.files {
             let path_slug = sace_model::sha256_hex(rel.as_bytes());
-            let (ctr, syms) = Self::build_file(&rel, &text, &path_slug);
+            let (ctr, syms) = Self::build_file(rel, text, &path_slug);
             for sv in syms {
                 snap.symbols.insert(sv.symbol_id.clone(), sv);
             }
             snap.containers.insert(ctr.container_id.clone(), ctr);
         }
         Self::relink(&mut snap, None);
-        Ok(snap)
+        snap
     }
 
     /// Refs (baseline-ratcheted), contract and doc of `symbol` against `overlay`.
@@ -475,30 +451,13 @@ impl LanguageAdapter for SqlAdapter {
     }
 
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let files = discover(root)?;
-        Self::import_paths(root, &files)
+        let loaded = discovery(Path::new(repo_root)).load_repo()?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn import_files(&self, repo_root: &str, rel_paths: &[String]) -> Result<Snapshot, String> {
-        let root = Path::new(repo_root);
-        let present: Vec<_> = rel_paths
-            .iter()
-            .map(|path| path.trim_start_matches("./").replace('\\', "/"))
-            .filter(|relative| {
-                sace_engine::adapter::check_import_path(relative, SKIP_DIRS, |path, directory| {
-                    let path = root.join(path);
-                    std::fs::symlink_metadata(&path).is_ok_and(|meta| {
-                        if directory {
-                            meta.is_dir() && std::fs::symlink_metadata(path.join(".git")).is_err()
-                        } else {
-                            meta.is_file()
-                        }
-                    })
-                })
-            })
-            .collect();
-        Self::import_paths(root, &present)
+        let loaded = discovery(Path::new(repo_root)).load_files(rel_paths)?;
+        Ok(Self::import_loaded(&loaded))
     }
 
     fn language_for_path(&self, path: &str) -> Option<String> {

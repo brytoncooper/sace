@@ -7,7 +7,7 @@ mod parity {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     #[derive(Debug)]
     struct Fixture(PathBuf);
@@ -29,7 +29,7 @@ mod parity {
 
     fn available_checker() -> Option<&'static str> {
         ["tsgo", "tsc"].into_iter().find(|bin| {
-            Command::new(bin)
+            sace_host::command(bin)
                 .arg("--version")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -63,6 +63,49 @@ mod parity {
             .map(|container| container.path_meta.as_str())
             .collect();
         assert_eq!(imported, ["App.ts"]);
+    }
+
+    /// Regression (#245): the TypeScript walk used to import files from inside nested Git
+    /// repositories (vendored checkouts, submodule worktrees) that every other adapter refused.
+    #[test]
+    fn import_rejects_files_inside_a_nested_git_repository() {
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("sace-ts-nested-git-{}", std::process::id())),
+        );
+        fs::create_dir_all(fixture.0.join("vendored/.git")).unwrap();
+        fs::create_dir_all(fixture.0.join("module")).unwrap();
+        fs::write(fixture.0.join("app.ts"), "export const app = 1;\n").unwrap();
+        fs::write(
+            fixture.0.join("vendored/lib.ts"),
+            "export const vendored = 2;\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("module/.git"),
+            "gitdir: ../.git/modules/module\n",
+        )
+        .unwrap();
+        fs::write(fixture.0.join("module/sub.ts"), "export const sub = 3;\n").unwrap();
+
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        let paths = |snapshot: &Snapshot| -> BTreeSet<String> {
+            snapshot
+                .containers
+                .values()
+                .map(|container| container.path_meta.clone())
+                .collect()
+        };
+        let imported = adapter.import_repo(fixture.0.to_str().unwrap()).unwrap();
+        assert_eq!(paths(&imported), BTreeSet::from(["app.ts".to_string()]));
+        let explicit = [
+            "vendored/lib.ts".into(),
+            "module/sub.ts".into(),
+            "app.ts".into(),
+        ];
+        let imported = adapter
+            .import_files(fixture.0.to_str().unwrap(), &explicit)
+            .unwrap();
+        assert_eq!(paths(&imported), BTreeSet::from(["app.ts".to_string()]));
     }
 
     #[test]
@@ -123,7 +166,7 @@ mod parity {
                 .iter()
                 .any(|diagnostic| diagnostic.symbol_id == unchecked)
         );
-        let direct = Command::new(compiler)
+        let direct = sace_host::command(compiler)
             .current_dir(&fixture.0)
             .args(["--noEmit", "--pretty", "false", "fixture.ts"])
             .output()
@@ -221,7 +264,7 @@ mod parity {
     fn the_project_local_compiler_wins_over_any_global_one() {
         let fixture = pinned_compilers("pinned-only", &[("tsc", "9999")]);
         let mut checkers = vec![Checker::Tsc];
-        if Command::new("tsgo")
+        if sace_host::command("tsgo")
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -543,7 +586,7 @@ mod parity {
     /// project's `include`) is asserted only then.
     fn in_place_checker() -> bool {
         std::env::var_os("SACE_TS_LSP").is_none_or(|value| value != "0")
-            && Command::new("tsgo")
+            && sace_host::command("tsgo")
                 .arg("--version")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

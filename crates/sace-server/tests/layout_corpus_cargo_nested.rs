@@ -7,7 +7,6 @@ use sace_server::registry::{RepoHandle, RepoRegistry};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const APP: &str = "nested/app/src/lib.rs";
 const ORIGINAL: &str = concat!(
@@ -33,7 +32,7 @@ impl Drop for Scratch {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
+    let output = sace_host::command("git")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -261,7 +260,7 @@ fn rust_adapter_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
     let adapter_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/rs");
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let status = sace_host::command(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["build", "--quiet", "--locked"])
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")

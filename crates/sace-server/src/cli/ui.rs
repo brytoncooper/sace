@@ -1,4 +1,5 @@
-use super::{Options, Result, daemon, write_private};
+use super::client::{self, BIND_ENV, TOKEN_ENV};
+use super::{Options, Result, write_private};
 use crate::auth::{ALL_REPOS, Role, TokenStore};
 use crate::git_client::encode_component;
 use serde_json::json;
@@ -6,7 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 const UI_AGENT_ID: &str = "sace-ui";
@@ -152,8 +153,8 @@ async fn resolve_base_url(explicit: Option<&str>) -> Result<String> {
         return validate_base_url(url);
     }
     let mut candidates = Vec::<SocketAddr>::new();
-    let has_env_bind = std::env::var_os("SACE_LOCAL_BIND").is_some();
-    if has_env_bind && let Ok(addr) = daemon::bind() {
+    let has_env_bind = std::env::var_os(BIND_ENV).is_some();
+    if has_env_bind && let Ok(addr) = client::bind() {
         candidates.push(addr);
     }
     let default_service = SocketAddr::from(([127, 0, 0, 1], DEFAULT_SERVICE_PORT));
@@ -198,10 +199,10 @@ fn resolve_ui_token(
             source: "flag",
         }));
     }
-    if let Ok(env_tok) = std::env::var("SACE_TOKEN") {
+    if let Ok(env_tok) = std::env::var(TOKEN_ENV) {
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
-            validate_no_control_chars(trimmed, "SACE_TOKEN")?;
+            validate_no_control_chars(trimmed, TOKEN_ENV)?;
             return Ok(Some(ResolvedToken {
                 token: trimmed.to_owned(),
                 read_only: false,
@@ -262,21 +263,21 @@ fn load_or_mint_read_token(home: &Path, tokens_path: &Path) -> Result<ResolvedTo
 fn open_browser(url: &str) -> Result<()> {
     validate_no_control_chars(url, "dashboard URL")?;
     let status = if cfg!(target_os = "macos") {
-        Command::new("open")
+        sace_host::command("open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
     } else if cfg!(windows) {
-        Command::new("rundll32")
+        sace_host::command("rundll32")
             .args(["url.dll,FileProtocolHandler", url])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
     } else {
-        Command::new("xdg-open")
+        sace_host::command("xdg-open")
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -303,7 +304,7 @@ fn copy_to_clipboard(secret: &str) -> Result<()> {
         ]
     };
     for (program, args) in candidates {
-        let Ok(mut child) = Command::new(program)
+        let Ok(mut child) = sace_host::command(program)
             .args(*args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
@@ -232,7 +232,7 @@ impl SpawnConfig {
         } else {
             None
         };
-        let mut cmd = Command::new(
+        let mut cmd = sace_host::command(
             program
                 .as_deref()
                 .unwrap_or_else(|| std::path::Path::new(&self.program)),
@@ -1421,7 +1421,7 @@ mod tests {
 
     /// `kill -0 pid` succeeds while `pid` exists, including as an unreaped zombie.
     fn pid_exists(pid: u32) -> bool {
-        std::process::Command::new("kill")
+        sace_host::command("kill")
             .args(["-0", &pid.to_string()])
             .stderr(std::process::Stdio::null())
             .status()

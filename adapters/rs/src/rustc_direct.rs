@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// When set, this binary runs as a `RUSTC_WRAPPER` and records primary-unit invocations here.
 pub const CAPTURE_ENV: &str = "SACE_RS_CAPTURE_OUT";
@@ -235,7 +235,7 @@ pub fn wrapper_main(capture_dir: &Path, args: &[OsString]) -> i32 {
         // Not fatal: the adapter sees no capture and simply stays on `cargo check`.
         eprintln!("sace-adapter-rs: could not record rustc invocation: {e}");
     }
-    match Command::new(rustc).args(rest).status() {
+    match sace_host::command(rustc).args(rest).status() {
         Ok(s) => s.code().unwrap_or(101),
         Err(e) => {
             eprintln!(
@@ -1156,7 +1156,7 @@ mod proc_macro_tests {
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut cmd = Command::new(crate::check::cargo_bin());
+        let mut cmd = sace_host::command(crate::check::cargo_bin());
         for k in crate::check::CARGO_ENV_SCRUB {
             cmd.env_remove(k);
         }

@@ -3,7 +3,7 @@
 //! Windows).
 
 #[cfg(any(unix, windows))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Result of a portable "is this PID running?" probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ fn probe_other_pid(pid: u32) -> PidLiveness {
 #[cfg(unix)]
 fn probe_with_ps(pid: u32) -> PidLiveness {
     let pid_text = pid.to_string();
-    let Ok(output) = Command::new("ps")
+    let Ok(output) = crate::command("ps")
         .args(["-p", pid_text.as_str(), "-o", "pid="])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -83,7 +83,7 @@ fn probe_with_ps(pid: u32) -> PidLiveness {
 #[cfg(windows)]
 fn probe_other_pid(pid: u32) -> PidLiveness {
     let filter = format!("PID eq {pid}");
-    let Ok(output) = Command::new("tasklist")
+    let Ok(output) = crate::command("tasklist")
         .args(["/FI", filter.as_str(), "/NH", "/FO", "CSV"])
         .stdin(Stdio::null())
         .output()
@@ -126,7 +126,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_exited_and_reaped_child_is_dead() -> std::io::Result<()> {
-        let mut child = std::process::Command::new("true").spawn()?;
+        let mut child = crate::command("true").spawn()?;
         let pid = child.id();
         child.wait()?;
         assert_eq!(pid_liveness(pid), PidLiveness::Dead);

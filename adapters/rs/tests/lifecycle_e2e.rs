@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 /// The real adapter binary, with the `__sleep_ms` test hook enabled.
 fn adapter() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sace-adapter-rs"));
+    let mut cmd = sace_host::command(env!("CARGO_BIN_EXE_sace-adapter-rs"));
     cmd.env("SACE_RS_TEST_HOOKS", "1")
         .env_remove("SACE_RS_CAPTURE_OUT")
         .stdin(Stdio::piped())
@@ -19,7 +19,7 @@ fn adapter() -> Command {
 /// Live child pids of `pid` (zombies excluded), from `ps`.
 #[cfg(unix)]
 fn children_of(pid: u32) -> Vec<u32> {
-    let Ok(out) = Command::new("ps")
+    let Ok(out) = sace_host::command("ps")
         .args(["-axo", "pid=,ppid=,stat="])
         .output()
     else {
@@ -40,7 +40,7 @@ fn children_of(pid: u32) -> Vec<u32> {
 /// Is `pid` a live (non-zombie) process?
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    Command::new("ps")
+    sace_host::command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .is_ok_and(|o| {
