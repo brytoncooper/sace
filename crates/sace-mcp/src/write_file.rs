@@ -626,7 +626,7 @@ impl McpServer {
 pub(crate) fn write_file_tool_schema() -> Value {
     json!({
         "name": "write_file",
-        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols). Compiler validation runs on commit or preview_tx. Set validate to request advisory diagnostics now.",
+        "description": "Stage a whole file, adapter-imported, all-or-nothing. Existing path: container_exists unless overwrite (stages only changed symbols). Checked at commit / preview_tx; validate: true also checks now",
         "inputSchema": {
             "type": "object",
             "required": ["tx_id", "path", "content"],

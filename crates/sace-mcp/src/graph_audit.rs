@@ -51,7 +51,7 @@ impl McpServer {
             {
                 props.insert(
                     "record_runtime_edges".into(),
-                    json!({ "type": "boolean", "description": "Committed ref only (no tx_id): trace caller -> callee calls while the command runs (Python sys.setprofile via injected sitecustomize) and record them as ObservedRuntime edges for callers / find_impacted_tests (symbol hashes unchanged). Default false" }),
+                    json!({ "type": "boolean", "description": "No tx_id: record traced Python caller -> callee calls (sys.setprofile) as ObservedRuntime edges for callers / find_impacted_tests. Default false" }),
                 );
             }
         }
