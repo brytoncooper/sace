@@ -380,6 +380,14 @@ impl LanguageAdapter for MarkdownOverlay {
         }
     }
 
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        match self.inner.as_deref() {
+            Some(inner) if symbol.language != LANGUAGE => inner.module_requests(symbol),
+            Some(_) => self.md.module_requests(symbol),
+            None => Vec::new(),
+        }
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,

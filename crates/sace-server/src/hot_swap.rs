@@ -164,6 +164,10 @@ impl LanguageAdapter for AdapterSlot {
         self.current().analysis_seed_patterns(symbol)
     }
 
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        self.current().module_requests(symbol)
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,

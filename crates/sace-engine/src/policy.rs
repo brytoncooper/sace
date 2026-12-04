@@ -391,6 +391,12 @@ mod evaluation {
     }
 
     /// Evaluate every explicit and adapter-derived write against the supplied snapshot.
+    /// `adapter`, when given, reports each live write's module requests
+    /// ([`crate::LanguageAdapter::module_requests`]) for the `forbid_import` rules.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the commit-policy inputs plus the optional adapter hook; a struct would only rename them"
+    )]
     pub(crate) fn check_tx(
         store: &dyn crate::ObjectStore,
         tx: &crate::TxHandle,
@@ -399,6 +405,7 @@ mod evaluation {
         policy: &RepoPolicy,
         caller: &CallerPolicyScope,
         classify: super::TestClassifier,
+        adapter: Option<&dyn crate::LanguageAdapter>,
     ) -> Result<(), crate::CommitError> {
         use crate::CommitError;
         use std::collections::{BTreeMap, BTreeSet};
@@ -479,16 +486,21 @@ mod evaluation {
                 )
                 .map_err(denied)?;
             }
+            // Container import lines plus the module requests the adapter reads from the body
+            // (languages such as TypeScript keep imports as symbols, not container imports).
+            let mut imports = Vec::new();
+            if after.alive && !policy.forbid_imports.is_empty() {
+                imports.clone_from(&next.external_imports);
+                if let Some(adapter) = adapter {
+                    imports.extend(adapter.module_requests(after));
+                }
+            }
             let edit = PolicyEdit {
                 classify,
                 path: &next.path_meta,
                 before,
                 after: Some(after),
-                imports: if after.alive && !policy.forbid_imports.is_empty() {
-                    &next.external_imports
-                } else {
-                    &[]
-                },
+                imports: &imports,
                 dependency_paths: &dep_paths,
             };
             evaluate_stage_policy(policy, caller, &edit).map_err(denied)?;

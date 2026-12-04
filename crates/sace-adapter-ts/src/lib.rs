@@ -254,6 +254,14 @@ impl LanguageAdapter for TsAdapter {
         Ok((analysis.refs, analysis.contract))
     }
 
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        if symbol.language == LANGUAGE {
+            extract::module_requests(&symbol.body)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
         project::import(Path::new(repo_root), None, self.layout_project())
     }

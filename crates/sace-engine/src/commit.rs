@@ -975,6 +975,38 @@ impl CommitEngine {
         caller: &sace_model::CallerPolicyScope,
         classify: crate::policy::TestClassifier,
     ) -> Result<(), CommitError> {
+        Self::check_commit_policy_with_adapter(
+            store,
+            tx,
+            head_snapshot_id,
+            derived,
+            policy,
+            caller,
+            classify,
+            None,
+        )
+    }
+
+    /// [`Self::check_commit_policy_with_derived`] that also asks `adapter` for each live write's
+    /// [`LanguageAdapter::module_requests`], so `forbid_import` rules cover languages whose
+    /// imports are symbols rather than container `external_imports` (#259).
+    ///
+    /// # Errors
+    /// Returns a policy denial or a store error.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the commit-policy inputs plus the optional adapter hook; a struct would only rename them"
+    )]
+    pub fn check_commit_policy_with_adapter(
+        store: &dyn ObjectStore,
+        tx: &TxHandle,
+        head_snapshot_id: &str,
+        derived: &BTreeMap<SymbolId, SymbolVersion>,
+        policy: &sace_model::RepoPolicy,
+        caller: &sace_model::CallerPolicyScope,
+        classify: crate::policy::TestClassifier,
+        adapter: Option<&dyn LanguageAdapter>,
+    ) -> Result<(), CommitError> {
         crate::policy::check_tx(
             store,
             tx,
@@ -983,6 +1015,7 @@ impl CommitEngine {
             policy,
             caller,
             classify,
+            adapter,
         )
     }
 
@@ -990,6 +1023,7 @@ impl CommitEngine {
     fn stage_with_policy<T>(
         &mut self,
         store: &dyn ObjectStore,
+        adapter: Option<&dyn LanguageAdapter>,
         tx_id: TxId,
         stage: impl FnOnce(&mut Self) -> Result<T, CommitError>,
     ) -> Result<T, CommitError> {
@@ -999,7 +1033,7 @@ impl CommitEngine {
         let checkpoint = self.checkpoint_tx(tx_id)?;
         let result = stage(self).and_then(|value| {
             let tx = self.tx(tx_id)?;
-            Self::check_commit_policy_with_derived(
+            Self::check_commit_policy_with_adapter(
                 store,
                 tx,
                 &tx.base_snapshot_id,
@@ -1007,6 +1041,7 @@ impl CommitEngine {
                 &self.policy,
                 &self.caller_policy_scope,
                 self.test_classifier,
+                adapter,
             )?;
             Ok(value)
         });
@@ -1421,16 +1456,24 @@ impl CommitEngine {
         touched_containers: BTreeSet<ContainerId>,
         contract_override: Option<Contract>,
     ) -> Result<Vec<Diagnostic>, CommitError> {
-        self.stage_with_policy(store, tx_id, |engine| {
-            engine.stage_write_with_contract_inner(
-                store,
-                adapter,
-                tx_id,
-                symbol,
-                touched_containers,
-                contract_override,
-            )
-        })
+        // Policy admits the staged overlay BEFORE the advisory (possibly compiler-backed)
+        // `validate_scoped`, so a denied write fails fast without running the checker (#259).
+        // Validation only reads the overlay: staged state and diagnostics are unchanged.
+        let (overlay, check_set) =
+            self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
+                engine.stage_write_with_contract_inner(
+                    store,
+                    adapter,
+                    tx_id,
+                    symbol,
+                    touched_containers,
+                    contract_override,
+                )
+            })?;
+        Ok(adapter
+            .validate_scoped(&overlay, &check_set)
+            .err()
+            .unwrap_or_default())
     }
 
     fn stage_write_with_contract_inner(
@@ -1441,7 +1484,7 @@ impl CommitEngine {
         mut symbol: SymbolVersion,
         touched_containers: BTreeSet<ContainerId>,
         contract_override: Option<Contract>,
-    ) -> Result<Vec<Diagnostic>, CommitError> {
+    ) -> Result<(Snapshot, BTreeSet<SymbolId>), CommitError> {
         let tx = self.tx(tx_id)?;
         let sym_id = symbol.symbol_id.clone();
         if !tx.writes.contains_key(&sym_id) {
@@ -1512,12 +1555,7 @@ impl CommitEngine {
             0,
             None,
         );
-        let mut check_set = BTreeSet::new();
-        check_set.insert(sym_id);
-        match adapter.validate_scoped(&overlay, &check_set) {
-            Ok(()) => Ok(Vec::new()),
-            Err(diags) => Ok(diags),
-        }
+        Ok((overlay, BTreeSet::from([sym_id])))
     }
 
     /// Stage a brand-new symbol (`create_symbol`).
@@ -1588,7 +1626,7 @@ impl CommitEngine {
         tx_id: TxId,
         container: Container,
     ) -> Result<(), CommitError> {
-        self.stage_with_policy(store, tx_id, |engine| {
+        self.stage_with_policy(store, None, tx_id, |engine| {
             engine.stage_create_container_inner(store, tx_id, container)
         })
     }
@@ -1661,7 +1699,7 @@ impl CommitEngine {
         container_id: ContainerId,
         cascade_symbols: bool,
     ) -> Result<Vec<Diagnostic>, CommitError> {
-        self.stage_with_policy(store, tx_id, |engine| {
+        self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
             engine.stage_delete_container_inner(
                 store,
                 adapter,
@@ -1795,7 +1833,7 @@ impl CommitEngine {
         container_id: ContainerId,
         external_imports: Vec<String>,
     ) -> Result<Vec<Diagnostic>, CommitError> {
-        self.stage_with_policy(store, tx_id, |engine| {
+        self.stage_with_policy(store, Some(adapter), tx_id, |engine| {
             engine.stage_update_container_imports_inner(
                 store,
                 adapter,
@@ -2071,7 +2109,7 @@ impl CommitEngine {
         if crate::policy::is_active(&self.policy, &self.caller_policy_scope) {
             let mut next = tx.clone();
             next.writes.clone_from(&staged_writes);
-            if let Err(error) = Self::check_commit_policy_with_derived(
+            if let Err(error) = Self::check_commit_policy_with_adapter(
                 store,
                 &next,
                 &head_snap_id,
@@ -2079,6 +2117,7 @@ impl CommitEngine {
                 &self.policy,
                 &self.caller_policy_scope,
                 self.test_classifier,
+                Some(adapter),
             ) {
                 store.narrow_pin(&pin, tx.base_snapshot_id.clone())?;
                 return Err(error);
@@ -2570,7 +2609,7 @@ impl CommitEngine {
                 continue;
             }
 
-            Self::check_commit_policy_with_derived(
+            Self::check_commit_policy_with_adapter(
                 store,
                 &tx,
                 &head_snap.snapshot_id,
@@ -2578,6 +2617,7 @@ impl CommitEngine {
                 &self.policy,
                 &self.caller_policy_scope,
                 self.test_classifier,
+                Some(adapter),
             )?;
 
             // Commit! Stamp new seq, build new snapshot & commit, CAS ref, release pin.
@@ -3686,7 +3726,7 @@ pub fn phase2_cas_delta_with_policy(
     }
 
     let (policy, classify) = load_policy(store, &head_snap_id)?;
-    CommitEngine::check_commit_policy_with_derived(
+    CommitEngine::check_commit_policy_with_adapter(
         store,
         tx,
         &head_snap_id,
@@ -3694,6 +3734,7 @@ pub fn phase2_cas_delta_with_policy(
         &policy,
         caller,
         classify,
+        Some(adapter),
     )?;
 
     // O(k) Atomic Delta Commit! Build ONLY the `k` modified symbols & containers.

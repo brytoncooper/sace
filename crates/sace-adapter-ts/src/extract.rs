@@ -665,3 +665,77 @@ pub(crate) fn line_at(text: &str, offset: usize) -> u32 {
     }
     line
 }
+
+/// Module specifiers one TypeScript or JavaScript body requests: static `import` and
+/// `export ... from` sources, `import x = require(...)`, `import(...)` expressions and types,
+/// and `require(...)` calls on the global `require`. Repository `forbid_import` policy
+/// reads them because this adapter keeps imports as symbols, not container `external_imports`.
+/// A body that does not parse as TypeScript is retried as TSX; both partial ASTs count.
+pub(crate) fn module_requests(body: &str) -> Vec<String> {
+    use oxc_ast::AstKind;
+    use oxc_ast::ast::{Argument, TSModuleReference, TemplateLiteral};
+
+    fn template(literal: &TemplateLiteral<'_>) -> Option<String> {
+        match literal.quasis.as_slice() {
+            [only] if literal.expressions.is_empty() => {
+                only.value.cooked.as_ref().map(ToString::to_string)
+            }
+            _ => None,
+        }
+    }
+    fn global_require(semantic: &oxc_semantic::Semantic<'_>, callee: &Expression<'_>) -> bool {
+        let Expression::Identifier(id) = callee else {
+            return false;
+        };
+        id.name == "require"
+            && id.reference_id.get().is_some_and(|reference| {
+                semantic
+                    .scoping()
+                    .get_reference(reference)
+                    .symbol_id()
+                    .is_none()
+            })
+    }
+
+    let mut requests = std::collections::BTreeSet::new();
+    for source_type in [SourceType::ts(), SourceType::tsx()] {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, body, source_type.with_module(true)).parse();
+        let semantic = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&parsed.program)
+            .semantic;
+        for node in semantic.nodes().iter() {
+            let request = match node.kind() {
+                AstKind::ImportDeclaration(import) => Some(import.source.value.to_string()),
+                AstKind::ExportFromDeclaration(export) => Some(export.source.value.to_string()),
+                AstKind::ExportAllDeclaration(export) => Some(export.source.value.to_string()),
+                AstKind::TSImportEqualsDeclaration(import) => match &import.module_reference {
+                    TSModuleReference::ExternalModuleReference(module) => {
+                        Some(module.expression.value.to_string())
+                    }
+                    _ => None,
+                },
+                AstKind::TSImportType(import) => Some(import.source.value.to_string()),
+                AstKind::ImportExpression(import) => match &import.source {
+                    Expression::StringLiteral(source) => Some(source.value.to_string()),
+                    Expression::TemplateLiteral(source) => template(source),
+                    _ => None,
+                },
+                AstKind::CallExpression(call) if global_require(&semantic, &call.callee) => {
+                    match call.arguments.first() {
+                        Some(Argument::StringLiteral(source)) => Some(source.value.to_string()),
+                        Some(Argument::TemplateLiteral(source)) => template(source),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            requests.extend(request);
+        }
+        if parsed.diagnostics.is_empty() {
+            break;
+        }
+    }
+    requests.into_iter().collect()
+}
