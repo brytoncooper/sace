@@ -2030,13 +2030,10 @@ impl RestBackend for AppState {
 
     fn git_defaults(&self, repo_id: &str) -> Result<sace_mcp::repo_config::GitBridge, RestError> {
         let handle = repo_handle(self, repo_id)?;
-        let committed =
-            sace_mcp::repo_config::snapshot::load_at_ref(handle.store().as_ref(), "main")
-                .map_err(|e| RestError::conflict(e.to_string()))?
-                .map(|c| c.git)
-                .unwrap_or_default();
-        let local = handle.mcp().local_config().map_err(RestError::conflict)?;
-        Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
+        handle
+            .mcp()
+            .git_bridge_strict(handle.store().as_ref())
+            .map_err(RestError::conflict)
     }
 
     fn git_status(

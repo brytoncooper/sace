@@ -1,9 +1,7 @@
 use crate::AppState;
 use crate::mcp_http::McpEnv;
 use crate::registry::{RepoEntry, RepoRegistry};
-use crate::repo_layout::RepoLayout;
 use sace_engine::Clock;
-use sace_mcp::repo_config::{GitBridge, LocalConfig};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,8 +101,12 @@ fn sync_one(
     let handle = registry
         .open_or_get(&entry.repo_id)
         .map_err(|error| ("open repo", error.to_string()))?;
-    let layout = RepoLayout::at_ref(handle.store().as_ref(), "main", &entry.repo_id);
-    let bridge = git_bridge(&layout, &registry.config().data_dir, &entry.repo_id)?;
+    let bridge = crate::repo_layout::git_bridge_strict(
+        handle.store().as_ref(),
+        &registry.config().data_dir,
+        &entry.repo_id,
+    )
+    .map_err(|error| ("read [bridges.git]", error))?;
     let mut target = bridge.export_target();
     if bridge.remote.is_none() {
         // #219: as for `sace up`, an unset `[bridges.git] remote` means `origin`, else the
@@ -131,28 +133,6 @@ fn sync_one(
         None,
     )
     .map_err(|error| ("pull and merge", error.to_string()))
-}
-
-/// Apply the local bridge overlay and keep configuration errors in automatic sync status.
-fn git_bridge(
-    layout: &RepoLayout,
-    data_dir: &Path,
-    repo_id: &str,
-) -> Result<GitBridge, (&'static str, String)> {
-    let committed = layout.config().map(|c| c.git.clone()).unwrap_or_default();
-    let local = crate::repo_layout::read_local_text(data_dir, repo_id)
-        .map_err(|error| ("read local.toml", error))?
-        .map(|text| LocalConfig::parse(&text))
-        .transpose()
-        .map_err(|issues| {
-            let detail = issues
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            ("parse local.toml", detail)
-        })?;
-    Ok(local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git)))
 }
 
 fn fetch(

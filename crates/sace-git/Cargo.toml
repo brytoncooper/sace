@@ -13,6 +13,7 @@ doctest = false
 [dependencies]
 sace-model.workspace = true
 sace-engine.workspace = true
+sace-host.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

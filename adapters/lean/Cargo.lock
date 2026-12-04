@@ -101,10 +101,15 @@ dependencies = [
 name = "sace-adapter-lean"
 version = "0.1.0"
 dependencies = [
+ "sace-host",
  "sace-model",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "sace-host"
+version = "0.1.0"
 
 [[package]]
 name = "sace-model"

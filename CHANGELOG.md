@@ -15,3 +15,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Fast Rust & Windows parity:** snapshot-only `Cargo.toml` / new-crate validation with incremental mirrors, multi-workspace monorepo support with `[workspace.lints]` and `[patch]`, cross-crate workspace dependency edges, transitive `rustc-direct` replay, Windows path & CRLF surgical export parity, grouped `use` blank-line preservation, and prebuilt build-artifact pass-through in `run_tests` sandboxes.
 - **Lean MCP agent loop:** one-shot `apply_edits` with MVCC read-set guard, batch discovery (`grep_graph`, `search_symbols`, `read_container`), `read_neighborhood`, `--tool-profile graph`, default `core` MCP profile, slim staging receipts (`include_refs` opt-in), and default `text=builtin:**` catch-all passthrough.
 - **Operations & observability:** `sace service` (launchd / systemd / Windows Task Scheduler), non-root `Dockerfile`, stdio adapter bundle pinning (`repo pin`), `doctor --runtime` health check, and automatic local metadata-only agent workflow telemetry with offline `sace stats`.
+
+### Security
+- **Git option injection closed (#234):** remotes, branch names and revisions reach `git` only as validated `GitRemote` / `GitRefName` / `GitRev` values, `rev-parse` runs after `--end-of-options`, an option-like `pull_from_git` `from` (`--all`, `-q`, `--git-dir=...`) is refused, and an MCP server without a registered `repo_root` refuses `pull_from_git` instead of pulling into any host path.
+- **S3 TLS trust (#244):** `https://` S3 endpoints read the OS trust store in process through `rustls-native-certs` (macOS keychain trust settings honored, so *Never Trust* roots stay untrusted) instead of shelling out to `/usr/bin/security` or PowerShell.
+
+### Fixed
+- **Atomic Git sync (#246):** `sync_from_git` lands its commit, ref CAS, Git SHA mapping and tracking cursor in one `SqliteStore` transaction (`ObjectStore::commit_git_sync`); the un-collected `\0sace.git-sync:` recovery rows are no longer written and are retired when a database is opened.
+- **Bounded subprocesses (#236, #237):** `sace-host::wait_bounded` measures its deadline on the monotonic clock, and the Git bridge and Lean adapter kill a timed-out child's whole process tree.
+- **Configured Git target in the dashboard (#193, #194):** `/v1/status` `git_sync` reports the resolved `[bridges.git]` `remote`, `branch` and `tracking_ref` (one shared strict resolver), and the graph's Git row uses them instead of a hard-coded `origin-main`.

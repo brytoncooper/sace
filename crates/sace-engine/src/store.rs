@@ -46,6 +46,57 @@ pub struct DeltaCommit<'a> {
     pub deleted_containers: &'a BTreeSet<ContainerId>,
 }
 
+/// How a Git sync's commit reaches its ref (see [`ObjectStore::commit_git_sync`]).
+#[derive(Debug, Clone, Copy)]
+pub enum GitSyncLanding<'a> {
+    /// An O(k) delta commit ([`ObjectStore::commit_delta_full`]): snapshot rows, commit and ref
+    /// CAS.
+    Delta(DeltaCommit<'a>),
+    /// The snapshot and commit are already stored (content-addressed, unreachable until the ref
+    /// moves); only the ref CAS remains ([`ObjectStore::cas_ref`]).
+    Ref {
+        ref_name: &'a str,
+        expected: Option<&'a str>,
+        commit_id: &'a str,
+    },
+}
+
+impl GitSyncLanding<'_> {
+    /// The ref this landing moves; it is also the ref whose Git cursor is recorded.
+    #[must_use]
+    pub fn ref_name(&self) -> &str {
+        match self {
+            Self::Delta(delta) => delta.ref_name,
+            Self::Ref { ref_name, .. } => ref_name,
+        }
+    }
+
+    /// The commit the ref points at once landed.
+    #[must_use]
+    pub fn commit_id(&self) -> &str {
+        match self {
+            Self::Delta(delta) => &delta.commit.commit_id,
+            Self::Ref { commit_id, .. } => commit_id,
+        }
+    }
+}
+
+/// A full lowercase-normalized Git commit SHA (at least 7 hex digits), else
+/// `StoreError::Backend`. The check every `record_git_sha` / `record_git_ref_cursor` applies.
+///
+/// # Errors
+///
+/// `StoreError::Backend` naming `git_sha` when it is not hex or shorter than 7 digits.
+pub fn normalized_git_sha(git_sha: &str) -> Result<String, StoreError> {
+    let sha = git_sha.trim().to_ascii_lowercase();
+    if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StoreError::Backend(format!(
+            "not a git commit SHA: `{git_sha}`"
+        )));
+    }
+    Ok(sha)
+}
+
 /// Export receipt (#56): the provenance a symbol version carried in the SACE snapshot that was
 /// exported to Git (`export_git`, `slice_pr` materialize). When that exact
 /// `(symbol_id, version_hash)` comes back through `sync_from_git` (e.g. a GitHub squash / rebase
@@ -558,6 +609,43 @@ pub trait ObjectStore: Send + Sync {
             delta.delta_containers,
         )
     }
+
+    /// Land a Git sync (#246) as ONE step: the commit write / ref CAS of `landing`, then
+    /// [`Self::record_git_sha`] (`git_sha` -> the landed commit) and
+    /// [`Self::record_git_ref_cursor`] (the landed ref resumes from `git_sha`). This is the
+    /// single-step `publish` of `proofs/SACE/GitExportSafety.lean`: either all of it is visible or
+    /// none of it, so a crash or a lost CAS can never leave a ref whose Git cursor names an older
+    /// sync (or a cursor naming a commit no ref reached).
+    ///
+    /// Durable stores override this with one transaction (`SqliteStore`: `BEGIN IMMEDIATE ...
+    /// COMMIT`). The default is sequential: the SHA is validated first, so for an in-memory store
+    /// nothing can fail after the CAS succeeded, and a failed CAS records nothing.
+    ///
+    /// # Errors
+    ///
+    /// `StoreError::CasFailed` when the ref moved (nothing is recorded), `StoreError::Backend`
+    /// for a malformed SHA, or the store's own write error.
+    fn commit_git_sync(
+        &mut self,
+        landing: GitSyncLanding<'_>,
+        git_sha: &str,
+    ) -> Result<CommitId, StoreError> {
+        let sha = normalized_git_sha(git_sha)?;
+        let commit_id = match landing {
+            GitSyncLanding::Delta(delta) => self.commit_delta_full(delta)?,
+            GitSyncLanding::Ref {
+                ref_name,
+                expected,
+                commit_id,
+            } => {
+                self.cas_ref(ref_name, expected, commit_id.to_owned())?;
+                commit_id.to_owned()
+            }
+        };
+        self.record_git_sha(&sha, &commit_id)?;
+        self.record_git_ref_cursor(landing.ref_name(), &sha, &commit_id)?;
+        Ok(commit_id)
+    }
 }
 
 /// Deterministic in-memory MVCC store for DST, property tests, and fast unit tests.
@@ -646,12 +734,7 @@ impl ObjectStore for MemoryStore {
     }
 
     fn record_git_sha(&mut self, git_sha: &str, commit_id: &str) -> Result<(), StoreError> {
-        let sha = git_sha.trim().to_ascii_lowercase();
-        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StoreError::Backend(format!(
-                "not a git commit SHA: `{git_sha}`"
-            )));
-        }
+        let sha = normalized_git_sha(git_sha)?;
         self.git_shas.insert(sha, commit_id.to_string());
         Ok(())
     }
@@ -686,12 +769,7 @@ impl ObjectStore for MemoryStore {
         git_sha: &str,
         commit_id: &str,
     ) -> Result<(), StoreError> {
-        let sha = git_sha.trim().to_ascii_lowercase();
-        if sha.len() < 7 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StoreError::Backend(format!(
-                "not a git commit SHA: `{git_sha}`"
-            )));
-        }
+        let sha = normalized_git_sha(git_sha)?;
         self.git_ref_cursors
             .insert(ref_name.to_string(), (sha, commit_id.to_string()));
         Ok(())
@@ -913,6 +991,24 @@ pub fn commit_snapshot_onto(
     next: Snapshot,
     commit: Commit,
 ) -> Result<Commit, StoreError> {
+    commit_snapshot_onto_recording_git(store, ref_name, head, next, commit, None)
+}
+
+/// [`commit_snapshot_onto`] that, given `git_sha`, lands through
+/// [`ObjectStore::commit_git_sync`]: the ref move, `git_sha -> commit` and the Git cursor of
+/// `ref_name` become visible together (#246), never through a separate recovery record.
+///
+/// # Errors
+///
+/// Exactly those of [`commit_snapshot_onto`] and [`ObjectStore::commit_git_sync`].
+pub fn commit_snapshot_onto_recording_git(
+    store: &mut dyn ObjectStore,
+    ref_name: &str,
+    head: Option<(&Commit, &Snapshot)>,
+    next: Snapshot,
+    commit: Commit,
+    git_sha: Option<&str>,
+) -> Result<Commit, StoreError> {
     if let Some((head_commit, head_snap)) = head
         && store.supports_delta_commit()
         && !next.snapshot_id.is_empty()
@@ -924,7 +1020,7 @@ pub fn commit_snapshot_onto(
             snapshot_id: next.snapshot_id.clone(),
             ..commit
         };
-        store.commit_delta_full(DeltaCommit {
+        let delta_commit = DeltaCommit {
             ref_name,
             expected_parent_commit: &head_commit.commit_id,
             parent_snapshot_id: &head_snap.snapshot_id,
@@ -933,7 +1029,11 @@ pub fn commit_snapshot_onto(
             delta_symbols: &delta.symbols,
             delta_containers: &delta.containers,
             deleted_containers: &delta.deleted_containers,
-        })?;
+        };
+        match git_sha {
+            Some(sha) => store.commit_git_sync(GitSyncLanding::Delta(delta_commit), sha)?,
+            None => store.commit_delta_full(delta_commit)?,
+        };
         return Ok(commit);
     }
     let snapshot_id = store.put_snapshot(next)?;
@@ -942,6 +1042,19 @@ pub fn commit_snapshot_onto(
         ..commit
     };
     let cid = store.put_commit(commit.clone())?;
-    store.cas_ref(ref_name, head.map(|(c, _)| c.commit_id.as_str()), cid)?;
+    let expected = head.map(|(c, _)| c.commit_id.as_str());
+    match git_sha {
+        Some(sha) => {
+            store.commit_git_sync(
+                GitSyncLanding::Ref {
+                    ref_name,
+                    expected,
+                    commit_id: &cid,
+                },
+                sha,
+            )?;
+        }
+        None => store.cas_ref(ref_name, expected, cid)?,
+    }
     Ok(commit)
 }

@@ -88,7 +88,11 @@ export interface GitSyncStatus {
   ahead?: number | null;
   behind?: number | null;
   conflicts?: number;
+  /** The resolved `[bridges.git]` remote, branch and SACE tracking ref (issue 194). */
+  remote?: string;
+  branch?: string;
   tracking_ref?: string;
+  config_error?: string;
   last_synced_at_ms?: number | null;
   last_synced_git_sha?: string | null;
   auto_sync_interval_seconds?: number | null;

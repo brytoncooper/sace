@@ -916,9 +916,12 @@ fn sync_from_git_incrementally_imports_one_changed_file() {
     );
 
     // Committing that same content and syncing again is a no-op (no new SACE commit).
+    // #246: the first sync published `main`'s Git cursor with its commit, so `main`'s working-tree
+    // commit is now (correctly) local work beyond that baseline; this re-sync of identical content
+    // opts past the clobber guard deliberately.
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "add util"]);
-    let again = sace_git::sync_from_git(
+    let again = sace_git::sync_from_git_with_options(
         &mut store,
         &adapter,
         &repo,
@@ -926,6 +929,9 @@ fn sync_from_git_incrementally_imports_one_changed_file() {
         Some("HEAD"),
         "main",
         None,
+        sace_git::SyncOptions {
+            allow_clobber: true,
+        },
     )
     .unwrap();
     assert!(
@@ -1498,7 +1504,8 @@ fn pull_from_git_symbol_merges_teammate_edit_in_same_file() {
     let g1 = teammate_push(&origin, "pullmerge", MATE_OLD, MATE_NEW);
     let main_before = store.get_ref("main").unwrap();
 
-    let mut server = McpServer::new(2, 10);
+    // #234: pull_from_git only pulls into the server's registered checkout.
+    let mut server = McpServer::new(2, 10).with_repo_root(&repo);
     let rep = call(
         &mut server,
         &mut store,
@@ -2294,20 +2301,25 @@ fn markdown_landing(tag: &str, landing: MarkdownLanding) {
     }
 }
 
+/// #246: Git syncs now land atomically and never write `\0sace.git-sync:` intent rows. A
+/// database written by the old two-step code is cleaned up when it is opened: the intent whose
+/// commit is the ref's HEAD (a crash between the old CAS and its cursor write) is promoted to the
+/// cursor, the abandoned one is dropped, and no intent row survives.
 #[test]
-fn sqlite_git_sync_recovers_only_the_intent_whose_commit_landed() {
+fn sqlite_open_retires_legacy_git_sync_intents_promoting_only_the_landed_one() {
     let db = fresh_dir("git-cursor-crash").join("sace.db");
     let tracking = "origin-main";
     let base_sha = "a".repeat(40);
     let landed_sha = "b".repeat(40);
     let abandoned_sha = "c".repeat(40);
-    let (base, landed) = {
+    let (base, landed, intents) = {
         let mut store = SqliteStore::open(&db, 4).unwrap();
         let base = store.ensure_root(Snapshot::default(), tracking).unwrap();
         store
             .record_git_ref_cursor(tracking, &base_sha, &base)
             .unwrap();
         let snapshot = store.get_commit(&base).unwrap().snapshot_id;
+        let mut intents = Vec::new();
         let mut prepare = |sha: &str| {
             let commit = sace_model::Commit::new(
                 vec![base.clone()],
@@ -2317,8 +2329,10 @@ fn sqlite_git_sync_recovers_only_the_intent_whose_commit_landed() {
                 BTreeSet::new(),
             );
             let id = store.put_commit(commit).unwrap();
+            // The legacy pre-#246 recovery row, written straight to the cursor table.
             let intent = format!("\0sace.git-sync:{id}:{tracking}");
             store.record_git_ref_cursor(&intent, sha, &id).unwrap();
+            intents.push(intent);
             id
         };
         let landed = prepare(&landed_sha);
@@ -2326,18 +2340,22 @@ fn sqlite_git_sync_recovers_only_the_intent_whose_commit_landed() {
         store
             .cas_ref(tracking, Some(&base), landed.clone())
             .unwrap();
-        (base, landed)
+        (base, landed, intents)
     };
 
-    let mut reopened = SqliteStore::open(&db, 4).unwrap();
+    let reopened = SqliteStore::open(&db, 4).unwrap();
+    assert_ne!(base, landed);
     assert_eq!(
         reopened.get_git_ref_cursor(tracking).unwrap(),
-        Some((base_sha, base))
-    );
-    assert_eq!(
-        sace_git::recover_git_sync_cursor(&mut reopened, tracking).unwrap(),
         Some((landed_sha.clone(), landed.clone()))
     );
     assert_eq!(reopened.resolve_git_sha(&landed_sha).unwrap(), Some(landed));
     assert!(reopened.resolve_git_sha(&abandoned_sha).unwrap().is_none());
+    for intent in &intents {
+        assert_eq!(
+            reopened.get_git_ref_cursor(intent).unwrap(),
+            None,
+            "{intent:?}"
+        );
+    }
 }

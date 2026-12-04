@@ -188,3 +188,52 @@ fn configured_plain_names_pass_validation_and_fetch() {
         "no Git cursor recorded",
     );
 }
+
+/// #234: `opts.from` reaches `git rev-parse`; an option-like value (`--all`, `-q`,
+/// `--git-dir=...`) is refused as an invalid revision before any `git` runs, whether or not the
+/// pull fetches, and never reaches `rev-parse` as an option.
+#[test]
+fn option_like_from_revisions_are_refused() {
+    let (base, work) = fixture("from");
+    let git_dir = format!("--git-dir={}", base.join("origin.git").display());
+    for from in [
+        "--all",
+        "-q",
+        git_dir.as_str(),
+        "--output=/tmp/x",
+        "-",
+        "a b",
+    ] {
+        for fetch in [true, false] {
+            let opts = PullOptions {
+                from: Some(from),
+                fetch,
+                ..PullOptions::default()
+            };
+            assert_refused(pull(&work, &opts), "invalid Git revision");
+        }
+    }
+}
+
+/// #234: `sync_from_git` validates `from` and `to` the same way.
+#[test]
+fn sync_from_git_refuses_option_like_revisions() {
+    let (_base, work) = fixture("sync-from");
+    let mut store = MemoryStore::new();
+    let adapter = RouterAdapter::new();
+    for (from, to) in [
+        ("--all", None),
+        ("-q", None),
+        ("HEAD", Some("--all")),
+        ("HEAD", Some("--git-dir=/")),
+    ] {
+        let result =
+            sace_git::sync_from_git(&mut store, &adapter, &work, from, to, "main", Some("main"));
+        match result {
+            Err(GitBridgeError::Invalid(msg)) => {
+                assert!(msg.contains("invalid Git revision"), "{from} {to:?}: {msg}");
+            }
+            other => panic!("{from} {to:?}: expected a refusal, got {other:?}"),
+        }
+    }
+}

@@ -704,6 +704,16 @@ impl McpRuntime {
         self
     }
 
+    /// The repo's resolved `[bridges.git]` through the one strict resolver (#193,
+    /// [`sace_mcp::repo_config::resolve_git_bridge`]): `main`'s `sace.toml` of `store` overlaid by
+    /// this repo's `local.toml`.
+    pub fn git_bridge_strict(
+        &self,
+        store: &dyn sace_engine::ObjectStore,
+    ) -> Result<sace_mcp::repo_config::GitBridge, String> {
+        self.lock().server.git_bridge_strict(store)
+    }
+
     /// The repo's `local.toml` (#142), read now.
     pub fn local_config(&self) -> Result<Option<sace_mcp::repo_config::LocalConfig>, String> {
         self.lock().server.local_config()
@@ -2328,15 +2338,7 @@ impl RepoHandle {
             ("export_pr" | "pull_from_git", None) => {
                 let execute = || {
                     let entry = self.entry();
-                    let committed =
-                        sace_mcp::repo_config::snapshot::load_at_ref(self.store().as_ref(), "main")
-                            .map_err(|error| error.to_string())?
-                            .map_or_else(sace_mcp::repo_config::GitBridge::default, |config| {
-                                config.git
-                            });
-                    let local = self.mcp().local_config()?;
-                    let bridge =
-                        local.map_or_else(|| committed.clone(), |l| committed.overlaid(&l.git));
+                    let bridge = self.mcp().git_bridge_strict(self.store().as_ref())?;
                     let mut host = crate::cli::git::RepoGitHost(self);
                     let agent = call.claims.map(|claims| claims.agent_id.as_str());
                     if call.tool == "pull_from_git" {
@@ -3517,6 +3519,14 @@ mod pooled_reads {
         fn commit_delta_full(&mut self, _delta: DeltaCommit<'_>) -> Result<CommitId, StoreError> {
             Err(refused("commit_delta_full"))
         }
+
+        fn commit_git_sync(
+            &mut self,
+            _landing: sace_engine::GitSyncLanding<'_>,
+            _git_sha: &str,
+        ) -> Result<CommitId, StoreError> {
+            Err(refused("commit_git_sync"))
+        }
     }
 }
 
@@ -4579,6 +4589,17 @@ mod read_pool_tests {
         assert!(
             view.record_git_ref_cursor("origin-main", "abc1234", "c")
                 .is_err()
+        );
+        assert!(
+            view.commit_git_sync(
+                sace_engine::GitSyncLanding::Ref {
+                    ref_name: "origin-main",
+                    expected: None,
+                    commit_id: "c",
+                },
+                "abc1234",
+            )
+            .is_err()
         );
         assert!(view.record_runtime_edges(&[]).is_err());
         assert_eq!(view.gc_sweep(), 0);

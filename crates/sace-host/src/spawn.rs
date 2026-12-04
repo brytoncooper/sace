@@ -3,10 +3,11 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How often [`wait_bounded`] polls the child. The deadline is measured by the polls themselves,
-/// so no clock is read.
+/// How often [`wait_bounded`] polls the child. The deadline itself is measured on the monotonic
+/// clock ([`Instant`]), never by summing nominal sleeps: an oversleeping `thread::sleep` (a
+/// loaded host, a descheduled VM) must not stretch the timeout (#237).
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How a [`spawn_bounded`] / [`wait_bounded`] child ended.
@@ -45,10 +46,16 @@ pub fn spawn_in_group_with_stdin(command: &mut Command, stdin: Stdio) -> io::Res
     command.spawn()
 }
 
-/// Wait for `child` at most `timeout`; past it, kill its whole tree ([`kill_tree`]) and reap
+/// Wait for `child` at most `timeout` (monotonic wall time); past it, kill its whole tree ([`kill_tree`]) and reap
 /// it. A failed poll also kills and reaps the tree before the error is returned.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a child-process deadline is host wall time by definition: summing nominal sleeps \
+              overshoots it on a loaded host (#237). The reading never feeds engine state or \
+              replayed output; it only decides when a host child is killed"
+)]
 pub fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<BoundedExit> {
-    let mut waited = Duration::ZERO;
+    let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -64,7 +71,8 @@ pub fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<BoundedE
                 return Err(error);
             }
         }
-        if waited >= timeout {
+        let remaining = deadline_remaining(timeout, start.elapsed());
+        if remaining.is_zero() {
             kill_tree(child);
             let status = child.wait()?;
             return Ok(BoundedExit {
@@ -72,10 +80,14 @@ pub fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<BoundedE
                 timed_out: true,
             });
         }
-        let step = POLL_INTERVAL.min(timeout.saturating_sub(waited));
-        thread::sleep(step.max(Duration::from_millis(1)));
-        waited += step.max(Duration::from_millis(1));
+        thread::sleep(POLL_INTERVAL.min(remaining).max(Duration::from_millis(1)));
     }
+}
+
+/// Time left before `timeout` once `elapsed` (measured on the monotonic clock) has passed; zero
+/// once the deadline is reached.
+fn deadline_remaining(timeout: Duration, elapsed: Duration) -> Duration {
+    timeout.saturating_sub(elapsed)
 }
 
 /// [`spawn_in_group`] then [`wait_bounded`]: run `command` to completion or `timeout`.
@@ -139,8 +151,23 @@ pub fn timeout_from_env(var: &str, default: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_group_args, timeout_from_value};
+    use super::{deadline_remaining, kill_group_args, timeout_from_value};
     use std::time::Duration;
+
+    #[test]
+    fn the_deadline_is_elapsed_wall_time_not_a_count_of_polls() {
+        let timeout = Duration::from_millis(100);
+        assert_eq!(
+            deadline_remaining(timeout, Duration::from_millis(30)),
+            Duration::from_millis(70)
+        );
+        // One oversleeping poll past the deadline ends the wait at once.
+        assert_eq!(
+            deadline_remaining(timeout, Duration::from_millis(250)),
+            Duration::ZERO
+        );
+        assert_eq!(deadline_remaining(timeout, timeout), Duration::ZERO);
+    }
 
     #[test]
     fn kill_group_args_use_the_posix_signal_name_and_end_of_options() {
@@ -170,11 +197,11 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod unix_tests {
-    use super::spawn_bounded;
+    use super::{spawn_bounded, spawn_in_group, wait_bounded};
     use std::fs;
     use std::process::{Command, Stdio};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn alive(pid: &str) -> bool {
         Command::new("kill")
@@ -227,5 +254,24 @@ mod unix_tests {
         }
         let _ = fs::remove_file(&pid_file);
         assert!(gone, "grandchild {grandchild} survived the timeout");
+    }
+
+    /// #237: the deadline is real elapsed time. A child that ignores the timeout is killed
+    /// close to `timeout`, never after `timeout / POLL_INTERVAL` polls of drifting sleeps.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test measures the real wall time the bounded wait took"
+    )]
+    fn a_timed_out_wait_ends_near_its_wall_clock_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        let mut child = spawn_in_group(&mut command).unwrap();
+        let start = Instant::now();
+        let exit = wait_bounded(&mut child, Duration::from_millis(300)).unwrap();
+        let took = start.elapsed();
+        assert!(exit.timed_out);
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 }

@@ -154,7 +154,10 @@ fn explicit_option_like_and_url_like_remotes_are_refused_and_never_executed() {
     let base = fixture("explicit");
     let work = base.join("work");
     let marker = base.join("pwned");
-    let mut h = Harness::new(McpServer::new(2, 16), &[("notes.txt", "notes\n")]);
+    let mut h = Harness::new(
+        McpServer::new(2, 16).with_repo_root(&work),
+        &[("notes.txt", "notes\n")],
+    );
     for remote in [
         format!("--upload-pack=touch {}", marker.display()),
         "-v".to_string(),
@@ -172,7 +175,10 @@ fn explicit_option_like_and_url_like_remotes_are_refused_and_never_executed() {
 fn unconfigured_remotes_and_hostile_ref_names_are_refused() {
     let base = fixture("names");
     let work = base.join("work");
-    let mut h = Harness::new(McpServer::new(2, 16), &[("notes.txt", "notes\n")]);
+    let mut h = Harness::new(
+        McpServer::new(2, 16).with_repo_root(&work),
+        &[("notes.txt", "notes\n")],
+    );
     let origin_path = base.join("origin.git");
     for remote in ["upstream", origin_path.to_str().unwrap()] {
         let err = h.failed_pull(json!({ "repo": work, "remote": remote }));
@@ -193,7 +199,7 @@ fn bridges_git_hostile_remote_is_refused_at_commit_and_never_executed() {
 
     // Committing a `[bridges.git] remote` that git would read as an option or URL is refused.
     let mut h = Harness::new(
-        McpServer::new(2, 16),
+        McpServer::new(2, 16).with_repo_root(&work),
         &[("sace.toml", "[bridges.git]\nremote = \"origin\"\n")],
     );
     let (sym, body) = h.config_symbol("remote");
@@ -215,7 +221,7 @@ fn bridges_git_hostile_remote_is_refused_at_commit_and_never_executed() {
     // A graph that already holds the value (e.g. synced from Git, bypassing the commit check)
     // never hands it to git: the invalid sace.toml falls back to the built-in `origin`.
     let mut h = Harness::new(
-        McpServer::new(2, 16),
+        McpServer::new(2, 16).with_repo_root(&work),
         &[(
             "sace.toml",
             &format!("[bridges.git]\nremote = \"{hostile}\"\n"),
@@ -248,5 +254,33 @@ fn a_server_with_a_repo_root_refuses_to_pull_any_other_host_path() {
     for repo in [work.clone(), work.join(".")] {
         let err = h.failed_pull(json!({ "repo": repo }));
         assert!(err.contains("no Git cursor recorded"), "{err}");
+    }
+}
+
+/// #234: a server WITHOUT a registered `repo_root` fails closed: `pull_from_git` never runs `git`
+/// on whatever host path the caller names.
+#[test]
+fn a_server_without_a_repo_root_refuses_every_pull() {
+    let base = fixture("unregistered");
+    let work = base.join("work");
+    let mut h = Harness::new(McpServer::new(2, 16), &[("notes.txt", "notes\n")]);
+    for repo in [work.clone(), base.join("other"), PathBuf::from("/")] {
+        let err = h.failed_pull(json!({ "repo": repo, "from": "--all" }));
+        assert!(err.contains("needs a registered repo_root"), "{err}");
+    }
+}
+
+/// #234: an option-like `from` is refused before `git rev-parse` ever sees it.
+#[test]
+fn option_like_from_is_refused_over_mcp() {
+    let base = fixture("from");
+    let work = base.join("work");
+    let mut h = Harness::new(
+        McpServer::new(2, 16).with_repo_root(&work),
+        &[("notes.txt", "notes\n")],
+    );
+    for from in ["--all", "-q", "--git-dir=/"] {
+        let err = h.failed_pull(json!({ "repo": work, "from": from, "fetch": false }));
+        assert!(err.contains("invalid Git revision"), "{from}: {err}");
     }
 }

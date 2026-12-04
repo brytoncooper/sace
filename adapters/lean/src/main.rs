@@ -636,7 +636,7 @@ mod lean_sidecar {
         use std::collections::{BTreeMap, BTreeSet};
         use std::ffi::OsStr;
         use std::path::{Path, PathBuf};
-        use std::process::{Command, Output, Stdio};
+        use std::process::{Command, Output};
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
         use std::{fs, io};
@@ -829,37 +829,25 @@ mod lean_sidecar {
                 .unwrap_or_else(|| PathBuf::from(executable))
         }
 
+        /// Run `command` to completion or `timeout`. The child leads its own process group
+        /// (`sace_host::spawn_in_group`), and a timeout kills its WHOLE tree
+        /// (`sace_host::wait_bounded` -> `kill_tree`: POSIX `kill -s KILL -- -<pgid>`, Windows
+        /// `taskkill /T /F`), so a `lake` that started `lean` workers never leaves them running.
         fn bounded_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
             // Files keep the wait independent of stdout/stderr capacity and inherited pipes.
             let capture = Mirror::new().map_err(io::Error::other)?;
             let stdout = capture.path.join("stdout");
             let stderr = capture.path.join("stderr");
-            let mut child = command
-                .stdin(Stdio::null())
+            command
                 .stdout(fs::File::create(&stdout)?)
-                .stderr(fs::File::create(&stderr)?)
-                .spawn()?;
-            let poll = Duration::from_millis(10);
-            let mut remaining = timeout;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) if !remaining.is_zero() => {
-                        let delay = remaining.min(poll);
-                        std::thread::sleep(delay);
-                        remaining -= delay;
-                    }
-                    result => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(result.err().unwrap_or_else(|| {
-                            io::Error::new(io::ErrorKind::TimedOut, "command timed out")
-                        }));
-                    }
-                }
-            };
+                .stderr(fs::File::create(&stderr)?);
+            let mut child = sace_host::spawn_in_group(command)?;
+            let exit = sace_host::wait_bounded(&mut child, timeout)?;
+            if exit.timed_out {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "command timed out"));
+            }
             Ok(Output {
-                status,
+                status: exit.status,
                 stdout: fs::read(stdout)?,
                 stderr: fs::read(stderr)?,
             })
@@ -879,6 +867,42 @@ mod lean_sidecar {
                 let error = bounded_output(&mut command, Duration::from_millis(50))
                     .expect_err("command should time out");
                 assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+
+            /// The old loop only `child.kill()`ed the direct child: a `lake` whose `lean`
+            /// worker (here a backgrounded `sleep`) outlived the timeout kept running.
+            #[test]
+            fn a_timed_out_command_loses_its_whole_process_tree() {
+                let pid_file =
+                    std::env::temp_dir().join(format!("sace-lean-tree-{}.pid", std::process::id()));
+                let _ = std::fs::remove_file(&pid_file);
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "sh"])
+                    .arg(&pid_file);
+                let error = bounded_output(&mut command, Duration::from_millis(400))
+                    .expect_err("command should time out");
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                let grandchild = std::fs::read_to_string(&pid_file).expect("pid file");
+                let grandchild = grandchild.trim().to_string();
+                let alive = || {
+                    Command::new("kill")
+                        .args(["-0", &grandchild])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                };
+                let mut gone = false;
+                for _ in 0..200 {
+                    if !alive() {
+                        gone = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = std::fs::remove_file(&pid_file);
+                assert!(gone, "grandchild {grandchild} survived the timeout");
             }
         }
 
