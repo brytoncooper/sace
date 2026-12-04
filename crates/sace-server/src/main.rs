@@ -50,6 +50,9 @@ Commands:
                  beyond it (reads and edits are never throttled)
                  [--test-slots <n> (cores/4 clamped to 2..=4)]: concurrent Cargo run_tests per
                    repo, each in its own CARGO_TARGET_DIR (non-Cargo runs never wait on them)
+                 [--scratch-root <abs dir> ($SACE_SCRATCH_ROOT; Windows: <drive>:\\.sace\\t, else temp)]:
+                   where run_tests projections, target dirs and test-slot workspaces live; keep it
+                   short on Windows so deep repo paths stay under the 260-char MAX_PATH
                  [--tool-profile sgp|core|full|graph]: MCP tool profile. Default: $SACE_TOOL_PROFILE,
                    then sgp (only the `sgp` tool is listed and callable). Clients override it
                    per request with ?profile=. Under core|full|graph, hidden tools stay
@@ -584,6 +587,7 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
         "two-phase-max-symbols",
         "tx-warn-threshold",
         "test-slots",
+        "scratch-root",
         "tool-profile",
         "memory-budget-mb",
         "group-commit-window-ms",
@@ -610,6 +614,10 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     }
     let config = serve_config(&args)?;
     std::fs::create_dir_all(&config.data_dir)?;
+    // Before any repo opens: every `run_tests` projection and target dir lives under it (#282).
+    if let Some(root) = args.opt("scratch-root") {
+        sace_mcp::test_runner::set_scratch_root(PathBuf::from(root)).map_err(CliError)?;
+    }
 
     // Fail closed on bad TLS material BEFORE binding the port.
     let server_tls = tls.as_ref().map(load_server_config).transpose()?;
@@ -696,8 +704,11 @@ async fn cmd_serve(raw: &[String]) -> Result<(), CliError> {
     ));
     let temp_root = std::env::temp_dir();
     // The repos' `gc_sweep` opt-in and test-target gate are registry instance state
-    // (`open_serve_registry`); shutdown cleanup closes that same gate.
+    // (`open_serve_registry`); shutdown cleanup closes that same gate. `run_tests` writes under
+    // the (possibly short, #282) scratch root, sace-git and older processes under the temp dir:
+    // both are swept.
     let scratch = sace_server::scratch_maintenance::ScratchMaintenance::from_env(temp_root)
+        .with_extra_root(sace_mcp::test_runner::scratch_base_dir())
         .with_test_targets(Arc::clone(&state.registry.config().test_targets));
     let (stop_scratch, scratch_stopped) = watch::channel(false);
     let scratch_clock = Arc::clone(state.registry.clock());
@@ -1663,9 +1674,7 @@ fn open_serve_registry(config: &ServerConfig) -> Result<RepoRegistry, CliError> 
     // Repos registered or extended over REST pin their stdio adapters too (#139).
     registry_config.pin_adapters = true;
     // `serve` opts its repos' `gc_sweep` in to reaping dead processes' scratch dirs (#231).
-    registry_config.scratch_gc = Some(sace_mcp::scratch_gc::ScratchGcConfig::new(
-        std::env::temp_dir(),
-    ));
+    registry_config.scratch_gc = Some(sace_mcp::scratch_gc::default_scratch_gc_config());
     Ok(RepoRegistry::open(
         registry_config,
         Arc::new(sace_mcp::SystemClock),

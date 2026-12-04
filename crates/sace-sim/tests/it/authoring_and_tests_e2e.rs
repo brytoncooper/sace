@@ -848,12 +848,10 @@ fn lifecycle_rust_cargo_test_on_staged_tx() {
     run_lifecycle(&case, &adapter, &repo, StoreKind::Memory);
     // `run_tests` keeps a persistent per-repo CARGO_TARGET_DIR for incremental builds; this
     // repo is throwaway, so remove its target dir too.
-    let key = sace_model::sha256_hex(repo.to_string_lossy().as_bytes());
-    let _ = fs::remove_dir_all(
-        std::env::temp_dir()
-            .join("sace-test-target")
-            .join(&key[..16]),
-    );
+    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+        Some(Path::new(&repo)),
+        std::process::id(),
+    ));
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&scratch);
 }
@@ -2483,12 +2481,10 @@ fn create_symbol_placement_before_tests_module_passes_clippy() {
     let adapter = rs_adapter(&scratch);
     placement_suite(StoreKind::Sqlite, &adapter, &repo);
     placement_suite(StoreKind::Memory, &adapter, &repo);
-    let key = sace_model::sha256_hex(repo.to_string_lossy().as_bytes());
-    let _ = fs::remove_dir_all(
-        std::env::temp_dir()
-            .join("sace-test-target")
-            .join(&key[..16]),
-    );
+    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+        Some(Path::new(&repo)),
+        std::process::id(),
+    ));
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&scratch);
 }
@@ -2791,12 +2787,10 @@ fn impacted_only_run_tests_selects_only_reverse_reachable_rust_tests() {
     let adapter = rs_adapter(&scratch);
     impact_suite(StoreKind::Sqlite, &adapter, &repo);
     impact_suite(StoreKind::Memory, &adapter, &repo);
-    let key = sace_model::sha256_hex(repo.to_string_lossy().as_bytes());
-    let _ = fs::remove_dir_all(
-        std::env::temp_dir()
-            .join("sace-test-target")
-            .join(&key[..16]),
-    );
+    let _ = fs::remove_dir_all(sace_mcp::test_runner::per_process_target_dir(
+        Some(Path::new(&repo)),
+        std::process::id(),
+    ));
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&scratch);
 }

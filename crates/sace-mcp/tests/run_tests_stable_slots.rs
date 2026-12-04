@@ -346,6 +346,38 @@ fn consecutive_runs_on_one_slot_reuse_the_exact_same_workspace_path() {
     );
 }
 
+/// Issue #282: a cold sync stages next to the slot in a COMPACT sibling (`.st-<pid>-<seq>`), never
+/// `.<slot name>.staging-<pid>-<seq>`, which doubled the slot name (and on Windows pushed deep
+/// projections past `MAX_PATH`). A 240-byte slot name is a valid path segment, but the legacy
+/// staging name would exceed the 255-byte `NAME_MAX` and fail the run outright.
+#[test]
+fn cold_sync_stages_in_a_compact_sibling_whatever_the_slot_name_length() {
+    let mut fx = Fixture::new("compact-staging");
+    let slot = fx.base.join("s".repeat(240));
+    let warm = sace_mcp::test_runner::WarmSlot::default();
+    let report = warm_run(&mut fx, &slot, &warm, &sh("pwd -P; cat src/keep.mock"));
+    assert_eq!(report["workspace_sync"]["state"], "cold", "{report}");
+    assert!(
+        same_path(&workspace_of(&report), &slot),
+        "{}",
+        report["workspace"]
+    );
+    assert!(slot.join("src/keep.mock").is_file());
+    // The staging sibling is gone once the sync is applied; only the repo, the slot and the
+    // slot's `.<name>.applied` warm-state marker file remain.
+    let mut left: Vec<String> = fs::read_dir(&fx.base)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let marker = format!(".{}.applied", "s".repeat(240));
+    assert_eq!(
+        left,
+        [marker, "repo".to_string(), "s".repeat(240)],
+        "{left:?}"
+    );
+}
+
 #[test]
 fn unchanged_files_keep_their_exact_mtime_across_consecutive_runs() {
     let mut fx = Fixture::new("mtime");
