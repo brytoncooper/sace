@@ -654,3 +654,156 @@ async fn aborted_session_discards_parts_and_rejects_later_chunks() {
     read_json(response, StatusCode::NOT_FOUND).await;
     assert!(server.state.registry.get_entry("aborted").is_none());
 }
+
+/// `POST /v1/blobs/gc`: Admin on `*` only; collects unreferenced old blobs while keeping every
+/// blob a checkout manifest or a staged (not yet finalized) upload record references.
+#[tokio::test]
+async fn blob_gc_keeps_referenced_blobs_and_collects_orphans() {
+    let server = TestServer::new();
+    let admin = server.token("gc-admin", Role::Admin);
+    let files = fixture_files();
+    let session = open_session(&server, &admin, "collected").await;
+    let upload_id = session["upload_id"].as_str().expect("upload_id");
+    for file in &files {
+        server.stream_file(&admin, upload_id, file).await;
+    }
+    let complete = format!("/v1/repos/uploads/{upload_id}/complete");
+    let response = server
+        .call(Method::POST, &complete, Some(&admin), Some(&json!({})))
+        .await;
+    read_json(response, StatusCode::ACCEPTED).await;
+    wait_for_import(&server, &admin, "collected").await;
+
+    // A second session staged but never finalized: its completed record is a live reference.
+    let pending = open_session(&server, &admin, "pending").await;
+    let pending_id = pending["upload_id"].as_str().expect("upload_id");
+    let staged = UploadFile {
+        path: "assets/staged.bin",
+        bytes: vec![0, 7, 7, 7, 0, 9],
+        chunk_size: MIB,
+        declare_sha256: false,
+    };
+    server.stream_file(&admin, pending_id, &staged).await;
+
+    let orphan = server
+        .state
+        .blobs
+        .put_bytes(b"\0orphaned upload bytes")
+        .await
+        .expect("store orphan blob");
+
+    // Authorization: no token, a Commit token and a repo-scoped Admin are all refused.
+    let gc = "/v1/blobs/gc";
+    let body = json!({ "grace_secs": 0 });
+    let response = server.call(Method::POST, gc, None, Some(&body)).await;
+    read_json(response, StatusCode::UNAUTHORIZED).await;
+    let committer = server.token("gc-committer", Role::Commit);
+    let response = server
+        .call(Method::POST, gc, Some(&committer), Some(&body))
+        .await;
+    read_json(response, StatusCode::FORBIDDEN).await;
+    let scoped = server
+        .state
+        .auth
+        .mint_token("gc-scoped", Role::Admin, vec!["collected".to_owned()])
+        .expect("mint scoped token")
+        .token;
+    let response = server
+        .call(Method::POST, gc, Some(&scoped), Some(&body))
+        .await;
+    read_json(response, StatusCode::FORBIDDEN).await;
+    assert!(
+        server
+            .state
+            .blobs
+            .head(&orphan.sha256)
+            .await
+            .expect("head")
+            .is_some()
+    );
+
+    // Default grace period: every blob is younger than a day, so nothing is collected.
+    let response = server.call(Method::POST, gc, Some(&admin), None).await;
+    let report = read_json(response, StatusCode::OK).await;
+    assert_eq!(report["gc"]["deleted"], 0, "{report}");
+
+    // Dry run with no grace: reports the orphan without deleting it.
+    let dry = json!({ "dry_run": true, "grace_secs": 0 });
+    let response = server
+        .call(Method::POST, gc, Some(&admin), Some(&dry))
+        .await;
+    let report = read_json(response, StatusCode::OK).await;
+    assert_eq!(report["gc"]["dry_run"], true, "{report}");
+    let would_delete = report["gc"]["deleted_sha256"].clone();
+    assert!(
+        would_delete
+            .as_array()
+            .expect("deleted_sha256")
+            .contains(&json!(orphan.sha256)),
+        "{report}"
+    );
+    assert!(
+        server
+            .state
+            .blobs
+            .head(&orphan.sha256)
+            .await
+            .expect("head")
+            .is_some()
+    );
+
+    // Real run: the orphan (and the small files' blobs, now materialized and unreferenced) go;
+    // every manifest blob and the staged session's blob stay.
+    let response = server
+        .call(Method::POST, gc, Some(&admin), Some(&body))
+        .await;
+    let report = read_json(response, StatusCode::OK).await;
+    assert_eq!(report["gc"]["deleted_sha256"], would_delete, "{report}");
+    assert!(
+        server
+            .state
+            .blobs
+            .head(&orphan.sha256)
+            .await
+            .expect("head")
+            .is_none()
+    );
+    let root = server
+        .state
+        .registry
+        .get_entry("collected")
+        .expect("registered repo")
+        .repo_root
+        .expect("repo root");
+    assert_blob_manifest(&server, &root, &files).await;
+    let staged_sha = sha256_hex(&staged.bytes);
+    assert!(
+        server
+            .state
+            .blobs
+            .head(&staged_sha)
+            .await
+            .expect("head")
+            .is_some(),
+        "a staged upload record keeps its blob"
+    );
+
+    // The staged session still finalizes byte-exact after the sweep.
+    let complete = format!("/v1/repos/uploads/{pending_id}/complete");
+    let response = server
+        .call(Method::POST, &complete, Some(&admin), Some(&json!({})))
+        .await;
+    read_json(response, StatusCode::ACCEPTED).await;
+    wait_for_import(&server, &admin, "pending").await;
+    let pending_root = server
+        .state
+        .registry
+        .get_entry("pending")
+        .expect("registered pending repo")
+        .repo_root
+        .expect("pending repo root");
+    assert_eq!(
+        std::fs::read(pending_root.join(staged.path)).expect("read staged file"),
+        staged.bytes
+    );
+}

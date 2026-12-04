@@ -70,6 +70,8 @@ Uploads are sessions. Each file is sent as raw bytes (`application/octet-stream`
 
 Limits: 2 GiB per file, 10 GiB and 200,000 files per session. Sessions idle for an hour are purged when the next session opens. The dashboard's **Upload Local Folder** tab uses exactly this API and streams four files in parallel. `upload` and `uploads` are reserved and cannot be used as repository ids.
 
+The legacy Base64-in-JSON endpoint `POST /v1/repos/upload` (single-shot and `upload_id` / `chunk_index` chunked bodies) has been **removed**; it now answers `404` / `405`. Clients must use the streaming session API above.
+
 ### `POST /v1/repos/uploads`
 
 Request (unknown fields are rejected):
@@ -116,6 +118,27 @@ The body is ignored (`{}` or empty). Every file must be complete (`409` otherwis
 ```
 
 `kind` is `local` or `s3`. `endpoint`, `bucket` and `detail` (a health message) appear only when set. `endpoint` is `--s3-public-endpoint` when set. Access and secret keys are never returned.
+
+### `POST /v1/blobs/gc`
+
+Garbage-collects unreferenced content-addressed blobs. Requires an `Admin` token granted on every repository (`*`): the store is shared by all repositories. Request (every field optional, unknown fields rejected; an empty body is allowed):
+
+```json
+{ "dry_run": false, "grace_secs": 86400 }
+```
+
+Response: `{ "ok": true, "gc": { "dry_run", "scanned", "live_references", "kept_live", "kept_young", "deleted", "bytes_freed", "deleted_sha256": [...] } }`. With `dry_run` nothing is deleted and `deleted` / `deleted_sha256` report what would be.
+
+A blob is **live** while any durable reference names it: an entry of a `.sace-blobs.json` manifest in an uploaded checkout (`<data_dir>/checkouts/*`) or in any registered repository root, or a completed file record of a streaming upload session that has not been finalized, aborted or purged yet. A blob is deleted only when it is not live **and** its stored age (file mtime locally, `LastModified` on S3) is at least `grace_secs` (default one day).
+
+Safety:
+
+- **Uploads vs. sweeps.** Every window that creates a reference (blob `PUT` or dedup hit → `complete` record) or moves one (session records → checkout manifest during `complete`) holds a lease on the server's GC gate; a sweep takes the gate exclusively, waiting for running windows and holding off new ones until it finishes. A sweep therefore never deletes a blob that a concurrent upload just deduplicated against.
+- **Fail closed.** An unreadable or corrupt manifest or session record aborts the run before anything is deleted (`500`).
+- **Grace period.** Protects writers the gate cannot see (another server process sharing the bucket) between their `PUT` and their manifest write. It does not make deduplication across processes safe: a second server that deduplicates against an old blob while this server sweeps can lose it, so run GC on one server per bucket (or with no other writer active).
+- Verified by `models/blob_gc.qnt` (`./models/check.sh blob_gc`: planted bugs `blob_gc_bug_ignores_leases` and `blob_gc_bug_no_grace` reach a dangling reference) and the unbounded Lean proof `proofs/SACE/BlobGC.lean` (`blob_gc_no_dangling_reference`, `blob_gc_sweeps_only_unreferenced`).
+
+Only text files below 2 MiB are left out of `.sace-blobs.json`; their bytes live in the checkout after `complete`, so their blobs become unreferenced and are collected once older than the grace period.
 
 ## Dependency Hydration After Upload
 

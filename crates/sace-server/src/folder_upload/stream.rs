@@ -9,9 +9,16 @@
 //! content-addressed blob store at once and its `.part` deleted, so staging never holds a file
 //! twice. Finalizing materializes every blob into the checkout and writes `.sace-blobs.json` for
 //! binary and large files.
+//!
+//! Blob GC (`crate::blob_store::gc`): a completed file record and a checkout's `.sace-blobs.json`
+//! are the durable references that keep a blob alive. Every window that creates one (blob put /
+//! dedup → `complete` record) or moves one (session records → checkout manifest) holds a
+//! [`BlobLease`](crate::blob_store::gc::BlobLease) from the store's GC gate, so a sweep never
+//! deletes a blob in between (`models/blob_gc.qnt`, `proofs/SACE/BlobGC.lean`).
 
 use super::sanitize::{validate_rel_path, validate_upload_id};
 use super::types::UploadError;
+use crate::blob_store::gc::GatedBlobStore;
 use crate::blob_store::{
     AnyBlobStore, BLOB_MANIFEST_FILE, BLOB_POINTER_MIN_BYTES, BlobManifest, BlobManifestEntry,
     validate_sha256,
@@ -19,7 +26,7 @@ use crate::blob_store::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -287,7 +294,6 @@ fn from_upload_error(error: &UploadError) -> StreamUploadError {
     match error {
         UploadError::InvalidUploadId(id) => StreamUploadError::InvalidUploadId(id.clone()),
         UploadError::InvalidPath(path) => StreamUploadError::InvalidPath(path.clone()),
-        other => StreamUploadError::Io(other.to_string()),
     }
 }
 
@@ -339,6 +345,54 @@ fn session_lock_key(session: &Path) -> String {
 /// Root directory holding every streaming upload session of a server.
 pub(crate) fn stream_staging_root(data_dir: &Path) -> PathBuf {
     data_dir.join(STREAM_STAGING_DIR)
+}
+
+/// Every blob hash named by a completed file record of a session under `staging_root`: the
+/// references staging holds until a session is finalized, aborted or purged. A session or record
+/// that vanishes while being read references nothing; an unreadable or corrupt record is an
+/// error, so blob GC fails closed. Callers hold the GC gate's exclusive side, under which no
+/// record gains a hash.
+pub(crate) async fn stream_session_references(
+    staging_root: &Path,
+) -> Result<BTreeSet<String>, StreamUploadError> {
+    let mut live = BTreeSet::new();
+    let mut sessions = match tokio::fs::read_dir(staging_root).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(live),
+        Err(error) => return Err(io_error("read", staging_root, &error)),
+    };
+    while let Some(entry) = sessions
+        .next_entry()
+        .await
+        .map_err(|error| io_error("read", staging_root, &error))?
+    {
+        let parts = entry.path().join(PARTS_DIR);
+        let mut records = match tokio::fs::read_dir(&parts).await {
+            Ok(records) => records,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("read", &parts, &error)),
+        };
+        while let Some(record) = records
+            .next_entry()
+            .await
+            .map_err(|error| io_error("read", &parts, &error))?
+        {
+            let path = record.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            if let Some(file) = read_json::<StagedStreamFile>(&path).await?
+                && file.complete
+                && let Some(sha256) = file.sha256
+            {
+                validate_sha256(&sha256).map_err(|error| {
+                    StreamUploadError::Io(format!("{}: {error}", path.display()))
+                })?;
+                live.insert(sha256);
+            }
+        }
+    }
+    Ok(live)
 }
 
 /// `<staging_root>/<upload_id>`, with `upload_id` re-validated against traversal.
@@ -595,7 +649,7 @@ pub(crate) async fn abort_stream_session(
 /// streamed into `blobs`, classified (binary sniff, MIME type) and its `.part` deleted.
 pub(crate) async fn append_stream_chunk(
     staging_root: &Path,
-    blobs: &AnyBlobStore,
+    blobs: &GatedBlobStore,
     upload_id: &str,
     chunk: StreamChunk<'_>,
     now_ms: u64,
@@ -613,7 +667,7 @@ pub(crate) async fn append_stream_chunk(
 
 async fn append_chunk_with_limits(
     staging_root: &Path,
-    blobs: &AnyBlobStore,
+    blobs: &GatedBlobStore,
     upload_id: &str,
     chunk: StreamChunk<'_>,
     now_ms: u64,
@@ -667,8 +721,15 @@ async fn append_chunk_with_limits(
     let record = parts.join(format!("{key}.json"));
     write_part(&part, chunk.offset, chunk.bytes).await?;
     file.received_bytes = end;
-    let completed = if end == file.expected_size {
-        complete_file(blobs, &part, &mut file).await
+    // The last chunk creates a blob reference: put / dedup the blob and record it under a GC
+    // lease, so no sweep runs between the store answering and the `complete` record landing.
+    let lease = if end == file.expected_size {
+        Some(blobs.gate.lease().await)
+    } else {
+        None
+    };
+    let completed = if lease.is_some() {
+        complete_file(&blobs.store, &part, &mut file).await
     } else {
         Ok(())
     };
@@ -679,6 +740,7 @@ async fn append_chunk_with_limits(
         let _removed = tokio::fs::remove_file(&part).await;
     }
     write_json(&record, &file).await?;
+    drop(lease);
     completed?;
     if file.complete {
         // Only after the record says `complete`: a crash in between can never resurrect an
@@ -886,16 +948,21 @@ pub(crate) fn content_type_for(rel_path: &str, is_binary: bool) -> &'static str 
 ///
 /// The session directory is always removed. `checkout_dir` is claimed atomically (failing when it
 /// exists) and removed again when materialization fails.
+///
+/// The whole move of references from the session records to the checkout manifest (including the
+/// session's removal) holds a GC lease.
 pub(crate) async fn finalize_stream_session(
     staging_root: &Path,
-    blobs: &AnyBlobStore,
+    blobs: &GatedBlobStore,
     upload_id: &str,
     checkout_dir: &Path,
 ) -> Result<StreamFinalizeSummary, StreamUploadError> {
     let session = session_dir(staging_root, upload_id)?;
     let guard = lock_key(session_lock_key(&session)).await;
-    let result = promote_stream_session(&session, blobs, upload_id, checkout_dir).await;
+    let lease = blobs.gate.lease().await;
+    let result = promote_stream_session(&session, &blobs.store, upload_id, checkout_dir).await;
     remove_dir_quietly(&session).await;
+    drop(lease);
     drop(guard);
     result
 }
@@ -1065,11 +1132,12 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        AnyBlobStore, BLOB_MANIFEST_FILE, BlobManifest, NewStreamSession, PARTS_DIR,
-        StagedStreamFile, StreamChunk, StreamLimits, StreamUploadError, abort_stream_session,
-        append_chunk_with_limits, append_stream_chunk, content_type_for, create_stream_session,
-        finalize_stream_session, load_stream_session, load_stream_session_header,
-        normalize_stream_path, purge_stale_stream_sessions, to_hex,
+        AnyBlobStore, BLOB_MANIFEST_FILE, BlobManifest, GatedBlobStore, NewStreamSession,
+        PARTS_DIR, StagedStreamFile, StreamChunk, StreamLimits, StreamUploadError,
+        abort_stream_session, append_chunk_with_limits, append_stream_chunk, content_type_for,
+        create_stream_session, finalize_stream_session, load_stream_session,
+        load_stream_session_header, normalize_stream_path, purge_stale_stream_sessions,
+        stream_session_references, to_hex,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1108,14 +1176,14 @@ mod tests {
     struct Fixture {
         dir: TestDir,
         staging: PathBuf,
-        blobs: AnyBlobStore,
+        blobs: GatedBlobStore,
     }
 
     impl Fixture {
         fn new() -> std::io::Result<Self> {
             let dir = TestDir::new()?;
             let staging = dir.0.join("upload-stream");
-            let blobs = AnyBlobStore::default_local(&dir.0);
+            let blobs = GatedBlobStore::new(AnyBlobStore::default_local(&dir.0));
             Ok(Self {
                 dir,
                 staging,
@@ -1191,7 +1259,7 @@ mod tests {
 
     async fn upload_file(
         staging: &Path,
-        blobs: &AnyBlobStore,
+        blobs: &GatedBlobStore,
         upload_id: &str,
         path: &str,
         data: &[u8],
@@ -1765,5 +1833,87 @@ mod tests {
             content_type_for(".dir.d/Makefile", false),
             "text/plain; charset=utf-8"
         );
+    }
+
+    #[tokio::test]
+    async fn completed_records_are_blob_references_until_the_session_ends() -> TestResult {
+        let fx = Fixture::new()?;
+        assert!(stream_session_references(&fx.staging).await?.is_empty());
+        let id = fx.session(false).await?;
+        fx.put(&id, "assets/partial.bin", 0, 8, b"\0\x01", false)
+            .await?;
+        assert!(
+            stream_session_references(&fx.staging).await?.is_empty(),
+            "an incomplete file references nothing"
+        );
+        let done = fx.upload(&id, "assets/done.bin", b"\0done", 4).await?;
+        let sha = done.sha256.clone().ok_or("completed file has a hash")?;
+        assert_eq!(
+            stream_session_references(&fx.staging).await?,
+            std::collections::BTreeSet::from([sha.clone()])
+        );
+
+        // A corrupt record fails closed.
+        let bad = fx.session_dir(&id).join(PARTS_DIR).join("corrupt.json");
+        std::fs::write(&bad, b"{ not json")?;
+        assert!(stream_session_references(&fx.staging).await.is_err());
+        std::fs::remove_file(&bad)?;
+
+        abort_stream_session(&fx.staging, &id).await?;
+        assert!(stream_session_references(&fx.staging).await?.is_empty());
+        Ok(())
+    }
+
+    /// The final chunk (blob put/dedup + `complete` record) and finalization wait for a running
+    /// sweep: they lease the GC gate.
+    #[tokio::test]
+    async fn completing_and_finalizing_wait_for_a_running_sweep() -> TestResult {
+        let fx = Fixture::new()?;
+        let id = fx.session(false).await?;
+        fx.put(&id, "a.bin", 0, 4, b"\0a", false).await?;
+
+        let exclusive = fx.blobs.gate.exclusive().await;
+        // A non-final chunk needs no lease.
+        fx.put(&id, "a.bin", 2, 4, b"b", false).await?;
+        let finishing = {
+            let (staging, blobs, id) = (fx.staging.clone(), fx.blobs.clone(), id.clone());
+            tokio::spawn(async move {
+                let chunk = StreamChunk {
+                    path: "a.bin",
+                    offset: 3,
+                    total: 4,
+                    final_chunk: true,
+                    sha256: None,
+                    bytes: b"c",
+                };
+                append_stream_chunk(&staging, &blobs, &id, chunk, NOW_MS).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!finishing.is_finished(), "final chunk ran during a sweep");
+        assert!(stream_session_references(&fx.staging).await?.is_empty());
+        drop(exclusive);
+        let file = finishing.await??;
+        assert!(file.complete);
+
+        let exclusive = fx.blobs.gate.exclusive().await;
+        let finalizing = {
+            let (staging, blobs, id, checkout) = (
+                fx.staging.clone(),
+                fx.blobs.clone(),
+                id.clone(),
+                fx.checkout(),
+            );
+            tokio::spawn(
+                async move { finalize_stream_session(&staging, &blobs, &id, &checkout).await },
+            )
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!finalizing.is_finished(), "finalize ran during a sweep");
+        assert!(!fx.checkout().exists());
+        drop(exclusive);
+        finalizing.await??;
+        assert_eq!(std::fs::read(fx.checkout().join("a.bin"))?, b"\0abc");
+        Ok(())
     }
 }

@@ -8,7 +8,7 @@ Run the full suite with `./models/check.sh all` (**375/375 checks passing across
 
 | # | Model | File | Checks | Core Exhaustive States / Time | Planted Bugs Caught |
 |---|---|---|---|---|---|
-| 1 | Core Commit Protocol | `models/commit.qnt` | 21/21 | `realSound` 355k (12s), `realDynamic` 510k (14s), 4-agent sim 10k traces | 12/12 |
+| 1 | Core Commit Protocol (incl. tx survival + explicit abort) | `models/commit.qnt` | 22/22 | `realSound` 484k (15s), `realDynamic` 621k (15s), 4-agent sim 10k traces | 13/13 |
 | 2 | N-Way Causal Merge | `models/merge.qnt` | 8/8 | `real3` 6.5k (4s), 6-way sim 10k traces | 3/3 |
 | 3 | Snapshot Pinning, Named Refs, Guarded `delete_ref` & GC | `models/gc.qnt` | 8/8 | `real` 234,160 (4s) | 4/4 |
 | 4 | Piggybacked Warnings | `models/warnings.qnt` | 4/4 | `real` 762k (32s) | 3/3 |
@@ -32,11 +32,24 @@ Run the full suite with `./models/check.sh all` (**375/375 checks passing across
 replay the checked-in ITF fixtures offline. To regenerate them, install the pinned Quint
 toolchain with `npm ci --prefix models`, then run `bash models/check.sh traces` from the
 repository root. The fixed schedules exercise the commit, rebase, and merge engines and
-check the expected outcome and observable state at each step. A rejected commit in the
-Quint model clears its transaction. The replay checks that Rust kept the transaction
-and its staged writes first, then aborts it to match the model. Rust commit IDs are
+check the expected outcome and observable state at each step. Like the Rust engine, the
+Quint model and `proofs/SACE/Commit.lean` keep a rejected transaction open (`NeedsCheck`,
+staged writes and base pin intact) until an explicit `abort`, so the replay compares every
+step directly with no glue (planted bug `bugDropTxOnReject` violates `rejectedTxSurvives`).
+`commitConformance` uses `MAX_RETRIES = 0` so one model `commit` is exactly one Rust commit
+attempt (Rust runs Phase 1, Phase 2 and its stale-retry loop internally). Rust commit IDs are
 mapped to the model's integer sequence in execution order. The suite also round-trips
 observed Rust execution state through the ITF exporter.
+
+**Unscripted conformance.** `bash models/check.sh itf` (also part of `check.sh all`) generates
+fresh random `commitConformance` schedules with `quint run --step fuzzNext` (any interleaving
+of begin/stage, check, commit, `rebase_tx` and abort by two agents; `ITF_SEEDS` seeds x
+`ITF_STEPS` steps, default 24 x 30, new seeds every run) and replays them step-for-step
+against the real `CommitEngine` via `SACE_QUINT_ITF_DIR` (`replay_fresh_quint_traces`, a no-op
+without the variable). It found that a commit reverting `HEAD` to earlier content was
+deduplicated onto the old content-addressed snapshot, resurrecting stale `sym_ver` /
+`last_commit` stamps (an ABA write-conflict hole); the regression is
+`content_revert_gets_fresh_versions_and_still_conflicts`.
 
 ## 2. Lean 4 Unbounded Proofs (`proofs/`)
 

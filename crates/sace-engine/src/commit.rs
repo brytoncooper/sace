@@ -2668,7 +2668,7 @@ impl CommitEngine {
                 all_written.clone(),
             )
             .with_meta(meta.message.clone(), meta.timestamp_ms);
-            let final_snap = Self::overlay(
+            let mut final_snap = Self::overlay(
                 &head_snap,
                 &tx.writes,
                 &checked.derived_writes,
@@ -2677,6 +2677,16 @@ impl CommitEngine {
                 next_seq,
                 Some(&provisional_commit.commit_id),
             );
+            // `Snapshot::compute_id` hashes content only (never `sym_ver` / provenance stamps), so a
+            // commit that reverts `HEAD` to an earlier content (A -> B -> A) would otherwise be
+            // deduplicated onto the OLD snapshot and silently resurrect its stale `sym_ver` and
+            // `last_commit` stamps (an ABA hole in the write-conflict guard and merge provenance).
+            // Bind the stamped snapshot to this commit, as the delta path chains on `HEAD`.
+            final_snap.snapshot_id = sace_model::content_hash(&(
+                "commit",
+                &final_snap.snapshot_id,
+                &provisional_commit.commit_id,
+            ));
             let final_snap_id = store.put_snapshot(final_snap)?;
             let final_commit = Commit {
                 snapshot_id: final_snap_id,

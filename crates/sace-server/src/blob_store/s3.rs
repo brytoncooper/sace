@@ -1,34 +1,45 @@
 //! S3-compatible content-addressed blob store (`RustFS`, `SeaweedFS`, Garage, `VersityGW`, AWS S3,
 //! Cloudflare R2) over path-style URLs `<endpoint>/<bucket>/<key>`.
 //!
-//! The client is hyper's low-level HTTP/1.1 connection API (one connection per request), plain
-//! `http://` for local Docker object stores and `tokio-rustls` + `ring` for `https://`. Every
-//! request is `SigV4`-signed with the real SHA-256 of its body, so the server verifies payload
-//! integrity. Files of at least [`DEFAULT_STREAM_CHUNK_BYTES`] go up as S3 multipart uploads that
-//! stream one part at a time; downloads stream to a temp file beside the destination while hashing,
-//! and only a verified blob is atomically renamed into place.
+//! The client is hyper's low-level HTTP/1.1 connection API over a small bounded keep-alive pool
+//! ([`ConnectionPool`]): a connection goes back to the pool only once its response body has been
+//! read to the end, so sequential requests reuse one TCP (+ TLS) session instead of paying a
+//! handshake each. Plain `http://` serves local Docker object stores, `tokio-rustls` + `ring`
+//! serves `https://`. Transient failures (connection errors, `429`, `5xx`, and S3 `InternalError`
+//! / `SlowDown` bodies) are retried with bounded exponential backoff, except the one request that
+//! is not idempotent (`CreateMultipartUpload`). Every request is `SigV4`-signed with the real
+//! SHA-256 of its body, so the server verifies payload integrity. Files of at least
+//! [`DEFAULT_STREAM_CHUNK_BYTES`] go up as S3 multipart uploads that stream one part at a time;
+//! downloads stream to a temp file beside the destination while hashing, and only a verified blob
+//! is atomically renamed into place. Error responses are decoded from S3's structured
+//! `<Error><Code>..</Code><Message>..</Message></Error>` document.
 
 use super::sigv4::{self, ParsedEndpoint};
 use super::{
     BlobError, BlobMeta, BlobStoreStatus, DEFAULT_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES,
-    S3Config, object_key,
+    S3Config, StoredBlob, object_key,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+/// One HTTP/1.1 connection's request handle.
+type Sender = SendRequest<Full<Bytes>>;
 
 /// Standard AWS S3 `SigV4` blob store (`RustFS`, `SeaweedFS`, Garage, `VersityGW`, AWS S3, Cloudflare R2).
 #[derive(Debug, Clone)]
@@ -38,6 +49,9 @@ pub struct S3BlobStore {
     endpoint: ParsedEndpoint,
     /// rustls client configuration, present only for `https://` endpoints.
     tls: Option<Arc<rustls::ClientConfig>>,
+    /// Idle keep-alive connections, shared by every clone of this store.
+    pool: Arc<ConnectionPool>,
+    retry: RetryPolicy,
 }
 
 impl S3BlobStore {
@@ -65,6 +79,8 @@ impl S3BlobStore {
             config: Arc::new(config),
             endpoint,
             tls,
+            pool: Arc::new(ConnectionPool::default()),
+            retry: RetryPolicy::DEFAULT,
         })
     }
 
@@ -119,6 +135,7 @@ impl S3BlobStore {
         if !status.is_success() && status != StatusCode::CONFLICT {
             return Err(into_s3_error(response, "CreateBucket").await);
         }
+        discard(response).await;
         let status = self.head_bucket().await?;
         if status.is_success() {
             Ok(())
@@ -149,33 +166,57 @@ impl S3BlobStore {
         Ok(BlobMeta { sha256, size_bytes })
     }
 
-    /// Hash `src` in one streaming pass, dedup via `HEAD`, then upload with a single `PUT` (below
-    /// [`DEFAULT_STREAM_CHUNK_BYTES`]) or a streamed multipart upload that is aborted on any error.
+    /// Upload the file at `src` under its SHA-256, deduplicated via `HEAD`. All hashing happens
+    /// in ONE pass over the file:
+    ///
+    /// - below [`DEFAULT_STREAM_CHUNK_BYTES`] the file is read once into memory, hashed once, and
+    ///   that hash doubles as the `SigV4` payload hash of the single `PUT`;
+    /// - larger files need the content address before the upload starts (dedup and the object
+    ///   key), so a first pass computes the whole-file SHA-256 together with the SHA-256 of every
+    ///   multipart part. The second pass only reads and sends: each part is signed with its
+    ///   first-pass digest, so the object store itself rejects a part whose bytes changed in
+    ///   between (`XAmzContentSHA256Mismatch`) and no byte is hashed twice. Any failure after
+    ///   initiation aborts the multipart upload.
     pub async fn put_file_from_path(&self, src: &Path) -> Result<BlobMeta, BlobError> {
-        let (sha256, size_bytes) = hash_file(src).await?;
-        if let Some(existing) = self.head(&sha256).await?
-            && existing.size_bytes == size_bytes
+        let threshold = u64::try_from(DEFAULT_STREAM_CHUNK_BYTES).unwrap_or(u64::MAX);
+        let mut file = tokio::fs::File::open(src)
+            .await
+            .map_err(|e| io_error("opening", src, &e))?;
+        let mut small = Vec::new();
+        (&mut file)
+            .take(threshold)
+            .read_to_end(&mut small)
+            .await
+            .map_err(|e| io_error("reading", src, &e))?;
+        let read = u64::try_from(small.len()).unwrap_or(u64::MAX);
+        if read < threshold {
+            let sha256 = sigv4::sha256_hex(&small);
+            if let Some(existing) = self.head(&sha256).await?
+                && existing.size_bytes == read
+            {
+                return Ok(existing);
+            }
+            let key = object_key(&self.config.prefix, &sha256)?;
+            self.put_object(&key, Bytes::from(small), &sha256).await?;
+            return Ok(BlobMeta {
+                sha256,
+                size_bytes: read,
+            });
+        }
+        drop(small);
+        drop(file);
+        let digest = digest_parts(src).await?;
+        if let Some(existing) = self.head(&digest.sha256).await?
+            && existing.size_bytes == digest.size_bytes
         {
             return Ok(existing);
         }
-        let key = object_key(&self.config.prefix, &sha256)?;
-        let multipart_threshold = u64::try_from(DEFAULT_STREAM_CHUNK_BYTES).unwrap_or(u64::MAX);
-        if size_bytes < multipart_threshold {
-            let bytes = tokio::fs::read(src)
-                .await
-                .map_err(|e| io_error("reading", src, &e))?;
-            if sigv4::sha256_hex(&bytes) != sha256 {
-                return Err(BlobError::Io(format!(
-                    "{} changed while it was being uploaded",
-                    src.display()
-                )));
-            }
-            self.put_object(&key, Bytes::from(bytes), &sha256).await?;
-        } else {
-            self.multipart_upload(&key, src, &sha256, size_bytes)
-                .await?;
-        }
-        Ok(BlobMeta { sha256, size_bytes })
+        let key = object_key(&self.config.prefix, &digest.sha256)?;
+        self.multipart_upload(&key, src, &digest).await?;
+        Ok(BlobMeta {
+            sha256: digest.sha256,
+            size_bytes: digest.size_bytes,
+        })
     }
 
     /// Stream `GET /<bucket>/<key>` into a temp file beside `dest`, verify the SHA-256, then
@@ -193,6 +234,7 @@ impl S3BlobStore {
             )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
+            discard(response).await;
             return Err(BlobError::NotFound(sha256.to_string()));
         }
         let response = expect_success(response, "GetObject").await?;
@@ -235,6 +277,7 @@ impl S3BlobStore {
             .await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
+            discard(response).await;
             return Ok(None);
         }
         if !status.is_success() {
@@ -270,6 +313,7 @@ impl S3BlobStore {
             .await?;
         let status = response.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
+            discard(response).await;
             Ok(())
         } else {
             Err(into_s3_error(response, "DeleteObject").await)
@@ -374,7 +418,8 @@ impl S3BlobStore {
                 Some("application/octet-stream"),
             )
             .await?;
-        expect_success(response, "PutObject").await.map(drop)
+        discard(expect_success(response, "PutObject").await?).await;
+        Ok(())
     }
 
     /// Full S3 multipart upload of `src`; any failure after initiation aborts the upload.
@@ -382,12 +427,11 @@ impl S3BlobStore {
         &self,
         key: &str,
         src: &Path,
-        sha256: &str,
-        size_bytes: u64,
+        digest: &FileDigest,
     ) -> Result<(), BlobError> {
         let upload_id = self.initiate_multipart(key).await?;
         let result = self
-            .upload_parts_and_complete(key, &upload_id, src, sha256, size_bytes)
+            .upload_parts_and_complete(key, &upload_id, src, digest)
             .await;
         if result.is_err() {
             self.abort_multipart(key, &upload_id).await;
@@ -418,58 +462,62 @@ impl S3BlobStore {
             })
     }
 
-    /// Stream `src` as parts (one part buffer in memory at a time), re-hashing as it goes so a file
-    /// modified since the dedup hash is detected, then complete the upload.
+    /// Stream `src` as parts (one part buffer in memory at a time), each signed with the part
+    /// digest from [`digest_parts`], then complete the upload. A file that changed length since
+    /// the digest pass is refused here; one that changed content is refused by the object store.
     async fn upload_parts_and_complete(
         &self,
         key: &str,
         upload_id: &str,
         src: &Path,
-        sha256: &str,
-        size_bytes: u64,
+        digest: &FileDigest,
     ) -> Result<(), BlobError> {
-        let part_size = multipart_part_size(size_bytes);
-        let part_capacity = usize::try_from(part_size)
+        let changed = || {
+            BlobError::Io(format!(
+                "{} changed while it was being uploaded",
+                src.display()
+            ))
+        };
+        let part_capacity = usize::try_from(digest.part_size)
             .map_err(|_| BlobError::Io("multipart part size does not fit in memory".into()))?;
         let mut file = tokio::fs::File::open(src)
             .await
             .map_err(|e| io_error("opening", src, &e))?;
-        let mut whole_file = Sha256::new();
-        let mut uploaded: u64 = 0;
-        let mut completed: Vec<(u32, String)> = Vec::new();
-        let mut part_number: u32 = 0;
-        loop {
+        let mut completed: Vec<(u32, String)> = Vec::with_capacity(digest.parts.len());
+        for (index, part_sha256) in digest.parts.iter().enumerate() {
+            let part_number = u32::try_from(index + 1).map_err(|_| changed())?;
             let mut buffer = Vec::with_capacity(part_capacity);
             (&mut file)
-                .take(part_size)
+                .take(digest.part_size)
                 .read_to_end(&mut buffer)
                 .await
                 .map_err(|e| io_error("reading", src, &e))?;
-            if buffer.is_empty() {
-                break;
+            let expected = digest.part_len(index);
+            if u64::try_from(buffer.len()).ok() != Some(expected) {
+                return Err(changed());
             }
-            part_number = part_number.saturating_add(1);
-            if u64::from(part_number) > MAX_MULTIPART_PARTS {
-                return Err(BlobError::Io(format!(
-                    "{} grew past {MAX_MULTIPART_PARTS} multipart parts while uploading",
-                    src.display()
-                )));
-            }
-            whole_file.update(&buffer);
-            uploaded = uploaded.saturating_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX));
             let etag = self
-                .upload_part(key, upload_id, part_number, Bytes::from(buffer))
+                .upload_part(
+                    key,
+                    upload_id,
+                    part_number,
+                    Bytes::from(buffer),
+                    part_sha256,
+                )
                 .await?;
             completed.push((part_number, etag));
         }
-        let actual = sigv4::hex_encode(whole_file.finalize().as_slice());
-        if actual != sha256 || uploaded != size_bytes {
-            return Err(BlobError::Io(format!(
-                "{} changed while it was being uploaded",
-                src.display()
-            )));
+        let mut trailing = [0u8; 1];
+        if file
+            .read(&mut trailing)
+            .await
+            .map_err(|e| io_error("reading", src, &e))?
+            != 0
+        {
+            return Err(changed());
         }
-        self.complete_multipart(key, upload_id, &completed).await
+        self.complete_multipart(key, upload_id, &completed, digest)
+            .await
     }
 
     async fn upload_part(
@@ -478,6 +526,7 @@ impl S3BlobStore {
         upload_id: &str,
         part_number: u32,
         body: Bytes,
+        part_sha256: &str,
     ) -> Result<String, BlobError> {
         let query = [
             ("partNumber".to_string(), part_number.to_string()),
@@ -489,29 +538,36 @@ impl S3BlobStore {
                 &self.object_path(key),
                 &query,
                 body,
-                None,
+                Some(part_sha256),
                 None,
             )
             .await?;
         let response = expect_success(response, "UploadPart").await?;
-        response
+        let etag = response
             .headers()
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .filter(|etag| !etag.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| BlobError::S3 {
-                status: response.status().as_u16(),
-                message: format!("UploadPart {part_number}: response has no ETag"),
-            })
+            .map(str::to_string);
+        let status = response.status();
+        discard(response).await;
+        etag.ok_or_else(|| BlobError::S3 {
+            status: status.as_u16(),
+            message: format!("UploadPart {part_number}: response has no ETag"),
+        })
     }
 
+    /// `CompleteMultipartUpload`. S3 can answer `200 OK` and still report a failure in an
+    /// `<Error>` document; `InternalError` / `SlowDown` there are retried like a `5xx`. A retry
+    /// whose predecessor actually completed sees `NoSuchUpload`: the object then already exists
+    /// at its content address, which `HEAD` confirms.
     async fn complete_multipart(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
+        digest: &FileDigest,
     ) -> Result<(), BlobError> {
         let mut xml = String::from(
             "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -524,32 +580,51 @@ impl S3BlobStore {
             xml.push_str("</ETag></Part>");
         }
         xml.push_str("</CompleteMultipartUpload>");
+        let body = Bytes::from(xml);
         let query = [("uploadId".to_string(), upload_id.to_string())];
-        let response = self
-            .send(
-                &Method::POST,
-                &self.object_path(key),
-                &query,
-                Bytes::from(xml),
-                None,
-                Some("application/xml"),
-            )
-            .await?;
-        let response = expect_success(response, "CompleteMultipartUpload").await?;
-        let status = response.status();
-        let body = read_body(response, XML_BODY_LIMIT).await?;
-        // S3 may answer 200 OK and still report a failure in an <Error> body.
-        if String::from_utf8_lossy(&body).contains("<Error>") {
-            return Err(s3_error(status, &body, "CompleteMultipartUpload"));
+        let mut attempt: u32 = 0;
+        loop {
+            let response = self
+                .send(
+                    &Method::POST,
+                    &self.object_path(key),
+                    &query,
+                    body.clone(),
+                    None,
+                    Some("application/xml"),
+                )
+                .await?;
+            let status = response.status();
+            let reply = read_body(response, XML_BODY_LIMIT).await?;
+            let error = S3ErrorBody::parse(&reply);
+            if status.is_success() {
+                match error {
+                    None => return Ok(()),
+                    Some(error) if error.is_retryable() && attempt + 1 < self.retry.attempts => {
+                        tokio::time::sleep(self.retry.delay(attempt)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    Some(_) => return Err(s3_error(status, &reply, "CompleteMultipartUpload")),
+                }
+            }
+            if error.is_some_and(|error| error.code == "NoSuchUpload")
+                && self
+                    .head(&digest.sha256)
+                    .await?
+                    .is_some_and(|meta| meta.size_bytes == digest.size_bytes)
+            {
+                return Ok(());
+            }
+            return Err(s3_error(status, &reply, "CompleteMultipartUpload"));
         }
-        Ok(())
     }
 
     /// Best-effort `AbortMultipartUpload`: the caller reports the original error; a failed abort
     /// leaves an orphaned upload for the bucket's lifecycle rules to reap.
     async fn abort_multipart(&self, key: &str, upload_id: &str) {
         let query = [("uploadId".to_string(), upload_id.to_string())];
-        let _aborted = self
+        if let Ok(response) = self
             .send(
                 &Method::DELETE,
                 &self.object_path(key),
@@ -558,12 +633,92 @@ impl S3BlobStore {
                 None,
                 None,
             )
-            .await;
+            .await
+        {
+            discard(response).await;
+        }
     }
 
-    /// Sign and send one request on a fresh connection; returns once response headers arrive.
-    /// `rel_path` is raw (unencoded) and relative to the endpoint base path; `payload_sha256`
-    /// defaults to the SHA-256 of `body`.
+    /// Every canonical content-addressed blob under `[<prefix>/]blobs/sha256/`, via paginated
+    /// `ListObjectsV2`, sorted by hash. Keys that are not canonical object keys are skipped.
+    pub async fn list_blobs(&self) -> Result<Vec<StoredBlob>, BlobError> {
+        let prefix = blob_key_prefix(&self.config.prefix);
+        let mut token: Option<String> = None;
+        let mut blobs = Vec::new();
+        loop {
+            let mut query = vec![
+                ("list-type".to_string(), "2".to_string()),
+                ("prefix".to_string(), prefix.clone()),
+            ];
+            if let Some(token) = &token {
+                query.push(("continuation-token".to_string(), token.clone()));
+            }
+            let response = self
+                .send(
+                    &Method::GET,
+                    &self.bucket_path(),
+                    &query,
+                    Bytes::new(),
+                    None,
+                    None,
+                )
+                .await?;
+            let response = expect_success(response, "ListObjectsV2").await?;
+            let status = response.status();
+            let body = read_body(response, LIST_BODY_LIMIT).await?;
+            if S3ErrorBody::parse(&body).is_some() {
+                return Err(s3_error(status, &body, "ListObjectsV2"));
+            }
+            let text = String::from_utf8_lossy(&body);
+            for contents in xml_elements(&text, "Contents") {
+                if let Some(blob) = self.listed_blob(contents) {
+                    blobs.push(blob);
+                }
+            }
+            if xml_tag(&text, "IsTruncated").as_deref() != Some("true") {
+                break;
+            }
+            let next = xml_tag(&text, "NextContinuationToken")
+                .filter(|next| !next.is_empty())
+                .ok_or_else(|| BlobError::S3 {
+                    status: status.as_u16(),
+                    message: "ListObjectsV2: truncated page without <NextContinuationToken>".into(),
+                })?;
+            if token.as_deref() == Some(next.as_str()) {
+                return Err(BlobError::S3 {
+                    status: status.as_u16(),
+                    message: "ListObjectsV2: continuation token did not advance".into(),
+                });
+            }
+            token = Some(next);
+        }
+        blobs.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        blobs.dedup_by(|a, b| a.sha256 == b.sha256);
+        Ok(blobs)
+    }
+
+    /// One `<Contents>` entry as a [`StoredBlob`], when its key is a canonical blob key.
+    fn listed_blob(&self, contents: &str) -> Option<StoredBlob> {
+        let key = xml_tag(contents, "Key")?;
+        let sha256 = key.rsplit('/').next()?;
+        if object_key(&self.config.prefix, sha256).ok()? != key {
+            return None;
+        }
+        Some(StoredBlob {
+            sha256: sha256.to_string(),
+            size_bytes: xml_tag(contents, "Size")?.parse().ok()?,
+            modified_unix_secs: xml_tag(contents, "LastModified")
+                .and_then(|text| parse_iso8601_utc(&text))
+                .unwrap_or(0),
+        })
+    }
+
+    /// Sign and send one request, retrying transient failures (connection errors, `429`, `5xx`)
+    /// with bounded exponential backoff unless the request is not idempotent
+    /// (`CreateMultipartUpload`, `POST ?uploads`). Returns once response headers arrive; the last
+    /// attempt's response is returned as-is so the caller reports its error. `rel_path` is raw
+    /// (unencoded) and relative to the endpoint base path; `payload_sha256` defaults to the SHA-256
+    /// of `body`.
     async fn send(
         &self,
         method: &Method,
@@ -572,15 +727,54 @@ impl S3BlobStore {
         body: Bytes,
         payload_sha256: Option<&str>,
         content_type: Option<&str>,
-    ) -> Result<Response<Incoming>, BlobError> {
-        let raw_path = self.endpoint.path_for(rel_path);
+    ) -> Result<Response<PooledBody>, BlobError> {
         let payload_hash = payload_sha256.map_or_else(|| sigv4::sha256_hex(&body), str::to_string);
+        let idempotent =
+            !(*method == Method::POST && query.iter().any(|(name, _)| name == "uploads"));
+        let mut attempt: u32 = 0;
+        loop {
+            let outcome = self
+                .send_once(
+                    method,
+                    rel_path,
+                    query,
+                    body.clone(),
+                    &payload_hash,
+                    content_type,
+                )
+                .await;
+            let transient = match &outcome {
+                Ok(response) => is_transient_status(response.status()),
+                Err(error) => matches!(error, BlobError::Io(_)),
+            };
+            if !transient || !idempotent || attempt + 1 >= self.retry.attempts {
+                return outcome;
+            }
+            if let Ok(response) = outcome {
+                discard(response).await;
+            }
+            tokio::time::sleep(self.retry.delay(attempt)).await;
+            attempt += 1;
+        }
+    }
+
+    /// One signed exchange on a pooled (or freshly opened) connection.
+    async fn send_once(
+        &self,
+        method: &Method,
+        rel_path: &str,
+        query: &[(String, String)],
+        body: Bytes,
+        payload_hash: &str,
+        content_type: Option<&str>,
+    ) -> Result<Response<PooledBody>, BlobError> {
+        let raw_path = self.endpoint.path_for(rel_path);
         let signed = sigv4::sign_request(
             method.as_str(),
             &self.endpoint.authority,
             &raw_path,
             query,
-            &payload_hash,
+            payload_hash,
             &self.config.access_key,
             &self.config.secret_key,
             &self.config.region,
@@ -608,17 +802,33 @@ impl S3BlobStore {
         let request = builder
             .body(Full::new(body))
             .map_err(|e| BlobError::Io(format!("building {method} {uri}: {e}")))?;
-        let mut sender = self.connect().await?;
-        tokio::time::timeout(RESPONSE_TIMEOUT, sender.send_request(request))
-            .await
-            .map_err(|_| {
-                BlobError::Io(format!("{method} {uri}: timed out waiting for a response"))
-            })?
-            .map_err(|e| BlobError::Io(format!("{method} {uri}: {e}")))
+        let (mut sender, reused) = match self.pool.checkout().await {
+            Some(sender) => (sender, true),
+            None => (self.connect().await?, false),
+        };
+        let sent = tokio::time::timeout(RESPONSE_TIMEOUT, sender.send_request(request)).await;
+        let response = match sent {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => {
+                if reused {
+                    // The peer closed an idle keep-alive connection; its siblings are suspect too.
+                    self.pool.clear();
+                }
+                return Err(BlobError::Io(format!("{method} {uri}: {e}")));
+            }
+            Err(_) => {
+                return Err(BlobError::Io(format!(
+                    "{method} {uri}: timed out waiting for a response"
+                )));
+            }
+        };
+        let (parts, incoming) = response.into_parts();
+        let body = PooledBody::new(incoming, sender, Arc::clone(&self.pool));
+        Ok(Response::from_parts(parts, body))
     }
 
     /// Open one HTTP/1.1 connection (TLS-wrapped for `https://` endpoints).
-    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, BlobError> {
+    async fn connect(&self) -> Result<Sender, BlobError> {
         let endpoint = &self.endpoint;
         let tcp = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -627,6 +837,7 @@ impl S3BlobStore {
         .await
         .map_err(|_| BlobError::Io(format!("connect {}: timed out", endpoint.authority)))?
         .map_err(|e| BlobError::Io(format!("connect {}: {e}", endpoint.authority)))?;
+        self.pool.opened.fetch_add(1, Ordering::Relaxed);
         // Nagle only adds latency to small signed requests; failure is harmless.
         let _nodelay = tcp.set_nodelay(true);
         let Some(config) = &self.tls else {
@@ -656,6 +867,15 @@ const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 /// Cap on an XML response body (`InitiateMultipartUploadResult`, `CompleteMultipartUploadResult`).
 const XML_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Cap on one `ListObjectsV2` page (1,000 keys of at most 1 KiB each, plus markup).
+const LIST_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Most idle keep-alive connections kept per store.
+const POOL_MAX_IDLE: usize = 8;
+
+/// Upper bound on waiting for a pooled idle connection to report ready.
+const POOL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Upper bound on establishing a TCP connection to the object store.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -735,12 +955,43 @@ fn multipart_part_size(size_bytes: u64) -> u64 {
     min_part.max(size_bytes.div_ceil(MAX_MULTIPART_PARTS))
 }
 
-/// One streaming pass over `src` in 64 KiB reads: `(sha256_hex, size_bytes)`.
-async fn hash_file(src: &Path) -> Result<(String, u64), BlobError> {
+/// Content address of a file plus the SHA-256 of each multipart part, from one read pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileDigest {
+    sha256: String,
+    size_bytes: u64,
+    part_size: u64,
+    /// Hex SHA-256 of each `part_size` slice (the last one may be shorter).
+    parts: Vec<String>,
+}
+
+impl FileDigest {
+    /// Length of part `index` (every part is `part_size` bytes except a shorter last one).
+    fn part_len(&self, index: usize) -> u64 {
+        let start = u64::try_from(index)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.part_size);
+        self.size_bytes.saturating_sub(start).min(self.part_size)
+    }
+}
+
+/// One streaming pass over `src` in 64 KiB reads computing the whole-file SHA-256 and the SHA-256
+/// of every [`multipart_part_size`] part (sized from the file's length when the pass starts; a
+/// file whose length changes during the pass is refused).
+async fn digest_parts(src: &Path) -> Result<FileDigest, BlobError> {
     let mut file = tokio::fs::File::open(src)
         .await
         .map_err(|e| io_error("opening", src, &e))?;
-    let mut hasher = Sha256::new();
+    let expected_len = file
+        .metadata()
+        .await
+        .map_err(|e| io_error("inspecting", src, &e))?
+        .len();
+    let part_size = multipart_part_size(expected_len);
+    let mut whole = Sha256::new();
+    let mut part = Sha256::new();
+    let mut part_filled: u64 = 0;
+    let mut parts = Vec::new();
     let mut chunk = vec![0u8; HASH_CHUNK_BYTES];
     let mut size_bytes: u64 = 0;
     loop {
@@ -751,10 +1002,40 @@ async fn hash_file(src: &Path) -> Result<(String, u64), BlobError> {
         if read == 0 {
             break;
         }
-        hasher.update(&chunk[..read]);
+        let mut data = &chunk[..read];
+        whole.update(data);
         size_bytes = size_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        while !data.is_empty() {
+            let room = usize::try_from(part_size - part_filled).unwrap_or(usize::MAX);
+            let (now, rest) = data.split_at(room.min(data.len()));
+            part.update(now);
+            part_filled += u64::try_from(now.len()).unwrap_or(u64::MAX);
+            data = rest;
+            if part_filled == part_size {
+                parts.push(sigv4::hex_encode(
+                    std::mem::take(&mut part).finalize().as_slice(),
+                ));
+                part_filled = 0;
+            }
+        }
     }
-    Ok((sigv4::hex_encode(hasher.finalize().as_slice()), size_bytes))
+    if part_filled > 0 {
+        parts.push(sigv4::hex_encode(part.finalize().as_slice()));
+    }
+    if size_bytes != expected_len
+        || u64::try_from(parts.len()).unwrap_or(u64::MAX) > MAX_MULTIPART_PARTS
+    {
+        return Err(BlobError::Io(format!(
+            "{} changed while it was being hashed",
+            src.display()
+        )));
+    }
+    Ok(FileDigest {
+        sha256: sigv4::hex_encode(whole.finalize().as_slice()),
+        size_bytes,
+        part_size,
+        parts,
+    })
 }
 
 /// Hidden, process-unique temp file name in the same directory as `dest` (so the final rename is
@@ -770,7 +1051,7 @@ fn temp_path_beside(dest: &Path) -> PathBuf {
 
 /// Stream a response body into `temp` while hashing; fails with [`BlobError::Corrupt`] when the
 /// SHA-256 of the received bytes differs from `sha256`.
-async fn stream_to_file(mut body: Incoming, temp: &Path, sha256: &str) -> Result<u64, BlobError> {
+async fn stream_to_file(mut body: PooledBody, temp: &Path, sha256: &str) -> Result<u64, BlobError> {
     let mut file = tokio::fs::File::create(temp)
         .await
         .map_err(|e| io_error("creating", temp, &e))?;
@@ -810,8 +1091,8 @@ async fn stream_to_file(mut body: Incoming, temp: &Path, sha256: &str) -> Result
 }
 
 /// HTTP/1.1 client handshake over `stream`; the connection is driven by a spawned task that ends
-/// once the (single) exchange and its response body are finished.
-async fn handshake<S>(stream: S) -> Result<SendRequest<Full<Bytes>>, BlobError>
+/// once every [`Sender`] for it is dropped (or the peer closes it).
+async fn handshake<S>(stream: S) -> Result<Sender, BlobError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -825,7 +1106,199 @@ where
     Ok(sender)
 }
 
-async fn read_body(response: Response<Incoming>, limit: usize) -> Result<Bytes, BlobError> {
+/// Bounded pool of idle keep-alive connections. A connection enters it only after its response
+/// body reached its end ([`PooledBody`]); a body dropped early takes its connection with it.
+#[derive(Debug, Default)]
+struct ConnectionPool {
+    idle: Mutex<Vec<Sender>>,
+    /// Connections opened over the pool's lifetime (observability and tests).
+    opened: AtomicU64,
+}
+
+impl ConnectionPool {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Sender>> {
+        // A panic while holding the lock cannot leave the Vec inconsistent: keep using it.
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Most recently released idle connection that is still open and ready for a request.
+    async fn checkout(&self) -> Option<Sender> {
+        loop {
+            let mut sender = self.idle().pop()?;
+            if sender.is_closed() {
+                continue;
+            }
+            if matches!(
+                tokio::time::timeout(POOL_READY_TIMEOUT, sender.ready()).await,
+                Ok(Ok(()))
+            ) {
+                return Some(sender);
+            }
+        }
+    }
+
+    fn release(&self, sender: Sender) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut idle = self.idle();
+        if idle.len() < POOL_MAX_IDLE {
+            idle.push(sender);
+        }
+    }
+
+    fn clear(&self) {
+        self.idle().clear();
+    }
+}
+
+/// Response body that hands its connection back to the [`ConnectionPool`] once read to the end.
+#[derive(Debug)]
+struct PooledBody {
+    inner: Incoming,
+    connection: Option<(Sender, Arc<ConnectionPool>)>,
+}
+
+impl PooledBody {
+    fn new(inner: Incoming, sender: Sender, pool: Arc<ConnectionPool>) -> Self {
+        let mut body = Self {
+            inner,
+            connection: Some((sender, pool)),
+        };
+        // Bodiless replies (`HEAD`, `204`, `Content-Length: 0`) free the connection at once.
+        if body.inner.is_end_stream() {
+            body.release();
+        }
+        body
+    }
+
+    fn release(&mut self) {
+        if let Some((sender, pool)) = self.connection.take() {
+            pool.release(sender);
+        }
+    }
+}
+
+impl Body for PooledBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(None) => self.release(),
+            // A broken body leaves the connection in an unknown state: never reuse it.
+            Poll::Ready(Some(Err(_))) => self.connection = None,
+            Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Bounded exponential backoff for transient failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetryPolicy {
+    /// Total attempts per request (first try included).
+    attempts: u32,
+    base_delay: Duration,
+    max_delay: Duration,
+}
+
+impl RetryPolicy {
+    const DEFAULT: Self = Self {
+        attempts: 4,
+        base_delay: Duration::from_millis(100),
+        max_delay: Duration::from_secs(2),
+    };
+
+    /// Sleep before retry number `attempt + 1`: `base_delay * 2^attempt`, capped at `max_delay`.
+    fn delay(&self, attempt: u32) -> Duration {
+        self.base_delay
+            .saturating_mul(1_u32.checked_shl(attempt).unwrap_or(u32::MAX))
+            .min(self.max_delay)
+    }
+}
+
+/// `429 Too Many Requests` and `5xx` server failures are worth retrying.
+fn is_transient_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// S3's structured error document `<Error><Code>..</Code><Message>..</Message>..</Error>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct S3ErrorBody {
+    code: String,
+    message: String,
+    request_id: Option<String>,
+    resource: Option<String>,
+}
+
+impl S3ErrorBody {
+    /// Parse `body` only when its ROOT element is `<Error>` (after an optional BOM, whitespace and
+    /// `<?xml ..?>` prolog), so a success document that merely mentions `<Error>` inside an
+    /// element value is never mistaken for a failure.
+    fn parse(body: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(body).ok()?;
+        let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+        if let Some(prolog) = rest.strip_prefix("<?xml") {
+            rest = prolog.get(prolog.find("?>")? + 2..)?.trim_start();
+        }
+        let inner = if let Some(inner) = rest.strip_prefix("<Error>") {
+            inner
+        } else {
+            let attrs = rest.strip_prefix("<Error ")?;
+            attrs.get(attrs.find('>')? + 1..)?
+        };
+        let inner = inner.get(..inner.rfind("</Error>")?)?;
+        Some(Self {
+            code: xml_tag(inner, "Code").unwrap_or_default(),
+            message: xml_tag(inner, "Message").unwrap_or_default(),
+            request_id: xml_tag(inner, "RequestId").filter(|id| !id.is_empty()),
+            resource: xml_tag(inner, "Resource").filter(|resource| !resource.is_empty()),
+        })
+    }
+
+    /// Codes AWS documents as transient (retry with backoff).
+    fn is_retryable(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout"
+        )
+    }
+
+    fn describe(&self) -> String {
+        let mut detail = match (self.code.is_empty(), self.message.is_empty()) {
+            (false, false) => format!("{}: {}", self.code, self.message),
+            (false, true) => self.code.clone(),
+            (true, false) => self.message.clone(),
+            (true, true) => "unspecified error".to_string(),
+        };
+        if let Some(resource) = &self.resource {
+            detail = format!("{detail} (resource {resource})");
+        }
+        if let Some(request_id) = &self.request_id {
+            detail = format!("{detail} (request id {request_id})");
+        }
+        detail
+    }
+}
+
+async fn read_body<B>(response: Response<B>, limit: usize) -> Result<Bytes, BlobError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     Limited::new(response.into_body(), limit)
         .collect()
         .await
@@ -833,11 +1306,16 @@ async fn read_body(response: Response<Incoming>, limit: usize) -> Result<Bytes, 
         .map_err(|e| BlobError::Io(format!("reading S3 response body: {e}")))
 }
 
+/// Read and drop a (small) response body so its connection can return to the pool.
+async fn discard(response: Response<PooledBody>) {
+    let _drained = read_body(response, ERROR_BODY_LIMIT).await;
+}
+
 /// Pass a 2xx response through; turn anything else into [`BlobError::S3`].
 async fn expect_success(
-    response: Response<Incoming>,
+    response: Response<PooledBody>,
     operation: &str,
-) -> Result<Response<Incoming>, BlobError> {
+) -> Result<Response<PooledBody>, BlobError> {
     if response.status().is_success() {
         Ok(response)
     } else {
@@ -845,7 +1323,7 @@ async fn expect_success(
     }
 }
 
-async fn into_s3_error(response: Response<Incoming>, operation: &str) -> BlobError {
+async fn into_s3_error(response: Response<PooledBody>, operation: &str) -> BlobError {
     let status = response.status();
     let body = read_body(response, ERROR_BODY_LIMIT)
         .await
@@ -853,13 +1331,12 @@ async fn into_s3_error(response: Response<Incoming>, operation: &str) -> BlobErr
     s3_error(status, &body, operation)
 }
 
-/// [`BlobError::S3`] from a status and an (optional) S3 XML `<Error>` body.
+/// [`BlobError::S3`] from a status and an (optional) S3 XML `<Error>` body; a body that is not an
+/// S3 error document is quoted (truncated) instead.
 fn s3_error(status: StatusCode, body: &[u8], operation: &str) -> BlobError {
-    let text = String::from_utf8_lossy(body);
-    let detail = match (xml_tag(&text, "Code"), xml_tag(&text, "Message")) {
-        (Some(code), Some(message)) => format!("{code}: {message}"),
-        (Some(only), None) | (None, Some(only)) => only,
-        (None, None) => {
+    let detail = S3ErrorBody::parse(body).map_or_else(
+        || {
+            let text = String::from_utf8_lossy(body);
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 status
@@ -869,12 +1346,78 @@ fn s3_error(status: StatusCode, body: &[u8], operation: &str) -> BlobError {
             } else {
                 trimmed.chars().take(512).collect()
             }
-        }
-    };
+        },
+        |error| error.describe(),
+    );
     BlobError::S3 {
         status: status.as_u16(),
         message: format!("{operation}: {detail}"),
     }
+}
+
+/// Bodies of every top-level `<tag>...</tag>` element in `xml`, in order.
+fn xml_elements<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut found = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(len) = after.find(&close) else {
+            break;
+        };
+        found.push(&after[..len]);
+        rest = &after[len + close.len()..];
+    }
+    found
+}
+
+/// `[<prefix>/]blobs/sha256/`: the key prefix every canonical [`object_key`] starts with.
+fn blob_key_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        "blobs/sha256/".to_string()
+    } else {
+        format!("{trimmed}/blobs/sha256/")
+    }
+}
+
+/// Unix seconds of an S3 `LastModified` timestamp `YYYY-MM-DDTHH:MM:SS[.fff]Z` (UTC only).
+fn parse_iso8601_utc(text: &str) -> Option<u64> {
+    let text = text.trim().strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let mut date_parts = date.splitn(3, '-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    let time = time.split_once('.').map_or(time, |(whole, fraction)| {
+        if fraction.bytes().all(|b| b.is_ascii_digit()) {
+            whole
+        } else {
+            ""
+        }
+    });
+    let mut time_parts = time.splitn(3, ':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    let valid = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second);
+    if !valid {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil (proleptic Gregorian).
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
 }
 
 /// Text of the first `<tag>...</tag>` element in `xml` (unescaped, trimmed).
@@ -1019,24 +1562,27 @@ fn native_ca_certs() -> Result<Vec<CertificateDer<'static>>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        S3BlobStore, load_ca_roots, multipart_part_size, native_ca_certs, roots_from_pem,
-        validate_object_key,
+        RetryPolicy, S3BlobStore, S3ErrorBody, digest_parts, load_ca_roots, multipart_part_size,
+        native_ca_certs, parse_iso8601_utc, roots_from_pem, s3_error, validate_object_key,
     };
     use crate::blob_store::sigv4::{self, sign_request_at};
     use crate::blob_store::{BlobError, DEFAULT_STREAM_CHUNK_BYTES, S3Config, object_key};
     use axum::Router;
     use axum::body::{Body, to_bytes};
-    use axum::extract::{DefaultBodyLimit, Request, State};
+    use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
     use axum::response::Response;
     use http::header::{CONTENT_LENGTH, ETAG};
     use http::{HeaderMap, Method, StatusCode};
     use rustls::pki_types::CertificateDer;
     use std::cell::Cell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::ffi::OsString;
+    use std::fmt::Write as _;
+    use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     const ACCESS_KEY: &str = "AKTESTEXAMPLE";
     const SECRET_KEY: &str = "mock/secret+key-do-not-leak";
@@ -1046,6 +1592,13 @@ mod tests {
     const MIB: usize = 1024 * 1024;
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// The production policy's shape with millisecond sleeps.
+    const FAST_RETRY: RetryPolicy = RetryPolicy {
+        attempts: 4,
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(4),
+    };
 
     /// In-memory S3 that recomputes and enforces the `SigV4` signature of every request.
     #[derive(Default)]
@@ -1059,6 +1612,18 @@ mod tests {
         fail_part: AtomicU32,
         /// Flip the first byte of every `GetObject` body.
         corrupt_gets: AtomicBool,
+        /// Client sockets seen (one per TCP connection).
+        peers: Mutex<BTreeSet<SocketAddr>>,
+        /// Requests let through before `inject` starts answering.
+        inject_skip: AtomicUsize,
+        /// Canned `(status, S3 error code)` replies for the next requests (after `inject_skip`).
+        inject: Mutex<VecDeque<(StatusCode, &'static str)>>,
+        /// Answer the next `CompleteMultipartUpload` with `200 OK` + `<Error>InternalError`.
+        complete_error_once: AtomicBool,
+        /// Complete the next multipart upload but answer `500` (a reply lost in transit).
+        complete_lose_reply_once: AtomicBool,
+        /// `ListObjectsV2` page size (0 = S3's default of 1,000).
+        list_page: AtomicUsize,
     }
 
     impl MockS3 {
@@ -1072,6 +1637,62 @@ mod tests {
                 .unwrap()
                 .get(&format!("{BUCKET}/{key}"))
                 .cloned()
+        }
+
+        fn injected(&self) -> Option<Response> {
+            if self
+                .inject_skip
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return None;
+            }
+            let (status, code) = self.inject.lock().unwrap().pop_front()?;
+            Some(reply(status, xml_error(code, "injected")))
+        }
+
+        fn list_op(&self, query: &[(String, String)]) -> Response {
+            let prefix = query_param(query, "prefix").unwrap_or_default();
+            let after = query_param(query, "continuation-token");
+            let page = match self.list_page.load(Ordering::Relaxed) {
+                0 => 1000,
+                n => n,
+            };
+            let objects = self.objects.lock().unwrap();
+            let keys: Vec<(String, usize)> = objects
+                .iter()
+                .filter_map(|(key, data)| {
+                    let key = key.strip_prefix(&format!("{BUCKET}/"))?;
+                    let wanted = key.starts_with(&prefix)
+                        && after.as_deref().is_none_or(|after| key > after);
+                    wanted.then(|| (key.to_string(), data.len()))
+                })
+                .collect();
+            let truncated = keys.len() > page;
+            let shown = &keys[..keys.len().min(page)];
+            let mut xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult><Name>{BUCKET}</Name>\
+                 <Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><IsTruncated>{truncated}</IsTruncated>",
+                shown.len()
+            );
+            if truncated {
+                write!(
+                    xml,
+                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    shown.last().unwrap().0
+                )
+                .unwrap();
+            }
+            for (key, size) in shown {
+                write!(
+                    xml,
+                    "<Contents><Key>{key}</Key><LastModified>2024-01-02T03:04:05.000Z</LastModified>\
+                     <ETag>&quot;x&quot;</ETag><Size>{size}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                )
+                .unwrap();
+            }
+            xml.push_str("</ListBucketResult>");
+            reply(StatusCode::OK, xml)
         }
 
         fn bucket_op(&self, method: &Method, bucket: &str) -> Response {
@@ -1182,6 +1803,12 @@ mod tests {
                 return with_etag(&etag);
             }
             // CompleteMultipartUpload: validate the part list exactly like S3 does.
+            if self.complete_error_once.swap(false, Ordering::Relaxed) {
+                return reply(
+                    StatusCode::OK,
+                    xml_error("InternalError", "We encountered an internal error"),
+                );
+            }
             let xml = String::from_utf8(body).unwrap();
             let listed: Vec<(u32, String)> = xml
                 .split("<Part>")
@@ -1217,6 +1844,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(object.to_string(), assembled);
+            if self.complete_lose_reply_once.swap(false, Ordering::Relaxed) {
+                return reply(StatusCode::BAD_GATEWAY, Body::empty());
+            }
             reply(
                 StatusCode::OK,
                 format!(
@@ -1239,6 +1869,12 @@ mod tests {
             format!("{} {path}?{raw_query}", parts.method)
         };
         mock.log.lock().unwrap().push(line);
+        if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            mock.peers.lock().unwrap().insert(*peer);
+        }
+        if let Some(injected) = mock.injected() {
+            return injected;
+        }
         if let Err(why) = verify_signature(&parts.method, &parts.headers, &path, &query, &body) {
             return reply(
                 StatusCode::FORBIDDEN,
@@ -1248,6 +1884,9 @@ mod tests {
         let trimmed = path.trim_start_matches('/');
         let (bucket, key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
         if key.is_empty() {
+            if parts.method == Method::GET && query_param(&query, "list-type").is_some() {
+                return mock.list_op(&query);
+            }
             return mock.bucket_op(&parts.method, bucket);
         }
         if !mock.buckets.lock().unwrap().contains(bucket) {
@@ -1369,7 +2008,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
         });
         format!("http://{addr}")
     }
@@ -1390,7 +2034,8 @@ mod tests {
     /// Mock server + store with the bucket already created (log cleared).
     async fn ready_store() -> (Arc<MockS3>, S3BlobStore) {
         let mock = Arc::new(MockS3::default());
-        let store = S3BlobStore::new(config(&boot(&mock).await, true)).unwrap();
+        let mut store = S3BlobStore::new(config(&boot(&mock).await, true)).unwrap();
+        store.retry = FAST_RETRY;
         store.ensure_ready().await.unwrap();
         mock.take_log();
         (mock, store)
@@ -1772,6 +2417,305 @@ mod tests {
             "upload must be aborted"
         );
         assert!(mock.objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sequential_requests_reuse_one_keep_alive_connection() {
+        let (mock, store) = ready_store().await;
+        let small = pattern_bytes(4_096, 1);
+        let meta = store.put_bytes(&small).await.unwrap();
+        assert_eq!(store.head(&meta.sha256).await.unwrap(), Some(meta.clone()));
+        let dir = temp_dir();
+        let src = dir.join("pooled.bin");
+        let large = pattern_bytes(DEFAULT_STREAM_CHUNK_BYTES + 777, 2);
+        std::fs::write(&src, &large).unwrap();
+        let large_meta = store.put_file_from_path(&src).await.unwrap();
+        let dest = dir.join("pooled-restored.bin");
+        store
+            .materialize_to_path(&large_meta.sha256, &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), large);
+        assert!(matches!(
+            store
+                .materialize_to_path(&sigv4::sha256_hex(b"absent"), &dir.join("absent"))
+                .await,
+            Err(BlobError::NotFound(_))
+        ));
+        assert_eq!(store.list_blobs().await.unwrap().len(), 2);
+        store.delete(&meta.sha256).await.unwrap();
+        assert!(store.status().await.healthy);
+        assert!(mock.take_log().len() >= 12);
+        assert_eq!(
+            mock.peers.lock().unwrap().len(),
+            1,
+            "every request must reuse the keep-alive connection"
+        );
+        assert_eq!(store.pool.opened.load(Ordering::Relaxed), 1);
+        // Clones share the pool.
+        let clone = store.clone();
+        clone.head(&meta.sha256).await.unwrap();
+        assert_eq!(store.pool.opened.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_failures_are_retried_then_succeed() {
+        let (mock, store) = ready_store().await;
+        mock.inject.lock().unwrap().extend([
+            (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+            (StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+        ]);
+        let data = b"retry me".to_vec();
+        let meta = store.put_bytes(&data).await.unwrap();
+        let path = object_path(&meta.sha256);
+        assert_eq!(
+            mock.take_log(),
+            [
+                format!("HEAD {path}"),
+                format!("HEAD {path}"),
+                format!("HEAD {path}"),
+                format!("HEAD {path}"),
+                format!("PUT {path}"),
+            ]
+        );
+        assert_eq!(
+            mock.object(&object_key(PREFIX, &meta.sha256).unwrap()),
+            Some(data)
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_permanent_errors_are_not_retried() {
+        let (mock, store) = ready_store().await;
+        let sha256 = sigv4::sha256_hex(b"bounded");
+        mock.inject
+            .lock()
+            .unwrap()
+            .extend([(StatusCode::SERVICE_UNAVAILABLE, "SlowDown"); 6]);
+        let err = store.delete(&sha256).await.unwrap_err();
+        assert!(
+            matches!(&err, BlobError::S3 { status: 503, message } if message.contains("SlowDown")),
+            "{err:?}"
+        );
+        assert_eq!(mock.take_log().len(), 4, "exactly `attempts` tries");
+        mock.inject.lock().unwrap().clear();
+
+        mock.inject
+            .lock()
+            .unwrap()
+            .push_back((StatusCode::FORBIDDEN, "AccessDenied"));
+        let err = store.delete(&sha256).await.unwrap_err();
+        assert!(
+            matches!(&err, BlobError::S3 { status: 403, message } if message == "DeleteObject: AccessDenied: injected"),
+            "{err:?}"
+        );
+        assert_eq!(mock.take_log().len(), 1, "a 403 is permanent");
+    }
+
+    #[tokio::test]
+    async fn create_multipart_upload_is_never_retried() {
+        let (mock, store) = ready_store().await;
+        let dir = temp_dir();
+        let src = dir.join("no-retry.bin");
+        let data = pattern_bytes(DEFAULT_STREAM_CHUNK_BYTES, 4);
+        std::fs::write(&src, &data).unwrap();
+        mock.inject_skip.store(1, Ordering::Relaxed);
+        mock.inject
+            .lock()
+            .unwrap()
+            .push_back((StatusCode::SERVICE_UNAVAILABLE, "SlowDown"));
+        let err = store.put_file_from_path(&src).await.unwrap_err();
+        assert!(matches!(err, BlobError::S3 { status: 503, .. }), "{err:?}");
+        let path = object_path(&sigv4::sha256_hex(&data));
+        assert_eq!(
+            mock.take_log(),
+            [format!("HEAD {path}"), format!("POST {path}?uploads=")]
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_multipart_retries_a_200_internal_error_and_a_lost_reply() {
+        let (mock, store) = ready_store().await;
+        let dir = temp_dir();
+        let src = dir.join("complete.bin");
+        let data = pattern_bytes(DEFAULT_STREAM_CHUNK_BYTES + 99, 8);
+        std::fs::write(&src, &data).unwrap();
+        let path = object_path(&sigv4::sha256_hex(&data));
+
+        mock.complete_error_once.store(true, Ordering::Relaxed);
+        let meta = store.put_file_from_path(&src).await.unwrap();
+        let completes = |log: &[String]| {
+            log.iter()
+                .filter(|line| line.starts_with(&format!("POST {path}?uploadId=")))
+                .count()
+        };
+        assert_eq!(completes(&mock.take_log()), 2);
+        assert_eq!(
+            mock.object(&object_key(PREFIX, &meta.sha256).unwrap()),
+            Some(data.clone())
+        );
+
+        // The upload completes but its reply is lost: the retry sees NoSuchUpload and HEAD proves
+        // the object landed.
+        store.delete(&meta.sha256).await.unwrap();
+        mock.take_log();
+        mock.complete_lose_reply_once.store(true, Ordering::Relaxed);
+        assert_eq!(store.put_file_from_path(&src).await.unwrap(), meta);
+        let log = mock.take_log();
+        assert_eq!(completes(&log), 2, "{log:?}");
+        assert_eq!(log.last(), Some(&format!("HEAD {path}")));
+    }
+
+    #[tokio::test]
+    async fn list_blobs_paginates_and_skips_foreign_keys() {
+        let (mock, store) = ready_store().await;
+        let mut expected = Vec::new();
+        for seed in 0..3 {
+            let data = pattern_bytes(100 + seed, seed);
+            expected.push(store.put_bytes(&data).await.unwrap());
+        }
+        expected.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+        {
+            let mut objects = mock.objects.lock().unwrap();
+            objects.insert(
+                format!("{BUCKET}/{PREFIX}/blobs/sha256/zz/not-a-hash"),
+                vec![1],
+            );
+            // Right hash, wrong shard: not a canonical key.
+            let misplaced = sigv4::sha256_hex(b"misplaced");
+            objects.insert(
+                format!("{BUCKET}/{PREFIX}/blobs/sha256/00/{misplaced}"),
+                vec![2],
+            );
+            objects.insert(format!("{BUCKET}/other-tenant/blobs/x"), vec![3]);
+        }
+        mock.list_page.store(2, Ordering::Relaxed);
+        mock.take_log();
+        let listed = store.list_blobs().await.unwrap();
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|blob| (blob.sha256.clone(), blob.size_bytes))
+            .collect();
+        let want: Vec<_> = expected
+            .iter()
+            .map(|meta| (meta.sha256.clone(), meta.size_bytes))
+            .collect();
+        assert_eq!(summary, want);
+        assert!(
+            listed
+                .iter()
+                .all(|blob| blob.modified_unix_secs == 1_704_164_645)
+        );
+        let log = mock.take_log();
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert!(
+            log.iter()
+                .all(|line| line.starts_with(&format!("GET /{BUCKET}?")))
+        );
+        assert!(log[1].contains("continuation-token="), "{log:?}");
+    }
+
+    #[test]
+    fn s3_error_documents_are_parsed_by_root_element() {
+        let error = S3ErrorBody::parse(
+            b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>\
+              <Code>NoSuchKey</Code><Message>The key &lt;k&gt; does not exist</Message>\
+              <Resource>/b/k</Resource><RequestId>R1</RequestId></Error>",
+        )
+        .unwrap();
+        assert_eq!(error.code, "NoSuchKey");
+        assert_eq!(error.message, "The key <k> does not exist");
+        assert_eq!(error.resource.as_deref(), Some("/b/k"));
+        assert_eq!(error.request_id.as_deref(), Some("R1"));
+        assert!(!error.is_retryable());
+        let attrs =
+            S3ErrorBody::parse(br#"<Error xmlns="urn:x"><Code>SlowDown</Code></Error>"#).unwrap();
+        assert!(attrs.is_retryable());
+        // A success document that merely contains `<Error>` text is not an error.
+        for not_error in [
+            &b"<CompleteMultipartUploadResult><Key>a<Error>b</Error></Key></CompleteMultipartUploadResult>"[..],
+            b"<ListBucketResult><Contents><Key>Error</Key></Contents></ListBucketResult>",
+            b"plain text <Error>",
+            b"<Errors><Code>x</Code></Errors>",
+            b"",
+            b"\xff\xfe",
+        ] {
+            assert_eq!(S3ErrorBody::parse(not_error), None, "{not_error:?}");
+        }
+        let err = s3_error(
+            StatusCode::NOT_FOUND,
+            b"<Error><Code>NoSuchBucket</Code><Message>gone</Message><RequestId>abc</RequestId></Error>",
+            "HeadObject",
+        );
+        assert_eq!(
+            err,
+            BlobError::S3 {
+                status: 404,
+                message: "HeadObject: NoSuchBucket: gone (request id abc)".into()
+            }
+        );
+        let plain = s3_error(StatusCode::BAD_GATEWAY, b"  upstream down ", "GetObject");
+        assert_eq!(
+            plain,
+            BlobError::S3 {
+                status: 502,
+                message: "GetObject: upstream down".into()
+            }
+        );
+        let empty = s3_error(StatusCode::SERVICE_UNAVAILABLE, b"", "PutObject");
+        assert!(
+            matches!(empty, BlobError::S3 { message, .. } if message == "PutObject: Service Unavailable")
+        );
+    }
+
+    #[test]
+    fn last_modified_timestamps_parse_strictly() {
+        assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_iso8601_utc("2024-01-02T03:04:05.000Z"),
+            Some(1_704_164_645)
+        );
+        assert_eq!(parse_iso8601_utc("2000-02-29T23:59:59Z"), Some(951_868_799));
+        for bad in [
+            "",
+            "2024-01-02 03:04:05Z",
+            "2024-01-02T03:04:05",
+            "2024-13-02T03:04:05Z",
+            "2024-01-02T24:00:00Z",
+            "2024-01-02T03:04:05.x1Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(parse_iso8601_utc(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn retry_backoff_doubles_up_to_the_cap() {
+        let policy = RetryPolicy::DEFAULT;
+        assert_eq!(policy.attempts, 4);
+        assert_eq!(policy.delay(0), Duration::from_millis(100));
+        assert_eq!(policy.delay(1), Duration::from_millis(200));
+        assert_eq!(policy.delay(2), Duration::from_millis(400));
+        assert_eq!(policy.delay(10), Duration::from_secs(2));
+        assert_eq!(policy.delay(u32::MAX), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn digest_parts_hashes_the_file_and_each_part_in_one_pass() {
+        let dir = temp_dir();
+        let src = dir.join("parts.bin");
+        let part = DEFAULT_STREAM_CHUNK_BYTES;
+        let data = pattern_bytes(2 * part + 123, 9);
+        std::fs::write(&src, &data).unwrap();
+        let digest = digest_parts(&src).await.unwrap();
+        assert_eq!(digest.sha256, sigv4::sha256_hex(&data));
+        assert_eq!(digest.size_bytes, u64::try_from(data.len()).unwrap());
+        assert_eq!(digest.part_size, u64::try_from(part).unwrap());
+        let want: Vec<String> = data.chunks(part).map(sigv4::sha256_hex).collect();
+        assert_eq!(digest.parts, want);
+        assert_eq!(digest.part_len(0), u64::try_from(part).unwrap());
+        assert_eq!(digest.part_len(2), 123);
     }
 
     #[tokio::test]

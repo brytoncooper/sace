@@ -216,6 +216,8 @@ module commit {
   var lostUpdate: bool
   var badReject: bool
   var rebased: bool
+  // One-step witness: the agent whose commit/check was rejected by the last step ("" = none).
+  var lastRejected: str
 
   pure val emptySnap: Snapshot = { syms: Map(), ctrs: Map() }
   pure val noTx: Tx = {
@@ -247,6 +249,7 @@ module commit {
       lostUpdate' = false,
       badReject' = false,
       rebased' = false,
+      lastRejected' = "",
     }
   }
 
@@ -262,7 +265,7 @@ module commit {
       writes: w, derivedWrites: Map(), orderTouched: touchedCtrs, retries: 0,
     }),
     main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate,
-    badReject' = badReject, rebased' = rebased,
+    badReject' = badReject, rebased' = rebased, lastRejected' = "",
   }
 
   /// Edit g's body: fragile/normal, add local "x", or drop/keep call to f.
@@ -400,17 +403,32 @@ module commit {
       tx' = tx.set(a, { ...t, base: main, checked: main, writes: adapted, retries: 0 }),
       rebased' = true,
       main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate, badReject' = badReject,
+      lastRejected' = "",
     }
   }
 
+  /// A rejected check or commit leaves the tx OPEN (Rust `CommitEngine::commit` tx survival):
+  /// staged writes, base pin and checked snapshot stay; it returns to `NeedsCheck` with a fresh
+  /// retry budget so the agent can fix, `rebase_tx`, retry, or `abort`.
   action reject(a: str, ownTypeError: bool): bool = {
     val t = tx.get(a)
     val hasCause = ownTypeError or main != t.base
     all {
-      tx' = tx.set(a, noTx),
+      tx' = tx.set(a,
+        if (BUG == "drop tx on reject") noTx
+        else { ...t, phase: NeedsCheck, derivedWrites: Map(), retries: 0 }),
       badReject' = (badReject or not(hasCause)),
       main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate, rebased' = rebased,
+      lastRejected' = a,
     }
+  }
+
+  /// Explicit `abort`: the only way (besides a landed commit) to close an open tx.
+  action abort(a: str): bool = all {
+    tx.get(a).phase != Idle,
+    tx' = tx.set(a, noTx),
+    main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate,
+    badReject' = badReject, rebased' = rebased, lastRejected' = "",
   }
 
   /// Phase 1 (outside lock): compute derived contracts & run scoped adapter validation.
@@ -422,7 +440,7 @@ module commit {
       if (BUG == "skip type-check" or txValidate(t.checked, t.writes, dw, t.orderTouched)) all {
         tx' = tx.set(a, { ...t, derivedWrites: dw, phase: Checked }),
         main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate,
-        badReject' = badReject, rebased' = rebased,
+        badReject' = badReject, rebased' = rebased, lastRejected' = "",
       } else reject(a, t.retries == 0),
     }
   }
@@ -517,7 +535,7 @@ module commit {
             phase: if (BUG == "trust old check") Checked else NeedsCheck,
           }),
           main' = main, commitSeq' = commitSeq, lostUpdate' = lostUpdate,
-          badReject' = badReject, rebased' = rebased,
+          badReject' = badReject, rebased' = rebased, lastRejected' = "",
         }
       else all {
         main' = applyWrites(main, stampedWrites, stampedDerived, t.orderTouched, nextSeq),
@@ -526,6 +544,7 @@ module commit {
         lostUpdate' = (lostUpdate or conflictNow),
         badReject' = badReject,
         rebased' = rebased,
+        lastRejected' = "",
       },
     }
   }
@@ -544,6 +563,7 @@ module commit {
       rebaseTx(a),
       check(a),
       commit(a),
+      abort(a),
     }
   }
 
@@ -556,6 +576,13 @@ module commit {
   }
 
   val mainIsSound = fullValid(main)
+
+  /// Tx survival: a rejected tx is still open (`NeedsCheck`) with its staged writes.
+  val rejectedTxSurvives =
+    lastRejected == "" or and {
+      tx.get(lastRejected).phase == NeedsCheck,
+      tx.get(lastRejected).writes.keys().size() > 0,
+    }
 
   // ── Observations (fast reachability checks) ──────────────────────────────
 
@@ -601,9 +628,19 @@ module bugTrustOldCheck     { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUN
 module bugSkipDerived       { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip derived in phase2").* }
 module bugSkipStructParent  { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "skip structural parent impact").* }
 module bugBlindReorder      { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "blind phase2 reorder").* }
+module bugDropTxOnReject    { import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 2, MAX_RETRIES = 1, BUG = "drop tx on reject").* }
 
+/// Conformance harness replayed against the Rust `CommitEngine` (`crates/sace-sim/tests/it/
+/// quint_conformance.rs`). Every step is ONE public API call with its observed outcome.
+///
+/// `MAX_RETRIES = 0`: the model splits Phase 1 (`check`) from one Phase 2 attempt (`commit`),
+/// whereas Rust `CommitEngine::commit` runs Phase 1 + Phase 2 and its bounded stale-retry loop
+/// internally. With a zero retry budget a model `commit` is exactly one Rust commit attempt
+/// (`CommitEngine::new(0)`): a stale tx is rejected with `RetriesExhausted` and, like every
+/// rejection, SURVIVES (still open, `NeedsCheck`) until an explicit `abort`. The retry loop itself
+/// is covered by the core configurations above.
 module commitConformance {
-  import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 4, MAX_RETRIES = 1, BUG = "none").*
+  import commit(AGENTS = Set("A", "B"), ADAPTER_SOUND = true, MAX_COMMITS = 12, MAX_RETRIES = 0, BUG = "none").*
 
   var traceStep: int
   var traceOp: (str, str, str, str)
@@ -622,40 +659,66 @@ module commitConformance {
     traceOutcome' = outcome,
   }
 
+  /// `begin_tx` + `stage_write` of g with one local variable.
   action localEdit(a: str, local: str): bool = all {
     begin(a, Map("g" -> { ...main.syms.get("g"), locals: Set(local) }), Set()),
     record(("local", a, "g", local), "Ok"),
   }
 
-  action checkEdit(a: str): bool = all {
-    check(a),
-    record(("check", a, "", ""), "Ok"),
+  /// `begin_tx` + `stage_write` renaming f.
+  action renameEdit(a: str, name: str): bool = all {
+    begin(a, Map("f" -> { ...main.syms.get("f"), name: name }), Set()),
+    record(("rename", a, "f", name), "Ok"),
   }
 
-  action commitEdit(a: str): bool = all {
-    commit(a),
-    record(("commit", a, "", ""), if (hasWriteConflict(tx.get(a))) "WriteConflict" else "Ok"),
+  /// Phase 1 (`phase1_check_full`): a failed check is `ValidationFailed` and the tx survives.
+  action checkEdit(a: str): bool = {
+    val t = tx.get(a)
+    val ok = txValidate(t.checked, t.writes, computeDerived(t.checked, t.writes), t.orderTouched)
+    all {
+      check(a),
+      record(("check", a, "", ""), if (ok) "Ok" else "ValidationFailed"),
+    }
   }
 
-  // The full model only enables successful rebases. Observe the disabled guard
-  // as a rejected API attempt so the trace can assert that it leaves the tx intact.
+  /// One Rust commit attempt; Phase 2 guards in Rust's order.
+  action commitEdit(a: str): bool = {
+    val t = tx.get(a)
+    val outcome =
+      if (hasWriteConflict(t)) "WriteConflict"
+      else if (hasScopeCollision(t)) "ScopeCollision"
+      else if (isStale(t)) "RetriesExhausted"
+      else "Ok"
+    all {
+      commit(a),
+      record(("commit", a, "", ""), outcome),
+    }
+  }
+
+  // The full model only enables successful rebases. Rust `rebase_tx` on a write conflict is
+  // an observable API call that returns `WriteConflict` and leaves the tx untouched, so the
+  // harness records it as that rejected call with every variable unchanged.
   action rebaseEdit(a: str): bool = {
     val conflict = hasWriteConflict(tx.get(a))
     all {
       if (conflict) all {
         main' = main, tx' = tx, commitSeq' = commitSeq,
         lostUpdate' = lostUpdate, badReject' = badReject, rebased' = rebased,
+        lastRejected' = "",
       } else rebaseTx(a),
       record(("rebase", a, "", ""), if (conflict) "WriteConflict" else "Ok"),
     }
   }
 
+  action abortEdit(a: str): bool = all {
+    abort(a),
+    record(("abort", a, "", ""), "Ok"),
+  }
+
+  /// Hand-scripted schedule behind the checked-in fixture `traces/commit_conformance.itf.json`.
   action traceNext =
     if (traceStep == 0) localEdit("A", "first")
-    else if (traceStep == 1) all {
-      begin("B", Map("f" -> { ...main.syms.get("f"), name: "x" }), Set()),
-      record(("rename", "B", "f", "x"), "Ok"),
-    }
+    else if (traceStep == 1) renameEdit("B", "x")
     else if (traceStep == 2) checkEdit("B")
     else if (traceStep == 3) commitEdit("B")
     else if (traceStep == 4) rebaseEdit("A")
@@ -667,5 +730,26 @@ module commitConformance {
     else if (traceStep == 10) checkEdit("B")
     else if (traceStep == 11) commitEdit("A")
     else if (traceStep == 12) rebaseEdit("B")
-    else all { traceStep == 13, commitEdit("B") }
+    // The rejected commit leaves B's tx open; only the explicit abort closes it.
+    else if (traceStep == 13) commitEdit("B")
+    else all { traceStep == 14, abortEdit("B") }
+
+  /// Unscripted schedules (`./check.sh itf`): any interleaving of API calls by A and B whose
+  /// Rust mapping is exact. Shadowing locals (`f`, `x` after a rename) and renaming f onto `g`
+  /// drive `ValidationFailed`; concurrent edits drive `WriteConflict` and stale commits drive
+  /// `RetriesExhausted`. Some call is always enabled (begin while idle, abort while open), so
+  /// random runs never deadlock within `MAX_COMMITS`.
+  action fuzzNext = {
+    nondet a = AGENTS.oneOf()
+    nondet local = Set("left", "x", "f").oneOf()
+    nondet name = Set("x", "y", "g").oneOf()
+    any {
+      all { main.syms.get("g").locals != Set(local), localEdit(a, local) },
+      all { main.syms.get("f").name != name, renameEdit(a, name) },
+      checkEdit(a),
+      commitEdit(a),
+      all { tx.get(a).phase == NeedsCheck, main != tx.get(a).base, rebaseEdit(a) },
+      abortEdit(a),
+    }
+  }
 }

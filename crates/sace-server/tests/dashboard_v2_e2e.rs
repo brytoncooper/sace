@@ -134,6 +134,28 @@ impl TestServer {
             .expect("serve dashboard request")
     }
 
+    /// One raw `application/octet-stream` request (streaming upload chunks).
+    async fn request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        bytes: &[u8],
+    ) -> Response {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(bytes.to_vec()))
+            .expect("build raw request");
+        self.router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("serve raw request")
+    }
+
     async fn repo_status(&self, repo_id: &str, token: &str) -> Value {
         let response = self
             .request(Method::GET, "/v1/status", Some(token), None)
@@ -221,42 +243,86 @@ async fn folder_upload_creates_git_repo_and_imports_symbols() {
     let server = TestServer::new();
     let admin = server.token("upload-admin", Role::Admin);
     let committer = server.token("upload-committer", Role::Commit);
-    let upload = "/v1/repos/upload";
+    let open = json!({ "repo_id": "uploaded", "init_git": true });
     let manifest =
         b"[package]\nname = \"upload-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     let source = b"pub fn answer() -> u32 { 42 }\n";
-    let project = json!({
-        "repo_id": "uploaded",
-        "init_git": true,
-        "files": [
-            { "path": "Cargo.toml", "content_base64": base64(manifest) },
-            { "path": "src/lib.rs", "content_base64": base64(source) },
-        ],
-    });
+
+    // The legacy Base64 JSON upload was removed: only the streaming API creates repos.
+    let legacy = server
+        .request(
+            Method::POST,
+            "/v1/repos/upload",
+            Some(&admin),
+            Some(json!({ "repo_id": "uploaded", "files": [] })),
+        )
+        .await;
+    assert!(
+        matches!(
+            legacy.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ),
+        "legacy upload route still answers {}",
+        legacy.status()
+    );
+    let reserved = server
+        .request(
+            Method::POST,
+            "/v1/repos/uploads",
+            Some(&admin),
+            Some(json!({ "repo_id": "upload" })),
+        )
+        .await;
+    assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
 
     let denied = server
         .request(
             Method::POST,
-            upload,
+            "/v1/repos/uploads",
             Some(&committer),
-            Some(project.clone()),
+            Some(open.clone()),
         )
         .await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let traversal = json!({
-        "repo_id": "invalid-upload",
-        "init_git": true,
-        "files": [{ "path": "../escape.rs", "content_base64": base64(source) }],
-    });
+
+    let opened = server
+        .request(Method::POST, "/v1/repos/uploads", Some(&admin), Some(open))
+        .await;
+    let session = json_response(opened, StatusCode::CREATED).await;
+    let upload_id = session["upload_id"].as_str().expect("upload_id").to_owned();
+    let files = format!("/v1/repos/uploads/{upload_id}/files");
+    let put = |path: &str, bytes: &[u8]| {
+        format!(
+            "{files}?path={path}&offset=0&total={}&final=true",
+            bytes.len()
+        )
+    };
+
     let rejected = server
-        .request(Method::POST, upload, Some(&admin), Some(traversal))
+        .request_bytes(Method::PUT, &put("../escape.rs", source), &admin, source)
         .await;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-
-    let created = server
-        .request(Method::POST, upload, Some(&admin), Some(project))
+    let denied = server
+        .request_bytes(Method::PUT, &put("src/lib.rs", source), &committer, source)
         .await;
-    let receipt = json_response(created, StatusCode::CREATED).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    for (path, bytes) in [("Cargo.toml", &manifest[..]), ("src/lib.rs", &source[..])] {
+        let staged = server
+            .request_bytes(Method::PUT, &put(path, bytes), &admin, bytes)
+            .await;
+        let receipt = json_response(staged, StatusCode::OK).await;
+        assert_eq!(receipt["file"]["complete"], true, "{path}: {receipt}");
+    }
+    let completed = server
+        .request(
+            Method::POST,
+            &format!("/v1/repos/uploads/{upload_id}/complete"),
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+    let receipt = json_response(completed, StatusCode::ACCEPTED).await;
     assert_eq!(receipt["file_count"], 2, "{receipt}");
     assert_eq!(receipt["import_started"], true, "{receipt}");
     tokio::time::timeout(Duration::from_secs(20), async {

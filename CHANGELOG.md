@@ -20,6 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Git option injection closed (#234):** remotes, branch names and revisions reach `git` only as validated `GitRemote` / `GitRefName` / `GitRev` values, `rev-parse` runs after `--end-of-options`, an option-like `pull_from_git` `from` (`--all`, `-q`, `--git-dir=...`) is refused, and an MCP server without a registered `repo_root` refuses `pull_from_git` instead of pulling into any host path.
 - **S3 TLS trust (#244):** `https://` S3 endpoints read the OS trust store in process through `rustls-native-certs` (macOS keychain trust settings honored, so *Never Trust* roots stay untrusted) instead of shelling out to `/usr/bin/security` or PowerShell.
 
+### Removed
+- **Legacy Base64 JSON upload:** `POST /v1/repos/upload` (single-shot and `chunk_index` chunked Base64 bodies, 140 MiB request limit) is gone; folder uploads use only the content-addressed raw binary streaming API (`POST /v1/repos/uploads`, `PUT .../files`, `POST .../complete`, see `docs/BLOB_STORAGE.md`). `upload` stays a reserved repository id.
+
 ### Fixed
 - **Atomic Git sync (#246):** `sync_from_git` lands its commit, ref CAS, Git SHA mapping and tracking cursor in one `SqliteStore` transaction (`ObjectStore::commit_git_sync`); the un-collected `\0sace.git-sync:` recovery rows are no longer written and are retired when a database is opened.
 - **Bounded subprocesses (#236, #237):** `sace-host::wait_bounded` measures its deadline on the monotonic clock, and the Git bridge and Lean adapter kill a timed-out child's whole process tree.
