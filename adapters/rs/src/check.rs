@@ -1129,12 +1129,15 @@ impl Mirror {
 }
 
 /// One workspace member from `cargo metadata`: its name, its directory relative to the workspace
-/// root (`""` for a root package) and the workspace members it depends on (any kind).
+/// root (`""` for a root package), the workspace members it depends on (any kind), whether it
+/// builds a `proc-macro` target, and the workspace-relative paths of any `custom-build` targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Member {
     name: String,
     dir: String,
     deps: BTreeSet<String>,
+    is_proc_macro: bool,
+    build_scripts: BTreeSet<String>,
 }
 
 /// The `-p` selection of one workspace check.
@@ -1211,18 +1214,56 @@ impl PackageScope {
                 })
                 .filter(|n| n != name)
                 .collect();
+            let mut is_proc_macro = false;
+            let mut build_scripts = BTreeSet::new();
+            for target in p["targets"].as_array().into_iter().flatten() {
+                let kinds = target["kind"].as_array().into_iter().flatten();
+                for kind in kinds.filter_map(Value::as_str) {
+                    if kind == "proc-macro" {
+                        is_proc_macro = true;
+                    }
+                    if kind == "custom-build"
+                        && let Some(src_path) = target["src_path"].as_str()
+                    {
+                        let src_path = canon(Path::new(src_path));
+                        if let Ok(rel_src) = src_path.strip_prefix(&ws_root) {
+                            build_scripts.insert(rel_src.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+            }
             out.push(Member {
                 name: name.clone(),
                 dir: rel,
                 deps,
+                is_proc_macro,
+                build_scripts,
             });
         }
         Some(out)
     }
 
+    /// Whether `rel` is a build script or a non-`src/` Rust helper inside a member that has a
+    /// `custom-build` target.
+    fn is_build_script_file(member: &Member, rel: &str) -> bool {
+        if rel == "build.rs" || rel.ends_with("/build.rs") || member.build_scripts.contains(rel) {
+            return true;
+        }
+        if member.build_scripts.is_empty() {
+            return false;
+        }
+        let in_src = if member.dir.is_empty() {
+            rel.starts_with("src/")
+        } else {
+            rel.starts_with(&format!("{}/src/", member.dir))
+        };
+        !in_src
+    }
+
     /// Select the owners of all touched files, expanding through reverse dependencies unless
-    /// the caller has certified that every changed crate's contract is unchanged. Unknown
-    /// ownership or build configuration requires a workspace check.
+    /// the caller has certified that every changed crate's contract is unchanged and no touched
+    /// member is a proc-macro crate or build script. Unknown ownership or build configuration
+    /// requires a workspace check.
     fn affected(
         members: &[(String, String)],
         graph: &[Member],
@@ -1232,11 +1273,18 @@ impl PackageScope {
         if touched.is_empty() || touched.iter().any(|t| Self::is_build_config(t)) {
             return None;
         }
-        let mut out: BTreeSet<String> = touched
-            .iter()
-            .map(|rel| Self::owner_of(members, rel).map(str::to_owned))
-            .collect::<Option<_>>()?;
-        if direct_only {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        let mut safe_direct = direct_only;
+        for rel in touched {
+            let owner = Self::owner_of(members, rel)?;
+            if let Some(member) = graph.iter().find(|m| m.name == owner)
+                && (member.is_proc_macro || Self::is_build_script_file(member, rel))
+            {
+                safe_direct = false;
+            }
+            out.insert(owner.to_owned());
+        }
+        if safe_direct {
             return Some(out);
         }
         let mut frontier: Vec<String> = out.iter().cloned().collect();
@@ -1277,7 +1325,15 @@ impl PackageScope {
             .iter()
             .map(|m| (m.dir.clone(), m.name.clone()))
             .collect();
-        let direct_only = ctx.hints.direct_packages_only && ctx.deleted.is_empty();
+        // Non-`.rs` compile-time inputs (e.g. `include!`/`include_str!`/`include_bytes!` assets)
+        // in the mirror can alter macro/const/item expansion in downstream crates, so fail closed
+        // to reverse-impact scoping whenever any non-build-config non-`.rs` projection is present.
+        let has_non_rust_input = ctx
+            .projections
+            .keys()
+            .any(|p| !p.ends_with(".rs") && !Self::is_build_config(p));
+        let direct_only =
+            ctx.hints.direct_packages_only && ctx.deleted.is_empty() && !has_non_rust_input;
         let selected = Self::affected(&members, &graph, &rel, direct_only)?;
         if selected.len() >= members.len() {
             return None;
@@ -2533,21 +2589,28 @@ fn validate_inner(
     // A changed file that cannot be attributed (an unroutable tombstone) or build configuration
     // (a `Cargo.toml` / `Cargo.lock` container of another language) keeps `--workspace`.
     let mut unscoped = false;
+    let mut direct_packages_only = hints.direct_packages_only && !to_check.is_empty();
     for sid in to_check {
         let Some(sv) = snap.symbols.get(sid) else {
+            direct_packages_only = false;
             continue;
         };
         if let Some(c) = snap.containers.get(&sv.container_id)
             && PackageScope::is_build_config(&c.path_meta)
         {
             unscoped = true;
+            direct_packages_only = false;
             let path = compiler_path(&c.path_meta);
             if let Ok(manifest) = manifest_for_file(state, legacy.as_deref(), &root.join(&path)) {
                 groups.entry(manifest).or_default().0 = true;
             }
         }
         if sv.language != "rust" {
+            direct_packages_only = false;
             continue;
+        }
+        if direct_packages_only && !is_direct_only_safe_rust_symbol(snap, sv) {
+            direct_packages_only = false;
         }
         // Deleted symbols are grouped too: a delete inside a nested workspace must be checked
         // against THAT workspace even when no live symbol of it is in `to_check`. A whole-file
@@ -2615,7 +2678,9 @@ fn validate_inner(
             deleted: &deleted,
             all_targets,
             touched: (!unscoped).then_some(&touched),
-            hints,
+            hints: ValidateHints {
+                direct_packages_only,
+            },
         };
         let manifest_count = v.manifest_dirs.len();
         diags.extend(validate_group(state, v, &ctx));
@@ -2624,6 +2689,81 @@ fn validate_inner(
         }
     }
     diags
+}
+
+/// Whether a Rust symbol's body edit is guaranteed not to alter downstream crate compilation when
+/// its syntactic contract surface is unchanged.
+///
+/// Fails closed (returns `false`) for:
+/// - dead or non-Rust symbols,
+/// - non-function items (`mod`, `const`, `static`, `type`, `struct`, `enum`, `trait`, `impl`,
+///   macros, etc. — e.g. `const` initializers and inline `mod { ... }` bodies affect downstream
+///   crates even when `extract::surface_for` is unchanged),
+/// - `trait` default methods (downstream impls inherit their bodies),
+/// - `const fn` (body changes affect downstream const evaluation),
+/// - `async fn` and return-position `impl Trait` (body changes alter inferred opaque auto-traits
+///   like `Send`/`Sync` and lifetime captures), and
+/// - `#[proc_macro*]` functions (token expansion affects downstream crates).
+fn is_direct_only_safe_rust_symbol(snap: &Snapshot, sv: &crate::model::SymbolVersion) -> bool {
+    if !sv.alive || sv.language != "rust" {
+        return false;
+    }
+    let has_proc_macro_attr = |attrs: &[syn::Attribute]| {
+        attrs.iter().any(|attr| {
+            attr.path().segments.last().is_some_and(|seg| {
+                matches!(
+                    seg.ident.to_string().as_str(),
+                    "proc_macro" | "proc_macro_derive" | "proc_macro_attribute"
+                )
+            })
+        })
+    };
+    let sig_is_safe = |sig: &syn::Signature| {
+        if sig.constness.is_some() || sig.asyncness.is_some() {
+            return false;
+        }
+        match &sig.output {
+            syn::ReturnType::Default => true,
+            syn::ReturnType::Type(_, ty) => !type_contains_impl_trait(ty),
+        }
+    };
+    if let Some(parent_id) = &sv.parent_id {
+        let parent_is_impl = snap
+            .symbols
+            .get(parent_id)
+            .is_some_and(|parent| parent.kind == "impl");
+        if !parent_is_impl {
+            return false;
+        }
+        let Ok(syn::ImplItem::Fn(method)) = crate::extract::parse_impl_member(&sv.body) else {
+            return false;
+        };
+        !has_proc_macro_attr(&method.attrs) && sig_is_safe(&method.sig)
+    } else {
+        let Ok(syn::Item::Fn(func)) = crate::extract::parse_single_item(&sv.body) else {
+            return false;
+        };
+        !has_proc_macro_attr(&func.attrs) && sig_is_safe(&func.sig)
+    }
+}
+
+/// Whether `ty` contains any return-position `impl Trait` opaque type.
+fn type_contains_impl_trait(ty: &syn::Type) -> bool {
+    use syn::visit::{self, Visit};
+
+    struct Finder {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_type_impl_trait(&mut self, _: &'ast syn::TypeImplTrait) {
+            self.found = true;
+        }
+    }
+
+    let mut finder = Finder { found: false };
+    visit::visit_type(&mut finder, ty);
+    finder.found
 }
 
 /// Validate one manifest group: lock its scratch and target dirs (in that order, released before
@@ -4131,6 +4271,174 @@ mod scope_tests {
         assert_eq!(
             fallback.to_json()["packages"],
             json!(["base", "leaf", "mid", "tool"])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_only_fails_closed_for_build_scripts_proc_macros_and_non_rust_inputs() {
+        if std::env::var("SACE_RS_SCOPE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        // 1. Package graph checks: proc-macro crate and custom-build targets expand to reverse
+        // dependents even when `direct_only == true`.
+        let members = vec![
+            ("crates/macro_crate".to_string(), "macro_crate".to_string()),
+            ("crates/gen".to_string(), "gen".to_string()),
+            ("crates/app".to_string(), "app".to_string()),
+            ("crates/other".to_string(), "other".to_string()),
+        ];
+        let graph = vec![
+            Member {
+                name: "macro_crate".into(),
+                dir: "crates/macro_crate".into(),
+                deps: BTreeSet::new(),
+                is_proc_macro: true,
+                build_scripts: BTreeSet::new(),
+            },
+            Member {
+                name: "gen".into(),
+                dir: "crates/gen".into(),
+                deps: BTreeSet::new(),
+                is_proc_macro: false,
+                build_scripts: set(&["crates/gen/custom_build.rs"]),
+            },
+            Member {
+                name: "app".into(),
+                dir: "crates/app".into(),
+                deps: set(&["macro_crate", "gen"]),
+                is_proc_macro: false,
+                build_scripts: BTreeSet::new(),
+            },
+            Member {
+                name: "other".into(),
+                dir: "crates/other".into(),
+                deps: BTreeSet::new(),
+                is_proc_macro: false,
+                build_scripts: BTreeSet::new(),
+            },
+        ];
+        assert_eq!(
+            PackageScope::affected(
+                &members,
+                &graph,
+                &set(&["crates/macro_crate/src/lib.rs"]),
+                true
+            ),
+            Some(set(&["app", "macro_crate"])),
+            "proc-macro crate must always expand to reverse dependents"
+        );
+        assert_eq!(
+            PackageScope::affected(
+                &members,
+                &graph,
+                &set(&["crates/gen/custom_build.rs"]),
+                true
+            ),
+            Some(set(&["app", "gen"])),
+            "custom-build target must expand to reverse dependents"
+        );
+        assert_eq!(
+            PackageScope::affected(
+                &members,
+                &graph,
+                &set(&["crates/gen/build_helper.rs"]),
+                true
+            ),
+            Some(set(&["app", "gen"])),
+            "non-src helper in a crate with a build script must expand to reverse dependents"
+        );
+        assert_eq!(
+            PackageScope::affected(&members, &graph, &set(&["crates/gen/src/lib.rs"]), true),
+            Some(set(&["gen"])),
+            "regular src/ file inside a crate with a build script keeps direct-only"
+        );
+
+        // 2. Real workspace with non-`.rs` compile-time input in `projections`: `direct_packages_only`
+        // must fail closed to reverse dependents of `base`.
+        let dir = workspace("direct_non_rs");
+        let mut snap = import::import_repo(&dir).unwrap();
+        let mut state = state_for(&dir);
+        let base = sym(&snap, "crates/base/src/lib.rs", "base");
+        let to_check = edit(&mut snap, &base, "pub fn base() -> u32 { 3 }");
+        add_input(&mut snap, "crates/base/assets/data.txt", "abc");
+        let v = validate_scoped_with_hints(
+            &mut state,
+            &snap,
+            &to_check,
+            Engine::Cargo,
+            ValidateHints {
+                direct_packages_only: true,
+            },
+        );
+        assert!(v.diagnostics.is_empty(), "{:?}", v.to_json());
+        assert_eq!(
+            v.to_json()["packages"],
+            json!(["base", "leaf", "mid", "tool"]),
+            "non-`.rs` compile-time projection must disable direct-only narrowing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_only_symbol_guardrails_reject_contract_blind_spots() {
+        let dir = workspace("direct_ast");
+        write(
+            &dir,
+            "crates/base/src/lib.rs",
+            concat!(
+                "pub fn plain() -> u32 { 1 }\n",
+                "pub const fn cfn() -> u32 { 1 }\n",
+                "pub async fn afn() -> u32 { 1 }\n",
+                "pub fn rpit() -> impl Copy { 1u32 }\n",
+                "pub fn nested_rpit() -> Option<impl Copy> { Some(1u32) }\n",
+                "pub const LIMIT: usize = 4;\n",
+                "pub mod inline_mod { pub fn inner() -> u32 { 1 } }\n",
+                "pub struct S;\n",
+                "impl S { pub fn method(&self) -> u32 { 1 } }\n",
+                "pub trait Tr { fn default_m(&self) -> u32 { 1 } }\n",
+            ),
+        );
+        let snap = import::import_repo(&dir).unwrap();
+        let is_safe = |name: &str| {
+            let sid = sym(&snap, "crates/base/src/lib.rs", name);
+            is_direct_only_safe_rust_symbol(&snap, &snap.symbols[&sid])
+        };
+        assert!(
+            is_safe("plain"),
+            "plain fn body edit is safe for direct-only"
+        );
+        assert!(
+            is_safe("method"),
+            "plain inherent impl method body edit is safe for direct-only"
+        );
+        for unsafe_sym in [
+            "cfn",
+            "afn",
+            "rpit",
+            "nested_rpit",
+            "LIMIT",
+            "inline_mod",
+            "Tr",
+        ] {
+            assert!(
+                !is_safe(unsafe_sym),
+                "{unsafe_sym} must fail closed (cannot use direct-only narrowing)"
+            );
+        }
+        // A child method whose parent is a `trait` (not an `impl`) must also fail closed.
+        let mut trait_child = snap.symbols[&sym(&snap, "crates/base/src/lib.rs", "method")].clone();
+        trait_child.parent_id = Some(sym(&snap, "crates/base/src/lib.rs", "Tr"));
+        assert!(
+            !is_direct_only_safe_rust_symbol(&snap, &trait_child),
+            "trait default method must fail closed"
+        );
+        // A `#[proc_macro]` function must fail closed even in a non-proc-macro test snapshot.
+        let mut pm_fn = snap.symbols[&sym(&snap, "crates/base/src/lib.rs", "plain")].clone();
+        pm_fn.body = "#[proc_macro]\npub fn pm(ts: u32) -> u32 { ts }".into();
+        assert!(
+            !is_direct_only_safe_rust_symbol(&snap, &pm_fn),
+            "#[proc_macro] function must fail closed"
         );
         let _ = fs::remove_dir_all(&dir);
     }

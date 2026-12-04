@@ -272,6 +272,27 @@ fn write_file_defers_validation_to_commit_unless_requested() {
         inline["advisory_diagnostics"][0]["message"],
         "rejected by the counting adapter"
     );
+
+    // Multi-symbol file with `validate: true` still runs validation exactly once (not once per symbol).
+    let before = calls.load(Ordering::Relaxed);
+    let multi = h.ok(
+        "write_file",
+        json!({
+            "tx_id": tx,
+            "path": "docs/multi.md",
+            "content": "# One\n\nA.\n\n## Two\n\nB.\n\n## Three\n\nC.\n",
+            "validate": true
+        }),
+    );
+    assert_eq!(ids(&multi["created_symbols"]).len(), 3, "{multi}");
+    assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+    assert_eq!(multi["validated"], json!(true), "{multi}");
+
+    // Non-boolean `validate` parameter fails closed as `invalid_params`.
+    h.refused(
+        json!({ "tx_id": tx, "path": "bad.txt", "content": "x\n", "validate": "yes" }),
+        "invalid_params",
+    );
 }
 
 fn container_at<'a>(snap: &'a Snapshot, path: &str) -> &'a sace_model::Container {
