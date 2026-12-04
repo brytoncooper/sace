@@ -439,6 +439,16 @@ impl LanguageAdapter for RemoteCompilerAdapter {
         self.pool
             .validate(overlay_snapshot, to_check, self.local.soundness_mode())
     }
+    /// The remote validation protocol carries no hints, so a hinted check runs the full remote
+    /// validation: hints only ever narrow a check, and ignoring them is fail-closed.
+    fn validate_scoped_with_hints(
+        &self,
+        overlay_snapshot: &Snapshot,
+        to_check: &BTreeSet<SymbolId>,
+        _hints: sace_engine::ValidationHints,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.validate_scoped(overlay_snapshot, to_check)
+    }
     fn project_container(
         &self,
         snapshot: &Snapshot,

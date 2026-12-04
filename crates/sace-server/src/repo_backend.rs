@@ -3374,6 +3374,14 @@ mod pooled_reads {
                 .get_containers_in_snapshot(snapshot_id, container_ids)
         }
 
+        fn get_container_slice(
+            &self,
+            snapshot_id: &str,
+            container_ids: &BTreeSet<ContainerId>,
+        ) -> Result<Snapshot, StoreError> {
+            self.0.get_container_slice(snapshot_id, container_ids)
+        }
+
         fn reverse_callers_in_snapshot(
             &self,
             snapshot_id: &str,
@@ -3400,6 +3408,22 @@ mod pooled_reads {
             self.0.find_container_by_path_in_snapshot(snapshot_id, path)
         }
 
+        fn find_container_by_path_prefix(
+            &self,
+            snapshot_id: &str,
+            prefix: &str,
+        ) -> Result<Option<ContainerId>, StoreError> {
+            self.0.find_container_by_path_prefix(snapshot_id, prefix)
+        }
+
+        fn symbols_named_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            names: &BTreeSet<String>,
+        ) -> Result<BTreeMap<SymbolId, SymbolVersion>, StoreError> {
+            self.0.symbols_named_in_snapshot(snapshot_id, names)
+        }
+
         fn grep_in_snapshot(
             &self,
             snapshot_id: &str,
@@ -3407,6 +3431,17 @@ mod pooled_reads {
             limit: usize,
         ) -> Result<Vec<SymbolVersion>, StoreError> {
             self.0.grep_in_snapshot(snapshot_id, pattern, limit)
+        }
+
+        fn grep_filtered_in_snapshot(
+            &self,
+            snapshot_id: &str,
+            pattern: &str,
+            path_prefix: &str,
+            limit: usize,
+        ) -> Result<Vec<SymbolVersion>, StoreError> {
+            self.0
+                .grep_filtered_in_snapshot(snapshot_id, pattern, path_prefix, limit)
         }
 
         fn changed_containers_between(
