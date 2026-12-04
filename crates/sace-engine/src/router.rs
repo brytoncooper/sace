@@ -1098,7 +1098,7 @@ impl LanguageAdapter for RouterAdapter {
         snapshot: &Snapshot,
         moves: &[ContainerMoveRequest],
     ) -> Result<MovePlan, String> {
-        let language = move_language(snapshot, moves)?;
+        let language = move_language(snapshot.containers.values(), moves)?;
         self.route(&language)?
             .plan_move_containers(&Self::language_view(snapshot, &language), moves)
     }
@@ -1106,18 +1106,31 @@ impl LanguageAdapter for RouterAdapter {
 
 /// The single language of every container a bulk move touches (`from_path` exact, else every
 /// container under it as a directory prefix).
-fn move_language(snapshot: &Snapshot, moves: &[ContainerMoveRequest]) -> Result<String, String> {
+pub fn move_language<'a>(
+    containers: impl IntoIterator<Item = &'a sace_model::Container>,
+    moves: &[ContainerMoveRequest],
+) -> Result<String, String> {
     if moves.is_empty() {
         return Err("plan_move_containers: `moves` is empty".into());
     }
+    let paths: BTreeMap<&str, &str> = containers
+        .into_iter()
+        .map(|c| (c.path_meta.as_str(), c.language.as_str()))
+        .collect();
     let mut languages: BTreeSet<&str> = BTreeSet::new();
     for m in moves {
         let from = m.from_path.trim_start_matches("./").trim_end_matches('/');
         let dir = format!("{from}/");
         let mut found = false;
-        for c in snapshot.containers.values() {
-            if c.path_meta == from || c.path_meta.starts_with(&dir) {
-                languages.insert(c.language.as_str());
+        if let Some(language) = paths.get(from) {
+            languages.insert(*language);
+            found = true;
+        } else {
+            for (_, language) in paths
+                .range(dir.as_str()..)
+                .take_while(|(path, _)| path.starts_with(&dir))
+            {
+                languages.insert(*language);
                 found = true;
             }
         }

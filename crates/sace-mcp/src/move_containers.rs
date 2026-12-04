@@ -3,8 +3,10 @@
 //! container / symbol primitives. Language-agnostic: every language rule lives in the adapter.
 
 use crate::{McpServer, str_param, tx_param};
-use sace_engine::{ContainerMoveRequest, LanguageAdapter, MovePlan, ObjectStore};
-use sace_model::{Container, Diagnostic, Snapshot, SymbolVersion};
+use sace_engine::{
+    CommitEngine, ContainerMoveRequest, LanguageAdapter, MemberIndex, MovePlan, ObjectStore,
+};
+use sace_model::{Container, Diagnostic, Snapshot};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,21 +33,6 @@ pub(crate) fn parse_moves(params: &Value) -> Result<Vec<ContainerMoveRequest>, S
             })
         })
         .collect()
-}
-
-/// Live members of `cid` in `snapshot`, in container order.
-fn live_members<'a>(snapshot: &'a Snapshot, cid: &str) -> Vec<&'a SymbolVersion> {
-    let mut out: Vec<&SymbolVersion> = snapshot
-        .symbols
-        .values()
-        .filter(|sv| sv.alive && sv.container_id == cid)
-        .collect();
-    out.sort_by(|a, b| {
-        a.order_rank
-            .cmp(&b.order_rank)
-            .then_with(|| a.symbol_id.cmp(&b.symbol_id))
-    });
-    out
 }
 
 impl McpServer {
@@ -85,11 +72,36 @@ impl McpServer {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         let moves = parse_moves(params)?;
-        let overlay = self
+        let tx = self
             .commit_engine
-            .tx_overlay_snapshot(store, tx_id)
-            .map_err(|e| e.to_string())?;
+            .active_tx(tx_id)
+            .ok_or_else(|| format!("tx not found: {tx_id}"))?;
+        let mut containers: BTreeMap<_, _> = store
+            .list_containers_in_snapshot(&tx.base_snapshot_id, "")
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| (c.container_id.clone(), c))
+            .collect();
+        containers.extend(tx.container_writes.clone());
+        containers.retain(|cid, _| !tx.deleted_containers.contains(cid));
+        let language = sace_engine::router::move_language(containers.values(), &moves)?;
+        let ids = containers
+            .values()
+            .filter(|c| c.language == language)
+            .map(|c| c.container_id.clone())
+            .collect();
+        let overlay =
+            CommitEngine::tx_overlay_containers(store, tx, &ids).map_err(|e| e.to_string())?;
         let plan = adapter.plan_move_containers(&overlay, &moves)?;
+        let paths: BTreeSet<&str> = containers.values().map(|c| c.path_meta.as_str()).collect();
+        for rename in &plan.container_renames {
+            if paths.contains(rename.to_path.as_str()) {
+                return Err(format!(
+                    "`{}` -> `{}`: a container already exists at the target path",
+                    rename.from_path, rename.to_path
+                ));
+            }
+        }
         if dry_run {
             return Ok(json!({ "dry_run": true, "staged": false, "plan": plan }));
         }
@@ -139,6 +151,7 @@ impl McpServer {
             .values()
             .map(|c| (c.path_meta.as_str(), c))
             .collect();
+        let index = MemberIndex::new(overlay);
         let moving: BTreeSet<&str> = plan
             .container_renames
             .iter()
@@ -185,12 +198,15 @@ impl McpServer {
                 .map(|w| (w.symbol_id.as_str(), w.body.as_str()))
                 .collect();
             let mut members = Vec::new();
-            for sv in live_members(overlay, &old.container_id) {
+            for sv in index.live(&old.container_id) {
                 let mut next = sv.moved(new_cid.as_str());
                 if let Some(body) = bodies.get(sv.symbol_id.as_str()) {
                     next.body = (*body).to_string();
-                    next.rehash();
                 }
+                if let Some(name) = plan.symbol_names.get(&sv.symbol_id) {
+                    next.display_name.clone_from(name);
+                }
+                next.rehash();
                 let touched: BTreeSet<String> = [old.container_id.clone(), new_cid.clone()]
                     .into_iter()
                     .collect();
@@ -282,11 +298,15 @@ impl McpServer {
                         w.symbol_id, f.path
                     ));
                 }
-                if current.body == w.body {
+                let name = plan.symbol_names.get(&w.symbol_id);
+                if current.body == w.body && name.is_none() {
                     continue;
                 }
                 let mut next = current;
                 next.body.clone_from(&w.body);
+                if let Some(name) = name {
+                    next.display_name.clone_from(name);
+                }
                 next.rehash();
                 step_diags.extend(
                     self.commit_engine
@@ -347,9 +367,10 @@ impl McpServer {
             .commit_engine
             .tx_overlay_closure(store, tx_id, &seeds)
             .map_err(|e| e.to_string())?;
+        let index = MemberIndex::new(&now);
         let mut out = Vec::new();
         for cid in containers {
-            for sv in live_members(&now, cid) {
+            for &sv in index.live(cid) {
                 let (refs, contract) = adapter
                     .analyze_symbol(&now, sv)
                     .map_err(|e| format!("re-analyse `{}`: {e}", sv.symbol_id))?;

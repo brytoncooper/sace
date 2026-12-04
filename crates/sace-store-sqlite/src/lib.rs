@@ -1087,9 +1087,17 @@ impl SqliteStore {
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()));
         }
         let chain = Self::delta_chain(conn, snapshot_id)?;
+        Self::resolve_sym_hash_on_chain(conn, &chain, symbol_id)
+    }
+
+    fn resolve_sym_hash_on_chain(
+        conn: &Connection,
+        chain: &[SnapshotId],
+        symbol_id: &str,
+    ) -> Result<Option<VersionHash>, StoreError> {
         let (base_id, deltas) = chain
             .split_last()
-            .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
+            .ok_or_else(|| StoreError::SnapshotNotFound("missing base snapshot".into()))?;
         let mut d_stmt = conn
             .prepare_cached(
                 "SELECT version_hash FROM snapshot_sym_deltas WHERE snapshot_id = ?1 AND symbol_id = ?2",
@@ -1113,6 +1121,134 @@ impl SqliteStore {
         .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))
     }
 
+    /// Find a materialized descendant and the position of the requested snapshot in its chain.
+    /// Body grep additionally requires a current body index on the descendant.
+    fn indexed_descendant(
+        conn: &Connection,
+        snapshot_id: &str,
+        needs_body_index: bool,
+    ) -> Result<Option<(String, Vec<SnapshotId>, usize)>, StoreError> {
+        let mut indexes = conn
+            .prepare_cached(
+                "SELECT h.ref_name, h.snapshot_id FROM head_refs_synced h \
+             WHERE NOT ?1 OR EXISTS (SELECT 1 FROM head_bodies_fts_synced f \
+             WHERE f.ref_name = h.ref_name AND f.snapshot_id = h.snapshot_id) ORDER BY h.ref_name",
+            )
+            .map_err(backend)?;
+        let mut rows = indexes.query(params![needs_body_index]).map_err(backend)?;
+        while let Some(row) = rows.next().map_err(backend)? {
+            let key: String = row.get(0).map_err(backend)?;
+            let head: String = row.get(1).map_err(backend)?;
+            let chain = Self::delta_chain(conn, &head)?;
+            if let Some(depth) = chain.iter().position(|id| id == snapshot_id) {
+                return Ok(Some((key, chain, depth)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every historical match either still matches on HEAD or changed in an intervening delta.
+    fn historical_symbol_candidates(
+        conn: &Connection,
+        sql: &str,
+        key: &str,
+        query: &str,
+        newer: &[SnapshotId],
+    ) -> Result<BTreeSet<SymbolId>, StoreError> {
+        let mut hits = conn.prepare_cached(sql).map_err(backend)?;
+        let mut ids = hits
+            .query_map(params![query, key], |r| r.get::<_, String>(0))
+            .map_err(backend)?
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(backend)?;
+        let mut deltas = conn
+            .prepare_cached("SELECT symbol_id FROM snapshot_sym_deltas WHERE snapshot_id = ?1")
+            .map_err(backend)?;
+        for id in newer {
+            for sid in deltas
+                .query_map(params![id], |r| r.get::<_, String>(0))
+                .map_err(backend)?
+            {
+                ids.insert(sid.map_err(backend)?);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn grep_ancestor(
+        conn: &Connection,
+        snapshot_id: &str,
+        pattern: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<SymbolVersion>>, StoreError> {
+        let Some((key, chain, depth)) = Self::indexed_descendant(conn, snapshot_id, true)? else {
+            return Ok(None);
+        };
+        let ids = Self::historical_symbol_candidates(
+            conn,
+            "SELECT m.symbol_id FROM head_bodies_fts f \
+             CROSS JOIN head_bodies_fts_ids m ON m.id = f.rowid \
+             WHERE head_bodies_fts MATCH ?1 AND m.ref_name = ?2",
+            &key,
+            &trigram_and_query(pattern),
+            &chain[..depth],
+        )?;
+        let mut out = Vec::new();
+        let mut matching_containers = BTreeMap::new();
+        for sid in ids {
+            let Some(hash) = Self::resolve_sym_hash_on_chain(conn, &chain[depth..], &sid)? else {
+                continue;
+            };
+            let sv = Self::load_sym_blob(conn, &hash)?;
+            if !sv.alive || !sv.body.contains(pattern) {
+                continue;
+            }
+            if !prefix.is_empty() {
+                let matches = if let Some(matches) = matching_containers.get(&sv.container_id) {
+                    *matches
+                } else {
+                    let matches = Self::resolve_ctr_hash(conn, snapshot_id, &sv.container_id)?
+                        .map(|hash| Self::load_ctr_blob(conn, &hash))
+                        .transpose()?
+                        .is_some_and(|c| c.path_meta.starts_with(prefix));
+                    matching_containers.insert(sv.container_id.clone(), matches);
+                    matches
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            out.push(sv);
+            if out.len() == limit {
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn grep_unindexed_history(
+        conn: &Connection,
+        snapshot_id: &str,
+        pattern: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolVersion>, StoreError> {
+        let chain = Self::delta_chain(conn, snapshot_id)?;
+        let order: Vec<&str> = chain.iter().rev().map(String::as_str).collect();
+        let (hashes, _) = Self::manifest_from_index(conn, &order)?;
+        let mut out = Vec::new();
+        for hash in hashes.into_values() {
+            let sv = Self::load_sym_blob(conn, &hash)?;
+            if sv.alive && sv.body.contains(pattern) {
+                out.push(sv);
+                if out.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Resolve ONE container's `container_hash` at ANY snapshot (O(1) on HEAD, O(depth) on historical delta).
     fn resolve_ctr_hash(
         conn: &Connection,
@@ -1131,9 +1267,17 @@ impl SqliteStore {
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()));
         }
         let chain = Self::delta_chain(conn, snapshot_id)?;
+        Self::resolve_ctr_hash_on_chain(conn, &chain, container_id)
+    }
+
+    fn resolve_ctr_hash_on_chain(
+        conn: &Connection,
+        chain: &[SnapshotId],
+        container_id: &str,
+    ) -> Result<Option<String>, StoreError> {
         let (base_id, deltas) = chain
             .split_last()
-            .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
+            .ok_or_else(|| StoreError::SnapshotNotFound("missing base snapshot".into()))?;
         let mut d_stmt = conn
             .prepare_cached(
                 "SELECT container_hash FROM snapshot_ctr_deltas WHERE snapshot_id = ?1 AND container_id = ?2",
@@ -1155,6 +1299,53 @@ impl SqliteStore {
         )
         .optional()
         .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))
+    }
+
+    /// Each historical path index supplies candidates, rechecked against the latest row
+    /// at the requested snapshot. A directory-existence query only needs the first live hit.
+    fn historical_containers(
+        conn: &Connection,
+        snapshot_id: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<Container>, StoreError> {
+        let chain = Self::delta_chain(conn, snapshot_id)?;
+        let (base, deltas) = chain
+            .split_last()
+            .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
+        let upper = Self::prefix_upper_bound(prefix);
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (id, table) in deltas
+            .iter()
+            .map(|id| (id, "snapshot_ctr_deltas"))
+            .chain(std::iter::once((base, "snapshot_containers")))
+        {
+            let range = if upper.is_some() {
+                "AND path_meta < ?3"
+            } else {
+                "AND ?3 IS NULL"
+            };
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT container_id FROM {table} WHERE snapshot_id = ?1 AND path_meta >= ?2 {range}"
+            )).map_err(backend)?;
+            let mut rows = stmt.query(params![id, prefix, upper]).map_err(backend)?;
+            while let Some(row) = rows.next().map_err(backend)? {
+                let cid: String = row.get(0).map_err(backend)?;
+                if seen.insert(cid.clone())
+                    && let Some(hash) = Self::resolve_ctr_hash_on_chain(conn, &chain, &cid)?
+                    && let Ok(container) = Self::load_ctr_blob(conn, &hash)
+                    && container.path_meta.starts_with(prefix)
+                {
+                    out.push(container);
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.container_id.cmp(&b.container_id));
+        Ok(out)
     }
 
     fn load_sym_blob(conn: &Connection, vh: &str) -> Result<SymbolVersion, StoreError> {
@@ -2150,16 +2341,18 @@ impl SqliteStore {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
+        let trigram =
+            (query.chars().count() >= 3).then(|| format!("\"{}\"", query.replace('"', "\"\"")));
         if let Some(idx) = Self::head_idx(&conn, snapshot_id)? {
             // Sub-millisecond SQLite FTS5 trigram index for queries >= 3 chars, else LIKE.
-            let (sql, pattern) = if query.chars().count() >= 3 {
+            let (sql, pattern) = if let Some(pattern) = &trigram {
                 (
                     "SELECT b.payload FROM head_symbols_fts f \
-                     JOIN head_symbols s ON s.ref_name = f.ref_name AND s.symbol_id = f.symbol_id \
-                     JOIN symbol_blobs b ON b.version_hash = s.version_hash \
+                     CROSS JOIN head_symbols s ON s.ref_name = f.ref_name AND s.symbol_id = f.symbol_id \
+                     CROSS JOIN symbol_blobs b ON b.version_hash = s.version_hash \
                      WHERE f.ref_name = ?1 AND f.display_name MATCH ?2 AND s.alive = 1 \
                      ORDER BY s.symbol_id ASC LIMIT ?3",
-                    format!("\"{}\"", query.replace('"', "\"\"")),
+                    pattern,
                 )
             } else {
                 (
@@ -2167,7 +2360,7 @@ impl SqliteStore {
                      JOIN symbol_blobs b ON b.version_hash = s.version_hash \
                      WHERE s.ref_name = ?1 AND s.alive = 1 AND s.display_name LIKE ?2 ESCAPE '\\' \
                      ORDER BY s.symbol_id ASC LIMIT ?3",
-                    like.clone(),
+                    &like,
                 )
             };
             let masked = Self::masked_ids(&conn, &idx, MASK_SYM)?;
@@ -2201,9 +2394,35 @@ impl SqliteStore {
             return Ok(out);
         }
 
-        // Historical snapshot: candidates from the base rows AND every delta layer (symbols
-        // created or renamed after the base live only in `snapshot_sym_deltas`), each resolved
-        // at `snapshot_id` and re-checked on the resolved record.
+        let q = query.to_lowercase();
+        if let Some(pattern) = &trigram
+            && let Some((key, chain, depth)) = Self::indexed_descendant(&conn, snapshot_id, false)?
+        {
+            let ids = Self::historical_symbol_candidates(
+                &conn,
+                "SELECT symbol_id FROM head_symbols_fts WHERE display_name MATCH ?1 AND ref_name = ?2",
+                &key,
+                pattern,
+                &chain[..depth],
+            )?;
+            let mut out = Vec::new();
+            for sid in ids {
+                if let Some(vh) = Self::resolve_sym_hash_on_chain(&conn, &chain[depth..], &sid)?
+                    && let Ok(sv) = Self::load_sym_blob(&conn, &vh)
+                    && sv.alive
+                    && sv.display_name.to_lowercase().contains(&q)
+                    && path_ok(&conn, &sv)?
+                {
+                    out.push(sv);
+                    if out.len() == limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        // No indexed descendant: gather candidate IDs from structural metadata in each layer.
         let chain = Self::delta_chain(&conn, snapshot_id)?;
         let (base_id, deltas) = chain
             .split_last()
@@ -2236,13 +2455,12 @@ impl SqliteStore {
                 );
             }
         }
-        let q = query.to_lowercase();
         let mut out = Vec::new();
         for sid in ids {
             if out.len() >= limit {
                 break;
             }
-            if let Some(vh) = Self::resolve_sym_hash(&conn, snapshot_id, &sid)?
+            if let Some(vh) = Self::resolve_sym_hash_on_chain(&conn, &chain, &sid)?
                 && let Ok(sv) = Self::load_sym_blob(&conn, &vh)
                 && sv.alive
                 && sv.display_name.to_lowercase().contains(&q)
@@ -2255,13 +2473,12 @@ impl SqliteStore {
     }
 
     fn prefix_upper_bound(prefix: &str) -> Option<String> {
-        let mut bytes = prefix.as_bytes().to_vec();
-        while let Some(last) = bytes.pop() {
-            if last < 0xFF {
-                bytes.push(last + 1);
-                if let Ok(s) = String::from_utf8(bytes.clone()) {
-                    return Some(s);
-                }
+        for (index, ch) in prefix.char_indices().rev() {
+            let next = u32::from(ch) + 1;
+            if let Some(next) = char::from_u32(if next == 0xD800 { 0xE000 } else { next }) {
+                let mut upper = prefix[..index].to_string();
+                upper.push(next);
+                return Some(upper);
             }
         }
         None
@@ -3086,7 +3303,9 @@ impl ObjectStore for SqliteStore {
             containers,
         };
         drop(conn);
-        self.cache().insert(id.to_string(), snap.clone());
+        if snap.symbols.len() <= MAX_CACHED_SNAP_SYMS {
+            self.cache().insert(id.to_string(), snap.clone());
+        }
         Ok(snap)
     }
 
@@ -3901,56 +4120,7 @@ impl ObjectStore for SqliteStore {
             return Ok(out);
         }
 
-        // Historical snapshot: candidates from the base rows AND every delta layer (containers
-        // created after the base live only in `snapshot_ctr_deltas`), then resolve each id at
-        // `snapshot_id` (tombstoned -> absent) and re-check the prefix on the resolved record.
-        let chain = Self::delta_chain(&conn, snapshot_id)?;
-        let (base_id, deltas) = chain
-            .split_last()
-            .ok_or_else(|| StoreError::SnapshotNotFound(snapshot_id.to_string()))?;
-        let pat = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        let mut ids: BTreeSet<String> = BTreeSet::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT container_id FROM snapshot_containers WHERE snapshot_id = ?1 AND path_meta LIKE ?2 ESCAPE '\\'",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            ids.extend(
-                stmt.query_map(params![base_id, pat], |r| r.get::<_, String>(0))
-                    .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?
-                    .flatten(),
-            );
-            let mut d_stmt = conn
-                .prepare_cached(
-                    "SELECT container_id FROM snapshot_ctr_deltas WHERE snapshot_id = ?1 AND path_meta LIKE ?2 ESCAPE '\\'",
-                )
-                .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
-            for d_sid in deltas {
-                ids.extend(
-                    d_stmt
-                        .query_map(params![d_sid, pat], |r| r.get::<_, String>(0))
-                        .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?
-                        .flatten(),
-                );
-            }
-        }
-        let mut out = Vec::new();
-        for cid in ids {
-            if let Some(ch) = Self::resolve_ctr_hash(&conn, snapshot_id, &cid)?
-                && let Ok(ctr) = Self::load_ctr_blob(&conn, &ch)
-                && ctr.path_meta.starts_with(prefix)
-            {
-                out.push(ctr);
-            }
-        }
-        Ok(out)
+        Self::historical_containers(&conn, snapshot_id, prefix, usize::MAX)
     }
 
     fn container_paths_in_snapshot(
@@ -4085,7 +4255,7 @@ impl ObjectStore for SqliteStore {
         }
         let mut out = Vec::new();
         for sid in cand_ids {
-            if let Some(vh) = Self::resolve_sym_hash(&conn, snapshot_id, &sid)?
+            if let Some(vh) = Self::resolve_sym_hash_on_chain(&conn, &chain, &sid)?
                 && let Ok(sv) = Self::load_sym_blob(&conn, &vh)
                 && sv.alive
                 && sv.container_id == container_id
@@ -4334,6 +4504,16 @@ impl ObjectStore for SqliteStore {
         pattern: &str,
         limit: usize,
     ) -> Result<Vec<SymbolVersion>, StoreError> {
+        self.grep_filtered_in_snapshot(snapshot_id, pattern, "", limit)
+    }
+
+    fn grep_filtered_in_snapshot(
+        &self,
+        snapshot_id: &str,
+        pattern: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolVersion>, StoreError> {
         let conn = self.read_conn();
         if limit == 0 {
             return Ok(Vec::new());
@@ -4360,39 +4540,55 @@ impl ObjectStore for SqliteStore {
                 fi,
                 // Body index rows of the layer, newest record per symbol via `head_symbols`.
                 "SELECT b.payload FROM head_bodies_fts f \
-                 JOIN head_bodies_fts_ids m ON m.id = f.rowid \
-                 JOIN head_symbols s ON s.ref_name = m.ref_name AND s.symbol_id = m.symbol_id \
-                 JOIN symbol_blobs b ON b.version_hash = s.version_hash \
+                 CROSS JOIN head_bodies_fts_ids m ON m.id = f.rowid \
+                 CROSS JOIN head_symbols s ON s.ref_name = m.ref_name AND s.symbol_id = m.symbol_id \
+                 CROSS JOIN symbol_blobs b ON b.version_hash = s.version_hash \
                  WHERE head_bodies_fts MATCH ?2 AND m.ref_name = ?1 AND s.alive = 1 \
+                 AND (?3 = '' OR EXISTS (SELECT 1 FROM head_containers c \
+                     WHERE c.ref_name = s.ref_name AND c.container_id = s.container_id \
+                     AND c.path_meta >= ?3 AND (?4 IS NULL OR c.path_meta < ?4))) \
                  ORDER BY s.symbol_id ASC",
-                vec![trigram_and_query(pattern)],
+                trigram_and_query(pattern),
             )),
             // Blob payloads are zstd-compressed, so SQL `LIKE` cannot see into them: stream live
             // HEAD blobs row-by-row in `symbol_id` order, decode, and match in Rust (O(1) RAM).
-            (None, Some(i)) => Some((
+            (None, Some(i)) if prefix.is_empty() => Some((
                 i,
                 "SELECT b.payload FROM head_symbols s \
                  JOIN symbol_blobs b ON b.version_hash = s.version_hash \
-                 WHERE s.ref_name = ?1 AND s.alive = 1 \
+                 WHERE s.ref_name = ?1 AND s.alive = 1 AND ?2 = '' AND ?3 = '' AND ?4 IS NULL \
                  ORDER BY s.symbol_id ASC",
-                Vec::new(),
+                String::new(),
+            )),
+            (None, Some(i)) => Some((
+                i,
+                "SELECT b.payload FROM head_containers c INDEXED BY idx_hc_path \
+                 CROSS JOIN head_symbols s INDEXED BY idx_hs_ctr \
+                 ON s.ref_name = c.ref_name AND s.container_id = c.container_id \
+                 CROSS JOIN symbol_blobs b ON b.version_hash = s.version_hash \
+                 WHERE c.ref_name = ?1 AND ?2 = '' AND c.path_meta >= ?3 \
+                 AND (?4 IS NULL OR c.path_meta < ?4) AND s.alive = 1 \
+                 ORDER BY s.symbol_id ASC",
+                String::new(),
             )),
             (None, None) => None,
         };
-        if let Some((idx, sql, extra)) = plan {
-            let args = |key: &str| {
-                rusqlite::params_from_iter(std::iter::once(key.to_string()).chain(extra.clone()))
-            };
+        if let Some((idx, sql, query)) = plan {
+            let hi = Self::prefix_upper_bound(prefix);
             let mut stmt = conn.prepare_cached(sql).map_err(backend)?;
             let mut ov_rows: Vec<SymbolVersion> = Vec::new();
             if let Some(ov) = idx.ov.as_deref() {
-                let mut rows = stmt.query(args(ov)).map_err(backend)?;
+                let mut rows = stmt
+                    .query(params![ov, query, prefix, hi])
+                    .map_err(backend)?;
                 while let Some(sv) = Self::next_blob_strict(&mut rows)? {
                     ov_rows.push(sv);
                 }
             }
             let masked = Self::masked_ids(&conn, &idx, MASK_SYM)?;
-            let mut rows = stmt.query(args(&idx.key)).map_err(backend)?;
+            let mut rows = stmt
+                .query(params![idx.key, query, prefix, hi])
+                .map_err(backend)?;
             let mut out = Vec::new();
             Self::merge_layers(
                 || Self::next_blob_strict(&mut rows),
@@ -4408,14 +4604,54 @@ impl ObjectStore for SqliteStore {
             )?;
             return Ok(out);
         }
-        drop(conn);
-        let snap = self.get_snapshot(snapshot_id)?;
-        Ok(snap
-            .live_symbols()
-            .filter(|(_, sv)| sv.body.contains(pattern))
-            .take(limit)
-            .map(|(_, sv)| sv.clone())
-            .collect())
+        if pattern.chars().count() >= 3
+            && let Some(hits) = Self::grep_ancestor(&conn, snapshot_id, pattern, prefix, limit)?
+        {
+            return Ok(hits);
+        }
+        if !prefix.is_empty() {
+            drop(conn);
+            let containers = self.list_containers_in_snapshot(snapshot_id, prefix)?;
+            let ids = containers.into_iter().map(|c| c.container_id).collect();
+            return Ok(self
+                .get_container_slice(snapshot_id, &ids)?
+                .symbols
+                .into_values()
+                .filter(|sv| sv.body.contains(pattern))
+                .take(limit)
+                .collect());
+        }
+        Self::grep_unindexed_history(&conn, snapshot_id, pattern, limit)
+    }
+
+    fn find_container_by_path_prefix(
+        &self,
+        snapshot_id: &str,
+        prefix: &str,
+    ) -> Result<Option<ContainerId>, StoreError> {
+        let conn = self.read_conn();
+        if let Some(idx) = Self::head_idx(&conn, snapshot_id)?
+            && let Some(hi) = Self::prefix_upper_bound(prefix)
+        {
+            return conn
+                .prepare_cached(
+                    "SELECT c.container_id FROM head_containers c \
+                 WHERE c.ref_name = ?1 AND c.path_meta >= ?2 AND c.path_meta < ?3 \
+                   AND NOT EXISTS (SELECT 1 FROM head_overlay_masks m \
+                                   WHERE m.ov_key = ?4 AND m.kind = ?5 AND m.id = c.container_id) \
+                 UNION ALL \
+                 SELECT container_id FROM head_containers \
+                 WHERE ref_name = ?4 AND path_meta >= ?2 AND path_meta < ?3 LIMIT 1",
+                )
+                .map_err(backend)?
+                .query_row(params![idx.key, prefix, hi, idx.ov, MASK_CTR], |r| r.get(0))
+                .optional()
+                .map_err(backend);
+        }
+        Ok(Self::historical_containers(&conn, snapshot_id, prefix, 1)?
+            .into_iter()
+            .next()
+            .map(|c| c.container_id))
     }
 
     fn get_closure_snapshot(
@@ -4423,10 +4659,6 @@ impl ObjectStore for SqliteStore {
         snapshot_id: &str,
         seed_containers: &BTreeSet<ContainerId>,
     ) -> Result<Snapshot, StoreError> {
-        if let Some(hit) = self.cache().get(snapshot_id) {
-            return Ok(hit);
-        }
-
         let conn = self.read_conn();
         let head = Self::head_idx(&conn, snapshot_id)?;
 
@@ -4450,7 +4682,7 @@ impl ObjectStore for SqliteStore {
                 .map_err(|e| StoreError::SnapshotNotFound(e.to_string()))?;
             let mut mem_stmt = conn
                 .prepare_cached(
-                    "SELECT b.payload FROM head_symbols s \
+                    "SELECT b.payload FROM head_symbols s INDEXED BY idx_hs_ctr \
                      JOIN symbol_blobs b ON b.version_hash = s.version_hash \
                      WHERE s.ref_name = ?1 AND s.container_id = ?2 AND s.alive = 1",
                 )
@@ -6735,6 +6967,61 @@ mod overlay_head_index_tests {
 
     fn count(store: &SqliteStore, sql: &str) -> i64 {
         store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn historical_prefix_queries_recheck_changed_rows_without_decoding_unrelated_bodies() {
+        let mut model = model(512, 1);
+        model.edit("sym_00010", "needle");
+        model.edit("sym_00200", "needle");
+        model.rename_ctr(&ctr_id(200), "docs/target.rs");
+        let before = model.snapshot();
+        let mut store = SqliteStore::open_in_memory(0).unwrap();
+        let base = store.ensure_root(before.clone(), "main").unwrap();
+        model.kill("sym_00200");
+        model.rename_ctr(&ctr_id(200), "src/target.rs");
+        let after = model.snapshot();
+        commit_on(&mut store, "main", &base, &before, &after);
+
+        // A full historical snapshot load or body scan would decode this earlier blob.
+        store
+            .conn()
+            .execute(
+                "UPDATE symbol_blobs SET payload = 'invalid' WHERE version_hash = ?1",
+                params![before.symbols["sym_00000"].version_hash],
+            )
+            .unwrap();
+        assert!(store.get_snapshot(&before.snapshot_id).is_err());
+        let grep = store
+            .grep_filtered_in_snapshot(&before.snapshot_id, "needle_marker", "docs/", 1)
+            .unwrap();
+        assert_eq!(grep[0].symbol_id, "sym_00200");
+        let filter = SearchFilter {
+            path_prefix: Some("docs/".into()),
+            ..SearchFilter::new(1)
+        };
+        let names = store
+            .search_symbols_filtered_in_snapshot(&before.snapshot_id, "variant_needle", &filter)
+            .unwrap();
+        assert_eq!(names[0].symbol_id, "sym_00200");
+        assert_eq!(
+            store
+                .find_container_by_path_prefix(&before.snapshot_id, "docs/")
+                .unwrap(),
+            Some(ctr_id(200))
+        );
+        assert!(
+            store
+                .list_containers_in_snapshot(&after.snapshot_id, "docs/")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .grep_filtered_in_snapshot(&after.snapshot_id, "needle_marker", "docs/", 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn materialized_at(store: &SqliteStore, sid: &str) -> Vec<String> {

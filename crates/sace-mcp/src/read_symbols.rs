@@ -319,7 +319,6 @@ impl McpServer {
     }
 
     pub(crate) fn tx_read_symbols(
-        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx: &TxHandle,
@@ -345,7 +344,7 @@ impl McpServer {
             seed_ctrs.insert(sv.container_id.clone());
         }
 
-        let snap = self.tx_overlay(store, tx, &seed_ctrs)?;
+        let snap = Self::tx_overlay(store, tx, &seed_ctrs)?;
         let index = MemberIndex::new(&snap);
 
         let mut returned_set: BTreeSet<SymbolId> = BTreeSet::new();
@@ -375,20 +374,37 @@ impl McpServer {
         for cid in &touched_ctrs {
             if let Some(ctr) = snap.containers.get(cid) {
                 let members = index.live(cid);
-                let projected = index
-                    .project(adapter, cid)
+                let edited = crate::tx_reads::tx_edits_container(tx, cid);
+                let imported = crate::tx_reads::imported_lines(ctr, members.iter().copied());
+                let projected = if !edited
+                    && imported
+                        .as_ref()
+                        .is_some_and(|lines| lines.len() == members.len())
+                {
+                    None
+                } else {
+                    crate::tx_reads::project_members(
+                        store,
+                        adapter,
+                        &tx.base_snapshot_id,
+                        Some(tx),
+                        ctr,
+                        members.iter().copied(),
+                    )
                     .ok()
-                    .map(|proj| Self::projected_lines(&proj));
+                    .map(|proj| Self::projected_lines(&proj))
+                };
+                let lines = crate::tx_reads::location_lines(
+                    ctr,
+                    members.iter().copied(),
+                    projected,
+                    edited,
+                );
                 let mut per_sym = BTreeMap::new();
                 for (idx, sv) in members.iter().enumerate() {
-                    let line = projected
-                        .as_ref()
-                        .and_then(|m| m.get(&sv.symbol_id).copied())
-                        .or_else(|| sv.source_line.map(|n| n as usize))
-                        .unwrap_or(idx + 1);
+                    let line = lines.get(&sv.symbol_id).copied().unwrap_or(idx + 1);
                     per_sym.insert(sv.symbol_id.clone(), (idx, line));
                 }
-                let _ = ctr;
                 line_maps.insert(cid.clone(), per_sym);
             }
         }
@@ -463,9 +479,7 @@ impl McpServer {
                 .filter(|d| !snap.symbols.contains_key(*d))
                 .cloned()
                 .collect();
-            let base_deps = store
-                .get_symbols_in_snapshot(&tx.base_snapshot_id, &missing)
-                .map_err(|e| e.to_string())?;
+            let base_deps = crate::tx_reads::dependency_records(store, tx, &missing)?;
             let deps: Vec<Value> = extra_deps
                 .iter()
                 .filter_map(|d| {

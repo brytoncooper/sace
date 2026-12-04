@@ -7,7 +7,7 @@ use crate::callers_trace::{
     call_site, callers_coverage, callers_depth, expanded_hops, expanded_unresolved, trace_callers,
 };
 use crate::{McpServer, str_param, to_json, tx_param};
-use sace_engine::{LanguageAdapter, MemberIndex, ObjectStore, TxHandle};
+use sace_engine::{CommitEngine, LanguageAdapter, MemberIndex, ObjectStore, TxHandle};
 use sace_model::{Container, ContainerId, Snapshot, SymbolId, SymbolVersion};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,7 +70,7 @@ pub(crate) fn imported_lines<'a>(
 /// Whether open `tx` stages anything that moves container `cid`'s projected lines: a symbol
 /// written into it, an order change (create / move / delete), or a container create, imports
 /// update or delete.
-fn tx_edits_container(tx: &TxHandle, cid: &str) -> bool {
+pub(crate) fn tx_edits_container(tx: &TxHandle, cid: &str) -> bool {
     tx.order_touched.contains(cid)
         || tx.container_writes.contains_key(cid)
         || tx.deleted_containers.contains(cid)
@@ -91,6 +91,99 @@ pub(crate) fn location_lines<'a>(
         lines.extend(git);
     }
     lines
+}
+
+pub(crate) fn dependency_records(
+    store: &dyn ObjectStore,
+    tx: &TxHandle,
+    ids: &BTreeSet<SymbolId>,
+) -> Result<BTreeMap<SymbolId, SymbolVersion>, String> {
+    let unstaged = ids
+        .iter()
+        .filter(|id| !tx.writes.contains_key(*id))
+        .cloned()
+        .collect();
+    let mut records = store
+        .get_symbols_in_snapshot(&tx.base_snapshot_id, &unstaged)
+        .map_err(|e| e.to_string())?;
+    records.extend(
+        ids.iter()
+            .filter_map(|id| tx.writes.get(id).map(|sv| (id.clone(), sv.clone()))),
+    );
+    Ok(records)
+}
+
+/// Project the members of a single container with only their direct inputs. This mirrors
+/// the engine's projection slice without first loading or indexing a transitive closure.
+pub(crate) fn project_members<'a>(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    snapshot_id: &str,
+    tx: Option<&TxHandle>,
+    ctr: &Container,
+    members: impl IntoIterator<Item = &'a SymbolVersion>,
+) -> Result<sace_model::ProjectedContainer, String> {
+    let mut symbols: BTreeMap<_, _> = members
+        .into_iter()
+        .map(|sv| (sv.symbol_id.clone(), sv.clone()))
+        .collect();
+    let extra: BTreeSet<SymbolId> = symbols
+        .values()
+        .flat_map(|sv| {
+            sv.refs
+                .iter()
+                .map(|edge| edge.to.clone())
+                .chain(sv.parent_id.clone())
+        })
+        .filter(|id| !symbols.contains_key(id))
+        .collect();
+    let unstaged = extra
+        .iter()
+        .filter(|id| tx.is_none_or(|tx| !tx.writes.contains_key(*id)))
+        .cloned()
+        .collect();
+    symbols.extend(
+        store
+            .get_symbols_in_snapshot(snapshot_id, &unstaged)
+            .map_err(|e| e.to_string())?,
+    );
+    if let Some(tx) = tx {
+        symbols.extend(
+            extra
+                .iter()
+                .filter_map(|id| tx.writes.get(id).map(|sv| (id.clone(), sv.clone()))),
+        );
+        symbols.retain(|_, sv| !tx.deleted_containers.contains(&sv.container_id));
+    }
+    let dep_ctrs = ctr
+        .dep_order
+        .iter()
+        .map(|entry| &entry.container_id)
+        .chain(symbols.values().map(|sv| &sv.container_id))
+        .filter(|cid| **cid != ctr.container_id)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut containers = store
+        .get_containers_in_snapshot(snapshot_id, &dep_ctrs)
+        .map_err(|e| e.to_string())?;
+    if let Some(tx) = tx {
+        containers.extend(
+            dep_ctrs
+                .iter()
+                .filter_map(|id| tx.container_writes.get(id).map(|c| (id.clone(), c.clone()))),
+        );
+        containers.retain(|cid, _| !tx.deleted_containers.contains(cid));
+    }
+    containers.insert(ctr.container_id.clone(), ctr.clone());
+    let mut projection = Snapshot {
+        snapshot_id: snapshot_id.to_string(),
+        containers,
+        symbols,
+    };
+    if tx.is_some() {
+        projection.compute_id();
+    }
+    adapter.project_container(&projection, &ctr.container_id)
 }
 
 impl McpServer {
@@ -116,8 +209,8 @@ impl McpServer {
             .active_tx(tx_id)
             .ok_or_else(|| format!("tx not found: {tx_id}"))?;
         let mut out = match tool {
-            "read_symbol" => self.tx_read_symbol(store, adapter, tx, params, reads),
-            "read_symbols" => self.tx_read_symbols(store, adapter, tx, params, reads),
+            "read_symbol" => Self::tx_read_symbol(store, adapter, tx, params, reads),
+            "read_symbols" => Self::tx_read_symbols(store, adapter, tx, params, reads),
             "read_neighborhood" => crate::read_neighborhood::read_neighborhood(
                 store,
                 &tx.base_snapshot_id,
@@ -126,9 +219,9 @@ impl McpServer {
                 reads,
             ),
             "read_container" => Self::read_container_targets(params, |target| {
-                self.tx_read_container(store, adapter, tx, target, reads)
+                Self::tx_read_container(store, adapter, tx, target, reads)
             }),
-            "callers" => self.tx_callers(store, adapter, tx, params, reads),
+            "callers" => Self::tx_callers(store, adapter, tx, params, reads),
             other => Err(format!("`{other}` does not accept tx_id")),
         }?;
         if let Value::Object(o) = &mut out {
@@ -138,23 +231,19 @@ impl McpServer {
         Ok(out)
     }
 
-    /// `tx.base + staged` over the closure of `seeds` plus every container the tx touches.
+    /// `tx.base + staged` restricted to the requested containers and their live members.
     pub(crate) fn tx_overlay(
-        &self,
         store: &dyn ObjectStore,
         tx: &TxHandle,
         seeds: &BTreeSet<ContainerId>,
     ) -> Result<Snapshot, String> {
-        self.commit_engine
-            .tx_overlay_closure(store, tx.tx_id, seeds)
-            .map_err(|e| e.to_string())
+        CommitEngine::tx_overlay_containers(store, tx, seeds).map_err(|e| e.to_string())
     }
 
     /// `read_symbol(tx_id)`: the STAGED version (`symbol not found` when tombstoned in the tx),
     /// `staged` = written in the tx, and the container's staged `path` / `external_imports` /
     /// outline.
     fn tx_read_symbol(
-        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx: &TxHandle,
@@ -172,7 +261,7 @@ impl McpServer {
                     .container_id
             }
         };
-        let snap = self.tx_overlay(store, tx, &BTreeSet::from([cid]))?;
+        let snap = Self::tx_overlay(store, tx, &BTreeSet::from([cid]))?;
         let sv = snap
             .symbols
             .get(sid)
@@ -192,16 +281,24 @@ impl McpServer {
         }
         let index = MemberIndex::new(&snap);
         let members = index.live(&sv.container_id);
-        let projected = index
-            .project(adapter, &ctr.container_id)
+        let edited = tx_edits_container(tx, &ctr.container_id);
+        let has_imported_line = !edited
+            && imported_lines(ctr, members.iter().copied()).is_some_and(|m| m.contains_key(sid));
+        let projected = if has_imported_line {
+            None
+        } else {
+            project_members(
+                store,
+                adapter,
+                &tx.base_snapshot_id,
+                Some(tx),
+                ctr,
+                members.iter().copied(),
+            )
             .ok()
-            .map(|proj| Self::projected_lines(&proj));
-        let lines = location_lines(
-            ctr,
-            members.iter().copied(),
-            projected,
-            tx_edits_container(tx, &ctr.container_id),
-        );
+            .map(|proj| Self::projected_lines(&proj))
+        };
+        let lines = location_lines(ctr, members.iter().copied(), projected, edited);
         let pos = position_of(ctr, members, sid, Some(&lines));
         let mut out = serde_json::Map::new();
         out.insert(
@@ -225,9 +322,7 @@ impl McpServer {
                 .filter(|d| !snap.symbols.contains_key(*d))
                 .cloned()
                 .collect();
-            let base_deps = store
-                .get_symbols_in_snapshot(&tx.base_snapshot_id, &missing)
-                .map_err(|e| e.to_string())?;
+            let base_deps = dependency_records(store, tx, &missing)?;
             let deps: Vec<Value> = dep_ids
                 .iter()
                 .filter_map(|d| {
@@ -265,7 +360,6 @@ impl McpServer {
     /// `read_container(tx_id)`: the STAGED container (staged `external_imports`, created and
     /// modified members, deleted members omitted; `container not found` when deleted in the tx).
     fn tx_read_container(
-        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx: &TxHandle,
@@ -283,7 +377,7 @@ impl McpServer {
                 tx.tx_id
             ));
         }
-        let snap = self.tx_overlay(store, tx, &BTreeSet::from([cid.clone()]))?;
+        let snap = Self::tx_overlay(store, tx, &BTreeSet::from([cid.clone()]))?;
         let ctr = snap
             .containers
             .get(&cid)
@@ -308,7 +402,14 @@ impl McpServer {
         let imports_staged = tx.container_writes.contains_key(&cid);
         let staged = imports_staged || !staged_symbols.is_empty() || !deleted_in_tx.is_empty();
         let mut out = if bodies {
-            to_json(index.project(adapter, &cid)?)?
+            to_json(project_members(
+                store,
+                adapter,
+                &tx.base_snapshot_id,
+                Some(tx),
+                ctr,
+                members.iter().copied(),
+            )?)?
         } else {
             let outline: Vec<Value> = members
                 .iter()
@@ -344,7 +445,6 @@ impl McpServer {
     /// `depth` hops (see [`crate::callers_trace`]). `coverage` is measured at the tx base
     /// snapshot.
     fn tx_callers(
-        &self,
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
         tx: &TxHandle,
@@ -375,17 +475,23 @@ impl McpServer {
         })?;
         let seeds: BTreeSet<ContainerId> =
             traced.iter().map(|t| t.sv.container_id.clone()).collect();
-        let snap = self.tx_overlay(store, tx, &seeds)?;
+        let snap = Self::tx_overlay(store, tx, &seeds)?;
         let index = MemberIndex::new(&snap);
         let mut exact_by_ctr: BTreeMap<ContainerId, BTreeMap<SymbolId, usize>> = BTreeMap::new();
         for cid in &seeds {
             let Some(ctr) = snap.containers.get(cid) else {
                 continue;
             };
-            let projected = index
-                .project(adapter, cid)
-                .ok()
-                .map(|proj| Self::projected_lines(&proj));
+            let projected = project_members(
+                store,
+                adapter,
+                base,
+                Some(tx),
+                ctr,
+                index.live(cid).iter().copied(),
+            )
+            .ok()
+            .map(|proj| Self::projected_lines(&proj));
             let lines = location_lines(
                 ctr,
                 index.live(cid).iter().copied(),
