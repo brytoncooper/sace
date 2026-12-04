@@ -774,7 +774,7 @@ impl RepoCommitter {
             let repo_policy =
                 sace_mcp::McpServer::load_repo_policy_at_snapshot(store, &snapshot_id, repo_root)
                     .map_err(CommitError::PolicyUnavailable)?;
-            CommitEngine::check_commit_policy_with_derived(
+            CommitEngine::check_commit_policy_with_adapter(
                 store,
                 tx,
                 &snapshot_id,
@@ -782,6 +782,7 @@ impl RepoCommitter {
                 &repo_policy,
                 caller,
                 sace_mcp::runner_impact::is_test,
+                Some(adapter),
             )?;
         }
         Ok(match checked {

@@ -472,6 +472,9 @@ impl LanguageAdapter for RemoteCompilerAdapter {
     fn analysis_seed_patterns(&self, symbol: &SymbolVersion) -> Vec<String> {
         self.local.analysis_seed_patterns(symbol)
     }
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        self.local.module_requests(symbol)
+    }
     fn link_partial_import(
         &self,
         context: &Snapshot,

@@ -971,6 +971,11 @@ impl LanguageAdapter for RouterAdapter {
         out
     }
 
+    fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {
+        self.adapter_for(&symbol.language)
+            .map_or_else(Vec::new, |child| child.module_requests(symbol))
+    }
+
     fn link_partial_import(
         &self,
         context: &Snapshot,

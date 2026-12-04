@@ -254,6 +254,15 @@ pub trait LanguageAdapter: Send + Sync {
         Vec::new()
     }
 
+    /// Module specifiers (import sources, e.g. `node:util` or `lodash/fp`) that `symbol`'s
+    /// body requests, for languages whose imports are symbols rather than container
+    /// `external_imports`. Repository `forbid_import` rules match them like container import
+    /// lines, at stage time and again at commit. Over-reporting only makes the policy stricter;
+    /// the default reports nothing.
+    fn module_requests(&self, _symbol: &SymbolVersion) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Finish a partial import (`import_files`) against the full `context` snapshot it will be
     /// merged into, e.g. re-link edges that point outside the partial. Default: nothing to do.
     fn link_partial_import(
