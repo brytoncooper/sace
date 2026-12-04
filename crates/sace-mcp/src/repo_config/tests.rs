@@ -924,3 +924,62 @@ fn git_bridge_refuses_unknown_forges_and_hosts_that_are_not_plain() {
         "forge, forge_host",
     );
 }
+
+/// #258 / #264: `[adapters.typescript]` is the per-language table form of `[[adapters]]`; its
+/// `checker` picks the TypeScript compiler, and every other value or language is refused.
+#[test]
+fn adapters_take_a_table_per_language_and_typescript_takes_a_checker() {
+    let config = RepoConfig::parse(
+        "[adapters.typescript]\nchecker = \"tsc\"\nproject = \"tsconfig.json\"\n\
+         [adapters.text]\ninclude = [\"**/*.ps1\"]\n",
+    )
+    .unwrap();
+    let typescript = config.adapter("typescript").unwrap();
+    assert_eq!(typescript.checker.as_deref(), Some("tsc"));
+    assert_eq!(typescript.project.as_deref(), Some("tsconfig.json"));
+    assert_eq!(config.adapter("text").unwrap().include, ["**/*.ps1"]);
+    assert_eq!(config.adapter("text").unwrap().checker, None);
+    for checker in super::TYPESCRIPT_CHECKERS {
+        let text = format!("[[adapters]]\nlang = \"typescript\"\nchecker = \"{checker}\"\n");
+        let config = RepoConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.adapter("typescript").unwrap().checker.as_deref(),
+            Some(checker)
+        );
+    }
+    assert_eq!(
+        RepoConfig::parse("[adapters.typescript]\n")
+            .unwrap()
+            .adapters[0]
+            .checker,
+        None
+    );
+    assert_issue(
+        "[adapters.typescript]\nchecker = \"swc\"\n",
+        "adapters.typescript.checker",
+        "expected one of: auto, tsgo, tsc",
+    );
+    assert_issue(
+        "[adapters.python]\nchecker = \"tsc\"\n",
+        "adapters.python.checker",
+        "only the `typescript` adapter",
+    );
+    assert_issue(
+        "[adapters.typescript]\nlang = \"typescript\"\n",
+        "adapters.typescript.lang",
+        "table name",
+    );
+    assert_issue(
+        "[adapters.typescript]\ncheckr = \"tsc\"\n",
+        "adapters.typescript.checkr",
+        "checker",
+    );
+    assert_issue("[adapters.TS]\n", "adapters.TS", "language name");
+    assert_issue(
+        "adapters = \"typescript\"\n",
+        "adapters",
+        "[adapters.typescript]",
+    );
+    let err = LocalConfig::parse("[adapters.typescript]\nchecker = \"tsc\"\n").unwrap_err();
+    assert_eq!(err[0].key, "adapters");
+}

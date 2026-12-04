@@ -119,8 +119,13 @@ pub struct RepoSection {
     pub exclude: Vec<String>,
 }
 
-/// One `[[adapters]]` entry: layout facts for an adapter registered for the repo. The command
-/// that runs the adapter stays in the server's registry (it is machine-specific).
+/// The values `[adapters.typescript] checker` accepts (the built-in TypeScript adapter's
+/// `Checker`): `auto` prefers `tsgo` and falls back to `tsc`; `tsgo` / `tsc` allow only that one.
+pub const TYPESCRIPT_CHECKERS: [&str; 3] = ["auto", "tsgo", "tsc"];
+
+/// One adapter entry, written either as an `[[adapters]]` array entry with a `lang` key or as
+/// an `[adapters.<lang>]` table: layout facts for an adapter registered for the repo. The
+/// command that runs the adapter stays in the server's registry (it is machine-specific).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AdapterSection {
     pub lang: String,
@@ -134,6 +139,9 @@ pub struct AdapterSection {
     pub include: Vec<String>,
     /// Paths the adapter never imports.
     pub exclude: Vec<String>,
+    /// `typescript` only: which compiler validates staged sources (one of
+    /// [`TYPESCRIPT_CHECKERS`]; unset means `auto`).
+    pub checker: Option<String>,
 }
 
 /// One `[tests.<name>]` suite.
@@ -728,47 +736,97 @@ impl Fields {
     }
 }
 
+/// `adapters`: an array of tables (`[[adapters]]`, each naming its `lang`) or a table keyed by
+/// language (`[adapters.typescript]`, where the key is the `lang`).
 fn adapter_sections(list: Value, issues: &mut Vec<ConfigIssue>) -> Vec<AdapterSection> {
-    let Value::Array(items) = list else {
-        issues.push(ConfigIssue::new(
-            "adapters",
-            "must be an array of tables (`[[adapters]]`)",
-        ));
-        return Vec::new();
+    let entries: Vec<(String, Option<String>, Value)> = match list {
+        Value::Array(items) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| (format!("adapters[{i}]"), None, item))
+            .collect(),
+        Value::Table(languages) => languages
+            .into_iter()
+            .map(|(lang, item)| (format!("adapters.{lang}"), Some(lang), item))
+            .collect(),
+        _ => {
+            issues.push(ConfigIssue::new(
+                "adapters",
+                "must be an array of tables (`[[adapters]]`) or a table per language \
+                 (`[adapters.typescript]`)",
+            ));
+            return Vec::new();
+        }
     };
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
-    for (i, item) in items.into_iter().enumerate() {
-        let key = format!("adapters[{i}]");
+    for (key, implied, item) in entries {
         let Value::Table(table) = item else {
             issues.push(ConfigIssue::new(&key, "must be a table"));
             continue;
         };
         let mut f = Fields::new(key.clone(), table);
-        let lang = f.string("lang", issues).unwrap_or_default();
+        let lang = match implied {
+            Some(lang) => {
+                if f.take("lang").is_some() {
+                    issues.push(ConfigIssue::new(
+                        format!("{key}.lang"),
+                        "is the table name already; remove the key",
+                    ));
+                }
+                lang
+            }
+            None => f.string("lang", issues).unwrap_or_default(),
+        };
+        let lang_key = if key.starts_with("adapters[") {
+            format!("{key}.lang")
+        } else {
+            key.clone()
+        };
         if lang.is_empty()
             || !lang
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
         {
             issues.push(ConfigIssue::new(
-                format!("{key}.lang"),
+                lang_key,
                 "must be a registered adapter's language name (e.g. `typescript`, `text`)",
             ));
-        } else if let Some(first) = seen.insert(lang.clone(), i) {
+        } else if let Some(first) = seen.insert(lang.clone(), key.clone()) {
             issues.push(ConfigIssue::new(
-                format!("{key}.lang"),
-                format!("`{lang}` is already configured by adapters[{first}]"),
+                lang_key,
+                format!("`{lang}` is already configured by {first}"),
             ));
+        }
+        let checker = f.string("checker", issues);
+        if let Some(checker) = &checker {
+            if lang != "typescript" {
+                issues.push(ConfigIssue::new(
+                    format!("{key}.checker"),
+                    "only the `typescript` adapter takes a checker",
+                ));
+            } else if !TYPESCRIPT_CHECKERS.contains(&checker.as_str()) {
+                issues.push(ConfigIssue::new(
+                    format!("{key}.checker"),
+                    format!(
+                        "unknown TypeScript checker `{checker}` (expected one of: {})",
+                        TYPESCRIPT_CHECKERS.join(", ")
+                    ),
+                ));
+            }
         }
         let section = AdapterSection {
             root: f.path("root", issues),
             project: f.path("project", issues),
             include: f.globs("include", issues),
             exclude: f.globs("exclude", issues),
+            checker,
             lang,
         };
-        f.finish(&["lang", "root", "project", "include", "exclude"], issues);
+        f.finish(
+            &["lang", "root", "project", "include", "exclude", "checker"],
+            issues,
+        );
         out.push(section);
     }
     out

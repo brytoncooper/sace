@@ -542,9 +542,9 @@ struct TelemetryToolStatus {
     tool: String,
     calls: usize,
     failures: usize,
-    p50_ms: u64,
-    p95_ms: u64,
-    avg_response_bytes: f64,
+    p50_ms: Option<u64>,
+    p95_ms: Option<u64>,
+    avg_response_bytes: Option<f64>,
     response_bytes: usize,
     estimated_tokens: usize,
 }
@@ -556,12 +556,13 @@ struct TelemetryStatus {
     failed: usize,
     truncated: usize,
     commits: usize,
-    calls_per_commit: f64,
+    /// `null` without commits (and the other ratios / percentiles without samples).
+    calls_per_commit: Option<f64>,
     response_bytes: usize,
-    avg_response_bytes: f64,
+    avg_response_bytes: Option<f64>,
     estimated_tokens: usize,
-    p50_ms: u64,
-    p95_ms: u64,
+    p50_ms: Option<u64>,
+    p95_ms: Option<u64>,
     avg_ms: f64,
     recent_calls_per_min: usize,
     recent_tokens: usize,
@@ -583,7 +584,7 @@ struct TelemetryStatus {
     agent_count: usize,
     /// Distinct Bearer-token identities (`agent_id`) behind those instances.
     identity_count: usize,
-    avg_calls_per_session: f64,
+    avg_calls_per_session: Option<f64>,
     avg_tokens_per_session: usize,
     agents: Vec<TelemetryAgentStatus>,
     /// Width of each `buckets` entry in milliseconds (`0` when there are no buckets).
@@ -597,9 +598,9 @@ struct TelemetryAgentStatus {
     agent: String,
     calls: usize,
     sessions: usize,
-    avg_calls_per_session: f64,
+    avg_calls_per_session: Option<f64>,
     estimated_tokens: usize,
-    p50_ms: u64,
+    p50_ms: Option<u64>,
     last_seen_ms: u64,
 }
 
@@ -2075,7 +2076,10 @@ mod tests {
         assert_eq!(hour.until_ms, Some(now_ms - 5 * minute));
         assert_eq!(hour.agent_count, 2);
         assert_eq!(hour.session_count, 3, "claude 2 + codex 1");
-        assert!(close(hour.avg_calls_per_session, 5.0 / 3.0));
+        assert!(
+            hour.avg_calls_per_session
+                .is_some_and(|avg| close(avg, 5.0 / 3.0))
+        );
         assert_eq!(hour.estimated_tokens, 9_600 / 4);
         assert_eq!(hour.avg_tokens_per_session, 2_400 / 3);
         assert_eq!(hour.agents.len(), 2);
@@ -2083,9 +2087,13 @@ mod tests {
         assert_eq!(claude.agent, "claude");
         assert_eq!(claude.calls, 3);
         assert_eq!(claude.sessions, 2);
-        assert!(close(claude.avg_calls_per_session, 1.5));
+        assert!(
+            claude
+                .avg_calls_per_session
+                .is_some_and(|avg| close(avg, 1.5))
+        );
         assert_eq!(claude.estimated_tokens, 1_600 / 4);
-        assert_eq!(claude.p50_ms, 20);
+        assert_eq!(claude.p50_ms, Some(20));
         assert_eq!(claude.last_seen_ms, now_ms - 5 * minute);
         let codex = &hour.agents[1];
         assert_eq!(
@@ -2167,7 +2175,11 @@ mod tests {
             (empty.session_count, empty.agent_count, empty.bucket_ms),
             (0, 0, 0)
         );
-        assert!(close(empty.avg_calls_per_session, 0.0));
+        assert_eq!(
+            empty.avg_calls_per_session, None,
+            "no sessions: undefined, not 0"
+        );
+        assert_eq!((empty.calls_per_commit, empty.p50_ms), (None, None));
         assert_eq!(empty.avg_tokens_per_session, 0);
         let empty_hour = summarize_telemetry(&[], now_ms, Some("1h"), &allowed);
         assert_eq!(empty_hour.buckets.len(), 16);
@@ -2916,20 +2928,19 @@ fn coordination_status(
             .collect::<BTreeSet<_>>()
             .len()
     };
-    let rebase_total = score.clean_rebases.saturating_add(score.conflict_aborts);
     CoordinationStatus {
         unique_sessions,
-        ttfc_p50_ms: (score.sessions_with_commits > 0).then_some(score.ttfc_p50_ms),
-        clean_rebase_rate: (rebase_total > 0).then_some(score.clean_rebase_rate),
-        sibling_reuse_rate: (score.sibling_additions_shown > 0).then_some(score.sibling_reuse_rate),
-        written_symbols_p50: (score.written_symbols_p50 > 0).then_some(score.written_symbols_p50),
+        ttfc_p50_ms: score.ttfc_p50_ms,
+        clean_rebase_rate: score.clean_rebase_rate,
+        sibling_reuse_rate: score.sibling_reuse_rate,
+        written_symbols_p50: score.written_symbols_p50,
         sgp_calls: score.sgp_calls,
-        sgp_first_try_valid_rate: (score.sgp_calls > 0).then_some(score.sgp_first_try_valid_rate),
+        sgp_first_try_valid_rate: score.sgp_first_try_valid_rate,
         auto_rebase_saves: (score.auto_rebase_saves > 0
             || score.sgp_calls > 0
             || score.clean_rebases > 0)
             .then_some(score.auto_rebase_saves),
-        seam_smell_rate: (score.seam_waves_checked > 0).then_some(score.seam_smell_rate),
+        seam_smell_rate: score.seam_smell_rate,
         in_flight_overlap_warnings: (score.in_flight_overlap_warnings > 0
             || score.sessions_with_commits > 0
             || score.sgp_calls > 0)

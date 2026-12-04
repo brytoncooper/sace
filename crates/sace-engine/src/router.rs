@@ -443,41 +443,18 @@ impl RouterAdapter {
         slice: std::borrow::Cow<'a, Snapshot>,
         ids: &BTreeSet<SymbolId>,
     ) -> (std::borrow::Cow<'a, Snapshot>, Vec<Diagnostic>) {
-        let candidates: Vec<ContainerId> = {
-            let present: BTreeSet<&str> = slice
-                .containers
-                .values()
-                .map(|c| c.path_meta.as_str())
-                .collect();
-            let outside: Vec<(&ContainerId, &str)> = overlay_snapshot
-                .containers
-                .iter()
-                .filter(|(_, c)| !present.contains(c.path_meta.as_str()))
-                .map(|(id, c)| (id, c.path_meta.as_str()))
-                .collect();
-            if outside.is_empty() {
-                Vec::new()
-            } else {
-                let referenced: BTreeSet<String> = adapter
-                    .validation_referenced_paths(&slice, ids)
-                    .iter()
-                    .filter_map(|p| crate::adapter::normalize_validation_path(p))
-                    .collect();
-                outside
-                    .into_iter()
-                    .filter(|(_, path)| referenced.contains(*path))
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            }
-        };
-        if candidates.is_empty() {
-            return (slice, Vec::new());
-        }
+        let present: BTreeSet<String> = slice
+            .containers
+            .values()
+            .map(|container| container.path_meta.clone())
+            .collect();
         let mut slice = slice;
-        let diags = crate::adapter::materialize_validation_inputs(
-            slice.to_mut(),
+        let diags = crate::adapter::inject_referenced_validation_inputs(
+            &mut slice,
             overlay_snapshot,
-            &candidates,
+            adapter,
+            ids,
+            |container| !present.contains(&container.path_meta),
             &|cid: &ContainerId| self.project_container(overlay_snapshot, cid),
         );
         (slice, diags)

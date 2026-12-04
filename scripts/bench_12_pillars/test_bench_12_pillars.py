@@ -1587,19 +1587,35 @@ class LiveSmokeRegressionTests(unittest.TestCase):
         # No trial process was ever observed: unavailable, not a misleading 0 MB.
         self.assertIsNone(idle.summary()["peak_rss_mb"])
 
-    def test_hono_fixture_drops_the_broken_tsgo_shim_and_checks_use_tsc(self):
+    def test_hono_keeps_its_node_modules_and_selects_tsc_through_sace_toml(self):
         from scripts.bench_12_pillars import repos
+        from scripts.bench_12_pillars.pillars import db_pillars
         from scripts.bench_12_pillars.pillars.core_pillars import project_checks
 
+        self.assertFalse(hasattr(repos, "remove_broken_tsgo"))
+        self.assertEqual(repos.REPOS[RepoKind.HONO].sace_config,
+                         '[adapters.typescript]\nchecker = "tsc"\n')
+        self.assertEqual(repos.REPOS[RepoKind.AXUM].sace_config, "")
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory)
+            cache = Path(directory) / "cache"
+            source = repos._cache_path(RepoKind.HONO, cache) / "source"
+            (source / ".git").mkdir(parents=True)
             (source / "node_modules" / ".bin").mkdir(parents=True)
             (source / "node_modules" / ".bin" / "tsgo").symlink_to("../missing/tsgo.js")
             (source / "node_modules" / ".bin" / "tsc").write_text("", encoding="utf-8")
-            self.assertTrue(repos.remove_broken_tsgo(source))
-            self.assertFalse(os.path.lexists(source / "node_modules" / ".bin" / "tsgo"))
-            self.assertTrue((source / "node_modules" / ".bin" / "tsc").is_file())
-            self.assertFalse(repos.remove_broken_tsgo(source))
+            (source.parent / "revision").write_text(repos.REPOS[RepoKind.HONO].revision + "\n",
+                                                    encoding="utf-8")
+            with patch.object(repos, "_run", return_value=repos.REPOS[RepoKind.HONO].revision):
+                self.assertEqual(repos.prepare_offline_cache(RepoKind.HONO, cache), source)
+                copy = repos.copy_offline_repo(RepoKind.HONO, cache, Path(directory) / "trial")
+            for checkout in (source, copy):
+                # The fixture's installed packages are never mutated.
+                self.assertTrue(os.path.lexists(checkout / "node_modules" / ".bin" / "tsgo"))
+                self.assertFalse((checkout / "sace.toml").exists())
+        policy = db_pillars.policy_config(RepoKind.HONO, db_pillars.policy_fixture(RepoKind.HONO), {"test"})
+        self.assertTrue(policy.startswith('[adapters.typescript]\nchecker = "tsc"\n\n[policy]\n'))
+        self.assertTrue(db_pillars.policy_config(
+            RepoKind.AXUM, db_pillars.policy_fixture(RepoKind.AXUM), {"test"}).startswith("[policy]\n"))
         self.assertEqual(project_checks(RepoKind.HONO)[0], ("./node_modules/.bin/tsc", "--noEmit"))
         for (pillar, repo), holdout in HOLDOUTS.items():
             for command in (holdout.lint, holdout.command):
@@ -1752,23 +1768,46 @@ class LiveSmokeRegressionTests(unittest.TestCase):
         self.assertEqual(seen[("P1", "standard", "worktree")], 2)
         self.assertEqual({row["client"] for row in raw["rows"] if row["pillar"] != "P1"}, {"claude"})
 
-    def test_coordination_ratios_are_unavailable_without_commits(self):
-        score = {"ttfc_p50_ms": 0, "clean_rebase_rate": 0.0, "sibling_reuse_rate": 0.0,
-                 "first_try_valid_call_rate": 1.0}
-        runners.drop_undefined_ratios(score, {"sessions_with_commits": 0, "clean_rebases": 0,
-                                              "conflict_aborts": 0, "sibling_additions_shown": 0})
-        self.assertEqual(score, {"first_try_valid_call_rate": 1.0})
-        score = {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.0}
-        runners.drop_undefined_ratios(score, {"sessions_with_commits": 2, "clean_rebases": 0,
-                                              "conflict_aborts": 0, "auto_rebase_saves": 0})
-        self.assertEqual(score, {"ttfc_p50_ms": 120})
-        score = {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.5}
-        runners.drop_undefined_ratios(score, {"sessions_with_commits": 2, "clean_rebases": 1,
-                                              "conflict_aborts": 1})
-        self.assertEqual(score, {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.5})
-        score = {"ttfc_p50_ms": 0}
-        runners.drop_undefined_ratios(score, {}, total_commits=0)
-        self.assertEqual(score, {})
+    def test_null_stats_ratios_stay_unavailable_and_real_zeros_are_kept(self):
+        self.assertFalse(hasattr(runners, "drop_undefined_ratios"))
+        endpoint = Mock(metrics_path=Path("agent-metrics.jsonl"), stats_bin=None)
+        cases = (
+            # `sace stats --json` emits null for a ratio over an empty denominator.
+            ({"total_commits": 0, "coordination": {
+                "ttfc_p50_ms": None, "clean_rebase_rate": None, "sibling_reuse_rate": None,
+                "sessions_with_commits": 0, "sgp_auto_rebase_saves": 0}},
+             {"sgp_auto_rebase_saves": 0}),
+            # A defined 0 (every rebase conflicted) is a real measurement, not unavailable.
+            ({"coordination": {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.0,
+                               "sibling_reuse_rate": None}},
+             {"ttfc_p50_ms": 120, "clean_rebase_rate": 0.0}),
+        )
+        for summary, expected in cases:
+            with self.subTest(expected=expected):
+                result = runners.ProcessResult(0, [json.dumps(summary)], "", 0)
+                with patch.object(runners, "run_process", return_value=result):
+                    self.assertEqual(runners._coordination_summary(endpoint), expected)
+
+    def test_boot_sace_writes_the_track_sace_toml_before_the_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "hono"
+            workspace.mkdir()
+            seen = []
+
+            def register(command, cwd, timeout, env):
+                seen.append((workspace / "sace.toml").read_text(encoding="utf-8"))
+                raise RuntimeError("stop after the import command")
+
+            with (patch.object(runners, "_binary", return_value="sace-server"),
+                  patch.object(runners, "run_process", side_effect=register)):
+                with self.assertRaisesRegex(RuntimeError, "stop after the import"):
+                    with runners.boot_sace(workspace, TrackKind.SACE_SGP, {},
+                                           sace_config='[adapters.typescript]\nchecker = "tsc"\n'):
+                        pass
+            self.assertEqual(seen, ['[adapters.typescript]\nchecker = "tsc"\n'])
+            with self.assertRaisesRegex(RuntimeError, "already exists"):
+                with runners.boot_sace(workspace, TrackKind.SACE_SGP, {}, sace_config="[repo]\n"):
+                    pass
 
     def test_p3b_worktree_records_phases_storage_and_a_failure_reason(self):
         from scripts.bench_12_pillars.pillars import swarm_pillars

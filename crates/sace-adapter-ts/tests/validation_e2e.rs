@@ -1,7 +1,7 @@
 mod parity {
     //! Exercise the public native adapter contract against a real compiler when installed.
     use sace_adapter_config::ConfigAdapter;
-    use sace_adapter_ts::TsAdapter;
+    use sace_adapter_ts::{Checker, TsAdapter};
     use sace_engine::{LanguageAdapter, RouterAdapter};
     use sace_model::{Snapshot, SymbolId};
     use std::collections::BTreeSet;
@@ -141,14 +141,15 @@ mod parity {
         assert_eq!(projected.line, 2);
     }
 
-    /// #221: the project's own `node_modules/.bin/tsc` is the checker, before any `tsgo` / `tsc`
-    /// on `PATH` (a project pinned to an older TypeScript is checked by that version).
+    /// A fixture checkout holding `fixture.ts` and, in `node_modules/.bin`, one fake compiler
+    /// per `(tool, code)` that reports `error TS<code>` on line 2 of `fixture.ts`.
     #[cfg(unix)]
-    #[test]
-    fn the_project_local_compiler_wins_over_any_global_one() {
+    #[allow(clippy::unwrap_used)]
+    fn pinned_compilers(label: &str, tools: &[(&str, &str)]) -> Fixture {
         use std::os::unix::fs::PermissionsExt as _;
         let fixture =
-            Fixture(std::env::temp_dir().join(format!("sace-ts-pinned-{}", std::process::id())));
+            Fixture(std::env::temp_dir().join(format!("sace-ts-{label}-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&fixture.0);
         let bin = fixture.0.join("node_modules/.bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(
@@ -156,14 +157,23 @@ mod parity {
             "export function checked(): number {\n    return 1;\n}\n",
         )
         .unwrap();
-        let tsc = bin.join("tsc");
-        fs::write(
-            &tsc,
-            "#!/bin/sh\necho 'fixture.ts(2,5): error TS9999: pinned project compiler'\nexit 2\n",
-        )
-        .unwrap();
-        fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
-        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        for (tool, code) in tools {
+            let path = bin.join(tool);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\necho 'fixture.ts(2,5): error TS{code}: project {tool}'\nexit 2\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fixture
+    }
+
+    /// The single diagnostic `adapter` reports for `checked()` in a [`pinned_compilers`] fixture.
+    #[allow(clippy::unwrap_used)]
+    fn pinned_verdict(adapter: &TsAdapter, fixture: &Fixture) -> String {
         let snapshot = adapter
             .import_files(&fixture.0.to_string_lossy(), &["fixture.ts".to_owned()])
             .unwrap();
@@ -174,12 +184,60 @@ mod parity {
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert_eq!(diagnostics[0].symbol_id, checked);
         assert_eq!(diagnostics[0].line, 2);
-        assert!(
-            diagnostics[0]
-                .message
-                .contains("TS9999: pinned project compiler"),
-            "{diagnostics:?}"
-        );
+        diagnostics[0].message.clone()
+    }
+
+    /// #258: under the default checker `auto`, the project's own `tsgo` validates even though
+    /// the project also installs `tsc` (as nearly every TypeScript repository does).
+    #[cfg(unix)]
+    #[test]
+    fn auto_prefers_the_project_tsgo_over_the_project_tsc() {
+        let fixture = pinned_compilers("auto-tsgo", &[("tsgo", "9998"), ("tsc", "9999")]);
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone());
+        assert_eq!(adapter.checker(), Checker::Auto);
+        let message = pinned_verdict(&adapter, &fixture);
+        assert!(message.contains("TS9998: project tsgo"), "{message}");
+        let explicit = TsAdapter::with_repo_root(fixture.0.clone()).with_checker(Checker::Tsgo);
+        let message = pinned_verdict(&explicit, &fixture);
+        assert!(message.contains("TS9998: project tsgo"), "{message}");
+    }
+
+    /// #221 / #264: `checker = "tsc"` makes the project's own `node_modules/.bin/tsc` the
+    /// checker, before any `tsgo` (even a project-local one, e.g. a broken pinned preview) and
+    /// any `tsc` on `PATH`, so a project pinned to an older TypeScript is checked by that version.
+    #[cfg(unix)]
+    #[test]
+    fn checker_tsc_runs_the_project_tsc_even_beside_a_project_tsgo() {
+        let fixture = pinned_compilers("pinned", &[("tsgo", "9998"), ("tsc", "9999")]);
+        let adapter = TsAdapter::with_repo_root(fixture.0.clone()).with_checker(Checker::Tsc);
+        let message = pinned_verdict(&adapter, &fixture);
+        assert!(message.contains("TS9999: project tsc"), "{message}");
+    }
+
+    /// #221: with only a project-local `tsc`, it is the checker before any `tsc` on `PATH`
+    /// (and, under `auto`, when no `tsgo` is installed at all).
+    #[cfg(unix)]
+    #[test]
+    fn the_project_local_compiler_wins_over_any_global_one() {
+        let fixture = pinned_compilers("pinned-only", &[("tsc", "9999")]);
+        let mut checkers = vec![Checker::Tsc];
+        if Command::new("tsgo")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            checkers.push(Checker::Auto);
+        }
+        for checker in checkers {
+            let adapter = TsAdapter::with_repo_root(fixture.0.clone()).with_checker(checker);
+            let message = pinned_verdict(&adapter, &fixture);
+            assert!(
+                message.contains("TS9999: project tsc"),
+                "{checker:?}: {message}"
+            );
+        }
     }
 
     #[test]
@@ -802,9 +860,67 @@ mod parity {
             diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.symbol_id == checked
-                    && diagnostic
-                        .message
-                        .starts_with("validation environment: TS2307:")),
+                    && diagnostic.message.starts_with("module import: TS2307:")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// A module the snapshot deletes but the checkout still holds is unresolvable for its
+    /// importer (TS2307), never an empty stand-in module (TS2306) or its stale disk version.
+    #[test]
+    fn a_deleted_module_still_on_disk_does_not_resolve() {
+        if available_checker().is_none() {
+            eprintln!("skipping deleted module: neither tsgo nor tsc is installed");
+            return;
+        }
+        let (fixture, adapter, mut snapshot) = workspace(
+            "deleted-module",
+            &[
+                ("tsconfig.json", STRICT),
+                ("src/dep.ts", "export const value: number = 1;\n"),
+                (
+                    "src/main.ts",
+                    concat!(
+                        "import { value } from './dep';\n",
+                        "export function read(): number {\n",
+                        "    return value;\n",
+                        "}\n",
+                    ),
+                ),
+            ],
+            &["src/main.ts", "src/dep.ts", "tsconfig.json"],
+        );
+        let checked = checked_symbol(&snapshot, "read");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap();
+        let dep = snapshot
+            .containers
+            .values()
+            .find(|container| container.path_meta == "src/dep.ts")
+            .unwrap()
+            .container_id
+            .clone();
+        for symbol in snapshot.symbols.values_mut() {
+            if symbol.container_id == dep {
+                symbol.alive = false;
+            }
+        }
+        assert!(fixture.0.join("src/dep.ts").is_file());
+        let diagnostics = adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked.clone()]))
+            .unwrap_err();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.symbol_id == checked
+                    && diagnostic.message.contains("TS2307")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("TS2306")),
             "{diagnostics:?}"
         );
     }

@@ -463,12 +463,13 @@ pub(crate) struct StatsReport {
     pub ok_calls: usize,
     pub failed_calls: usize,
     pub total_commits: usize,
-    pub calls_per_commit: f64,
+    /// `None` (JSON `null`) without commits: a ratio over nothing is undefined, not 0.
+    pub calls_per_commit: Option<f64>,
     pub total_response_bytes: usize,
-    pub avg_response_bytes: f64,
+    pub avg_response_bytes: Option<f64>,
     pub truncated_calls: usize,
-    pub overall_p50_ms: u64,
-    pub overall_p95_ms: u64,
+    pub overall_p50_ms: Option<u64>,
+    pub overall_p95_ms: Option<u64>,
     pub total_duration_ms: u64,
     pub tools: BTreeMap<String, ToolStats>,
     pub error_codes: BTreeMap<String, usize>,
@@ -480,10 +481,10 @@ pub(crate) struct StatsReport {
 pub(crate) struct ToolStats {
     pub calls: usize,
     pub failures: usize,
-    pub p50_ms: u64,
-    pub p95_ms: u64,
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
     pub total_ms: u64,
-    pub avg_response_bytes: f64,
+    pub avg_response_bytes: Option<f64>,
 }
 
 #[derive(Default)]
@@ -516,22 +517,50 @@ impl ToolSamples {
     }
 }
 
-/// Nearest-rank percentile of sorted samples (0 when there are no samples).
-pub(crate) fn percentile(sorted: &[u64], percent: usize) -> u64 {
+/// Nearest-rank percentile of sorted samples; `None` when there are no samples (a percentile
+/// of nothing is undefined, not 0).
+pub(crate) fn percentile(sorted: &[u64], percent: usize) -> Option<u64> {
     let rank = sorted.len().saturating_mul(percent).div_ceil(100);
-    sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0)
+    sorted.get(rank.saturating_sub(1)).copied()
 }
 
+/// `numerator / denominator`; `None` for a zero denominator (undefined, never a fake 0), so
+/// `sace stats --json` emits `null` and the human report `n/a`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "scorecard averages are approximate"
 )]
-pub(crate) fn ratio(numerator: usize, denominator: usize) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
+pub(crate) fn ratio(numerator: usize, denominator: usize) -> Option<f64> {
+    (denominator != 0).then(|| numerator as f64 / denominator as f64)
+}
+
+/// A rendered optional statistic: `n/a` when it is undefined.
+struct Shown<T>(Option<T>, fn(T) -> String);
+
+impl<T: Copy> std::fmt::Display for Shown<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.0.map_or_else(|| "n/a".to_owned(), self.1);
+        f.pad(&text)
     }
+}
+
+fn na_ms(value: Option<u64>) -> Shown<u64> {
+    Shown(value, |value| format!("{value} ms"))
+}
+
+fn na_count(value: Option<u64>) -> Shown<u64> {
+    Shown(value, |value| value.to_string())
+}
+
+fn na_decimal(value: Option<f64>, places: usize) -> Shown<f64> {
+    match places {
+        0 => Shown(value, |value| format!("{value:.0}")),
+        _ => Shown(value, |value| format!("{value:.1}")),
+    }
+}
+
+fn na_percent(value: Option<f64>) -> Shown<f64> {
+    Shown(value, |value| format!("{:.1}%", value * 100.0))
 }
 
 fn is_commit(tool: &str) -> bool {
@@ -716,20 +745,20 @@ pub(crate) fn format_report(report: &StatsReport) -> String {
     let _ = writeln!(
         out,
         "Calls      {} ({} ok, {} failed, {} truncated)\n\
-         Commits    {} ({:.1} calls per commit)\n\
-         Responses  {} bytes ({:.0} average)\n\
-         Latency    {} ms total · p50 {} ms · p95 {} ms",
+         Commits    {} ({} calls per commit)\n\
+         Responses  {} bytes ({} average)\n\
+         Latency    {} ms total · p50 {} · p95 {}",
         report.total_calls,
         report.ok_calls,
         report.failed_calls,
         report.truncated_calls,
         report.total_commits,
-        report.calls_per_commit,
+        na_decimal(report.calls_per_commit, 1),
         report.total_response_bytes,
-        report.avg_response_bytes,
+        na_decimal(report.avg_response_bytes, 0),
         report.total_duration_ms,
-        report.overall_p50_ms,
-        report.overall_p95_ms,
+        na_ms(report.overall_p50_ms),
+        na_ms(report.overall_p95_ms),
     );
     coordination::format_coordination(&mut out, &report.coordination);
     if !report.tools.is_empty() {
@@ -741,13 +770,13 @@ pub(crate) fn format_report(report: &StatsReport) -> String {
         for (tool, stats) in &report.tools {
             let _ = writeln!(
                 out,
-                "{tool:<23} {:>7} {:>7} {:>8} {:>8} {:>9} {:>9.0}",
+                "{tool:<23} {:>7} {:>7} {:>8} {:>8} {:>9} {:>9}",
                 stats.calls,
                 stats.failures,
-                stats.p50_ms,
-                stats.p95_ms,
+                na_count(stats.p50_ms),
+                na_count(stats.p95_ms),
                 stats.total_ms,
-                stats.avg_response_bytes,
+                na_decimal(stats.avg_response_bytes, 0),
             );
         }
     }
@@ -821,32 +850,38 @@ fn is_coordination_conflict(result: &Value) -> bool {
 pub(crate) struct CoordinationScorecard {
     pub unique_sessions: usize,
     pub peak_concurrent_sessions: usize,
-    pub ttfc_p50_ms: u64,
-    pub ttfc_p95_ms: u64,
+    /// Undefined (`None`, JSON `null`) without a session that committed.
+    pub ttfc_p50_ms: Option<u64>,
+    pub ttfc_p95_ms: Option<u64>,
     pub sessions_with_commits: usize,
     pub clean_rebases: usize,
     pub conflict_aborts: usize,
-    pub clean_rebase_rate: f64,
+    /// Undefined without any rebase outcome (clean or conflicting).
+    pub clean_rebase_rate: Option<f64>,
     pub mvcc_paths: coordination::MvccPaths,
     pub sibling_additions_shown: usize,
     pub sibling_additions_reused: usize,
-    pub sibling_reuse_rate: f64,
+    /// Undefined when no sibling addition was shown.
+    pub sibling_reuse_rate: Option<f64>,
     pub in_flight_overlap_warnings: usize,
-    pub written_symbols_p50: u64,
-    pub written_symbols_p95: u64,
-    pub commits_per_session: f64,
+    pub written_symbols_p50: Option<u64>,
+    pub written_symbols_p95: Option<u64>,
+    pub commits_per_session: Option<f64>,
     pub sgp_calls: usize,
-    pub sgp_avg_steps: f64,
-    pub sgp_first_try_valid_rate: f64,
+    pub sgp_avg_steps: Option<f64>,
+    pub sgp_first_try_valid_rate: Option<f64>,
     pub auto_rebase_saves: usize,
     pub seam_waves_checked: usize,
     pub seam_waves_needing_consolidation: usize,
-    pub seam_smell_rate: f64,
-    pub seam_avg_signals: f64,
+    pub seam_smell_rate: Option<f64>,
+    pub seam_avg_signals: Option<f64>,
 }
 
 mod coordination {
-    use super::{CoordinationScorecard, MetricEvent, is_commit, percentile, ratio};
+    use super::{
+        CoordinationScorecard, MetricEvent, is_commit, na_count, na_decimal, na_ms, na_percent,
+        percentile, ratio,
+    };
     use serde::Serialize;
     use std::collections::BTreeMap;
 
@@ -1098,40 +1133,40 @@ mod coordination {
             out,
             "\nCoordination scorecard\n\
              Sessions     {} observed · {} peak on one branch · {} with commits\n\
-             First commit p50 {} ms · p95 {} ms\n\
-             Rebases      {} clean · {} conflict aborts · {:.1}% clean incl. automatic retries\n\
+             First commit p50 {} · p95 {}\n\
+             Rebases      {} clean · {} conflict aborts · {} clean incl. automatic retries\n\
              MVCC paths   {} fast-forward · {} orthogonal · {} revalidated · {} write conflicts\n\
-             Sibling reuse {}/{} additions ({:.1}%) · {} in-flight overlap warnings\n\
-             Commit size  p50 {} symbols · p95 {} symbols · {:.1} commits per session\n\
-             SGP          {} calls · {:.1} steps/call · {:.1}% valid on first try · {} auto-rebase saves\n\
-             Seam checks  {}/{} need consolidation ({:.1}%) · {:.1} signals per wave",
+             Sibling reuse {}/{} additions ({}) · {} in-flight overlap warnings\n\
+             Commit size  p50 {} symbols · p95 {} symbols · {} commits per session\n\
+             SGP          {} calls · {} steps/call · {} valid on first try · {} auto-rebase saves\n\
+             Seam checks  {}/{} need consolidation ({}) · {} signals per wave",
             score.unique_sessions,
             score.peak_concurrent_sessions,
             score.sessions_with_commits,
-            score.ttfc_p50_ms,
-            score.ttfc_p95_ms,
+            na_ms(score.ttfc_p50_ms),
+            na_ms(score.ttfc_p95_ms),
             score.clean_rebases,
             score.conflict_aborts,
-            score.clean_rebase_rate * 100.0,
+            na_percent(score.clean_rebase_rate),
             score.mvcc_paths.fast_forward,
             score.mvcc_paths.orthogonal,
             score.mvcc_paths.revalidated,
             score.mvcc_paths.write_conflict,
             score.sibling_additions_reused,
             score.sibling_additions_shown,
-            score.sibling_reuse_rate * 100.0,
+            na_percent(score.sibling_reuse_rate),
             score.in_flight_overlap_warnings,
-            score.written_symbols_p50,
-            score.written_symbols_p95,
-            score.commits_per_session,
+            na_count(score.written_symbols_p50),
+            na_count(score.written_symbols_p95),
+            na_decimal(score.commits_per_session, 1),
             score.sgp_calls,
-            score.sgp_avg_steps,
-            score.sgp_first_try_valid_rate * 100.0,
+            na_decimal(score.sgp_avg_steps, 1),
+            na_percent(score.sgp_first_try_valid_rate),
             score.auto_rebase_saves,
             score.seam_waves_needing_consolidation,
             score.seam_waves_checked,
-            score.seam_smell_rate * 100.0,
-            score.seam_avg_signals,
+            na_percent(score.seam_smell_rate),
+            na_decimal(score.seam_avg_signals, 1),
         );
     }
 }
@@ -1252,10 +1287,10 @@ mod tests {
     #[test]
     fn uses_nearest_rank_percentiles() {
         let sorted: Vec<_> = (1..=20).collect();
-        assert_eq!(percentile(&[], 95), 0);
-        assert_eq!(percentile(&[12], 95), 12);
-        assert_eq!(percentile(&sorted, 50), 10);
-        assert_eq!(percentile(&sorted, 95), 19);
+        assert_eq!(percentile(&[], 95), None);
+        assert_eq!(percentile(&[12], 95), Some(12));
+        assert_eq!(percentile(&sorted, 50), Some(10));
+        assert_eq!(percentile(&sorted, 95), Some(19));
     }
 
     #[test]
@@ -1285,12 +1320,16 @@ mod tests {
         assert_eq!(report.ok_calls, 1);
         assert_eq!(report.failed_calls, 1);
         assert_eq!(report.total_commits, 1);
-        assert!((report.calls_per_commit - 2.0).abs() < f64::EPSILON);
+        assert!(
+            report
+                .calls_per_commit
+                .is_some_and(|ratio| (ratio - 2.0).abs() < f64::EPSILON)
+        );
         assert_eq!(report.total_response_bytes, 40);
         assert_eq!(report.truncated_calls, 1);
         assert_eq!(report.total_duration_ms, 15);
-        assert_eq!(report.overall_p50_ms, 7);
-        assert_eq!(report.overall_p95_ms, 8);
+        assert_eq!(report.overall_p50_ms, Some(7));
+        assert_eq!(report.overall_p95_ms, Some(8));
         assert_eq!(report.error_codes["ToolError"], 1);
         assert_eq!(report.tools["head"].failures, 1);
         assert!(format_report(&report).contains("ToolError"));
@@ -1373,28 +1412,94 @@ mod tests {
         assert_eq!(score.unique_sessions, 3);
         assert_eq!(score.peak_concurrent_sessions, 2);
         assert_eq!(score.sessions_with_commits, 2);
-        assert_eq!((score.ttfc_p50_ms, score.ttfc_p95_ms), (80, 141));
+        assert_eq!(
+            (score.ttfc_p50_ms, score.ttfc_p95_ms),
+            (Some(80), Some(141))
+        );
         assert_eq!((score.clean_rebases, score.conflict_aborts), (1, 1));
-        assert!((score.clean_rebase_rate - 0.75).abs() < f64::EPSILON);
+        assert!(close(score.clean_rebase_rate, 0.75));
         assert_eq!(score.mvcc_paths.orthogonal, 1);
         assert_eq!(score.mvcc_paths.write_conflict, 1);
         assert_eq!(score.sibling_additions_shown, 4);
         assert_eq!(score.sibling_additions_reused, 1);
-        assert!((score.sibling_reuse_rate - 0.25).abs() < f64::EPSILON);
+        assert!(close(score.sibling_reuse_rate, 0.25));
         assert_eq!(score.in_flight_overlap_warnings, 1);
         assert_eq!(
             (score.written_symbols_p50, score.written_symbols_p95),
-            (3, 21)
+            (Some(3), Some(21))
         );
-        assert!((score.commits_per_session - 2.0 / 3.0).abs() < f64::EPSILON);
+        assert!(close(score.commits_per_session, 2.0 / 3.0));
         assert_eq!(score.sgp_calls, 3);
-        assert!((score.sgp_avg_steps - 2.0).abs() < f64::EPSILON);
-        assert!((score.sgp_first_try_valid_rate - 2.0 / 3.0).abs() < f64::EPSILON);
+        assert!(close(score.sgp_avg_steps, 2.0));
+        assert!(close(score.sgp_first_try_valid_rate, 2.0 / 3.0));
         assert_eq!(score.auto_rebase_saves, 2);
         assert_eq!(score.seam_waves_checked, 2);
         assert_eq!(score.seam_waves_needing_consolidation, 1);
-        assert!((score.seam_smell_rate - 0.5).abs() < f64::EPSILON);
-        assert!((score.seam_avg_signals - 3.0).abs() < f64::EPSILON);
+        assert!(close(score.seam_smell_rate, 0.5));
+        assert!(close(score.seam_avg_signals, 3.0));
+    }
+
+    fn close(value: Option<f64>, expected: f64) -> bool {
+        value.is_some_and(|value| (value - expected).abs() < f64::EPSILON)
+    }
+
+    /// #264 / #253: a ratio or percentile over an empty denominator is undefined: `--json`
+    /// emits `null` (never a fake `0` / `0.0` a consumer has to scrub) and the human report
+    /// `n/a`, while every defined value stays a number.
+    #[test]
+    fn zero_denominator_ratios_are_null_in_json_and_na_for_humans() -> serde_json::Result<()> {
+        let empty = summarize(&[], StatsFilter::default());
+        let json = serde_json::to_value(&empty)?;
+        for key in [
+            "calls_per_commit",
+            "avg_response_bytes",
+            "overall_p50_ms",
+            "overall_p95_ms",
+        ] {
+            assert_eq!(json[key], serde_json::Value::Null, "{key}");
+        }
+        let lookups = [
+            "ttfc_p50_ms",
+            "ttfc_p95_ms",
+            "clean_rebase_rate",
+            "sibling_reuse_rate",
+            "written_symbols_p50",
+            "written_symbols_p95",
+            "commits_per_session",
+            "sgp_avg_steps",
+            "sgp_first_try_valid_rate",
+            "seam_smell_rate",
+            "seam_avg_signals",
+        ];
+        for key in lookups {
+            assert_eq!(json["coordination"][key], serde_json::Value::Null, "{key}");
+        }
+        assert_eq!(json["total_commits"], json!(0));
+        let human = format_report(&empty);
+        assert!(
+            human.contains("Commits    0 (n/a calls per commit)"),
+            "{human}"
+        );
+        assert!(human.contains("First commit p50 n/a · p95 n/a"), "{human}");
+        assert!(human.contains("conflict aborts · n/a clean"), "{human}");
+        assert!(!human.contains("0.0%"), "{human}");
+
+        // One session that read but never committed: calls are defined, commit ratios are not.
+        let report = summarize(&[event("head", 4)], StatsFilter::default());
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["calls_per_commit"], serde_json::Value::Null);
+        assert_eq!(json["overall_p50_ms"], json!(4));
+        assert_eq!(json["coordination"]["ttfc_p50_ms"], serde_json::Value::Null);
+        assert_eq!(
+            json["coordination"]["clean_rebase_rate"],
+            serde_json::Value::Null
+        );
+        assert_eq!(json["coordination"]["commits_per_session"], json!(0.0));
+        assert_eq!(json["tools"]["head"]["p50_ms"], json!(4));
+        let human = format_report(&report);
+        assert!(human.contains("p50 4 ms · p95 4 ms"), "{human}");
+        assert!(human.contains("(n/a calls per commit)"), "{human}");
+        Ok(())
     }
 
     #[test]
