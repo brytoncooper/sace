@@ -761,7 +761,9 @@ impl LanguageAdapter for RouterAdapter {
                 continue;
             }
             let route_hints = crate::adapter::ValidationHints {
-                direct_packages_only: hints.direct_packages_only && ids.len() == base_count,
+                direct_packages_only: hints.direct_packages_only
+                    && ids.len() == base_count
+                    && base_count == to_check.len(),
             };
             let slice = validation_view(overlay_snapshot, lang, &auxiliary);
             let (slice, input_diags) =
@@ -974,6 +976,15 @@ impl LanguageAdapter for RouterAdapter {
             out.extend(child.analysis_seed_patterns(symbol));
         }
         out
+    }
+
+    fn local_analysis(
+        &self,
+        symbol: &SymbolVersion,
+        container: &sace_model::Container,
+    ) -> Option<crate::adapter::LocalAnalysis> {
+        self.adapter_for(&symbol.language)
+            .and_then(|child| child.local_analysis(symbol, container))
     }
 
     fn module_requests(&self, symbol: &SymbolVersion) -> Vec<String> {

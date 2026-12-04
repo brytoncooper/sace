@@ -214,7 +214,7 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
         &router,
         &snap,
         &writes,
-        &BTreeSet::from([ctr.container_id]),
+        &BTreeSet::from([ctr.container_id.clone()]),
         empty_ops,
     )
     .expect("order edit passes");
@@ -251,6 +251,73 @@ fn phase1_sets_direct_packages_only_only_for_pure_identical_body_edits() {
         .expect("delete passes");
     assert_eq!(
         *seen.lock().expect("lock"),
+        vec![ValidationHints {
+            direct_packages_only: false
+        }]
+    );
+
+    // 7. Mixed-language commit (rust + text, both CompatClass::Identical) -> RouterAdapter must
+    // fail closed and pass direct_packages_only = false to each route.
+    let mut txt_ctr = Container::new("ctr_txt", "text", "file", "crates/a/assets/data.txt", false);
+    txt_ctr.members = vec!["txt::doc".into()];
+    txt_ctr.rehash();
+    let mut txt_sv = make_symbol("txt::doc", "doc", "hello", "text: document", 1);
+    txt_sv.language = "text".into();
+    txt_sv.container_id = "ctr_txt".into();
+    txt_sv.contract = Contract::new("text", "text: document");
+    txt_sv.rehash();
+    let mixed_snap = Snapshot::from_maps(
+        BTreeMap::from([
+            (sv.symbol_id.clone(), sv.clone()),
+            (txt_sv.symbol_id.clone(), txt_sv.clone()),
+        ]),
+        BTreeMap::from([
+            (ctr.container_id.clone(), ctr.clone()),
+            (txt_ctr.container_id.clone(), txt_ctr),
+        ]),
+    );
+    let rust_seen = Arc::new(Mutex::new(Vec::new()));
+    let txt_seen = Arc::new(Mutex::new(Vec::new()));
+    let mut mixed_router = RouterAdapter::new();
+    mixed_router.register(
+        "rust",
+        Box::new(RecordingAdapter {
+            lang: "rust",
+            compat: CompatClass::Identical,
+            aux: Vec::new(),
+            seen: Arc::clone(&rust_seen),
+        }),
+    );
+    mixed_router.register(
+        "text",
+        Box::new(RecordingAdapter {
+            lang: "text",
+            compat: CompatClass::Identical,
+            aux: Vec::new(),
+            seen: Arc::clone(&txt_seen),
+        }),
+    );
+    let mut txt_edited = txt_sv;
+    txt_edited.body = "world".into();
+    txt_edited.rehash();
+    let mut mixed_writes = writes;
+    mixed_writes.insert(txt_edited.symbol_id.clone(), txt_edited);
+    CommitEngine::phase1_check_full(
+        &mixed_router,
+        &mixed_snap,
+        &mixed_writes,
+        &BTreeSet::new(),
+        empty_ops,
+    )
+    .expect("mixed edit passes");
+    assert_eq!(
+        *rust_seen.lock().expect("lock"),
+        vec![ValidationHints {
+            direct_packages_only: false
+        }]
+    );
+    assert_eq!(
+        *txt_seen.lock().expect("lock"),
         vec![ValidationHints {
             direct_packages_only: false
         }]
