@@ -143,17 +143,15 @@ pub(crate) fn extend_tool_schemas(tools: &mut Value) {
                 "include_deps".into(),
                 json!({
                     "type": "boolean",
-                    "description": "Also search the read-only lockfile-keyed dependency index \
-                        (vendor/, node_modules/*.d.ts, .venv/) after repo hits; those carry \
-                        source=dependency, package, read_only=true. Default false",
+                    "description": "Also search the read-only dependency index (vendor/, \
+                        node_modules/*.d.ts, .venv/) after repo hits (source=dependency, package, \
+                        read_only=true). Default false",
                 }),
             );
         } else if name == "read_symbol"
             && let Some(Value::String(desc)) = tool.get_mut("description")
         {
-            desc.push_str(
-                ". A `dep:` id reads the read-only dependency symbol (= read_dependency)",
-            );
+            desc.push_str(". A `dep:` id reads a dependency symbol (= read_dependency)");
         }
     }
     all.push(json!({

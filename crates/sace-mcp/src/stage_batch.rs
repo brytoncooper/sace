@@ -94,7 +94,7 @@ impl McpServer {
     pub(crate) fn stage_batch_tool_schema() -> Value {
         json!({
             "name": "stage_batch",
-            "description": "Stage ops into ONE open tx, in order, all-or-nothing. Each op: `op` + that tool's arguments minus tx_id. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
+            "description": "Stage ops into ONE open tx, in order, all-or-nothing. If op #k fails, ops 0..k-1 roll back (tx unchanged, tx_alive: true; error has op_index). Returns per-op receipts + advisory_diagnostics",
             "inputSchema": {
                 "type": "object",
                 "required": ["tx_id", "ops"],
