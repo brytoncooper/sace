@@ -389,8 +389,9 @@ impl WriteFileFixture {
         result["tx_id"].as_u64().unwrap()
     }
 
-    /// `write_file` of `src/encode.ts` with `header` prepended to its content.
-    fn write_with_header(&mut self, tx: u64, header: &str) -> (bool, Value) {
+    /// `write_file` of `src/encode.ts` with `header` prepended to its content, asking for
+    /// staging-time diagnostics iff `validate`.
+    fn write_with_header(&mut self, tx: u64, header: &str, validate: bool) -> (bool, Value) {
         self.tool(
             "write_file",
             json!({
@@ -398,6 +399,7 @@ impl WriteFileFixture {
                 "path": "src/encode.ts",
                 "content": format!("{header}\n\n{ENCODE}"),
                 "overwrite": true,
+                "validate": validate,
             }),
         )
     }
@@ -416,23 +418,57 @@ impl WriteFileFixture {
 fn write_file_denies_a_forbidden_import_before_any_checker_run() {
     let mut fixture = WriteFileFixture::new("denied");
     let tx = fixture.begin();
-    let (ok, result) = fixture.write_with_header(tx, "import { inspect } from 'node:util';");
-    assert!(!ok, "a forbidden import must be refused: {result}");
-    assert_eq!(result["code"], json!("policy_denied"), "{result}");
+    // Even an explicit `validate: true` must not reach the checker: the policy pre-flight
+    // denies before any staging step.
+    for validate in [false, true] {
+        let (ok, result) =
+            fixture.write_with_header(tx, "import { inspect } from 'node:util';", validate);
+        assert!(!ok, "a forbidden import must be refused: {result}");
+        assert_eq!(result["code"], json!("policy_denied"), "{result}");
+        assert_eq!(
+            fixture.adapter.validations(),
+            0,
+            "a denied write_file (validate: {validate}) must not run the checker on any \
+             rank-shifted symbol: {result}"
+        );
+        assert_eq!(fixture.staged_writes(tx), 0, "the denial restores the tx");
+    }
+}
+
+#[test]
+fn write_file_defers_an_allowed_import_check_to_commit_by_default() {
+    let mut fixture = WriteFileFixture::new("deferred");
+    let tx = fixture.begin();
+    let (ok, result) =
+        fixture.write_with_header(tx, "import type { Shape } from './types';", false);
+    assert!(ok, "an allowed import stages: {result}");
+    assert_eq!(result["validated"], json!(false), "{result}");
+    assert_eq!(result["advisory_diagnostics"], json!([]), "{result}");
+    assert_eq!(
+        result["reordered_symbols"].as_array().unwrap().len(),
+        4,
+        "every declaration shifted: {result}"
+    );
     assert_eq!(
         fixture.adapter.validations(),
         0,
-        "a denied write_file must not run the checker on any rank-shifted symbol: {result}"
+        "default write_file stages without any checker run: {result}"
     );
-    assert_eq!(fixture.staged_writes(tx), 0, "the denial restores the tx");
+    let (ok, result) = fixture.tool("commit", json!({ "tx_id": tx }));
+    assert!(ok, "commit: {result}");
+    assert!(
+        fixture.adapter.validations() >= 1,
+        "commit still validates the deferred write"
+    );
 }
 
 #[test]
 fn write_file_validates_an_allowed_import_once() {
     let mut fixture = WriteFileFixture::new("allowed");
     let tx = fixture.begin();
-    let (ok, result) = fixture.write_with_header(tx, "import type { Shape } from './types';");
+    let (ok, result) = fixture.write_with_header(tx, "import type { Shape } from './types';", true);
     assert!(ok, "an allowed import stages: {result}");
+    assert_eq!(result["validated"], json!(true), "{result}");
     let import = result["symbols"]
         .as_array()
         .unwrap()

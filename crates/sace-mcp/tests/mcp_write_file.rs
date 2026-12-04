@@ -14,12 +14,17 @@
 use sace_adapter_config::ConfigAdapter;
 use sace_adapter_md::MarkdownAdapter;
 use sace_adapter_text::TextAdapter;
-use sace_engine::{LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter};
+use sace_engine::{
+    CompatClass, LanguageAdapter, MemoryStore, ObjectStore, RouterAdapter, SoundnessMode,
+};
 use sace_mcp::{McpServer, ToolRequest};
-use sace_model::{CallerPolicyScope, Snapshot, SymbolVersion};
+use sace_model::{
+    CallerPolicyScope, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolVersion,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const GUIDE: &str = "# Guide\n\nIntro.\n\n## Alpha\n\nText alpha.\n\n## Beta\n\nText beta.\n\n## Gamma\n\nText gamma.\n";
@@ -56,6 +61,10 @@ struct Harness {
 impl Harness {
     /// `docs/guide.md` has four sections; the policy test denies `protected/**` by caller scope.
     fn new(max_staged: usize) -> Self {
+        Self::with_adapter(max_staged, router())
+    }
+
+    fn with_adapter(max_staged: usize, adapter: RouterAdapter) -> Self {
         let root = scratch(
             "repo",
             &[
@@ -68,7 +77,6 @@ impl Harness {
                 ("notes.txt", "notes\n"),
             ],
         );
-        let adapter = router();
         let snap = adapter.import_repo(&root.to_string_lossy()).unwrap();
         Self {
             server: McpServer::with_limits(3, 64, 8, max_staged).with_repo_root(&root),
@@ -151,6 +159,119 @@ impl Harness {
         );
         notes.symbol_id
     }
+}
+
+struct CountingTextAdapter {
+    text: TextAdapter,
+    calls: Arc<AtomicUsize>,
+}
+
+impl LanguageAdapter for CountingTextAdapter {
+    fn language(&self) -> &str {
+        self.text.language()
+    }
+
+    fn soundness_mode(&self) -> SoundnessMode {
+        self.text.soundness_mode()
+    }
+
+    fn compute_derived_writes(
+        &self,
+        snapshot: &Snapshot,
+        writes: &BTreeMap<String, SymbolVersion>,
+    ) -> BTreeMap<String, SymbolVersion> {
+        self.text.compute_derived_writes(snapshot, writes)
+    }
+
+    fn classify_compat(&self, old: &Contract, new: &Contract) -> CompatClass {
+        self.text.classify_compat(old, new)
+    }
+
+    fn impacted(&self, snapshot: &Snapshot, target: &String) -> BTreeSet<String> {
+        self.text.impacted(snapshot, target)
+    }
+
+    fn validate_scoped(
+        &self,
+        _snapshot: &Snapshot,
+        to_check: &BTreeSet<String>,
+    ) -> Result<(), Vec<Diagnostic>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Err(vec![Diagnostic {
+            symbol_id: to_check.iter().next().unwrap().clone(),
+            line: 1,
+            message: "rejected by the counting adapter".into(),
+            suggestion: None,
+        }])
+    }
+
+    fn project_container(
+        &self,
+        snapshot: &Snapshot,
+        container_id: &String,
+    ) -> Result<ProjectedContainer, String> {
+        self.text.project_container(snapshot, container_id)
+    }
+
+    fn import_repo(&self, repo_root: &str) -> Result<Snapshot, String> {
+        self.text.import_repo(repo_root)
+    }
+
+    fn import_files(&self, repo_root: &str, paths: &[String]) -> Result<Snapshot, String> {
+        self.text.import_files(repo_root, paths)
+    }
+
+    fn language_for_path(&self, path: &str) -> Option<String> {
+        self.text.language_for_path(path)
+    }
+}
+
+#[test]
+fn write_file_defers_validation_to_commit_unless_requested() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let adapter = RouterAdapter::new().with_fallback(
+        "text",
+        Box::new(CountingTextAdapter {
+            text: TextAdapter::new(),
+            calls: Arc::clone(&calls),
+        }),
+    );
+    let mut h = Harness::with_adapter(512, adapter);
+    let tx = h.begin();
+    let head = h.store.get_ref("main").unwrap();
+    let staged = h.ok(
+        "write_file",
+        json!({ "tx_id": tx, "path": "new.txt", "content": "staged\n" }),
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(staged["validated"], json!(false), "{staged}");
+    assert_eq!(staged["advisory_diagnostics"], json!([]), "{staged}");
+    assert!(staged["staged"].as_bool().unwrap(), "{staged}");
+
+    let (ok, commit) = h.tool("commit", json!({ "tx_id": tx }));
+    assert!(!ok, "{commit}");
+    assert!(
+        commit
+            .to_string()
+            .contains("rejected by the counting adapter"),
+        "{commit}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(h.store.get_ref("main").unwrap(), head);
+
+    let inline = h.ok(
+        "write_file",
+        json!({
+            "tx_id": tx, "path": "new.txt", "content": "updated\n",
+            "overwrite": true, "validate": true
+        }),
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(inline["validated"], json!(true), "{inline}");
+    assert_eq!(
+        inline["advisory_diagnostics"][0]["message"],
+        "rejected by the counting adapter"
+    );
 }
 
 fn container_at<'a>(snap: &'a Snapshot, path: &str) -> &'a sace_model::Container {
