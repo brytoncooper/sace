@@ -12,13 +12,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 /// Server-wide lock-free telemetry: monotonic counters, up/down gauges and latency
 /// histograms, rendered in Prometheus text exposition format at `GET /metrics`.
 ///
 /// Every request-path field is a plain atomic, so recording a sample never takes a lock;
-/// only the per-label process breakdown, written once per process sample, sits behind a mutex.
+/// only the process sampler and its per-label breakdown use mutexes.
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
     pub requests_total: AtomicU64,
@@ -46,9 +46,9 @@ pub struct ServerMetrics {
     pub adapter_process_count_gauge: AtomicU64,
     /// Descendants grouped by readable label, largest RSS first (last process sample).
     adapter_groups: Mutex<Vec<ProcessGroupUsage>>,
-    /// `now_ms + 1` of the last process sample (`0` = never sampled), so refreshes are
-    /// spaced at least [`PROCESS_SAMPLE_MIN_INTERVAL_MS`] apart.
-    process_sampled_at_ms: AtomicU64,
+    /// Start of the last process sample. Scrapes use a nonblocking lock so only one can
+    /// sample the host at a time even if the query spans several refresh intervals.
+    process_sampled_at_ms: Mutex<Option<u64>>,
     pub read_duration_ms: LatencyHistogram,
     pub commit_duration_ms: LatencyHistogram,
 }
@@ -79,19 +79,15 @@ impl ServerMetrics {
     /// Status and Prometheus scrapes run this on a blocking thread. A failed
     /// sample retains the last values. Returns whether a sample was recorded.
     pub fn refresh_process_sample(&self, now_ms: u64) -> bool {
-        let stamp = now_ms.saturating_add(1);
-        let last = self.process_sampled_at_ms.load(Ordering::Relaxed);
-        if last != 0 && stamp.abs_diff(last) < PROCESS_SAMPLE_MIN_INTERVAL_MS {
+        let mut last_sample = match self.process_sampled_at_ms.try_lock() {
+            Ok(last_sample) => last_sample,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if last_sample.is_some_and(|last| now_ms.abs_diff(last) < PROCESS_SAMPLE_MIN_INTERVAL_MS) {
             return false;
         }
-        // Losing the race means a concurrent scrape is already taking this sample.
-        if self
-            .process_sampled_at_ms
-            .compare_exchange(last, stamp, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return false;
-        }
+        *last_sample = Some(now_ms);
         let Some(sample) = sample_process() else {
             return false;
         };
@@ -241,7 +237,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     for handle in state.registry.open_repo_handles_snapshot() {
         let pool = handle.compiler_pool();
         queued = queued.saturating_add(pool.queued());
-        active = active.saturating_add(pool.max_workers().saturating_sub(pool.idle_workers()));
+        active = active.saturating_add(pool.active_workers());
     }
     ServerMetrics::set(
         &state.metrics.compiler_queue_depth_gauge,
@@ -251,7 +247,7 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
     let mut body = state.metrics.render_prometheus();
     let _ = writeln!(
         body,
-        "# HELP sace_compiler_active_workers Worker slots leased in the compiler pool.\n\
+        "# HELP sace_compiler_active_workers Leased compiler workers and validations on dedicated adapters.\n\
          # TYPE sace_compiler_active_workers gauge\n\
          sace_compiler_active_workers {active}"
     );
@@ -754,11 +750,13 @@ fn query_processes(#[cfg(windows)] pids: &[u32]) -> Option<(String, u32)> {
         } else {
             format!(" -Filter '{filter}'")
         };
+        let fields =
+            "ProcessId,ParentProcessId,WorkingSetSize,CommandLine,KernelModeTime,UserModeTime";
         let script = format!(
             "$ErrorActionPreference = 'Stop'; \
              [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             Get-CimInstance -ClassName Win32_Process{filter} | \
-             Select-Object ProcessId,ParentProcessId,WorkingSetSize,CommandLine | \
+             Get-CimInstance -ClassName Win32_Process{filter} -Property {fields} | \
+             Select-Object {fields} | \
              ConvertTo-Json -Compress"
         );
         let mut command = sace_host::command("powershell.exe");
@@ -771,7 +769,10 @@ fn query_processes(#[cfg(windows)] pids: &[u32]) -> Option<(String, u32)> {
         let stdout = child.stdout.take()?;
         // Drain the pipe concurrently so a large process listing cannot block PowerShell.
         let reader = std::thread::Builder::new().spawn(move || std::io::read_to_string(stdout));
-        let exit = sace_host::wait_bounded(&mut child, Duration::from_secs(3)).ok()?;
+        // CIM can take several seconds to enumerate a busy Windows host. The narrower
+        // adapter-residency lookup only asks about a handful of known processes.
+        let timeout = Duration::from_secs(if pids.is_empty() { 20 } else { 3 });
+        let exit = sace_host::wait_bounded(&mut child, timeout).ok()?;
         if !exit.success() {
             return None;
         }
@@ -974,10 +975,16 @@ fn parse_windows_process_rows(stdout: &str) -> Vec<ProcessRow<String>> {
         .filter_map(|row| {
             let pid = u32::try_from(row.get("ProcessId")?.as_u64()?).ok()?;
             let parent = u32::try_from(row.get("ParentProcessId")?.as_u64()?).ok()?;
-            let rss_bytes = row
-                .get("WorkingSetSize")
-                .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
-                .unwrap_or_default();
+            let unsigned = |field: &str| {
+                row.get(field)
+                    .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
+                    .unwrap_or_default()
+            };
+            let rss_bytes = unsigned("WorkingSetSize");
+            let kernel_ticks = u128::from(unsigned("KernelModeTime"));
+            let user_ticks = u128::from(unsigned("UserModeTime"));
+            // Divide the sum of the 100 ns ticks before narrowing to preserve precision.
+            let cpu_micros = u64::try_from((kernel_ticks + user_ticks) / 10).ok()?;
             let command = row
                 .get("CommandLine")
                 .and_then(Value::as_str)
@@ -987,7 +994,7 @@ fn parse_windows_process_rows(stdout: &str) -> Vec<ProcessRow<String>> {
                 pid,
                 parent,
                 rss_bytes,
-                cpu_micros: 0,
+                cpu_micros,
                 command,
             })
         })
@@ -1409,6 +1416,51 @@ mod tests {
         assert_eq!(single.adapters_rss_bytes, 0);
         assert_eq!(sample(&format!("[{row}]")), Some(single.clone()));
         assert_eq!(sample(&format!("\u{feff}{row}")), Some(single));
+    }
+
+    #[test]
+    fn windows_process_listing_converts_cpu_ticks_without_overflow() {
+        let rows = parse_windows_process_rows(
+            r#"[
+              {"ProcessId":1,"ParentProcessId":0,"KernelModeTime":11,"UserModeTime":"29"},
+              {"ProcessId":2,"ParentProcessId":1,"KernelModeTime":null,"UserModeTime":"102"},
+              {"ProcessId":3,"ParentProcessId":1,"KernelModeTime":"18446744073709551615",
+               "UserModeTime":18446744073709551615},
+              {"ProcessId":4,"ParentProcessId":1,"UserModeTime":"invalid"}
+            ]"#,
+        );
+        let micros: Vec<u64> = rows.iter().map(|row| row.cpu_micros).collect();
+        assert_eq!(micros, [4, 10, 3_689_348_814_741_910_323, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_sample_reports_rss_and_accumulates_cpu_time() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        let metrics = ServerMetrics::new();
+        assert!(metrics.refresh_process_sample(10_000));
+        assert!(metrics.server_rss_bytes_gauge.load(Ordering::Relaxed) > 0);
+        let before = metrics.process_cpu_micros_total.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let mut n = 1_u64;
+        while started.elapsed() < Duration::from_millis(250) {
+            for _ in 0..1_000 {
+                n = std::hint::black_box(n.wrapping_mul(3));
+            }
+        }
+        assert!(metrics.refresh_process_sample(11_000));
+        assert!(metrics.process_cpu_micros_total.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn process_refresh_does_not_start_a_second_sample_while_one_is_running() {
+        let metrics = ServerMetrics::new();
+        let mut running = metrics.process_sampled_at_ms.lock().unwrap();
+        *running = Some(10_000);
+        assert!(!metrics.refresh_process_sample(20_000));
     }
 
     #[test]

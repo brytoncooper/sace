@@ -194,6 +194,9 @@ impl IntoResponse for RestError {
         error.insert("message".into(), Value::String(self.message));
         let body = json!({ "ok": false, "error": error });
         let mut response = (self.status, Json(body)).into_response();
+        response
+            .extensions_mut()
+            .insert(crate::request_log::RestErrorCode(self.code));
         if self.status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()

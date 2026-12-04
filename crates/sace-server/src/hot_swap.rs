@@ -4,6 +4,7 @@
 //! transactions, durable leases, the writer connection and the event bus of the repo all survive;
 //! a call already in flight finishes on the router it started with (it holds its own `Arc`).
 
+use crate::{compiler_pool::ValidationActivity, scheduler::LaneScheduler};
 use sace_engine::{
     CompatClass, ContainerMoveRequest, LanguageAdapter, MovePlan, ParsedSymbol, SoundnessMode,
     SplicePolicy, SymbolAnalysis,
@@ -32,6 +33,12 @@ fn intern(label: &str) -> &'static str {
 
 /// See the module docs.
 pub struct AdapterSlot {
+    inner: Arc<AdapterSlotInner>,
+    validation: Option<ValidationActivity>,
+    validation_scheduler: Option<Arc<LaneScheduler>>,
+}
+
+struct AdapterSlotInner {
     current: RwLock<Arc<dyn LanguageAdapter>>,
     label: RwLock<&'static str>,
 }
@@ -48,30 +55,64 @@ impl AdapterSlot {
     pub fn new(adapter: Arc<dyn LanguageAdapter>) -> Self {
         let label = intern(adapter.language());
         Self {
-            current: RwLock::new(adapter),
-            label: RwLock::new(label),
+            inner: Arc::new(AdapterSlotInner {
+                current: RwLock::new(adapter),
+                label: RwLock::new(label),
+            }),
+            validation: None,
+            validation_scheduler: None,
+        }
+    }
+
+    pub(crate) fn tracked_validation(
+        &self,
+        validation: ValidationActivity,
+        scheduler: Option<Arc<LaneScheduler>>,
+    ) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            validation: Some(validation),
+            validation_scheduler: scheduler,
         }
     }
 
     /// The adapter calls are routed to right now.
     pub fn current(&self) -> Arc<dyn LanguageAdapter> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .inner
+                .current
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Route every later call to `next`; returns the previous adapter (its sidecars exit once
     /// the last in-flight call holding it returns).
     pub fn swap(&self, next: Arc<dyn LanguageAdapter>) -> Arc<dyn LanguageAdapter> {
         let label = intern(next.language());
-        let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let previous = std::mem::replace(&mut *current, next);
-        *self.label.write().unwrap_or_else(PoisonError::into_inner) = label;
+        *self
+            .inner
+            .label
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = label;
         previous
     }
 }
 
 impl LanguageAdapter for AdapterSlot {
     fn language(&self) -> &str {
-        *self.label.read().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .inner
+            .label
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn soundness_mode(&self) -> SoundnessMode {
@@ -112,6 +153,21 @@ impl LanguageAdapter for AdapterSlot {
         overlay_snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
+        let _permit = self
+            .validation_scheduler
+            .as_ref()
+            .map(|scheduler| {
+                scheduler.try_admit_compile().map_err(|refused| {
+                    vec![Diagnostic {
+                        symbol_id: to_check.first().cloned().unwrap_or_default(),
+                        line: 0,
+                        message: refused.to_string(),
+                        suggestion: None,
+                    }]
+                })
+            })
+            .transpose()?;
+        let _active = self.validation.as_ref().map(ValidationActivity::enter);
         self.current().validate_scoped(overlay_snapshot, to_check)
     }
 

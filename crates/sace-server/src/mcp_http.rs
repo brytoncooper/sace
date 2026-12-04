@@ -27,6 +27,7 @@
 use crate::AppState;
 use crate::auth::{AgentClaims, Role};
 use crate::events::{BusMessage, RepoEvent};
+use crate::request_log::{self, RequestLog, RpcErrorCode, log_wait};
 use crate::session_token::SessionSigner;
 use crate::telemetry::{self, MetricEvent, TelemetryLogger};
 use axum::body::Bytes;
@@ -39,13 +40,13 @@ use axum::{Extension, Json, Router, routing::post};
 use futures_util::stream::BoxStream;
 use sace_mcp::ToolProfile;
 use sace_mcp::tool_profiles::ParseToolProfileError;
-use sace_mcp::tool_registry::{ToolDescriptor, ToolRole};
+use sace_mcp::tool_registry::{McpTool, ToolDescriptor, ToolRole};
 use sace_model::sha256_hex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
@@ -763,6 +764,7 @@ pub(crate) fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Val
 /// HTTP error carrying a JSON-RPC error body (`id: null`).
 fn http_error(status: StatusCode, code: i64, message: impl Into<String>) -> Response {
     let mut resp = (status, Json(rpc_error(Value::Null, code, message))).into_response();
+    resp.extensions_mut().insert(RpcErrorCode(code));
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut().insert(
             WWW_AUTHENTICATE,
@@ -813,16 +815,17 @@ async fn authorize<E: McpEnv>(
     }
     let backend = {
         let env = env.clone();
-        let repo_id = repo_id.to_string();
-        tokio::task::spawn_blocking(move || env.repo_backend(&repo_id))
-            .await
-            .map_err(|e| {
-                Box::new(http_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    rpc_code::INTERNAL_ERROR,
-                    format!("repo open task failed: {e}"),
-                ))
-            })?
+        let started = request_log::now();
+        let lookup_repo_id = repo_id.to_string();
+        let result = tokio::task::spawn_blocking(move || env.repo_backend(&lookup_repo_id)).await;
+        log_wait(repo_id, "repo_open", started);
+        result.map_err(|e| {
+            Box::new(http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                rpc_code::INTERNAL_ERROR,
+                format!("repo open task failed: {e}"),
+            ))
+        })?
     };
     let Some(backend) = backend else {
         return Err(Box::new(http_error(
@@ -982,6 +985,54 @@ enum Dispatch {
     Reply(Value),
     /// A refused request: its status becomes the HTTP status of a single-message `POST`.
     Refused(StatusCode, Value),
+}
+
+fn rpc_labels(msg: &Value) -> (&'static str, Option<&'static str>) {
+    // Unknown client-supplied strings can contain arbitrary data. Only log protocol names.
+    let method = match msg.get("method").and_then(Value::as_str) {
+        Some("initialize") => "initialize",
+        Some("ping") => "ping",
+        Some("tools/list") => "tools/list",
+        Some("tools/call") => "tools/call",
+        Some("notifications/initialized") => "notifications/initialized",
+        Some("notifications/cancelled") => "notifications/cancelled",
+        Some(_) => "unknown",
+        None => "missing",
+    };
+    let tool = msg
+        .pointer("/params/name")
+        .and_then(Value::as_str)
+        .and_then(McpTool::from_name)
+        .map(McpTool::name);
+    (method, tool)
+}
+
+fn log_rpc(
+    repo: &str,
+    (method, tool): (&'static str, Option<&'static str>),
+    outcome: &Dispatch,
+    started: Instant,
+    streamed: bool,
+) {
+    let (status, reply) = match outcome {
+        Dispatch::NoReply => (StatusCode::ACCEPTED, None),
+        Dispatch::Reply(reply) => (StatusCode::OK, Some(reply)),
+        Dispatch::Refused(status, reply) => {
+            (if streamed { StatusCode::OK } else { *status }, Some(reply))
+        }
+    };
+    RequestLog {
+        transport: "mcp",
+        method,
+        tool,
+        repo: Some(repo),
+        status,
+        error: reply.and_then(|reply| reply.pointer("/error/code")?.as_i64()),
+        rest_error: None,
+        tool_error: reply
+            .is_some_and(|reply| reply.pointer("/result/isError") == Some(&Value::Bool(true))),
+    }
+    .finish(started);
 }
 
 /// Run a JSON-RPC message on the repo backend off the async runtime.
@@ -1701,21 +1752,52 @@ fn execute_tool_call<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Option<Value> 
 
 /// `tools/call`: RBAC, identity pinning, tx ownership, idempotent execution.
 async fn call_tool<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
+    let started = request_log::now();
+    let labels = rpc_labels(msg);
     let call = match prepare_measured_call(ctx, msg) {
         Ok(call) => call,
-        Err(answer) => return answer,
+        Err(answer) => {
+            log_rpc(&ctx.repo_id, labels, &answer, started, false);
+            return answer;
+        }
     };
-    let worker_ctx = ctx.clone();
-    let backend_msg = call.msg.clone();
-    let reply = tokio::task::spawn_blocking(move || execute_tool_call(&worker_ctx, &backend_msg))
-        .await
-        .ok()
-        .flatten();
-    finish_tool_call(ctx, call, reply)
+    let ctx = ctx.clone();
+    // Like SSE, settle the idempotency claim even if the HTTP exchange is dropped while
+    // its blocking backend continues to run.
+    tokio::spawn(async move {
+        let worker_ctx = ctx.clone();
+        let backend_msg = call.msg.clone();
+        let reply =
+            tokio::task::spawn_blocking(move || execute_tool_call(&worker_ctx, &backend_msg))
+                .await
+                .ok()
+                .flatten();
+        let answer = finish_tool_call(&ctx, call, reply);
+        log_rpc(&ctx.repo_id, labels, &answer, started, false);
+        answer
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Dispatch::Reply(rpc_error(
+            msg["id"].clone(),
+            rpc_code::INTERNAL_ERROR,
+            "could not finish tool call",
+        ))
+    })
 }
 
 /// Dispatch one inbound JSON-RPC message.
 async fn dispatch<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
+    let started = request_log::now();
+    let labels = rpc_labels(msg);
+    let answer = dispatch_message(ctx, msg).await;
+    if labels.0 != "tools/call" {
+        log_rpc(&ctx.repo_id, labels, &answer, started, false);
+    }
+    answer
+}
+
+async fn dispatch_message<E: McpEnv>(ctx: &CallCtx<E>, msg: &Value) -> Dispatch {
     let Some(obj) = msg.as_object() else {
         return Dispatch::Reply(rpc_error(
             Value::Null,
@@ -2012,9 +2094,14 @@ fn stream_tool_call<E: McpEnv>(
     mode: StreamMode,
     format: ReplyFormat,
 ) -> Response {
+    let requested_at = request_log::now();
+    let labels = rpc_labels(msg);
     let call = match prepare_measured_call(&ctx, msg) {
         Ok(call) => call,
-        Err(answer) => return dispatch_response(format, false, vec![answer], &ctx.session_id),
+        Err(answer) => {
+            log_rpc(&ctx.repo_id, labels, &answer, requested_at, false);
+            return dispatch_response(format, false, vec![answer], &ctx.session_id);
+        }
     };
     let interval = ctx.env.progress_interval().max(Duration::from_millis(1));
     let (events, rx) = mpsc::channel::<Event>(STREAM_BUFFER);
@@ -2047,7 +2134,9 @@ fn stream_tool_call<E: McpEnv>(
                 }
             }
         };
-        let answer = match finish_tool_call(&ctx, call, reply) {
+        let answer = finish_tool_call(&ctx, call, reply);
+        log_rpc(&ctx.repo_id, labels, &answer, requested_at, true);
+        let answer = match answer {
             Dispatch::Reply(reply) | Dispatch::Refused(_, reply) => reply,
             Dispatch::NoReply => return,
         };
@@ -3785,6 +3874,11 @@ protected_paths = ["src/api.rs"]
         }
     }
 
+    type RunGate = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
     /// Wraps [`MemBackend`]: `run_tests` sleeps `delay` and then answers; `done` flips when it
     /// returns and `runs` counts its executions.
     struct SlowBackend {
@@ -3792,6 +3886,7 @@ protected_paths = ["src/api.rs"]
         delay: Duration,
         done: std::sync::atomic::AtomicBool,
         runs: std::sync::atomic::AtomicUsize,
+        gated: Mutex<Option<RunGate>>,
     }
 
     impl McpBackend for SlowBackend {
@@ -3800,6 +3895,11 @@ protected_paths = ["src/api.rs"]
                 return self.inner.handle_jsonrpc(session_key, msg);
             }
             self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.gated.lock().unwrap().take();
+            if let Some((started, release)) = gate {
+                let _ = started.send(());
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
             std::thread::sleep(self.delay);
             let text = json!({ "ok": true, "warnings": { "shown": [] },
                                "result": { "passed": true } })
@@ -3816,6 +3916,7 @@ protected_paths = ["src/api.rs"]
             delay: Duration::from_millis(delay_ms),
             done: std::sync::atomic::AtomicBool::new(false),
             runs: std::sync::atomic::AtomicUsize::new(0),
+            gated: Mutex::default(),
         })
     }
 
@@ -4036,6 +4137,48 @@ protected_paths = ["src/api.rs"]
         assert_eq!(refused.json()["error"]["code"], super::rpc_code::FORBIDDEN);
         assert_eq!(refused.session.as_deref(), Some(reader.as_str()));
         assert_eq!(backend.runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_buffered_request_still_settles_its_idempotency_key() {
+        let backend = slow_backend(0);
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        *backend.gated.lock().unwrap() = Some((started, gate));
+        let app = app_with_interval(backend.clone(), Duration::from_millis(20));
+        let alice = initialize(&app, "t-alice").await;
+        let keyed = |id| {
+            request(
+                Method::POST,
+                Some("t-alice"),
+                Some(&alice),
+                &[(IDEMPOTENCY_HEADER, "abandoned-buffered")],
+                Some(&run_tests_call(id, None)),
+            )
+        };
+        let first = tokio::spawn(app.clone().oneshot(keyed(9)));
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let replay = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let replay = send(&app, keyed(10)).await;
+                if replay.status != StatusCode::CONFLICT {
+                    break replay;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(replay.status, StatusCode::OK, "{}", replay.text);
+        assert_eq!(replay.tool()["result"]["passed"], true);
+        assert_eq!(replay.json()["id"], 10);
+        assert_eq!(backend.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

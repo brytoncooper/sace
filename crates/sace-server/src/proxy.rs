@@ -25,6 +25,9 @@
 
 use crate::delta::{self, DeltaBundle};
 use bytes::Bytes;
+use futures_util::StreamExt as _;
+use futures_util::future::{AbortHandle, Abortable};
+use futures_util::stream::FuturesUnordered;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, RETRY_AFTER};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
@@ -32,13 +35,15 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio_rustls::TlsConnector;
 
 /// Configuration for `sace-server proxy` and `sace-server apply-delta`.
@@ -235,6 +240,7 @@ type NotificationSink = mpsc::UnboundedSender<Value>;
 /// `Retry-After`) up to `max_retries` times, resending the exact same body and key; a keyed call
 /// also retries `409` (the same key still executing server-side). A non-2xx reply carrying a
 /// JSON-RPC error is returned as that reply.
+#[derive(Clone)]
 pub struct HttpMcpClient {
     endpoint: Endpoint,
     bearer_token: String,
@@ -678,8 +684,7 @@ where
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(|e| ProxyError::Transport(format!("http handshake: {e}")))?;
-    let driver = tokio::spawn(connection);
-    let result = async {
+    let response = async {
         let response = sender
             .send_request(request)
             .await
@@ -718,11 +723,14 @@ where
             body,
             streamed: None,
         })
+    };
+    tokio::pin!(response);
+    // Drive the connection in the exchange future so dropping the exchange (timeout or
+    // cancellation) also drops the socket, even if the upstream never sends headers.
+    tokio::select! {
+        result = &mut response => result,
+        _ = connection => response.await,
     }
-    .await;
-    drop(sender);
-    driver.abort();
-    result
 }
 
 /// Whether `headers` declare a `text/event-stream` body.
@@ -851,8 +859,8 @@ const REINIT_REQUEST_ID: &str = "sace-proxy-reinitialize";
 /// State [`proxy_lines_with`] keeps across the requests of one stdio connection.
 #[derive(Debug)]
 struct ProxySession {
-    /// Per-request deadline for a reply or the next progress notification; `None` waits forever.
-    call_timeout: Option<Duration>,
+    client: HttpMcpClient,
+    generation: u64,
     /// `params` of the client's last successful `initialize`, replayed after `SESSION_NOT_FOUND`.
     init_params: Option<Value>,
     /// Set once the server failed the version handshake: every later request is refused with it
@@ -946,13 +954,14 @@ fn is_session_not_found(reply: &Value) -> bool {
 ///   the proxy [`reinitialize`] and retry it once (its `Idempotency-Key` changes with the new
 ///   session, as it must).
 async fn relay(
-    client: &mut HttpMcpClient,
-    session: &mut ProxySession,
+    session: &RwLock<ProxySession>,
     message: &Value,
     sink: &NotificationSink,
 ) -> Result<Vec<Value>, ForwardError> {
     if message.get("method").and_then(Value::as_str) == Some("initialize") {
+        let mut session = session.write().await;
         session.mismatch = None;
+        let mut client = session.client.clone();
         let replies = client.send_with_notifications(message, sink).await?;
         if let Err(diagnostic) = check_server_compat(&replies) {
             session.mismatch = Some(diagnostic.clone());
@@ -961,17 +970,36 @@ async fn relay(
         if replies.iter().any(|reply| reply.get("result").is_some()) {
             let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
             session.init_params = Some(params);
+            session.generation += 1;
         }
+        session.client = client;
         return Ok(replies);
     }
-    if let Some(diagnostic) = &session.mismatch {
-        return Err(ForwardError::VersionMismatch(diagnostic.clone()));
-    }
+    let (mut client, generation, can_reinitialize) = {
+        let session = session.read().await;
+        if let Some(diagnostic) = &session.mismatch {
+            return Err(ForwardError::VersionMismatch(diagnostic.clone()));
+        }
+        (
+            session.client.clone(),
+            session.generation,
+            session.init_params.is_some(),
+        )
+    };
     let replies = client.send_with_notifications(message, sink).await?;
-    if session.init_params.is_none() || !replies.iter().any(is_session_not_found) {
+    if !can_reinitialize || !replies.iter().any(is_session_not_found) {
         return Ok(replies);
     }
-    reinitialize(client, session).await?;
+    let mut client = {
+        let mut session = session.write().await;
+        if let Some(diagnostic) = &session.mismatch {
+            return Err(ForwardError::VersionMismatch(diagnostic.clone()));
+        }
+        if session.generation == generation {
+            reinitialize(&mut session).await?;
+        }
+        session.client.clone()
+    };
     Ok(client.send_with_notifications(message, sink).await?)
 }
 
@@ -980,16 +1008,14 @@ async fn relay(
 /// under a proxy-owned id, re-run the version handshake on the reply, adopt the new
 /// `Mcp-Session-Id`, and send `notifications/initialized`. The replayed `initialize` reply is
 /// not shown to the client.
-async fn reinitialize(
-    client: &mut HttpMcpClient,
-    session: &mut ProxySession,
-) -> Result<(), ForwardError> {
+async fn reinitialize(session: &mut ProxySession) -> Result<(), ForwardError> {
     let Some(params) = session.init_params.clone() else {
         return Ok(());
     };
     eprintln!(
         "sace-server proxy: upstream session not found (server restarted or rotated its session key); re-initializing"
     );
+    let mut client = session.client.clone();
     client.session_id = None;
     client.protocol_version = None;
     let initialize = json!({
@@ -1013,6 +1039,8 @@ async fn reinitialize(
     client
         .send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .await?;
+    session.client = client;
+    session.generation += 1;
     Ok(())
 }
 
@@ -1059,73 +1087,176 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = input.lines();
-    let mut session = ProxySession {
-        call_timeout,
+    let session = RwLock::new(ProxySession {
+        client: client.clone(),
+        generation: 0,
         init_params: None,
         mismatch: None,
-    };
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    });
+    let (frames, mut received) = mpsc::channel::<OutputFrame>(32);
+    let write = async {
+        while let Some((request, mut frame)) = received.recv().await {
+            if request.is_none_or(|request| request.retain_frame(&mut frame)) {
+                write_line(output, &frame).await?;
+            }
         }
-        let replies = match serde_json::from_str::<Value>(line) {
-            Err(error) => vec![rpc_error(
-                &Value::Null,
-                -32700,
-                &format!("parse error: {error}"),
-            )],
-            Ok(message) => match forward(client, &mut session, &message, output).await? {
-                Ok(replies) => replies,
-                Err(error) => {
-                    let text = format!("sace-server proxy: {error}");
-                    eprintln!("{text}");
-                    let code = error_rpc_code(&error);
-                    request_ids(&message)
-                        .iter()
-                        .map(|id| rpc_error(id, code, &text))
-                        .collect()
-                }
-            },
-        };
-        for reply in &replies {
-            write_line(output, reply).await?;
+        output.flush().await?;
+        Ok(())
+    };
+    let result = tokio::try_join!(read_requests(&session, input, frames, call_timeout), write);
+    *client = session.into_inner().client;
+    result.map(|_| ())
+}
+
+type OutputFrame = (Option<Arc<PendingRequest>>, Value);
+type OutputFrames = mpsc::Sender<OutputFrame>;
+
+/// JSON serialization distinguishes string IDs (including numeric strings) from numbers.
+fn cancellation_key(id: &Value) -> Option<String> {
+    (id.is_string() || id.is_number()).then(|| id.to_string())
+}
+
+struct PendingRequest {
+    ids: BTreeMap<String, AtomicBool>,
+    abort: AbortHandle,
+}
+
+impl PendingRequest {
+    fn cancel(&self, key: &str) {
+        if let Some(cancelled) = self.ids.get(key) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        // A JSON-RPC batch shares one upstream exchange. Keep it alive for any other IDs.
+        if self.ids.values().all(|flag| flag.load(Ordering::Relaxed)) {
+            self.abort.abort();
         }
     }
-    output.flush().await?;
+
+    fn retain_frame(&self, frame: &mut Value) -> bool {
+        if !self.ids.is_empty() && self.ids.values().all(|flag| flag.load(Ordering::Relaxed)) {
+            return false;
+        }
+        let active = |reply: &Value| {
+            reply
+                .get("id")
+                .and_then(cancellation_key)
+                .and_then(|key| self.ids.get(&key))
+                .is_none_or(|flag| !flag.load(Ordering::Relaxed))
+        };
+        if let Some(batch) = frame.as_array_mut() {
+            batch.retain(active);
+            return !batch.is_empty();
+        }
+        active(frame)
+    }
+}
+
+async fn read_requests<R: AsyncBufRead + Unpin>(
+    session: &RwLock<ProxySession>,
+    input: R,
+    frames: OutputFrames,
+    call_timeout: Option<Duration>,
+) -> Result<(), ProxyError> {
+    let mut lines = input.lines();
+    let mut eof = false;
+    let mut requests = FuturesUnordered::new();
+    let mut pending = BTreeMap::<String, Arc<PendingRequest>>::new();
+    let mut handshake: Option<watch::Receiver<()>> = None;
+
+    while !eof || !requests.is_empty() {
+        tokio::select! {
+            Some(request) = requests.next(), if !requests.is_empty() => {
+                let request: Arc<PendingRequest> = request;
+                for key in request.ids.keys() {
+                    if pending.get(key).is_some_and(|current| Arc::ptr_eq(current, &request)) {
+                        pending.remove(key);
+                    }
+                }
+            }
+            line = lines.next_line(), if !eof => {
+                let Some(line) = line? else {
+                    eof = true;
+                    continue;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let message: Value = match serde_json::from_str(&line) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        let reply = rpc_error(&Value::Null, -32700, &format!("parse error: {error}"));
+                        let _ = frames.send((None, reply)).await;
+                        continue;
+                    }
+                };
+                let method = message.get("method").and_then(Value::as_str);
+                if method == Some("notifications/cancelled") && is_notification(&message) {
+                    if let Some(key) = message.pointer("/params/requestId").and_then(cancellation_key)
+                        && let Some(request) = pending.get(&key)
+                    {
+                        request.cancel(&key);
+                    }
+                    continue;
+                }
+
+                let (abort, registration) = AbortHandle::new_pair();
+                let request = Arc::new(PendingRequest {
+                    ids: request_ids(&message).iter().filter_map(cancellation_key)
+                        .map(|key| (key, AtomicBool::new(false))).collect(),
+                    abort,
+                });
+                for key in request.ids.keys() {
+                    pending.insert(key.clone(), Arc::clone(&request));
+                }
+                let previous = handshake.clone();
+                // Subsequent requests must see the new session and cannot overtake either
+                // phase of the handshake, even if the client has already pipelined its input.
+                let gate = matches!(method, Some("initialize" | "notifications/initialized"))
+                    .then(|| {
+                        let (done, next) = watch::channel(());
+                        handshake = Some(next);
+                        done
+                    });
+                let frames = frames.clone();
+                requests.push(async move {
+                    // Even a cancelled handshake cannot let later requests overtake the
+                    // handshake it depended on.
+                    if let Some(mut previous) = previous {
+                        let _ = previous.changed().await;
+                    }
+                    let send = run_request(session, &message, &frames, &request, call_timeout);
+                    let _ = Abortable::new(send, registration).await;
+                    drop(gate);
+                    request
+                });
+            }
+        }
+    }
     Ok(())
 }
 
-/// Send `message` upstream through [`relay`], writing every streamed notification
-/// (`notifications/progress`) to `output` the moment it arrives; returns the upstream outcome
-/// (its replies are not yet written). The session's call timeout bounds the wait for the reply,
-/// restarting at every notification; when it lapses the request is abandoned with
-/// [`ForwardError::CallTimeout`]. The outer `Err` is a local `output` failure.
-async fn forward<W>(
-    client: &mut HttpMcpClient,
-    session: &mut ProxySession,
+async fn run_request(
+    session: &RwLock<ProxySession>,
     message: &Value,
-    output: &mut W,
-) -> Result<Result<Vec<Value>, ForwardError>, ProxyError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let call_timeout = session.call_timeout;
+    frames: &OutputFrames,
+    request: &Arc<PendingRequest>,
+    call_timeout: Option<Duration>,
+) {
     let (sink, mut notifications) = mpsc::unbounded_channel();
     let outcome = {
-        let mut send = std::pin::pin!(relay(client, session, message, &sink));
+        let mut send = std::pin::pin!(relay(session, message, &sink));
         let mut deadline = std::pin::pin!(tokio::time::sleep(call_timeout.unwrap_or_default()));
         loop {
             tokio::select! {
                 biased;
                 Some(note) = notifications.recv() => {
-                    write_line(output, &note).await?;
-                    // Progress proves the call is alive: restart its deadline.
-                    let now = tokio::time::Instant::now();
-                    if let Some(at) = call_timeout.and_then(|timeout| now.checked_add(timeout)) {
-                        deadline.as_mut().reset(at);
+                    if note.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                        let now = tokio::time::Instant::now();
+                        if let Some(at) = call_timeout.and_then(|timeout| now.checked_add(timeout)) {
+                            deadline.as_mut().reset(at);
+                        }
                     }
+                    let _ = frames.send((Some(Arc::clone(request)), note)).await;
                 }
                 outcome = &mut send => break outcome,
                 () = &mut deadline, if call_timeout.is_some() => {
@@ -1136,9 +1267,31 @@ where
     };
     // Notifications that raced the final reply still precede it.
     while let Ok(note) = notifications.try_recv() {
-        write_line(output, &note).await?;
+        let _ = frames.send((Some(Arc::clone(request)), note)).await;
     }
-    Ok(outcome)
+    let replies = outcome.unwrap_or_else(|error| {
+        let text = format!("sace-server proxy: {error}");
+        eprintln!("{text}");
+        let code = error_rpc_code(&error);
+        request_ids(message)
+            .iter()
+            .map(|id| rpc_error(id, code, &text))
+            .collect()
+    });
+    for mut reply in replies {
+        // HTTP-level JSON-RPC refusals have a null ID. Each single-message exchange has the
+        // originating ID available even when the server refused before parsing the body.
+        if reply.get("id") == Some(&Value::Null)
+            && reply.get("error").is_some()
+            && message.get("method").is_some()
+            && let Some(id) = message
+                .get("id")
+                .filter(|id| id.is_string() || id.is_number())
+        {
+            reply["id"] = id.clone();
+        }
+        let _ = frames.send((Some(Arc::clone(request)), reply)).await;
+    }
 }
 
 /// Write one JSON-RPC message as a line and flush it.
@@ -1228,7 +1381,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines};
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
     use tokio_rustls::TlsAcceptor;
 
     /// One request the scripted server received.
@@ -1449,6 +1604,107 @@ mod tests {
         })
     }
 
+    async fn test_endpoint(app: axum::Router) -> (HttpMcpClient, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (
+            HttpMcpClient::new(&config(endpoint, None, 0)).unwrap(),
+            server,
+        )
+    }
+
+    async fn next_frame(output: &mut Lines<BufReader<DuplexStream>>) -> Value {
+        serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    fn reply(id: Value) -> Value {
+        let mut response = json!({"jsonrpc": "2.0", "result": {"body": "x".repeat(1024)}});
+        response["id"] = id;
+        response
+    }
+
+    async fn send_event(sender: &mpsc::Sender<Result<Bytes, Infallible>>, message: &Value) {
+        sender
+            .send(Ok(Bytes::from(format!("data: {message}\n\n"))))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_requests_allow_fast_replies_and_cancellation_closes_only_the_matching_stream()
+    {
+        use axum::{Json, Router, body::Body, response::IntoResponse as _, routing::post};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (opened, mut streams) = mpsc::channel(2);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(msg): Json<Value>| async move {
+                let id = msg["id"].clone();
+                if id == 7 || id == "7" {
+                    let (sender, body) = mpsc::channel::<Result<Bytes, Infallible>>(2);
+                    opened.send((id, sender)).await.unwrap();
+                    (
+                        [(http::header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(ReceiverStream::new(body)),
+                    )
+                        .into_response()
+                } else {
+                    assert_eq!(msg.pointer("/params/name"), Some(&json!("head")));
+                    Json(reply(id)).into_response()
+                }
+            }),
+        );
+        let (mut client, server) = test_endpoint(app).await;
+        let (mut stdin, input) = tokio::io::duplex(256);
+        let (output, mut stdout) = tokio::io::duplex(32);
+        let proxy = tokio::spawn(async move {
+            proxy_lines_with(&mut client, BufReader::new(input), &mut stdout, None)
+                .await
+                .unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut output = BufReader::new(output).lines();
+            stdin.write_all(input_lines(&[tools_call(7, "slow.rs")]).as_bytes()).await.unwrap();
+            let (id, slow) = streams.recv().await.unwrap();
+            assert_eq!(id, 7);
+
+            let mut string_id = tools_call(7, "also-slow.rs");
+            string_id["id"] = json!("7");
+            stdin.write_all(input_lines(&[string_id]).as_bytes()).await.unwrap();
+            let (id, live) = streams.recv().await.unwrap();
+            assert_eq!(id, "7");
+            let progress = |token: &str| json!({
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": 1, "message": "x".repeat(1024)}
+            });
+            let (slow_note, live_note) = (progress("slow"), progress("live"));
+            let head = |id| json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"head"}});
+            send_event(&slow, &slow_note).await;
+            send_event(&live, &live_note).await;
+            stdin.write_all(input_lines(&[head(8)]).as_bytes()).await.unwrap();
+            let frames = [next_frame(&mut output).await, next_frame(&mut output).await, next_frame(&mut output).await];
+            for expected in [slow_note, live_note, reply(json!(8))] {
+                assert!(frames.contains(&expected), "{frames:?}");
+            }
+
+            stdin.write_all(input_lines(&[json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}
+            }), head(9)]).as_bytes()).await.unwrap();
+            assert_eq!(next_frame(&mut output).await, reply(json!(9)));
+            slow.closed().await;
+            assert!(!live.is_closed());
+            stdin.shutdown().await.unwrap();
+            send_event(&live, &reply(json!("7"))).await;
+            drop(live);
+            assert_eq!(next_frame(&mut output).await, reply(json!("7")));
+            assert!(output.next_line().await.unwrap().is_none());
+            proxy.await.unwrap();
+        }).await.unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn https_custom_ca_bearer_and_session_id_round_trip() {
         let pki = pki();
@@ -1610,6 +1866,27 @@ mod tests {
                 .contains("503")
         );
         assert_eq!(script.seen().len(), 2, "one attempt + max_retries=1");
+    }
+
+    #[tokio::test]
+    async fn http_level_rpc_refusal_uses_the_originating_request_id() {
+        let refusal = json!({
+            "jsonrpc": "2.0", "id": null,
+            "error": { "code": rpc_code::UNAUTHORIZED, "message": "unauthorized" }
+        });
+        let (port, _) = start(None, vec![Reply::json(401, &refusal)]).await;
+        let mut client =
+            HttpMcpClient::new(&config(format!("http://127.0.0.1:{port}/mcp"), None, 0)).unwrap();
+        let mut request = tools_call(1, "a.rs");
+        request["id"] = json!("01");
+        let input = input_lines(&[request]);
+        let mut output = Vec::new();
+        proxy_lines(&mut client, input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+        let mut expected = refusal;
+        expected["id"] = json!("01");
+        assert_eq!(output_lines(&output), [expected]);
     }
 
     #[tokio::test]
@@ -2134,6 +2411,78 @@ mod tests {
         assert_ne!(old_key, new_key);
         assert_eq!(seen[2].header(IDEMPOTENCY_KEY), Some(old_key.as_str()));
         assert_eq!(seen[5].header(IDEMPOTENCY_KEY), Some(new_key.as_str()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_stale_replies_share_one_upstream_reinitialization() {
+        use axum::{Json, Router, response::IntoResponse as _, routing::post};
+        use http::{HeaderMap, StatusCode};
+        use tokio::sync::Barrier;
+
+        let reinitializations = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&reinitializations);
+        let stale_barrier = Arc::new(Barrier::new(2));
+        let app = Router::new().route(
+            "/mcp",
+            post(
+                move |headers: HeaderMap, Json(msg): Json<Value>| async move {
+                    let method = msg["method"].as_str().unwrap();
+                    let session = headers
+                        .get(MCP_SESSION_ID)
+                        .and_then(|value| value.to_str().ok());
+                    if method == "initialize" {
+                        let session = if msg["id"] == REINIT_REQUEST_ID {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            "new"
+                        } else {
+                            "old"
+                        };
+                        (
+                            [(MCP_SESSION_ID, session)],
+                            Json(initialize_reply(msg["id"].clone())),
+                        )
+                            .into_response()
+                    } else if method == "notifications/initialized" {
+                        assert!(session.is_some());
+                        StatusCode::ACCEPTED.into_response()
+                    } else if session == Some("old") {
+                        stale_barrier.wait().await;
+                        (
+                            StatusCode::NOT_FOUND,
+                            Json(session_not_found(msg["id"].as_u64().unwrap())),
+                        )
+                            .into_response()
+                    } else {
+                        assert_eq!(session, Some("new"));
+                        Json(reply(msg["id"].clone())).into_response()
+                    }
+                },
+            ),
+        );
+        let (mut client, server) = test_endpoint(app).await;
+        let input = input_lines(&[
+            initialize_request(1),
+            initialized(),
+            tools_call(2, "x.rs"),
+            tools_call(3, "y.rs"),
+        ]);
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            proxy_lines(&mut client, input.as_bytes(), &mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(reinitializations.load(Ordering::Relaxed), 1);
+        assert_eq!(client.session_id(), Some("new"));
+        let mut replies = output_lines(&output);
+        replies.sort_by_key(|reply| reply["id"].as_u64().unwrap());
+        assert_eq!(
+            replies,
+            [initialize_reply(json!(1)), reply(json!(2)), reply(json!(3))]
+        );
     }
 
     #[tokio::test]

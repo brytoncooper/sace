@@ -1498,7 +1498,7 @@ fn status_snapshot(state: &AppState, claims: Option<&AgentClaims>, window: Optio
         );
         let pool = handle.compiler_pool();
         queue_depth += pool.queued();
-        active_workers += pool.max_workers().saturating_sub(pool.idle_workers());
+        active_workers += pool.active_workers();
         worker_capacity += pool.max_workers();
     }
     let repos: Vec<_> = entries
