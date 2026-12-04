@@ -496,23 +496,38 @@ fn export_changed_containers(
                 let splice = |before: &[MemberText], after: &[MemberText]| {
                     splice_container_text(&base_text, before, after, &base_header, &target_header)
                 };
-                splice(&to_text(&base_idx), &to_text(&target_idx))
-                    .or_else(|| {
-                        let before = base_idx.live(&cid);
-                        let after = target_idx.live(&cid);
-                        if !before
-                            .iter()
-                            .chain(after)
-                            .any(|symbol| symbol.parent_id.is_some())
-                        {
-                            return None;
-                        }
-                        splice(
-                            &projected_scope_members(before, &base_proj, &path)?,
-                            &projected_scope_members(after, &target_proj, &path)?,
-                        )
-                    })
-                    .map(|t| (t, base_text))
+                // A NEW child (a method added to a class) has no base span to sit beside: the
+                // flat splice would insert it as a top-level sibling after its parent (#263), so
+                // fold children into their parents instead.
+                let base_live: BTreeSet<&str> = base_idx
+                    .live(&cid)
+                    .iter()
+                    .map(|symbol| symbol.symbol_id.as_str())
+                    .collect();
+                let adds_child = target_idx.live(&cid).iter().any(|symbol| {
+                    symbol.parent_id.is_some() && !base_live.contains(symbol.symbol_id.as_str())
+                });
+                let flat = if adds_child {
+                    None
+                } else {
+                    splice(&to_text(&base_idx), &to_text(&target_idx))
+                };
+                flat.or_else(|| {
+                    let before = base_idx.live(&cid);
+                    let after = target_idx.live(&cid);
+                    if !before
+                        .iter()
+                        .chain(after)
+                        .any(|symbol| symbol.parent_id.is_some())
+                    {
+                        return None;
+                    }
+                    splice(
+                        &projected_scope_members(before, &base_proj, &path)?,
+                        &projected_scope_members(after, &target_proj, &path)?,
+                    )
+                })
+                .map(|t| (t, base_text))
             }
             None => None,
         };
@@ -1664,7 +1679,8 @@ pub fn advance_worktree(repo: &Path, to: &str, remote: &str, branch: &str) -> Wo
 pub mod pr;
 
 /// Fold mapped structural children into their enclosing declaration for surgical export.
-/// Only use ranges when an outer symbol's map encloses every child in the same file.
+/// Only use ranges when every child's parent is a mapped root of the same file; the parent's
+/// declaration then covers its own map entries and its children's.
 fn projected_scope_members(
     members: &[&SymbolVersion],
     projection: &sace_model::ProjectedContainer,
@@ -1694,10 +1710,15 @@ fn projected_scope_members(
             continue;
         };
         let &(start, end) = ranges.get(child.symbol_id.as_str())?;
-        let &(parent_start, parent_end) = ranges.get(parent)?;
-        if !roots.contains(parent) || start < parent_start || end > parent_end {
+        if !roots.contains(parent) {
             return None;
         }
+        // A child may close its parent's text (a Python method ending its class): the parent's
+        // declaration spans its own entries AND its children's. Overlapping roots still fall
+        // back below.
+        let range = ranges.get_mut(parent)?;
+        range.0 = range.0.min(start);
+        range.1 = range.1.max(end);
         parents.insert(parent);
     }
 
@@ -1710,10 +1731,15 @@ fn projected_scope_members(
         }
         previous_end = end;
         let body = if parents.contains(symbol.symbol_id.as_str()) {
-            source
-                .get(start..end)?
-                .trim_end_matches(['\r', '\n'])
-                .replace("\r\n", "\n")
+            // Keep the declaration's own trailing line breaks, so a parent that gained its
+            // first child still matches the separator its base body carried (#263).
+            let own = symbol.body.trim_end_matches(['\r', '\n']).len();
+            let tail = symbol.body.get(own..).unwrap_or_default();
+            format!(
+                "{}{tail}",
+                source.get(start..end)?.trim_end_matches(['\r', '\n'])
+            )
+            .replace("\r\n", "\n")
         } else {
             symbol.body.clone()
         };

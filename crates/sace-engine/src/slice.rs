@@ -411,6 +411,148 @@ fn line_spans(text: &str) -> Vec<(usize, usize, &str)> {
     out
 }
 
+/// Bracket / string state of a header scan, so a statement spanning several lines (a Rust
+/// `use a::{\n    b,\n};`, a Python `from a import (\n    b,\n)`, a multi-line docstring) is ONE
+/// unit of the header delta in [`splice_container_text`] and is never split by it (#262).
+#[derive(Debug, Default)]
+struct StatementScan {
+    depth: usize,
+    triple: Option<u8>,
+}
+
+impl StatementScan {
+    /// Feed the next header line; `true` when the statement it belongs to ends with it.
+    /// Quoted literals closed on the line, `//` and `#` comments (not `#[` / `#!` attributes) are
+    /// skipped; a lone quote (a Rust lifetime) is plain text; a trailing `\` continues the line.
+    fn ends_statement(&mut self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut comment = false;
+        while let Some(&c) = bytes.get(i) {
+            let rest = bytes.get(i..).unwrap_or_default();
+            if let Some(q) = self.triple {
+                if rest.starts_with(&[q, q, q]) {
+                    self.triple = None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            match c {
+                b'"' | b'\'' if rest.starts_with(&[c, c, c]) => {
+                    self.triple = Some(c);
+                    i += 3;
+                }
+                b'"' | b'\'' => {
+                    let mut escaped = false;
+                    let close = rest.iter().enumerate().skip(1).find(|&(_, &d)| {
+                        let hit = !escaped && d == c;
+                        escaped = !escaped && d == b'\\';
+                        hit
+                    });
+                    i += close.map_or(1, |(j, _)| j + 1);
+                }
+                b'#' if !matches!(rest.get(1), Some(b'[' | b'!')) => {
+                    comment = true;
+                    break;
+                }
+                b'/' if rest.get(1) == Some(&b'/') => {
+                    comment = true;
+                    break;
+                }
+                b'(' | b'[' | b'{' => {
+                    self.depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let continued = !comment && self.triple.is_none() && line.trim_end().ends_with('\\');
+        self.depth == 0 && self.triple.is_none() && !continued
+    }
+}
+
+/// Group projected header `lines` (already `trim_end`ed, blank lines dropped) into statements,
+/// each one's lines joined by `\n`.
+fn header_statements(lines: &[String]) -> Vec<String> {
+    let mut scan = StatementScan::default();
+    let mut out = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in lines {
+        current.push(line);
+        if scan.ends_statement(line) {
+            out.push(current.join("\n"));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        out.push(current.join("\n"));
+    }
+    out
+}
+
+/// One header statement of the human base file: `start..end` spans its lines and the final
+/// newline, `start..text_end` stops before that newline, `first` is its first line and `norm`
+/// its non-blank lines `trim_end`ed and joined by `\n` (the form [`header_statements`] gives).
+#[derive(Debug)]
+struct HeaderStatement<'a> {
+    start: usize,
+    end: usize,
+    text_end: usize,
+    first: &'a str,
+    norm: String,
+}
+
+/// The header statements among `lines` (from [`line_spans`]) that start before `limit`.
+fn base_header_statements<'a>(
+    lines: &[(usize, usize, &'a str)],
+    limit: usize,
+) -> Vec<HeaderStatement<'a>> {
+    let mut scan = StatementScan::default();
+    let mut out = Vec::new();
+    let mut open: Option<HeaderStatement<'a>> = None;
+    for &(start, end, line) in lines.iter().filter(|(s, _, _)| *s < limit) {
+        let blank = line.trim().is_empty();
+        if blank && open.is_none() {
+            continue;
+        }
+        let stmt = open.get_or_insert_with(|| HeaderStatement {
+            start,
+            end,
+            text_end: start,
+            first: line,
+            norm: String::new(),
+        });
+        stmt.end = end;
+        if !blank {
+            stmt.text_end = start + line.len();
+            if !stmt.norm.is_empty() {
+                stmt.norm.push('\n');
+            }
+            stmt.norm.push_str(line.trim_end());
+        }
+        if scan.ends_statement(line) {
+            out.extend(open.take());
+        }
+    }
+    out.extend(open);
+    out
+}
+
+/// The text before the first opening bracket of a header statement's first line
+/// (`pub use spawn::`, `from .runners import`), used to pair a removed statement with the added
+/// statement that rewrites it.
+fn statement_head(stmt: &str) -> Option<&str> {
+    let first = stmt.lines().next()?;
+    let head = first.get(..first.find(['{', '(', '['])?)?.trim();
+    (!head.is_empty()).then_some(head)
+}
+
 /// Tokens of one header line as `(start_byte, end_byte, is_identifier)`: maximal identifier
 /// runs (any language: `[A-Za-z0-9_$]` plus Unicode alphanumerics), whole quoted literals
 /// (`'…'`, `"…"`, `` `…` ``; an unterminated one runs to the end of the line) and every other
@@ -480,27 +622,29 @@ fn header_rename(removed: &str, added: &str) -> Option<(String, String)> {
     old.zip(new)
 }
 
-/// Edits renaming every identifier occurrence of `old` to `new` in the header `lines` (outside
-/// quoted literals). `None` (caller falls back) when `old` never occurs, `new` already does, or
-/// an occurrence sits on a line `kept` by both headers.
+/// Edits renaming every identifier occurrence of `old` to `new` in the header statements `stmts`
+/// of `base_text` (outside quoted literals). `None` (caller falls back) when `old` never occurs,
+/// `new` already does, or an occurrence sits in a statement `kept` by both headers.
 fn header_rename_edits(
-    lines: &[&(usize, usize, &str)],
+    stmts: &[HeaderStatement<'_>],
+    base_text: &str,
     kept: &BTreeSet<&str>,
     old: &str,
     new: &str,
 ) -> Option<Vec<(usize, usize, String)>> {
     let mut edits = Vec::new();
-    for (off, _, line) in lines {
-        for (s, e, ident) in header_tokens(line) {
+    for stmt in stmts {
+        let text = base_text.get(stmt.start..stmt.text_end)?;
+        for (s, e, ident) in header_tokens(text) {
             if !ident {
                 continue;
             }
-            let tok = &line[s..e];
-            if tok == new || (tok == old && kept.contains(line.trim_end())) {
+            let tok = &text[s..e];
+            if tok == new || (tok == old && kept.contains(stmt.norm.as_str())) {
                 return None;
             }
             if tok == old {
-                edits.push((off + s, off + e, new.to_string()));
+                edits.push((stmt.start + s, stmt.start + e, new.to_string()));
             }
         }
     }
@@ -512,14 +656,16 @@ fn header_rename_edits(
 /// Every base member must be found verbatim exactly once, in order, else `None` (caller falls
 /// back to a full projection). Modified members are replaced in place, deleted members are cut
 /// together with their trailing blank lines, added members are inserted right after their
-/// nearest preceding surviving member, and only the header-line DELTA (`base_header` vs
-/// `target_header`) is applied: removed lines must exist verbatim, added lines go after the last
-/// recognised header line. A removed line paired with an added line that differs from it only by
-/// ONE renamed identifier (a symbol rename) is rewritten in place instead: verbatim when the
-/// base file holds that exact line, else by renaming the identifier's occurrences in the header
-/// region, so headers the human file formats differently from the projection (quote style,
-/// multi-line lists, merged `type` specifiers) still splice. Every other byte of `base_text` is
-/// preserved.
+/// nearest preceding surviving member, and only the header DELTA (`base_header` vs
+/// `target_header`) is applied, one STATEMENT at a time (a multi-line `use a::{ … };` or
+/// `from a import ( … )` is one unit, #262): removed statements must exist verbatim, added
+/// statements go after the last recognised header statement. A removed statement paired with an
+/// added one that differs from it only by ONE renamed identifier (a symbol rename), or that
+/// shares its head (`pub use spawn::`) with no other changed statement, is rewritten in place
+/// instead: verbatim when the base file holds that exact statement, else (renames only) by
+/// renaming the identifier's occurrences in the header region, so headers the human file formats
+/// differently from the projection (quote style, multi-line lists, merged `type` specifiers)
+/// still splice. Every other byte of `base_text` is preserved.
 pub fn splice_container_text(
     base_text: &str,
     base_members: &[MemberText],
@@ -603,69 +749,101 @@ pub fn splice_container_text(
     // Edits are (start, end, replacement) on base_text.
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
 
-    // 2. Header delta.
-    let base_set: BTreeSet<&str> = base_header.iter().map(String::as_str).collect();
-    let target_set: BTreeSet<&str> = target_header.iter().map(String::as_str).collect();
-    let lines = line_spans(base_text);
-    let header_lines: Vec<&(usize, usize, &str)> = lines
-        .iter()
-        .filter(|(s, _, _)| *s < first_member_start)
-        .collect();
-    // Renamed header lines: pair each removed line with the first unpaired added line that
-    // differs from it by exactly one identifier, and rewrite it in place.
+    // 2. Header delta, one STATEMENT at a time: a multi-line `use a::{ … };` or
+    //    `from a import ( … )` is a single unit, so no edit lands inside it (#262).
+    let base_stmts = header_statements(base_header);
+    let target_stmts = header_statements(target_header);
+    let base_set: BTreeSet<&str> = base_stmts.iter().map(String::as_str).collect();
+    let target_set: BTreeSet<&str> = target_stmts.iter().map(String::as_str).collect();
+    let header_lines = base_header_statements(&line_spans(base_text), first_member_start);
+    let verbatim = |stmt: &str| -> Option<&HeaderStatement<'_>> {
+        let mut hits = header_lines.iter().filter(|h| h.norm == stmt);
+        let hit = hits.next()?;
+        hits.next().is_none().then_some(hit)
+    };
+    // Renamed header statements: pair each removed statement with the first unpaired added one
+    // that differs from it by exactly one identifier, and rewrite it in place.
     let kept: BTreeSet<&str> = base_set.intersection(&target_set).copied().collect();
     let mut paired_removed: BTreeSet<&str> = BTreeSet::new();
     let mut paired_added: BTreeSet<&str> = BTreeSet::new();
-    for removed in base_header
+    for removed in base_stmts
         .iter()
         .filter(|l| !target_set.contains(l.as_str()))
     {
-        let Some((added, (old, new))) = target_header
+        let Some((added, (old, new))) = target_stmts
             .iter()
             .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
             .find_map(|a| header_rename(removed, a).map(|r| (a, r)))
         else {
             continue;
         };
-        let verbatim: Vec<_> = header_lines
-            .iter()
-            .filter(|(_, _, l)| l.trim_end() == removed.as_str())
-            .collect();
-        if let [(s, _, l)] = verbatim.as_slice() {
-            edits.push((*s, *s + l.len(), added.clone()));
+        if let Some(hit) = verbatim(removed) {
+            edits.push((hit.start, hit.text_end, added.clone()));
         } else {
-            edits.extend(header_rename_edits(&header_lines, &kept, &old, &new)?);
+            edits.extend(header_rename_edits(
+                &header_lines,
+                base_text,
+                &kept,
+                &old,
+                &new,
+            )?);
         }
         paired_removed.insert(removed.as_str());
         paired_added.insert(added.as_str());
     }
-    for removed in base_header
+    // A statement rewritten under the same head (`pub use spawn::{` gaining a name, a Python
+    // `from m import (` list re-wrapped) is replaced in place when exactly one removed and one
+    // added statement share that head.
+    let unpaired_removed: Vec<&String> = base_stmts
+        .iter()
+        .filter(|l| !target_set.contains(l.as_str()) && !paired_removed.contains(l.as_str()))
+        .collect();
+    let unpaired_added: Vec<&String> = target_stmts
+        .iter()
+        .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
+        .collect();
+    for removed in &unpaired_removed {
+        let Some(head) = statement_head(removed) else {
+            continue;
+        };
+        let same_head = |l: &&String| statement_head(l) == Some(head);
+        let mut removed_peers = unpaired_removed.iter().copied().filter(same_head);
+        let mut added_peers = unpaired_added.iter().copied().filter(same_head);
+        let (Some(_), None, Some(added), None) = (
+            removed_peers.next(),
+            removed_peers.next(),
+            added_peers.next(),
+            added_peers.next(),
+        ) else {
+            continue;
+        };
+        let Some(hit) = verbatim(removed) else {
+            continue;
+        };
+        edits.push((hit.start, hit.text_end, added.clone()));
+        paired_removed.insert(removed.as_str());
+        paired_added.insert(added.as_str());
+    }
+    for removed in base_stmts
         .iter()
         .filter(|l| !target_set.contains(l.as_str()) && !paired_removed.contains(l.as_str()))
     {
-        let hits: Vec<_> = header_lines
-            .iter()
-            .filter(|(_, _, l)| l.trim_end() == removed.as_str())
-            .collect();
-        if hits.len() != 1 {
-            return None;
-        }
-        let (s, e, _) = *hits[0];
-        edits.push((*s, *e, String::new()));
+        let hit = verbatim(removed)?;
+        edits.push((hit.start, hit.end, String::new()));
     }
-    // Removing the LAST header line also drops the blank separator that adding a first header
-    // line inserts (below), so add-then-remove round-trips byte-for-byte. Only when everything
-    // before the first member is header lines or blank lines (comments / docstrings are kept).
-    if target_header.is_empty()
-        && !base_header.is_empty()
-        && base_text[..first_member_start]
-            .lines()
-            .all(|l| l.trim().is_empty() || base_set.contains(l.trim_end()))
+    // Removing the LAST header statement also drops the blank separator that adding a first
+    // header statement inserts (below), so add-then-remove round-trips byte-for-byte. Only when
+    // everything before the first member is header or blank (comments / docstrings are kept).
+    if target_stmts.is_empty()
+        && !base_stmts.is_empty()
+        && header_lines
+            .iter()
+            .all(|h| base_set.contains(h.norm.as_str()))
     {
         edits.retain(|(s, _, _)| *s >= first_member_start);
         edits.push((0, first_member_start, String::new()));
     }
-    let added: Vec<&String> = target_header
+    let added: Vec<&String> = target_stmts
         .iter()
         .filter(|l| !base_set.contains(l.as_str()) && !paired_added.contains(l.as_str()))
         .collect();
@@ -685,12 +863,11 @@ pub fn splice_container_text(
             block.push_str(l);
             block.push('\n');
         }
+        // Statement ends only: a new import never lands inside a multi-line one (#262).
         let anchor = header_lines
             .iter()
-            .filter(|(_, _, l)| {
-                base_set.contains(l.trim_end()) || target_set.contains(l.trim_end())
-            })
-            .map(|(_, e, _)| *e)
+            .filter(|h| base_set.contains(h.norm.as_str()) || target_set.contains(h.norm.as_str()))
+            .map(|h| h.end)
             .max();
         if let Some(pos) = anchor {
             edits.push((pos, pos, block));
@@ -698,8 +875,8 @@ pub fn splice_container_text(
             // Never insert new `use` / import lines above leading inner doc comments / attributes.
             let inner_end = header_lines
                 .iter()
-                .filter(|(_, _, l)| is_inner(l))
-                .map(|(_, e, _)| *e)
+                .filter(|h| is_inner(h.first))
+                .map(|h| h.end)
                 .max();
             if let Some(pos) = inner_end {
                 edits.push((pos, pos, format!("\n{block}")));
@@ -1756,6 +1933,97 @@ mod tests {
             splice_container_text(BASE, &base, &base, &[], &[]).unwrap(),
             BASE
         );
+    }
+
+    /// `projected_header_lines` form of a header: one entry per non-blank line.
+    fn header_of(text: &str) -> Vec<String> {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn splice_rewrites_a_multiline_rust_use_in_place() {
+        // #262: `crates/sace-host/src/lib.rs` on PR #258. The line-level delta cut the two
+        // changed item lines and re-inserted them AFTER the block's `};`.
+        let header = |items: &str| {
+            format!(
+                "//! Host.\n\npub use program::{{ProjectBins, find_program}};\npub use spawn::{{\n{items}}};\n"
+            )
+        };
+        let before = "    BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group, timeout_from_env,\n    timeout_from_value, wait_bounded,\n";
+        let after = "    BoundedExit, kill_group_args, kill_tree, spawn_bounded, spawn_in_group,\n    spawn_in_group_with_stdin, timeout_from_env, timeout_from_value, wait_bounded,\n";
+        let item = "pub fn host() -> u32 {\n    1\n}";
+        let file = |items: &str| format!("{}\n{item}\n", header(items));
+        let members = [m("host", item)];
+        let out = splice_container_text(
+            &file(before),
+            &members,
+            &members,
+            &header_of(&header(before)),
+            &header_of(&header(after)),
+        )
+        .expect("a rewritten multi-line use must splice");
+        assert!(!out.contains("pub use spawn::{\n};"), "{out}");
+        assert_eq!(out, file(after));
+    }
+
+    #[test]
+    fn splice_keeps_python_multiline_imports_whole() {
+        // #262: a name added to a `from m import ( … )` block landed after the block's `)`
+        // (IndentationError); a new import must also land after the block, never inside it.
+        let base = "\"\"\"Bench CLI.\"\"\"\n\nfrom .runners import (\n    run_git,\n    run_sace,\n)\nimport os\n\n\ndef main():\n    return run_git, run_sace, os\n";
+        let target = base
+            .replace("    run_git,\n", "    run_git,\n    run_hybrid,\n")
+            .replace("import os\n", "import os\nimport json\n");
+        let header_end = base.find("\n\n\ndef").unwrap();
+        let members = [m("main", "def main():\n    return run_git, run_sace, os")];
+        let out = splice_container_text(
+            base,
+            &members,
+            &members,
+            &header_of(&base[..header_end]),
+            &header_of(&target[..target.find("\n\n\ndef").unwrap()]),
+        )
+        .expect("a rewritten multi-line from-import must splice");
+        assert_eq!(out, target);
+
+        // A new import beside an UNCHANGED multi-line block goes after the whole block.
+        let block_last =
+            "from os import (\n    path,\n    sep,\n)\n\n\ndef main():\n    return path, sep\n";
+        let target = block_last.replace(")\n", ")\nimport json\n");
+        let members = [m("main", "def main():\n    return path, sep")];
+        let bh = header_of("from os import (\n    path,\n    sep,\n)");
+        let mut th = bh.clone();
+        th.push("import json".to_string());
+        let out = splice_container_text(block_last, &members, &members, &bh, &th).unwrap();
+        assert_eq!(out, target);
+    }
+
+    #[test]
+    fn header_statements_group_brackets_docstrings_and_continuations() {
+        let lines = header_of(
+            "\"\"\"Doc with (an unclosed paren\n\nand more.\"\"\"\nfrom a import (\n    b,  # trailing ( comment\n)\nimport c, \\\n    d\nuse e::{f, g};\n#[cfg(test)]\nuse h::{\n    i,\n};\nfn x<'a>() {}\n",
+        );
+        assert_eq!(
+            header_statements(&lines),
+            vec![
+                "\"\"\"Doc with (an unclosed paren\nand more.\"\"\"",
+                "from a import (\n    b,  # trailing ( comment\n)",
+                "import c, \\\n    d",
+                "use e::{f, g};",
+                "#[cfg(test)]",
+                "use h::{\n    i,\n};",
+                "fn x<'a>() {}",
+            ]
+        );
+        assert_eq!(
+            statement_head("pub use spawn::{\n    a,\n};"),
+            Some("pub use spawn::")
+        );
+        assert_eq!(statement_head("import os"), None);
+        assert_eq!(statement_head("{ a }"), None);
     }
 
     #[test]

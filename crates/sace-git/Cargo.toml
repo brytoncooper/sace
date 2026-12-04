@@ -16,5 +16,9 @@ sace-engine.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# The real Python adapter drives the #262 / #263 surgical-export regression suite.
+sace-adapter-py.workspace = true
+
 [lints]
 workspace = true
