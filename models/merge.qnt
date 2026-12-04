@@ -586,6 +586,127 @@ module merge {
     }
   }
 
+  // ── Issue #280: layout vs content, intra-body line merge, deletion & container merges ──
+  //
+  // `merge.rs` `three_way_symbol` / `merge_rank` / `merge3` / `merge_container_against`. A
+  // symbol version is split into semantic content (`alive` + a body of `REGIONS` aligned line
+  // regions, the abstraction of a `diff3` alignment) and layout (`rank`). Every property below
+  // is checked EXHAUSTIVELY over the small domains (each pure val quantifies over all inputs).
+
+  pure val REGIONS = 0.to(1)
+  pure val VALS = 0.to(2)
+  pure val RANKS = 0.to(2)
+
+  type SymV = { alive: bool, body: int -> int, rank: int }
+  type SymMerge = { ok: bool, sym: SymV }
+
+  pure val BODIES: Set[int -> int] = REGIONS.setOfMaps(VALS)
+
+  /// 3-way pick of one value: one side changed it -> that side; both identically -> it; two
+  /// different changes -> conflict.
+  pure def pick3(base: int, a: int, b: int): { ok: bool, v: int } =
+    if (a == base) { ok: true, v: b }
+    else if (b == base or a == b) { ok: true, v: a }
+    else { ok: false, v: base }
+
+  /// `merge_rank`: layout is merged on its own and never conflicts.
+  pure def mergeRank(base: int, a: int, b: int): int =
+    if (a == base) b else if (b == base) a else if (a > b) a else b
+
+  /// `merge_text` abstraction: region-wise `pick3` (non-overlapping line edits combine).
+  /// Planted `no line merge`: the body is one opaque value (any dual edit conflicts).
+  pure def mergeBody(base: int -> int, a: int -> int, b: int -> int): { ok: bool, body: int -> int } =
+    if (BUG == "no line merge") {
+      if (a == base) { ok: true, body: b }
+      else if (b == base or a == b) { ok: true, body: a }
+      else { ok: false, body: base }
+    } else {
+      val picks = REGIONS.mapBy(r => pick3(base.get(r), a.get(r), b.get(r)))
+      { ok: REGIONS.forall(r => picks.get(r).ok), body: REGIONS.mapBy(r => picks.get(r).v) }
+    }
+
+  /// `three_way_symbol` for an alive base. Planted `rank as content`: a rank difference is
+  /// treated as a content change (the pre-#280 provenance stamping).
+  pure def mergeSym(base: SymV, a: SymV, b: SymV): SymMerge = {
+    val rank = mergeRank(base.rank, a.rank, b.rank)
+    val rejected = { ok: false, sym: base }
+    if (BUG == "rank as content" and a.rank != b.rank and a.rank != base.rank and b.rank != base.rank) rejected
+    else if (not(a.alive) and not(b.alive)) { ok: true, sym: { ...a, rank: rank } }
+    else if (not(a.alive)) (if (b.body == base.body) { ok: true, sym: { ...a, rank: rank } } else rejected)
+    else if (not(b.alive)) (if (a.body == base.body) { ok: true, sym: { ...b, rank: rank } } else rejected)
+    else {
+      val m = mergeBody(base.body, a.body, b.body)
+      if (m.ok) { ok: true, sym: { alive: true, body: m.body, rank: rank } } else rejected
+    }
+  }
+
+  /// A manual resolution: `delete` -> tombstone; otherwise the given body. Planted
+  /// `no delete resolution`: a deletion can only be expressed by resurrecting the body.
+  pure def resolveSym(m: SymMerge, base: SymV, delete: bool, body: int -> int): SymV =
+    if (m.ok) m.sym
+    else if (delete and BUG != "no delete resolution") { ...base, alive: false }
+    else { ...base, alive: true, body: body }
+
+  /// `merge_container_against` for `external_imports`, as `(statement key, version)` lines:
+  /// a per-key 3-way pick, so one import statement edited differently on both sides conflicts.
+  /// Planted `union imports`: the pre-#280 base-minus-removals-plus-additions union.
+  pure val KEYS = 0.to(1)
+  pure def importVer(s: Set[(int, int)], k: int): int =
+    s.fold(0, (acc, l) => if (l._1 == k) l._2 else acc)
+  pure def mergeImports3(base: Set[(int, int)], a: Set[(int, int)], b: Set[(int, int)]): { ok: bool, lines: Set[(int, int)] } =
+    if (BUG == "union imports") {
+      { ok: true, lines: base.exclude(base.exclude(a).union(base.exclude(b))).union(a.exclude(base)).union(b.exclude(base)) }
+    } else {
+      val picks = KEYS.mapBy(k => pick3(importVer(base, k), importVer(a, k), importVer(b, k)))
+      { ok: KEYS.forall(k => picks.get(k).ok),
+        lines: KEYS.filter(k => picks.get(k).v != 0).map(k => (k, picks.get(k).v)) }
+    }
+  /// Import sets with at most one version per statement key.
+  pure val IMPORTS: Set[Set[(int, int)]] =
+    KEYS.setOfMaps(0.to(2)).map(m => KEYS.filter(k => m.get(k) != 0).map(k => (k, m.get(k))))
+
+  pure def live(body: int -> int, rank: int): SymV = { alive: true, body: body, rank: rank }
+
+  pure val contentRankRules = and {
+    // (1) Layout-only divergence never conflicts and keeps the content.
+    BODIES.forall(body => RANKS.forall(r0 => RANKS.forall(ra => RANKS.forall(rb => {
+      val m = mergeSym(live(body, r0), live(body, ra), live(body, rb))
+      m.ok and m.sym.body == body and m.sym.rank == mergeRank(r0, ra, rb)
+    })))),
+    // (2) One-sided content changes win, whatever the layout did.
+    BODIES.forall(b0 => BODIES.forall(b1 => RANKS.forall(ra => RANKS.forall(rb => {
+      val m = mergeSym(live(b0, 0), live(b1, ra), live(b0, rb))
+      m.ok and m.sym.body == b1
+    })))),
+    // (3) Deleting a symbol the other side only moved deletes it; delete vs modify conflicts.
+    BODIES.forall(b0 => BODIES.forall(b1 => RANKS.forall(rb => {
+      val m = mergeSym(live(b0, 0), { alive: false, body: b0, rank: 0 }, live(b1, rb))
+      if (b1 == b0) m.ok and not(m.sym.alive) else not(m.ok)
+    }))),
+    // (4) Non-overlapping dual body edits line-merge; overlapping ones conflict (no silent
+    //     overwrite); and the merge is commutative.
+    BODIES.forall(b0 => BODIES.forall(ba => BODIES.forall(bb => {
+      val m = mergeSym(live(b0, 0), live(ba, 0), live(bb, 0))
+      val clean = REGIONS.forall(r => ba.get(r) == b0.get(r) or bb.get(r) == b0.get(r) or ba.get(r) == bb.get(r))
+      and {
+        m.ok == clean,
+        m.ok implies REGIONS.forall(r => m.sym.body.get(r) == (if (ba.get(r) != b0.get(r)) ba.get(r) else bb.get(r))),
+        m == mergeSym(live(b0, 0), live(bb, 0), live(ba, 0)),
+      }
+    }))),
+    // (5) A deletion resolution deletes (never forces a resurrection).
+    BODIES.forall(b1 => BODIES.forall(b2 => {
+      val base = live(REGIONS.mapBy(_ => 0), 0)
+      val m = mergeSym(base, { alive: false, body: base.body, rank: 0 }, live(b1, 0))
+      m.ok or not(resolveSym(m, base, true, b2).alive)
+    })),
+    // (6) Imports: never two versions of one statement; edits of different statements combine.
+    IMPORTS.forall(i0 => IMPORTS.forall(ia => IMPORTS.forall(ib => {
+      val m = mergeImports3(i0, ia, ib)
+      m.ok implies KEYS.forall(k => m.lines.filter(l => l._1 == k).size() <= 1)
+    }))),
+  }
+
   // ── Observations (reachability) ──────────────────────────────────────────
 
   val obsMerged = dag.keys().exists(c => dag.get(c).parents.size() >= 2)
@@ -643,6 +764,23 @@ module bugKeepUndone {
 // multi-commit branch.
 module bugLbFirstParent {
   import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "lb first parent").*
+}
+
+// Issue #280: each planted bug MUST violate `contentRankRules`.
+module bugRankAsContent {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "rank as content").*
+}
+
+module bugNoLineMerge {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "no line merge").*
+}
+
+module bugUnionImports {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "union imports").*
+}
+
+module bugNoDeleteResolution {
+  import merge(BRANCHES = Set("b1", "b2", "b3"), MAX_COMMITS = 3, BUG = "no delete resolution").*
 }
 
 module mergeConformance {

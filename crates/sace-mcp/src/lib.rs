@@ -30,10 +30,12 @@ pub mod tx_preview;
 
 use sace_engine::search::{SearchFilter, reciprocal_rank_fusion};
 use sace_engine::{
-    CommitEngine, CommitError, LanguageAdapter, MergeEngine, MergeOutcome, ObjectStore, TxHandle,
-    WarningCursor, WarningDelivery,
+    CommitEngine, CommitError, LanguageAdapter, MergeEngine, MergeOutcome, MergeResolution,
+    ObjectStore, TxHandle, WarningCursor, WarningDelivery,
 };
-use sace_model::{Container, ContainerId, Contract, Diagnostic, EdgeKind, SymbolId, SymbolVersion};
+use sace_model::{
+    Container, ContainerId, Contract, DepOrderEntry, Diagnostic, EdgeKind, SymbolId, SymbolVersion,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,7 +71,7 @@ const COMMITS_PARAM_DESC: &str =
     "Each a SACE commit id, ref (e.g. origin-main) or recorded Git SHA";
 
 /// Shared `resolutions` parameter description of `merge_branches` / `preview_merge`.
-const RESOLUTIONS_PARAM_DESC: &str = "symbol_id -> resolved body for SymbolConflict entries; validated before commit, fails closed on unused keys or invalid bodies";
+const RESOLUTIONS_PARAM_DESC: &str = "symbol_id -> body string or {\"delete\":true}; container_id -> {\"external_imports\",\"dep_order\"}; validated and policy-checked, fails closed on unused or invalid keys";
 
 /// Stateful MCP server bridging agents to any `ObjectStore` (`SqliteStore` in prod, `MemoryStore`
 /// in DST), any `LanguageAdapter` (`StdioAdapter` with `tsgo`, Go, Python, etc.), `CommitEngine`,
@@ -1488,8 +1490,8 @@ impl McpServer {
             { "name": "rebase_tx", "description": "Move an open tx's base to HEAD, keeping staged writes", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
             { "name": "commit", "description": "Validate and commit small compiling slices. On rejection, the tx keeps its staged writes (tx_alive, tx_id). Fix or rebase_tx, then retry.", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" }, "message": { "type": "string", "description": "Brief 1-sentence summary of changes" } } } },
             { "name": "abort", "description": "Discard a tx and release its GC pin", "inputSchema": { "type": "object", "required": ["tx_id"], "properties": { "tx_id": { "type": "integer" } } } },
-            { "name": "merge_branches", "description": "N-way causal merge of commits onto target_ref (default main; HEAD always a parent). Any unresolvable entry errors, target_ref unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "target_ref": { "type": "string", "description": "Ref to advance (default main)" }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },
-            { "name": "preview_merge", "description": "Dry-run merge of exactly these commits; no ref changes (returns resolved commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "resolutions": { "type": "object", "additionalProperties": { "type": "string" }, "description": RESOLUTIONS_PARAM_DESC } } } },
+            { "name": "merge_branches", "description": "N-way causal merge of commits onto target_ref (default main; HEAD always a parent). Any unresolvable entry errors, target_ref unchanged", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "target_ref": { "type": "string", "description": "Ref to advance (default main)" }, "resolutions": { "type": "object", "additionalProperties": { "type": ["string", "object"] }, "description": RESOLUTIONS_PARAM_DESC } } } },
+            { "name": "preview_merge", "description": "Dry-run merge of exactly these commits; no ref changes (returns resolved commit ids)", "inputSchema": { "type": "object", "required": ["commits"], "properties": { "commits": { "type": "array", "items": { "type": "string" }, "description": COMMITS_PARAM_DESC }, "resolutions": { "type": "object", "additionalProperties": { "type": ["string", "object"] }, "description": RESOLUTIONS_PARAM_DESC } } } },
             { "name": "export_git", "description": "Project a ref / commit to out_dir. surgical=true writes only files whose containers changed vs base_ref, splicing edits into base files", "inputSchema": { "type": "object", "required": ["out_dir"], "properties": { "out_dir": { "type": "string" }, "ref": { "type": "string" }, "surgical": { "type": "boolean" }, "base_ref": { "type": "string", "description": "Ref / commit matching the files in base_dir" }, "base_dir": { "type": "string", "description": "Default out_dir" } } } },
             { "name": "slice_pr", "description": "Split base_commit..target_commit into ordered, dependency-closed, validated stacked PR slices; optionally stored as refs or materialized as Git branches / dirs", "inputSchema": { "type": "object", "required": ["base_commit", "target_commit"], "properties": { "base_commit": { "type": "string" }, "target_commit": { "type": "string" }, "groups": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Ordered groups of symbol ids / names, container ids or paths (default: auto clustering)" }, "store_refs": { "type": "string", "description": "Store slices as <prefix>/<n>" }, "materialize": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["git", "dir"] }, "repo": { "type": "string" }, "base_rev": { "type": "string" }, "branch_prefix": { "type": "string" }, "message": { "type": "string" }, "base_dir": { "type": "string" }, "out_root": { "type": "string" } } } } } },
             { "name": "sync_from_git", "description": "Import only git-changed files (from..to, or from..working tree) as a commit on target_ref. Refused if target_ref has SACE commits past `from` (sync a tracking ref and merge, or pull_from_git)", "inputSchema": { "type": "object", "required": ["repo"], "properties": { "repo": { "type": "string" }, "from": { "type": "string", "description": "Git baseline (default: target_ref's recorded cursor)" }, "to": { "type": "string", "description": "Git revision (omit = working tree)" }, "target_ref": { "type": "string" }, "parent_ref": { "type": "string", "description": "Fork target_ref from this if missing" }, "allow_clobber": { "type": "boolean", "description": "Overwrite local same-file edits (default false)" } } } },
@@ -3115,28 +3117,69 @@ false skip cleanup. Else run one focused Consolidator pass on ONLY the flagged s
 their callers with apply_edits(..., impacted_only: true). Export to Git when opening a PR. Do \
 NOT create Git worktrees.";
 
-/// The optional `resolutions` merge parameter: a JSON object mapping each conflicting
-/// `symbol_id` to its resolved body (`Ok(empty)` when absent or `null`; `Err` when it is not an
-/// object, a key is empty, or any value is not a string).
-fn resolutions_param(params: &Value) -> Result<BTreeMap<SymbolId, String>, String> {
+/// The optional `resolutions` merge parameter (issues #57, #280): a JSON object mapping each
+/// conflicting `symbol_id` to its resolved body string (or `{"body": "..."}`), or to
+/// `{"delete": true}` to resolve it by deleting the symbol, and each conflicting container id to
+/// `{"external_imports": [...], "dep_order": [{"container_id", "side_effect_only"}]}` (either
+/// field optional). `Ok(empty)` when absent or `null`; `Err` when it is not an object, a key is
+/// empty, or a value has none of these shapes.
+fn resolutions_param(params: &Value) -> Result<BTreeMap<SymbolId, MergeResolution>, String> {
     match params.get("resolutions") {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Object(map)) => map
             .iter()
-            .map(|(sid, body)| {
+            .map(|(sid, value)| {
                 if sid.is_empty() {
                     return Err("`resolutions` keys must be non-empty symbol ids".to_string());
                 }
-                body.as_str()
-                    .map(|b| (sid.clone(), b.to_string()))
-                    .ok_or_else(|| {
-                        format!("`resolutions.{sid}` must be a string (the resolved symbol body)")
-                    })
+                resolution_value(sid, value).map(|r| (sid.clone(), r))
             })
             .collect(),
         Some(_) => Err(
             "`resolutions` must be an object mapping symbol_id -> resolved body string".to_string(),
         ),
+    }
+}
+
+/// One `resolutions` value (see [`resolutions_param`]).
+fn resolution_value(sid: &str, value: &Value) -> Result<MergeResolution, String> {
+    let shape_error = || {
+        format!(
+            "`resolutions.{sid}` must be a string (the resolved symbol body), {{\"body\": string}}, {{\"delete\": true}}, or a container resolution {{\"external_imports\": [string], \"dep_order\": [{{\"container_id\": string, \"side_effect_only\": bool}}]}}"
+        )
+    };
+    match value {
+        Value::String(body) => Ok(MergeResolution::Body(body.clone())),
+        Value::Object(fields) => {
+            let known = ["body", "delete", "external_imports", "dep_order"];
+            if fields.is_empty() || fields.keys().any(|k| !known.contains(&k.as_str())) {
+                return Err(shape_error());
+            }
+            let body = fields.get("body");
+            let delete = fields.get("delete");
+            let imports = fields.get("external_imports");
+            let deps = fields.get("dep_order");
+            match (body, delete, imports.is_some() || deps.is_some()) {
+                (Some(Value::String(b)), None, false) => Ok(MergeResolution::Body(b.clone())),
+                (None, Some(Value::Bool(true)), false) => Ok(MergeResolution::Delete),
+                (None, None, true) => {
+                    let external_imports = imports
+                        .map(|v| serde_json::from_value::<Vec<String>>(v.clone()))
+                        .transpose()
+                        .map_err(|_| shape_error())?;
+                    let dep_order = deps
+                        .map(|v| serde_json::from_value::<Vec<DepOrderEntry>>(v.clone()))
+                        .transpose()
+                        .map_err(|_| shape_error())?;
+                    Ok(MergeResolution::Container {
+                        external_imports,
+                        dep_order,
+                    })
+                }
+                _ => Err(shape_error()),
+            }
+        }
+        _ => Err(shape_error()),
     }
 }
 

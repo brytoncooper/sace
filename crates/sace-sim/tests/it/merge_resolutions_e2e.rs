@@ -421,3 +421,82 @@ fn descendant_merges_into_main_with_foreign_restored_provenance() {
     );
     assert_eq!(srv.snapshot_at(&head).symbols["s0"].body, edited);
 }
+
+/// Issue #280: a delete-vs-modify conflict is resolved over MCP with `{"delete": true}` (no
+/// forced resurrection), `{"body": ...}` is the object form of a body resolution, and malformed
+/// object shapes fail closed with `main` untouched.
+#[test]
+fn merge_branches_accepts_deletion_resolutions() {
+    let mut srv = Harness::new();
+    let main0 = srv.main_head();
+    let tip_a = srv.fork_and_edit("fix/a", &[("s0", body_with_locals(&["from_a"]))]);
+    srv.ok("create_branch", json!({ "name": "fix/b" }));
+    let tx = srv.ok("begin_tx", json!({ "ref": "fix/b" }))["tx_id"]
+        .as_u64()
+        .unwrap();
+    srv.ok("delete_symbol", json!({ "tx_id": tx, "symbol_id": "s0" }));
+    let tip_b = srv.ok("commit", json!({ "tx_id": tx, "message": "fix/b" }))["commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let preview = srv.ok("preview_merge", json!({ "commits": [&tip_a, &tip_b] }));
+    assert_eq!(preview["ok"], json!(false), "{preview:#}");
+    assert!(
+        preview["conflicts"].to_string().contains("\"s0\""),
+        "{preview:#}"
+    );
+
+    for (bad, needle) in [
+        (
+            json!({ "s0": { "delete": false } }),
+            "`resolutions.s0` must be a string",
+        ),
+        (
+            json!({ "s0": { "delete": true, "body": "x" } }),
+            "{\"delete\": true}",
+        ),
+        (json!({ "s0": {} }), "`resolutions.s0`"),
+        (json!({ "s0": { "nuke": true } }), "`resolutions.s0`"),
+        (
+            json!({ "s0": { "external_imports": "use x;" } }),
+            "container resolution",
+        ),
+    ] {
+        let (ok, resp) = srv.call(
+            "merge_branches",
+            json!({ "commits": [&tip_a, &tip_b], "target_ref": "main", "resolutions": bad }),
+        );
+        assert!(!ok, "accepted malformed resolution: {resp:#}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+    // A container resolution for a SYMBOL conflict is never applied.
+    let wrong_kind = srv.refused(
+        "merge_branches",
+        json!({ "commits": [&tip_a, &tip_b], "target_ref": "main",
+                "resolutions": { "s0": { "external_imports": ["use x;"] } } }),
+    );
+    assert!(wrong_kind.contains("s0"), "{wrong_kind}");
+    assert_eq!(srv.main_head(), main0);
+
+    let body_form = srv.ok(
+        "preview_merge",
+        json!({ "commits": [&tip_a, &tip_b],
+                "resolutions": { "s0": { "body": body_with_locals(&["from_a"]) } } }),
+    );
+    assert_eq!(body_form["ok"], json!(true), "{body_form:#}");
+
+    let merged = srv.ok(
+        "merge_branches",
+        json!({ "commits": [&tip_a, &tip_b], "target_ref": "main",
+                "resolutions": { "s0": { "delete": true } } }),
+    );
+    assert_ne!(merged["merged"], json!(false), "{merged:#}");
+    let head = srv.main_head();
+    assert_ne!(head, main0);
+    let snap = srv.snapshot_at(&head);
+    assert!(!snap.symbols["s0"].alive, "resolved by deletion");
+    assert!(!snap.containers["c0"].members.contains(&"s0".to_string()));
+    assert!(snap.symbols["s1"].alive && snap.symbols["s2"].alive);
+}

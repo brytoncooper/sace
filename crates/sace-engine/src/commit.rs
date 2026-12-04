@@ -234,11 +234,10 @@ pub fn apply_overlay(
         copy.sym_ver = new_ver;
         if let Some(cid) = commit_id_stamp {
             let prev = base.symbols.get(id);
-            let body_changed = prev.is_none_or(|p| {
-                p.body_hash != copy.body_hash
-                    || p.contract != copy.contract
-                    || p.order_rank != copy.order_rank
-            });
+            // Layout (`order_rank`) is NOT body content (issue #280): a rank-only re-write keeps
+            // its body lineage, so a concurrent insertion above it never forks the lineage.
+            let body_changed =
+                prev.is_none_or(|p| p.body_hash != copy.body_hash || p.contract != copy.contract);
             let meta_changed = prev.is_none_or(|p| {
                 p.display_name != copy.display_name
                     || p.namespace != copy.namespace
@@ -3583,7 +3582,7 @@ fn carry_head_through_rank_only_writes(
 /// `a` and `b` agree on everything but `order_rank` and analysis output (refs, contract, hashes,
 /// provenance): `alive`, `body`, `doc`, `language`, `kind`, `display_name`, `namespace`,
 /// `container_id`, `parent_id` and `visibility` (issue #63 rank-only detection).
-fn same_record_but_rank(a: &SymbolVersion, b: &SymbolVersion) -> bool {
+pub(crate) fn same_record_but_rank(a: &SymbolVersion, b: &SymbolVersion) -> bool {
     a.alive == b.alive
         && a.body == b.body
         && a.doc == b.doc
@@ -3875,11 +3874,9 @@ pub fn phase2_cas_delta_with_policy(
     // Stamp causal provenance (`body_commit`, `meta_commit`, `last_commit`) on ONLY the `k` symbols
     for (id, copy) in &mut delta_syms {
         let prev = head_written.get(id);
-        let body_changed = prev.is_none_or(|p| {
-            p.body_hash != copy.body_hash
-                || p.contract != copy.contract
-                || p.order_rank != copy.order_rank
-        });
+        // Layout (`order_rank`) is not body content (issue #280, see `apply_overlay`).
+        let body_changed =
+            prev.is_none_or(|p| p.body_hash != copy.body_hash || p.contract != copy.contract);
         let meta_changed = prev.is_none_or(|p| {
             p.display_name != copy.display_name
                 || p.namespace != copy.namespace
