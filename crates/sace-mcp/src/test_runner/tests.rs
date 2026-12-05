@@ -142,7 +142,7 @@ mod unix_tests {
 #[cfg(all(test, windows))]
 mod windows_kill_tests {
     use super::{ScratchDir, TestRunSpec, spawn_and_wait};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Duration;
 
     /// `true` while `pid` is listed by `tasklist`.
@@ -174,6 +174,8 @@ mod windows_kill_tests {
             env: Vec::new(),
             cwd: None,
             config: super::TestRunConfig::default(),
+            deps_workspace: None,
+            sandbox: super::SandboxConfig::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
         assert!(outcome.timed_out, "{}", outcome.stderr);
@@ -1211,7 +1213,7 @@ mod windows_overlay_tests {
         assert_eq!(strip_verbatim_drive(r"\\?\UNC\srv\share"), None);
         assert_eq!(strip_verbatim_drive(r"C:\Users\x"), None);
         assert_eq!(
-            plain_path(PathBuf::from(r"\\?\D:\repo")),
+            plain_path(Path::new(r"\\?\D:\repo")),
             PathBuf::from(r"D:\repo")
         );
         let ws = ScratchDir::create().unwrap();

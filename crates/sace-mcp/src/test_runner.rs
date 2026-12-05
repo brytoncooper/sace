@@ -83,16 +83,22 @@ mod tests;
 
 mod warm_slot;
 
+#[cfg(all(test, unix))]
+use exec::kill_group_args;
+#[cfg(all(test, windows))]
+use exec::pathext_program;
 #[cfg(test)]
 use exec::{
     NICE_BIN, Outcome, WrapperAction, build_niceness, cargo_build_jobs,
     cargo_profile_debug_defaults, child_args, child_command, elapsed_ms, go_env_overrides,
-    is_secret_env_key, kill_group_args, rustc_wrapper_action, secret_env_to_scrub, spawn_and_wait,
+    is_secret_env_key, rustc_wrapper_action, secret_env_to_scrub, spawn_and_wait,
 };
 use exec::{execute, package_root, write_new_file};
 #[cfg(all(test, windows))]
 use overlay::strip_verbatim_drive;
 use overlay::{Overlay, is_store_file};
+#[cfg(all(test, windows))]
+use sace_host::{junction, link_any, plain_path};
 use warm_slot::{SlotRecorder, SlotWant, materialize_slot, place_fresh, same_file_bytes};
 #[cfg(test)]
 use warm_slot::{SlotWorkspace, materialize, slot_target_base_for};
