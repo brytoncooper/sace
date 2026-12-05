@@ -19,6 +19,8 @@
 //!   `impl Drop for Scratch*` in production code outside `crates/sace-host/src/scratch.rs`.
 //! - **H, single `http_client` (#310):** no ad-hoc `ClientConfig::builder*` or `http1::handshake`
 //!   in production code outside `crates/sace-server/src/http_client.rs`.
+//! - **L, indexed adapter overlays (#327):** adapter loops can look up container members
+//!   through the shared index without rescanning every live symbol for each iteration.
 //!
 //! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
 //! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
@@ -265,6 +267,9 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     let globals = rust_sources(root, &global_refs)?;
     for src in &globals {
         report.add('C', src, global_statics(src), GLOBAL_STATIC_ALLOWLIST);
+        if src.path.starts_with("crates/sace-adapter-") {
+            report.add('L', src, nested_live_symbol_scans(src), &[]);
+        }
     }
     let script_path = root.join("models").join("check.sh");
     let script = fs::read_to_string(&script_path)
@@ -1380,6 +1385,65 @@ fn unix_cfg(attr: &str) -> bool {
     &args[start..] == "unix"
 }
 
+/// Find whole-snapshot symbol scans in adapter `for` bodies. The iterator expression
+/// itself may scan live symbols once. Comments and strings have already been masked.
+fn nested_live_symbol_scans(src: &RustSource) -> Vec<Finding> {
+    let chars: Vec<char> = src.views.code.chars().collect();
+    let mut loop_bodies = Vec::new();
+    for start in char_word_positions(&chars, "for") {
+        let after_for = start + "for".len();
+        let Some(body) = for_loop_body(&chars, after_for) else {
+            continue;
+        };
+        loop_bodies.push(body..matching_close(&chars, body));
+    }
+
+    let mut findings = Vec::new();
+    for call in char_word_positions(&chars, "live_symbols") {
+        if !loop_bodies.iter().any(|body| body.contains(&call)) {
+            continue;
+        }
+        let receiver = chars[..call].iter().rfind(|c| !c.is_whitespace());
+        let arguments = chars[call + "live_symbols".len()..]
+            .iter()
+            .find(|c| !c.is_whitespace());
+        let line = 1 + chars[..call].iter().filter(|&&c| c == '\n').count();
+        if receiver == Some(&'.') && arguments == Some(&'(') && !src.is_test_line(line) {
+            findings.push(Finding::new(
+                line,
+                "live_symbols",
+                "index the live symbols before the loop or look up container members directly"
+                    .into(),
+            ));
+        }
+    }
+    findings
+}
+
+fn for_loop_body(chars: &[char], mut cursor: usize) -> Option<usize> {
+    let mut found_in = false;
+    while let Some(&ch) = chars.get(cursor) {
+        match ch {
+            '(' | '[' => {
+                cursor = matching_close(chars, cursor);
+                continue;
+            }
+            '{' => return found_in.then_some(cursor),
+            '<' if !found_in => return None,
+            ';' | '}' | ')' | ']' => return None,
+            'i' if chars.get(cursor + 1) == Some(&'n')
+                && !is_ident(chars[cursor - 1])
+                && chars.get(cursor + 2).is_none_or(|&next| !is_ident(next)) =>
+            {
+                found_in = true;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1393,6 +1457,37 @@ mod tests {
             .iter()
             .map(|f| f.line)
             .collect()
+    }
+
+    #[test]
+    fn live_symbol_scan_ratchet_distinguishes_loop_headers_and_bodies() {
+        let src = RustSource::parse(
+            "crates/sace-adapter-demo/src/validate.rs",
+            r#"
+fn overlay(snapshot: &Snapshot) {
+    for (_, symbol) in snapshot.live_symbols() {
+        trace(symbol);
+    }
+    for (id, container) in snapshot.containers.iter().filter(|(_, c)| usable(c)) {
+        // snapshot.live_symbols() in a comment is fine.
+        trace("snapshot.live_symbols()");
+        let bad = snapshot
+            .live_symbols()
+            .filter(|(_, symbol)| &symbol.container_id == id);
+        trace(container);
+    }
+}
+#[cfg(test)]
+fn fixture(snapshot: &Snapshot) {
+    for _ in &snapshot.containers {
+        let fine = snapshot.live_symbols();
+    }
+}
+"#,
+        );
+        let findings = super::nested_live_symbol_scans(&src);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].line, 10);
     }
 
     #[test]

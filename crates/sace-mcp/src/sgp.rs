@@ -557,6 +557,15 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         } else {
             self.prepare(op, step.args)?
         };
+        if op == Op::List {
+            params["inventory"] = json!(true);
+            if params["paths_only"] != true && params["compact"] != true {
+                params["limit"] = json!(list_limit.unwrap_or(50));
+            }
+        }
+        if matches!(op, Op::Search | Op::Grep) {
+            params["count_results"] = json!(true);
+        }
         if op == Op::Test && params.get("suite").is_some() {
             params["sgp_cargo_suite_fallback"] = json!(true);
         }
@@ -596,7 +605,12 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         {
             self.staged_since_validation = true;
         }
-        limit_list_reply(&mut result, list_limit);
+        match op {
+            Op::List => limit_list_reply(&mut result, list_limit),
+            Op::Search => update_returned_count(&mut result, "matches"),
+            Op::Grep => update_returned_count(&mut result, "hits"),
+            _ => {}
+        }
         if let Some(id) = routed_id {
             result["handle"] = json!(self.session.insert_handle(&id));
             result["routed_symbol_id"] = json!(id);
@@ -736,6 +750,16 @@ fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
         let target = target
             .as_str()
             .ok_or_else(|| Failure::input("target must be a string"))?;
+        if op == Op::Callers
+            && !target.starts_with("@s")
+            && !target.starts_with("sym_")
+            && !target.starts_with("dep:")
+            && !target.contains("::")
+            && !target.contains('/')
+            && !target.contains('\\')
+        {
+            args.insert("resolve_name".into(), json!(true));
+        }
         let (field, value) = match tool {
             "read_container"
             | "create_container"
@@ -1692,6 +1716,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     fn fixture(ambiguous: bool) -> (McpServer, MemoryStore) {
+        fixture_with_inventory(ambiguous, false)
+    }
+
+    fn fixture_with_inventory(ambiguous: bool, synthetic: bool) -> (McpServer, MemoryStore) {
         let fixture_symbol = |id: &str, ctr: &str, name: &str, namespace: &str, refs| {
             let mut symbol = SymbolVersion {
                 symbol_id: id.into(),
@@ -1750,6 +1778,20 @@ mod tests {
                 fixture_symbol("sym_type", "ctr_target", "down", "type", BTreeSet::new()),
             );
         }
+        if synthetic {
+            target.members.push("sym_trivia".into());
+            let mut trivia = fixture_symbol(
+                "sym_trivia",
+                "ctr_target",
+                "trivia",
+                "value",
+                BTreeSet::new(),
+            );
+            trivia.kind = "trivia".into();
+            trivia.body = "\n".into();
+            trivia.rehash();
+            symbols.insert(trivia.symbol_id.clone(), trivia);
+        }
         target.rehash();
         let snapshot = Snapshot::from_maps(
             symbols,
@@ -1804,6 +1846,80 @@ mod tests {
             "feature"
         );
         assert_eq!(result["tx_alive"], false);
+    }
+
+    #[test]
+    fn native_inventory_reports_exact_counts_and_projected_lines() {
+        let (mut server, mut store) = fixture_with_inventory(false, true);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [{"op": "list", "prefix": "target", "limit": 1}]
+            }),
+        ));
+        let item = &result["steps"][0]["result"]["containers"][0];
+        assert_eq!(item["entries"], 2);
+        assert_eq!(item["declarations"], 1);
+        assert_eq!(item["synthetic"], 1);
+        assert_eq!(item["physical_lines"], 2);
+    }
+
+    #[test]
+    fn native_search_and_grep_report_total_hits_before_the_limit() {
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [
+                    {"op": "search", "query": "", "limit": 1},
+                    {"op": "grep", "pattern": "initial", "limit": 1},
+                    {"op": "list", "paths_only": true, "limit": 1}
+                ]
+            }),
+        ));
+        for step in result["steps"].as_array().expect("steps") {
+            let output = &step["result"];
+            assert_eq!(output["returned"], 1, "{output}");
+            assert_eq!(output["total"], 2, "{output}");
+            assert_eq!(output["truncated"], true, "{output}");
+        }
+    }
+
+    #[test]
+    fn callers_resolves_a_unique_bare_declaration() {
+        let (mut server, mut store) = fixture(false);
+        let result = successful(call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [{"op": "callers", "target": "down"}]
+            }),
+        ));
+        let output = &result["steps"][0]["result"];
+        assert_eq!(output["symbol_id"], "sym_target");
+        assert_eq!(output["callers"][0]["symbol_id"], "sym_caller");
+    }
+
+    #[test]
+    fn callers_lists_selectors_for_ambiguous_bare_declarations() {
+        let (mut server, mut store) = fixture(true);
+        let reply = call(
+            &mut server,
+            &mut store,
+            "sgp",
+            json!({
+                "steps": [{"op": "callers", "target": "down"}]
+            }),
+        );
+        assert!(!reply.ok);
+        let reason = reply.result["error"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("target.txt::type::down"), "{reason}");
+        assert!(reason.contains("target.txt::value::down"), "{reason}");
     }
 
     #[test]
@@ -2086,7 +2202,7 @@ mod tests {
         super::limit_list_reply(&mut result, limit);
         assert_eq!(
             result,
-            json!({"containers": ["alpha.rs"], "truncated": true})
+            json!({"containers": ["alpha.rs"], "returned": 1, "total": 2, "truncated": true})
         );
     }
 
@@ -3090,12 +3206,26 @@ fn take_list_limit(op: Op, args: &mut Map<String, Value>) -> Result<Option<usize
 }
 
 fn limit_list_reply(result: &mut Value, limit: Option<usize>) {
-    if let Some(limit) = limit
-        && let Some(containers) = result["containers"].as_array_mut()
-        && containers.len() > limit
-    {
+    let Some(containers) = result["containers"].as_array_mut() else {
+        return;
+    };
+    let before_limit = containers.len();
+    if let Some(limit) = limit {
         containers.truncate(limit);
-        result["truncated"] = json!(true);
+    }
+    let returned = containers.len();
+    let total = result["total"]
+        .as_u64()
+        .or_else(|| {
+            result["omitted_items"]
+                .as_u64()
+                .map(|omitted| before_limit as u64 + omitted)
+        })
+        .unwrap_or(before_limit as u64);
+    if (returned as u64) < total || result.get("total").is_some() {
+        result["returned"] = json!(returned);
+        result["total"] = json!(total);
+        result["truncated"] = json!((returned as u64) < total || result["truncated"] == true);
     }
 }
 
@@ -4390,5 +4520,363 @@ mod target_resolution_314_tests {
             direct.result["steps"][0]["result"]["symbol_ids"],
             json!(["sym_1"])
         );
+    }
+
+    #[test]
+    fn add_inventory_stats_omits_physical_lines_when_projection_fails() {
+        use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode};
+        use sace_model::{
+            Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+            SymbolVersion,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        struct RejectProjectAdapter;
+        impl LanguageAdapter for RejectProjectAdapter {
+            fn language(&self) -> &'static str {
+                "reject"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::StaticSound
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Identical
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Err("unsupported language".into())
+            }
+        }
+
+        let mut store = MemoryStore::new();
+        let mut snap = Snapshot::default();
+        let mut ctr = Container::new("ctr_1", "unknown-lang", "file", "notes/custom.xyz", false);
+        ctr.members = vec!["sym_1".into(), "sym_2".into()];
+        ctr.rehash();
+        snap.containers.insert("ctr_1".into(), ctr.clone());
+        let mk = |id: &str, kind: &str| SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "unknown-lang".into(),
+            kind: kind.into(),
+            display_name: id.into(),
+            namespace: "value".into(),
+            container_id: "ctr_1".into(),
+            parent_id: None,
+            visibility: "public".into(),
+            body: "x".into(),
+            doc: String::new(),
+            contract: Contract::new("unknown-lang", ""),
+            refs: BTreeSet::new(),
+            order_rank: 1,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 1,
+            source_line: None,
+        };
+        snap.symbols.insert("sym_1".into(), mk("sym_1", "function"));
+        snap.symbols.insert("sym_2".into(), mk("sym_2", "trivia"));
+        snap.snapshot_id = "inv-snap".into();
+        let snap_id = store.put_snapshot(snap).expect("put snapshot");
+
+        let mut item = json!({ "path": "notes/custom.xyz" });
+        super::add_inventory_stats(&store, &RejectProjectAdapter, &snap_id, &ctr, &mut item)
+            .expect("inventory stats must not fail when projection fails");
+        assert_eq!(item["entries"], 2);
+        assert_eq!(item["declarations"], 1);
+        assert_eq!(item["synthetic"], 1);
+        assert!(item.get("physical_lines").is_none());
+    }
+
+    #[test]
+    fn count_results_is_bounded_and_sets_total_capped_above_scan_ceiling() {
+        use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode};
+        use sace_model::{
+            Commit, Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot,
+            SymbolId, SymbolVersion,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        struct StubAdapter;
+        impl LanguageAdapter for StubAdapter {
+            fn language(&self) -> &'static str {
+                "stub"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::StaticSound
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Identical
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Ok(ProjectedContainer {
+                    files: BTreeMap::new(),
+                    maps: BTreeMap::new(),
+                })
+            }
+        }
+
+        let mut store = MemoryStore::new();
+        let mut snap = Snapshot::default();
+        let mut members = Vec::new();
+        for i in 0..520usize {
+            let sid = format!("sym_{i:04}");
+            members.push(sid.clone());
+            snap.symbols.insert(
+                sid.clone(),
+                SymbolVersion {
+                    symbol_id: sid,
+                    alive: true,
+                    language: "rust".into(),
+                    kind: "function".into(),
+                    display_name: format!("alpha_{i:04}"),
+                    namespace: "value".into(),
+                    container_id: "ctr_1".into(),
+                    parent_id: None,
+                    visibility: "public".into(),
+                    body: format!("fn alpha_{i:04}() {{ /* needle */ }}"),
+                    doc: String::new(),
+                    contract: Contract::new("rust", ""),
+                    refs: BTreeSet::new(),
+                    order_rank: i as u64,
+                    body_hash: String::new(),
+                    version_hash: String::new(),
+                    body_commit: String::new(),
+                    meta_commit: String::new(),
+                    last_commit: String::new(),
+                    sym_ver: 1,
+                    source_line: None,
+                },
+            );
+        }
+        let mut ctr = Container::new("ctr_1", "rust", "file", "src/lib.rs", false);
+        ctr.members = members;
+        ctr.rehash();
+        snap.containers.insert("ctr_1".into(), ctr);
+        snap.snapshot_id = "count-snap".into();
+        let snap_id = store.put_snapshot(snap).expect("put snapshot");
+        let commit = Commit::new(vec![], snap_id.clone(), "test", 0, BTreeSet::new());
+        store.put_commit(commit.clone()).expect("commit");
+        store.cas_ref("main", None, commit.commit_id).expect("ref");
+
+        let mut server = crate::McpServer::new(2, 16);
+        let adapter = StubAdapter;
+        let search_reply = server.handle(
+            &mut store,
+            &adapter,
+            &crate::ToolRequest {
+                tool: "search_symbols".into(),
+                params: json!({ "query": "alpha_", "limit": 5, "count_results": true, "ref": "main" }),
+                session_id: "test".into(),
+            },
+        );
+        assert!(search_reply.ok, "{}", search_reply.result);
+        assert_eq!(search_reply.result["returned"], 5);
+        assert_eq!(search_reply.result["total"], 500);
+        assert_eq!(search_reply.result["total_capped"], true);
+        assert_eq!(search_reply.result["truncated"], true);
+
+        let grep_reply = server.handle(
+            &mut store,
+            &adapter,
+            &crate::ToolRequest {
+                tool: "grep_graph".into(),
+                params: json!({ "pattern": "needle", "limit": 5, "count_results": true, "ref": "main" }),
+                session_id: "test".into(),
+            },
+        );
+        assert!(grep_reply.ok, "{}", grep_reply.result);
+        assert_eq!(grep_reply.result["returned"], 5);
+        assert_eq!(grep_reply.result["total"], 500);
+        assert_eq!(grep_reply.result["total_capped"], true);
+        assert_eq!(grep_reply.result["truncated"], true);
+
+        // Bare caller resolution must fail closed when candidate scan hits cap instead of
+        // silently picking an incomplete subset or scanning unboundedly.
+        let err = super::resolve_caller_name(
+            &store,
+            &snap_id,
+            None,
+            &json!({ "symbol_id": "alpha_", "resolve_name": true }),
+        )
+        .expect_err("capped scan must refuse");
+        assert!(err.contains("too many symbols"), "{err}");
+    }
+}
+
+fn is_synthetic_entry(kind: &str) -> bool {
+    matches!(kind, "import" | "reexport" | "trivia")
+}
+
+pub(crate) fn add_inventory_stats(
+    store: &dyn ObjectStore,
+    adapter: &dyn LanguageAdapter,
+    snapshot: &str,
+    container: &sace_model::Container,
+    item: &mut Value,
+) -> Result<(), String> {
+    let members = store
+        .container_members_in_snapshot(snapshot, &container.container_id)
+        .map_err(|error| error.to_string())?;
+    let entries = members.len();
+    let synthetic = members
+        .iter()
+        .filter(|member| is_synthetic_entry(&member.kind))
+        .count();
+    item["entries"] = json!(entries);
+    item["declarations"] = json!(entries - synthetic);
+    item["synthetic"] = json!(synthetic);
+    if let Ok(projected) =
+        crate::tx_reads::project_members(store, adapter, snapshot, None, container, &members)
+        && let Some(source) = projected.files.get(&container.path_meta)
+    {
+        item["physical_lines"] = json!(source.lines().count());
+    }
+    Ok(())
+}
+
+/// Hard ceiling on candidate symbols decoded while resolving a bare `callers` display name.
+const MAX_CALLER_NAME_SCAN: usize = 256;
+
+pub(crate) fn resolve_caller_name(
+    store: &dyn ObjectStore,
+    snapshot: &str,
+    tx: Option<&sace_engine::TxHandle>,
+    params: &Value,
+) -> Result<String, String> {
+    let name = params["symbol_id"].as_str().unwrap_or_default();
+    if params["resolve_name"] != true {
+        return Ok(name.to_owned());
+    }
+    let staged = tx.and_then(|tx| tx.writes.get(name));
+    if staged.is_some()
+        || store
+            .get_symbol_in_snapshot(snapshot, name)
+            .map_err(|error| error.to_string())?
+            .is_some()
+    {
+        return Ok(name.to_owned());
+    }
+    let base = store
+        .search_symbols_filtered_in_snapshot(
+            snapshot,
+            name,
+            &sace_engine::search::SearchFilter {
+                path_prefix: None,
+                kind: None,
+                limit: MAX_CALLER_NAME_SCAN,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let scan_capped = base.len() >= MAX_CALLER_NAME_SCAN;
+    let mut matches: Vec<_> = base
+        .iter()
+        .filter(|symbol| tx.is_none_or(|tx| !tx.writes.contains_key(&symbol.symbol_id)))
+        .chain(tx.into_iter().flat_map(|tx| tx.writes.values()))
+        .filter(|symbol| {
+            symbol.alive
+                && symbol.display_name == name
+                && !is_synthetic_entry(&symbol.kind)
+                && tx.is_none_or(|tx| !tx.deleted_containers.contains(&symbol.container_id))
+        })
+        .collect();
+    match matches.as_slice() {
+        [] | [_] if scan_capped => {
+            return Err(format!(
+                "too many symbols matching `{name}` to resolve uniquely; retry with path::{name} or a symbol ID"
+            ));
+        }
+        [] => return Err(format!("no live declaration named `{name}`")),
+        [symbol] => return Ok(symbol.symbol_id.clone()),
+        _ => {}
+    }
+    matches.sort_unstable_by(|a, b| a.symbol_id.cmp(&b.symbol_id));
+    let container_ids = matches
+        .iter()
+        .map(|symbol| symbol.container_id.clone())
+        .collect();
+    let containers = store
+        .get_containers_in_snapshot(snapshot, &container_ids)
+        .map_err(|error| error.to_string())?;
+    let mut selectors = BTreeSet::new();
+    for symbol in &matches {
+        let path = tx
+            .and_then(|tx| tx.container_writes.get(&symbol.container_id))
+            .or_else(|| containers.get(&symbol.container_id))
+            .map(|container| container.path_meta.as_str());
+        let duplicates = matches
+            .iter()
+            .filter(|other| other.container_id == symbol.container_id);
+        let selector = match path {
+            Some(path) if duplicates.clone().count() == 1 => format!("{path}::{name}"),
+            Some(path)
+                if duplicates
+                    .filter(|other| other.namespace == symbol.namespace)
+                    .count()
+                    == 1 =>
+            {
+                format!("{path}::{}::{name}", symbol.namespace)
+            }
+            _ => symbol.symbol_id.clone(),
+        };
+        selectors.insert(selector);
+    }
+    Err(format!(
+        "multiple live declarations named `{name}`; retry with one of: {}",
+        selectors.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+fn update_returned_count(result: &mut Value, field: &str) {
+    if let Some(total) = result["total"].as_u64() {
+        let returned = result[field].as_array().map_or(0, Vec::len);
+        result["returned"] = json!(returned);
+        if (returned as u64) < total || result["total_capped"] == true {
+            result["truncated"] = json!(true);
+        }
     }
 }

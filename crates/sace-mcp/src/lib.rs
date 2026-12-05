@@ -1068,7 +1068,7 @@ impl McpServer {
         let queries = batch.unwrap_or_else(|| vec![str_param(params, "query").unwrap_or_default()]);
         let mode = str_param(params, "mode").unwrap_or("exact");
         let default_limit = if mode == "exact" { 200 } else { 20 };
-        let filter = SearchFilter {
+        let mut filter = SearchFilter {
             path_prefix: str_param(params, "path_prefix").map(str::to_owned),
             kind: str_param(params, "kind").map(str::to_owned),
             limit: params
@@ -1077,6 +1077,14 @@ impl McpServer {
                 .map_or(default_limit, usize_param),
         };
 
+        let limit = filter.limit.min(MAX_RESULT_LIMIT);
+        let count_results = params["count_results"] == true;
+        let count_cap = limit.max(MAX_COUNT_SCAN);
+        filter.limit = if count_results {
+            count_cap.saturating_add(1)
+        } else {
+            limit
+        };
         let snap_id = Self::head_snapshot_id(store, ref_name)?;
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
@@ -1096,6 +1104,9 @@ impl McpServer {
             }
         }
 
+        let total_capped = count_results && ranked.len() > count_cap;
+        let total = ranked.len().min(count_cap);
+        ranked.truncate(limit);
         let refs: Vec<&SymbolVersion> = ranked.iter().map(|(sv, _)| sv).collect();
         let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
         let hits: Vec<Value> = ranked
@@ -1113,12 +1124,16 @@ impl McpServer {
                 hit
             })
             .collect();
-        self.attach_dep_hits(
-            store,
-            params,
-            &queries,
-            json!({ "mode": mode, "matches": hits }),
-        )
+        let mut result = json!({ "mode": mode, "matches": hits });
+        if count_results {
+            result["returned"] = json!(hits.len());
+            result["total"] = json!(total);
+            result["truncated"] = json!(total_capped || hits.len() < total);
+            if total_capped {
+                result["total_capped"] = json!(true);
+            }
+        }
+        self.attach_dep_hits(store, params, &queries, result)
     }
 
     /// Share target selection and per-target errors between snapshot and staged reads.
@@ -1515,12 +1530,12 @@ impl McpServer {
     pub fn tool_schemas() -> Value {
         let mut tools = json!([
             { "name": "head", "description": "commit_id + snapshot_id of a ref or commit id", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "list_containers", "description": "List containers (files / modules). compact=true: \"path (container_id, N)\" strings; paths_only=true: paths only", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "compact": { "type": "boolean" }, "paths_only": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "search_symbols", "description": "Start in the graph: search by substring, semantic BM25, or hybrid. Batch queries deduplicate by symbol id in query order", "inputSchema": { "type": "object", "oneOf": [{ "required": ["query"] }, { "required": ["queries"] }], "properties": { "query": { "type": "string" }, "queries": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Total unique hits; default 200 exact, 20 semantic / hybrid" }, "path_prefix": { "type": "string" }, "kind": { "type": "string" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "grep_graph", "description": "Substring search over symbol bodies. Batch patterns return hit groups + shared symbol metadata", "inputSchema": { "type": "object", "oneOf": [{ "required": ["pattern"] }, { "required": ["patterns"] }], "properties": { "pattern": { "type": "string" }, "patterns": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "path_prefix": { "type": "string" }, "limit": { "type": "integer", "description": "Total hits; default 100 for a single pattern" }, "max_matches_per_pattern": { "type": "integer", "description": "Batch hits per pattern; default 100" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "list_containers", "description": "List containers (files / modules). compact=true: \"path (container_id, N)\" strings; paths_only=true: paths only", "inputSchema": { "type": "object", "properties": { "prefix": { "type": "string" }, "compact": { "type": "boolean" }, "paths_only": { "type": "boolean" }, "limit": { "type": "integer" }, "inventory": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "search_symbols", "description": "Start in the graph: search by substring, semantic BM25, or hybrid. Batch queries deduplicate by symbol id in query order", "inputSchema": { "type": "object", "oneOf": [{ "required": ["query"] }, { "required": ["queries"] }], "properties": { "query": { "type": "string" }, "queries": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "mode": { "type": "string", "enum": ["exact", "semantic", "hybrid"] }, "limit": { "type": "integer", "description": "Total unique hits; default 200 exact, 20 semantic / hybrid" }, "count_results": { "type": "boolean" }, "path_prefix": { "type": "string" }, "kind": { "type": "string" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "grep_graph", "description": "Substring search over symbol bodies. Batch patterns return hit groups + shared symbol metadata", "inputSchema": { "type": "object", "oneOf": [{ "required": ["pattern"] }, { "required": ["patterns"] }], "properties": { "pattern": { "type": "string" }, "patterns": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "path_prefix": { "type": "string" }, "limit": { "type": "integer", "description": "Total hits; default 100 for a single pattern" }, "count_results": { "type": "boolean" }, "max_matches_per_pattern": { "type": "integer", "description": "Batch hits per pattern; default 100" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_symbol", "description": "Read one symbol: body, contract, path, source_line. Opt-in: include_outline (siblings), include_deps (1-hop dependency_contracts), include_imports, include_metadata (hashes, refs). read_symbols batches", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx (base + staged); exclusive with ref. Adds staged / container_staged" }, "symbol_id": { "type": "string" }, "include_outline": { "type": "boolean" }, "include_deps": { "type": "boolean" }, "include_imports": { "type": "boolean" }, "include_metadata": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "read_container", "description": "Container outlines or projected source (bodies=true). Batch paths / container_ids return containers in target order", "inputSchema": { "type": "object", "properties": { "tx_id": { "type": "integer", "description": "Read YOUR open tx; exclusive with ref" }, "container_id": { "type": "string" }, "path": { "type": "string" }, "container_ids": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "paths": { "type": "array", "minItems": 1, "items": { "type": "string" } }, "bodies": { "type": "boolean" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
-            { "name": "callers", "description": "Live dependents over resolved edges: path, source_line, edge_kinds, hop, via, call_path, call_site. coverage.status: static_complete | partial_dynamic | incomplete (unresolved edge to target) | unknown", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (base + staged); exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive hops (default 1, max 5)" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
+            { "name": "callers", "description": "Live dependents over resolved edges: path, source_line, edge_kinds, hop, via, call_path, call_site. coverage.status: static_complete | partial_dynamic | incomplete (unresolved edge to target) | unknown", "inputSchema": { "type": "object", "required": ["symbol_id"], "properties": { "resolve_name": { "type": "boolean" }, "tx_id": { "type": "integer", "description": "Callers at YOUR open tx (base + staged); exclusive with ref" }, "symbol_id": { "type": "string" }, "depth": { "type": "integer", "description": "Transitive hops (default 1, max 5)" }, "ref": { "type": "string", "description": REF_PARAM_DESC } } } },
             { "name": "begin_tx", "description": "Start an MVCC tx on the shared SACE ref; coordinate by role and skip Git worktrees. Author: agent_id > server --agent-id / SACE_AGENT_ID > MCP clientInfo.name > session", "inputSchema": { "type": "object", "properties": { "ref": { "type": "string" }, "base_commit": { "type": "string", "description": "Optional ancestor commit to stage against" }, "agent_id": { "type": "string", "description": "Commit author for this tx" }, "intent": { "type": "string" } } } },
             { "name": "write_symbol", "description": "Stage a new body for one symbol; refs + contract re-extracted (contract_surface overrides). Returns advisory diagnostics", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "body"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "body": { "type": "string" }, "contract_surface": { "type": "string" } } } },
             { "name": "replace_in_symbol", "description": "Exact, unique string replacement in one symbol's body; refs + contract re-extracted", "inputSchema": { "type": "object", "required": ["tx_id", "symbol_id", "old", "new"], "properties": { "include_refs": { "type": "boolean", "description": "Include raw refs (default false)" }, "tx_id": { "type": "integer" }, "symbol_id": { "type": "string" }, "old": { "type": "string" }, "new": { "type": "string" } } } },
@@ -1737,12 +1752,18 @@ impl McpServer {
                     .get("compact")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let ctrs = store
+                let mut ctrs = store
                     .list_containers_in_snapshot(&snap_id, prefix)
                     .map_err(|e| e.to_string())?;
-                if paths_only {
+                let inventory = req.params["inventory"] == true;
+                let total = ctrs.len();
+                if let Some(limit) = req.params["limit"].as_u64() {
+                    ctrs.truncate(usize_param(limit));
+                }
+                let returned = ctrs.len();
+                let mut result = if paths_only {
                     let paths: Vec<String> = ctrs.into_iter().map(|c| c.path_meta).collect();
-                    Ok(json!({ "containers": paths }))
+                    json!({ "containers": paths })
                 } else if compact {
                     let lines: Vec<String> = ctrs
                         .into_iter()
@@ -1750,21 +1771,31 @@ impl McpServer {
                             format!("{} ({}, {})", c.path_meta, c.container_id, c.members.len())
                         })
                         .collect();
-                    Ok(json!({ "containers": lines }))
+                    json!({ "containers": lines })
                 } else {
                     let items: Vec<Value> = ctrs
                         .into_iter()
                         .map(|c| {
-                            json!({
+                            let mut item = json!({
                                 "container_id": c.container_id,
                                 "path": c.path_meta,
                                 "language": c.language,
                                 "member_count": c.members.len(),
-                            })
+                            });
+                            if inventory {
+                                sgp::add_inventory_stats(store, adapter, &snap_id, &c, &mut item)?;
+                            }
+                            Ok(item)
                         })
-                        .collect();
-                    Ok(json!({ "containers": items }))
+                        .collect::<Result<_, String>>()?;
+                    json!({ "containers": items })
+                };
+                if returned < total || inventory {
+                    result["returned"] = json!(returned);
+                    result["total"] = json!(total);
+                    result["truncated"] = json!(returned < total);
                 }
+                Ok(result)
             }),
 
             "search_symbols" => self.search_symbols_at(store, adapter, ref_name, &req.params),
@@ -3397,6 +3428,11 @@ fn grep_hits(
         .collect()
 }
 
+/// Hard ceiling on decoded symbols for `count_results` scans (bounds memory/decompression).
+const MAX_COUNT_SCAN: usize = 500;
+/// Hard ceiling on a single `search_symbols` / `grep_graph` response limit.
+const MAX_RESULT_LIMIT: usize = 2_000;
+
 fn grep_graph_at(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -3412,11 +3448,34 @@ fn grep_graph_at(
     let snap_id = McpServer::head_snapshot_id(store, ref_name)?;
     let Some(patterns) = batch else {
         let pattern = str_param(params, "pattern").unwrap_or_default();
-        let limit = limit.unwrap_or(100);
-        let matched = grep_candidates(store, &snap_id, pattern, path_prefix, limit)?;
+        let limit = limit.unwrap_or(100).min(MAX_RESULT_LIMIT);
+        let count_results = params["count_results"] == true;
+        let count_cap = limit.max(MAX_COUNT_SCAN);
+        let fetch_limit = if count_results {
+            count_cap.saturating_add(1)
+        } else {
+            limit
+        };
+        let mut matched = grep_candidates(store, &snap_id, pattern, path_prefix, fetch_limit)?;
+        if count_results {
+            matched.retain(|symbol| symbol.body.lines().any(|line| line.contains(pattern)));
+        }
+        let total_capped = count_results && matched.len() > count_cap;
+        let total = matched.len().min(count_cap);
+        matched.truncate(limit);
         let refs: Vec<&SymbolVersion> = matched.iter().collect();
         let locs = McpServer::hit_locations(store, adapter, &snap_id, &refs)?;
-        return Ok(json!({ "hits": grep_hits(&matched, &locs, pattern, path_prefix, limit) }));
+        let hits = grep_hits(&matched, &locs, pattern, path_prefix, limit);
+        let mut result = json!({ "hits": hits });
+        if count_results {
+            result["returned"] = json!(hits.len());
+            result["total"] = json!(total);
+            result["truncated"] = json!(total_capped || hits.len() < total);
+            if total_capped {
+                result["total_capped"] = json!(true);
+            }
+        }
+        return Ok(result);
     };
 
     let mut remaining = limit.unwrap_or(usize::MAX);

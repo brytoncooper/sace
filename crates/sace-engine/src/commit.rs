@@ -3221,7 +3221,7 @@ impl CommitEngine {
                 meta,
                 &self.caller_policy_scope,
                 CommitPins::releasing(&own_pin),
-                |_, _| Ok((self.policy.clone(), self.test_classifier)),
+                |_, _, _| Ok((self.policy.clone(), self.test_classifier)),
             ) {
                 Ok(Phase2DeltaOutcome::Landed { commit, .. }) => {
                     self.txs.remove(&tx_id);
@@ -3768,7 +3768,7 @@ pub fn phase2_cas_delta(
         meta,
         &sace_model::CallerPolicyScope::unrestricted_admin(),
         pins,
-        |_, _| {
+        |_, _, _| {
             Ok((
                 sace_model::RepoPolicy::default(),
                 crate::policy::no_test_classification,
@@ -4187,6 +4187,7 @@ pub fn phase2_cas_delta_with_policy(
     load_policy: impl FnOnce(
         &dyn ObjectStore,
         &str,
+        &CommitId,
     ) -> Result<
         (sace_model::RepoPolicy, crate::policy::TestClassifier),
         CommitError,
@@ -4279,7 +4280,7 @@ pub fn phase2_cas_delta_with_policy(
         });
     }
 
-    let (policy, classify) = load_policy(store, &head_snap_id)?;
+    let (policy, classify) = load_policy(store, &head_snap_id, &head_cid)?;
     CommitEngine::check_commit_policy_with_adapter(
         store,
         tx,

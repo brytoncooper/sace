@@ -303,6 +303,24 @@ impl SqliteStore {
             ",
         )
         .map_err(|e| StoreError::SnapshotNotFound(format!("sqlite schema init failed: {e}")))?;
+        // Serialize the additive migration across concurrent openers.
+        let migration = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend)?;
+        let has_scope: bool = migration
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tx_test_gates') \
+                 WHERE name = 'tested_scope')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
+        if !has_scope {
+            migration
+                .execute_batch("ALTER TABLE tx_test_gates ADD COLUMN tested_scope TEXT")
+                .map_err(backend)?;
+        }
+        migration.commit().map_err(backend)?;
         durable_tx::init_schema(&conn)?;
         Self::retire_legacy_git_sync_intents(&mut conn)?;
         if existing_version < SCHEMA_VERSION {

@@ -17,6 +17,7 @@ mod pipeline {
     use sace_adapter_config::ConfigAdapter;
     use sace_engine::LanguageAdapter;
     use sace_engine::adapter::{VALIDATION_INPUT_KIND, matches_validation_auxiliary_file};
+    use sace_engine::overlay::{self, ContainerOverlay, OverlayContainer};
     use sace_model::{Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -94,14 +95,17 @@ mod pipeline {
             return Ok(());
         };
         let fail = |message| vec![diagnostic(fallback, 1, message)];
-        let mut overlay = collect_overlay(adapter, snapshot, &checked, &auxiliary).map_err(fail)?;
+        let containers = validation_containers(snapshot, adapter.language(), &auxiliary);
         let check_all = checked_config.is_some();
-        let targets: Vec<&str> = overlay
+        let mut overlay =
+            collect_overlay(adapter, snapshot, &checked, &containers, check_all).map_err(fail)?;
+        let target_paths: Vec<String> = overlay
             .sources
             .iter()
             .filter(|(_, file)| check_all || file.checked.is_some())
-            .map(|(path, _)| path.as_str())
+            .map(|(path, _)| path.clone())
             .collect();
+        let targets: Vec<&str> = target_paths.iter().map(String::as_str).collect();
         if targets.is_empty() {
             return Ok(());
         }
@@ -113,6 +117,24 @@ mod pipeline {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
+        // The compiler needs dependencies even for scoped checks. Delay projecting them
+        // until the targeted syntax check succeeds.
+        if !check_all {
+            project_overlay_sources(
+                adapter,
+                snapshot,
+                &checked,
+                containers
+                    .sources
+                    .iter()
+                    .filter(|entry| !checked.contains_key(entry.id.as_str())),
+                &mut overlay,
+            )
+            .map_err(fail)?;
+        }
+        overlay
+            .deleted
+            .retain(|path| !overlay.sources.contains_key(path));
         load_checkout_configs(
             workspace,
             &overlay.sources,
@@ -213,81 +235,158 @@ mod pipeline {
         }
     }
 
+    #[test]
+    fn validation_overlay_scales_to_fifty_thousand_symbols() {
+        use sace_model::{Container, Contract, SymbolVersion};
+        use std::time::{Duration, Instant};
+
+        let language = "typescript";
+        let mut snapshot = Snapshot::default();
+        for file in 0..5_000 {
+            let container_id = format!("container_{file:04}");
+            let path = format!("src/file_{file:04}.ts");
+            let container = Container::new(&container_id, language, "file", &path, false);
+            snapshot.containers.insert(container_id.clone(), container);
+            for index in 0..10 {
+                let symbol_id = format!("symbol_{file:04}_{index}");
+                let symbol = SymbolVersion {
+                    symbol_id: symbol_id.clone(),
+                    alive: true,
+                    language: language.into(),
+                    kind: if index == 0 { "import" } else { "function" }.into(),
+                    display_name: symbol_id.clone(),
+                    namespace: "value".into(),
+                    container_id: container_id.clone(),
+                    parent_id: None,
+                    visibility: "public".into(),
+                    body: String::new(),
+                    doc: String::new(),
+                    contract: Contract::new(language, ""),
+                    refs: BTreeSet::new(),
+                    order_rank: index,
+                    body_hash: String::new(),
+                    version_hash: String::new(),
+                    body_commit: String::new(),
+                    meta_commit: String::new(),
+                    last_commit: String::new(),
+                    sym_ver: 0,
+                    source_line: None,
+                };
+                snapshot.symbols.insert(symbol_id, symbol);
+            }
+        }
+        let auxiliary = vec!["tsconfig.json".into()];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the scale regression measures wall-clock time in the test harness"
+        )]
+        let start = Instant::now();
+        let overlay = validation_containers(&snapshot, language, &auxiliary);
+        let roots: usize = overlay
+            .sources
+            .iter()
+            .map(|entry| entry.root_ids(|symbol| symbol.kind == "import").len())
+            .sum();
+        let elapsed = start.elapsed();
+        eprintln!("{language} overlay: {elapsed:?}");
+        assert_eq!(overlay.sources.len(), 5_000);
+        assert_eq!(roots, 5_000);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    fn validation_containers<'a>(
+        snapshot: &'a Snapshot,
+        language: &str,
+        auxiliary: &[String],
+    ) -> ContainerOverlay<'a> {
+        overlay::collect(
+            snapshot,
+            |container| matches_validation_auxiliary_file(&container.path_meta, auxiliary),
+            |container| container.language == language && is_source(&container.path_meta),
+        )
+    }
+
     fn collect_overlay(
         adapter: &dyn LanguageAdapter,
         snapshot: &Snapshot,
         checked: &BTreeMap<&str, &SymbolId>,
-        auxiliary: &[String],
+        containers: &ContainerOverlay<'_>,
+        check_all: bool,
     ) -> Result<ValidationOverlay, String> {
         let mut overlay = ValidationOverlay::default();
-        let live_containers: BTreeSet<&str> = snapshot
-            .live_symbols()
-            .map(|(_, symbol)| symbol.container_id.as_str())
-            .collect();
-        for (id, container) in &snapshot.containers {
-            let path = &container.path_meta;
-            if matches_validation_auxiliary_file(path, auxiliary) {
-                overlay.known_configs.insert(path.clone());
-                if live_containers.contains(id.as_str()) {
-                    let text = if container.kind == VALIDATION_INPUT_KIND
-                        || container.language == "text"
-                    {
-                        snapshot
-                            .live_symbols()
-                            .find(|(_, symbol)| symbol.container_id == *id)
-                            .map(|(_, symbol)| symbol.body.clone())
-                            .ok_or_else(|| format!("validation input {path:?} has no body"))?
-                    } else {
-                        ConfigAdapter::new()
-                            .project_container(snapshot, id)?
-                            .files
-                            .remove(path)
-                            .ok_or_else(|| format!("validation input {path:?} was not projected"))?
-                    };
-                    overlay.configs.insert(path.clone(), text);
-                }
-            } else if container.language == adapter.language()
-                && is_source(path)
-                && !live_containers.contains(id.as_str())
-            {
-                overlay.deleted.insert(path.clone());
-            } else if container.language == adapter.language()
-                && is_source(path)
-                && live_containers.contains(id.as_str())
-            {
-                let projected = adapter.project_container(snapshot, id)?;
-                let fallback = checked.get(id.as_str()).map(|symbol| (*symbol).clone());
-                let roots: BTreeSet<SymbolId> = snapshot
-                    .live_symbols()
-                    .filter(|(_, symbol)| {
-                        symbol.container_id == *id
-                            && matches!(symbol.kind.as_str(), "import" | "reexport" | "trivia")
-                    })
-                    .map(|(symbol_id, _)| symbol_id.clone())
-                    .collect();
-                let mut maps = projected.maps;
-                if !projected.files.contains_key(path) {
-                    return Err(format!("TypeScript source {path:?} was not projected"));
-                }
-                for (path, text) in projected.files {
-                    let map = maps.remove(&path).ok_or_else(|| {
-                        format!("TypeScript projection {path:?} has no symbol map")
-                    })?;
-                    let file = ValidationSource {
-                        text,
-                        map,
-                        checked: fallback.clone(),
-                        roots: roots.clone(),
-                    };
-                    if overlay.sources.insert(path.clone(), file).is_some() {
-                        return Err(format!("duplicate TypeScript projection {path:?}"));
-                    }
+        for entry in &containers.configs {
+            let path = &entry.container.path_meta;
+            overlay.known_configs.insert(path.clone());
+            if let Some(first) = entry.symbols.first() {
+                let text = if entry.container.kind == VALIDATION_INPUT_KIND
+                    || entry.container.language == "text"
+                {
+                    first.body.clone()
+                } else {
+                    ConfigAdapter::new()
+                        .project_container(snapshot, entry.id)?
+                        .files
+                        .remove(path)
+                        .ok_or_else(|| format!("validation input {path:?} was not projected"))?
+                };
+                overlay.configs.insert(path.clone(), text);
+            }
+        }
+        overlay.deleted.extend(
+            containers
+                .deleted_sources
+                .iter()
+                .map(|entry| entry.container.path_meta.clone()),
+        );
+        project_overlay_sources(
+            adapter,
+            snapshot,
+            checked,
+            containers
+                .sources
+                .iter()
+                .filter(|entry| check_all || checked.contains_key(entry.id.as_str())),
+            &mut overlay,
+        )?;
+        Ok(overlay)
+    }
+
+    fn project_overlay_sources<'a>(
+        adapter: &dyn LanguageAdapter,
+        snapshot: &Snapshot,
+        checked: &BTreeMap<&str, &SymbolId>,
+        entries: impl Iterator<Item = &'a OverlayContainer<'a>>,
+        overlay: &mut ValidationOverlay,
+    ) -> Result<(), String> {
+        for entry in entries {
+            let path = &entry.container.path_meta;
+            let projected = adapter.project_container(snapshot, entry.id)?;
+            let fallback = checked
+                .get(entry.id.as_str())
+                .map(|symbol| (*symbol).clone());
+            let roots = entry.root_ids(|symbol| {
+                matches!(symbol.kind.as_str(), "import" | "reexport" | "trivia")
+            });
+            let mut maps = projected.maps;
+            if !projected.files.contains_key(path) {
+                return Err(format!("TypeScript source {path:?} was not projected"));
+            }
+            for (path, text) in projected.files {
+                let map = maps
+                    .remove(&path)
+                    .ok_or_else(|| format!("TypeScript projection {path:?} has no symbol map"))?;
+                let file = ValidationSource {
+                    text,
+                    map,
+                    checked: fallback.clone(),
+                    roots: roots.clone(),
+                };
+                if overlay.sources.insert(path.clone(), file).is_some() {
+                    return Err(format!("duplicate TypeScript projection {path:?}"));
                 }
             }
         }
-        let sources = &overlay.sources;
-        overlay.deleted.retain(|path| !sources.contains_key(path));
-        Ok(overlay)
+        Ok(())
     }
 
     /// What every checker needs to map its findings onto the checked symbols.
@@ -703,7 +802,7 @@ mod pipeline {
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs;
         use std::io;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
 
         fn source_directories(sources: &BTreeMap<String, ValidationSource>) -> BTreeSet<&Path> {
             sources
@@ -805,7 +904,7 @@ mod pipeline {
                 }
                 fs::write(target, text)?;
             }
-            if let Some(checkout) = workspace.repo_root {
+            if let Some(checkout) = workspace.repo_root.filter(|path| path.is_dir()) {
                 // Every ancestor of a source or a project config: package-local and hoisted
                 // installs (Bun / pnpm isolated `node_modules`, #247) resolve as on disk.
                 let directories: BTreeSet<&Path> = source_directories(&overlay.sources)
@@ -818,12 +917,95 @@ mod pipeline {
                             .flat_map(|path| path.ancestors().skip(1)),
                     )
                     .collect();
+                let checkout = sace_host::canonical_plain(checkout)?;
                 for directory in directories {
                     let dependencies = checkout.join(directory).join("node_modules");
                     if dependencies.is_dir() {
                         let target = root.join(directory).join("node_modules");
-                        sace_host::link_any(&sace_host::canonical_plain(&dependencies)?, &target)?;
+                        let links = workspace_dependency_links(
+                            &checkout,
+                            root,
+                            &dependencies,
+                            &overlay.known_configs,
+                            true,
+                        )?;
+                        link_dependency_directory(&dependencies, &target, &links)?;
                     }
+                }
+            }
+            Ok(())
+        }
+
+        /// Installed workspace packages must resolve against their projected manifest and
+        /// source. Links to external dependencies and the pnpm store retain their disk targets.
+        fn workspace_dependency_links(
+            checkout: &Path,
+            root: &Path,
+            dependencies: &Path,
+            known_configs: &BTreeSet<String>,
+            allow_scopes: bool,
+        ) -> io::Result<BTreeMap<PathBuf, PathBuf>> {
+            let mut links = BTreeMap::new();
+            for entry in fs::read_dir(dependencies)? {
+                let entry = entry?;
+                let path = entry.path();
+                if allow_scopes && entry.file_name().to_string_lossy().starts_with('@') {
+                    if path.is_dir() {
+                        links.extend(workspace_dependency_links(
+                            checkout,
+                            root,
+                            &path,
+                            known_configs,
+                            false,
+                        )?);
+                    }
+                    continue;
+                }
+                if !path.is_dir() || fs::read_link(&path).is_err() {
+                    continue;
+                }
+                let canonical = sace_host::canonical_plain(&path)?;
+                let Ok(relative) = canonical.strip_prefix(checkout) else {
+                    continue;
+                };
+                let manifest = relative
+                    .join("package.json")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if safe_relative_path(Path::new(&manifest))
+                    && (root.join(&manifest).is_file() || known_configs.contains(&manifest))
+                {
+                    links.insert(path, root.join(relative));
+                }
+            }
+            Ok(links)
+        }
+
+        fn link_dependency_directory(
+            source: &Path,
+            target: &Path,
+            workspace_links: &BTreeMap<PathBuf, PathBuf>,
+        ) -> io::Result<()> {
+            if !workspace_links
+                .range(source.to_path_buf()..)
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(source))
+            {
+                return sace_host::link_any(&sace_host::canonical_plain(source)?, target);
+            }
+            fs::create_dir_all(target)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                let path = entry.path();
+                let destination = target.join(entry.file_name());
+                if let Some(projected) = workspace_links.get(&path) {
+                    if projected.is_dir() {
+                        sace_host::link_any(projected, &destination)?;
+                    }
+                } else if path.is_dir() {
+                    link_dependency_directory(&path, &destination, workspace_links)?;
+                } else {
+                    sace_host::link_any(&path, &destination)?;
                 }
             }
             Ok(())

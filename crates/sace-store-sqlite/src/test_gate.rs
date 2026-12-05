@@ -30,11 +30,22 @@ pub enum TestGateCheck {
 impl SqliteStore {
     /// Record (or move) `tx_id`'s gate to `tested_snapshot`. Idempotent.
     pub fn set_tx_test_gate(&self, tx_id: u64, tested_snapshot: &str) -> Result<(), StoreError> {
+        self.set_scoped_tx_test_gate(tx_id, tested_snapshot, None)
+    }
+
+    /// Records the passing-test scope alongside the base. A missing scope requires exact head.
+    pub fn set_scoped_tx_test_gate(
+        &self,
+        tx_id: u64,
+        tested_snapshot: &str,
+        tested_scope: Option<&str>,
+    ) -> Result<(), StoreError> {
         self.conn()
             .execute(
-                "INSERT INTO tx_test_gates(tx_id, tested_snapshot) VALUES (?1, ?2) \
-                 ON CONFLICT(tx_id) DO UPDATE SET tested_snapshot = excluded.tested_snapshot",
-                params![to_sql_int(tx_id)?, tested_snapshot],
+                "INSERT INTO tx_test_gates(tx_id, tested_snapshot, tested_scope) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(tx_id) DO UPDATE SET tested_snapshot = excluded.tested_snapshot, \
+                 tested_scope = excluded.tested_scope",
+                params![to_sql_int(tx_id)?, tested_snapshot, tested_scope],
             )
             .map_err(backend)?;
         Ok(())
@@ -42,11 +53,21 @@ impl SqliteStore {
 
     /// The snapshot `tx_id`'s gate requires, `None` when the tx is ungated.
     pub fn get_tx_test_gate(&self, tx_id: u64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .get_scoped_tx_test_gate(tx_id)?
+            .map(|(snapshot, _)| snapshot))
+    }
+
+    /// Reads both parts of a receipt in one `SQLite` view, including legacy exact-head gates.
+    pub fn get_scoped_tx_test_gate(
+        &self,
+        tx_id: u64,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
         self.conn()
             .query_row(
-                "SELECT tested_snapshot FROM tx_test_gates WHERE tx_id = ?1",
+                "SELECT tested_snapshot, tested_scope FROM tx_test_gates WHERE tx_id = ?1",
                 params![to_sql_int(tx_id)?],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(backend)

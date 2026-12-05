@@ -452,6 +452,72 @@ mod parity {
             .unwrap();
     }
 
+    #[test]
+    fn monorepo_subpaths_resolve_in_scratch_validation() {
+        let Some(compiler) = available_checker() else {
+            eprintln!("skipping monorepo validation: neither tsgo nor tsc is installed");
+            return;
+        };
+        let pinned = if compiler == "tsgo" {
+            Checker::Tsgo
+        } else {
+            Checker::Tsc
+        };
+        let fixture = sace_host::ScratchDir::new("sace-ts-monorepo").unwrap();
+        let root = fixture.path();
+        let files = [
+            (
+                "tsconfig.base.json",
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"@org/pkg/subpath":["./libs/pkg/src/subpath.ts"]}}}"#,
+            ),
+            (
+                "libs/app/tsconfig.json",
+                r#"{"extends":"../../tsconfig.base.json"}"#,
+            ),
+            (
+                "libs/app/src/index.ts",
+                "import { value } from '@org/pkg/subpath';\nimport { exported } from '@org/pkg/exported';\nexport const checked: number = value + exported;\n",
+            ),
+            ("libs/pkg/src/subpath.ts", "export const value = 1;\n"),
+            ("libs/pkg/src/exported.ts", "export const exported = 2;\n"),
+            (
+                "libs/pkg/package.json",
+                r#"{"name":"@org/pkg","exports":{"./exported":"./src/exported.ts"}}"#,
+            ),
+        ];
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir_all(root.join("node_modules/@org")).unwrap();
+        sace_host::link_any(&root.join("libs/pkg"), &root.join("node_modules/@org/pkg")).unwrap();
+        let adapter = RouterAdapter::new()
+            .with(
+                "typescript",
+                Box::new(TsAdapter::with_repo_root(root.to_path_buf()).with_checker(pinned)),
+            )
+            .with("config", Box::new(ConfigAdapter::new()));
+        let snapshot = adapter
+            .import_files(
+                &root.to_string_lossy(),
+                &files.map(|(path, _)| path.to_owned()),
+            )
+            .unwrap();
+
+        // The staged manifest must control package resolution even when the installed
+        // workspace link leads to a different manifest on disk.
+        fs::write(
+            root.join("libs/pkg/package.json"),
+            r#"{"name":"@org/pkg","exports":{"./exported":"./src/missing.ts"}}"#,
+        )
+        .unwrap();
+        let checked = checked_symbol(&snapshot, "checked");
+        adapter
+            .validate_scoped(&snapshot, &BTreeSet::from([checked]))
+            .unwrap();
+    }
+
     /// #247: a Bun isolated install. The package's own `node_modules/react` is a relative
     /// symlink into `frontend/node_modules/.bun` (JavaScript only, no `.d.ts`), the types come
     /// from the hoisted `frontend/node_modules/@types/react`, and the package's tsconfig names

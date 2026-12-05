@@ -78,17 +78,9 @@ fn id_slug(s: &str, max: usize) -> String {
 
 /// Live members of `cid` in projection order.
 fn members<'a>(snap: &'a Snapshot, cid: &str) -> Vec<&'a SymbolVersion> {
-    let Some(ctr) = snap.containers.get(cid) else {
-        return Vec::new();
-    };
     let mut seen = BTreeSet::new();
-    let mut out: Vec<&SymbolVersion> = ctr
-        .members
-        .iter()
-        .filter(|id| seen.insert(id.as_str()))
-        .filter_map(|id| snap.symbols.get(id))
-        .filter(|sv| sv.alive && sv.container_id == cid)
-        .collect();
+    let mut out = snap.live_symbols_in_container(cid);
+    out.retain(|symbol| seen.insert(symbol.symbol_id.as_str()));
     out.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
     out
 }

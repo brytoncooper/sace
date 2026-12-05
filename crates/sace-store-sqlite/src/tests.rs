@@ -2347,8 +2347,50 @@ mod schema_version_tests {
     }
 
     #[test]
+    fn legacy_projection_markers_refuse_writer_open() {
+        for (kind, marker, compressed) in [
+            ("class", "/*__sace_ts_method:sym1__*/", false),
+            ("class", "/*__sace_ts_method:sym1__*/", true),
+            ("impl", "/*__sace_impl_member:sym1__*/", true),
+            ("class", "# sace:python-method=sym1", true),
+        ] {
+            let tmp = TempDb::new("legacy_projection");
+            let conn = Connection::open(tmp.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE symbol_blobs (version_hash TEXT PRIMARY KEY, payload BLOB NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            let snapshot = sample_snapshot();
+            let mut symbol = snapshot.symbols["sym_greet"].clone();
+            symbol.kind = kind.into();
+            symbol.body = marker.into();
+            symbol.rehash();
+            let payload = if compressed {
+                crate::codec::encode_blob(&symbol).unwrap()
+            } else {
+                serde_json::to_vec(&symbol).unwrap()
+            };
+            conn.execute(
+                "INSERT INTO symbol_blobs VALUES (?1, ?2)",
+                rusqlite::params![symbol.version_hash, payload],
+            )
+            .unwrap();
+            drop(conn);
+
+            let before = std::fs::read(tmp.path()).unwrap();
+            let err = SqliteStore::open(tmp.path(), 4).unwrap_err();
+            let message = err.to_string();
+            assert!(matches!(err, StoreError::Backend(_)));
+            assert!(message.contains("pre-member_slots"), "{message}");
+            assert!(message.contains("re-import"), "{message}");
+            assert_eq!(std::fs::read(tmp.path()).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn new_db_stamps_schema_version_and_reopens_cleanly() {
-        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(SCHEMA_VERSION, 2);
 
         // In-memory store stamps SCHEMA_VERSION.
         let mem = SqliteStore::open_in_memory(4).unwrap();
@@ -2367,7 +2409,13 @@ mod schema_version_tests {
         };
         assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
 
+        // A clean version-1 database retains its snapshot and gets stamped on writer open.
+        Connection::open(tmp.path())
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
         let reopened = SqliteStore::open(tmp.path(), 4).unwrap();
+        assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
         let (commit, got) = reopened.head_snapshot("main").unwrap();
         assert_eq!(commit.commit_id, root_cid);
         assert_eq!(got.snapshot_id, snap.snapshot_id);
@@ -2418,7 +2466,7 @@ mod schema_version_tests {
             "read-only openers must not write PRAGMA user_version"
         );
 
-        // Writer open upgrades 0 -> 1 in place with zero data loss.
+        // Writer open upgrades the schema in place with zero data loss.
         {
             let store = SqliteStore::open(tmp.path(), 4).unwrap();
             let (commit, got) = store.head_snapshot("main").unwrap();
@@ -2435,7 +2483,7 @@ mod schema_version_tests {
         }
         assert_eq!(read_user_version(tmp.path()), i64::from(SCHEMA_VERSION));
 
-        // Read-only openers also open the upgraded v1 DB cleanly.
+        // Read-only openers also open the upgraded DB cleanly.
         {
             let reader = SqliteStore::open_status_reader(tmp.path()).unwrap();
             assert_eq!(reader.status_ref_head("main").unwrap(), Some(root_cid));

@@ -197,18 +197,15 @@ impl ConfigAdapter {
         cid: &str,
         extra: Option<&'a SymbolVersion>,
     ) -> Vec<&'a SymbolVersion> {
-        let Some(ctr) = snap.containers.get(cid) else {
+        if !snap.containers.contains_key(cid) {
             return extra.into_iter().collect();
-        };
+        }
         let mut seen = BTreeSet::new();
-        let mut out: Vec<&SymbolVersion> = ctr
-            .members
-            .iter()
-            .filter(|id| seen.insert(id.as_str()))
-            .filter(|id| extra.is_none_or(|e| &e.symbol_id != *id))
-            .filter_map(|id| snap.symbols.get(id))
-            .filter(|sv| sv.alive && sv.container_id == cid)
-            .collect();
+        let mut out = snap.live_symbols_in_container(cid);
+        out.retain(|symbol| {
+            seen.insert(symbol.symbol_id.as_str())
+                && extra.is_none_or(|extra| extra.symbol_id != symbol.symbol_id)
+        });
         if let Some(e) = extra.filter(|e| e.alive) {
             out.push(e);
         }

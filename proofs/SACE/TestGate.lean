@@ -291,4 +291,62 @@ theorem bug_no_tip_check_lands_untested :
       by simp [s4, s3, s2, s1, s0, upd, initial], by intro h; cases h⟩
   · simp [s4, s3, s2, s1, upd, j]
 
+/-- The server certifies each linear ancestor step with its resolved impact. -/
+structure AncestorStep (Snap Scope : Type) where
+  parent : Snap
+  child : Snap
+  touches : Scope → Prop
+  global : Bool
+  resolved : Bool
+
+def SafeStep {Scope : Type} (tested : Scope → Prop) (change : AncestorStep Snap Scope) :
+    Prop :=
+  change.global = false ∧ change.resolved = true ∧
+    (∀ scope, tested scope → ¬ change.touches scope)
+
+/-- A missing parent, a merge, or an incomplete walk cannot supply this witness. -/
+inductive LinearHistory {Scope : Type} : Snap → Snap → List (AncestorStep Snap Scope) → Prop
+  | empty (base : Snap) : LinearHistory base base []
+  | next (change : AncestorStep Snap Scope) (rest : LinearHistory change.child tip tail) :
+      LinearHistory change.parent tip (change :: tail)
+
+def Fresh {Scope : Type} (tested : Scope → Prop) (base tip : Snap) : Prop :=
+  ∃ changes, LinearHistory base tip changes ∧ ∀ change ∈ changes, SafeStep tested change
+
+/-- Each certified edge preserves observations in the tested scope. Induction composes
+    the edge guarantees over histories of arbitrary length. -/
+theorem tested_scope_preserved {Scope Value : Type} {tested : Scope → Prop}
+    {base tip : Snap} {changes : List (AncestorStep Snap Scope)}
+    (history : LinearHistory base tip changes)
+    (safe : ∀ change ∈ changes, SafeStep tested change)
+    (observe : Snap → Scope → Value)
+    (locallyPreserved : ∀ change, SafeStep tested change →
+      ∀ scope, tested scope → observe change.parent scope = observe change.child scope)
+    (scope : Scope) (member : tested scope) : observe base scope = observe tip scope := by
+  induction history with
+  | empty => rfl
+  | next change rest ih =>
+    exact (locallyPreserved change (safe change (by simp)) scope member).trans
+      (ih (by intro c hc; exact safe c (by simp [hc])))
+
+/-- Replace the exact-head precondition with a certified linear suffix. The original
+    durable-gate, job, base, and revision checks still apply. -/
+def MayCommitFresh {Scope : Type} (s : State Tx Snap) (t : Tx)
+    (tested : Scope → Prop) : Prop :=
+  (s.gate t = none ∧ s.job t = none) ∨
+  (MayCommit false s t ∧ Fresh tested (s.base t) s.tip)
+
+theorem gated_commit_lands_fresh {Scope : Type} {tip base : Snap} {s : State Tx Snap}
+    (r : Reachable false tip base s) (t : Tx) (ho : s.isOpen t = true)
+    (hq : s.queued t = true) (tested : Scope → Prop) (allowed : MayCommitFresh s t tested) :
+    (s.rev t, s.base t) ∈ s.passed t ∧ Fresh tested (s.base t) s.tip := by
+  have inv := reachable_inv r
+  rcases allowed with ⟨missing, _⟩ | ⟨receipt, fresh⟩
+  · exact absurd missing (inv.gated t ho hq)
+  · rcases receipt with ⟨missing, _⟩ | ⟨job, found, passed, rev, base, _, _⟩
+    · exact absurd missing (inv.gated t ho hq)
+    · have testedBase := inv.passes t job found passed
+      rw [rev, base] at testedBase
+      exact ⟨testedBase, fresh⟩
+
 end SACE.TestGate

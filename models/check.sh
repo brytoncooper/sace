@@ -72,7 +72,7 @@
 #   for the pool to drain and holds it until it finishes.
 set -u
 cd "$(dirname "$0")"
-mkdir -p logs
+mkdir -p logs _apalache-out/server
 self="$PWD/$(basename "$0")"
 failed=0
 start_all=$(date +%s)
@@ -1278,6 +1278,8 @@ check_test_gate() {
   tlc "$f" "bug: in-memory gate lost on restart" test_gate_bug_memory_gate "invGatedCommitIsTested" violation
   tlc "$f" "bug: abort leaves the gate row behind" test_gate_bug_abort_keeps_gate "invClosedTxHasNoGate" violation
   tlc "$f" "reachable: a queued, passing test commits" test_gate_real "not(obsGatedCommit)" violation
+  tlc "$f" "bug: overlapping rebase lands without a fresh receipt" test_gate_bug_overlapping_rebase "invGatedCommitIsTested" violation
+  tlc "$f" "reachable: a gated commit rebases over a disjoint change" test_gate_real "not(obsDisjointRebase)" violation
   tlc "$f" "reachable: restart keeps an open tx gated" test_gate_real "not(obsRestartKeepsGate)" violation
   tlc "$f" "reachable: head moves after a passing test" test_gate_real "not(obsPassThenHeadMoved)" violation
   echo

@@ -6,7 +6,6 @@
 //! `validate_scoped`.
 
 use crate::extract::{parse_single_item, type_name};
-use crate::model::SnapshotExt as _;
 use crate::model::{DepOrderEntry, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::cell::RefCell;
@@ -457,7 +456,10 @@ impl CrateIndex {
             #[cfg(test)]
             probes: std::cell::Cell::new(0),
         };
-        let by_ctr = snap.symbols_by_container();
+        let mut by_ctr = snap.live_symbols_by_container();
+        for symbols in by_ctr.values_mut() {
+            symbols.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+        }
         let ctr_syms = |cid: &str| by_ctr.get(cid).map(Vec::as_slice).unwrap_or_default();
         let path_to_ctr: BTreeMap<&str, &str> = snap
             .containers
@@ -1559,14 +1561,14 @@ mod tests {
             ),
             ("src/a.rs".into(), "pub fn b() {}\npub struct C;\n".into()),
         ]);
-        let grouped = snap.symbols_by_container();
+        let grouped = snap.live_symbols_by_container();
         for cid in snap.containers.keys() {
-            let want: Vec<&str> = snap
-                .container_symbols(cid)
+            let want: BTreeSet<&str> = snap
+                .live_symbols_in_container(cid)
                 .iter()
                 .map(|s| s.symbol_id.as_str())
                 .collect();
-            let got: Vec<&str> = grouped
+            let got: BTreeSet<&str> = grouped
                 .get(cid.as_str())
                 .into_iter()
                 .flatten()

@@ -67,3 +67,83 @@ fn parse_in_memory_matches_a_one_file_import() {
         }
     }
 }
+
+#[test]
+fn class_projection_preserves_source_bytes_before_and_after_method_edit() {
+    let source = r"/** A café cache keyed by order ID. */
+export class OrderCache {
+  private readonly orders = new Map<string, string>();
+
+  /** Seed the cache. */
+  constructor(id: string, order: string) {
+    this.orders.set(id, order);
+  }
+
+  /** Read by ID, with an optional fallback. */
+  public get(id: string): string | undefined;
+  public get(id: string, fallback: string): string;
+  public get(id: string, fallback?: string): string | undefined {
+    return this.orders.get(id) ?? fallback;
+  }
+
+  private normalize(id: string): string {
+    return id.trim();
+  }
+
+  /** Refresh one order. */
+  public async refresh(id: string, load: () => Promise<string>): Promise<void> {
+    this.orders.set(this.normalize(id), await load());
+  }
+
+  public clear(): void {
+    this.orders.clear();
+  }
+}
+";
+    let path = "src/order-cache.ts";
+    let adapter = sace_adapter_ts::TsAdapter::default();
+    let mut snapshot = import_from_disk(&adapter, path, source);
+    let container_id = snapshot
+        .containers
+        .values()
+        .find(|container| container.path_meta == path)
+        .unwrap()
+        .container_id
+        .clone();
+    let assert_projection = |snapshot: &sace_model::Snapshot, expected: &str| {
+        let projected = adapter.project_container(snapshot, &container_id).unwrap();
+        let output = &projected.files[path];
+        assert!(!output.contains("__sace_ts_method"));
+        assert_eq!(output.lines().count(), expected.lines().count());
+        assert_eq!(output.as_bytes(), expected.as_bytes());
+
+        let methods: Vec<_> = snapshot
+            .symbols
+            .values()
+            .filter(|symbol| symbol.kind == "method")
+            .collect();
+        assert_eq!(methods.len(), 5);
+        for method in methods {
+            let entry = projected.maps[path]
+                .iter()
+                .find(|entry| entry.symbol_id.as_ref() == Some(&method.symbol_id))
+                .unwrap();
+            let start = expected.find(&method.body).unwrap();
+            assert_eq!(entry.start_byte, start, "{}", method.display_name);
+            assert_eq!(entry.end_byte, start + method.body.len());
+        }
+    };
+    assert_projection(&snapshot, source);
+
+    let edited_method = snapshot
+        .symbols
+        .values_mut()
+        .find(|symbol| symbol.display_name == "OrderCache.normalize")
+        .unwrap();
+    edited_method.body = edited_method
+        .body
+        .replace("return id.trim();", "return id.trim().toLowerCase();");
+    edited_method.rehash();
+    let expected = source.replace("return id.trim();", "return id.trim().toLowerCase();");
+    assert_projection(&snapshot, &expected);
+}

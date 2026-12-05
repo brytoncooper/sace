@@ -33,6 +33,10 @@ pub struct CargoManifest {
     pub has_lib_table: bool,
     /// Whether the manifest has a `[workspace]` table (it is a workspace root).
     pub workspace: bool,
+    /// Whether the manifest declares `[patch]` or `[replace]` overrides.
+    pub has_patch_or_replace: bool,
+    /// Custom `[package] build` value when present and not `false`.
+    pub build_script: Option<String>,
     /// Every dependency of every kind and target, in manifest order.
     pub dependencies: Vec<CargoDependency>,
     /// `[workspace.dependencies]`, by key.
@@ -80,6 +84,12 @@ impl CargoManifest {
             lib_path: string(lib, "path")?,
             has_lib_table: lib.is_some(),
             workspace: root.contains_key("workspace"),
+            has_patch_or_replace: root.contains_key("patch") || root.contains_key("replace"),
+            build_script: package.and_then(|p| p.get("build")).and_then(|v| match v {
+                toml::Value::Boolean(false) => None,
+                toml::Value::String(s) => Some(s.clone()),
+                other => Some(format!("{other:?}")),
+            }),
             ..Self::default()
         };
         manifest.read_dependencies(&root)?;

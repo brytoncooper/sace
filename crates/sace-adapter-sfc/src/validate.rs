@@ -6,6 +6,7 @@ use sace_adapter_config::ConfigAdapter;
 use sace_adapter_css::CssAdapter;
 use sace_adapter_html::{Checker as HtmlChecker, Dialect, lexer::Lexed};
 use sace_engine::LanguageAdapter;
+use sace_engine::overlay::{self, OverlayContainer};
 use sace_model::{ContainerId, Diagnostic, Snapshot, SymbolId, SymbolMapEntry};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -615,8 +616,7 @@ fn project_file(
 ) -> Result<ValidationFile, String> {
     let mut projected = match language {
         "config" => ConfigAdapter::new().project_container(snapshot, id)?,
-        _ if adapter.serves_path(path) => adapter.project_container(snapshot, id)?,
-        _ => return Ok(auxiliary_source(snapshot, id)),
+        _ => adapter.project_container(snapshot, id)?,
     };
     Ok(ValidationFile {
         text: projected
@@ -627,21 +627,15 @@ fn project_file(
     })
 }
 
-fn auxiliary_source(snapshot: &Snapshot, id: &ContainerId) -> ValidationFile {
+fn auxiliary_source(entry: &OverlayContainer<'_>) -> ValidationFile {
     let mut text = String::new();
-    if let Some(container) = snapshot.containers.get(id) {
-        for header in &container.external_imports {
-            text.push_str(header);
-            if !header.ends_with('\n') {
-                text.push('\n');
-            }
+    for header in &entry.container.external_imports {
+        text.push_str(header);
+        if !header.ends_with('\n') {
+            text.push('\n');
         }
     }
-    let mut members: Vec<_> = snapshot
-        .symbols
-        .values()
-        .filter(|symbol| symbol.alive && &symbol.container_id == id)
-        .collect();
+    let mut members = entry.symbols.clone();
     members.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
     let mut map = Vec::with_capacity(members.len());
     for symbol in members {
@@ -707,16 +701,32 @@ pub(crate) fn scoped(
     let Some(root) = repo_root.filter(|_| external_enabled()) else {
         return Ok(());
     };
-    for (id, container) in &snapshot.containers {
+    let overlay = overlay::collect(
+        snapshot,
+        |container| is_auxiliary(&container.path_meta),
+        |container| adapter.serves_path(&container.path_meta),
+    );
+    let mut entries = overlay.configs;
+    entries.extend(overlay.sources);
+    // Header-only files were projected by the previous loop even without live symbols.
+    entries.extend(overlay.deleted_sources);
+    entries.sort_by_key(|entry| entry.id);
+    for entry in &entries {
+        let container = entry.container;
         let path = container.path_meta.as_str();
-        if adapter.serves_path(path) && config_changed {
+        let serves_path = adapter.serves_path(path);
+        if serves_path && config_changed {
             paths.insert(path);
         }
-        if files.contains_key(path) || !(adapter.serves_path(path) || is_auxiliary(path)) {
+        if files.contains_key(path) {
             continue;
         }
-        let file = project_file(adapter, snapshot, id, path, &container.language)
-            .map_err(|message| vec![report(anchor, message)])?;
+        let file = if serves_path || container.language == "config" {
+            project_file(adapter, snapshot, entry.id, path, &container.language)
+                .map_err(|message| vec![report(anchor, message)])?
+        } else {
+            auxiliary_source(entry)
+        };
         files.insert(path.to_owned(), file);
     }
     if paths.is_empty() {

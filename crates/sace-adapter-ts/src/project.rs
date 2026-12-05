@@ -408,12 +408,7 @@ pub(crate) fn project(
         .containers
         .get(container_id)
         .ok_or_else(|| format!("container {container_id} not found"))?;
-    let mut members: Vec<_> = container
-        .members
-        .iter()
-        .filter_map(|id| snapshot.symbols.get(id))
-        .filter(|symbol| symbol.alive)
-        .collect();
+    let mut members = snapshot.live_symbols_in_container(container_id);
     members.sort_by_key(|member| (member.order_rank, member.symbol_id.as_str()));
     let mut children: BTreeMap<&str, Vec<&SymbolVersion>> = BTreeMap::new();
     for member in &members {

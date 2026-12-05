@@ -51,8 +51,8 @@ Workflow (main-first + slice_pr):
   (4) quarantined / untrusted runs.
 
 Read:
-  grep <pattern> [--prefix <p>]                     Regex over symbol bodies
-  search <query> [--prefix <p>] [--kind <k>]        Find symbols by name
+  grep <pattern> [--prefix <p>] [--limit <n>]      Find text in symbol bodies
+  search <query> [--prefix <p>] [--kind <k>] [--limit <n>]
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
@@ -166,8 +166,8 @@ const fn command(
 
 const PREFIX: Opt = Opt::value("prefix");
 const NO_OPTS: &[Opt] = &[];
-const PREFIX_OPTS: &[Opt] = &[PREFIX];
-const SEARCH_OPTS: &[Opt] = &[PREFIX, Opt::value("kind")];
+const GREP_OPTS: &[Opt] = &[PREFIX, Opt::value("limit").short('n')];
+const SEARCH_OPTS: &[Opt] = &[PREFIX, Opt::value("kind"), Opt::value("limit").short('n')];
 
 const LIST_OPTS: &[Opt] = &[
     PREFIX,
@@ -220,7 +220,7 @@ const RUN_OPTS: &[Opt] = &[
 ];
 
 const COMMANDS: &[Command] = &[
-    command("grep", PREFIX_OPTS, 1, 1),
+    command("grep", GREP_OPTS, 1, 1),
     command("search", SEARCH_OPTS, 1, 1),
     command("list", LIST_OPTS, 0, 0),
     command("callers", NO_OPTS, 1, 1),
@@ -958,12 +958,6 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
             if parsed.flag("paths-only") {
                 put("paths_only", json!(true));
             }
-            if let Some(limit) = parsed.value("limit") {
-                let limit: u64 = limit
-                    .parse()
-                    .map_err(|_| usage(format!("--limit must be a number, not `{limit}`")))?;
-                put("limit", json!(limit));
-            }
         }
         "callers" => {
             put("op", json!("callers"));
@@ -997,6 +991,8 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
             }
             if parsed.flag("no-bodies") {
                 put("bodies", json!(false));
+            } else if parsed.value("scope") == Some("file") {
+                put("bodies", json!(true));
             }
         }
         "edit" => {
@@ -1165,6 +1161,14 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
         },
         other => return Err(usage(format!("unknown command `{other}`"))),
     }
+    if let Some(limit) = parsed.value("limit") {
+        let limit: u64 = limit
+            .parse()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| usage(format!("--limit must be a positive integer, got `{limit}`")))?;
+        put("limit", json!(limit));
+    }
     Ok(Plan::Steps(vec![Value::Object(step)]))
 }
 
@@ -1232,19 +1236,43 @@ fn render_list(result: &Value, out: &mut String) {
         if let Some(path) = item.as_str() {
             let _ = writeln!(out, "{path}");
         } else {
-            let members = item["member_count"].as_u64().unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "{}  {}  {members} symbols",
-                text(item, "path"),
-                text(item, "language")
-            );
+            let path = text(item, "path");
+            let language = text(item, "language");
+            if let (Some(declarations), Some(synthetic)) =
+                (item["declarations"].as_u64(), item["synthetic"].as_u64())
+            {
+                let _ = write!(
+                    out,
+                    "{path}  {language}  {declarations} declarations, {synthetic} synthetic"
+                );
+                if let Some(lines) = item["physical_lines"].as_u64() {
+                    let _ = write!(out, ", {lines} lines");
+                }
+                out.push('\n');
+            } else {
+                let members = item["member_count"].as_u64().unwrap_or_default();
+                let _ = writeln!(out, "{path}  {language}  {members} entries");
+            }
         }
     }
 }
 
 fn render_outline(container: &Value, out: &mut String) {
-    let _ = writeln!(out, "// {}", text(container, "path"));
+    if let Some(files) = container["files"].as_object() {
+        for source in files.values().filter_map(Value::as_str) {
+            out.push_str(source);
+            if !source.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        return;
+    }
+    let path = text(container, "path");
+    let _ = writeln!(out, "// {path}");
+    let _ = writeln!(
+        out,
+        "// Body: sgp read '{path}::Symbol' | Full source: sgp read '{path}' --scope file"
+    );
     for import in container["external_imports"]
         .as_array()
         .into_iter()
@@ -1264,7 +1292,7 @@ fn render_outline(container: &Value, out: &mut String) {
 }
 
 fn render_read(result: &Value, out: &mut String) {
-    if result.get("outline").is_some() {
+    if result.get("outline").is_some() || result.get("files").is_some() {
         render_outline(result, out);
         return;
     }
@@ -1536,6 +1564,21 @@ fn render(command: &str, body: &Value, passed: bool, json_output: bool) -> Rende
                 "{}",
                 serde_json::to_string_pretty(last).unwrap_or_default()
             );
+        }
+    }
+    if matches!(command, "list" | "search" | "grep")
+        && last["truncated"] == true
+        && let (Some(returned), Some(total)) = (last["returned"].as_u64(), last["total"].as_u64())
+    {
+        let capped = last["total_capped"] == true;
+        let plus = if capped { "+" } else { "" };
+        let _ = write!(out, "... showing {returned} of {total}{plus} total");
+        if last.get("continuation_hint").is_some() {
+            let _ = writeln!(out, " (response budget; narrow with --prefix <dir>)");
+        } else if capped {
+            let _ = writeln!(out, " (narrow with --prefix <dir>)");
+        } else {
+            let _ = writeln!(out, " (pass --limit {total} or narrow with --prefix <dir>)");
         }
     }
     rendered
@@ -2450,7 +2493,7 @@ mod tests {
         );
         assert_eq!(
             render("list", &list, true, false).stdout,
-            "a.rs\nb.rs  rust  2 symbols\n"
+            "a.rs\nb.rs  rust  2 entries\n"
         );
         let read = reply(
             &[json!({"symbols": [{"path": "src/a.rs", "source_line": 3,
@@ -2470,7 +2513,7 @@ mod tests {
         );
         assert_eq!(
             render("read", &outline, true, false).stdout,
-            "// src/a.rs\nuse std::fmt;\n@s1  f  fn f();\n"
+            "// src/a.rs\n// Body: sgp read 'src/a.rs::Symbol' | Full source: sgp read 'src/a.rs' --scope file\nuse std::fmt;\n@s1  f  fn f();\n"
         );
         let diff = reply(&[json!({"unified_diff": "--- a\n+++ b\n"})], true);
         assert_eq!(render("diff", &diff, true, false).stdout, "--- a\n+++ b\n");
@@ -2864,7 +2907,29 @@ mod tests {
 
 #[cfg(test)]
 mod ux_307_tests {
-    use super::{USAGE, render};
+    use super::{Plan, USAGE, parse, plan, render};
+
+    #[test]
+    fn shorthand_limits_reach_the_pipeline() -> super::Result<()> {
+        for (args, expected) in [
+            (vec!["list", "-n", "3"], json!({"op": "list", "limit": 3})),
+            (
+                vec!["search", "needle", "--limit", "3"],
+                json!({"op": "search", "query": "needle", "limit": 3}),
+            ),
+            (
+                vec!["grep", "needle", "-n", "3"],
+                json!({"op": "grep", "pattern": "needle", "limit": 3}),
+            ),
+        ] {
+            let parsed = parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())?;
+            assert_eq!(
+                plan(&parsed, false, &|_, _, _| unreachable!())?,
+                Plan::Steps(vec![expected])
+            );
+        }
+        Ok(())
+    }
     use serde_json::{Value, json};
 
     #[test]
@@ -2904,6 +2969,73 @@ mod ux_307_tests {
             plain.stdout.contains("needs_consolidation"),
             "{}",
             plain.stdout
+        );
+    }
+
+    #[test]
+    fn inventory_and_truncation_are_visible_in_plain_output() {
+        let reply = json!({"result": {"steps": [{"result": {
+            "containers": [{"path": "src/lib.rs", "language": "rust", "entries": 4,
+                "declarations": 3, "synthetic": 1, "physical_lines": 22}],
+            "returned": 1, "total": 3, "truncated": true
+        }}]}});
+        let rendered = render("list", &reply, true, false);
+        assert!(
+            rendered
+                .stdout
+                .contains("3 declarations, 1 synthetic, 22 lines")
+        );
+        assert!(
+            rendered
+                .stdout
+                .contains("showing 1 of 3 total (pass --limit 3")
+        );
+
+        let capped = json!({"result": {"steps": [{"result": {
+            "matches": [{"name": "a", "kind": "fn", "path": "src/lib.rs"}],
+            "returned": 1, "total": 500, "total_capped": true, "truncated": true
+        }}]}});
+        let rendered_capped = render("search", &capped, true, false);
+        assert!(
+            rendered_capped
+                .stdout
+                .contains("showing 1 of 500+ total (narrow with --prefix <dir>)"),
+            "{}",
+            rendered_capped.stdout
+        );
+    }
+
+    #[test]
+    fn explicit_file_scope_requests_source_and_default_file_read_stays_an_outline() {
+        for (args, bodies) in [
+            (vec!["read", "src/lib.rs"], Value::Null),
+            (vec!["read", "src/lib.rs", "--scope", "file"], json!(true)),
+            (
+                vec!["read", "src/lib.rs", "--scope", "file", "--no-bodies"],
+                json!(false),
+            ),
+        ] {
+            let parsed = parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).unwrap();
+            let Plan::Steps(steps) = plan(&parsed, false, &|_, _, _| unreachable!()).unwrap()
+            else {
+                unreachable!();
+            };
+            assert_eq!(steps[0]["scope"], "file");
+            assert_eq!(steps[0]["bodies"], bodies);
+        }
+        let outline = json!({"result": {"steps": [{"result": {
+            "path": "src/lib.rs", "outline": []
+        }}]}});
+        let rendered = render("read", &outline, true, false);
+        assert!(rendered.stdout.contains("src/lib.rs::Symbol"));
+        assert!(rendered.stdout.contains("--scope file"));
+
+        let source = json!({"result": {"steps": [{"result": {"path": "src/lib.rs",
+            "files": {"src/lib.rs": "fn example() {}\n"}
+        }}]}});
+        assert_eq!(
+            render("read", &source, true, false).stdout,
+            "fn example() {}\n"
         );
     }
 

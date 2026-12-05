@@ -407,6 +407,32 @@ impl Snapshot {
     pub fn live_symbols(&self) -> impl Iterator<Item = (&SymbolId, &SymbolVersion)> {
         self.symbols.iter().filter(|(_, sv)| sv.alive)
     }
+
+    /// Group live symbols by container in one pass over the snapshot.
+    /// Containers and their symbols are ordered by ID.
+    #[must_use]
+    pub fn live_symbols_by_container(&self) -> BTreeMap<&str, Vec<&SymbolVersion>> {
+        let mut grouped: BTreeMap<&str, Vec<&SymbolVersion>> = BTreeMap::new();
+        for (_, symbol) in self.live_symbols() {
+            grouped
+                .entry(symbol.container_id.as_str())
+                .or_default()
+                .push(symbol);
+        }
+        grouped
+    }
+
+    /// Look up a container's live members in the container's stored order.
+    #[must_use]
+    pub fn live_symbols_in_container<'a>(&'a self, container_id: &str) -> Vec<&'a SymbolVersion> {
+        self.containers
+            .get(container_id)
+            .into_iter()
+            .flat_map(|container| &container.members)
+            .filter_map(|id| self.symbols.get(id))
+            .filter(|symbol| symbol.alive && symbol.container_id == container_id)
+            .collect()
+    }
 }
 
 /// Immutable DAG commit supporting both 1-parent normal commits and N-parent N-way merges (§2.6).

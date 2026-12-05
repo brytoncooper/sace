@@ -8,8 +8,8 @@
 /// restart. A commit of a gated tx needs:
 ///   - an in-memory passing result for exactly the tx's current revision and base, and
 ///   - the gate to name that same base, and
-///   - (`CommitPreconditions`, checked under the commit lock) the branch tip to still BE that
-///     snapshot: a gated commit is never auto-rebased past its test.
+///   - a linear intervening history containing only non-global commits disjoint from the
+///     tested closure, checked under the commit lock.
 /// Closing the tx (commit or abort) deletes the gate in the same SQLite transaction.
 ///
 /// `committed` is a ghost log of every landed commit: the tx, its revision, the snapshot it
@@ -18,20 +18,24 @@
 module test_gate {
   // Planted-bug switches. All false in `test_gate_real`.
   const COMMIT_IGNORES_HEAD: bool  // no CommitPreconditions: a gated commit auto-rebases onto a moved tip
+  const ALLOW_OVERLAPPING_REBASE: bool
   const GATE_IN_MEMORY: bool       // the gate is a process-memory flag, lost on restart
   const ABORT_KEEPS_GATE: bool     // abort forgets the job but leaves the gate row behind
 
-  pure val Txs = Set(1, 2)
+  pure val Txs = Set(1)
+  pure val Scopes = Set(1, 2)
   pure val MaxHead = 2
   pure val MaxRev = 1
   pure val NONE = -1
 
-  type Job = { status: str, rev: int, base: int }   // status: none | pending | passed | failed
-  type Landed = { tx: int, rev: int, on: int, queued: bool, tested: bool }
+  type Impact = { scope: Set[int], global: bool }
+  type Job = { status: str, rev: int, base: int, scope: Set[int] }   // status: none | pending | passed | failed
+  type Landed = { tx: int, rev: int, on: int, base: int, queued: bool, tested: bool }
 
   // ── State ────────────────────────────────────────────────────────────────
 
   var tip: int                    // snapshot at the branch tip
+  var history: int -> Impact      // transition i -> i + 1
   var open: int -> bool
   var base: int -> int             // tx base snapshot
   var rev: int -> int              // staged revision (bumped by every edit)
@@ -42,12 +46,13 @@ module test_gate {
   var committed: Set[Landed]       // ghost: every landed commit
   var last: str                    // ghost: last action
 
-  pure val noJob: Job = { status: "none", rev: 0, base: 0 }
+  pure val noJob: Job = { status: "none", rev: 0, base: 0, scope: Set() }
 
   // ── Actions ──────────────────────────────────────────────────────────────
 
   action init = all {
     tip' = 0,
+    history' = Map(),
     open' = Txs.mapBy(_ => false),
     base' = Txs.mapBy(_ => 0),
     rev' = Txs.mapBy(_ => 0),
@@ -67,7 +72,7 @@ module test_gate {
     open' = open.set(t, true),
     base' = base.set(t, tip),
     rev' = rev.set(t, 0),
-    gate' = gate, job' = job, tip' = tip,
+    gate' = gate, job' = job, tip' = tip, history' = history,
     passed' = passed.set(t, Set()), queued' = queued.set(t, false), committed' = committed,
     last' = "begin",
   }
@@ -75,14 +80,14 @@ module test_gate {
   action edit(t: int): bool = all {
     open.get(t), rev.get(t) < MaxRev,
     rev' = rev.set(t, rev.get(t) + 1),
-    open' = open, base' = base, gate' = gate, job' = job, tip' = tip,
+    open' = open, base' = base, gate' = gate, job' = job, tip' = tip, history' = history,
     unchangedGhost, last' = "edit",
   }
 
   action rebase(t: int): bool = all {
     open.get(t), base.get(t) != tip,
     base' = base.set(t, tip),
-    open' = open, rev' = rev, gate' = gate, job' = job, tip' = tip,
+    open' = open, rev' = rev, gate' = gate, job' = job, tip' = tip, history' = history,
     unchangedGhost, last' = "rebase",
   }
 
@@ -90,8 +95,8 @@ module test_gate {
   action queueTest(t: int): bool = all {
     open.get(t),
     gate' = gate.set(t, base.get(t)),
-    job' = job.set(t, { status: "pending", rev: rev.get(t), base: base.get(t) }),
-    open' = open, base' = base, rev' = rev, tip' = tip,
+    job' = job.set(t, { status: "pending", rev: rev.get(t), base: base.get(t), scope: Set(t) }),
+    open' = open, base' = base, rev' = rev, tip' = tip, history' = history,
     passed' = passed, queued' = queued.set(t, true), committed' = committed,
     last' = "queueTest",
   }
@@ -102,16 +107,17 @@ module test_gate {
       j.status == "pending",
       job' = job.set(t, { ...j, status: if (ok) "passed" else "failed" }),
       passed' = if (ok) passed.set(t, passed.get(t).union(Set((j.rev, j.base)))) else passed,
-      open' = open, base' = base, rev' = rev, gate' = gate, tip' = tip,
+      open' = open, base' = base, rev' = rev, gate' = gate, tip' = tip, history' = history,
       queued' = queued, committed' = committed, last' = "finishTest",
     }
   }
 
   /// Another writer lands on the branch.
-  action otherCommit: bool = all {
+  action otherCommit(scope: int, global: bool): bool = all {
     tip < MaxHead,
     tip' = tip + 1,
     open' = open, base' = base, rev' = rev, gate' = gate, job' = job,
+    history' = history.put(tip, { scope: Set(scope), global: global }),
     unchangedGhost, last' = "otherCommit",
   }
 
@@ -120,9 +126,15 @@ module test_gate {
   action restart: bool = all {
     job' = Txs.mapBy(_ => noJob),
     gate' = if (GATE_IN_MEMORY) Txs.mapBy(_ => NONE) else gate,
-    open' = open, base' = base, rev' = rev, tip' = tip,
+    open' = open, base' = base, rev' = rev, tip' = tip, history' = history,
     unchangedGhost, last' = "restart",
   }
+
+  def fresh(from: int, scope: Set[int]): bool =
+    history.keys().forall(i => (i >= from and i < tip) implies {
+      val change = history.get(i)
+      not(change.global) and change.scope.intersect(scope) == Set()
+    })
 
   /// The commit gate (`Queue::commit_gate`) plus `CommitPreconditions` under the commit lock.
   def mayCommit(t: int): bool = {
@@ -131,7 +143,7 @@ module test_gate {
     if (g == NONE and j.status == "none") true  // never queued a test (or the gate is gone)
     else and {
       j.status == "passed", j.rev == rev.get(t), j.base == base.get(t), g == base.get(t),
-      COMMIT_IGNORES_HEAD or tip == g,
+      COMMIT_IGNORES_HEAD or ALLOW_OVERLAPPING_REBASE or fresh(g, j.scope),
     }
   }
 
@@ -139,10 +151,11 @@ module test_gate {
   action commit(t: int): bool = all {
     open.get(t), tip < MaxHead, mayCommit(t),
     committed' = committed.union(Set({
-      tx: t, rev: rev.get(t), on: tip, queued: queued.get(t),
-      tested: passed.get(t).contains((rev.get(t), tip)),
+      tx: t, rev: rev.get(t), on: tip, base: base.get(t), queued: queued.get(t),
+      tested: passed.get(t).contains((rev.get(t), base.get(t))) and fresh(base.get(t), Set(t)),
     })),
     tip' = tip + 1,
+    history' = history.put(tip, { scope: Set(t), global: false }),
     open' = open.set(t, false),
     gate' = gate.set(t, NONE),
     job' = job.set(t, noJob),
@@ -155,16 +168,17 @@ module test_gate {
     open' = open.set(t, false),
     gate' = if (ABORT_KEEPS_GATE) gate else gate.set(t, NONE),
     job' = job.set(t, noJob),
-    base' = base, rev' = rev, tip' = tip,
+    base' = base, rev' = rev, tip' = tip, history' = history,
     unchangedGhost, last' = "abort",
   }
 
   action step = {
     nondet t = Txs.oneOf()
     nondet ok = Set(true, false).oneOf()
+    nondet scope = Scopes.oneOf()
     any {
       begin(t), edit(t), rebase(t), queueTest(t), finishTest(t, ok), commit(t), abort(t),
-      otherCommit,
+      otherCommit(scope, ok),
       restart,
     }
   }
@@ -190,30 +204,36 @@ module test_gate {
 
   /// A queued, passing test lets its tx commit.
   val obsGatedCommit = last == "commit" and committed.exists(c => c.queued)
+  val obsDisjointRebase = committed.exists(c => c.queued and c.tested and c.on > c.base)
   /// After a restart a gated open tx exists whose result is gone (its commit is refused).
   val obsRestartKeepsGate =
     last == "restart" and Txs.exists(t => open.get(t) and gate.get(t) != NONE)
-  /// The head moved after a pass: the gated tx is blocked until it rebases and re-tests.
+  /// A passing receipt can outlive its base at the branch tip.
   val obsPassThenHeadMoved =
     Txs.exists(t => open.get(t) and job.get(t).status == "passed" and gate.get(t) != NONE
       and tip != gate.get(t))
 }
 
 module test_gate_real {
-  import test_gate(COMMIT_IGNORES_HEAD = false, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = false).*
+  import test_gate(COMMIT_IGNORES_HEAD = false, ALLOW_OVERLAPPING_REBASE = false, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = false).*
 }
 
 /// Planted bug: the tested snapshot is not a commit precondition (auto-rebase past the test).
 module test_gate_bug_ignores_head {
-  import test_gate(COMMIT_IGNORES_HEAD = true, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = false).*
+  import test_gate(COMMIT_IGNORES_HEAD = true, ALLOW_OVERLAPPING_REBASE = false, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = false).*
 }
 
 /// Planted bug: the gate is an in-memory flag (`.test-gates` lost / process global).
 module test_gate_bug_memory_gate {
-  import test_gate(COMMIT_IGNORES_HEAD = false, GATE_IN_MEMORY = true, ABORT_KEEPS_GATE = false).*
+  import test_gate(COMMIT_IGNORES_HEAD = false, ALLOW_OVERLAPPING_REBASE = false, GATE_IN_MEMORY = true, ABORT_KEEPS_GATE = false).*
 }
 
 /// Planted bug: abort deletes the job but not the gate row.
 module test_gate_bug_abort_keeps_gate {
-  import test_gate(COMMIT_IGNORES_HEAD = false, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = true).*
+  import test_gate(COMMIT_IGNORES_HEAD = false, ALLOW_OVERLAPPING_REBASE = false, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = true).*
+}
+
+/// Planted bug: accept an intervening overlapping or global change.
+module test_gate_bug_overlapping_rebase {
+  import test_gate(COMMIT_IGNORES_HEAD = false, ALLOW_OVERLAPPING_REBASE = true, GATE_IN_MEMORY = false, ABORT_KEEPS_GATE = false).*
 }

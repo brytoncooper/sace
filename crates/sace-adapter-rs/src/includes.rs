@@ -10,7 +10,6 @@
 //! back to its token trees too.
 
 use crate::model::Snapshot;
-use crate::model::SnapshotExt as _;
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -231,7 +230,7 @@ pub(crate) fn referenced_paths(snap: &Snapshot, repo_root: Option<&Path>) -> BTr
         .map(|c| c.path_meta.as_str())
         .filter(|p| p.rsplit('/').next() == Some("Cargo.toml"))
         .collect();
-    let by_container = snap.symbols_by_container();
+    let by_container = snap.live_symbols_by_container();
     let mut out = BTreeSet::new();
     for c in snap.containers.values().filter(|c| c.language == "rust") {
         let file = c.path_meta.replace('\\', "/");

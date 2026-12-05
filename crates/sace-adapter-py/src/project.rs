@@ -40,13 +40,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn members<'a>(snapshot: &'a Snapshot, container: &Container) -> Vec<&'a SymbolVersion> {
     let mut seen = BTreeSet::new();
-    let mut members: Vec<_> = container
-        .members
-        .iter()
-        .filter(|id| seen.insert(id.as_str()))
-        .filter_map(|id| snapshot.symbols.get(id))
-        .filter(|symbol| symbol.alive && symbol.container_id == container.container_id)
-        .collect();
+    let mut members = snapshot.live_symbols_in_container(&container.container_id);
+    members.retain(|symbol| seen.insert(symbol.symbol_id.as_str()));
     members.sort_by(|left, right| {
         (left.order_rank, &left.symbol_id).cmp(&(right.order_rank, &right.symbol_id))
     });
