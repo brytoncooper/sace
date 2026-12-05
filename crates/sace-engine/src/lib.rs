@@ -20,6 +20,7 @@ pub use adapter::{
     ParsedSymbol, RuntimePersistenceWarning, SimClock, SoundnessMode, SplicePolicy, SymbolAnalysis,
     SymbolRewrite, SyntaxError, ValidationHints, count_markers, visibility_is_one_of,
 };
+pub use commit::DeferredStageGuard;
 pub use commit::{
     CheckedDeltaTx, DeltaCheckSlice, Phase2DeltaOutcome, load_check_slice_delta,
     load_reanalysis_slice_delta, phase1_check_delta, phase1_check_delta_on_slice, phase2_cas_delta,
