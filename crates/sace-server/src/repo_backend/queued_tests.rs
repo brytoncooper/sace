@@ -1,0 +1,1004 @@
+//! Hosted `run_tests { queue_on_busy: true }` (Model `test_gate.qnt`): a staged tx's test
+//! waits in this repo's FIFO instead of failing on a busy lane, and its commit is gated on a
+//! passing result for exactly the staged revision and base snapshot.
+//!
+//! - The queue is owned by the [`crate::registry::RepoHandle`] (no process-global map) and
+//!   dropped with it.
+//! - The fail-closed gate is a row of the repo DB's `tx_test_gates`, written before the job
+//!   is acknowledged and deleted in the same `SQLite` transaction that closes the tx: a
+//!   restart loses the in-memory result but never the gate.
+//! - ONE dispatcher thread per busy repo starts waiting jobs in FIFO order as capacity
+//!   frees up. It sleeps on the lane scheduler's [`crate::scheduler::CapacitySignal`]
+//!   (raised by every released test slot, budget permit, pressure change and enqueue), never
+//!   on a polling timer, and runs each admitted job on a scoped thread that holds its slot.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use sace_engine::{Clock, ObjectStore};
+use sace_store_sqlite::SqliteStore;
+use serde_json::{Value, json};
+
+/// Jobs of one repo waiting for capacity at once; more get `test_queue_full`.
+const MAX_WAITING: usize = 64;
+
+const MAX_PENDING_AGE: Duration = Duration::from_mins(15);
+const MAX_RESULT_AGE: Duration = Duration::from_mins(15);
+const MAX_WAIT_MS: u64 = 20_000;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "operational test-queue timeouts only; never used for engine decisions or snapshot IDs"
+)]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Status {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+    Stale,
+    Expired,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Stale => "stale",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JobKey {
+    pub(super) id: String,
+    pub(super) tx_id: u64,
+    pub(super) revision: String,
+    pub(super) owner: String,
+    pub(super) request: String,
+    created: Instant,
+}
+
+#[derive(Debug)]
+struct Job {
+    key: JobKey,
+    status: Status,
+    test: Option<Value>,
+    updated: Instant,
+}
+
+impl Job {
+    fn expired(&self) -> bool {
+        match self.status {
+            Status::Queued => monotonic_now().duration_since(self.key.created) >= MAX_PENDING_AGE,
+            Status::Running => false,
+            _ => monotonic_now().duration_since(self.updated) >= MAX_RESULT_AGE,
+        }
+    }
+
+    fn result(&self) -> Value {
+        let mut result = json!({
+            "status": self.status.name(),
+            "job_id": self.key.id,
+            "tx_id": self.key.tx_id,
+        });
+        if let Some(test) = &self.test {
+            if let Some(snapshot) = test.get("snapshot_id") {
+                result["snapshot_id"] = snapshot.clone();
+            }
+            result["test"] = test.clone();
+        }
+        result
+    }
+}
+
+/// A registered job waiting in the FIFO for a test slot and an admission permit.
+#[derive(Debug)]
+struct Waiting {
+    key: JobKey,
+    args: Value,
+    class: crate::scheduler::TestClass,
+    is_cargo: bool,
+    queued_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    next_id: u64,
+    jobs_by_tx: BTreeMap<u64, Job>,
+    /// FIFO of registered jobs not yet started.
+    waiting: VecDeque<Waiting>,
+    /// A dispatcher thread is alive and will look at `waiting` again.
+    dispatching: bool,
+}
+
+/// A passing queued test a commit may rely on: the job and the snapshot it tested, which
+/// becomes the commit's [`crate::compiler_pool::CommitPreconditions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatePass {
+    pub(crate) job_id: String,
+    pub(crate) tested_snapshot: String,
+}
+
+/// One repo's queued test jobs plus its durable gates (`tx_test_gates` in the repo DB).
+#[derive(Debug)]
+pub(crate) struct Queue {
+    state: Mutex<State>,
+    changed: Condvar,
+    gates: Arc<SqliteStore>,
+}
+
+impl Queue {
+    /// A queue whose gates live in `gates` (the repo DB's durable-tx connection).
+    pub(crate) fn new(gates: Arc<SqliteStore>) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            gates,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `true` while `tx_id` holds a durable gate. An unreadable gate table counts as gated
+    /// (fail closed): the commit then needs a fresh passing test.
+    pub(super) fn has_gate(&self, tx_id: u64) -> bool {
+        self.gates
+            .get_tx_test_gate(tx_id)
+            .map_or(true, |gate| gate.is_some())
+    }
+
+    pub(super) fn existing(
+        &self,
+        tx_id: u64,
+        owner: &str,
+        revision: &str,
+        request: &str,
+    ) -> Option<Value> {
+        let state = self.lock();
+        let job = state.jobs_by_tx.get(&tx_id)?;
+        (job.key.owner == owner
+            && job.key.revision == revision
+            && job.key.request == request
+            && job.status.pending()
+            && !job.expired())
+        .then(|| job.result())
+    }
+
+    /// Register a job for `tx_id`'s staged `revision` on `base_snapshot`. The durable gate
+    /// is written BEFORE the job is acknowledged: a process restart loses its in-flight
+    /// work, but a recovered durable tx can never land it untested.
+    pub(super) fn register(
+        &self,
+        tx_id: u64,
+        owner: &str,
+        revision: String,
+        base_snapshot: &str,
+        request: String,
+    ) -> Result<JobKey, sace_engine::StoreError> {
+        let mut state = self.lock();
+        self.gates.set_tx_test_gate(tx_id, base_snapshot)?;
+        state.jobs_by_tx.retain(|_, job| !job.expired());
+        state.next_id += 1;
+        let id = sace_model::content_hash(&(
+            tx_id,
+            owner,
+            state.next_id,
+            sace_mcp::SystemClock.now_ms(),
+        ));
+        let key = JobKey {
+            id,
+            tx_id,
+            revision,
+            owner: owner.to_owned(),
+            request,
+            created: monotonic_now(),
+        };
+        state.waiting.retain(|waiting| waiting.key.tx_id != tx_id);
+        state.jobs_by_tx.insert(
+            tx_id,
+            Job {
+                key: key.clone(),
+                status: Status::Queued,
+                test: None,
+                updated: monotonic_now(),
+            },
+        );
+        self.changed.notify_all();
+        Ok(key)
+    }
+
+    pub(super) fn update(&self, key: &JobKey, status: Status, result: Option<Value>) {
+        let mut state = self.lock();
+        if let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id)
+            && job.key.id == key.id
+        {
+            job.status = status;
+            job.test = result;
+            job.updated = monotonic_now();
+            self.changed.notify_all();
+        }
+    }
+
+    fn start(&self, key: &JobKey) -> bool {
+        let mut state = self.lock();
+        let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id) else {
+            return false;
+        };
+        if job.key.id != key.id || job.status != Status::Queued {
+            return false;
+        }
+        let expired = job.expired();
+        job.status = if expired {
+            Status::Expired
+        } else {
+            Status::Running
+        };
+        job.updated = monotonic_now();
+        self.changed.notify_all();
+        !expired
+    }
+
+    pub(super) fn is_current(&self, key: &JobKey) -> bool {
+        Self::current(&self.lock(), key)
+    }
+
+    fn current(state: &State, key: &JobKey) -> bool {
+        state
+            .jobs_by_tx
+            .get(&key.tx_id)
+            .is_some_and(|job| job.key.id == key.id && job.status.pending() && !job.expired())
+    }
+
+    pub(super) fn status(&self, owner: &str, id: &str, wait_ms: u64) -> Option<Value> {
+        let deadline = monotonic_now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS));
+        let mut state = self.lock();
+        loop {
+            let job = state
+                .jobs_by_tx
+                .values()
+                .find(|job| job.key.id == id && job.key.owner == owner)?;
+            let now = monotonic_now();
+            if job.expired() {
+                return Some(json!({"status":"expired", "job_id":id, "tx_id":job.key.tx_id}));
+            }
+            if !job.status.pending() || now >= deadline {
+                return Some(job.result());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// May `tx_id` (staged `revision` on `base_snapshot`) commit? `Ok(None)`: ungated.
+    /// `Ok(Some(pass))`: gated and its passing test covers exactly this revision and base;
+    /// the commit must then land on `pass.tested_snapshot` (checked atomically in Phase 2).
+    /// `Err`: a `test_pending` / `test_stale` / `test_gate_failed` refusal.
+    pub(super) fn commit_gate(
+        &self,
+        tx_id: u64,
+        revision: &str,
+        base_snapshot: &str,
+    ) -> Result<Option<GatePass>, Value> {
+        let state = self.lock();
+        let gate = self.gates.get_tx_test_gate(tx_id).map_err(|error| {
+            json!({
+                "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
+                "error":format!("Could not read the test gate: {error}")
+            })
+        })?;
+        let job = match (state.jobs_by_tx.get(&tx_id), &gate) {
+            (Some(job), _) => job,
+            (None, Some(_)) => {
+                return Err(json!({
+                    "code":"test_stale", "tx_id":tx_id, "tx_alive":true,
+                    "error":"The queued test result expired or the server restarted. Re-run the test before committing."
+                }));
+            }
+            (None, None) => return Ok(None),
+        };
+        let code = if job.key.revision != revision || job.expired() {
+            "test_stale"
+        } else if job.status.pending() {
+            "test_pending"
+        } else if job.status == Status::Passed {
+            match gate {
+                Some(tested_snapshot) if tested_snapshot == base_snapshot => {
+                    return Ok(Some(GatePass {
+                        job_id: job.key.id.clone(),
+                        tested_snapshot,
+                    }));
+                }
+                // A gate for another base (or none left): fail closed.
+                _ => "test_stale",
+            }
+        } else if job.status == Status::Stale || job.status == Status::Expired {
+            "test_stale"
+        } else {
+            "test_gate_failed"
+        };
+        Err(json!({
+            "code": code, "job_id":job.key.id, "tx_id":tx_id, "tx_alive":true,
+            "error":"The staged transaction needs a passing test result for its current revision."
+        }))
+    }
+
+    /// `tx_id` ended (commit, abort, expiry): forget its job and clear its gate.
+    pub(super) fn close(&self, tx_id: u64) {
+        let mut state = self.lock();
+        state.jobs_by_tx.remove(&tx_id);
+        state.waiting.retain(|waiting| waiting.key.tx_id != tx_id);
+        if let Err(error) = self.gates.clear_tx_test_gate(tx_id) {
+            // Fail closed: a leftover gate only ever refuses a commit, and the tx row's
+            // close (or the next repo open) prunes it.
+            eprintln!("sace-server: clearing the test gate of tx {tx_id} failed: {error}");
+        }
+        self.changed.notify_all();
+    }
+
+    /// `false` once [`MAX_WAITING`] jobs wait for capacity.
+    fn has_room(&self) -> bool {
+        self.lock().waiting.len() < MAX_WAITING
+    }
+
+    /// Append `waiting` to the FIFO; `None` when [`MAX_WAITING`] jobs already wait.
+    /// `Some(true)` when the caller must start a dispatcher (none is alive).
+    fn enqueue(&self, waiting: Waiting) -> Option<bool> {
+        let mut state = self.lock();
+        if state.waiting.len() >= MAX_WAITING {
+            return None;
+        }
+        state.waiting.push_back(waiting);
+        let start = !state.dispatching;
+        state.dispatching = true;
+        Some(start)
+    }
+
+    /// Drop waiting jobs that no longer cover their tx (expired, superseded, closed),
+    /// marking expired ones. Returns the FIFO's jobs in order, or `None` (and retires the
+    /// dispatcher) once nothing waits and nothing runs.
+    fn plan(&self, running: usize) -> Option<Vec<(JobKey, bool, crate::scheduler::TestClass)>> {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let mut expired = Vec::new();
+        let jobs = &mut state.jobs_by_tx;
+        state.waiting.retain(|waiting| {
+            let Some(job) = jobs.get_mut(&waiting.key.tx_id) else {
+                return false;
+            };
+            if job.key.id != waiting.key.id || job.status != Status::Queued {
+                return false;
+            }
+            if job.expired() {
+                job.status = Status::Expired;
+                job.updated = monotonic_now();
+                expired.push(waiting.key.id.clone());
+                return false;
+            }
+            true
+        });
+        if !expired.is_empty() {
+            self.changed.notify_all();
+        }
+        if state.waiting.is_empty() && running == 0 {
+            state.dispatching = false;
+            return None;
+        }
+        Some(
+            state
+                .waiting
+                .iter()
+                .map(|waiting| (waiting.key.clone(), waiting.is_cargo, waiting.class))
+                .collect(),
+        )
+    }
+
+    /// Remove job `key` from the FIFO for starting; `None` when it is no longer waiting.
+    fn take_waiting(&self, key: &JobKey) -> Option<Waiting> {
+        let mut state = self.lock();
+        let index = state
+            .waiting
+            .iter()
+            .position(|waiting| waiting.key.id == key.id)?;
+        state.waiting.remove(index)
+    }
+
+    /// Expire every waiting job (the server is shutting down).
+    fn expire_waiting(&self) {
+        let mut state = self.lock();
+        let keys: Vec<JobKey> = state.waiting.drain(..).map(|w| w.key).collect();
+        for key in keys {
+            if let Some(job) = state.jobs_by_tx.get_mut(&key.tx_id)
+                && job.key.id == key.id
+            {
+                job.status = Status::Expired;
+                job.updated = monotonic_now();
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// How long the dispatcher may sleep without a capacity event: until the oldest
+    /// waiting job would expire (so it is reported `expired` on time).
+    fn idle_timeout(&self) -> Duration {
+        let now = monotonic_now();
+        self.lock()
+            .waiting
+            .iter()
+            .map(|waiting| (waiting.key.created + MAX_PENDING_AGE).saturating_duration_since(now))
+            .min()
+            .unwrap_or(MAX_PENDING_AGE)
+            .max(Duration::from_millis(1))
+    }
+}
+
+/// A free slot of the lane `is_cargo` selects, when one is free right now.
+fn try_test_slot(
+    handle: &crate::registry::RepoHandle,
+    is_cargo: bool,
+) -> Option<super::WarmTestSlot<'_>> {
+    let runtime = handle.mcp();
+    let pool = if is_cargo {
+        &runtime.cargo_slots
+    } else {
+        &runtime.other_slots
+    };
+    let index = pool.free_slots().pop_first()?;
+    let lease = super::TestSlot { pool, index };
+    Some(super::warm_test_slot(
+        runtime.repo_root.as_deref(),
+        handle.repo_id(),
+        is_cargo,
+        lease,
+    ))
+}
+
+/// The dispatcher of `handle`'s FIFO: starts every waiting job capacity admits, in order,
+/// then sleeps on the capacity signal until something is released (or the oldest waiting
+/// job is due to expire). Exits once nothing waits and nothing runs.
+fn dispatch(handle: &crate::registry::RepoHandle) {
+    let queue = handle.test_queue();
+    let runtime = handle.mcp();
+    let signal = Arc::clone(runtime.scheduler().capacity_signal());
+    let running = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        loop {
+            // Read the generation BEFORE probing: a release in between is never lost.
+            let seen = signal.generation();
+            let Some(fifo) = queue.plan(running.load(Ordering::Acquire)) else {
+                return;
+            };
+            for (key, is_cargo, class) in fifo {
+                let Some(reservation) = runtime.reserve_test_target() else {
+                    queue.expire_waiting();
+                    break;
+                };
+                let pool = if is_cargo {
+                    &runtime.cargo_slots
+                } else {
+                    &runtime.other_slots
+                };
+                // Probe without side effects first, so a lane that cannot run never takes
+                // (and re-releases, re-signalling) the other resource.
+                if pool.available() == 0 {
+                    continue;
+                }
+                let Some(permit) =
+                    crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                else {
+                    continue;
+                };
+                let Some(slot) = try_test_slot(handle, is_cargo) else {
+                    continue;
+                };
+                let Some(waiting) = queue.take_waiting(&key) else {
+                    continue;
+                };
+                super::log_wait(handle.repo_id(), "test_lane_queue", waiting.queued_at);
+                let args = waiting.args;
+                running.fetch_add(1, Ordering::AcqRel);
+                let (running, signal, failed_key) = (&running, &signal, key.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("sace-test-run".into())
+                    .spawn_scoped(scope, move || {
+                        let _reservation = reservation;
+                        let _permit = permit;
+                        let _ = run(handle, queue, &args, &key, slot);
+                        running.fetch_sub(1, Ordering::AcqRel);
+                        signal.notify();
+                    });
+                if spawned.is_err() {
+                    running.fetch_sub(1, Ordering::AcqRel);
+                    queue.update(&failed_key, Status::Expired, None);
+                }
+            }
+            signal.wait_past(seen, queue.idle_timeout());
+        }
+    });
+}
+
+/// Hand `waiting` to the FIFO, starting a dispatcher when none is alive.
+fn enqueue(handle: &Arc<crate::registry::RepoHandle>, waiting: Waiting) -> Result<(), JobKey> {
+    let queue = handle.test_queue();
+    let key = waiting.key.clone();
+    match queue.enqueue(waiting) {
+        None => return Err(key),
+        Some(false) => {}
+        Some(true) => {
+            let retained = Arc::clone(handle);
+            let spawned = std::thread::Builder::new()
+                .name("sace-test-queue".into())
+                .spawn(move || dispatch(&retained));
+            if spawned.is_err() {
+                queue.lock().dispatching = false;
+                queue.take_waiting(&key);
+                return Err(key);
+            }
+        }
+    }
+    // Wake a sleeping dispatcher: the new job may fit capacity that is already free.
+    handle.mcp().scheduler().capacity_signal().notify();
+    Ok(())
+}
+
+fn run(
+    handle: &crate::registry::RepoHandle,
+    queue: &Queue,
+    args: &Value,
+    key: &JobKey,
+    slot: super::WarmTestSlot<'_>,
+) -> sace_mcp::ToolResponse {
+    let runtime = handle.mcp();
+    if !queue.start(key) {
+        return sace_mcp::ToolResponse {
+            ok: false,
+            warnings: sace_engine::WarningDelivery::default(),
+            result: json!({
+                "code":"test_stale", "job_id":key.id, "tx_id":key.tx_id, "tx_alive":true,
+                "error":"This test job no longer covers the staged transaction."
+            }),
+        };
+    }
+    // This worker may start after a short lease expired. Check it before locking
+    // the runtime or store to prepare the command.
+    if let Err(refused) = handle.lease_check(&Value::Null, key.tx_id) {
+        let code = if refused["error"]["code"].as_i64() == Some(super::rpc_code::LEASE_EXPIRED) {
+            "lease_expired"
+        } else {
+            "test_gate_failed"
+        };
+        let result = json!({
+            "code": code,
+            "job_id": key.id,
+            "tx_id": key.tx_id,
+            "error": refused["error"]["message"].as_str().unwrap_or("Could not verify the test transaction lease."),
+        });
+        queue.update(key, Status::Expired, Some(result.clone()));
+        return sace_mcp::ToolResponse {
+            ok: false,
+            warnings: sace_engine::WarningDelivery::default(),
+            result,
+        };
+    }
+    let pending = {
+        let mut inner = runtime.lock();
+        let mut store = runtime.store_lock();
+        let tx = inner.server.commit_engine().active_tx(key.tx_id);
+        if !queue.is_current(key)
+            || inner.committing.contains(&key.tx_id)
+            || inner.mutating.contains(&key.tx_id)
+            || tx.is_none_or(|tx| {
+                sace_model::content_hash(tx) != key.revision
+                    || store.get_ref(&tx.target_ref).ok().as_ref() != Some(&tx.base_commit)
+            })
+        {
+            queue.update(key, Status::Stale, None);
+            return sace_mcp::ToolResponse {
+                ok: false,
+                warnings: sace_engine::WarningDelivery::default(),
+                result: json!({
+                    "code":"test_stale", "job_id":key.id, "tx_id":key.tx_id, "tx_alive":true,
+                    "error":"The transaction or its branch changed before testing; rebase and re-run the test."
+                }),
+            };
+        }
+        runtime.with_session_cursor(&mut inner.server, &key.owner, |server| {
+            server.begin_run_tests(&mut *store, handle.adapter().as_ref(), &key.owner, args)
+        })
+    };
+    let response = super::finish_warm_test(handle, pending, &slot);
+    drop(slot);
+    let status = if response.ok && response.result["passed"] == true {
+        Status::Passed
+    } else {
+        Status::Failed
+    };
+    queue.update(key, status, Some(response.result.clone()));
+    response
+}
+
+pub(super) fn schedule(
+    handle: &Arc<crate::registry::RepoHandle>,
+    session: &str,
+    call: &super::ToolCall<'_>,
+    tx_id: u64,
+) -> Value {
+    let runtime = handle.mcp();
+    let Some(target_reservation) = runtime.reserve_test_target() else {
+        return super::tool_reply(
+            call.id.clone(),
+            false,
+            super::no_warnings(),
+            json!({ "error": "server is shutting down" }),
+        );
+    };
+    let queue = handle.test_queue();
+    let request = sace_model::content_hash(call.args);
+    let (key, immediate, class, is_cargo) = {
+        // Keep planning, the staged revision, and gate registration on the same
+        // transaction view. Pending jobs only retain their arguments and revision.
+        let mut inner = runtime.lock();
+        if inner.committing.contains(&tx_id) || inner.mutating.contains(&tx_id) {
+            return super::tx_busy_error(call.id.clone(), tx_id);
+        }
+        let Some(tx) = inner.server.commit_engine().active_tx(tx_id) else {
+            return super::tool_reply(
+                call.id.clone(),
+                false,
+                super::no_warnings(),
+                json!({"code":"test_stale", "error":"The staged transaction is no longer open."}),
+            );
+        };
+        let revision = sace_model::content_hash(tx);
+        let base_snapshot = tx.base_snapshot_id.clone();
+        if let Some(job) = queue.existing(tx_id, session, &revision, &request) {
+            return super::tool_reply(call.id.clone(), true, super::no_warnings(), job);
+        }
+        let has_gate = queue.has_gate(tx_id);
+        let (pending, immediate, class, is_cargo) = {
+            let mut store = runtime.store_lock();
+            runtime.with_session_cursor(&mut inner.server, session, |server| {
+                let cursor = server.take_warning_cursor(session);
+                if let Some(cursor) = &cursor {
+                    server.put_warning_cursor(session, cursor.clone());
+                }
+                let pending = server.begin_run_tests(
+                    &mut *store,
+                    handle.adapter().as_ref(),
+                    session,
+                    call.args,
+                );
+                // Resolved suites use the same Cargo lane and workspace as direct commands.
+                let is_cargo = super::planned_run_is_cargo(&pending);
+                let class = crate::scheduler::run_tests_class(call.args, is_cargo);
+                let immediate = crate::scheduler::try_admit_queued_test(runtime.scheduler(), class)
+                    .and_then(|permit| Some((permit, try_test_slot(handle, is_cargo)?)));
+                if (has_gate || immediate.is_none())
+                    && let Some(cursor) = cursor
+                {
+                    // A queued job plans again after admission. Deliver warnings then.
+                    server.put_warning_cursor(session, cursor);
+                }
+                (pending, immediate, class, is_cargo)
+            })
+        };
+        if !has_gate && let Some((_permit, slot)) = immediate {
+            drop(inner);
+            if let Err(refusal) = handle.lease_check(&call.id, tx_id) {
+                return refusal;
+            }
+            let response = super::finish_warm_test(handle, pending, &slot);
+            return reply(call, response);
+        }
+        if immediate.is_none() && !queue.has_room() {
+            return queue_full(call, tx_id);
+        }
+        let key = match queue.register(tx_id, session, revision, &base_snapshot, request) {
+            Ok(key) => key,
+            Err(error) => {
+                return super::tool_reply(
+                    call.id.clone(),
+                    false,
+                    super::no_warnings(),
+                    json!({
+                        "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
+                        "error":format!("Could not record the test gate: {error}")
+                    }),
+                );
+            }
+        };
+        (key, immediate, class, is_cargo)
+    };
+    if let Some((_permit, slot)) = immediate {
+        return reply(call, run(handle, queue, call.args, &key, slot));
+    }
+    drop(target_reservation);
+    let job_id = key.id.clone();
+    let waiting = Waiting {
+        key,
+        args: call.args.clone(),
+        class,
+        is_cargo,
+        queued_at: monotonic_now(),
+    };
+    if let Err(key) = enqueue(handle, waiting) {
+        queue.update(&key, Status::Expired, None);
+        return queue_full(call, tx_id);
+    }
+    super::tool_reply(
+        call.id.clone(),
+        true,
+        super::no_warnings(),
+        json!({"status":"queued", "job_id":job_id, "tx_id":tx_id}),
+    )
+}
+
+fn reply(call: &super::ToolCall<'_>, response: sace_mcp::ToolResponse) -> Value {
+    let warnings =
+        serde_json::to_value(&response.warnings).unwrap_or_else(|_| super::no_warnings());
+    super::tool_reply(call.id.clone(), response.ok, warnings, response.result)
+}
+
+fn queue_full(call: &super::ToolCall<'_>, tx_id: u64) -> Value {
+    super::tool_reply(
+        call.id.clone(),
+        false,
+        super::no_warnings(),
+        json!({
+            "code":"test_queue_full", "tx_id":tx_id, "tx_alive":true, "retry_after_ms":1000,
+            "error":"The server's pending test queue is full; the staged transaction is retained."
+        }),
+    )
+}
+
+pub(super) fn status(
+    handle: &crate::registry::RepoHandle,
+    session: &str,
+    call: &super::ToolCall<'_>,
+) -> Value {
+    let id = call.args["job_id"].as_str().unwrap_or_default();
+    let wait_ms = call.args["wait_ms"].as_u64().unwrap_or_default();
+    let queue = handle.test_queue();
+    match queue.status(session, id, wait_ms) {
+        Some(status) => super::tool_reply(call.id.clone(), true, super::no_warnings(), status),
+        None => super::tool_reply(
+            call.id.clone(),
+            false,
+            super::no_warnings(),
+            json!({
+                "code":"test_job_not_found", "error":"No queued test with that ID belongs to this MCP session."
+            }),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn cargo_suite_fallback_reserves_a_cargo_slot() {
+        let mut args = json!({"suite":"cargo test -p sace-mcp"});
+        assert!(!super::super::is_cargo_run(&args));
+        args["sgp_cargo_suite_fallback"] = Value::Bool(true);
+        assert!(super::super::is_cargo_run(&args));
+    }
+
+    #[test]
+    fn queued_test_gates_are_owned_revision_bound_and_fail_closed_on_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "sace-queued-test-{}-{}",
+            std::process::id(),
+            sace_mcp::SystemClock.now_ms()
+        ));
+        fs::create_dir_all(&root)?;
+        let db = root.join("repo.sqlite");
+        let queue = Queue::new(Arc::new(SqliteStore::open(&db, 4)?));
+        assert_eq!(queue.commit_gate(7, "same", "base"), Ok(None));
+        assert!(!queue.has_gate(7));
+        let job = queue.register(7, "owner", "same".into(), "base", "request".into())?;
+        assert!(
+            queue.has_gate(7),
+            "the durable gate is written before the ack"
+        );
+        assert!(queue.status("other", &job.id, 0).is_none());
+        assert_eq!(
+            queue.status("owner", &job.id, 0).ok_or("missing job")?["status"],
+            "queued"
+        );
+        assert_eq!(
+            queue.commit_gate(7, "same", "base").unwrap_err()["code"],
+            "test_pending"
+        );
+        assert_eq!(
+            queue
+                .existing(7, "owner", "same", "request")
+                .ok_or("not deduplicated")?["job_id"],
+            job.id
+        );
+        queue.update(&job, Status::Failed, Some(json!({"passed":false})));
+        assert_eq!(
+            queue.commit_gate(7, "same", "base").unwrap_err()["code"],
+            "test_gate_failed"
+        );
+        queue.update(
+            &job,
+            Status::Passed,
+            Some(json!({"passed":true,"snapshot_id":"tested"})),
+        );
+        assert_eq!(
+            queue.commit_gate(7, "same", "base"),
+            Ok(Some(GatePass {
+                job_id: job.id.clone(),
+                tested_snapshot: "base".into(),
+            }))
+        );
+        // Same revision but another base (a rebase without re-testing): fail closed.
+        assert_eq!(
+            queue.commit_gate(7, "same", "moved").unwrap_err()["code"],
+            "test_stale"
+        );
+        assert_eq!(
+            queue.status("owner", &job.id, 0).ok_or("missing result")?["snapshot_id"],
+            "tested"
+        );
+        assert_eq!(
+            queue.commit_gate(7, "edited", "base").unwrap_err()["code"],
+            "test_stale"
+        );
+        // A restart (a fresh queue over the same DB) keeps the gate: fail closed.
+        let restarted = Queue::new(Arc::new(SqliteStore::open(&db, 4)?));
+        assert_eq!(
+            restarted.commit_gate(7, "same", "base").unwrap_err()["code"],
+            "test_stale"
+        );
+        queue.close(7);
+        assert_eq!(queue.commit_gate(7, "same", "base"), Ok(None));
+        assert_eq!(restarted.commit_gate(7, "same", "base"), Ok(None));
+        drop((queue, restarted));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn queued_expiry_does_not_shorten_a_running_job_or_its_result() {
+        let now = monotonic_now();
+        let mut job = Job {
+            key: JobKey {
+                id: "job".into(),
+                tx_id: 1,
+                revision: "revision".into(),
+                owner: "session".into(),
+                request: "tests".into(),
+                created: now.checked_sub(MAX_PENDING_AGE).unwrap(),
+            },
+            status: Status::Queued,
+            test: None,
+            updated: now,
+        };
+        assert!(job.expired());
+        job.status = Status::Running;
+        assert!(!job.expired());
+        job.status = Status::Passed;
+        assert!(!job.expired());
+        job.updated = now.checked_sub(MAX_RESULT_AGE).unwrap();
+        assert!(job.expired());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosted_staged_test_waits_for_budget_without_blocking_staging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::registry::{RegistryConfig, RepoRegistry};
+        use crate::scheduler::{COMPILE_WEIGHT_MB, LaneScheduler};
+        use crate::sgp_http::tool_response;
+        use sace_engine::SimClock;
+        use sace_model::Snapshot;
+
+        let root = std::env::temp_dir().join(format!(
+            "sace-queued-hosted-test-{}-{}",
+            std::process::id(),
+            sace_mcp::SystemClock.now_ms()
+        ));
+        let mut config = RegistryConfig::new(root.join("data"));
+        let lanes = Arc::new(LaneScheduler::new(COMPILE_WEIGHT_MB, 1));
+        config.scheduler = Arc::clone(&lanes);
+        config.test_slots_per_repo = 1;
+        let clock: Arc<dyn Clock> = Arc::new(SimClock::new(1_700_000_000_000));
+        let registry = RepoRegistry::open(config, clock)?;
+        registry.import_snapshot(
+            registry.new_entry("r", None, Vec::new())?,
+            "seed",
+            Snapshot::default(),
+        )?;
+        let handle = registry.open_or_get("r")?;
+        let call = |session: &str, name: &str, args: Value| -> Result<Value, &'static str> {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args}});
+            let response = handle
+                .dispatch_jsonrpc(session, &msg, None, Some(&handle))
+                .ok_or("no reply")?;
+            tool_response(&response).ok_or("no tool response")
+        };
+        let tx_id = call("owner", "begin_tx", json!({"ref":"main"}))?["result"]["tx_id"]
+            .as_u64()
+            .ok_or("begin_tx returned no tx")?;
+        let occupied = lanes
+            .try_admit_compile()
+            .map_err(|_| "could not fill budget")?;
+        let args = json!({"tx_id":tx_id,"queue_on_busy":true,"command":"sh","args":["-c","printf queued-done"]});
+        let queued = call("owner", "run_tests", args.clone())?;
+        assert_eq!(queued["result"]["status"], "queued", "{queued}");
+        let job_id = queued["result"]["job_id"].clone();
+        assert_eq!(
+            call("owner", "run_tests", args)?["result"]["job_id"],
+            job_id
+        );
+        assert_eq!(
+            call("other", "test_status", json!({"job_id":job_id}))?["result"]["code"],
+            "test_job_not_found"
+        );
+        assert_eq!(
+            call("owner", "commit", json!({"tx_id":tx_id}))?["result"]["code"],
+            "test_pending"
+        );
+        drop(occupied);
+        let complete = call(
+            "owner",
+            "test_status",
+            json!({"job_id":job_id, "wait_ms":10000}),
+        )?;
+        assert_eq!(complete["result"]["status"], "passed", "{complete}");
+        assert_eq!(complete["result"]["test"]["stdout"], "queued-done");
+        assert_eq!(call("owner", "abort", json!({"tx_id":tx_id}))?["ok"], true);
+        // Memory is available now, but the per-repo Cargo slot is occupied.
+        let tx_id = call("owner", "begin_tx", json!({"ref":"main"}))?["result"]["tx_id"]
+            .as_u64()
+            .ok_or("begin_tx returned no tx for the slot probe")?;
+        let slot = handle.mcp().cargo_slots.acquire();
+        let queued = call(
+            "owner",
+            "run_tests",
+            json!({
+                "tx_id":tx_id, "queue_on_busy":true, "command":"sh",
+                "args":["-c","command -v cargo >/dev/null; printf slot-done"]
+            }),
+        )?;
+        assert_eq!(queued["result"]["status"], "queued", "{queued}");
+        let job_id = queued["result"]["job_id"].clone();
+        drop(slot);
+        let complete = call(
+            "owner",
+            "test_status",
+            json!({"job_id":job_id, "wait_ms":10000}),
+        )?;
+        assert_eq!(complete["result"]["status"], "passed", "{complete}");
+        assert_eq!(complete["result"]["test"]["stdout"], "slot-done");
+        assert_eq!(call("owner", "abort", json!({"tx_id":tx_id}))?["ok"], true);
+        drop(handle);
+        drop(registry);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

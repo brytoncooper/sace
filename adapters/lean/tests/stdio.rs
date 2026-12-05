@@ -58,6 +58,40 @@ mod tests {
     }
 
     #[test]
+    fn import_files_accepts_stdio_protocol_files_field() {
+        let mut adapter = Sidecar::start();
+        let root = proofs_root();
+        let rel = "SACE/PinnedIndexes.lean";
+        assert!(root.join(rel).is_file(), "expected proof fixture {rel}");
+
+        let snapshot = adapter.call(
+            "import_files",
+            &json!({"repo_root": root, "files": [rel, "README.md"]}),
+        );
+        let containers = snapshot["containers"].as_object().expect("containers");
+        assert_eq!(containers.len(), 1, "expected only the requested .lean file");
+        let container = containers.values().next().expect("container");
+        assert_eq!(container["path_meta"], rel);
+        let symbols = snapshot["symbols"].as_object().expect("symbols");
+        assert!(
+            symbols.values().any(|symbol| symbol["kind"] == "theorem"),
+            "expected imported Lean theorems from {rel}"
+        );
+
+        // Backward-compatibility fallbacks still work.
+        let by_paths = adapter.call(
+            "import_files",
+            &json!({"repo_root": root, "paths": [rel]}),
+        );
+        let by_rel_paths = adapter.call(
+            "import_files",
+            &json!({"repo_root": root, "rel_paths": [rel]}),
+        );
+        assert_eq!(snapshot["snapshot_id"], by_paths["snapshot_id"]);
+        assert_eq!(snapshot["snapshot_id"], by_rel_paths["snapshot_id"]);
+    }
+
+    #[test]
     fn imports_and_projects_the_sace_proof_corpus_byte_for_byte() {
         let mut adapter = Sidecar::start();
         let root = proofs_root();

@@ -854,7 +854,18 @@ pub fn splice_projection(
                             .then(|| merge_lines(human, &before, &after))
                             .flatten()
                     });
-                    out.push_str(merged.as_deref().unwrap_or(&after));
+                    match merged {
+                        Some(text) => out.push_str(&text),
+                        None if segments
+                            .clone()
+                            .any(|b| base[b].symbol_id.is_some() && !plan.kept[b]) =>
+                        {
+                            // A symbol SACE edited/deleted was not found verbatim on disk
+                            // (concurrent disk edit to the same symbol): fail closed (#307).
+                            return None;
+                        }
+                        None => out.push_str(&after),
+                    }
                 }
                 plan.emit_inserts(&mut out, Some(last));
             }

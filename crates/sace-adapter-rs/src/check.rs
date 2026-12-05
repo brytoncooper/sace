@@ -523,7 +523,7 @@ impl Default for MetaCache {
 
 impl MetaCache {
     pub(crate) fn note_root(&mut self, root: &Path) {
-        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = sace_host::canonical_plain(root).unwrap_or_else(|_| root.to_path_buf());
         self.roots.retain(|r| r != &root);
         self.roots.push(root);
     }
@@ -602,7 +602,8 @@ fn rust_containers(snap: &Snapshot) -> impl Iterator<Item = &crate::model::Conta
 pub(crate) fn pick_root(roots: &[PathBuf], snap: &Snapshot) -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = roots.to_vec();
     if let Ok(env_root) = std::env::var("SACE_REPO_ROOT") {
-        let p = fs::canonicalize(&env_root).unwrap_or_else(|_| PathBuf::from(env_root));
+        let p = sace_host::canonical_plain(Path::new(&env_root))
+            .unwrap_or_else(|_| PathBuf::from(env_root));
         cands.retain(|r| r != &p);
         cands.push(p);
     }
@@ -664,7 +665,8 @@ fn workspace_root_of(state: &mut MetaCache, pkg_dir: &Path) -> Result<PathBuf, S
         return Ok(hit);
     }
     let meta = metadata(state, pkg_dir)?;
-    let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let canon =
+        |p: &str| sace_host::canonical_plain(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
     let ws = canon(meta["workspace_root"].as_str().unwrap_or(""));
     for pkg in meta["packages"].as_array().into_iter().flatten() {
         if let Some(dir) = pkg["manifest_path"]
@@ -1030,7 +1032,7 @@ fn absolutize_patch_line(line: &str, ws_root: &Path) -> String {
                     raw_path.to_string()
                 } else {
                     let joined = ws_root.join(p);
-                    fs::canonicalize(&joined)
+                    sace_host::canonical_plain(&joined)
                         .unwrap_or(joined)
                         .to_string_lossy()
                         .into_owned()
@@ -1512,7 +1514,7 @@ impl PackageScope {
     /// canonical `path`, so a renamed dependency still counts). `None` when a member lies outside
     /// `ws_root` or the metadata is malformed (the caller then checks the whole workspace).
     fn workspace_members(meta: &Value, ws_root: &Path) -> Option<Vec<Member>> {
-        let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let canon = |p: &Path| sace_host::canonical_plain(p).unwrap_or_else(|_| p.to_path_buf());
         let ws_root = canon(ws_root);
         let ids: BTreeSet<&str> = meta["workspace_members"]
             .as_array()?
@@ -1742,7 +1744,7 @@ fn sync_mirror(
 ) -> Result<Mirror, String> {
     let meta = metadata(&mut state.meta, manifest_dir)?;
     let ws_root = PathBuf::from(meta["workspace_root"].as_str().unwrap_or(""));
-    let ws_root = fs::canonicalize(&ws_root).unwrap_or(ws_root);
+    let ws_root = sace_host::canonical_plain(&ws_root).unwrap_or(ws_root);
     let workspace_mode = ws_root == manifest_dir;
     let paths = PathMap::new(root, manifest_dir);
     if state.snapshot_mirrors.contains_key(root) {
@@ -1789,10 +1791,9 @@ fn sync_mirror(
             .into_iter()
             .flatten()
             .find(|p| {
-                p["manifest_path"]
-                    .as_str()
-                    .map(|m| fs::canonicalize(m).unwrap_or_else(|_| PathBuf::from(m)))
-                    == Some(want.clone())
+                p["manifest_path"].as_str().map(|m| {
+                    sace_host::canonical_plain(Path::new(m)).unwrap_or_else(|_| PathBuf::from(m))
+                }) == Some(want.clone())
             })
             .ok_or_else(|| format!("package for {} not found in cargo metadata", want.display()))?;
         synthesize_manifest(pkg, manifest_dir, &ws_root)
@@ -1829,12 +1830,12 @@ fn sync_mirror(
         None => scratch_parent.join(leaf),
     };
     fs::create_dir_all(&scratch).map_err(|e| format!("mkdir {}: {e}", scratch.display()))?;
-    let scratch_parent = fs::canonicalize(&scratch_parent).unwrap_or(scratch_parent);
+    let scratch_parent = sace_host::canonical_plain(&scratch_parent).unwrap_or(scratch_parent);
     if !explicit_scratch {
         state.owned_scratches.insert(scratch_parent.clone());
     }
-    let scratch = fs::canonicalize(&scratch).unwrap_or(scratch);
-    let layout = layout.map(|layout| fs::canonicalize(&layout).unwrap_or(layout));
+    let scratch = sace_host::canonical_plain(&scratch).unwrap_or(scratch);
+    let layout = layout.map(|layout| sace_host::canonical_plain(&layout).unwrap_or(layout));
     let mirror_root = layout.as_deref().unwrap_or(&scratch);
     let watermark = state.mirror_mtime_floor(mirror_root);
     let source = if repo_layout { root } else { manifest_dir };
@@ -1916,7 +1917,7 @@ fn external_path_packages(
     manifest_dir: &Path,
     meta: &Value,
 ) -> Result<BTreeSet<String>, String> {
-    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| sace_host::canonical_plain(p).unwrap_or_else(|_| p.to_path_buf());
     let root = canon(root);
     let manifest_dir = canon(manifest_dir);
     let mut index: BTreeMap<PathBuf, (PathBuf, Vec<PathBuf>)> = BTreeMap::new();
@@ -1974,7 +1975,7 @@ fn index_path_packages(meta: &Value, index: &mut BTreeMap<PathBuf, (PathBuf, Vec
         let Some(dir) = manifest.parent() else {
             continue;
         };
-        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dir = sace_host::canonical_plain(dir).unwrap_or_else(|_| dir.to_path_buf());
         let deps = p["dependencies"]
             .as_array()
             .into_iter()
@@ -2142,7 +2143,8 @@ fn manifest_cache_key(path: &Path) -> String {
 /// when it exists (drive aliases, junctions, symlinks), THEN normalized, so a Windows verbatim
 /// `\\?\C:\x` and an ordinary `C:/x` / `c:\x` spelling of one directory share a key.
 fn cache_path_key(path: &Path) -> String {
-    fs::canonicalize(path).map_or_else(|_| cache_path(path), |canonical| cache_path(&canonical))
+    sace_host::canonical_plain(path)
+        .map_or_else(|_| cache_path(path), |canonical| cache_path(&canonical))
 }
 
 fn cache_path(path: &Path) -> String {
@@ -3569,7 +3571,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sace-rs-check-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::canonicalize(&dir).unwrap()
+        sace_host::canonical_plain(&dir).unwrap()
     }
 
     fn write(root: &Path, rel: &str, text: &str) {
@@ -4163,7 +4165,8 @@ mod tests {
         assert_eq!(workspace_root_of(&mut state.meta, &a).unwrap(), dir);
         let meta = metadata(&mut state.meta, &b).unwrap();
         assert_eq!(
-            fs::canonicalize(meta["workspace_root"].as_str().unwrap()).unwrap(),
+            sace_host::canonical_plain(Path::new(meta["workspace_root"].as_str().unwrap()))
+                .unwrap(),
             b
         );
         let _ = fs::remove_dir_all(&dir);
@@ -4521,7 +4524,7 @@ mod scope_tests {
     #[test]
     fn affected_subgraph_is_the_touched_packages_plus_reverse_dependents() {
         let dir = workspace("graph");
-        let dir = fs::canonicalize(&dir).unwrap();
+        let dir = sace_host::canonical_plain(&dir).unwrap();
         let mut state = state_for(&dir);
         let meta = metadata(&mut state.meta, &dir).unwrap();
         let members = PackageScope::workspace_members(&meta, &dir).unwrap();
@@ -4956,7 +4959,7 @@ mod scope_tests {
             return;
         }
         let dir = workspace("scope_fallback");
-        let dir = fs::canonicalize(&dir).unwrap();
+        let dir = sace_host::canonical_plain(&dir).unwrap();
         let mut state = state_for(&dir);
         let mut mirror = Mirror {
             scratch: dir.clone(),
@@ -5002,7 +5005,7 @@ mod scope_tests {
     #[test]
     fn target_cache_uses_the_same_directory_for_manifest_aliases() {
         let dir = workspace("target_alias");
-        let canonical = fs::canonicalize(&dir).unwrap();
+        let canonical = sace_host::canonical_plain(&dir).unwrap();
         let state = CheckState::default();
         let target = target_dir_for(&state, &dir);
         assert_eq!(target, target_dir_for(&state, &canonical));
@@ -5036,7 +5039,7 @@ mod scope_tests {
         assert_eq!(normalize_cache_path("/repo/a", false), "/repo/a");
 
         let dir = workspace("cache_key");
-        let canonical = fs::canonicalize(&dir).unwrap();
+        let canonical = sace_host::canonical_plain(&dir).unwrap();
         assert_eq!(cache_path_key(&dir), cache_path(&canonical));
         assert_eq!(
             cache_path_key(&dir.join("crates/..")),
@@ -5050,7 +5053,7 @@ mod scope_tests {
         {
             let link = dir.with_extension("alias");
             let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(&canonical, &link).unwrap();
+            sace_host::link_any(&canonical, &link).unwrap();
             assert_eq!(manifest_cache_key(&link), manifest_cache_key(&dir));
             let _ = fs::remove_file(&link);
         }
@@ -5112,7 +5115,7 @@ mod scope_tests {
             },
         )]);
         let mirror = Mirror {
-            scratch: fs::canonicalize(&dir).unwrap(),
+            scratch: sace_host::canonical_plain(&dir).unwrap(),
             paths: PathMap::default(),
             workspace_mode: true,
             scope: None,
@@ -5158,7 +5161,7 @@ mod scope_tests {
                 .unwrap();
         }
         let mirror = Mirror {
-            scratch: fs::canonicalize(&dir).unwrap(),
+            scratch: sace_host::canonical_plain(&dir).unwrap(),
             paths: PathMap::default(),
             workspace_mode: true,
             scope: Some(PackageScope {
@@ -5417,7 +5420,7 @@ mod nested_path_dep_tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, text).unwrap();
         }
-        let dir = fs::canonicalize(&dir).unwrap();
+        let dir = sace_host::canonical_plain(&dir).unwrap();
         let snap = import::import_repo(&dir).unwrap();
         let mut state = CheckState::default();
         state.note_root(&dir);
@@ -5785,7 +5788,7 @@ fn possible_dependency_packages<'a>(
         .flatten()
         .filter_map(|package| package["manifest_path"].as_str())
         .map(PathBuf::from)
-        .map(|manifest| fs::canonicalize(&manifest).unwrap_or(manifest))
+        .map(|manifest| sace_host::canonical_plain(&manifest).unwrap_or(manifest))
         .collect();
     files
         .into_iter()
@@ -5813,11 +5816,81 @@ struct SnapshotMirror {
 struct SnapshotMirrorFiles {
     source_root: PathBuf,
     build_inputs_key: String,
+    manifest_dirs: BTreeSet<String>,
+    projected_pkg_dirs: BTreeSet<String>,
     overlays: BTreeMap<String, Option<String>>,
 }
 
 fn is_cargo_manifest(path: &str) -> bool {
     path.rsplit('/').next() == Some("Cargo.toml")
+}
+
+/// Repo-relative package directory of a `Cargo.toml` path (`""` for the repo root).
+fn manifest_parent_dir(path: &str) -> String {
+    path.rsplit_once('/')
+        .map_or_else(String::new, |(dir, _)| dir.to_string())
+}
+
+/// Deepest directory in `manifest_dirs` containing `path`.
+fn enclosing_manifest_dir<'a>(path: &str, manifest_dirs: &'a BTreeSet<String>) -> Option<&'a str> {
+    manifest_dirs
+        .iter()
+        .filter(|dir| {
+            dir.is_empty()
+                || path
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|dir| dir.len())
+        .map(String::as_str)
+}
+
+/// Partition the live snapshot overlay into `(manifest_dirs, projected_pkg_dirs)`: every
+/// package manifest directory present in the snapshot, and the subset that already has at least
+/// one projected `.rs` source in the snapshot.
+fn snapshot_package_scope(
+    overlay: &BTreeMap<String, Option<String>>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let manifest_dirs: BTreeSet<String> = overlay
+        .iter()
+        .filter(|(path, hash)| hash.is_some() && is_cargo_manifest(path))
+        .map(|(path, _)| manifest_parent_dir(path))
+        .collect();
+    let projected_pkg_dirs: BTreeSet<String> = overlay
+        .iter()
+        .filter(|(path, hash)| {
+            hash.is_some()
+                && Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        })
+        .filter_map(|(path, _)| enclosing_manifest_dir(path, &manifest_dirs))
+        .map(str::to_owned)
+        .collect();
+    (manifest_dirs, projected_pkg_dirs)
+}
+
+/// Whether `path` on disk belongs to the snapshot-owned tracked surface and must NEVER be copied
+/// from `repo_root` into a snapshot mirror (#137): Cargo manifests always come from the snapshot,
+/// and `.rs` sources (except a package-root `build.rs` that may sit outside an `O(k)` slice)
+/// inside any snapshot-projected package come strictly from the snapshot so untracked broken
+/// `.rs` files (`src/bin/broken.rs`, `tests/broken.rs`, stale deleted files) never pollute Cargo.
+fn is_snapshot_owned_source(
+    path: &str,
+    manifest_dirs: &BTreeSet<String>,
+    projected_pkg_dirs: &BTreeSet<String>,
+) -> bool {
+    if is_cargo_manifest(path) {
+        return true;
+    }
+    if !Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        || path.rsplit('/').next() == Some("build.rs")
+    {
+        return false;
+    }
+    enclosing_manifest_dir(path, manifest_dirs).is_some_and(|dir| projected_pkg_dirs.contains(dir))
 }
 
 fn remove_mirror_file(path: &Path) -> Result<(), String> {
@@ -5832,11 +5905,13 @@ fn sync_snapshot_base(
     source: &Path,
     mirror: &Path,
     overlay: &BTreeMap<String, Option<String>>,
+    manifest_dirs: &BTreeSet<String>,
+    projected_pkg_dirs: &BTreeSet<String>,
     watermark: SystemTime,
 ) -> Result<(), String> {
     let base: BTreeSet<String> = mirror_base_files(source)
         .into_iter()
-        .filter(|p| !is_cargo_manifest(p))
+        .filter(|p| !is_snapshot_owned_source(p, manifest_dirs, projected_pkg_dirs))
         .collect();
     for path in &base {
         if !overlay.contains_key(path) {
@@ -5853,8 +5928,9 @@ fn sync_snapshot_base(
     Ok(())
 }
 
-/// A repository-layout mirror whose Cargo manifests all come from the graph. A worker
-/// keeps its files and Cargo target warm between checks, even when validating another ref.
+/// A repository-layout mirror whose Cargo manifests and projected package sources all come from
+/// the graph (#137). A worker keeps its files and Cargo target warm between checks, even when
+/// validating another ref.
 fn sync_snapshot_mirror(
     state: &mut CheckState,
     source_root: &Path,
@@ -5870,7 +5946,8 @@ fn sync_snapshot_mirror(
         cache.join(format!("{key}-snapshot-p{}", std::process::id()))
     };
     fs::create_dir_all(&parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    let parent = fs::canonicalize(&parent).map_err(|e| format!("canonicalize mirror: {e}"))?;
+    let parent =
+        sace_host::canonical_plain(&parent).map_err(|e| format!("canonicalize mirror: {e}"))?;
     if !explicit {
         state.owned_scratches.insert(parent.clone());
     }
@@ -5901,17 +5978,30 @@ fn sync_snapshot_mirror(
     for path in deleted {
         next.entry(path.clone()).or_insert(None);
     }
-    if let Some(previous) = &previous {
+    let (manifest_dirs, projected_pkg_dirs) = snapshot_package_scope(&next);
+    let scope_changed = previous.as_ref().is_some_and(|prev| {
+        prev.manifest_dirs != manifest_dirs || prev.projected_pkg_dirs != projected_pkg_dirs
+    });
+    if let Some(previous) = previous.as_ref().filter(|_| !scope_changed) {
         for path in previous.overlays.keys().filter(|p| !next.contains_key(*p)) {
             let source = source_root.join(path);
-            if !is_cargo_manifest(path) && source.is_file() {
+            if !is_snapshot_owned_source(path, &manifest_dirs, &projected_pkg_dirs)
+                && source.is_file()
+            {
                 mirror_file(&source, &root.join(path), watermark)?;
             } else {
                 remove_mirror_file(&root.join(path))?;
             }
         }
     } else {
-        sync_snapshot_base(source_root, &root, &next, watermark)?;
+        sync_snapshot_base(
+            source_root,
+            &root,
+            &next,
+            &manifest_dirs,
+            &projected_pkg_dirs,
+            watermark,
+        )?;
     }
     for (path, hash) in &next {
         if previous.as_ref().and_then(|p| p.overlays.get(path)) == Some(hash)
@@ -5947,6 +6037,8 @@ fn sync_snapshot_mirror(
         SnapshotMirrorFiles {
             source_root: source_root.to_path_buf(),
             build_inputs_key,
+            manifest_dirs,
+            projected_pkg_dirs,
             overlays: next,
         },
     );
@@ -6051,5 +6143,114 @@ pub fn g() {{}}
         }
         assert_eq!(cache.metadata.len(), MAX_META_CACHE_ENTRIES);
         assert_eq!(cache.metadata.peek(Path::new("/tmp/ws")), None);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_boundary_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "unit test setup")]
+
+    use super::{
+        BTreeMap, BTreeSet, CheckState, Projection, fs, is_snapshot_owned_source,
+        snapshot_package_scope, sync_snapshot_mirror,
+    };
+
+    #[test]
+    fn snapshot_owned_source_excludes_untracked_rs_in_projected_packages_only() {
+        let overlay = BTreeMap::from([
+            ("Cargo.toml".to_string(), Some("h0".to_string())),
+            ("crates/a/Cargo.toml".to_string(), Some("h1".to_string())),
+            ("crates/a/src/lib.rs".to_string(), Some("h2".to_string())),
+            ("crates/b/Cargo.toml".to_string(), Some("h3".to_string())),
+        ]);
+        let (manifests, projected) = snapshot_package_scope(&overlay);
+        assert!(is_snapshot_owned_source(
+            "Cargo.toml",
+            &manifests,
+            &projected
+        ));
+        assert!(is_snapshot_owned_source(
+            "crates/a/Cargo.toml",
+            &manifests,
+            &projected
+        ));
+        assert!(is_snapshot_owned_source(
+            "crates/a/src/bin/broken.rs",
+            &manifests,
+            &projected
+        ));
+        assert!(is_snapshot_owned_source(
+            "crates/a/tests/broken.rs",
+            &manifests,
+            &projected
+        ));
+        // Unprojected sibling package and host build inputs stay mirrored from disk.
+        assert!(!is_snapshot_owned_source(
+            "crates/b/src/lib.rs",
+            &manifests,
+            &projected
+        ));
+        assert!(!is_snapshot_owned_source(
+            "Cargo.lock",
+            &manifests,
+            &projected
+        ));
+        assert!(!is_snapshot_owned_source(
+            "crates/a/build.rs",
+            &manifests,
+            &projected
+        ));
+    }
+
+    #[test]
+    fn snapshot_mirror_excludes_untracked_rs_and_corrupted_manifest_while_keeping_lockfile() {
+        let root = std::env::temp_dir().join(format!("sace-rs-snap-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/bin")).unwrap();
+        fs::write(root.join("Cargo.toml"), "CORRUPTED TOML {{{{").unwrap();
+        fs::write(root.join("Cargo.lock"), "# lockfile\nversion = 3\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "BROKEN ON DISK {{{").unwrap();
+        fs::write(root.join("src/bin/rogue.rs"), "fn main() { bad syntax {").unwrap();
+
+        let mut state = CheckState::default();
+        let mut projections = BTreeMap::new();
+        projections.insert(
+            "Cargo.toml".to_string(),
+            Projection {
+                path: "Cargo.toml".to_string(),
+                text: "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                    .to_string(),
+                map: Vec::new(),
+            },
+        );
+        projections.insert(
+            "src/lib.rs".to_string(),
+            Projection {
+                path: "src/lib.rs".to_string(),
+                text: "pub fn ok() -> u32 { 1 }\n".to_string(),
+                map: Vec::new(),
+            },
+        );
+        let mirror =
+            sync_snapshot_mirror(&mut state, &root, &projections, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            fs::read_to_string(mirror.root.join("Cargo.toml")).unwrap(),
+            projections["Cargo.toml"].text
+        );
+        assert_eq!(
+            fs::read_to_string(mirror.root.join("src/lib.rs")).unwrap(),
+            projections["src/lib.rs"].text
+        );
+        assert!(
+            !mirror.root.join("src/bin/rogue.rs").exists(),
+            "untracked broken .rs file must not leak into snapshot mirror"
+        );
+        assert_eq!(
+            fs::read_to_string(mirror.root.join("Cargo.lock")).unwrap(),
+            "# lockfile\nversion = 3\n"
+        );
+        drop(mirror);
+        drop(state);
+        let _ = fs::remove_dir_all(&root);
     }
 }

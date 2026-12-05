@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 pub enum Value {
     String(String),
     Bool(bool),
+    Integer(u64),
     Array(Vec<Value>),
     Table(BTreeMap<String, Value>),
 }
@@ -22,6 +23,7 @@ impl Value {
         match self {
             Self::String(_) => "a string",
             Self::Bool(_) => "a boolean",
+            Self::Integer(_) => "an integer",
             Self::Array(_) => "an array",
             Self::Table(_) => "a table",
         }
@@ -187,6 +189,25 @@ impl Parser<'_> {
                         .map_err(|_| self.error("expected an unsigned decimal timeout_ms"))?;
                     // Keep this field's decimal digits in the parser's existing scalar format.
                     Value::String(millis.to_string())
+                } else if matches!(full.as_slice(), [section, key]
+                    if section == "policy"
+                        && matches!(key.as_str(), "max_container_lines" | "max_symbol_lines"))
+                    && self
+                        .peek()
+                        .is_some_and(|b| b.is_ascii_digit() || b == b'+' || b == b'-')
+                {
+                    let start = self.at;
+                    if self.peek() == Some(b'+') {
+                        self.at += 1;
+                    }
+                    while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'_') {
+                        self.at += 1;
+                    }
+                    let count = self.text[start..self.at]
+                        .replace('_', "")
+                        .parse::<u64>()
+                        .map_err(|_| self.error("expected a positive unsigned integer"))?;
+                    Value::Integer(count)
                 } else {
                     self.value()?
                 };

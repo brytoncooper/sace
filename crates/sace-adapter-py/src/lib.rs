@@ -6,7 +6,7 @@ use sace_model::{
     SymbolVersion,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod boundary;
 mod compat;
@@ -29,12 +29,26 @@ mod validate;
 pub const LANGUAGE: &str = "python";
 
 /// Native Python adapter.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PyAdapter;
+#[derive(Debug, Default, Clone)]
+pub struct PyAdapter {
+    repo_root: Option<PathBuf>,
+}
 
 impl PyAdapter {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create an adapter rooted at `root` for host toolchain and `.venv` discovery.
+    pub fn with_repo_root(root: PathBuf) -> Self {
+        Self {
+            repo_root: Some(root),
+        }
+    }
+
+    /// Repository root used to locate host toolchain binaries and `.venv`.
+    pub fn repo_root(&self) -> Option<&Path> {
+        self.repo_root.as_deref()
     }
 }
 
@@ -103,7 +117,7 @@ impl LanguageAdapter for PyAdapter {
         snapshot: &Snapshot,
         to_check: &BTreeSet<SymbolId>,
     ) -> Result<(), Vec<Diagnostic>> {
-        validate::validate_scoped(self, snapshot, to_check)
+        validate::validate_scoped(self, self.repo_root(), snapshot, to_check)
     }
 
     fn project_container(

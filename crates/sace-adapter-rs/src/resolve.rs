@@ -217,7 +217,7 @@ struct WorkspaceCrates {
 
 impl WorkspaceCrates {
     fn load(snap: &Snapshot, root: &Path, state: &mut crate::check::MetaCache) -> Option<Self> {
-        let root = root.canonicalize().ok()?;
+        let root = sace_host::canonical_plain(root).ok()?;
         let parents: BTreeSet<_> = snap
             .containers
             .values()

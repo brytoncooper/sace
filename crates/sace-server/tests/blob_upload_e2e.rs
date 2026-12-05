@@ -17,9 +17,8 @@ use sace_server::{AppState, ServerConfig, build_router};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower::ServiceExt as _;
 
@@ -29,25 +28,6 @@ const MIB: usize = 1024 * 1024;
 const ACCESS_KEY: &str = "AKIAE2ESENTINEL00001";
 
 const SECRET_KEY: &str = "e2e-sentinel-secret-key-never-reported";
-
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("sace-blob-upload-e2e-{}-{id}", std::process::id()));
-        std::fs::create_dir(&path).expect("create blob upload test directory");
-        Self(path)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// One file of a streamed folder upload.
 struct UploadFile {
@@ -73,7 +53,7 @@ struct Chunk<'a> {
 struct TestServer {
     router: Router,
     state: AppState,
-    _scratch: ScratchDir,
+    _scratch: sace_host::ScratchDir,
 }
 
 impl TestServer {
@@ -87,8 +67,9 @@ impl TestServer {
     }
 
     fn build(blobs: Option<AnyBlobStore>) -> Self {
-        let scratch = ScratchDir::new();
-        let data_dir = scratch.0.join("data");
+        let scratch = sace_host::ScratchDir::new("sace-blob-upload-e2e")
+            .expect("create blob upload test directory");
+        let data_dir = scratch.path().join("data");
         let mut registry_config = RegistryConfig::new(data_dir.clone());
         registry_config.compiler.max_workers = 1;
         let registry = RepoRegistry::open(registry_config, Arc::new(SystemClock))

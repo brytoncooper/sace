@@ -32,6 +32,7 @@ fn repo_policy() -> RepoPolicy {
             exclude: vec!["**/tests/**".into()],
             patterns: vec!["unsafe ".into(), ".unwrap()".into()],
         }],
+        ..RepoPolicy::default()
     }
 }
 

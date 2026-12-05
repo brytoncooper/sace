@@ -162,9 +162,10 @@ pub(crate) fn analyze(
 /// Most seam signals listed in an `export_pr` reply's advisory `consolidation` field.
 const MAX_EXPORT_SIGNALS: usize = 10;
 
-/// Advisory post-wave summary of the `base_commit_id..target_commit_id` wave for `export_pr`:
-/// `needs_consolidation`, `signal_count` (before this cap, after [`MAX_SIGNALS`]) and at most
-/// [`MAX_EXPORT_SIGNALS`] signals.
+/// Advisory post-wave summary of the `base_commit_id..target_commit_id` wave for `export_pr` and
+/// `slice_pr`: `needs_consolidation`, `signal_count` (before this cap, after [`MAX_SIGNALS`]), at
+/// most [`MAX_EXPORT_SIGNALS`] seam signals, and optional `bloat_signals` when `sace.toml`
+/// `[policy]` enables bloat guardrails.
 /// `None` when either commit is missing or the analysis fails, so the advisory never blocks an
 /// export and never reports a clean wave it could not check.
 pub(crate) fn export_consolidation(
@@ -180,11 +181,26 @@ pub(crate) fn export_consolidation(
     let signal_count = signals.len();
     signals.truncate(MAX_EXPORT_SIGNALS);
     let seam_signals = serde_json::to_value(&signals).ok()?;
-    Some(serde_json::json!({
-        "needs_consolidation": signal_count > 0,
-        "signal_count": signal_count,
-        "seam_signals": seam_signals,
-    }))
+    let bloat =
+        crate::bloat_audit::diff_bloat_advisory(store, adapter, None, &before, &after, "", None)
+            .ok()
+            .flatten();
+    let bloat_has_signals = bloat
+        .as_ref()
+        .and_then(|b| b.get("signals"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "needs_consolidation".into(),
+        serde_json::Value::Bool(signal_count > 0 || bloat_has_signals),
+    );
+    obj.insert("signal_count".into(), serde_json::json!(signal_count));
+    obj.insert("seam_signals".into(), seam_signals);
+    if let Some(bloat) = bloat {
+        obj.insert("bloat_signals".into(), bloat);
+    }
+    Some(serde_json::Value::Object(obj))
 }
 
 /// The wave's commits: reachable from `target` without passing `base`, breadth-first, at most

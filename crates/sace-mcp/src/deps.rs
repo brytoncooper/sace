@@ -81,7 +81,6 @@ const SKIP_DIRS: &[&str] = &[
     "venv",
     "__pycache__",
     ".git",
-    ".yarn",
     ".pnpm-store",
 ];
 
@@ -93,11 +92,14 @@ pub const DEPS_FILES: &[&str] = &[
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "yarn.lock",
+    ".yarnrc.yml",
     "bun.lock",
     "Cargo.toml",
     "Cargo.lock",
     "pyproject.toml",
     "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
     "requirements.txt",
 ];
 
@@ -111,18 +113,24 @@ pub enum PackageManager {
     Bun,
     Cargo,
     Uv,
+    Poetry,
+    Pdm,
+    Hatch,
     Pip,
 }
 
 impl PackageManager {
     /// Every manager, in detection-priority order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Pnpm,
         Self::Yarn,
         Self::Bun,
         Self::Npm,
         Self::Cargo,
         Self::Uv,
+        Self::Poetry,
+        Self::Pdm,
+        Self::Hatch,
         Self::Pip,
     ];
 
@@ -135,6 +143,9 @@ impl PackageManager {
             Self::Bun => "bun",
             Self::Cargo => "cargo",
             Self::Uv => "uv",
+            Self::Poetry => "poetry",
+            Self::Pdm => "pdm",
+            Self::Hatch => "hatch",
             Self::Pip => "pip",
         }
     }
@@ -160,10 +171,13 @@ impl PackageManager {
         match self {
             Self::Npm => &["package.json", "package-lock.json", "npm-shrinkwrap.json"],
             Self::Pnpm => &["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"],
-            Self::Yarn => &["package.json", "yarn.lock"],
+            Self::Yarn => &["package.json", "yarn.lock", ".yarnrc.yml"],
             Self::Bun => &["package.json", "bun.lock"],
             Self::Cargo => &["Cargo.toml", "Cargo.lock"],
             Self::Uv => &["pyproject.toml", "uv.lock"],
+            Self::Poetry => &["pyproject.toml", "poetry.lock"],
+            Self::Pdm => &["pyproject.toml", "pdm.lock"],
+            Self::Hatch => &["pyproject.toml"],
             Self::Pip => &["requirements.txt"],
         }
     }
@@ -216,6 +230,10 @@ pub struct InstallPackagesRequest {
     pub branch: Option<String>,
     /// Commit message (default: generated from the action).
     pub message: Option<String>,
+    /// Target workspace package name (`--filter` / `-w` / `-p` / `--package`, #222 H3).
+    pub package: Option<String>,
+    /// Repo-relative subdirectory holding the package manifest (`frontend`, `packages/web`, #222 H3).
+    pub dir: Option<String>,
 }
 
 /// Outcome of one `install_packages` call.
@@ -414,6 +432,12 @@ pub fn validate_request(request: &InstallPackagesRequest) -> Result<(), DepsErro
     {
         return invalid(format!("`message` is longer than {MAX_MESSAGE_LEN} bytes"));
     }
+    if let Some(package) = &request.package {
+        workspace::validate_workspace_package(package)?;
+    }
+    if let Some(dir) = &request.dir {
+        workspace::validate_workspace_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -437,38 +461,15 @@ fn validate_branch(branch: &str) -> Result<(), DepsError> {
     Ok(())
 }
 
-/// Detect the package manager from a snapshot's container paths. Only ROOT files count, and
-/// lockfiles win over manifests: `pnpm-lock.yaml` > `yarn.lock` > `bun.lock` / `bun.lockb` >
-/// `package.json` (npm) > `Cargo.toml` > `uv.lock` > `pyproject.toml` (uv when `uv_available`,
-/// else pip) > `requirements.txt` (pip: `uv add` needs a `pyproject.toml`).
+/// Detect the package manager from a snapshot's container paths. Root lockfiles and manifests
+/// take priority; when no root manifest exists, falls back to unambiguous subdirectory manifests
+/// (#222 H3).
 pub fn detect_package_manager<'a>(
     paths: impl IntoIterator<Item = &'a str>,
     uv_available: bool,
 ) -> Result<PackageManager, DepsError> {
-    let root: BTreeSet<&str> = paths.into_iter().filter(|p| !p.contains('/')).collect();
-    let has = |name: &str| root.contains(name);
-    let manager = if has("pnpm-lock.yaml") {
-        PackageManager::Pnpm
-    } else if has("yarn.lock") {
-        PackageManager::Yarn
-    } else if has("bun.lock") || has("bun.lockb") {
-        PackageManager::Bun
-    } else if has("package.json") {
-        PackageManager::Npm
-    } else if has("Cargo.toml") {
-        PackageManager::Cargo
-    } else if has("uv.lock") || (has("pyproject.toml") && uv_available) {
-        PackageManager::Uv
-    } else if has("pyproject.toml") || has("requirements.txt") {
-        PackageManager::Pip
-    } else {
-        return Err(DepsError::new(
-            DepsErrorCode::NoManifest,
-            "no supported manifest at the branch root (package.json, Cargo.toml, pyproject.toml, \
-             requirements.txt or a lockfile); pass `manager` explicitly",
-        ));
-    };
-    Ok(manager)
+    let collected: Vec<&str> = paths.into_iter().collect();
+    workspace::detect_in_paths(&collected, uv_available)
 }
 
 /// Whether the host can resolve a package-manager executable, including Windows shims.
@@ -487,61 +488,20 @@ pub fn build_manager_command(
     packages: &[String],
     dev: bool,
 ) -> Result<(String, Vec<String>), DepsError> {
-    validate_request(&InstallPackagesRequest {
-        action,
-        packages: packages.to_vec(),
-        dev,
-        manager: Some(manager),
-        branch: None,
-        message: None,
-    })?;
-    let mut words: Vec<&str> = match (manager, action) {
-        (PackageManager::Npm, DepsAction::Add | DepsAction::Sync) => {
-            vec!["install", "--no-audit", "--no-fund", "--ignore-scripts"]
-        }
-        (PackageManager::Npm, DepsAction::Remove) => {
-            vec!["uninstall", "--no-audit", "--no-fund", "--ignore-scripts"]
-        }
-        (PackageManager::Pnpm, DepsAction::Add) => vec!["add", "--ignore-scripts"],
-        (PackageManager::Pnpm, DepsAction::Sync) => vec!["install", "--ignore-scripts"],
-        (
-            PackageManager::Yarn | PackageManager::Bun | PackageManager::Cargo | PackageManager::Uv,
-            DepsAction::Add,
-        ) => vec!["add"],
-        (
-            PackageManager::Pnpm
-            | PackageManager::Yarn
-            | PackageManager::Bun
-            | PackageManager::Cargo
-            | PackageManager::Uv,
-            DepsAction::Remove,
-        ) => vec!["remove"],
-        (PackageManager::Yarn | PackageManager::Bun, DepsAction::Sync) => vec!["install"],
-        (PackageManager::Cargo, DepsAction::Sync) => vec!["fetch"],
-        (PackageManager::Uv, DepsAction::Sync) => vec!["sync"],
-        (PackageManager::Pip, _) => vec![
-            "-m",
-            "pip",
-            "install",
-            "--dry-run",
-            "--disable-pip-version-check",
-            "--quiet",
-            "-r",
-            "requirements.txt",
-        ],
-    };
-    if dev && let Some(flag) = dev_flag(manager, action)? {
-        words.push(flag);
-    }
-    let mut arguments: Vec<String> = words.into_iter().map(str::to_string).collect();
-    if manager != PackageManager::Pip {
-        arguments.extend(packages.iter().cloned());
-    }
-    let program = manager.program();
-    if manager == PackageManager::Pip && program == "py" {
-        arguments.insert(0, "-3".to_string());
-    }
-    Ok((program.to_string(), arguments))
+    build_manager_command_for_request(
+        manager,
+        &InstallPackagesRequest {
+            action,
+            packages: packages.to_vec(),
+            dev,
+            manager: Some(manager),
+            branch: None,
+            message: None,
+            package: None,
+            dir: None,
+        },
+        false,
+    )
 }
 
 /// The development-dependency flag of `manager` for `action` (`None`: not needed).
@@ -559,12 +519,23 @@ fn dev_flag(
             DepsErrorCode::InvalidRequest,
             "pip has no development dependency group; use uv (`pyproject.toml`)",
         )),
+        (PackageManager::Hatch, DepsAction::Add | DepsAction::Remove) => Err(DepsError::new(
+            DepsErrorCode::InvalidRequest,
+            "hatch manages dependencies in `pyproject.toml`; use `action = \"sync\"`",
+        )),
         (PackageManager::Npm | PackageManager::Pnpm, DepsAction::Add) => Ok(Some("--save-dev")),
         (
-            PackageManager::Yarn | PackageManager::Bun | PackageManager::Cargo | PackageManager::Uv,
+            PackageManager::Yarn
+            | PackageManager::Bun
+            | PackageManager::Cargo
+            | PackageManager::Uv
+            | PackageManager::Pdm,
             DepsAction::Add,
         )
-        | (PackageManager::Cargo | PackageManager::Uv, DepsAction::Remove) => Ok(Some("--dev")),
+        | (PackageManager::Cargo | PackageManager::Uv | PackageManager::Pdm, DepsAction::Remove) => {
+            Ok(Some("--dev"))
+        }
+        (PackageManager::Poetry, DepsAction::Add | DepsAction::Remove) => Ok(Some("--group=dev")),
     }
 }
 
@@ -707,14 +678,24 @@ impl DepsRunner for ProcessRunner {
         let Some((program, rest)) = spawned.split_first() else {
             return Err("empty command".to_string());
         };
-        let mut command = sace_host::command(program);
+        let resolved = sace_host::resolve_program(program, None);
+        let mut command =
+            sace_host::command(resolved.as_deref().unwrap_or_else(|| Path::new(program)));
         command
             .args(rest)
             .current_dir(invocation.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("CI", "1");
+            .stderr(Stdio::piped());
+        if invocation.manager == PackageManager::Yarn {
+            // Yarn Berry treats `CI=1` as `--immutable` and fails lockfile/cache updates (#222 M10).
+            command
+                .env_remove("CI")
+                .env("YARN_ENABLE_IMMUTABLE_INSTALLS", "false")
+                .env("YARN_ENABLE_IMMUTABLE_CACHE", "false");
+        } else {
+            command.env("CI", "1");
+        }
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("SACE_") {
                 command.env_remove(&key);
@@ -991,7 +972,7 @@ fn project_files(
     let mut files = BTreeMap::new();
     for ctr in snap.containers.values() {
         let path = ctr.path_meta.as_str();
-        let manifest = is_deps_file(path);
+        let manifest = is_deps_file(path) || workspace::is_yarn_berry_support_file(path);
         if in_skipped_dir(path) || !(full || manifest || crate_roots.contains(path)) {
             continue;
         }
@@ -1135,13 +1116,21 @@ fn prepare_pip(
     if request.action == DepsAction::Sync {
         return Ok(());
     }
-    let existing = files.get("requirements.txt");
+    let req_rel = request.dir.as_deref().map_or_else(
+        || "requirements.txt".to_owned(),
+        |d| format!("{d}/requirements.txt"),
+    );
+    let pyproj_rel = request.dir.as_deref().map_or_else(
+        || "pyproject.toml".to_owned(),
+        |d| format!("{d}/pyproject.toml"),
+    );
+    let existing = files.get(&req_rel);
     if existing.is_none()
-        && (files.contains_key("pyproject.toml") || request.action == DepsAction::Remove)
+        && (files.contains_key(&pyproj_rel) || request.action == DepsAction::Remove)
     {
         return Err(DepsError::new(
             DepsErrorCode::InvalidRequest,
-            "pip only edits a root `requirements.txt` and this branch has none (install uv for \
+            "pip only edits `requirements.txt` and this branch has none (install uv for \
              `pyproject.toml` projects)",
         ));
     }
@@ -1150,7 +1139,7 @@ fn prepare_pip(
         request.action,
         &request.packages,
     );
-    let path = ws.join("requirements.txt");
+    let path = ws.join(&req_rel);
     fs::write(&path, text).map_err(|e| workspace_error(&path, &e))
 }
 
@@ -1365,6 +1354,7 @@ pub struct PreparedInstall {
     program: String,
     args: Vec<String>,
     workspace: PathBuf,
+    run_dir: PathBuf,
     baseline: BTreeMap<String, String>,
     _guard: WorkspaceGuard,
 }
@@ -1386,6 +1376,11 @@ pub fn prepare_install(
     ctx: &DepsContext<'_>,
 ) -> Result<PreparedInstall, DepsError> {
     validate_request(request)?;
+    let normalized_dir = request
+        .dir
+        .as_deref()
+        .map(workspace::validate_workspace_dir)
+        .transpose()?;
     let branch = request.branch.as_deref().unwrap_or("main");
     let head_id = store.get_ref(branch).map_err(|e| {
         DepsError::new(
@@ -1397,27 +1392,45 @@ pub fn prepare_install(
     let head_snap = store
         .get_snapshot(&head.snapshot_id)
         .map_err(|e| store_error(&e))?;
+    let projected = project_files(&head_snap, adapter)?;
     let manager = if let Some(manager) = request.manager {
         manager
     } else {
-        detect_package_manager(
-            head_snap.containers.values().map(|c| c.path_meta.as_str()),
+        workspace::detect_package_manager_with_manifests(
+            &projected,
+            normalized_dir.as_deref(),
             ctx.uv_available,
         )?
     };
+    let pnpm_workspace_root =
+        normalized_dir.is_none() && projected.contains_key("pnpm-workspace.yaml");
+    let mut normalized_request = request.clone();
+    normalized_request.dir.clone_from(&normalized_dir);
     let (program, args) =
-        build_manager_command(manager, request.action, &request.packages, request.dev)?;
+        build_manager_command_for_request(manager, &normalized_request, pnpm_workspace_root)?;
     let workspace = workspace_dir(ctx.work_dir, branch);
     fs::create_dir_all(&workspace).map_err(|e| workspace_error(&workspace, &e))?;
     let guard = WorkspaceGuard::acquire(&workspace)?;
-    let projected = project_files(&head_snap, adapter)?;
     materialize(&workspace, &projected, adapter)?;
+    let run_dir = match &normalized_dir {
+        Some(sub) => {
+            let candidate = workspace.join(sub);
+            if !candidate.is_dir() {
+                return Err(DepsError::new(
+                    DepsErrorCode::NoManifest,
+                    format!("workspace `dir` `{sub}` does not exist in branch `{branch}`"),
+                ));
+            }
+            candidate
+        }
+        None => workspace.clone(),
+    };
     let baseline = baseline_texts(&workspace, &projected)?;
     if manager == PackageManager::Pip {
-        prepare_pip(&workspace, request, &projected)?;
+        prepare_pip(&workspace, &normalized_request, &projected)?;
     }
     Ok(PreparedInstall {
-        request: request.clone(),
+        request: normalized_request,
         branch: branch.to_string(),
         head,
         head_snap,
@@ -1425,6 +1438,7 @@ pub fn prepare_install(
         program,
         args,
         workspace,
+        run_dir,
         baseline,
         _guard: guard,
     })
@@ -1459,7 +1473,7 @@ impl PreparedInstall {
                 action: self.request.action,
                 program: &self.program,
                 args: &self.args,
-                workspace: &self.workspace,
+                workspace: &self.run_dir,
                 timeout: ctx.timeout,
             })
             .map_err(|e| DepsError::new(DepsErrorCode::CommandFailed, e))?;
@@ -1741,9 +1755,11 @@ pub fn install_packages_tool_schema() -> Value {
                 "action": { "type": "string", "enum": ["add", "remove", "sync"] },
                 "packages": { "type": "array", "items": { "type": "string" }, "description": "add / remove specs, e.g. pkg@^1.2, serde@1.0, fastapi>=0.110" },
                 "dev": { "type": "boolean" },
-                "manager": { "type": "string", "enum": ["npm", "pnpm", "yarn", "bun", "cargo", "uv", "pip"] },
+                "manager": { "type": "string", "enum": ["npm", "pnpm", "yarn", "bun", "cargo", "uv", "poetry", "pdm", "hatch", "pip"] },
                 "branch": { "type": "string", "description": "Default main" },
-                "message": { "type": "string" }
+                "message": { "type": "string" },
+                "package": { "type": "string", "description": "Workspace package target (--filter / -w / -p / --package)" },
+                "dir": { "type": "string", "description": "Repo-relative subdirectory holding the target manifest (e.g. frontend, packages/web)" }
             }
         }
     })
@@ -2017,10 +2033,18 @@ mod tests {
             let got = detect_package_manager(paths.iter().copied(), uv).unwrap();
             assert_eq!(got, expected, "{paths:?} uv={uv}");
         }
-        for paths in [&[][..], &["web/package.json", "README.md"][..]] {
+        assert_eq!(
+            detect_package_manager(["web/package.json", "README.md"], true).unwrap(),
+            PackageManager::Npm
+        );
+        for paths in [
+            &[][..],
+            &["README.md"][..],
+            &["web/package.json", "api/pyproject.toml"][..],
+        ] {
             let err = detect_package_manager(paths.iter().copied(), true).unwrap_err();
             assert_eq!(err.code, DepsErrorCode::NoManifest, "{paths:?}");
-            assert!(err.to_string().contains("pass `manager` explicitly"));
+            assert!(err.to_string().contains("explicitly"));
         }
     }
 
@@ -2799,4 +2823,90 @@ mod tests {
         assert_eq!(tail_str("héllo", 4), "llo");
         assert_eq!(tail_text(b"abcdef", 3), "def");
     }
+}
+
+mod workspace;
+
+/// `(program, args)` for `manager` executing `request`, including workspace targeting flags
+/// (`-w`, `--filter`, `-p`, `--package`, `workspace`) (#222 H3 + H7).
+pub fn build_manager_command_for_request(
+    manager: PackageManager,
+    request: &InstallPackagesRequest,
+    pnpm_workspace_root: bool,
+) -> Result<(String, Vec<String>), DepsError> {
+    validate_request(request)?;
+    let action = request.action;
+    let mut words: Vec<&str> = match (manager, action) {
+        (PackageManager::Npm, DepsAction::Add | DepsAction::Sync) => {
+            vec!["install", "--no-audit", "--no-fund", "--ignore-scripts"]
+        }
+        (PackageManager::Npm, DepsAction::Remove) => {
+            vec!["uninstall", "--no-audit", "--no-fund", "--ignore-scripts"]
+        }
+        (PackageManager::Pnpm, DepsAction::Add) => vec!["add", "--ignore-scripts"],
+        (PackageManager::Pnpm, DepsAction::Sync) => vec!["install", "--ignore-scripts"],
+        (
+            PackageManager::Yarn
+            | PackageManager::Bun
+            | PackageManager::Cargo
+            | PackageManager::Uv
+            | PackageManager::Pdm,
+            DepsAction::Add,
+        ) => vec!["add"],
+        (PackageManager::Poetry, DepsAction::Add) => vec!["add", "--no-interaction"],
+        (
+            PackageManager::Pnpm
+            | PackageManager::Yarn
+            | PackageManager::Bun
+            | PackageManager::Cargo
+            | PackageManager::Uv
+            | PackageManager::Pdm,
+            DepsAction::Remove,
+        ) => vec!["remove"],
+        (PackageManager::Poetry, DepsAction::Remove) => vec!["remove", "--no-interaction"],
+        (PackageManager::Yarn | PackageManager::Bun | PackageManager::Pdm, DepsAction::Sync) => {
+            vec!["install"]
+        }
+        (PackageManager::Poetry, DepsAction::Sync) => vec!["install", "--no-interaction"],
+        (PackageManager::Hatch, DepsAction::Sync) => vec!["env", "create"],
+        (PackageManager::Hatch, DepsAction::Add | DepsAction::Remove) => {
+            return Err(DepsError::new(
+                DepsErrorCode::InvalidRequest,
+                "hatch manages dependencies in `pyproject.toml`; use `action = \"sync\"`",
+            ));
+        }
+        (PackageManager::Cargo, DepsAction::Sync) => vec!["fetch"],
+        (PackageManager::Uv, DepsAction::Sync) => vec!["sync"],
+        (PackageManager::Pip, _) => vec![
+            "-m",
+            "pip",
+            "install",
+            "--dry-run",
+            "--disable-pip-version-check",
+            "--quiet",
+            "-r",
+            "requirements.txt",
+        ],
+    };
+    if request.dev
+        && let Some(flag) = dev_flag(manager, action)?
+    {
+        words.push(flag);
+    }
+    let mut arguments: Vec<String> = words.into_iter().map(str::to_string).collect();
+    if manager != PackageManager::Pip {
+        arguments.extend(request.packages.iter().cloned());
+    }
+    workspace::apply_workspace_targeting(
+        manager,
+        action,
+        request.package.as_deref(),
+        pnpm_workspace_root,
+        &mut arguments,
+    )?;
+    let program = manager.program();
+    if manager == PackageManager::Pip && program == "py" {
+        arguments.insert(0, "-3".to_string());
+    }
+    Ok((program.to_string(), arguments))
 }

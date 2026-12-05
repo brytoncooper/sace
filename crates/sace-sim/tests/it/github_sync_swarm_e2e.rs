@@ -110,10 +110,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_ghswarm_{tag}_{}", crate::unique_suffix()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let canonical = fs::canonicalize(&dir).unwrap();
-    // Git for Windows treats a verbatim drive path in a remote URL as a host.
-    let text = canonical.to_str().unwrap();
-    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+    sace_host::canonical_plain(&dir).unwrap()
 }
 
 /// `return x + <i>;` — the pristine statement of `f<i>` (unique in the file: `;` ends it).

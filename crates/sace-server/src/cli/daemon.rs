@@ -3,7 +3,7 @@ use crate::auth::{Role, TokenStore};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -258,10 +258,12 @@ fn server_exe_from(current: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Op
         .find(|(path, _)| exists(path))
 }
 
+#[cfg(test)]
 /// Whether `url` addresses the managed local daemon listening on `bind`: plain `http`, the
 /// bind IP or `localhost`, and exactly the bind port. Only such a URL (or none at all) may
 /// auto-start a daemon; a remote or HTTPS server, or any other port, never does.
 pub(crate) fn is_local_managed_bind(url: &str, bind: SocketAddr) -> bool {
+    use std::net::IpAddr;
     let Ok(uri) = url.parse::<http::Uri>() else {
         return false;
     };

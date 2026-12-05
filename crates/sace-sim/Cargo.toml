@@ -36,6 +36,10 @@ sace-server.workspace = true
 sace-adapter-sql.workspace = true
 sace-adapter-md.workspace = true
 sace-host.workspace = true
+sace-adapter-config.workspace = true
+sace-adapter-py.workspace = true
+sace-adapter-rs.workspace = true
+sace-adapter-ts.workspace = true
 
 [lints]
 workspace = true

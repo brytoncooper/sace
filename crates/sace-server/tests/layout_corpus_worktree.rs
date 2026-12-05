@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use sace_server::mcp_http::McpBackend as _;
 use sace_server::registry::{self, RegistryConfig, RepoHandle, RepoRegistry};
+use sace_server::sgp_http::SgpBackend as _;
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -36,6 +36,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 fn call(repo: &RepoHandle, name: &str, arguments: &Value) -> Value {
     let reply = repo
+        // via SgpBackend
         .handle_jsonrpc(
             "worktree-corpus",
             &json!({
@@ -56,10 +57,11 @@ fn call(repo: &RepoHandle, name: &str, arguments: &Value) -> Value {
     envelope["result"].clone()
 }
 
-#[test]
-fn git_worktree_round_trip() {
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("sace-layout-worktree-{}", std::process::id())));
+fn run_worktree_round_trip(label: &str, python_adapter: Vec<String>) {
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "sace-layout-worktree-{label}-{}",
+        std::process::id()
+    )));
     fs::create_dir(&scratch.0).unwrap();
     let primary = scratch.0.join("primary");
     let worktree = scratch.0.join("linked");
@@ -106,19 +108,8 @@ fn git_worktree_round_trip() {
         Arc::new(sace_mcp::SystemClock),
     )
     .unwrap();
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
-    let adapters = registry::registration_adapters(
-        vec![(
-            "python".into(),
-            vec![
-                if cfg!(windows) { "python" } else { "python3" }.into(),
-                "-B".into(),
-                script.to_str().unwrap().into(),
-            ],
-        )],
-        &[],
-        true,
-    );
+    let adapters =
+        registry::registration_adapters(vec![("python".into(), python_adapter)], &[], true);
     let imported = registry
         .import_repo_with_adapters("linked", &worktree, "seed", adapters)
         .unwrap();
@@ -127,6 +118,7 @@ fn git_worktree_round_trip() {
         call(&repo, "read_container", &json!({ "path": path }));
     }
     let outline = call(&repo, "read_container", &json!({ "path": "app.py" }));
+    assert_eq!(outline["language"], "python", "{outline}");
     let symbol = |name: &str| {
         outline["outline"]
             .as_array()
@@ -140,6 +132,23 @@ fn git_worktree_round_trip() {
     let untouched = symbol("untouched");
     let read_untouched = || call(&repo, "read_symbol", &json!({ "symbol_id": untouched }));
     let before = read_untouched();
+
+    let probe_tx = call(&repo, "begin_tx", &json!({}));
+    call(
+        &repo,
+        "replace_in_symbol",
+        &json!({
+            "tx_id": probe_tx["tx_id"],
+            "symbol_id": untouched,
+            "old": "return edited()",
+            "new": "# layout-corpus probe\n    return edited()",
+        }),
+    );
+    let probe_preview = call(&repo, "preview_tx", &json!({ "tx_id": probe_tx["tx_id"] }));
+    assert_eq!(probe_preview["would_commit"], true, "{probe_preview}");
+    assert_eq!(probe_preview["diagnostics"], json!([]), "{probe_preview}");
+    call(&repo, "abort", &json!({ "tx_id": probe_tx["tx_id"] }));
+
     let tx = call(&repo, "begin_tx", &json!({}));
     let tx_id = &tx["tx_id"];
     call(
@@ -149,6 +158,9 @@ fn git_worktree_round_trip() {
             "tx_id": tx_id, "symbol_id": edited, "old": "return 1", "new": "return 2",
         }),
     );
+    let preview = call(&repo, "preview_tx", &json!({ "tx_id": tx_id }));
+    assert_eq!(preview["would_commit"], true, "{preview}");
+    assert_eq!(preview["diagnostics"], json!([]), "{preview}");
     call(
         &repo,
         "commit",
@@ -164,6 +176,24 @@ fn git_worktree_round_trip() {
     );
 
     assert_surgical_diff(&worktree, &marker, &marker_bytes, original);
+}
+
+#[test]
+fn git_worktree_round_trip() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
+    run_worktree_round_trip(
+        "stdio",
+        vec![
+            if cfg!(windows) { "python" } else { "python3" }.into(),
+            "-B".into(),
+            script.to_str().unwrap().into(),
+        ],
+    );
+}
+
+#[test]
+fn git_worktree_python_builtin_round_trip() {
+    run_worktree_round_trip("py-builtin", vec!["builtin".into()]);
 }
 
 fn assert_surgical_diff(worktree: &Path, marker: &Path, marker_bytes: &[u8], original: &str) {
@@ -190,11 +220,10 @@ fn assert_surgical_diff(worktree: &Path, marker: &Path, marker_bytes: &[u8], ori
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3"
-            ]
+                "--no-indent-heuristic",
+                "HEAD",
+            ],
         ),
-        expected,
+        expected
     );
 }

@@ -19,7 +19,6 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
@@ -86,48 +85,9 @@ pub(crate) fn read_frame<R: BufRead>(r: &mut R) -> std::io::Result<Option<Vec<u8
     Ok(Some(buf))
 }
 
-/// RFC 8089 `file:` URI of `p`, percent-encoded. On Windows a drive path becomes
-/// `file:///C:/...` and a UNC path `file://server/share/...`, after any verbatim `\\?\` prefix
-/// is dropped, because rust-analyzer matches documents by these exact URIs.
+/// RFC 8089 `file:` URI of `p`, percent-encoded. Delegates to [`sace_host::path_to_uri`].
 pub(crate) fn path_to_uri(p: &Path) -> String {
-    path_text_to_uri(&p.to_string_lossy(), cfg!(windows))
-}
-
-/// [`path_to_uri`] over the path's text; `windows` selects Windows path syntax.
-fn path_text_to_uri(text: &str, windows: bool) -> String {
-    let mut out = String::from("file://");
-    let mut path = text.to_string();
-    let mut drive = false;
-    if windows {
-        let plain = match text.strip_prefix(r"\\?\") {
-            Some(rest) => rest
-                .strip_prefix(r"UNC\")
-                .map_or_else(|| rest.to_string(), |unc| format!(r"\\{unc}")),
-            None => text.to_string(),
-        };
-        path = plain.replace('\\', "/");
-        if let Some(unc) = path.strip_prefix("//") {
-            // The UNC server is the URI authority: `file://server/share/...`.
-            path = unc.to_string();
-        } else {
-            let b = path.as_bytes();
-            drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-            if drive {
-                path.insert(0, '/');
-            }
-        }
-    }
-    for (i, b) in path.bytes().enumerate() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(char::from(b));
-            }
-            // The drive colon of `/C:/...` stays literal.
-            b':' if drive && i == 2 => out.push(':'),
-            _ => _ = write!(out, "%{b:02X}"),
-        }
-    }
-    out
+    sace_host::path_to_uri(p)
 }
 
 // ── Version monotonicity ────────────────────────────────────────────────────────────────────
@@ -923,7 +883,7 @@ mod tests {
 
     #[test]
     fn windows_drive_verbatim_and_unc_paths_become_rfc8089_file_uris() {
-        let uri = |p| path_text_to_uri(p, true);
+        let uri = |p| sace_host::path_text_to_uri(p, true);
         assert_eq!(uri(r"C:\a b\src\lib.rs"), "file:///C:/a%20b/src/lib.rs");
         assert_eq!(uri(r"\\?\C:\ws\src\lib.rs"), "file:///C:/ws/src/lib.rs");
         assert_eq!(uri(r"\\server\share\lib.rs"), "file://server/share/lib.rs");
@@ -935,7 +895,7 @@ mod tests {
         // Only the drive colon stays literal; a backslash is a separator on Windows alone.
         assert_eq!(uri(r"C:\a:b.rs"), "file:///C:/a%3Ab.rs");
         assert_eq!(
-            path_text_to_uri(r"/tmp/a\b.rs", false),
+            sace_host::path_text_to_uri(r"/tmp/a\b.rs", false),
             "file:///tmp/a%5Cb.rs"
         );
     }

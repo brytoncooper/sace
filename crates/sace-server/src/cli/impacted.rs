@@ -430,14 +430,13 @@ fn import_base(
     root: &Path,
     merge_base: &str,
 ) -> Result<()> {
-    let scratch = ScratchTree::new(
-        root.join(CACHE_DIR)
-            .join(format!("tree-{}", std::process::id())),
-    )?;
-    let index = scratch.dir.with_extension("index");
+    let cache_dir = root.join(CACHE_DIR);
+    fs::create_dir_all(&cache_dir)?;
+    let scratch = sace_host::ScratchDir::create_in(&cache_dir, "tree")?;
+    let index = scratch.path().with_extension("index");
     let index_arg = format!("--index-output={}", index.display());
     git(root, &["read-tree", &index_arg, merge_base])?;
-    let prefix = format!("--prefix={}/", scratch.dir.display());
+    let prefix = format!("--prefix={}/", scratch.path().display());
     let checkout = sace_host::command("git")
         .current_dir(root)
         .env("GIT_INDEX_FILE", &index)
@@ -451,10 +450,10 @@ fn import_base(
         )
         .into());
     }
-    let layout = RepoLayout::for_import(&scratch.dir)?;
-    let adapter = spawn_adapters_with_layout(adapters, Some(&scratch.dir), &layout)?;
+    let layout = RepoLayout::for_import(scratch.path())?;
+    let adapter = spawn_adapters_with_layout(adapters, Some(scratch.path()), &layout)?;
     let snapshot = adapter
-        .import_repo(&scratch.dir.to_string_lossy())
+        .import_repo(&scratch.path().to_string_lossy())
         .map_err(|e| format!("cannot import the merge base {merge_base}: {e}"))?;
     let snapshot_id = store.put_snapshot(snapshot)?;
     let commit = sace_model::Commit::new(vec![], snapshot_id, AGENT, 0, BTreeSet::new())
@@ -462,27 +461,6 @@ fn import_base(
     let commit_id = store.put_commit(commit)?;
     store.cas_ref(BASE_REF, None, commit_id)?;
     Ok(())
-}
-
-/// A scratch directory removed (recursively, never following links) on drop.
-struct ScratchTree {
-    dir: PathBuf,
-}
-
-impl ScratchTree {
-    fn new(dir: PathBuf) -> Result<Self> {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
-    }
-}
-
-impl Drop for ScratchTree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
 }
 
 /// Containers of changed files whose external imports differ between `base` and `head`: every
@@ -957,7 +935,7 @@ fn cargo_metadata(dir: &Path) -> Result<Value> {
 
 /// `path` canonicalized, or as given when it cannot be (it does not exist).
 fn canonical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    sace_host::canonical_plain(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The (canonical) directories of every local package the Cargo workspace holding `dir` builds:

@@ -2,7 +2,7 @@ use super::{RestError, authorize, blocking, repo_handle};
 use crate::AppState;
 use crate::auth::Role;
 use crate::git_resolve::{GitResolveRequest, resolve_git_sync};
-use crate::mcp_http::McpEnv;
+use crate::sgp_http::SgpEnv;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -49,7 +49,7 @@ pub(crate) async fn resolve_git_conflicts(
                     |_| Vec::new(),
                     |commit| commit.written_symbols.into_iter().collect(),
                 );
-                McpEnv::publish_commit(
+                SgpEnv::publish_commit(
                     state,
                     &repo_id,
                     &report.new_head,

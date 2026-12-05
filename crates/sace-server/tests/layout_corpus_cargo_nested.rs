@@ -143,7 +143,13 @@ fn nested_cargo_path_dependency_round_trip() {
             vec![
                 (
                     "rust".into(),
-                    vec![adapter.canonicalize().unwrap().to_str().unwrap().into()],
+                    vec![
+                        sace_host::canonical_plain(&adapter)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .into(),
+                    ],
                 ),
                 ("config".into(), vec!["builtin".into()]),
             ],

@@ -4,8 +4,8 @@
 //! one holding no layout keys) imports exactly the graph it imported before.
 
 use super::{ConfigReport, RepoLayout};
-use crate::mcp_http::{McpBackend, tool_response};
 use crate::registry::{RegistryConfig, RepoRegistry, spawn_adapters_with_layout};
+use crate::sgp_http::{SgpBackend, tool_response};
 use sace_engine::{Clock, SimClock};
 use sace_model::Snapshot;
 use serde_json::{Value, json};

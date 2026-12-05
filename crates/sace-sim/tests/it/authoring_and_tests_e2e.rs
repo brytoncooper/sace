@@ -45,7 +45,7 @@ pub(crate) fn unique_tmp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_auth_{tag}_{}", crate::unique_suffix()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(&dir).unwrap()
+    sace_host::canonical_plain(&dir).unwrap()
 }
 
 pub(crate) fn write_files(dir: &Path, files: &[(&str, &str)]) {
@@ -2942,61 +2942,4 @@ fn run_tests_fast_rust_flags_are_opt_in_and_allow_listed() {
         sace_mcp::test_runner::fast_rust_flags(Some("mold"), None, Some("")).as_deref(),
         Some("-C link-arg=-fuse-ld=mold")
     );
-}
-
-#[test]
-fn apply_edits_stale_dependency_contract_is_detected_on_both_stores() {
-    let repo = unique_tmp("apply_read_set");
-    write_files(
-        &repo,
-        &[(
-            "app.py",
-            "def helper():\n    return 1\n\ndef caller():\n    return helper()\n",
-        )],
-    );
-    let adapter = py_adapter();
-    let snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
-    let helper = live_named(&snapshot, "helper").symbol_id.clone();
-    let caller = live_named(&snapshot, "caller").symbol_id.clone();
-    for kind in [StoreKind::Memory, StoreKind::Sqlite] {
-        let mut mcp = Mcp::new(
-            open_store(kind, snapshot.clone(), &repo),
-            &adapter,
-            Some(&repo),
-        );
-        let initial = mcp.ok(
-            "reader",
-            "read_symbol",
-            json!({ "symbol_id": caller, "include_deps": true }),
-        );
-        assert!(
-            initial["dependency_contracts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|contract| contract["symbol_id"] == helper)
-        );
-        let changed = mcp.ok(
-            "writer",
-            "apply_edits",
-            json!({
-                "ops": [{ "op": "write_symbol", "symbol_id": helper,
-                    "body": "def helper(value=2):\n    return value\n" }],
-            }),
-        );
-        let body = "def caller():\n    return helper() + 1\n";
-        let edit = json!({ "ops": [{ "op": "write_symbol", "symbol_id": caller, "body": body }] });
-        let (ok, stale) = mcp.call("reader", "apply_edits", edit.clone());
-        assert!(!ok, "{kind:?}: {stale}");
-        assert_eq!(stale["code"], "StaleRead");
-        assert_eq!(stale["conflicting_symbols"], json!([helper]));
-        assert_eq!(stale["fresh_symbols"][0]["symbol_id"], helper);
-        assert_eq!(stale["tx_alive"], false);
-        assert_eq!(mcp.server.commit_engine().active_tx_count(), 0);
-        assert_eq!(changed["commit_id"], mcp.head_commit());
-        mcp.ok("reader", "read_symbol", json!({ "symbol_id": helper }));
-        mcp.ok("reader", "apply_edits", edit);
-        assert_eq!(mcp.head().symbols[&caller].body.trim_end(), body.trim_end());
-    }
-    fs::remove_dir_all(repo).unwrap();
 }

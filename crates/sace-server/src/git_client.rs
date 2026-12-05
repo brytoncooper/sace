@@ -6,7 +6,7 @@
 //! or `merged: false`) is reported as [`GitPullOutcome::merged`] `== false` with the exact
 //! conflicting `symbol_id`s, so callers (the CLI, hooks, scripts) can fail loudly.
 
-use crate::proxy::{HttpMcpClient, ProxyConfig, ProxyError};
+use crate::http_client::{HttpClient, HttpClientConfig, HttpClientError};
 use http::StatusCode;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -115,10 +115,10 @@ pub struct GitPullOutcome {
 
 /// `GET <cfg.endpoint_url>/v1/repos/<repo>/git/status`; any non-2xx reply is an error.
 pub async fn git_status(
-    cfg: &ProxyConfig,
+    cfg: &HttpClientConfig,
     request: &GitStatusRequest,
-) -> Result<Value, ProxyError> {
-    let client = HttpMcpClient::new(cfg)?;
+) -> Result<Value, HttpClientError> {
+    let client = HttpClient::new(cfg)?;
     let target = join_url(&cfg.endpoint_url, &request.path());
     let (status, body) = client.request_json(&target, None).await?;
     if status.is_success() {
@@ -131,10 +131,10 @@ pub async fn git_status(
 /// `POST <cfg.endpoint_url>/v1/repos/<repo>/git/pull`. A 2xx or `409` reply is an outcome (see
 /// [`GitPullOutcome::merged`]); any other non-2xx reply is an error.
 pub async fn git_pull(
-    cfg: &ProxyConfig,
+    cfg: &HttpClientConfig,
     request: &GitPullRequest,
-) -> Result<GitPullOutcome, ProxyError> {
-    let client = HttpMcpClient::new(cfg)?;
+) -> Result<GitPullOutcome, HttpClientError> {
+    let client = HttpClient::new(cfg)?;
     let target = join_url(&cfg.endpoint_url, &request.path());
     let (status, body) = client.request_json(&target, Some(&request.body())).await?;
     pull_outcome(status, target, body)
@@ -145,7 +145,7 @@ fn pull_outcome(
     status: StatusCode,
     target: String,
     body: Value,
-) -> Result<GitPullOutcome, ProxyError> {
+) -> Result<GitPullOutcome, HttpClientError> {
     if !status.is_success() && status != StatusCode::CONFLICT {
         return Err(refusal(status, target, &body));
     }
@@ -217,8 +217,8 @@ fn collect_conflict_entries(entries: &Value, ids: &mut BTreeSet<String>) {
     }
 }
 
-fn refusal(status: StatusCode, url: String, body: &Value) -> ProxyError {
-    ProxyError::Status {
+fn refusal(status: StatusCode, url: String, body: &Value) -> HttpClientError {
+    HttpClientError::Status {
         status: status.as_u16(),
         url,
         body: body
@@ -257,7 +257,7 @@ mod tests {
         GitPullRequest, GitStatusRequest, conflict_symbol_ids, encode_component, join_url,
         pull_outcome,
     };
-    use crate::proxy::ProxyError;
+    use crate::http_client::HttpClientError;
     use http::StatusCode;
     use serde_json::json;
 
@@ -382,7 +382,7 @@ mod tests {
         let denied = pull_outcome(StatusCode::FORBIDDEN, url, json!({"error": "no"}));
         assert!(matches!(
             denied,
-            Err(ProxyError::Status { status: 403, .. })
+            Err(HttpClientError::Status { status: 403, .. })
         ));
     }
 }

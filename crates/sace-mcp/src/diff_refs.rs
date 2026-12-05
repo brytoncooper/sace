@@ -14,6 +14,8 @@ struct DiffOptions {
     max_bytes: Option<usize>,
     #[serde(default)]
     seam_signals: bool,
+    #[serde(default)]
+    bloat_signals: Option<bool>,
 }
 
 /// Use the delta candidate set when the store can bound it. Historical or unrelated
@@ -185,7 +187,8 @@ impl McpServer {
                 "from": { "type": "string", "description": "Base (default origin-main)" },
                 "to": { "type": "string", "description": "Target (default main)" },
                 "path_prefix": { "type": "string", "description": "Path prefix" },
-                "seam_signals": { "type": "boolean" }
+                "seam_signals": { "type": "boolean" },
+                "bloat_signals": { "type": "boolean" }
             } }
         })
     }
@@ -193,6 +196,7 @@ impl McpServer {
     pub(crate) fn diff_refs(
         store: &dyn ObjectStore,
         adapter: &dyn LanguageAdapter,
+        repo_root: Option<&std::path::Path>,
         params: &Value,
     ) -> Result<Value, String> {
         let options: DiffOptions =
@@ -238,10 +242,26 @@ impl McpServer {
         } else {
             None
         };
+        let bloat = if options.bloat_signals == Some(true)
+            || (options.seam_signals && options.bloat_signals != Some(false))
+        {
+            crate::bloat_audit::diff_bloat_advisory(
+                store,
+                adapter,
+                repo_root,
+                &before,
+                &after,
+                prefix,
+                options.bloat_signals,
+            )?
+        } else {
+            None
+        };
         // Signals are kept whole: the listed symbols and imports share what they leave.
         let reserved = signals
             .as_ref()
-            .map_or(0, |signals| signals.to_string().len());
+            .map_or(0, |signals| signals.to_string().len())
+            .saturating_add(bloat.as_ref().map_or(0, |b| b.to_string().len()));
         let mut remaining = options
             .max_bytes
             .unwrap_or(100_000)
@@ -279,13 +299,22 @@ impl McpServer {
         let mut object = serde_json::Map::new();
         object.insert("from".into(), json!(base.map(|commit| commit.commit_id)));
         object.insert("imports".into(), json!(imports));
+        let bloat_has_signals = bloat
+            .as_ref()
+            .and_then(|b| b.get("signals"))
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty());
         if let Some(signals) = signals {
-            let needs_consolidation = signals.as_array().is_some_and(|list| !list.is_empty());
+            let needs_consolidation =
+                signals.as_array().is_some_and(|list| !list.is_empty()) || bloat_has_signals;
             object.insert(
                 "needs_consolidation".into(),
                 Value::Bool(needs_consolidation),
             );
             object.insert("seam_signals".into(), signals);
+        }
+        if let Some(bloat) = bloat {
+            object.insert("bloat_signals".into(), bloat);
         }
         object.insert("symbols".into(), json!(symbols));
         object.insert("to".into(), json!(target.commit_id));

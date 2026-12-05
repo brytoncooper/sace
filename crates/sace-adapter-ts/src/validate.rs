@@ -7,8 +7,7 @@ mod pipeline {
         run_oxlint, run_type_checker,
     };
     use self::workspace::{
-        ScratchDirectory, group_targets, load_checkout_configs, materialize_overlay,
-        safe_relative_path,
+        group_targets, load_checkout_configs, materialize_overlay, safe_relative_path,
     };
     use crate::Checker;
     use crate::lsp::{self, LspPool};
@@ -133,12 +132,12 @@ mod pipeline {
         if in_place && !lint {
             return finish(diagnostics);
         }
-        let scratch = ScratchDirectory::new().map_err(|error| {
+        let scratch = sace_host::ScratchDir::new("sace-ts").map_err(|error| {
             fail(format!(
                 "cannot create TypeScript validation workspace: {error}"
             ))
         })?;
-        let root = scratch.0.join("sources");
+        let root = scratch.path().join("sources");
         materialize_overlay(workspace, &root, &overlay).map_err(|error| {
             fail(format!(
                 "cannot materialize TypeScript validation workspace: {error}"
@@ -171,7 +170,7 @@ mod pipeline {
                 workspace.checker,
                 &root,
                 &project_dir,
-                &scratch.0,
+                scratch.path(),
                 &config_path,
             )
             .map_err(fail)?;
@@ -187,7 +186,7 @@ mod pipeline {
             .map_err(fail)?;
         }
         if lint {
-            let output = run_oxlint(&root, &scratch.0, &targets).map_err(fail)?;
+            let output = run_oxlint(&root, scratch.path(), &targets).map_err(fail)?;
             collect_lint_diagnostics(
                 &output,
                 &root,
@@ -260,7 +259,10 @@ mod pipeline {
                 let fallback = checked.get(id.as_str()).map(|symbol| (*symbol).clone());
                 let roots: BTreeSet<SymbolId> = snapshot
                     .live_symbols()
-                    .filter(|(_, symbol)| symbol.container_id == *id && symbol.kind == "import")
+                    .filter(|(_, symbol)| {
+                        symbol.container_id == *id
+                            && matches!(symbol.kind.as_str(), "import" | "reexport" | "trivia")
+                    })
                     .map(|(symbol_id, _)| symbol_id.clone())
                     .collect();
                 let mut maps = projected.maps;
@@ -446,6 +448,9 @@ mod pipeline {
                 .filter(|path| safe_relative_path(Path::new(path)))
                 .map(|path| root.join(path)),
         );
+        if has_untracked_on_disk_sources(&root, overlay) {
+            return None;
+        }
         let modules: BTreeSet<PathBuf> = targets
             .iter()
             .flat_map(|path| Path::new(path).ancestors().skip(1))
@@ -468,16 +473,69 @@ mod pipeline {
     /// `module import:`, and the root problem stays visible instead of only its downstream
     /// implicit-`any` (TS7006) errors (#247). A finding inside an unchecked sibling declaration
     /// is still ignored, whatever its code.
+    fn is_declaration_file(path: &str) -> bool {
+        let lower = path.to_ascii_lowercase();
+        lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts")
+    }
+
+    /// Whether `root` holds an untracked non-declaration TS/JS source file outside `overlay`:
+    /// `tsgo --lsp` loads the project include globs directly from disk, so an untracked broken or
+    /// shadowing `.ts` file on disk could alter validation verdicts; falling back to the isolated
+    /// scratch tree excludes it (#137). Ambient `.d.ts` files stay permitted.
+    fn has_untracked_on_disk_sources(root: &Path, overlay: &ValidationOverlay) -> bool {
+        if let Some(listed) = sace_host::git_ls_files(
+            root,
+            &["--others", "--exclude-standard"],
+            sace_host::DEFAULT_GIT_TIMEOUT,
+        ) {
+            return listed.paths.iter().any(|rel| {
+                is_source(rel) && !is_declaration_file(rel) && !overlay.sources.contains_key(rel)
+            });
+        }
+        let dirs: BTreeSet<&Path> = overlay
+            .sources
+            .keys()
+            .filter_map(|path| Path::new(path).parent())
+            .collect();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(root.join(dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let relative = dir.join(entry.file_name());
+                let Some(rel) = relative.to_str().map(|p| p.replace('\\', "/")) else {
+                    continue;
+                };
+                if is_source(&rel)
+                    && !is_declaration_file(&rel)
+                    && !overlay.sources.contains_key(&rel)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn map_compiler_diagnostic(
         file: &ValidationSource,
         byte: usize,
         message: String,
         context: &CheckContext<'_>,
     ) -> Option<Diagnostic> {
-        let in_root = entry_at(file, byte)
-            .and_then(|entry| entry.symbol_id.as_ref())
-            .is_some_and(|symbol| file.roots.contains(symbol));
-        let root_message = in_root.then(|| format!("module import: {message}"));
+        let entry_symbol = entry_at(file, byte).and_then(|entry| entry.symbol_id.as_ref());
+        let in_root = entry_symbol.is_some_and(|symbol| file.roots.contains(symbol));
+        let unattributed = entry_symbol.is_none();
+        let root_message = if in_root {
+            Some(format!("module import: {message}"))
+        } else if unattributed {
+            Some(message.clone())
+        } else {
+            None
+        };
         map_diagnostic(
             file,
             byte,
@@ -486,7 +544,10 @@ mod pipeline {
             context.fallback,
             context.check_all,
         )
-        .or_else(|| Some(diagnostic(file.checked.as_ref()?, 1, root_message?)))
+        .or_else(|| {
+            let target = file.checked.as_ref().unwrap_or(context.fallback);
+            Some(diagnostic(target, 1, root_message?))
+        })
     }
 
     /// The symbol-map entry holding `byte` (a zero-width end-of-file span maps to the last byte).
@@ -642,8 +703,7 @@ mod pipeline {
         use std::collections::{BTreeMap, BTreeSet};
         use std::fs;
         use std::io;
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::path::Path;
 
         fn source_directories(sources: &BTreeMap<String, ValidationSource>) -> BTreeSet<&Path> {
             sources
@@ -674,7 +734,7 @@ mod pipeline {
             let Some(root) = workspace.repo_root.filter(|root| root.is_dir()) else {
                 return Ok(());
             };
-            let root = root.canonicalize()?;
+            let root = sace_host::canonical_plain(root)?;
             for directory in source_directories(sources) {
                 if !directory.as_os_str().is_empty() && !safe_relative_path(directory) {
                     return Err(io::Error::new(
@@ -699,7 +759,7 @@ mod pipeline {
                         && !configs.contains_key(&name)
                         && entry.file_type()?.is_file()
                     {
-                        let canonical = entry.path().canonicalize()?;
+                        let canonical = sace_host::canonical_plain(&entry.path())?;
                         if canonical.starts_with(&root) {
                             configs.insert(name, fs::read_to_string(canonical)?);
                         }
@@ -711,7 +771,7 @@ mod pipeline {
                 if !known_configs.contains(&name) && !configs.contains_key(&name) {
                     let candidate = root.join(project);
                     if candidate.is_file() {
-                        let canonical = candidate.canonicalize()?;
+                        let canonical = sace_host::canonical_plain(&candidate)?;
                         if canonical.starts_with(&root) {
                             configs.insert(name, fs::read_to_string(canonical)?);
                         }
@@ -805,45 +865,6 @@ mod pipeline {
                 groups.entry(project).or_default().push(*path);
             }
             Ok(groups)
-        }
-
-        #[derive(Debug)]
-        pub(super) struct ScratchDirectory(pub(super) PathBuf);
-
-        impl ScratchDirectory {
-            pub(super) fn new() -> io::Result<Self> {
-                static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-                let base = sace_host::canonical_plain(&std::env::temp_dir())?;
-                for _ in 0..128 {
-                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                    let path = base.join(format!("sace-ts-{}-{id}", std::process::id()));
-                    #[cfg_attr(
-                        not(unix),
-                        expect(unused_mut, reason = "only Unix sets the 0o700 mode")
-                    )]
-                    let mut builder = fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    match builder.create(&path) {
-                        Ok(()) => return Ok(Self(path)),
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "could not allocate a unique TypeScript workspace",
-                ))
-            }
-        }
-
-        impl Drop for ScratchDirectory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
         }
     }
 
@@ -1715,6 +1736,139 @@ mod pipeline {
             assert_eq!(
                 (diagnostics[0].symbol_id.as_str(), diagnostics[0].line),
                 ("linted", 2)
+            );
+        }
+
+        #[test]
+        fn dependency_import_and_unattributed_diagnostics_surface_on_fallback() {
+            let text = "import { missing } from \"./nope\";\nexport const dep = missing;\n";
+            let export_at = text.find("export const").unwrap();
+            let dep_file = ValidationSource {
+                text: text.to_owned(),
+                map: vec![
+                    SymbolMapEntry {
+                        start_byte: 0,
+                        end_byte: export_at,
+                        symbol_id: Some("__import_0".to_owned()),
+                        line_offset: 1,
+                    },
+                    SymbolMapEntry {
+                        start_byte: export_at,
+                        end_byte: text.len(),
+                        symbol_id: Some("dep".to_owned()),
+                        line_offset: 1,
+                    },
+                ],
+                checked: None,
+                roots: BTreeSet::from(["__import_0".to_owned()]),
+            };
+            let fallback = String::from("caller");
+            let overlay = ValidationOverlay::default();
+            let to_check = BTreeSet::from([fallback.clone()]);
+            let context = CheckContext {
+                overlay: &overlay,
+                to_check: &to_check,
+                fallback: &fallback,
+                check_all: false,
+            };
+            let diag = map_compiler_diagnostic(
+                &dep_file,
+                10,
+                "TS2307: Cannot find module './nope'.".to_owned(),
+                &context,
+            )
+            .expect("dependency import root diagnostic must surface on fallback");
+            assert_eq!(diag.symbol_id, fallback);
+            assert!(diag.message.starts_with("module import: TS2307:"));
+
+            // Unattributed gap in a dependency file also surfaces on fallback.
+            let gap_file = ValidationSource {
+                text: "/// <reference types=\"missing\" />\n".to_owned(),
+                map: vec![SymbolMapEntry {
+                    start_byte: 0,
+                    end_byte: 34,
+                    symbol_id: None,
+                    line_offset: 1,
+                }],
+                checked: None,
+                roots: BTreeSet::new(),
+            };
+            let gap_diag = map_compiler_diagnostic(
+                &gap_file,
+                4,
+                "TS2688: Cannot find type definition file.".to_owned(),
+                &context,
+            )
+            .expect("unattributed file-level diagnostic must surface on fallback");
+            assert_eq!(gap_diag.symbol_id, fallback);
+            assert!(gap_diag.message.contains("TS2688"));
+
+            // Unchecked sibling declaration stays ignored.
+            assert!(
+                map_compiler_diagnostic(
+                    &dep_file,
+                    export_at + 1,
+                    "TS2322: Type mismatch.".to_owned(),
+                    &context,
+                )
+                .is_none()
+            );
+        }
+
+        #[test]
+        fn in_place_check_falls_back_when_untracked_ts_source_sits_on_disk() {
+            let checkout = Checkout(std::env::temp_dir().join(format!(
+                "sace-ts-untracked-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )));
+            let root = &checkout.0;
+            let _ = std::fs::remove_dir_all(root);
+            let bin = root.join("node_modules/.bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            for tool in ["tsgo", "tsgo.cmd"] {
+                std::fs::write(bin.join(tool), "").unwrap();
+            }
+            let config = r#"{"include":["src"]}"#;
+            std::fs::write(root.join("tsconfig.json"), config).unwrap();
+            let text = "export const a = 1;\n";
+            std::fs::write(root.join("src/a.ts"), text).unwrap();
+            // Ambient declaration file stays allowed in-place.
+            std::fs::write(root.join("src/env.d.ts"), "declare const ENV: string;\n").unwrap();
+
+            let mut overlay = ValidationOverlay::default();
+            overlay
+                .configs
+                .insert("tsconfig.json".to_owned(), config.to_owned());
+            overlay.known_configs.insert("tsconfig.json".to_owned());
+            overlay.sources.insert(
+                "src/a.ts".to_owned(),
+                ValidationSource {
+                    text: text.to_owned(),
+                    ..ValidationSource::default()
+                },
+            );
+            let workspace = ValidationWorkspace {
+                repo_root: Some(root),
+                project: None,
+                checker: Checker::Auto,
+            };
+            let targets = ["src/a.ts"];
+            assert!(
+                in_place_request(&workspace, &overlay, &targets).is_some(),
+                "ambient .d.ts file must not disable in-place tsgo"
+            );
+
+            // Adding an untracked broken .ts source forces the isolated scratch tree.
+            std::fs::write(
+                root.join("src/untracked_broken.ts"),
+                "export const x = {{{;\n",
+            )
+            .unwrap();
+            assert!(
+                in_place_request(&workspace, &overlay, &targets).is_none(),
+                "untracked .ts file on disk must force scratch fallback"
             );
         }
     }

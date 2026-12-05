@@ -17,6 +17,7 @@ struct TxOptions {
     ref_name: Option<String>,
     tx_id: Option<u64>,
     intent: Option<String>,
+    lease_ms: Option<u64>,
     auto_rebase: bool,
     auto_abort_on_error: bool,
     keep_tx_on_error: bool,
@@ -29,6 +30,7 @@ impl Default for TxOptions {
             ref_name: None,
             tx_id: None,
             intent: None,
+            lease_ms: None,
             auto_rebase: true,
             auto_abort_on_error: true,
             keep_tx_on_error: false,
@@ -84,10 +86,11 @@ pub(crate) enum Op {
     Preview,
     Impacted,
     ExportGit,
+    AuditBloat,
 }
 
 impl Op {
-    pub(crate) const NAMES: [&str; 26] = [
+    pub(crate) const NAMES: [&str; 27] = [
         "list",
         "head",
         "branch",
@@ -114,6 +117,7 @@ impl Op {
         "preview",
         "impacted",
         "export_git",
+        "audit_bloat",
     ];
 
     fn needs_tx(self) -> bool {
@@ -181,6 +185,7 @@ impl Op {
             Self::Preview => "preview_tx",
             Self::Impacted => "find_impacted_tests",
             Self::ExportGit => "export_git",
+            Self::AuditBloat => "audit_bloat",
         }
     }
 }
@@ -188,17 +193,17 @@ impl Op {
 struct Failure {
     code: &'static str,
     reason: String,
-    fix_hint: &'static str,
+    fix_hint: String,
     detail: Option<Box<Value>>,
     retry_after_ms: Option<u64>,
 }
 
 impl Failure {
-    fn new(code: &'static str, reason: impl Into<String>, fix_hint: &'static str) -> Self {
+    fn new(code: &'static str, reason: impl Into<String>, fix_hint: impl Into<String>) -> Self {
         Self {
             code,
             reason: reason.into(),
-            fix_hint,
+            fix_hint: fix_hint.into(),
             detail: None,
             retry_after_ms: None,
         }
@@ -324,7 +329,7 @@ impl Failure {
         Self {
             code,
             reason: formatted_reason.unwrap_or_else(|| reason.to_owned()),
-            fix_hint: hint,
+            fix_hint: hint.to_owned(),
             detail: Some(Box::new(detail)),
             retry_after_ms,
         }
@@ -384,6 +389,7 @@ struct Pipeline<'session, D> {
     tx: TxOptions,
     warnings: WarningDelivery,
     active_siblings: Option<Value>,
+    lease: Option<Value>,
     session: &'session mut SgpSessionState,
     active_ref: String,
     created_branch: bool,
@@ -495,9 +501,14 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         }
         normalize_targets(self, op, tool, &mut args)?;
         let schema = canonical_schema(&self.schemas, tool)?;
+        let explicit_range = ["from", "to", "commit_id"]
+            .iter()
+            .any(|key| args.contains_key(*key));
         let tx_scoped = op.needs_tx()
             || tool == "diff_tx"
-            || tx_id.is_some() && schema["properties"].get("tx_id").is_some();
+            || (tx_id.is_some()
+                && schema["properties"].get("tx_id").is_some()
+                && !(tool == "audit_bloat" && explicit_range));
         if tx_scoped {
             let id =
                 tx_id.ok_or_else(|| Failure::input("this step requires an open transaction"))?;
@@ -521,10 +532,26 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
             return poll_hosted_test(self, step.args);
         }
         let list_limit = take_list_limit(op, &mut step.args)?;
-        let routed = op == Op::Edit
+        let mut routed = op == Op::Edit
             && step.args.contains_key("path")
             && !step.args.contains_key("target")
             && !step.args.contains_key("symbol_id");
+        if !routed
+            && op == Op::Edit
+            && !step.args.contains_key("path")
+            && !step.args.contains_key("symbol_id")
+            && step.args.contains_key("old")
+            && step.args.contains_key("new")
+            && step
+                .args
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(looks_like_container_path)
+            && let Some(target) = step.args.remove("target")
+        {
+            step.args.insert("path".into(), target);
+            routed = true;
+        }
         let (tool, mut params) = if routed {
             prepare_file_edit(self, &step.args)?
         } else {
@@ -678,6 +705,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         }
         if let Some(siblings) = self.active_siblings {
             result["active_siblings"] = siblings;
+        }
+        if let Some(lease) = self.lease {
+            result["lease"] = lease;
         }
         result["tx_alive"] = json!(self.tx.tx_id.is_some());
         if let Some(id) = self.tx.tx_id {
@@ -1008,6 +1038,9 @@ fn begin_pipeline_tx<D: FnMut(&str, Value) -> ToolResponse>(
     if let Some(intent) = &pipeline.tx.intent {
         begin["intent"] = json!(intent);
     }
+    if let Some(lease_ms) = pipeline.tx.lease_ms {
+        begin["lease_ms"] = json!(lease_ms);
+    }
     let reply = pipeline.invoke("begin_tx", begin);
     if !reply.ok {
         return Err(Failure::from_tool("begin_tx", reply.result));
@@ -1017,6 +1050,7 @@ fn begin_pipeline_tx<D: FnMut(&str, Value) -> ToolResponse>(
         return Err(Failure::from_tool("begin_tx", reply.result));
     }
     pipeline.active_siblings = reply.result.get("active_siblings").cloned();
+    pipeline.lease = reply.result.get("lease").cloned();
     Ok(())
 }
 
@@ -1150,10 +1184,43 @@ fn resolve_outline_selector<D: FnMut(&str, Value) -> ToolResponse>(
             &BTreeSet::from([name.to_owned()]),
         )?;
     }
-    let matches: Vec<_> = outline
+    let mut matches: Vec<_> = outline
         .iter()
         .filter(|entry| selector_matches(entry, &outline, qualifier, name))
         .collect();
+    if matches.is_empty() {
+        matches = outline
+            .iter()
+            .filter(|entry| fallback_outline_matches(entry, qualifier, name))
+            .collect();
+    }
+    if matches.is_empty() {
+        let enclosing_ids: Vec<_> = outline
+            .iter()
+            .filter(|entry| {
+                entry["kind"]
+                    .as_str()
+                    .is_some_and(|kind| ENCLOSING_KINDS.contains(&kind))
+                    && qualifier.is_none_or(|q| enclosing_matches_qualifier(entry, q))
+            })
+            .filter_map(|entry| entry["symbol_id"].as_str())
+            .take(64)
+            .collect();
+        if !enclosing_ids.is_empty()
+            && let Ok(enclosing_symbols) = read_outline_symbols(pipeline, path, &enclosing_ids)
+        {
+            matches = outline
+                .iter()
+                .filter(|entry| {
+                    entry["symbol_id"]
+                        .as_str()
+                        .and_then(|id| enclosing_symbols.get(id))
+                        .and_then(|symbol| symbol["body"].as_str())
+                        .is_some_and(|body| body_defines_symbol(body, name))
+                })
+                .collect();
+        }
+    }
     match matches.as_slice() {
         [entry] => entry["symbol_id"]
             .as_str()
@@ -1169,10 +1236,11 @@ fn resolve_outline_selector<D: FnMut(&str, Value) -> ToolResponse>(
                 .into_iter()
                 .map(|entry| candidate_detail(pipeline.session, path, entry, &outline))
                 .collect::<Vec<_>>();
+            let hint = format_candidate_hint(&format!("Closest symbols in {path}."), &suggestions);
             let mut failure = Failure::new(
                 "target_not_found",
                 format!("no symbol matches {path}::{selector}"),
-                "Try a suggested handle or selector, or check the container path and symbol name.",
+                hint,
             );
             failure.detail = Some(Box::new(
                 json!({ "path": path, "suggestions": suggestions }),
@@ -1187,7 +1255,7 @@ fn resolve_outline_selector<D: FnMut(&str, Value) -> ToolResponse>(
             Failure::new(
                 "ambiguous_target",
                 format!("multiple symbols match {path}::{selector}"),
-                "Retry using a candidate's handle, selector, or symbol ID.",
+                "Multiple symbols match this selector.",
             ),
         )),
     }
@@ -1200,7 +1268,14 @@ fn selector_matches(entry: &Value, outline: &[Value], qualifier: Option<&str>, n
     let Some(qualifier) = qualifier else {
         return true;
     };
+    let raw_parent = entry["parent_id"].as_str().and_then(|parent_id| {
+        outline
+            .iter()
+            .find(|candidate| candidate["symbol_id"] == parent_id)
+            .and_then(|parent| parent["name"].as_str())
+    });
     entry["kind"] == qualifier
+        || raw_parent == Some(qualifier)
         || entry["namespace"].as_str().is_some_and(|namespace| {
             namespace == qualifier
                 || namespace.strip_suffix(qualifier).is_some_and(|prefix| {
@@ -1219,9 +1294,7 @@ fn parent_names<'a>(entry: &Value, outline: &'a [Value]) -> Option<(&'a str, Str
     let name = parent["name"].as_str()?;
     // The Rust adapter names impl containers impl_Type or impl_Trait_for_Type.
     let name = if parent["kind"] == "impl" {
-        let name = name.strip_prefix("impl_").unwrap_or(name);
-        let name = name.split_once('#').map_or(name, |(name, _)| name);
-        name.rsplit_once("_for_").map_or(name, |(_, name)| name)
+        strip_impl_target(name)
     } else {
         name
     };
@@ -1291,9 +1364,10 @@ fn ambiguous_candidates(
     matches.sort_unstable_by(|first, second| outline_order(first, second));
     let candidates: Vec<_> = matches
         .into_iter()
-        .take(3)
+        .take(MAX_ERROR_CANDIDATES)
         .map(|entry| candidate_detail(session, path, entry, outline))
         .collect();
+    failure.fix_hint = format_candidate_hint(&failure.fix_hint, &candidates);
     failure.detail = Some(Box::new(json!({
         "path": path,
         "total_candidates": total,
@@ -1327,9 +1401,14 @@ fn fuzzy_outline_matches<'a>(outline: &'a [Value], name: &str) -> Vec<&'a Value>
             .cmp(second_rank)
             .then_with(|| outline_order(first, second))
     });
+    if matches.is_empty() {
+        let mut fallback: Vec<_> = outline.iter().collect();
+        fallback.sort_unstable_by(|first, second| outline_order(first, second));
+        return fallback.into_iter().take(MAX_ERROR_CANDIDATES).collect();
+    }
     matches
         .into_iter()
-        .take(3)
+        .take(MAX_ERROR_CANDIDATES)
         .map(|(_, entry)| entry)
         .collect()
 }
@@ -1439,15 +1518,19 @@ fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
             }
             let symbols: Vec<_> = outline
                 .iter()
-                .take(3)
+                .take(MAX_ERROR_CANDIDATES)
                 .map(|entry| candidate_detail(pipeline.session, path, entry, &outline))
                 .collect();
+            let hint = format_candidate_hint(
+                "Check whitespace and split edits that span more than one symbol.",
+                &symbols,
+            );
             let mut failure = Failure::new(
                 "edit_target_not_found",
                 format!(
                     "old text does not match a single symbol or a unique import slice in {path}"
                 ),
-                "Check whitespace and split edits that span more than one symbol. Re-read the file to find exact text.",
+                hint,
             );
             failure.detail = Some(Box::new(json!({
                 "path": path, "total_symbols": outline.len(), "symbols": symbols,
@@ -1597,162 +1680,11 @@ fn split_test_cmd(cmd: &str) -> Result<Vec<String>, &'static str> {
     Ok(argv)
 }
 
-/// Canonical single-step staging tools whose compiler-backed advisory validation
-/// (`validate_scoped`) is deferred via [`StageMode::Deferred`] under SGP pipelines unless
-/// the step explicitly sets `"validate": true` (#313).
-pub(crate) const DEFERRED_STAGE_TOOLS: &[&str] = &[
-    "write_symbol",
-    "replace_in_symbol",
-    "create_symbol",
-    "delete_symbol",
-    "move_symbol",
-    "rename_symbol",
-    "delete_container",
-    "update_container_imports",
-];
-
-/// RAII drop guard restoring [`StageMode`] and rolling back the per-step checkpoint when a
-/// deferred staging call fails, returns early, or panics (#313).
-struct DeferredMcpStage<'a> {
-    server: &'a mut McpServer,
-    stage: Option<DeferredStage>,
-}
-
-/// Run ONE end-of-pipeline validation (`preview_tx`) when `validate: true` was requested and
-/// deferred staging steps ran without a subsequent `preview` or `commit` (#313).
-fn finish_deferred_validation<D: FnMut(&str, Value) -> ToolResponse>(
-    pipeline: &mut Pipeline<'_, D>,
-    validate_pipeline: bool,
-) -> Result<Option<Value>, Failure> {
-    if !validate_pipeline || !pipeline.staged_since_validation {
-        return Ok(None);
-    }
-    let Some(tx_id) = pipeline.tx.tx_id else {
-        return Ok(None);
-    };
-    let reply = pipeline.invoke("preview_tx", json!({ "tx_id": tx_id }));
-    let preview = check_reply("preview_tx", reply)?;
-    pipeline.staged_since_validation = false;
-    Ok(Some(preview))
-}
-
-impl Drop for DeferredMcpStage<'_> {
-    fn drop(&mut self) {
-        if let Some(stage) = self.stage.take() {
-            let _ = self.server.commit_engine.abandon_deferred(stage);
-        }
-    }
-}
-
-impl McpServer {
-    /// Execute a standalone `sgp` pipeline request on this server (#313).
-    pub(crate) fn handle_sgp(
-        &mut self,
-        store: &mut dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        req: &ToolRequest,
-    ) -> ToolResponse {
-        if !self.standalone_sgp {
-            return host_dispatch_required();
-        }
-        // Standalone sessions keep their `@sN` handles and active ref across calls (#240)
-        // on the session's bounded cursor (`max_sessions`, oldest session evicted first).
-        let mut state = std::mem::take(&mut self.session_cursor(&req.session_id).sgp);
-        let response = run_with_session(&req.params, &mut state, |tool, params| {
-            self.handle(
-                store,
-                adapter,
-                &ToolRequest {
-                    session_id: req.session_id.clone(),
-                    tool: tool.into(),
-                    params,
-                },
-            )
-        });
-        self.session_cursor(&req.session_id).sgp = state;
-        response
-    }
-
-    /// Execute one staging tool call with `validate: false` inside [`StageMode::Deferred`] via
-    /// `begin_deferred` / `finish_deferred(..., false)` with RAII drop restoration (#313).
-    ///
-    /// AST/parse/ref/contract extraction (`analyze_symbol`) and repository policy admission
-    /// (`check_staged_policy`) still run immediately and fail fast on denial, while
-    /// compiler-backed `validate_scoped` is skipped.
-    pub(crate) fn handle_deferred_stage_tool(
-        &mut self,
-        store: &mut dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        req: &ToolRequest,
-    ) -> ToolResponse {
-        let tx_id = crate::tx_param(&req.params);
-        if self.commit_engine.active_tx(tx_id).is_none() {
-            return self.handle_canonical_deferred_bypass(store, adapter, req);
-        }
-        let stage = match self.commit_engine.begin_deferred(tx_id) {
-            Ok(stage) => stage,
-            Err(error) => {
-                return ToolResponse {
-                    ok: false,
-                    warnings: WarningDelivery::default(),
-                    result: json!({ "error": error.to_string() }),
-                };
-            }
-        };
-        debug_assert_eq!(self.commit_engine.stage_mode(), StageMode::Deferred);
-        let mut guard = DeferredMcpStage {
-            server: self,
-            stage: Some(stage),
-        };
-        let mut response = guard.server.handle(store, adapter, req);
-        if !response.ok {
-            return response;
-        }
-        let Some(stage) = guard.stage.take() else {
-            return response;
-        };
-        if let Err(error) = guard
-            .server
-            .commit_engine
-            .finish_deferred(store, adapter, stage, false)
-        {
-            let mut detail = None;
-            let msg = Self::policy_tool_error(&mut detail, &error);
-            let mut result = json!({ "error": msg });
-            if let (Some(Value::Object(extra)), Value::Object(obj)) = (detail, &mut result) {
-                obj.extend(extra);
-            }
-            response.ok = false;
-            response.result = result;
-        }
-        response
-    }
-
-    fn handle_canonical_deferred_bypass(
-        &mut self,
-        store: &mut dyn ObjectStore,
-        adapter: &dyn LanguageAdapter,
-        req: &ToolRequest,
-    ) -> ToolResponse {
-        let mut stripped = req.clone();
-        if let Some(obj) = stripped.params.as_object_mut() {
-            obj.remove("validate");
-        }
-        self.handle(store, adapter, &stripped)
-    }
-}
-
-/// Whether `tool` supports deferred advisory validation via [`StageMode::Deferred`] (#313).
-#[must_use]
-pub(crate) fn is_deferred_stage_tool(tool: &str) -> bool {
-    DEFERRED_STAGE_TOOLS.contains(&tool)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{run, run_with_session};
     use crate::sgp_session::SgpSessionState;
-    use crate::{McpServer, ToolProfile, ToolRequest, ToolResponse};
+    use crate::{McpServer, ToolRequest, ToolResponse};
     use sace_adapter_text::TextAdapter;
     use sace_engine::{MemoryStore, WarningDelivery};
     use sace_model::{Container, Contract, DependencyEdge, EdgeKind, Snapshot, SymbolVersion};
@@ -1824,10 +1756,7 @@ mod tests {
             BTreeMap::from([("ctr_target".into(), target), ("ctr_caller".into(), other)]),
         );
         let (store, _) = MemoryStore::init_with_root(snapshot, "main");
-        (
-            McpServer::new(2, 10).with_tool_profile(ToolProfile::Sgp),
-            store,
-        )
+        (McpServer::new(2, 10), store)
     }
 
     fn call(
@@ -1850,23 +1779,6 @@ mod tests {
     fn successful(reply: ToolResponse) -> Value {
         assert!(reply.ok, "{}", reply.result);
         reply.result
-    }
-
-    #[test]
-    fn advertises_one_tool_in_under_two_kilobytes() {
-        let (mut server, mut store) = fixture(false);
-        let response = server
-            .handle_jsonrpc(
-                &mut store,
-                &TextAdapter::new(),
-                "sgp-test",
-                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            )
-            .expect("tools/list reply");
-        let list = &response["result"];
-        assert_eq!(list["tools"].as_array().expect("tools").len(), 1);
-        assert_eq!(list["tools"][0]["name"], "sgp");
-        assert!(list.to_string().len() < 2_000);
     }
 
     #[test]
@@ -2341,7 +2253,7 @@ mod tests {
 
     #[test]
     fn file_edit_reports_three_candidates_and_rejects_incomplete_reads() {
-        let outline: Vec<_> = (0..4)
+        let outline: Vec<_> = (0..6)
             .rev()
             .map(|index| {
                 json!({
@@ -2377,14 +2289,16 @@ mod tests {
             } else {
                 let error = &reply.result["error"];
                 assert_eq!(error["code"], "ambiguous_edit_target");
-                assert_eq!(error["detail"]["total_candidates"], 4);
+                assert_eq!(error["detail"]["total_candidates"], 6);
                 let candidates = error["detail"]["candidates"]
                     .as_array()
                     .expect("candidates");
-                assert_eq!(candidates.len(), 3);
+                assert_eq!(candidates.len(), 5);
                 assert_eq!(candidates[0]["symbol_id"], "id0");
                 assert_eq!(candidates[0]["selector"], "file.rs::value::fn0");
-                assert_eq!(candidates[2]["handle"], "@s3");
+                assert_eq!(candidates[4]["handle"], "@s5");
+                let hint = error["fix_hint"].as_str().expect("fix_hint");
+                assert!(hint.contains("@s1 (file.rs::value::fn0)"), "{hint}");
             }
         }
     }
@@ -2483,6 +2397,8 @@ mod tests {
         assert_eq!(suggestions[0]["selector"], "file::Parent::method");
         assert_eq!(suggestions[1]["selector"], "file::Other::method");
         assert_eq!(suggestions[2]["handle"], "@s3");
+        let hint = typo.result["error"]["fix_hint"].as_str().expect("fix_hint");
+        assert!(hint.contains("@s1 (file::Parent::method)"), "{hint}");
     }
 
     #[test]
@@ -2588,6 +2504,7 @@ mod tests {
             },
             warnings: WarningDelivery::default(),
             active_siblings: None,
+            lease: None,
             session: &mut session,
             active_ref: "main".into(),
             created_branch: false,
@@ -2927,52 +2844,6 @@ mod tests {
         });
         assert_eq!(reply.result["error"]["code"], "invalid_arguments");
     }
-
-    #[test]
-    fn stdio_boundary_enforces_the_sgp_profile_only_when_asked() {
-        let jsonrpc = |server: &mut McpServer, store: &mut MemoryStore, name: &str, args: Value| {
-            server
-                .handle_jsonrpc(
-                    store,
-                    &TextAdapter::new(),
-                    "sgp-test",
-                    &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                            "params": {"name": name, "arguments": args}}),
-                )
-                .expect("reply")
-        };
-        let (server, mut store) = fixture(false);
-        let mut enforced = server.with_enforce_tool_profile(true);
-        for tool in ["head", "read_container", "write_file"] {
-            let refused = jsonrpc(&mut enforced, &mut store, tool, json!({}));
-            assert_eq!(
-                refused["error"]["code"],
-                crate::SGP_ONLY_ERROR_CODE,
-                "{refused}"
-            );
-            let message = refused["error"]["message"].as_str().expect("message");
-            assert!(message.contains(&format!("`{tool}`")), "{message}");
-            assert!(message.contains("`sgp` profile"), "{message}");
-        }
-        let ran = jsonrpc(
-            &mut enforced,
-            &mut store,
-            "sgp",
-            json!({"steps": [{"op": "head"}, {"op": "read", "target": "target.txt::down"}]}),
-        );
-        assert_eq!(ran["result"]["isError"], false, "{ran}");
-        // Embedded hosts (sace-server's backend) keep dispatching canonical tools.
-        let (mut embedded, mut store) = fixture(false);
-        let head = jsonrpc(&mut embedded, &mut store, "head", json!({}));
-        assert_eq!(head["result"]["isError"], false, "{head}");
-        // Explicit non-sgp profiles stay an escape hatch even when enforcing.
-        let (server, mut store) = fixture(false);
-        let mut core = server
-            .with_tool_profile(ToolProfile::Core)
-            .with_enforce_tool_profile(true);
-        let head = jsonrpc(&mut core, &mut store, "head", json!({}));
-        assert_eq!(head["result"]["isError"], false, "{head}");
-    }
 }
 
 /// Execute an SGP pipeline with the hosted test queue available for staged transactions.
@@ -3000,6 +2871,7 @@ fn run_pipeline(
         tx: TxOptions::default(),
         warnings: WarningDelivery::default(),
         active_siblings: None,
+        lease: None,
         session,
         active_ref,
         created_branch: false,
@@ -3985,5 +3857,538 @@ mod red_team_backpressure_tests {
         );
         assert_eq!(reply.result["tx_alive"], json!(false));
         assert_eq!(reply.result["error"]["code"], json!("step_failed"));
+    }
+}
+
+/// Canonical single-step staging tools whose compiler-backed advisory validation
+/// (`validate_scoped`) is deferred via [`StageMode::Deferred`] under SGP pipelines unless
+/// the step explicitly sets `"validate": true` (#313).
+pub(crate) const DEFERRED_STAGE_TOOLS: &[&str] = &[
+    "write_symbol",
+    "replace_in_symbol",
+    "create_symbol",
+    "delete_symbol",
+    "move_symbol",
+    "rename_symbol",
+    "delete_container",
+    "update_container_imports",
+];
+
+/// Whether `tool` supports deferred advisory validation via [`StageMode::Deferred`] (#313).
+#[must_use]
+pub(crate) fn is_deferred_stage_tool(tool: &str) -> bool {
+    DEFERRED_STAGE_TOOLS.contains(&tool)
+}
+
+/// RAII drop guard restoring [`StageMode`] and rolling back the per-step checkpoint when a
+/// deferred staging call fails, returns early, or panics (#313).
+struct DeferredMcpStage<'a> {
+    server: &'a mut McpServer,
+    stage: Option<DeferredStage>,
+}
+
+impl Drop for DeferredMcpStage<'_> {
+    fn drop(&mut self) {
+        if let Some(stage) = self.stage.take() {
+            let _ = self.server.commit_engine.abandon_deferred(stage);
+        }
+    }
+}
+
+impl McpServer {
+    /// Execute a standalone `sgp` pipeline request on this server (#313).
+    pub(crate) fn handle_sgp(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        if !self.standalone_sgp {
+            return host_dispatch_required();
+        }
+        // Standalone sessions keep their `@sN` handles and active ref across calls (#240)
+        // on the session's bounded cursor (`max_sessions`, oldest session evicted first).
+        let mut state = std::mem::take(&mut self.session_cursor(&req.session_id).sgp);
+        let response = run_with_session(&req.params, &mut state, |tool, params| {
+            self.handle(
+                store,
+                adapter,
+                &ToolRequest {
+                    session_id: req.session_id.clone(),
+                    tool: tool.into(),
+                    params,
+                },
+            )
+        });
+        self.session_cursor(&req.session_id).sgp = state;
+        response
+    }
+
+    /// Execute one staging tool call with `validate: false` inside [`StageMode::Deferred`] via
+    /// `begin_deferred` / `finish_deferred(..., false)` with RAII drop restoration (#313).
+    ///
+    /// AST/parse/ref/contract extraction (`analyze_symbol`) and repository policy admission
+    /// (`check_staged_policy`) still run immediately and fail fast on denial, while
+    /// compiler-backed `validate_scoped` is skipped.
+    pub(crate) fn handle_deferred_stage_tool(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        let tx_id = crate::tx_param(&req.params);
+        if self.commit_engine.active_tx(tx_id).is_none() {
+            return self.handle_canonical_deferred_bypass(store, adapter, req);
+        }
+        let stage = match self.commit_engine.begin_deferred(tx_id) {
+            Ok(stage) => stage,
+            Err(error) => {
+                return ToolResponse {
+                    ok: false,
+                    warnings: WarningDelivery::default(),
+                    result: json!({ "error": error.to_string() }),
+                };
+            }
+        };
+        debug_assert_eq!(self.commit_engine.stage_mode(), StageMode::Deferred);
+        let mut guard = DeferredMcpStage {
+            server: self,
+            stage: Some(stage),
+        };
+        let mut response = guard.server.handle(store, adapter, req);
+        if !response.ok {
+            return response;
+        }
+        let Some(stage) = guard.stage.take() else {
+            return response;
+        };
+        if let Err(error) = guard
+            .server
+            .commit_engine
+            .finish_deferred(store, adapter, stage, false)
+        {
+            let mut detail = None;
+            let msg = Self::policy_tool_error(&mut detail, &error);
+            let mut result = json!({ "error": msg });
+            if let (Some(Value::Object(extra)), Value::Object(obj)) = (detail, &mut result) {
+                obj.extend(extra);
+            }
+            response.ok = false;
+            response.result = result;
+        }
+        response
+    }
+
+    fn handle_canonical_deferred_bypass(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        let mut stripped = req.clone();
+        if let Some(obj) = stripped.params.as_object_mut() {
+            obj.remove("validate");
+        }
+        self.handle(store, adapter, &stripped)
+    }
+}
+
+/// Run ONE end-of-pipeline validation (`preview_tx`) when `validate: true` was requested and
+/// deferred staging steps ran without a subsequent `preview` or `commit` (#313).
+fn finish_deferred_validation<D: FnMut(&str, Value) -> ToolResponse>(
+    pipeline: &mut Pipeline<'_, D>,
+    validate_pipeline: bool,
+) -> Result<Option<Value>, Failure> {
+    if !validate_pipeline || !pipeline.staged_since_validation {
+        return Ok(None);
+    }
+    let Some(tx_id) = pipeline.tx.tx_id else {
+        return Ok(None);
+    };
+    let reply = pipeline.invoke("preview_tx", json!({ "tx_id": tx_id }));
+    let preview = check_reply("preview_tx", reply)?;
+    pipeline.staged_since_validation = false;
+    Ok(Some(preview))
+}
+
+/// Maximum number of closest/ambiguous symbol handles minted in error details and hints.
+const MAX_ERROR_CANDIDATES: usize = 5;
+
+/// Symbol kinds that can enclose nested declarations (such as `mod tests` or `impl Type`).
+const ENCLOSING_KINDS: &[&str] = &[
+    "mod",
+    "module",
+    "impl",
+    "class",
+    "namespace",
+    "trait",
+    "interface",
+];
+
+fn strip_impl_target(raw: &str) -> &str {
+    let stripped = raw.strip_prefix("impl_").unwrap_or(raw);
+    let stripped = stripped.split_once('#').map_or(stripped, |(name, _)| name);
+    stripped
+        .rsplit_once("_for_")
+        .map_or(stripped, |(_, target)| target)
+}
+
+fn looks_like_container_path(target: &str) -> bool {
+    !target.starts_with("@s")
+        && !target.starts_with("sym_")
+        && !target.contains("::")
+        && (target.contains('/') || target.contains('.'))
+}
+
+fn fallback_outline_matches(entry: &Value, qualifier: Option<&str>, name: &str) -> bool {
+    let Some(entry_name) = entry["name"].as_str() else {
+        return false;
+    };
+    match qualifier {
+        None => {
+            entry_name
+                .strip_suffix(name)
+                .is_some_and(|prefix| prefix.ends_with("::"))
+                || entry_name.strip_prefix("impl_") == Some(name)
+                || (entry["kind"] == "impl" && strip_impl_target(entry_name) == name)
+        }
+        Some(qualifier) => {
+            let full_name = format!("{qualifier}::{name}");
+            entry_name == full_name
+                || entry_name
+                    .strip_suffix(&full_name)
+                    .is_some_and(|prefix| prefix.ends_with("::"))
+        }
+    }
+}
+
+fn enclosing_matches_qualifier(entry: &Value, qualifier: &str) -> bool {
+    let entry_name = entry["name"].as_str().unwrap_or_default();
+    let last = qualifier
+        .rsplit_once("::")
+        .map_or(qualifier, |(_, tail)| tail);
+    let first = qualifier
+        .split_once("::")
+        .map_or(qualifier, |(head, _)| head);
+    if entry_name == qualifier || entry_name == last || entry_name == first {
+        return true;
+    }
+    if entry["kind"] == "impl" {
+        let target = strip_impl_target(entry_name);
+        if target == qualifier || target == last {
+            return true;
+        }
+    }
+    entry["namespace"].as_str() == Some(qualifier)
+}
+
+/// Whether `body` contains a declaration of `name` (e.g. `fn name`, `def name`, `struct name`).
+fn body_defines_symbol(body: &str, name: &str) -> bool {
+    const DECL_KEYWORDS: &[&str] = &[
+        "fn",
+        "def",
+        "function",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "class",
+        "interface",
+    ];
+    if name.is_empty() {
+        return false;
+    }
+    let is_ident = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || (trimmed.starts_with('#') && !trimmed.starts_with("#[")) {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(pos) = rest.find(name) {
+            let before = &rest[..pos];
+            let after = &rest[pos + name.len()..];
+            let left_ok = before.chars().next_back().is_none_or(|ch| !is_ident(ch));
+            let right_ok = after.chars().next().is_none_or(|ch| !is_ident(ch));
+            if left_ok && right_ok && !before.contains("//") {
+                let prev = before.trim_end().rsplit(char::is_whitespace).next();
+                if prev.is_some_and(|tok| DECL_KEYWORDS.contains(&tok)) {
+                    return true;
+                }
+            }
+            rest = &rest[pos + name.len()..];
+        }
+    }
+    false
+}
+
+fn format_candidate_hint(prefix: &str, candidates: &[Value]) -> String {
+    let items: Vec<String> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let handle = candidate["handle"].as_str()?;
+            let selector = candidate["selector"].as_str()?;
+            Some(format!("{handle} ({selector})"))
+        })
+        .collect();
+    if items.is_empty() {
+        prefix.to_owned()
+    } else {
+        let first_handle = candidates
+            .first()
+            .and_then(|candidate| candidate["handle"].as_str())
+            .unwrap_or("@s1");
+        format!(
+            "{prefix} Candidates: {}. Retry with `sgp read {first_handle}` or one of these handles/selectors.",
+            items.join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod target_resolution_314_tests {
+    use super::{run, run_with_session};
+    use crate::ToolResponse;
+    use crate::sgp_session::SgpSessionState;
+    use sace_engine::WarningDelivery;
+    use serde_json::{Value, json};
+
+    fn ok(result: Value) -> ToolResponse {
+        ToolResponse {
+            ok: true,
+            warnings: WarningDelivery::default(),
+            result,
+        }
+    }
+
+    #[test]
+    fn resolves_nested_mod_impl_suffix_and_raw_impl_selectors() {
+        let outline = json!([
+            {"symbol_id": "sym_impl", "kind": "impl", "namespace": "impl", "name": "impl_Engine"},
+            {"symbol_id": "sym_tests", "kind": "mod", "namespace": "mod", "name": "tests"},
+            {"symbol_id": "sym_qual", "kind": "function", "namespace": "value", "name": "Widget::render"},
+            {"symbol_id": "sym_child", "kind": "function", "namespace": "value", "name": "boot"},
+        ]);
+        let mock = |tool: &str, params: Value| match tool {
+            "read_container" => ok(json!({"outline": outline})),
+            "read_symbols" => {
+                let ids = params["symbol_ids"].as_array().expect("symbol_ids");
+                let rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| match id.as_str().unwrap_or_default() {
+                        "sym_impl" => json!({"symbol": {
+                            "symbol_id": "sym_impl",
+                            "body": "impl Engine {\n    pub fn execute_plan(&self) {}\n}",
+                            "alive": true,
+                        }}),
+                        "sym_tests" => json!({"symbol": {
+                            "symbol_id": "sym_tests",
+                            "body": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn nested_regression() {}\n}",
+                            "alive": true,
+                        }}),
+                        "sym_child" => json!({"symbol": {
+                            "symbol_id": "sym_child",
+                            "parent_id": "sym_impl",
+                            "body": "fn boot() {}",
+                            "alive": true,
+                        }}),
+                        other => json!({"symbol": {
+                            "symbol_id": other,
+                            "body": "fn other() {}",
+                            "alive": true,
+                        }}),
+                    })
+                    .collect();
+                ok(json!({"symbols": rows}))
+            }
+            other => panic!("unexpected {other}"),
+        };
+
+        for (selector, expected_id) in [
+            ("src/lib.rs::Engine", "sym_impl"),
+            ("src/lib.rs::impl_Engine::boot", "sym_child"),
+            ("src/lib.rs::Engine::execute_plan", "sym_impl"),
+            ("src/lib.rs::execute_plan", "sym_impl"),
+            ("src/lib.rs::tests::nested_regression", "sym_tests"),
+            ("src/lib.rs::nested_regression", "sym_tests"),
+            ("src/lib.rs::Widget::render", "sym_qual"),
+            ("src/lib.rs::render", "sym_qual"),
+        ] {
+            let reply = run(
+                &json!({"steps": [{"op": "read", "target": selector}]}),
+                mock,
+            );
+            assert!(reply.ok, "{selector}: {}", reply.result);
+            assert_eq!(
+                reply.result["steps"][0]["result"]["symbol_ids"],
+                json!([expected_id]),
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn enclosing_body_resolution_fails_closed_when_ambiguous() {
+        let outline = json!([
+            {"symbol_id": "sym_mod_a", "kind": "mod", "namespace": "mod", "name": "mod_a"},
+            {"symbol_id": "sym_mod_b", "kind": "mod", "namespace": "mod", "name": "mod_b"},
+        ]);
+        let mut session = SgpSessionState::default();
+        let mock = |tool: &str, params: Value| match tool {
+            "read_container" => ok(json!({"outline": outline})),
+            "read_symbols" => {
+                let ids = params["symbol_ids"].as_array().expect("symbol_ids");
+                let rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| {
+                        json!({"symbol": {
+                            "symbol_id": id,
+                            "body": "mod m { fn shared_helper() {} }",
+                            "alive": true,
+                        }})
+                    })
+                    .collect();
+                ok(json!({"symbols": rows}))
+            }
+            other => panic!("unexpected {other}"),
+        };
+        let err = run_with_session(
+            &json!({"steps": [{"op": "read", "target": "src/lib.rs::shared_helper"}]}),
+            &mut session,
+            mock,
+        );
+        assert!(!err.ok);
+        assert_eq!(err.result["error"]["code"], "ambiguous_target");
+        let hint = err.result["error"]["fix_hint"].as_str().expect("fix_hint");
+        assert!(hint.contains("@s1") && hint.contains("@s2"), "{hint}");
+        // Live handles minted in the error work immediately on the next step.
+        let follow_up = run_with_session(
+            &json!({"steps": [{"op": "read", "target": "@s2"}]}),
+            &mut session,
+            mock,
+        );
+        assert!(follow_up.ok, "{}", follow_up.result);
+        assert_eq!(
+            follow_up.result["steps"][0]["result"]["symbol_ids"],
+            json!(["sym_mod_b"])
+        );
+    }
+
+    #[test]
+    fn container_scoped_edit_accepts_path_in_target_and_fails_closed_with_live_handles() {
+        let outline = json!([
+            {"symbol_id": "sym_a", "kind": "function", "namespace": "value", "name": "alpha"},
+            {"symbol_id": "sym_b", "kind": "function", "namespace": "value", "name": "beta"},
+        ]);
+        let mut session = SgpSessionState::default();
+        let mock = |tool: &str, params: Value| match tool {
+            "begin_tx" => ok(json!({"tx_id": 11})),
+            "read_container" => ok(json!({"outline": outline})),
+            "read_symbols" => ok(json!({"symbols": [
+                {"symbol": {"symbol_id": "sym_a", "body": "fn alpha() { shared(); unique_a(); }", "alive": true}},
+                {"symbol": {"symbol_id": "sym_b", "body": "fn beta() { shared(); unique_b(); }", "alive": true}},
+            ]})),
+            "replace_in_symbol" => ok(json!({
+                "symbol_id": params["symbol_id"],
+                "staged": true,
+            })),
+            "abort" => ok(json!({})),
+            other => panic!("unexpected {other}"),
+        };
+
+        // Unique old text using `target: "src/lib.rs"` resolves directly to `sym_b`.
+        let unique = run_with_session(
+            &json!({"steps": [{"op": "edit", "target": "src/lib.rs", "old": "unique_b()", "new": "updated_b()"}]}),
+            &mut session,
+            mock,
+        );
+        assert!(unique.ok, "{}", unique.result);
+        assert_eq!(
+            unique.result["steps"][0]["result"]["routed_symbol_id"],
+            "sym_b"
+        );
+
+        // Non-unique old text fails closed with minted live handles in detail + fix_hint.
+        let mut session2 = SgpSessionState::default();
+        let ambig = run_with_session(
+            &json!({"steps": [{"op": "edit", "path": "src/lib.rs", "old": "shared()", "new": "next()"}]}),
+            &mut session2,
+            mock,
+        );
+        assert!(!ambig.ok);
+        assert_eq!(ambig.result["error"]["code"], "ambiguous_edit_target");
+        let hint = ambig.result["error"]["fix_hint"]
+            .as_str()
+            .expect("fix_hint");
+        assert!(hint.contains("@s1") && hint.contains("@s2"), "{hint}");
+        let retry = run_with_session(
+            &json!({"steps": [{"op": "edit", "target": "@s1", "old": "shared()", "new": "next()"}]}),
+            &mut session2,
+            mock,
+        );
+        assert!(retry.ok, "{}", retry.result);
+        assert_eq!(retry.result["steps"][0]["result"]["symbol_id"], "sym_a");
+    }
+
+    #[test]
+    fn target_not_found_mints_top_five_live_handles_even_with_zero_fuzzy_matches() {
+        let outline: Vec<_> = (1..=7)
+            .map(|idx| {
+                json!({
+                    "symbol_id": format!("sym_{idx}"),
+                    "kind": "function",
+                    "namespace": "value",
+                    "name": format!("handler_{idx}"),
+                })
+            })
+            .collect();
+        let mut session = SgpSessionState::default();
+        let mock = |tool: &str, params: Value| match tool {
+            "read_container" => ok(json!({"outline": outline})),
+            "read_symbols" => {
+                let ids = params["symbol_ids"].as_array().expect("symbol_ids");
+                let rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| json!({"symbol": {"symbol_id": id, "body": "fn x() {}", "alive": true}}))
+                    .collect();
+                ok(json!({"symbols": rows}))
+            }
+            other => panic!("unexpected {other}"),
+        };
+
+        let miss = run_with_session(
+            &json!({"steps": [{"op": "read", "target": "src/lib.rs::zzzz_totally_unrelated"}]}),
+            &mut session,
+            mock,
+        );
+        assert!(!miss.ok);
+        assert_eq!(miss.result["error"]["code"], "target_not_found");
+        let suggestions = miss.result["error"]["detail"]["suggestions"]
+            .as_array()
+            .expect("suggestions");
+        assert_eq!(suggestions.len(), 5);
+        assert_eq!(suggestions[0]["handle"], "@s1");
+        assert_eq!(suggestions[4]["handle"], "@s5");
+        let hint = miss.result["error"]["fix_hint"].as_str().expect("fix_hint");
+        assert!(
+            hint.contains("@s1 (src/lib.rs::value::handler_1)"),
+            "{hint}"
+        );
+        assert!(hint.contains("sgp read @s1"), "{hint}");
+
+        // Immediately reading `@s1` on the same session succeeds with zero extra search.
+        let direct = run_with_session(
+            &json!({"steps": [{"op": "read", "target": "@s1"}]}),
+            &mut session,
+            mock,
+        );
+        assert!(direct.ok, "{}", direct.result);
+        assert_eq!(
+            direct.result["steps"][0]["result"]["symbol_ids"],
+            json!(["sym_1"])
+        );
     }
 }

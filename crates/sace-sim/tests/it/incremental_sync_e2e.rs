@@ -168,7 +168,7 @@ fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_incsync_{tag}_{}", unique_suffix()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    fs::canonicalize(&dir).unwrap()
+    sace_host::canonical_plain(&dir).unwrap()
 }
 
 fn git(dir: &Path, args: &[&str]) {

@@ -32,6 +32,7 @@ fn free_port() -> u16 {
 /// One buffered HTTP/1.1 response.
 struct Reply {
     status: u16,
+    #[allow(dead_code)]
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -45,6 +46,7 @@ impl Reply {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
+    #[allow(dead_code)]
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -210,40 +212,14 @@ impl Server {
         self.request("POST", &format!("/v1/repos/{repo}/deps"), token, Some(body))
     }
 
-    /// `initialize` an MCP session on `repo`, then `tools/call` `tool`. Returns (HTTP status,
-    /// JSON-RPC reply).
-    fn mcp_call(&self, repo: &str, token: &str, tool: &str, arguments: &Value) -> (u16, Value) {
-        let path = format!("/v1/repos/{repo}/mcp");
-        let accept = [("Accept", "application/json, text/event-stream")];
-        let init = json!({
-            "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26", "capabilities": {},
-                        "clientInfo": { "name": "e2e", "version": "1" } },
-        });
+    /// Direct `POST /v1/repos/{repo}/sgp` pipeline request.
+    fn sgp_call(&self, repo: &str, token: &str, pipeline: &Value) -> (u16, Value) {
+        let path = format!("/v1/repos/{repo}/sgp");
         let reply = self
-            .try_request("POST", &path, Some(token), &accept, Some(&init))
-            .unwrap();
-        assert_eq!(reply.status, 200, "initialize: {}", reply.text());
-        let session = reply.header("mcp-session-id").unwrap().to_string();
-        let call = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
-        let headers = [accept[0], ("Mcp-Session-Id", session.as_str())];
-        let reply = self
-            .try_request("POST", &path, Some(token), &headers, Some(&call))
+            .try_request("POST", &path, Some(token), &[], Some(pipeline))
             .unwrap();
         (reply.status, reply.json())
     }
-}
-
-/// The JSON payload of a successful MCP `tools/call` reply.
-fn tool_payload(rpc: &Value) -> Value {
-    assert!(rpc.get("error").is_none(), "rpc error: {rpc}");
-    let result = &rpc["result"];
-    assert_ne!(result["isError"], true, "tool error: {rpc}");
-    let text = result["content"][0]["text"].as_str().unwrap();
-    serde_json::from_str(text).unwrap()
 }
 
 #[test]
@@ -289,13 +265,21 @@ fn new_projects_are_zero_git_listed_and_served_over_mcp_at_once() {
         assert_eq!(repo["git"], false);
         assert!(repo["commit_id"].as_str().is_some_and(|id| !id.is_empty()));
         let root = PathBuf::from(repo["repo_root"].as_str().unwrap());
-        assert_eq!(root, std::fs::canonicalize(projects.join(&name)).unwrap());
+        assert_eq!(
+            root,
+            sace_host::canonical_plain(&projects.join(&name)).unwrap()
+        );
         assert!(root.join(marker).is_file(), "{template}: {marker}");
         assert!(!root.join(".git").exists(), "{template}: zero Git");
 
-        let (status, rpc) = server.mcp_call(&name, &server.reader, "list_containers", &json!({}));
-        assert_eq!(status, 200, "{rpc}");
-        let listed = tool_payload(&rpc).to_string();
+        let (status, body) = server.sgp_call(
+            &name,
+            &server.reader,
+            &json!({ "steps": [{ "op": "list" }] }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        let listed = body["result"]["steps"][0]["result"].to_string();
         assert!(listed.contains(marker), "{template}: {listed}");
     }
     let status = server.request("GET", "/v1/status", &server.admin, None);
@@ -416,17 +400,10 @@ fn deps_route_and_install_packages_commit_manifest_and_lockfile_offline() {
     let add = json!({ "action": "add", "packages": ["left-pad@^1.3.0"], "manager": "pnpm" });
     let denied = server.deps(repo, &server.reader, &add);
     assert_eq!(denied.status, 403, "{}", denied.text());
-    let (status, rpc) = server.mcp_call(repo, &server.reader, "install_packages", &add);
-    assert_eq!(status, 403, "{rpc}");
     for hostile in [json!(["--evil-flag"]), json!(["; rm -rf /"])] {
         let body = json!({ "action": "add", "packages": hostile, "manager": "pnpm" });
         let reply = server.deps(repo, &server.committer, &body);
         assert_eq!(reply.status, 400, "{hostile}: {}", reply.text());
-        let (_, rpc) = server.mcp_call(repo, &server.admin, "install_packages", &body);
-        assert!(
-            rpc.get("error").is_some() || rpc["result"]["isError"] == true,
-            "{hostile}: {rpc}"
-        );
     }
     assert!(
         !log.exists(),
@@ -448,10 +425,10 @@ fn deps_route_and_install_packages_commit_manifest_and_lockfile_offline() {
     assert!(on_main(&server, repo, "left-pad", "pnpm-lock.yaml"));
 
     let remove = json!({ "action": "remove", "packages": ["left-pad"], "manager": "pnpm" });
-    let (status, rpc) = server.mcp_call(repo, &server.admin, "install_packages", &remove);
-    assert_eq!(status, 200, "{rpc}");
-    let removed = tool_payload(&rpc);
-    let removed = removed.get("result").unwrap_or(&removed);
+    let reply = server.deps(repo, &server.admin, &remove);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let removed_body = reply.json();
+    let removed = removed_body.get("result").unwrap_or(&removed_body);
     let commit = removed["commit_id"].as_str().unwrap().to_string();
     assert_eq!(
         removed["updated_files"],

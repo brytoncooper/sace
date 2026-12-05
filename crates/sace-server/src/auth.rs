@@ -496,11 +496,11 @@ fn sha256_hex(raw_token: &str) -> String {
     to_hex(&Sha256::digest(raw_token.as_bytes()))
 }
 
-/// `N` bytes from the OS CSPRNG, through the `ring` provider `rustls` already links, so it
+/// `N` bytes from the OS CSPRNG, through the `aws-lc-rs` provider `rustls` already links, so it
 /// works on Linux, macOS and Windows alike (Windows has no `/dev/urandom`).
 fn os_random<const N: usize>() -> Result<[u8; N], AuthError> {
     let mut buf = [0u8; N];
-    rustls::crypto::ring::default_provider()
+    crate::tls::default_crypto_provider()
         .secure_random
         .fill(&mut buf)
         .map_err(|_| std::io::Error::other("the OS random number generator is unavailable"))?;

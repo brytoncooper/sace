@@ -613,9 +613,7 @@ impl RealHost {
     }
 
     fn doctor_config(&self) -> DoctorConfig {
-        let mut doctor = self.cfg.doctor.clone();
-        doctor.proxy_exe.clone_from(&self.cfg.binary);
-        doctor
+        self.cfg.doctor.clone()
     }
 
     fn take_lock(&mut self) -> Result<(), String> {
@@ -1076,7 +1074,7 @@ fn short(sha: &str) -> &str {
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
+    match (sace_host::canonical_plain(a), sace_host::canonical_plain(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
@@ -1104,13 +1102,13 @@ fn run_to_completion(command: &[String]) -> Result<(), String> {
 
 /// `/healthz` answers 2xx.
 async fn probe_health(doctor: &DoctorConfig) -> bool {
-    let cfg = crate::proxy::ProxyConfig {
+    let cfg = crate::http_client::HttpClientConfig {
         endpoint_url: doctor.url.clone(),
         bearer_token: doctor.token.clone(),
         ca_pem: doctor.ca_pem.clone(),
         max_retries: 0,
     };
-    let Ok(client) = crate::proxy::HttpMcpClient::new(&cfg) else {
+    let Ok(client) = crate::http_client::HttpClient::new(&cfg) else {
         return false;
     };
     let url = format!("{}/healthz", doctor.url.trim_end_matches('/'));

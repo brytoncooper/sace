@@ -137,10 +137,10 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Fill `buf` from the operating system's CSPRNG (via the `rustls` ring provider the server
+/// Fill `buf` from the operating system's CSPRNG (via the `rustls` `aws-lc-rs` provider the server
 /// already links for TLS).
 fn fill_random(buf: &mut [u8]) -> Result<(), SessionKeyError> {
-    rustls::crypto::ring::default_provider()
+    crate::tls::default_crypto_provider()
         .secure_random
         .fill(buf)
         .map_err(|_| SessionKeyError::Random)

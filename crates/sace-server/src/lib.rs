@@ -15,13 +15,12 @@ pub(crate) mod git_resolve;
 pub mod group_commit;
 pub(crate) mod history_api;
 pub mod hot_swap;
+pub mod http_client;
 pub mod in_process;
-pub mod mcp_http;
 pub mod metrics;
 pub mod pressure;
 pub mod project_new;
 pub mod promote;
-pub mod proxy;
 pub mod registry;
 pub mod reload;
 pub mod remote_worker;
@@ -31,6 +30,7 @@ pub mod rest;
 pub mod scheduler;
 pub mod service;
 pub mod session_token;
+pub mod sgp_http;
 mod status_ui;
 pub mod telemetry;
 pub mod tls;
@@ -62,10 +62,6 @@ pub struct ServerConfig {
     pub tx_warn_threshold: usize,
     /// See [`registry::RegistryConfig::test_slots_per_repo`] (`serve --test-slots`).
     pub test_slots_per_repo: usize,
-    /// Default MCP tool profile (`serve --tool-profile` / `SACE_TOOL_PROFILE`, #72; `sgp` unless
-    /// set); a request's `?profile=` overrides it. Under `sgp`, external `tools/call` accepts only
-    /// `sgp`; other profiles only shrink `tools/list`. Never widens which tools a role may call.
-    pub tool_profile: sace_mcp::ToolProfile,
     /// `serve --memory-budget-mb`: static `MemoryBudget` of the `Compile` / `Test` lanes in MiB
     /// (`None` = auto-detect, [`pressure::detect_static_budget_mb`]).
     pub memory_budget_mb: Option<u64>,
@@ -93,7 +89,6 @@ impl Default for ServerConfig {
             two_phase_max_symbols: registry::DEFAULT_TWO_PHASE_MAX_SYMBOLS,
             tx_warn_threshold: sace_mcp::stage_batch::DEFAULT_TX_WARN_THRESHOLD,
             test_slots_per_repo: default_test_slots(),
-            tool_profile: sace_mcp::ToolProfile::default(),
             memory_budget_mb: None,
             group_commit_window_ms: group_commit::DEFAULT_GROUP_COMMIT_WINDOW_MS,
             group_commit_max_batch: group_commit::DEFAULT_GROUP_COMMIT_MAX_BATCH,
@@ -303,7 +298,7 @@ pub fn build_router(state: AppState) -> Router {
     };
     Router::new()
         .merge(rest::routes())
-        .merge(mcp_http::routes_with(state.session_signer.clone()))
+        .merge(sgp_http::routes())
         .merge(delta::routes())
         .merge(delta::routes_with::<AppState>(delta_backend))
         .merge(events::routes())

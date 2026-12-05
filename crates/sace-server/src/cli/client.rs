@@ -1,33 +1,25 @@
-//! The one HTTP client every `sace` subcommand uses to reach a SACE daemon (#251).
+//! The one HTTP client every `sace` and `sgp` subcommand uses to reach a SACE daemon (#251).
 //!
 //! [`LocalDaemonClient`] owns daemon discovery (`SACE_LOCAL_BIND`, else `127.0.0.1:8442`), token
 //! resolution (`--token`, `$SACE_TOKEN`, `--token-file`, `~/.sace/local-admin.token`), the JSON
-//! request helpers, and the translation of transport, timeout and authentication failures into
-//! one friendly message, so no subcommand prints a raw `connection refused (os error 111)`.
-//! A `--url` / `--server` / invitation target goes through the same client and messages.
+//! request helpers, direct `POST /v1/repos/{repo}/sgp` dispatch, and the translation of
+//! transport, timeout and authentication failures into one friendly message.
 
 use super::Result;
 use super::options::Options;
-use crate::proxy::{HttpMcpClient, ProxyConfig, ProxyError};
-use http::StatusCode;
+use crate::http_client::{HttpClient, HttpClientConfig, HttpClientError};
+use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Address of the managed local daemon when `SACE_LOCAL_BIND` is unset.
 const DEFAULT_BIND: &str = "127.0.0.1:8442";
-/// Overrides the managed local daemon's loopback address.
 pub(super) const BIND_ENV: &str = "SACE_LOCAL_BIND";
-/// Bearer token used when `--token` is not given.
 pub(super) const TOKEN_ENV: &str = "SACE_TOKEN";
-/// The local daemon's admin token, written by `sace up`.
 const ADMIN_TOKEN_FILE: &str = "local-admin.token";
-/// How long `sace status` waits for the local daemon before calling it unresponsive.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Prefix of every "the local daemon is not usable" message.
 const NOT_CONNECTED: &str = "not connected to SACE";
-/// Remedy appended to every local-daemon message.
 const RUN_UP: &str = "run `sace up` in this repository first";
 
 /// The managed local daemon's loopback address (`SACE_LOCAL_BIND`, else `127.0.0.1:8442`).
@@ -84,7 +76,6 @@ fn resolve_token(home: &Path, explicit: Option<&str>) -> Result<String> {
     }
 }
 
-/// Where a command sends its requests: the local daemon (default) or `--url`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Remote<'a> {
     pub url: Option<&'a str>,
@@ -92,7 +83,6 @@ pub(super) struct Remote<'a> {
     pub ca: Option<&'a str>,
 }
 
-/// Value options every remote-capable command accepts.
 pub(super) const REMOTE_VALUES: [&str; 3] = ["url", "token", "ca"];
 
 impl<'a> Remote<'a> {
@@ -112,21 +102,17 @@ impl<'a> Remote<'a> {
     }
 }
 
-/// Which daemon a client talks to, for error messages.
 #[derive(Debug, Clone)]
 enum Target {
-    /// The managed daemon on this machine.
     Local(SocketAddr),
-    /// A `--url` / `--server` / invitation server.
     Remote(String),
 }
 
 /// A connection to one SACE daemon: the local one by default, or an explicit remote.
 #[derive(Debug)]
 pub(crate) struct LocalDaemonClient {
-    http: HttpMcpClient,
+    http: HttpClient,
     target: Target,
-    /// What to fix when the server answers `401`.
     token_hint: &'static str,
 }
 
@@ -136,7 +122,7 @@ impl LocalDaemonClient {
         Self::local_with_token(&read_admin_token(home)?, None)
     }
 
-    /// The local daemon with `token`; `repo` selects that repository's MCP endpoint.
+    /// The local daemon with `token`; `repo` selects that repository's SGP endpoint.
     pub(super) fn local_with_token(token: &str, repo: Option<&str>) -> Result<Self> {
         Self::at(bind()?, token, repo)
     }
@@ -144,9 +130,9 @@ impl LocalDaemonClient {
     pub(super) fn at(addr: SocketAddr, token: &str, repo: Option<&str>) -> Result<Self> {
         let path = repo.map_or_else(
             || "/v1/repos".into(),
-            |repo| format!("/v1/repos/{repo}/mcp"),
+            |repo| format!("/v1/repos/{repo}/sgp"),
         );
-        let http = HttpMcpClient::try_from(ProxyConfig {
+        let http = HttpClient::try_from(HttpClientConfig {
             endpoint_url: format!("http://{addr}{path}"),
             bearer_token: token.trim().to_string(),
             ca_pem: None,
@@ -180,7 +166,7 @@ impl LocalDaemonClient {
 
     /// The server at `url` (an origin or an endpoint URL) with `token`; `ca` verifies HTTPS.
     pub(super) fn remote(url: &str, token: &str, ca: Option<PathBuf>) -> Result<Self> {
-        let http = HttpMcpClient::try_from(ProxyConfig {
+        let http = HttpClient::try_from(HttpClientConfig {
             endpoint_url: url.to_string(),
             bearer_token: token.trim().to_string(),
             ca_pem: ca,
@@ -196,7 +182,7 @@ impl LocalDaemonClient {
     /// The HTTPS server at `url` whose leaf certificate has SHA-256 `fingerprint`.
     pub(super) fn pinned(url: &str, token: &str, fingerprint: [u8; 32]) -> Result<Self> {
         Ok(Self {
-            http: HttpMcpClient::new_pinned(url, token.into(), fingerprint)?,
+            http: HttpClient::new_pinned(url, token.into(), fingerprint)?,
             target: Target::Remote(url.to_string()),
             token_hint: "ask for a new `sace share` invitation",
         })
@@ -206,16 +192,6 @@ impl LocalDaemonClient {
     pub(super) fn with_token_file_hint(mut self) -> Self {
         self.token_hint = "check --token-file";
         self
-    }
-
-    /// The underlying MCP client, for the long-running stdio bridge.
-    pub(super) fn into_http(self) -> HttpMcpClient {
-        self.http
-    }
-
-    /// The underlying MCP client, e.g. to restore a session saved by an earlier process.
-    pub(super) fn http_mut(&mut self) -> &mut HttpMcpClient {
-        &mut self.http
     }
 
     /// `GET path`; a non-2xx reply becomes `<status>: <error.message>`.
@@ -267,17 +243,29 @@ impl LocalDaemonClient {
         Ok(super::select_repo(&listing, explicit)?.to_string())
     }
 
-    /// `POST` one MCP JSON-RPC message (see [`HttpMcpClient::send`]).
-    pub(super) async fn send(&mut self, message: &Value) -> Result<Vec<Value>> {
-        let result = self.http.send(message).await;
-        result.map_err(|error| self.translate(error))
+    /// `POST` one SGP pipeline directly to the configured `/v1/repos/{repo}/sgp` endpoint.
+    pub(super) async fn post_sgp(
+        &self,
+        pipeline: &Value,
+        session_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        client_name: Option<&str>,
+    ) -> Result<(StatusCode, HeaderMap, Value)> {
+        let (status, headers, reply) = self
+            .http
+            .post_sgp(pipeline, session_id, idempotency_key, client_name)
+            .await
+            .map_err(|error| self.translate(error))?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(self.unauthorized());
+        }
+        Ok((status, headers, reply))
     }
 
-    /// One JSON exchange with every failure translated; a non-JSON refusal becomes a string body.
     async fn exchange(&self, path: &str, body: Option<&Value>) -> Result<(StatusCode, Value)> {
         let (status, reply) = match self.http.request_json(path, body).await {
             Ok(reply) => reply,
-            Err(ProxyError::Status { status, body, .. }) => {
+            Err(HttpClientError::Status { status, body, .. }) => {
                 (StatusCode::from_u16(status)?, Value::String(body))
             }
             Err(error) => return Err(self.translate(error)),
@@ -288,10 +276,10 @@ impl LocalDaemonClient {
         Ok((status, reply))
     }
 
-    fn translate(&self, error: ProxyError) -> Box<dyn std::error::Error + Send + Sync> {
+    fn translate(&self, error: HttpClientError) -> Box<dyn std::error::Error + Send + Sync> {
         match error {
-            ProxyError::Transport(detail) => self.unreachable(&detail),
-            ProxyError::Status { status: 401, .. } => self.unauthorized(),
+            HttpClientError::Transport(detail) => self.unreachable(&detail),
+            HttpClientError::Status { status: 401, .. } => self.unauthorized(),
             error => error.into(),
         }
     }
@@ -356,20 +344,6 @@ fn refusal(status: StatusCode, reply: &Value) -> Box<dyn std::error::Error + Sen
     format!("{status}: {message}").into()
 }
 
-/// `POST` one MCP JSON-RPC message and stream `notifications/progress` frames to `notifications`
-/// as they arrive (see [`HttpMcpClient::send_with_notifications`]).
-pub(super) async fn send_with_notifications(
-    client: &mut LocalDaemonClient,
-    message: &Value,
-    notifications: &tokio::sync::mpsc::UnboundedSender<Value>,
-) -> Result<Vec<Value>> {
-    let result = client
-        .http
-        .send_with_notifications(message, notifications)
-        .await;
-    result.map_err(|error| client.translate(error))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{LocalDaemonClient, Remote, Target, read_admin_token, resolve_token};
@@ -383,13 +357,10 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// A loopback address nothing listens on.
     fn dead_addr() -> std::io::Result<SocketAddr> {
         std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()
     }
 
-    /// Serve a stub daemon whose `/v1/repos` answers 401, `/v1/repos/boom` 500 and
-    /// `/v1/repos/plain` a non-JSON 401.
     async fn stub_daemon() -> std::io::Result<SocketAddr> {
         let app = Router::new()
             .route(
@@ -451,9 +422,9 @@ mod tests {
             assert_friendly(&message);
         }
         assert!(!client.is_live(Duration::from_secs(1)).await);
-        let mut mcp = LocalDaemonClient::at(addr, "tok", Some("demo"))?;
-        let message = mcp
-            .send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        let sgp = LocalDaemonClient::at(addr, "tok", Some("demo"))?;
+        let message = sgp
+            .post_sgp(&json!({ "steps": [{ "op": "head" }] }), None, None, None)
             .await
             .err()
             .ok_or("expected a refused connection")?
@@ -485,7 +456,6 @@ mod tests {
 
     #[tokio::test]
     async fn silent_daemon_is_reported_as_unresponsive() -> TestResult {
-        // Accepts connections (kernel backlog) but never answers.
         let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = silent.local_addr()?;
         let client = LocalDaemonClient::at(addr, "tok", None)?;

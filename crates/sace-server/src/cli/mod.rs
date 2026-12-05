@@ -1,5 +1,4 @@
 use std::process::ExitCode;
-pub use up::{AutoRepo, auto_repo_proxy_config};
 mod detection;
 use std::path::PathBuf;
 mod client;
@@ -43,7 +42,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "impacted-tests" => return impacted::entry(args.to_vec()).await,
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" => {}
+        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" | "agent" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);
@@ -89,6 +88,8 @@ sace <command> [options]\n\n\
                   Refresh the registered project's MCP config\n\
                   Both commands use SACE_TOOL_PROFILE or sgp when --profile is omitted.\n\
                   --no-agent-md skips AGENTS.md and CLAUDE.md.\n\
+  agent list | agent template <worker|reviewer|consolidator> [--agent <id>] [--repo <id>]\n\
+                  [--task <text>] [--scope <paths>] [--json]  Built-in agent prompt templates\n\
   sgp [--file <path> | --json <str>] [--server <url>] [--repo <id>] [--token-file <path>]\n\
                   Run an SGP pipeline (uses stdin by default)\n\
   pr              Export a pull request through the daemon\n\
@@ -107,6 +108,9 @@ sace <command> [options]\n\n\
   server          Run the low-level server commands";
 
 async fn run(command: &str, args: &[String]) -> Result<()> {
+    if command == "agent" {
+        return agent_templates::run(args);
+    }
     let home = home()?;
     match command {
         "service" => crate::service::run(args)?,
@@ -164,22 +168,6 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
                 .first()
                 .ok_or("join needs an invitation URI")?;
             share::join(&home, invite).await?;
-        }
-        "mcp" => {
-            let options = Options::parse(args, &[], &["repo", "remote", "profile"], 0)?;
-            match (options.value("repo"), options.value("remote")) {
-                (Some(repo), None) => {
-                    let profile = options.value("profile").map(str::parse).transpose()?;
-                    up::mcp(&home, repo, profile).await?;
-                }
-                (None, Some(remote)) => {
-                    if options.value("profile").is_some() {
-                        return Err("--profile requires --repo".into());
-                    }
-                    share::mcp(&home, remote).await?;
-                }
-                _ => return Err("mcp needs one of --repo or --remote".into()),
-            }
         }
         "status" => {
             Options::parse(args, &["json"], &[], 0)?;
@@ -254,7 +242,7 @@ pub(crate) fn select_repo<'a>(
     status: &'a serde_json::Value,
     explicit: Option<&str>,
 ) -> Result<&'a str> {
-    let root = std::env::current_dir()?.canonicalize()?;
+    let root = sace_host::canonical_plain(&std::env::current_dir()?)?;
     select_repo_in(status, explicit, &root, true)
 }
 
@@ -448,3 +436,5 @@ pub(crate) fn select_repo_in<'a>(
         .into(),
     })
 }
+
+pub mod agent_templates;

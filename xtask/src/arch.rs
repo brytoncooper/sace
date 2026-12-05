@@ -5,12 +5,20 @@
 //! - **A, language-agnostic core:** no language-specific syntax heuristics (`"import ."`,
 //!   `"src/lib.rs"`, `"macro_rules!"`, `"#[proc_macro"` string literals, `squeeze_blank_lines`) in
 //!   `sace-engine` / `sace-mcp` production code.
-//! - **B, async hygiene:** no `std::thread::sleep` in `sace-server/src/mcp_http.rs` unless it sits
+//! - **B, async hygiene:** no `std::thread::sleep` in `sace-server/src/sgp_http.rs` unless it sits
 //!   inside a `spawn_blocking(...)` call and carries a `// sace-arch:allow-blocking` comment.
 //! - **C, no unchecked process-global state:** every `static` holding a `OnceLock` or an `Atomic*`
 //!   in `sace-adapter-*` / `sace-mcp` must be listed in [`GLOBAL_STATIC_ALLOWLIST`].
 //! - **D, proof honesty:** `models/check.sh` has no 1-sample, 1-step `sim ... 1 1` check, which
 //!   only evaluates the initial state.
+//! - **E, deferred SGP staging (#313):** `sace-mcp/src/sgp.rs` keeps deferred multi-step staging.
+//! - **F, production file-size cap (#310):** production `.rs` files under `crates/*/src` stay at
+//!   or below [`PRODUCTION_FILE_MAX_LINES`] (2,500 lines), with a shrinking allowlist for legacy
+//!   files.
+//! - **G, single `ScratchDir` (#310):** no custom `ScratchDir`/`ScratchDirectory` or
+//!   `impl Drop for Scratch*` in production code outside `crates/sace-host/src/scratch.rs`.
+//! - **H, single `http_client` (#310):** no ad-hoc `ClientConfig::builder*` or `http1::handshake`
+//!   in production code outside `crates/sace-server/src/http_client.rs`.
 //!
 //! Test code is exempt: `#[cfg(test)]` / `#[cfg(all(test, ...))]` items and the files of
 //! out-of-line `#[cfg(test)] mod x;` modules. An allowlist entry that no longer matches anything
@@ -70,11 +78,6 @@ const LANGUAGE_HEURISTIC_ALLOWLIST: &[Allow] = &[
 /// whose value is the same for every repository, session and scratch slot in the process.
 const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
     (
-        "crates/sace-adapter-hcl/src/check.rs",
-        "SCRATCH_SEQ",
-        "monotonic counter for unique scratch directory names",
-    ),
-    (
         "crates/sace-adapter-rs/src/lib.rs",
         "WRAPPER_CAPABLE",
         "whether this executable answers the RUSTC_WRAPPER protocol (a fact about the binary)",
@@ -90,19 +93,9 @@ const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
         "the single-request sidecar process is handling a request (idle watchdog)",
     ),
     (
-        "crates/sace-adapter-sfc/src/validate.rs",
-        "NEXT",
-        "monotonic counter for unique scratch directory names",
-    ),
-    (
         "crates/sace-adapter-stdio/src/lib.rs",
         "START",
         "process-start epoch for relative last-use timestamps (immutable once set)",
-    ),
-    (
-        "crates/sace-adapter-ts/src/validate.rs",
-        "NEXT_ID",
-        "monotonic counter for unique scratch directory names",
     ),
     (
         "crates/sace-mcp/src/affected_tests.rs",
@@ -133,6 +126,99 @@ const GLOBAL_STATIC_ALLOWLIST: &[Allow] = &[
 
 /// Comment that marks a reviewed blocking sleep inside a `spawn_blocking` closure (rule B).
 const ALLOW_BLOCKING_MARK: &str = "sace-arch:allow-blocking";
+
+/// Rule F: maximum line count for non-allowlisted production `.rs` files under `crates/*/src`.
+pub(crate) const PRODUCTION_FILE_MAX_LINES: usize = 2_500;
+
+/// Rule F shrinking allowlist for pre-existing production files above [`PRODUCTION_FILE_MAX_LINES`].
+/// Never add new entries here; split oversized modules instead (Issue #310).
+const LARGE_FILE_ALLOWLIST: &[Allow] = &[
+    (
+        "crates/sace-adapter-hcl/src/check.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-adapter-rs/src/check.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-engine/src/commit.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-engine/src/cross_lang.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-engine/src/merge.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-engine/src/slice.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-mcp/src/deps.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-mcp/src/lib.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-mcp/src/runner_impact.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-mcp/src/sgp.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/blob_store/s3.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/cli/sgp_cli.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/commit_impact.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/hammer.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/registry.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/rest.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+    (
+        "crates/sace-server/src/status_ui.rs",
+        "max_lines",
+        "legacy pre-#310 oversized file; split when next touched",
+    ),
+];
 
 /// One rule violation inside a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +255,7 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
     let server = rust_sources(root, &["crates/sace-server/src"])?;
     for src in server
         .iter()
-        .filter(|s| s.path == "crates/sace-server/src/mcp_http.rs")
+        .filter(|s| s.path == "crates/sace-server/src/sgp_http.rs")
     {
         report.add('B', src, blocking_sleeps(src), &[]);
     }
@@ -203,10 +289,19 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
                 .into(),
         );
     }
+    let all_dirs = all_crate_src_dirs(root)?;
+    let all_refs: Vec<&str> = all_dirs.iter().map(String::as_str).collect();
+    let all_crates = rust_sources(root, &all_refs)?;
+    for src in &all_crates {
+        report.add('F', src, production_file_size(src), LARGE_FILE_ALLOWLIST);
+        report.add('G', src, single_scratch_dir(src), &[]);
+        report.add('H', src, single_http_client(src), &[]);
+    }
     report.stale('A', LANGUAGE_HEURISTIC_ALLOWLIST);
     report.stale('C', GLOBAL_STATIC_ALLOWLIST);
+    report.stale('F', LARGE_FILE_ALLOWLIST);
     if report.errors.is_empty() {
-        Ok(core.len() + server.len() + globals.len() + 1)
+        Ok(all_crates.len() + 1)
     } else {
         Err(format!(
             "architecture rules violated (see `cargo xtask check-architecture`, AGENTS.md §3):\n  {}",
@@ -247,6 +342,20 @@ impl Report {
             }
         }
     }
+}
+
+/// Every `crates/*/src` directory in the workspace, sorted.
+fn all_crate_src_dirs(root: &Path) -> Result<Vec<String>> {
+    let crates = root.join("crates");
+    let entries =
+        fs::read_dir(&crates).map_err(|e| format!("cannot read {}: {e}", crates.display()))?;
+    let mut dirs: Vec<String> = entries
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .filter(|name| crates.join(name).join("src").is_dir())
+        .map(|name| format!("crates/{name}/src"))
+        .collect();
+    dirs.sort();
+    Ok(dirs)
 }
 
 /// `crates/sace-adapter-*/src` directories, sorted.
@@ -857,11 +966,113 @@ pub(crate) fn sgp_deferred_staging(src: &RustSource) -> Vec<Finding> {
     out
 }
 
+/// Rule F over one production file: cap file size at [`PRODUCTION_FILE_MAX_LINES`] lines so new
+/// god-files cannot grow silently (Issue #310). Out-of-line `#[cfg(test)] mod ...;` files are
+/// already excluded by [`rust_sources`].
+pub(crate) fn production_file_size(src: &RustSource) -> Vec<Finding> {
+    let total = src.views.code.lines().count();
+    if total > PRODUCTION_FILE_MAX_LINES {
+        vec![Finding::new(
+            PRODUCTION_FILE_MAX_LINES + 1,
+            "max_lines",
+            format!(
+                "production file has {total} lines (cap: {PRODUCTION_FILE_MAX_LINES}); split into cohesive submodules or extract out-of-line `#[cfg(test)] mod tests;` (#310)"
+            ),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Rule G over one production file: all RAII scratch directories must reuse
+/// `sace_host::ScratchDir` instead of re-implementing temp-dir creation / `Drop` cleanup (#310).
+pub(crate) fn single_scratch_dir(src: &RustSource) -> Vec<Finding> {
+    if src.path == "crates/sace-host/src/scratch.rs" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, line) in src.views.code.lines().enumerate() {
+        let line_no = idx + 1;
+        if src.is_test_line(line_no) {
+            continue;
+        }
+        let tokens: Vec<&str> = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for win in tokens.windows(4) {
+            if win[0] == "impl"
+                && (win[1] == "Drop" || win[1].ends_with("::Drop"))
+                && win[2] == "for"
+                && win[3].starts_with("Scratch")
+            {
+                out.push(Finding::new(
+                    line_no,
+                    "impl_drop_scratch",
+                    format!(
+                        "custom `impl Drop for {}` in production code; reuse `sace_host::ScratchDir` (#310)",
+                        win[3]
+                    ),
+                ));
+            }
+        }
+        for win in tokens.windows(2) {
+            if win[0] == "struct"
+                && matches!(win[1], "ScratchDir" | "ScratchDirectory")
+                && !line.contains("sace_host::ScratchDir")
+            {
+                out.push(Finding::new(
+                    line_no,
+                    "struct_scratch_dir",
+                    format!(
+                        "ad-hoc `struct {}` in production code; reuse `sace_host::ScratchDir` (#310)",
+                        win[1]
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Rule H over one production file: all outbound TLS `ClientConfig` builders and Hyper HTTP/1.1
+/// handshakes must live inside `crates/sace-server/src/http_client.rs` (#310).
+pub(crate) fn single_http_client(src: &RustSource) -> Vec<Finding> {
+    if src.path == "crates/sace-server/src/http_client.rs" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (idx, line) in src.views.code.lines().enumerate() {
+        let line_no = idx + 1;
+        if src.is_test_line(line_no) {
+            continue;
+        }
+        if line.contains("ClientConfig::builder") {
+            out.push(Finding::new(
+                line_no,
+                "ClientConfig::builder",
+                "ad-hoc `rustls::ClientConfig::builder*` outside `sace_server::http_client`;                  route outbound TLS through `crates/sace-server/src/http_client.rs` (#310)"
+                    .into(),
+            ));
+        }
+        if line.contains("http1::handshake") {
+            out.push(Finding::new(
+                line_no,
+                "http1::handshake",
+                "ad-hoc `hyper::client::conn::http1::handshake` outside `sace_server::http_client`;                  use `sace_server::http_client::handshake_http1` (#310)"
+                    .into(),
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RustSource, blocking_sleeps, global_statics, language_boundary, quint_tautologies,
-        sgp_deferred_staging, shell_words,
+        PRODUCTION_FILE_MAX_LINES, RustSource, blocking_sleeps, global_statics, language_boundary,
+        production_file_size, quint_tautologies, sgp_deferred_staging, shell_words,
+        single_http_client, single_scratch_dir,
     };
 
     fn lines<F: Fn(&RustSource) -> Vec<super::Finding>>(scan: F, src: &str) -> Vec<usize> {
@@ -999,5 +1210,65 @@ fn leak() -> &'static str { "import ." }"#;
             shell_words("sim $f \"a b\" 'c d' e\\ f # tail"),
             vec!["sim", "$f", "a b", "c d", "e f"]
         );
+    }
+
+    #[test]
+    fn rule_f_flags_oversized_production_files_above_cap() {
+        let ok = "fn a() {}
+"
+        .repeat(PRODUCTION_FILE_MAX_LINES);
+        assert!(production_file_size(&RustSource::parse("crates/x/src/a.rs", &ok)).is_empty());
+
+        let too_big = "fn a() {}
+"
+        .repeat(PRODUCTION_FILE_MAX_LINES + 1);
+        let found = production_file_size(&RustSource::parse("crates/x/src/a.rs", &too_big));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "max_lines");
+    }
+
+    #[test]
+    fn rule_g_flags_custom_scratch_dir_implementations_in_production_code() {
+        let planted = "struct ScratchDirectory(PathBuf);
+                       impl Drop for ScratchDirectory {
+    fn drop(&mut self) {}
+}
+                       pub struct ScratchDir(PathBuf);
+";
+        assert_eq!(lines(single_scratch_dir, planted), vec![1, 2, 5]);
+
+        let canonical = RustSource::parse("crates/sace-host/src/scratch.rs", planted);
+        assert!(single_scratch_dir(&canonical).is_empty());
+
+        let clean = "pub(crate) struct ScratchDir(sace_host::ScratchDir);
+                     #[cfg(test)]
+mod tests {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch { fn drop(&mut self) {} }
+}
+";
+        assert_eq!(lines(single_scratch_dir, clean), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rule_h_flags_ad_hoc_tls_and_http1_clients_outside_http_client() {
+        let planted = "fn c() {
+    let _ = rustls::ClientConfig::builder();
+                           let _ = ClientConfig::builder_with_provider(p);
+                           let _ = hyper::client::conn::http1::handshake(io);
+}
+";
+        assert_eq!(lines(single_http_client, planted), vec![2, 3, 4]);
+
+        let canonical = RustSource::parse("crates/sace-server/src/http_client.rs", planted);
+        assert!(single_http_client(&canonical).is_empty());
+
+        let clean = "// ClientConfig::builder in comment is fine
+                     #[cfg(test)]
+mod tests {
+    fn t() { let _ = ClientConfig::builder(); let _ = http1::handshake(io); }
+}
+";
+        assert_eq!(lines(single_http_client, clean), Vec::<usize>::new());
     }
 }

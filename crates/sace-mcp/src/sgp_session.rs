@@ -135,3 +135,150 @@ mod tests {
         assert_eq!(session.insert_handle("first"), "@s2");
     }
 }
+
+/// Fresh values for symbols that hit a write conflict at the commit boundary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WriteConflictDetail {
+    pub code: &'static str,
+    pub head_commit: String,
+    pub conflicting_symbols: Vec<sace_model::SymbolId>,
+    pub fresh_symbols: Vec<serde_json::Value>,
+}
+
+impl WriteConflictDetail {
+    /// Return fresh values for a write conflict reported by the `CommitEngine`.
+    pub fn write(
+        store: &dyn sace_engine::ObjectStore,
+        target_ref: &str,
+        symbols: Vec<sace_model::SymbolId>,
+    ) -> Result<Self, sace_engine::StoreError> {
+        let head_commit = store.get_ref(target_ref)?;
+        let snapshot = store.get_commit(&head_commit)?.snapshot_id;
+        let ids = symbols.iter().cloned().collect();
+        let current = store.get_symbols_in_snapshot(&snapshot, &ids)?;
+        let fresh_symbols = symbols
+            .iter()
+            .map(|sid| {
+                current.get(sid).filter(|sv| sv.alive).map_or_else(
+                    || serde_json::json!({ "symbol_id": sid, "alive": false }),
+                    |sv| crate::read_symbols::slim_symbol_value(sv, false),
+                )
+            })
+            .collect();
+        Ok(Self {
+            code: "WriteConflict",
+            head_commit,
+            conflicting_symbols: symbols,
+            fresh_symbols,
+        })
+    }
+
+    #[must_use]
+    pub fn into_result(self) -> serde_json::Value {
+        let error = format!("{} on symbols: {:?}", self.code, self.conflicting_symbols);
+        let mut result = serde_json::json!(self);
+        result["error"] = serde_json::json!(error);
+        result["conflict"] = serde_json::Value::Bool(true);
+        result
+    }
+}
+
+/// Per-session warning cursor and SGP handle state.
+#[derive(Debug, Clone)]
+pub struct SessionCursor {
+    pub(crate) warnings: crate::WarningCursor,
+    /// SGP handles and active ref of this session (#240).
+    pub(crate) sgp: SgpSessionState,
+}
+
+impl SessionCursor {
+    #[must_use]
+    pub fn new(max_warnings: usize) -> Self {
+        Self {
+            warnings: crate::WarningCursor::new(max_warnings),
+            sgp: SgpSessionState::default(),
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        store: &dyn sace_engine::ObjectStore,
+        ref_name: &str,
+        snapshot: &str,
+        reads: &std::collections::BTreeSet<sace_model::SymbolId>,
+    ) -> Result<(), sace_engine::StoreError> {
+        if !reads.is_empty() {
+            let current = store.get_symbols_in_snapshot(snapshot, reads)?;
+            self.warnings
+                .track_read_containers(store, ref_name, snapshot, &current);
+        }
+        Ok(())
+    }
+
+    /// Mark the symbols a successful `commit` `result` wrote as this session's own, so they
+    /// never come back to it as `sibling_additions` (#184).
+    pub(crate) fn note_commit(
+        &mut self,
+        store: &dyn sace_engine::ObjectStore,
+        result: &serde_json::Value,
+    ) {
+        let Some(snapshot) = result
+            .get("snapshot_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let written: std::collections::BTreeSet<sace_model::SymbolId> = result
+            .get("written_symbols")
+            .and_then(serde_json::Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.note_own_writes(store, snapshot, &written);
+    }
+
+    /// Mark `written` (this session's own commit at `snapshot_id`) as known, so those symbols
+    /// never come back to it as `sibling_additions`.
+    pub fn note_own_writes(
+        &mut self,
+        store: &dyn sace_engine::ObjectStore,
+        snapshot_id: &str,
+        written: &std::collections::BTreeSet<sace_model::SymbolId>,
+    ) {
+        self.warnings.note_own_writes(store, snapshot_id, written);
+    }
+
+    /// Keep at most `MAX_SIBLING_ADDITIONS` on a reply that merged several per-step deliveries.
+    pub(crate) fn cap_sibling_additions(&mut self, delivery: &mut sace_engine::WarningDelivery) {
+        let cap = sace_engine::warnings::MAX_SIBLING_ADDITIONS;
+        if delivery.sibling_additions.len() > cap {
+            let overflow = delivery.sibling_additions.split_off(cap);
+            self.warnings.unreport_sibling_additions(&overflow);
+        }
+        if delivery.branch_additions.len() > cap {
+            let overflow = delivery.branch_additions.split_off(cap);
+            self.warnings.unreport_branch_additions(overflow);
+        }
+    }
+
+    pub(crate) fn on_tool_call_store_for_ref(
+        &mut self,
+        store: &dyn sace_engine::ObjectStore,
+        adapter: &dyn sace_engine::LanguageAdapter,
+        ref_name: &str,
+        snapshot: &str,
+        reads: &std::collections::BTreeSet<sace_model::SymbolId>,
+    ) -> sace_engine::WarningDelivery {
+        self.warnings
+            .on_tool_call_store_for_ref(store, adapter, Some(ref_name), snapshot, reads)
+    }
+
+    /// Fold a detached read's watched containers into this session.
+    pub fn merge_observations(&mut self, other: &Self) {
+        self.warnings.merge_sibling_tracking(&other.warnings);
+    }
+}

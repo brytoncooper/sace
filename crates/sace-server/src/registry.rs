@@ -631,10 +631,12 @@ impl RepoRegistry {
             .as_ref()
             .map_or_else(|| entry.repo_id.clone(), |p| p.display().to_string());
         let snapshot_id = store.put_snapshot(snapshot).map_err(store_err)?;
-        let root = Commit::new(vec![], snapshot_id, agent_id, 0, BTreeSet::new()).with_meta(
-            Some(format!("initial import of {source}")),
-            Some(self.clock.now_ms()),
-        );
+        let import_message = match git_sha {
+            Some(sha) => format!("initial import of {source} (git {sha})"),
+            None => format!("initial import of {source}"),
+        };
+        let root = Commit::new(vec![], snapshot_id, agent_id, 0, BTreeSet::new())
+            .with_meta(Some(import_message), Some(self.clock.now_ms()));
         let commit_id = store.put_commit(root).map_err(store_err)?;
         store
             .cas_ref("main", None, commit_id.clone())
@@ -947,7 +949,7 @@ impl RepoRegistry {
         let mut combined = existing;
         combined.extend(request.adapters.iter().cloned());
 
-        let scratch = ScratchDir::create(repo_id)?;
+        let scratch = create_promote_scratch(repo_id)?;
         let spawn_failed = |e: RegistryError| PromotionError::Failed {
             path: format!("adapter:{}", join_languages(&new_languages)),
             reason: e.to_string(),
@@ -1148,36 +1150,9 @@ impl Drop for PromotionReservation<'_> {
 }
 
 /// Private (`0700`) scratch directory of one promotion, removed on drop.
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn create(repo_id: &str) -> Result<Self, PromotionError> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sace-promote-{repo_id}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&dir)
-            .map_err(|e| PromotionError::Registry(format!("scratch `{}`: {e}", dir.display())))?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn create_promote_scratch(repo_id: &str) -> Result<sace_host::ScratchDir, PromotionError> {
+    sace_host::ScratchDir::new(&format!("sace-promote-{repo_id}"))
+        .map_err(|e| PromotionError::Registry(format!("scratch `{repo_id}`: {e}")))
 }
 
 /// Outcome of a [`RepoRegistry`] reload.
@@ -3513,7 +3488,7 @@ mod tests {
             let (routers, _) =
                 spawn_live_routers(&combined, None, None, 1, &RepoLayout::default()).unwrap();
             let added = spawn_adapters_checked(&combined[1..], None, true).unwrap();
-            let scratch = ScratchDir::create("live").unwrap();
+            let scratch = create_promote_scratch("live").unwrap();
             let plan = promote::plan_promotion(
                 (commit, snap),
                 routers.guard.as_ref(),

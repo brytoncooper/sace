@@ -250,7 +250,7 @@ impl StatusRuntime {
     /// Remember one VERIFIED MCP session as its own live agent, so several subagents sharing
     /// one Bearer token count separately. Its machine is copied from the identity's plain entry,
     /// which the request middleware refreshed for this very request.
-    pub(crate) fn record_session_client(&self, seen: &crate::mcp_http::McpSessionSeen<'_>) {
+    pub(crate) fn record_session_client(&self, seen: &crate::sgp_http::SgpSessionSeen<'_>) {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let base = (
             seen.agent_id.to_owned(),
@@ -2388,8 +2388,9 @@ mod session_agent_tests {
         summarize_telemetry,
     };
     use crate::auth::{AgentClaims, Role};
-    use crate::mcp_http::{McpBackend, McpEnv, McpSessionSeen, SESSION_HEADER, router};
+    use crate::http_client::{SGP_CLIENT_HEADER, SGP_SESSION_HEADER};
     use crate::session_token::session_tag;
+    use crate::sgp_http::{SgpBackend, SgpEnv, SgpSessionSeen, router};
     use crate::telemetry::MetricEvent;
     use axum::Router;
     use axum::body::Body;
@@ -2406,10 +2407,10 @@ mod session_agent_tests {
     /// Answers every request with a successful, `begin_tx`-shaped tool response.
     struct StubBackend;
 
-    impl McpBackend for StubBackend {
+    impl SgpBackend for StubBackend {
         fn handle_jsonrpc(&self, _session_key: &str, msg: &Value) -> Option<Value> {
             let id = msg.get("id")?.clone();
-            let body = json!({ "ok": true, "result": { "tx_id": 41 } });
+            let body = json!({ "ok": true, "result": { "tx_id": 41, "head": "abc", "steps": [] } });
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2425,7 +2426,7 @@ mod session_agent_tests {
         clock: Arc<AtomicU64>,
     }
 
-    impl McpEnv for RecordingEnv {
+    impl SgpEnv for RecordingEnv {
         fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
             (bearer_token == TOKEN).then(|| AgentClaims {
                 agent_id: IDENTITY.to_owned(),
@@ -2436,31 +2437,27 @@ mod session_agent_tests {
                 allow_protected: false,
             })
         }
-        fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn McpBackend>> {
-            let backend: Arc<dyn McpBackend> = Arc::new(StubBackend);
+        fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn SgpBackend>> {
+            let backend: Arc<dyn SgpBackend> = Arc::new(StubBackend);
             (repo_id == REPO).then_some(backend)
         }
         fn now_ms(&self) -> u64 {
             self.clock.load(Ordering::Relaxed)
         }
-        fn record_mcp_session(&self, seen: &McpSessionSeen<'_>) {
+        fn record_sgp_session(&self, seen: &SgpSessionSeen<'_>) {
             self.status.record_session_client(seen);
-        }
-        /// The stub backend answers raw canonical tools: opt out of the enforced `sgp` default.
-        fn tool_profile(&self) -> sace_mcp::ToolProfile {
-            sace_mcp::ToolProfile::Core
         }
     }
 
-    /// `POST /v1/repos/demo/mcp` as the request middleware sees it: the bare token identity is
-    /// recorded (with its machine) BEFORE the MCP handler runs.
-    async fn post(
+    /// `POST /v1/repos/demo/sgp` as the request middleware sees it: the bare token identity is
+    /// recorded (with its machine) BEFORE the SGP handler runs.
+    async fn post_sgp(
         app: &Router,
         status: &StatusRuntime,
         now_ms: u64,
-        session: Option<&str>,
+        session: &str,
         body: &Value,
-    ) -> Option<String> {
+    ) {
         status.record_client(
             IDENTITY,
             REPO,
@@ -2468,36 +2465,21 @@ mod session_agent_tests {
             Some("localhost".into()),
             now_ms,
         );
-        let mut req = Request::builder()
+        let req = Request::builder()
             .method(Method::POST)
-            .uri(format!("/v1/repos/{REPO}/mcp"))
+            .uri(format!("/v1/repos/{REPO}/sgp"))
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
-        if let Some(session) = session {
-            req = req.header(SESSION_HEADER, session);
-        }
-        let resp = app
-            .clone()
-            .oneshot(req.body(Body::from(body.to_string())).unwrap())
-            .await
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(SGP_SESSION_HEADER, session)
+            .header(SGP_CLIENT_HEADER, "  claude-code ")
+            .body(Body::from(body.to_string()))
             .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        resp.headers()
-            .get(SESSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    }
-
-    fn tool_call(tool: &str, args: &Value) -> Value {
-        json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": { "name": tool, "arguments": args },
-        })
     }
 
     #[tokio::test]
-    async fn three_mcp_sessions_on_one_token_are_three_live_agents_on_one_machine() {
+    async fn three_sgp_sessions_on_one_token_are_three_live_agents_on_one_machine() {
         let status = Arc::new(StatusRuntime::new());
         let clock = Arc::new(AtomicU64::new(10 * LIVE_AGENT_WINDOW_MS));
         let app = router::<RecordingEnv>().with_state(RecordingEnv {
@@ -2505,36 +2487,37 @@ mod session_agent_tests {
             clock: clock.clone(),
         });
         let now = || clock.load(Ordering::Relaxed);
-        let initialize = json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": { "protocolVersion": "2025-03-26", "capabilities": {},
-                        "clientInfo": { "name": "  claude-code ", "version": "1" } },
-        });
-        let mut sessions = Vec::new();
-        for _ in 0..3 {
-            let session = post(&app, &status, now(), None, &initialize).await;
-            sessions.push(session.expect("initialize assigns Mcp-Session-Id"));
+        let sessions = ["sess-a", "sess-b", "sess-c"];
+        let scoped = |s: &str| format!("sgp:{REPO}:{IDENTITY}:{s}");
+
+        // Three distinct SGP sessions sharing one Bearer token; session 0 also attaches a tx label.
+        for session in sessions {
+            post_sgp(
+                &app,
+                &status,
+                now(),
+                session,
+                &json!({ "steps": [{ "op": "head" }] }),
+            )
+            .await;
         }
-        // Session 0 names its tx, session 1 opens an unnamed one, session 2 only reads.
-        let named = tool_call(
-            "begin_tx",
-            &json!({ "ref": "main", "agent_id": "worker-a" }),
-        );
-        post(&app, &status, now(), Some(&sessions[0]), &named).await;
-        let unnamed = tool_call("begin_tx", &json!({ "ref": "main" }));
-        post(&app, &status, now(), Some(&sessions[1]), &unnamed).await;
-        let read = tool_call("read_symbol", &json!({ "symbol_id": "sym_x" }));
-        post(&app, &status, now(), Some(&sessions[2]), &read).await;
+        status.record_session_client(&SgpSessionSeen {
+            repo_id: REPO,
+            agent_id: IDENTITY,
+            session_tag: &session_tag(&scoped(sessions[0])),
+            client_name: Some("claude-code"),
+            tx_label: Some("worker-a"),
+            now_ms: now(),
+        });
 
         let live = status.live_clients(REPO, now());
         assert_eq!(live.len(), 3, "{live:?}");
         assert!(live.contains(&"mac-t3/worker-a".to_owned()), "{live:?}");
-        let short = &session_tag(&sessions[2])[..6];
+        let short = &session_tag(&scoped(sessions[2]))[..6];
         assert!(
             live.contains(&format!("mac-t3/claude-code · {short}")),
             "{live:?}"
         );
-        // Open leases as `lease_display_agent` labels them: one named, one unnamed.
         let leases = ["mac-t3/worker-a".to_owned(), IDENTITY.to_owned()];
         let active = merge_active_agents(&leases, &live);
         assert_eq!(active.len(), 3, "{active:?}");
@@ -2558,19 +2541,18 @@ mod session_agent_tests {
             Some("mac-studio")
         );
 
-        // Only the 12-hex tag is ever exposed, never the signed `Mcp-Session-Id`.
         let exposed = json!({
             "recent_clients": recent,
             "connected_machines": machines,
             "active_agents": active,
         })
         .to_string();
-        for raw in &sessions {
-            assert!(!exposed.contains(raw.as_str()));
-            assert!(exposed.contains(&format!("\"session_id\":\"{}\"", session_tag(raw))));
+        for raw in sessions {
+            let scoped_id = scoped(raw);
+            assert!(!exposed.contains(scoped_id.as_str()));
+            assert!(exposed.contains(&format!("\"session_id\":\"{}\"", session_tag(&scoped_id))));
         }
 
-        // Every lease closed and more than five idle minutes later: nobody is active.
         clock.fetch_add(LIVE_AGENT_WINDOW_MS + 1, Ordering::Relaxed);
         let live = status.live_clients(REPO, now());
         assert!(live.is_empty(), "{live:?}");
@@ -2589,7 +2571,7 @@ mod session_agent_tests {
             .map(|i| session_tag(&format!("s1.raw-{i}")))
             .collect();
         for tag in &tags {
-            status.record_session_client(&McpSessionSeen {
+            status.record_session_client(&SgpSessionSeen {
                 repo_id: REPO,
                 agent_id: IDENTITY,
                 session_tag: tag,
@@ -2605,7 +2587,7 @@ mod session_agent_tests {
         assert_eq!((machines.len(), machines[0].agent_count), (1, 8));
         // Three name their tx alike: still three agents, and their shared lease is no fourth.
         for tag in &tags[..3] {
-            status.record_session_client(&McpSessionSeen {
+            status.record_session_client(&SgpSessionSeen {
                 repo_id: REPO,
                 agent_id: IDENTITY,
                 session_tag: tag,

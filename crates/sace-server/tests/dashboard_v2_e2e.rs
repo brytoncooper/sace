@@ -19,41 +19,21 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 #[cfg(feature = "experimental-ui")]
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower::ServiceExt as _;
-
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("sace-dashboard-v2-{}-{id}", std::process::id()));
-        std::fs::create_dir(&path).expect("create dashboard test directory");
-        Self(path)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct TestServer {
     router: Router,
     state: AppState,
-    scratch: ScratchDir,
+    scratch: sace_host::ScratchDir,
 }
 
 impl TestServer {
     fn new() -> Self {
-        let scratch = ScratchDir::new();
-        let data_dir = scratch.0.join("data");
+        let scratch = sace_host::ScratchDir::new("sace-dashboard-v2")
+            .expect("create dashboard test directory");
+        let data_dir = scratch.path().join("data");
         let mut registry_config = RegistryConfig::new(data_dir.clone());
         registry_config.compiler.max_workers = 1;
         let registry = RepoRegistry::open(registry_config, Arc::new(SystemClock))
@@ -83,7 +63,7 @@ impl TestServer {
     }
 
     fn seed_repo(&self) -> (SqliteStore, String) {
-        let root = self.scratch.0.join("fixture");
+        let root = self.scratch.path().join("fixture");
         std::fs::create_dir(&root).expect("create fixture root");
         std::fs::write(root.join("README.md"), "# Original\n\nBase content.\n")
             .expect("write Markdown fixture");

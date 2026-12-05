@@ -415,33 +415,24 @@ mod tests {
     use crate::blob_store::sigv4::sha256_hex;
     use crate::blob_store::{BlobError, DEFAULT_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_BYTES};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// Self-cleaning per-test scratch directory (no `tempfile` dev-dependency).
+    /// Per-test scratch directory backed by `sace_host::ScratchDir`.
     #[derive(Debug)]
-    struct Scratch(PathBuf);
+    struct LocalBlobFixture(sace_host::ScratchDir);
 
-    impl Scratch {
+    impl LocalBlobFixture {
         fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "sace-blob-local-{label}-{}-{n}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(
+                sace_host::ScratchDir::new(&format!("sace-blob-local-{label}"))
+                    .expect("create local blob test dir"),
+            )
+        }
+
+        fn path(&self) -> &Path {
+            self.0.path()
         }
 
         fn store(&self) -> LocalBlobStore {
-            LocalBlobStore::new(&self.0.join("blobs"))
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            LocalBlobStore::new(&self.0.path().join("blobs"))
         }
     }
 
@@ -466,7 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_bytes_stores_content_addressed_and_dedups() {
-        let scratch = Scratch::new("put-bytes");
+        let scratch = LocalBlobFixture::new("put-bytes");
         let store = scratch.store();
         let data = b"hello content-addressed world";
 
@@ -491,7 +482,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_bytes_self_heals_truncated_object() {
-        let scratch = Scratch::new("heal");
+        let scratch = LocalBlobFixture::new("heal");
         let store = scratch.store();
         let data = patterned(1000);
         let meta = store.put_bytes(&data).await.unwrap();
@@ -504,10 +495,10 @@ mod tests {
 
     #[tokio::test]
     async fn put_file_from_path_streams_multi_chunk_round_trip() {
-        let scratch = Scratch::new("put-file");
+        let scratch = LocalBlobFixture::new("put-file");
         let store = scratch.store();
         let data = patterned(COPY_CHUNK_BYTES * 3 + 17);
-        let src = scratch.0.join("src.bin");
+        let src = scratch.path().join("src.bin");
         std::fs::write(&src, &data).unwrap();
 
         let meta = store.put_file_from_path(&src).await.unwrap();
@@ -524,7 +515,11 @@ mod tests {
         assert_eq!(store.put_file_from_path(&src).await.unwrap(), meta);
         assert!(entry_names(&store.root().join("tmp")).is_empty());
 
-        let dest = scratch.0.join("checkout").join("nested").join("out.bin");
+        let dest = scratch
+            .path()
+            .join("checkout")
+            .join("nested")
+            .join("out.bin");
         let written = store
             .materialize_to_path(&meta.sha256, &dest)
             .await
@@ -539,10 +534,10 @@ mod tests {
 
     #[tokio::test]
     async fn put_file_from_path_missing_source_is_io_error() {
-        let scratch = Scratch::new("missing-src");
+        let scratch = LocalBlobFixture::new("missing-src");
         let store = scratch.store();
         let err = store
-            .put_file_from_path(&scratch.0.join("nope.bin"))
+            .put_file_from_path(&scratch.path().join("nope.bin"))
             .await
             .unwrap_err();
         assert!(matches!(err, BlobError::Io(_)), "{err:?}");
@@ -550,11 +545,11 @@ mod tests {
 
     #[tokio::test]
     async fn materialize_overwrites_existing_destination_byte_exact() {
-        let scratch = Scratch::new("overwrite");
+        let scratch = LocalBlobFixture::new("overwrite");
         let store = scratch.store();
         let data = patterned(4096);
         let meta = store.put_bytes(&data).await.unwrap();
-        let dest = scratch.0.join("out.bin");
+        let dest = scratch.path().join("out.bin");
         std::fs::write(
             &dest,
             b"stale previous contents that are longer than nothing",
@@ -573,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn materialize_rejects_corrupt_blob_without_touching_destination() {
-        let scratch = Scratch::new("corrupt");
+        let scratch = LocalBlobFixture::new("corrupt");
         let store = scratch.store();
         let data = patterned(COPY_CHUNK_BYTES + 5);
         let meta = store.put_bytes(&data).await.unwrap();
@@ -581,7 +576,7 @@ mod tests {
         tampered[7] ^= 0xff;
         std::fs::write(object_path(&store, &meta.sha256), &tampered).unwrap();
 
-        let out_dir = scratch.0.join("out");
+        let out_dir = scratch.path().join("out");
         let dest = out_dir.join("asset.bin");
         let err = store
             .materialize_to_path(&meta.sha256, &dest)
@@ -600,11 +595,11 @@ mod tests {
 
     #[tokio::test]
     async fn materialize_missing_blob_is_not_found() {
-        let scratch = Scratch::new("not-found");
+        let scratch = LocalBlobFixture::new("not-found");
         let store = scratch.store();
         store.ensure_ready().await.unwrap();
         let missing = sha256_hex(b"never stored");
-        let dest = scratch.0.join("out.bin");
+        let dest = scratch.path().join("out.bin");
         let err = store
             .materialize_to_path(&missing, &dest)
             .await
@@ -615,7 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_hashes_and_traversal_are_rejected_before_touching_disk() {
-        let scratch = Scratch::new("invalid");
+        let scratch = LocalBlobFixture::new("invalid");
         let store = scratch.store();
         let upper = "A".repeat(64);
         let short = "a".repeat(63);
@@ -630,7 +625,7 @@ mod tests {
             long.as_str(),
             traversal_64.as_str(),
         ];
-        let dest = scratch.0.join("out").join("x.bin");
+        let dest = scratch.path().join("out").join("x.bin");
         for hash in bad {
             assert!(
                 matches!(store.head(hash).await, Err(BlobError::InvalidHash(_))),
@@ -649,12 +644,12 @@ mod tests {
             );
         }
         // Nothing was created: not the store root, not the destination directory.
-        assert_eq!(entry_names(&scratch.0), Vec::<String>::new());
+        assert_eq!(entry_names(scratch.path()), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn head_and_delete_are_consistent_and_idempotent() {
-        let scratch = Scratch::new("head-delete");
+        let scratch = LocalBlobFixture::new("head-delete");
         let store = scratch.store();
         let data = b"head me";
         let sha = sha256_hex(data);
@@ -672,10 +667,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_duplicate_puts_converge_without_temp_leaks() {
-        let scratch = Scratch::new("concurrent");
+        let scratch = LocalBlobFixture::new("concurrent");
         let store = scratch.store();
         let data = patterned(COPY_CHUNK_BYTES * 2 + 3);
-        let src = scratch.0.join("src.bin");
+        let src = scratch.path().join("src.bin");
         std::fs::write(&src, &data).unwrap();
 
         let mut handles = Vec::new();
@@ -702,7 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_ready_and_status_report_local_backend() {
-        let scratch = Scratch::new("status");
+        let scratch = LocalBlobFixture::new("status");
         let store = scratch.store();
         store.ensure_ready().await.unwrap();
         assert!(store.root().join("sha256").is_dir());
@@ -720,8 +715,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_is_unhealthy_when_root_is_a_file() {
-        let scratch = Scratch::new("unhealthy");
-        let root = scratch.0.join("not-a-dir");
+        let scratch = LocalBlobFixture::new("unhealthy");
+        let root = scratch.path().join("not-a-dir");
         std::fs::write(&root, b"x").unwrap();
         let store = LocalBlobStore::new(&root);
         assert!(!store.status().await.healthy);
@@ -733,7 +728,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_blobs_reports_canonical_objects_only() {
-        let scratch = Scratch::new("list");
+        let scratch = LocalBlobFixture::new("list");
         let store = scratch.store();
         assert!(
             store.list_blobs().await.unwrap().is_empty(),

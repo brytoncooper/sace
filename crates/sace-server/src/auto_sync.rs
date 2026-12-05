@@ -1,6 +1,6 @@
 use crate::AppState;
-use crate::mcp_http::McpEnv;
 use crate::registry::{RepoEntry, RepoRegistry};
+use crate::sgp_http::SgpEnv;
 use sace_engine::Clock;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

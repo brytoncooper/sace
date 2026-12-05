@@ -572,3 +572,220 @@ module git_export_safety_bug_torn_cursor {
     BUG_TORN_CURSOR = true,
   ).*
 }
+
+// ── Issue #307: Fail-closed surgical export safety ──────────────────────────
+//
+// Models `export_surgical_verified` + `export_branch_anchored`:
+//   * Base-SHA check: refuse surgical export with ZERO files written if Git `HEAD != base_ref`.
+//   * Fail-closed splice miss: if a base file exists on disk and drifted (newer Git commit or
+//     conflicting human edit), refuse instead of falling back to full-file overwrite.
+//   * Two-phase atomic planning: a splice miss on file 2 never leaves file 1 partially written.
+//   * Full projection is only valid for brand-new files absent on disk (or verified zero-drift).
+//   * Base-anchored branch export lands onto a temp worktree at `baseSha` without mutating disk.
+module surgical_export_safety_core {
+  const FILES: Set[str]
+  const NEW_FILES: Set[str]
+  const MAX_HEAD: int
+  const BUG_SKIP_BASE_SHA_CHECK: bool
+  const BUG_FALLBACK_FULL_ON_SPLICE_MISS: bool
+  const BUG_NON_ATOMIC_MULTI_FILE: bool
+
+  pure val ABSENT = 0
+  pure val BASE_VER = 1
+  pure val DRIFTED = 2
+  pure val EXPORTED = 3
+
+  var headSha: int
+  var baseSha: int
+  var diskVer: str -> int
+  var diskOwnedByNewer: Set[str]
+  var clobberedNewer: Set[str]
+  var baseShaViolation: bool
+  var partialWriteOnRefusal: bool
+  var exportSucceeded: bool
+  var exportedNewFile: bool
+  var anchoredExported: bool
+  var refusedCount: int
+
+  pure def fileCanWrite(f: str, dv: str -> int): bool =
+    if (NEW_FILES.contains(f))
+      dv.get(f) == ABSENT or dv.get(f) == EXPORTED or BUG_FALLBACK_FULL_ON_SPLICE_MISS
+    else
+      dv.get(f) == BASE_VER or dv.get(f) == EXPORTED or BUG_FALLBACK_FULL_ON_SPLICE_MISS
+
+  action init = all {
+    headSha' = 0,
+    baseSha' = 0,
+    diskVer' = FILES.mapBy(f => if (NEW_FILES.contains(f)) ABSENT else BASE_VER),
+    diskOwnedByNewer' = Set(),
+    clobberedNewer' = Set(),
+    baseShaViolation' = false,
+    partialWriteOnRefusal' = false,
+    exportSucceeded' = false,
+    exportedNewFile' = false,
+    anchoredExported' = false,
+    refusedCount' = 0,
+  }
+
+  action gitCommitNewer(f: str): bool = all {
+    headSha < MAX_HEAD,
+    headSha' = headSha + 1,
+    diskVer' = diskVer.set(f, DRIFTED),
+    diskOwnedByNewer' = diskOwnedByNewer.union(Set(f)),
+    baseSha' = baseSha,
+    clobberedNewer' = clobberedNewer,
+    baseShaViolation' = baseShaViolation,
+    partialWriteOnRefusal' = partialWriteOnRefusal,
+    exportSucceeded' = exportSucceeded,
+    exportedNewFile' = exportedNewFile,
+    anchoredExported' = anchoredExported,
+    refusedCount' = refusedCount,
+  }
+
+  action humanEditDisk(f: str): bool = all {
+    diskVer.get(f) != DRIFTED,
+    diskVer' = diskVer.set(f, DRIFTED),
+    diskOwnedByNewer' = diskOwnedByNewer.union(Set(f)),
+    headSha' = headSha,
+    baseSha' = baseSha,
+    clobberedNewer' = clobberedNewer,
+    baseShaViolation' = baseShaViolation,
+    partialWriteOnRefusal' = partialWriteOnRefusal,
+    exportSucceeded' = exportSucceeded,
+    exportedNewFile' = exportedNewFile,
+    anchoredExported' = anchoredExported,
+    refusedCount' = refusedCount,
+  }
+
+  action surgicalExport(changed: Set[str]): bool = {
+    val baseShaOk = BUG_SKIP_BASE_SHA_CHECK or headSha == baseSha
+    val allOk = changed.forall(f => fileCanWrite(f, diskVer))
+    val writableSubset = changed.filter(f => fileCanWrite(f, diskVer))
+    all {
+      changed != Set(),
+      if (not(baseShaOk)) all {
+        diskVer' = diskVer,
+        clobberedNewer' = clobberedNewer,
+        baseShaViolation' = baseShaViolation,
+        partialWriteOnRefusal' = partialWriteOnRefusal,
+        exportSucceeded' = exportSucceeded,
+        exportedNewFile' = exportedNewFile,
+        refusedCount' = if (refusedCount < 2) refusedCount + 1 else refusedCount,
+      } else if (allOk) all {
+        diskVer' = FILES.mapBy(f => if (changed.contains(f)) EXPORTED else diskVer.get(f)),
+        clobberedNewer' = clobberedNewer.union(changed.intersect(diskOwnedByNewer)),
+        baseShaViolation' = (baseShaViolation or (headSha != baseSha)),
+        partialWriteOnRefusal' = partialWriteOnRefusal,
+        exportSucceeded' = true,
+        exportedNewFile' = (exportedNewFile or (changed.intersect(NEW_FILES) != Set())),
+        refusedCount' = refusedCount,
+      } else if (BUG_NON_ATOMIC_MULTI_FILE and writableSubset != Set()) all {
+        diskVer' = FILES.mapBy(f => if (writableSubset.contains(f)) EXPORTED else diskVer.get(f)),
+        clobberedNewer' = clobberedNewer.union(writableSubset.intersect(diskOwnedByNewer)),
+        baseShaViolation' = (baseShaViolation or (headSha != baseSha)),
+        partialWriteOnRefusal' = true,
+        exportSucceeded' = exportSucceeded,
+        exportedNewFile' = exportedNewFile,
+        refusedCount' = if (refusedCount < 2) refusedCount + 1 else refusedCount,
+      } else all {
+        diskVer' = diskVer,
+        clobberedNewer' = clobberedNewer,
+        baseShaViolation' = baseShaViolation,
+        partialWriteOnRefusal' = partialWriteOnRefusal,
+        exportSucceeded' = exportSucceeded,
+        exportedNewFile' = exportedNewFile,
+        refusedCount' = if (refusedCount < 2) refusedCount + 1 else refusedCount,
+      },
+      headSha' = headSha,
+      baseSha' = baseSha,
+      diskOwnedByNewer' = diskOwnedByNewer,
+      anchoredExported' = anchoredExported,
+    }
+  }
+
+  action anchoredBranchExport(changed: Set[str]): bool = all {
+    changed != Set(),
+    anchoredExported' = true,
+    headSha' = headSha,
+    baseSha' = baseSha,
+    diskVer' = diskVer,
+    diskOwnedByNewer' = diskOwnedByNewer,
+    clobberedNewer' = clobberedNewer,
+    baseShaViolation' = baseShaViolation,
+    partialWriteOnRefusal' = partialWriteOnRefusal,
+    exportSucceeded' = exportSucceeded,
+    exportedNewFile' = exportedNewFile,
+    refusedCount' = refusedCount,
+  }
+
+  action step = any {
+    nondet f = FILES.oneOf()
+    any {
+      gitCommitNewer(f),
+      humanEditDisk(f),
+    },
+    nondet changed = FILES.powerset().oneOf()
+    any {
+      surgicalExport(changed),
+      anchoredBranchExport(changed),
+    },
+  }
+
+  val invNoClobberNewer: bool = clobberedNewer == Set()
+  val invBaseShaSound: bool = not(baseShaViolation)
+  val invAtomicZeroWriteOnRefusal: bool = not(partialWriteOnRefusal)
+  val invSurgicalAll: bool = all {
+    invNoClobberNewer,
+    invBaseShaSound,
+    invAtomicZeroWriteOnRefusal,
+  }
+
+  val obsCleanExport: bool = exportSucceeded
+  val obsBrandNewFileExported: bool = exportedNewFile
+  val obsAnchoredExportOnDrift: bool = anchoredExported and headSha > baseSha
+  val obsRefusedOnDrift: bool = refusedCount > 0 and clobberedNewer == Set()
+}
+
+module surgical_export_safety_real {
+  import surgical_export_safety_core(
+    FILES = Set("f1", "f2", "fnew"),
+    NEW_FILES = Set("fnew"),
+    MAX_HEAD = 2,
+    BUG_SKIP_BASE_SHA_CHECK = false,
+    BUG_FALLBACK_FULL_ON_SPLICE_MISS = false,
+    BUG_NON_ATOMIC_MULTI_FILE = false,
+  ).*
+}
+
+module surgical_export_safety_bug_skip_base_sha {
+  import surgical_export_safety_core(
+    FILES = Set("f1", "f2", "fnew"),
+    NEW_FILES = Set("fnew"),
+    MAX_HEAD = 2,
+    BUG_SKIP_BASE_SHA_CHECK = true,
+    BUG_FALLBACK_FULL_ON_SPLICE_MISS = false,
+    BUG_NON_ATOMIC_MULTI_FILE = false,
+  ).*
+}
+
+module surgical_export_safety_bug_fallback_overwrite {
+  import surgical_export_safety_core(
+    FILES = Set("f1", "f2", "fnew"),
+    NEW_FILES = Set("fnew"),
+    MAX_HEAD = 2,
+    BUG_SKIP_BASE_SHA_CHECK = false,
+    BUG_FALLBACK_FULL_ON_SPLICE_MISS = true,
+    BUG_NON_ATOMIC_MULTI_FILE = false,
+  ).*
+}
+
+module surgical_export_safety_bug_non_atomic {
+  import surgical_export_safety_core(
+    FILES = Set("f1", "f2", "fnew"),
+    NEW_FILES = Set("fnew"),
+    MAX_HEAD = 2,
+    BUG_SKIP_BASE_SHA_CHECK = false,
+    BUG_FALLBACK_FULL_ON_SPLICE_MISS = false,
+    BUG_NON_ATOMIC_MULTI_FILE = true,
+  ).*
+}

@@ -83,8 +83,8 @@ pub fn partition(text: &str) -> Option<Vec<crate::part::Part>> {
 /// What a key of the TOML document tree is, with the byte offset that defined it.
 #[derive(Debug)]
 enum Node {
-    /// A plain value (also a static array) and its kind.
-    Value(usize, &'static str),
+    /// A plain value (also a static array), its kind, and its decoded value.
+    Value(usize, &'static str, Value),
     /// A table only created as the prefix of a header (`[a.b]` creates `a`).
     Implicit(usize, BTreeMap<String, Node>),
     /// A table defined by a `[header]`.
@@ -92,7 +92,7 @@ enum Node {
     /// A table defined by dotted keys (`a.b = 1` defines `a`).
     Dotted(usize, BTreeMap<String, Node>),
     /// An inline table `{ ... }` (closed for extension).
-    Inline(usize),
+    Inline(usize, BTreeMap<String, Node>),
     /// An array of tables `[[a]]`.
     Array(usize, Vec<BTreeMap<String, Node>>),
 }
@@ -284,7 +284,7 @@ impl<'a> Parser<'a> {
             kind: "key",
             display: Self::display_key(&key),
             value: match node {
-                Node::Value(_, kind) => kind,
+                Node::Value(_, kind, _) => kind,
                 _ => "table",
             },
             at,
@@ -312,11 +312,10 @@ impl<'a> Parser<'a> {
         self.i += 1;
         self.spaces();
         let vat = self.i;
-        let (kind, inline) = self.value(depth)?;
-        let node = if inline {
-            Node::Inline(vat)
-        } else {
-            Node::Value(vat, kind)
+        let (kind, parsed) = self.value(depth)?;
+        let node = match parsed {
+            ParsedValue::Inline(table) => Node::Inline(vat, table),
+            ParsedValue::Value(value) => Node::Value(vat, kind, value),
         };
         Ok((key, node))
     }
@@ -367,8 +366,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One value; returns its kind and whether it is an inline table.
-    fn value(&mut self, depth: usize) -> Result<(&'static str, bool), Issue> {
+    /// One value; returns its kind and decoded representation.
+    fn value(&mut self, depth: usize) -> Result<(&'static str, ParsedValue), Issue> {
         if depth > Self::MAX_DEPTH {
             return Err(Issue::new(
                 self.i,
@@ -379,30 +378,34 @@ impl<'a> Parser<'a> {
         let at = self.i;
         match self.peek() {
             Some(b'"') => {
-                if self.at(1) == Some(b'"') && self.at(2) == Some(b'"') {
-                    self.multiline_string(b'"')?;
+                let text = if self.at(1) == Some(b'"') && self.at(2) == Some(b'"') {
+                    self.multiline_string(b'"')?
                 } else {
-                    self.basic_string()?;
-                }
-                Ok(("string", false))
+                    self.basic_string()?
+                };
+                Ok(("string", ParsedValue::Value(Value::String(text))))
             }
             Some(b'\'') => {
-                if self.at(1) == Some(b'\'') && self.at(2) == Some(b'\'') {
-                    self.multiline_string(b'\'')?;
+                let text = if self.at(1) == Some(b'\'') && self.at(2) == Some(b'\'') {
+                    self.multiline_string(b'\'')?
                 } else {
-                    self.literal_string()?;
-                }
-                Ok(("string", false))
+                    self.literal_string()?
+                };
+                Ok(("string", ParsedValue::Value(Value::String(text))))
             }
-            Some(b'[') => self.array(depth).map(|()| ("array", false)),
-            Some(b'{') => self.inline_table(depth).map(|()| ("table", true)),
+            Some(b'[') => self
+                .array(depth)
+                .map(|items| ("array", ParsedValue::Value(Value::Array(items)))),
+            Some(b'{') => self
+                .inline_table(depth)
+                .map(|table| ("table", ParsedValue::Inline(table))),
             Some(b't' | b'f') => {
-                for word in ["true", "false"] {
+                for (word, val) in [("true", true), ("false", false)] {
                     if self.s[self.i..].starts_with(word.as_bytes())
                         && self.delimited(self.i + word.len())
                     {
                         self.i += word.len();
-                        return Ok(("bool", false));
+                        return Ok(("bool", ParsedValue::Value(Value::Bool(val))));
                     }
                 }
                 Err(self.invalid_value(at))
@@ -434,7 +437,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Integers, floats, `inf` / `nan` and date-times.
-    fn scalar(&mut self) -> Result<(&'static str, bool), Issue> {
+    fn scalar(&mut self) -> Result<(&'static str, ParsedValue), Issue> {
         let at = self.i;
         let token_char =
             |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.' | b':');
@@ -455,7 +458,7 @@ impl<'a> Parser<'a> {
         }
         let tok = &self.src[at..self.i];
         if let Some(kind) = Self::classify_scalar(tok) {
-            return Ok((kind, false));
+            return Ok((kind, ParsedValue::Value(Value::Scalar(tok.to_string()))));
         }
         Err(Issue::new(
             at,
@@ -484,15 +487,16 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn array(&mut self, depth: usize) -> Result<(), Issue> {
+    fn array(&mut self, depth: usize) -> Result<Vec<Value>, Issue> {
         let open = self.i;
         self.i += 1;
+        let mut items = Vec::new();
         loop {
             self.array_gap()?;
             match self.peek() {
                 Some(b']') => {
                     self.i += 1;
-                    return Ok(());
+                    return Ok(items);
                 }
                 None => {
                     return Err(Issue::new(
@@ -503,13 +507,17 @@ impl<'a> Parser<'a> {
                 }
                 _ => {}
             }
-            self.value(depth + 1)?;
+            let (_, parsed) = self.value(depth + 1)?;
+            items.push(match parsed {
+                ParsedValue::Inline(table) => Value::Table(nodes_to_table(table)),
+                ParsedValue::Value(value) => value,
+            });
             self.array_gap()?;
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
                     self.i += 1;
-                    return Ok(());
+                    return Ok(items);
                 }
                 None => {
                     return Err(Issue::new(
@@ -529,14 +537,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn inline_table(&mut self, depth: usize) -> Result<(), Issue> {
+    fn inline_table(&mut self, depth: usize) -> Result<BTreeMap<String, Node>, Issue> {
         let open = self.i;
         self.i += 1;
         let mut table: BTreeMap<String, Node> = BTreeMap::new();
         self.spaces();
         if self.peek() == Some(b'}') {
             self.i += 1;
-            return Ok(());
+            return Ok(table);
         }
         let unclosed = || {
             Issue::new(
@@ -569,7 +577,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.i += 1;
-                    return Ok(());
+                    return Ok(table);
                 }
                 None | Some(b'\n' | b'\r') => return Err(unclosed()),
                 _ => {
@@ -707,11 +715,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `"""multi-line basic"""` or `'''multi-line literal'''` string.
-    fn multiline_string(&mut self, quote: u8) -> Result<(), Issue> {
+    /// Multi-line basic (`"""..."""`) or multi-line literal (`'''...'''`) string.
+    fn multiline_string(&mut self, quote: u8) -> Result<String, Issue> {
         let open = self.i;
         self.i += 3;
-        let mut sink = String::new();
+        // TOML trims one immediate newline right after the opening delimiter.
+        let _ = self.newline();
+        let mut out = String::new();
         loop {
             match self.peek() {
                 None => {
@@ -734,8 +744,14 @@ impl<'a> Parser<'a> {
                                 "escape the extra quotes",
                             ));
                         }
+                        for _ in 0..(run - 3) {
+                            out.push(char::from(quote));
+                        }
                         self.i += run;
-                        return Ok(());
+                        return Ok(out);
+                    }
+                    for _ in 0..run {
+                        out.push(char::from(quote));
                     }
                     self.i += run;
                 }
@@ -754,11 +770,17 @@ impl<'a> Parser<'a> {
                             self.i += 1;
                         }
                     } else {
-                        self.escape(&mut sink)?;
+                        self.escape(&mut out)?;
                     }
                 }
-                Some(b'\r') if self.at(1) == Some(b'\n') => self.i += 2,
-                Some(b'\n') => self.i += 1,
+                Some(b'\r') if self.at(1) == Some(b'\n') => {
+                    out.push_str("\r\n");
+                    self.i += 2;
+                }
+                Some(b'\n') => {
+                    out.push('\n');
+                    self.i += 1;
+                }
                 Some(b) if Self::bad_control(b) => {
                     return Err(Issue::new(
                         self.i,
@@ -766,7 +788,11 @@ impl<'a> Parser<'a> {
                         "escape it",
                     ));
                 }
-                Some(_) => self.i += 1,
+                Some(_) => {
+                    let ch = self.src[self.i..].chars().next().unwrap_or('\u{fffd}');
+                    out.push(ch);
+                    self.i += ch.len_utf8();
+                }
             }
         }
     }
@@ -790,8 +816,8 @@ impl<'a> Parser<'a> {
 
     fn defined_at(node: &Node) -> usize {
         match node {
-            Node::Value(at, _)
-            | Node::Inline(at)
+            Node::Value(at, _, _)
+            | Node::Inline(at, _)
             | Node::Implicit(at, _)
             | Node::Header(at, _)
             | Node::Dotted(at, _)
@@ -809,7 +835,7 @@ impl<'a> Parser<'a> {
             map = match map.get_mut(name)? {
                 Node::Implicit(_, c) | Node::Header(_, c) | Node::Dotted(_, c) => c,
                 Node::Array(_, items) => items.last_mut()?,
-                Node::Value(..) | Node::Inline(_) => return None,
+                Node::Value(..) | Node::Inline(..) => return None,
             };
         }
         Some(map)
@@ -854,7 +880,7 @@ impl<'a> Parser<'a> {
                 ),
                 "add the key under its [[header]]",
             )),
-            Node::Inline(_) => Err(Issue::duplicate(
+            Node::Inline(..) => Err(Issue::duplicate(
                 at,
                 first,
                 format!("`{name}` is an inline table (line {line}) and cannot be extended"),
@@ -908,7 +934,9 @@ impl<'a> Parser<'a> {
         };
         match node {
             Node::Implicit(..) if !array => {
-                if let Node::Implicit(_, children) = std::mem::replace(node, Node::Inline(at)) {
+                if let Node::Implicit(_, children) =
+                    std::mem::replace(node, Node::Inline(at, BTreeMap::new()))
+                {
                     *node = Node::Header(at, children);
                 }
                 Ok(())
@@ -929,7 +957,7 @@ impl<'a> Parser<'a> {
             Node::Implicit(..) | Node::Header(..) | Node::Dotted(..) => conflict(format!(
                 "`[[{shown}]]` conflicts with the table `{shown}` defined on line {line}"
             )),
-            Node::Inline(_) => conflict(format!(
+            Node::Inline(..) => conflict(format!(
                 "`{shown}` is an inline table (line {line}) and cannot be redefined"
             )),
             Node::Value(..) => conflict(format!(
@@ -1058,7 +1086,43 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check, partition};
+    use super::{Value, check, parse_table, partition};
+
+    #[test]
+    fn parse_table_decodes_nested_tables_arrays_escapes_and_rejects_invalid() {
+        let doc = r#"
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.poetry]
+packages = [{ include = "app", from = "lib" }]
+
+[tool.mypy]
+"plug\u0069ns" = ["local.py"]
+"#;
+        let table = parse_table(doc).expect("valid toml");
+        let tool = table.get("tool").expect("tool table");
+        assert_eq!(
+            tool.get("setuptools")
+                .and_then(|v| v.get("package-dir"))
+                .and_then(|v| v.get(""))
+                .and_then(Value::as_str),
+            Some("src")
+        );
+        let pkgs = tool
+            .get("poetry")
+            .and_then(|v| v.get("packages"))
+            .and_then(Value::as_array)
+            .expect("poetry packages");
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].get("from").and_then(Value::as_str), Some("lib"));
+        assert!(
+            tool.get("mypy")
+                .and_then(Value::as_table)
+                .is_some_and(|m| m.contains_key("plugins"))
+        );
+        assert!(parse_table("a = 1\na = 2\n").is_err());
+    }
 
     fn names(text: &str) -> Vec<String> {
         partition(text)
@@ -1288,4 +1352,85 @@ mod tests {
         let deep = format!("a = {}{}\n", "[".repeat(5000), "]".repeat(5000));
         assert!(check(&deep)[0].message.contains("nesting deeper"));
     }
+}
+
+/// A TOML table mapping decoded keys to values.
+pub type Table = BTreeMap<String, Value>;
+
+/// A decoded TOML 1.0 value produced by [`parse_table`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    String(String),
+    Bool(bool),
+    Scalar(String),
+    Array(Vec<Self>),
+    Table(Table),
+}
+
+impl Value {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<&Table> {
+        match self {
+            Self::Table(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        self.as_table().and_then(|table| table.get(key))
+    }
+}
+
+/// Parse a TOML 1.0 document into a decoded [`Table`], failing closed on any syntax or
+/// key/table definition conflict.
+pub fn parse_table(text: &str) -> Result<Table, String> {
+    let mut p = Parser::new(text);
+    if let Err(e) = p.run() {
+        return Err(e.message);
+    }
+    if let Some(issue) = p.issues.first() {
+        return Err(issue.message.clone());
+    }
+    Ok(nodes_to_table(p.root))
+}
+
+fn nodes_to_table(nodes: BTreeMap<String, Node>) -> Table {
+    nodes
+        .into_iter()
+        .map(|(k, node)| (k, node_to_value(node)))
+        .collect()
+}
+
+fn node_to_value(node: Node) -> Value {
+    match node {
+        Node::Value(_, _, value) => value,
+        Node::Implicit(_, map)
+        | Node::Header(_, map)
+        | Node::Dotted(_, map)
+        | Node::Inline(_, map) => Value::Table(nodes_to_table(map)),
+        Node::Array(_, items) => Value::Array(
+            items
+                .into_iter()
+                .map(|m| Value::Table(nodes_to_table(m)))
+                .collect(),
+        ),
+    }
+}
+
+enum ParsedValue {
+    Value(Value),
+    Inline(BTreeMap<String, Node>),
 }

@@ -29,6 +29,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 mod deps;
 mod git;
+
+#[cfg(test)]
+pub(crate) mod mock;
+
 mod new_project;
 mod resolve;
 
@@ -111,7 +115,7 @@ impl RestError {
     }
 
     fn policy_denied(error: &Value) -> Option<Self> {
-        (error.get("code")?.as_i64()? == crate::mcp_http::rpc_code::POLICY_DENIED).then(|| {
+        (error.get("code")?.as_i64()? == crate::sgp_http::rpc_code::POLICY_DENIED).then(|| {
             let message = error["message"]
                 .as_str()
                 .unwrap_or("write denied by policy");
@@ -814,7 +818,7 @@ fn canonical_repo_root(repo_root: &std::path::Path) -> Result<PathBuf, RestError
             repo_root.display()
         )));
     }
-    let canonical = std::fs::canonicalize(repo_root).map_err(|e| {
+    let canonical = sace_host::canonical_plain(repo_root).map_err(|e| {
         RestError::bad_request(format!(
             "repo_root `{}` cannot be resolved: {e}",
             repo_root.display()
@@ -1952,7 +1956,7 @@ impl RestBackend for AppState {
             "params": { "name": tool, "arguments": arguments },
         });
         let session = format!("rest:{}", claims.agent_id);
-        let reply = crate::mcp_http::McpBackend::handle_authenticated_jsonrpc(
+        let reply = crate::sgp_http::SgpBackend::handle_authenticated_jsonrpc(
             handle.as_ref(),
             &session,
             &msg,
@@ -1968,14 +1972,14 @@ impl RestBackend for AppState {
                 .and_then(Value::as_str)
                 .unwrap_or("tool call failed");
             let status = match error.get("code").and_then(Value::as_i64) {
-                Some(crate::mcp_http::rpc_code::LEASE_EXPIRED) => 410,
-                Some(crate::mcp_http::rpc_code::TX_BUSY) => 409,
-                Some(crate::mcp_http::rpc_code::OVERLOADED) => 429,
+                Some(crate::sgp_http::rpc_code::LEASE_EXPIRED) => 410,
+                Some(crate::sgp_http::rpc_code::TX_BUSY) => 409,
+                Some(crate::sgp_http::rpc_code::OVERLOADED) => 429,
                 _ => 500,
             };
             return Err(RestError::from_status(status, message));
         }
-        let response = crate::mcp_http::tool_response(&reply)
+        let response = crate::sgp_http::tool_response(&reply)
             .ok_or_else(|| RestError::internal(format!("`{tool}` reply has no tool result")))?;
         if response.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(response.get("result").cloned().unwrap_or(Value::Null))
@@ -2155,7 +2159,7 @@ fn branch_tool_on_runtime(
     tool: &str,
     params: &Value,
 ) -> Result<Value, RestError> {
-    use crate::mcp_http::McpBackend as _;
+    use crate::sgp_http::SgpBackend as _;
     let msg = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -2430,215 +2434,59 @@ async fn health_diagnostics(State(state): State<AppState>, headers: HeaderMap) -
 
 #[cfg(test)]
 mod tests {
+    use super::mock::MockRestBackend;
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
-    #[derive(Debug, Default)]
-    struct FakeState {
-        tokens: BTreeMap<String, AgentClaims>,
-        repos: Vec<RepoSummary>,
-        txs: BTreeMap<String, DurableTxMeta>,
-        expired: BTreeSet<String>,
-        calls: Vec<(String, String, Value)>,
-        rate_limited: BTreeSet<String>,
-        unhealthy: bool,
-        now_ms: u64,
-        next_tx: u64,
-    }
-
-    #[derive(Debug, Clone, Default)]
-    struct Fake(Arc<Mutex<FakeState>>);
-
-    impl Fake {
-        fn with<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> R {
-            f(&mut self.0.lock().unwrap())
-        }
-
-        fn last_call(&self) -> (String, String, Value) {
-            self.with(|s| s.calls.last().cloned().unwrap())
-        }
-    }
-
-    impl RestBackend for Fake {
-        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
-            self.with(|s| s.tokens.get(bearer_token).cloned())
-        }
-
-        fn admit(&self, claims: &AgentClaims) -> Result<(), RestError> {
-            if self.with(|s| s.rate_limited.contains(&claims.agent_id)) {
-                Err(RestError::rate_limited("slow down"))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn readiness(&self) -> Result<Readiness, RestError> {
-            self.with(|s| {
-                if s.unhealthy {
-                    Err(RestError::unavailable("registry unhealthy"))
-                } else {
-                    Ok(Readiness {
-                        repo_count: s.repos.len(),
-                        token_count: s.tokens.len(),
-                    })
-                }
-            })
-        }
-
-        fn list_repos(&self) -> Vec<RepoSummary> {
-            self.with(|s| s.repos.clone())
-        }
-
-        fn register_repo(&self, request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
-            self.with(|s| {
-                if s.repos.iter().any(|r| r.repo_id == request.repo_id) {
-                    return Err(RestError::conflict("repo already registered"));
-                }
-                let repo = RepoSummary {
-                    auto_sync: None,
-                    repo_id: request.repo_id.clone(),
-                    db_path: request.db_path.as_ref().map_or_else(
-                        || format!("{}.sace.db", request.repo_id),
-                        |p| p.display().to_string(),
-                    ),
-                    repo_root: request.repo_root.as_ref().map(|p| p.display().to_string()),
-                };
-                s.repos.push(repo.clone());
-                Ok(repo)
-            })
-        }
-
-        fn call_tool(
-            &self,
-            repo_id: &str,
-            _claims: &AgentClaims,
-            tool: &str,
-            params: &Value,
-        ) -> Result<Value, RestError> {
-            self.with(|s| {
-                if !s.repos.iter().any(|r| r.repo_id == repo_id) {
-                    return Err(RestError::not_found(format!("unknown repo `{repo_id}`")));
-                }
-                s.calls
-                    .push((repo_id.to_string(), tool.to_string(), params.clone()));
-                if params.get("symbol_id").and_then(Value::as_str) == Some("sym_missing") {
-                    return Err(RestError::from_tool_error("symbol not found: sym_missing"));
-                }
-                Ok(json!({ "tool": tool, "echo": params }))
-            })
-        }
-
-        fn begin_tx(
-            &self,
-            _repo_id: &str,
-            claims: &AgentClaims,
-            request: &BeginTxRequest,
-        ) -> Result<DurableTxMeta, RestError> {
-            self.with(|s| {
-                s.next_tx += 1;
-                let tx = DurableTxMeta {
-                    tx_id: format!("tx-{}", s.next_tx),
-                    agent_id: claims.agent_id.clone(),
-                    base_snapshot_id: "snap0".to_string(),
-                    tx_version: 0,
-                    lease_expires_at_ms: s.now_ms + request.lease_ms.unwrap_or(1000),
-                };
-                s.txs.insert(tx.tx_id.clone(), tx.clone());
-                Ok(tx)
-            })
-        }
-
-        fn get_tx(&self, _repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.with(|s| {
-                if s.expired.contains(tx_id) {
-                    return Err(RestError::lease_expired(format!(
-                        "lease of {tx_id} expired"
-                    )));
-                }
-                s.txs
-                    .get(tx_id)
-                    .cloned()
-                    .ok_or_else(|| RestError::not_found(format!("transaction not found: {tx_id}")))
-            })
-        }
-
-        fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)?;
-            self.with(|s| {
-                let now = s.now_ms;
-                let tx = s.txs.get_mut(tx_id).unwrap();
-                tx.tx_version += 1;
-                tx.lease_expires_at_ms = now + 5000;
-                Ok(tx.clone())
-            })
-        }
-
-        fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)?;
-            self.with(|s| Ok(s.txs.remove(tx_id).unwrap()))
-        }
-
-        fn add_adapters(
-            &self,
-            repo_id: &str,
-            _claims: &AgentClaims,
-            request: AddAdaptersRequest,
-        ) -> Result<AddAdaptersOutcome, RestError> {
-            self.with(|s| {
-                if !s.repos.iter().any(|r| r.repo_id == repo_id) {
-                    return Err(promotion_error(&PromotionError::RepoNotFound(
-                        repo_id.to_string(),
-                    )));
-                }
-                s.calls.push((
-                    repo_id.to_string(),
-                    "add_adapters".to_string(),
-                    json!({
-                        "adapters": promote::specs_json(&request.adapters),
-                        "promote": request.promote,
-                        "agent_id": request.agent_id,
-                    }),
-                ));
-                match request.adapters[0].0.as_str() {
-                    "text" => Err(promotion_error(&PromotionError::AlreadyRegistered {
-                        repo_id: repo_id.to_string(),
-                        language: "text".into(),
-                    })),
-                    "mangled" => Err(promotion_error(&PromotionError::Failed {
-                        path: "db/schema.sql".into(),
-                        reason: "byte-exact gate: `db/schema.sql` differs at byte 3".into(),
-                    })),
-                    _ => Ok(AddAdaptersOutcome {
-                        repo_id: repo_id.to_string(),
-                        adapters_added: request.adapters.clone(),
-                        adapters: request.adapters,
-                        promoted_containers: Vec::new(),
-                        symbols_created: 0,
-                        commit_id: Some("c1".into()),
-                    }),
-                }
-            })
-        }
-    }
+    type Fake = MockRestBackend;
 
     fn claims(agent_id: &str, role: Role, repos: &[&str]) -> AgentClaims {
-        AgentClaims {
-            agent_id: agent_id.to_string(),
-            role,
-            repos: repos.iter().map(ToString::to_string).collect(),
-            allow_paths: Vec::new(),
-            deny_paths: Vec::new(),
-            allow_protected: false,
-        }
+        MockRestBackend::claims(agent_id, role, repos)
     }
 
     fn fixture() -> (Fake, Router) {
         let fake = Fake::default();
+        fake.with(|s| {
+            s.on_add_adapters = Some(Arc::new(|backend, repo_id, _claims, request| {
+                backend.with(|s| {
+                    if !s.repos.iter().any(|r| r.repo_id == repo_id) {
+                        return Err(promotion_error(&PromotionError::RepoNotFound(
+                            repo_id.to_string(),
+                        )));
+                    }
+                    s.calls.push((
+                        repo_id.to_string(),
+                        "add_adapters".to_string(),
+                        json!({
+                            "adapters": promote::specs_json(&request.adapters),
+                            "promote": request.promote,
+                            "agent_id": request.agent_id,
+                        }),
+                    ));
+                    match request.adapters[0].0.as_str() {
+                        "text" => Err(promotion_error(&PromotionError::AlreadyRegistered {
+                            repo_id: repo_id.to_string(),
+                            language: "text".into(),
+                        })),
+                        "mangled" => Err(promotion_error(&PromotionError::Failed {
+                            path: "db/schema.sql".into(),
+                            reason: "byte-exact gate: `db/schema.sql` differs at byte 3".into(),
+                        })),
+                        _ => Ok(AddAdaptersOutcome {
+                            repo_id: repo_id.to_string(),
+                            adapters_added: request.adapters.clone(),
+                            adapters: request.adapters,
+                            promoted_containers: Vec::new(),
+                            symbols_created: 0,
+                            commit_id: Some("c1".into()),
+                        }),
+                    }
+                })
+            }));
+        });
         fake.with(|s| {
             s.now_ms = 10_000;
             for (token, c) in [
@@ -2929,7 +2777,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert_eq!(body["repo"]["repo_id"], json!("gamma"));
-        let canonical = std::fs::canonicalize(EXISTING_DIR).unwrap();
+        let canonical = sace_host::canonical_plain(std::path::Path::new(EXISTING_DIR)).unwrap();
         assert_eq!(
             body["repo"]["repo_root"],
             json!(canonical.display().to_string())
@@ -3104,7 +2952,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{resp}");
-        let canonical = std::fs::canonicalize(EXISTING_DIR).unwrap();
+        let canonical = sace_host::canonical_plain(std::path::Path::new(EXISTING_DIR)).unwrap();
         assert_eq!(
             resp["repo"]["repo_root"],
             json!(canonical.display().to_string())
@@ -3816,6 +3664,7 @@ mod tests {
 mod branch_route_tests {
     //! `GET` / `POST /v1/repos/{repo}/branches` and `DELETE .../branches/{*name}` routing and
     //! role checks against a minimal fake backend.
+    use super::mock::MockRestBackend;
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -3823,97 +3672,41 @@ mod branch_route_tests {
     use std::sync::Mutex;
     use tower::ServiceExt;
 
-    #[derive(Debug, Clone, Default)]
-    struct BranchFake(Arc<Mutex<Vec<(String, Value)>>>);
+    type RecordedCalls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    impl BranchFake {
-        fn calls(&self) -> Vec<(String, Value)> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    fn claims(agent_id: &str, role: Role) -> AgentClaims {
-        AgentClaims {
-            agent_id: agent_id.to_string(),
-            role,
-            repos: vec!["alpha".to_string()],
-            allow_paths: Vec::new(),
-            deny_paths: Vec::new(),
-            allow_protected: false,
-        }
-    }
-
-    impl RestBackend for BranchFake {
-        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
-            match bearer_token {
-                "reader-tok" => Some(claims("reader", Role::Read)),
-                "committer-tok" => Some(claims("agent-a", Role::Commit)),
-                _ => None,
-            }
-        }
-
-        fn readiness(&self) -> Result<Readiness, RestError> {
-            Ok(Readiness {
-                repo_count: 1,
-                token_count: 2,
-            })
-        }
-
-        fn list_repos(&self) -> Vec<RepoSummary> {
-            Vec::new()
-        }
-
-        fn register_repo(&self, _request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn call_tool(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            tool: &str,
-            params: &Value,
-        ) -> Result<Value, RestError> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((tool.to_string(), params.clone()));
-            match params.get("name").and_then(Value::as_str) {
-                Some("main") => Err(RestError::from_tool_error(
-                    "refusing to delete protected ref `main`",
-                )),
-                Some("proto/dup") => Err(RestError::from_tool_error(
-                    "branch `proto/dup` already exists at c1 (conflict: create_branch never moves an existing ref)",
-                )),
-                Some("proto/gone") => {
-                    Err(RestError::from_tool_error("branch not found: proto/gone"))
+    fn branch_backend() -> (MockRestBackend, RecordedCalls) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let fake = MockRestBackend::default();
+        fake.with(|s| {
+            s.tokens.insert(
+                "reader-tok".to_string(),
+                MockRestBackend::claims("reader", Role::Read, &["alpha"]),
+            );
+            s.tokens.insert(
+                "committer-tok".to_string(),
+                MockRestBackend::claims("agent-a", Role::Commit, &["alpha"]),
+            );
+            s.on_call_tool = Some(Arc::new(move |_b, _repo_id, _claims, tool, params| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((tool.to_string(), params.clone()));
+                match params.get("name").and_then(Value::as_str) {
+                    Some("main") => Err(RestError::from_tool_error(
+                        "refusing to delete protected ref `main`",
+                    )),
+                    Some("proto/dup") => Err(RestError::from_tool_error(
+                        "branch `proto/dup` already exists at c1 (conflict: create_branch never moves an existing ref)",
+                    )),
+                    Some("proto/gone") => {
+                        Err(RestError::from_tool_error("branch not found: proto/gone"))
+                    }
+                    _ => Ok(json!({ "tool": tool, "echo": params })),
                 }
-                _ => Ok(json!({ "tool": tool, "echo": params })),
-            }
-        }
-
-        fn begin_tx(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            _request: &BeginTxRequest,
-        ) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn get_tx(&self, _repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found(format!(
-                "transaction not found: {tx_id}"
-            )))
-        }
-
-        fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
-
-        fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
+            }));
+        });
+        (fake, calls)
     }
 
     async fn send(
@@ -3946,8 +3739,8 @@ mod branch_route_tests {
 
     #[tokio::test]
     async fn branch_routes_enforce_roles_and_keep_slashes_in_names() {
-        let fake = BranchFake::default();
-        let app = router::<BranchFake>().with_state(fake.clone());
+        let (fake, calls) = branch_backend();
+        let app = router::<MockRestBackend>().with_state(fake);
         let base = "/v1/repos/alpha/branches";
 
         // Read role lists; anonymous callers are 401.
@@ -4043,7 +3836,12 @@ mod branch_route_tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let tools: Vec<String> = fake.calls().into_iter().map(|(t, _)| t).collect();
+        let tools: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect();
         assert_eq!(
             tools,
             [
@@ -4067,7 +3865,6 @@ mod import_route_tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
@@ -4083,7 +3880,7 @@ mod import_route_tests {
         for sub in ["ok", "slow", "broken"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        std::fs::canonicalize(dir).unwrap()
+        sace_host::canonical_plain(&dir).unwrap()
     }
 
     /// `POST /v1/repos` body importing `root/<sub>` as `repo_id`.
@@ -4091,45 +3888,72 @@ mod import_route_tests {
         json!({ "repo_id": repo_id, "repo_root": root.join(sub), flag: true }).to_string()
     }
 
-    /// Fake backend whose `import_repo` for root `.../slow` blocks until [`ImportFake::release`]
-    /// and fails for `.../broken`.
-    #[derive(Clone)]
-    struct ImportFake {
-        tokens: Arc<BTreeMap<String, AgentClaims>>,
-        repos: Arc<Mutex<Vec<RepoSummary>>>,
-        tracker: Option<Arc<ImportTracker>>,
+    use super::mock::MockRestBackend;
+
+    /// Configurable mock backend whose `import_repo` for root `.../slow` blocks until
+    /// [`ImportHarness::release`] and fails for `.../broken`.
+    struct ImportHarness {
+        backend: MockRestBackend,
         gate: Arc<(Mutex<bool>, Condvar)>,
     }
 
-    impl ImportFake {
+    impl ImportHarness {
         fn new(with_tracker: bool) -> Self {
-            let claims = |agent: &str, role| AgentClaims {
-                agent_id: agent.to_string(),
-                role,
-                repos: vec!["*".to_string()],
-                allow_paths: Vec::new(),
-                deny_paths: Vec::new(),
-                allow_protected: false,
-            };
-            let tokens = [
-                ("admin-tok", claims("admin", Role::Admin)),
-                ("reader-tok", claims("reader", Role::Read)),
-            ]
-            .into_iter()
-            .map(|(t, c)| (t.to_string(), c))
-            .collect();
             let clock: Arc<dyn sace_engine::Clock> = Arc::new(sace_engine::SimClock::new(1_000));
-            Self {
-                tokens: Arc::new(tokens),
-                repos: Arc::new(Mutex::new(vec![RepoSummary {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            let backend = MockRestBackend::default();
+            backend.with(|s| {
+                s.tokens.insert(
+                    "admin-tok".to_string(),
+                    MockRestBackend::claims("admin", Role::Admin, &["*"]),
+                );
+                s.tokens.insert(
+                    "reader-tok".to_string(),
+                    MockRestBackend::claims("reader", Role::Read, &["*"]),
+                );
+                s.repos.push(RepoSummary {
                     auto_sync: None,
                     repo_id: "alpha".to_string(),
                     db_path: "/data/alpha.sace.db".to_string(),
                     repo_root: None,
-                }])),
-                tracker: with_tracker.then(|| Arc::new(ImportTracker::new(clock))),
-                gate: Arc::new((Mutex::new(false), Condvar::new())),
-            }
+                });
+                s.import_tracker = with_tracker.then(|| Arc::new(ImportTracker::new(clock)));
+                s.on_import_repo = Some(Arc::new(move |b, request, agent_id| {
+                    assert_eq!(agent_id, "admin", "the import is authored by the caller");
+                    let root = request.repo_root.clone().unwrap_or_default();
+                    assert!(root.is_absolute(), "roots reach the backend canonicalized");
+                    let leaf = root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if leaf == "slow" {
+                        let (open, cv) = &*gate_hook;
+                        let guard = open.lock().unwrap();
+                        let (_guard, timeout) = cv
+                            .wait_timeout_while(guard, Duration::from_secs(10), |open| !*open)
+                            .unwrap();
+                        assert!(!timeout.timed_out(), "gate never released");
+                    }
+                    if leaf == "broken" {
+                        return Err(RestError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "import_failed",
+                            "language adapter error: cannot list `broken`",
+                        ));
+                    }
+                    b.register_repo(request)?;
+                    Ok(ImportSummary {
+                        symbols: 7,
+                        containers: 3,
+                        commit_id: format!("c_root_{}", request.repo_id),
+                    })
+                }));
+                s.on_call_tool = Some(Arc::new(|_b, repo_id, _claims, tool, _params| {
+                    Ok(json!({ "repo": repo_id, "tool": tool }))
+                }));
+            });
+            Self { backend, gate }
         }
 
         fn release(&self) {
@@ -4139,112 +3963,7 @@ mod import_route_tests {
         }
 
         fn registered(&self, repo_id: &str) -> bool {
-            self.repos
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| r.repo_id == repo_id)
-        }
-    }
-
-    impl RestBackend for ImportFake {
-        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
-            self.tokens.get(bearer_token).cloned()
-        }
-
-        fn readiness(&self) -> Result<Readiness, RestError> {
-            Ok(Readiness {
-                repo_count: self.repos.lock().unwrap().len(),
-                token_count: self.tokens.len(),
-            })
-        }
-
-        fn list_repos(&self) -> Vec<RepoSummary> {
-            self.repos.lock().unwrap().clone()
-        }
-
-        fn register_repo(&self, request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
-            if self.registered(&request.repo_id) {
-                return Err(RestError::conflict("repo already registered"));
-            }
-            let repo = RepoSummary {
-                auto_sync: None,
-                repo_id: request.repo_id.clone(),
-                db_path: format!("/data/{}.sace.db", request.repo_id),
-                repo_root: request.repo_root.as_ref().map(|p| p.display().to_string()),
-            };
-            self.repos.lock().unwrap().push(repo.clone());
-            Ok(repo)
-        }
-
-        fn import_tracker(&self) -> Option<Arc<ImportTracker>> {
-            self.tracker.clone()
-        }
-
-        fn import_repo(
-            &self,
-            request: &RegisterRepoRequest,
-            agent_id: &str,
-        ) -> Result<ImportSummary, RestError> {
-            assert_eq!(agent_id, "admin", "the import is authored by the caller");
-            let root = request.repo_root.clone().unwrap_or_default();
-            assert!(root.is_absolute(), "roots reach the backend canonicalized");
-            let leaf = root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if leaf == "slow" {
-                let (open, cv) = &*self.gate;
-                let guard = open.lock().unwrap();
-                let (_guard, timeout) = cv
-                    .wait_timeout_while(guard, Duration::from_secs(10), |open| !*open)
-                    .unwrap();
-                assert!(!timeout.timed_out(), "gate never released");
-            }
-            if leaf == "broken" {
-                return Err(RestError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "import_failed",
-                    "language adapter error: cannot list `broken`",
-                ));
-            }
-            self.register_repo(request)?;
-            Ok(ImportSummary {
-                symbols: 7,
-                containers: 3,
-                commit_id: format!("c_root_{}", request.repo_id),
-            })
-        }
-
-        fn call_tool(
-            &self,
-            repo_id: &str,
-            _claims: &AgentClaims,
-            tool: &str,
-            _params: &Value,
-        ) -> Result<Value, RestError> {
-            Ok(json!({ "repo": repo_id, "tool": tool }))
-        }
-
-        fn begin_tx(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            _request: &BeginTxRequest,
-        ) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found("no txs here"))
-        }
-
-        fn get_tx(&self, _repo_id: &str, _tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found("no txs here"))
-        }
-
-        fn heartbeat_tx(&self, _repo_id: &str, _tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found("no txs here"))
-        }
-
-        fn abort_tx(&self, _repo_id: &str, _tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found("no txs here"))
+            self.backend.registered(repo_id)
         }
     }
 
@@ -4301,12 +4020,12 @@ mod import_route_tests {
     #[tokio::test]
     async fn sync_import_returns_counts_and_records_status() {
         let root = roots("sync");
-        let fake = ImportFake::new(true);
-        let app = router::<ImportFake>();
+        let fake = ImportHarness::new(true);
+        let app = router::<MockRestBackend>();
         let payload = import_body("gamma", &root, "ok", "import");
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "POST",
             "/v1/repos",
             "admin-tok",
@@ -4326,7 +4045,7 @@ mod import_route_tests {
             let payload = import_body(dup, &root, "ok", "import");
             let (status, body) = send(
                 &app,
-                &fake,
+                &fake.backend,
                 "POST",
                 "/v1/repos",
                 "admin-tok",
@@ -4335,11 +4054,17 @@ mod import_route_tests {
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{dup}: {body}");
         }
-        assert!(fake.tracker.as_ref().unwrap().status("GAMMA").is_none());
+        assert!(
+            fake.backend
+                .import_tracker()
+                .unwrap()
+                .status("GAMMA")
+                .is_none()
+        );
 
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/gamma/import-status",
             "reader-tok",
@@ -4353,7 +4078,7 @@ mod import_route_tests {
 
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/never/import-status",
             "reader-tok",
@@ -4366,12 +4091,12 @@ mod import_route_tests {
     #[tokio::test]
     async fn failed_import_is_reported_and_never_registered() {
         let root = roots("failed");
-        let fake = ImportFake::new(true);
-        let app = router::<ImportFake>();
+        let fake = ImportHarness::new(true);
+        let app = router::<MockRestBackend>();
         let payload = import_body("bad", &root, "broken", "import");
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "POST",
             "/v1/repos",
             "admin-tok",
@@ -4383,7 +4108,7 @@ mod import_route_tests {
         assert!(!fake.registered("bad"));
         let (_, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/bad/import-status",
             "admin-tok",
@@ -4425,13 +4150,20 @@ mod import_route_tests {
             ),
         ] {
             let payload = payload.to_string();
-            let (status, body) =
-                send(&app, &fake, "POST", "/v1/repos", token, Some(&payload)).await;
+            let (status, body) = send(
+                &app,
+                &fake.backend,
+                "POST",
+                "/v1/repos",
+                token,
+                Some(&payload),
+            )
+            .await;
             assert_eq!(status, want, "{payload}: {body}");
         }
         let (status, _) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/x/import-status",
             "admin-tok",
@@ -4444,12 +4176,12 @@ mod import_route_tests {
     #[tokio::test]
     async fn async_import_answers_202_and_never_blocks_other_repos() {
         let root = roots("async");
-        let fake = ImportFake::new(true);
-        let app = router::<ImportFake>();
+        let fake = ImportHarness::new(true);
+        let app = router::<MockRestBackend>();
         let payload = import_body("big", &root, "slow", "async_import");
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "POST",
             "/v1/repos",
             "admin-tok",
@@ -4461,14 +4193,14 @@ mod import_route_tests {
         assert_eq!(body["state"], json!("running"));
         assert_eq!(body["status_url"], json!("/v1/repos/big/import-status"));
 
-        let body = wait_for_state(&app, &fake, "big", "reader-tok", "running").await;
+        let body = wait_for_state(&app, &fake.backend, "big", "reader-tok", "running").await;
         assert!(body["import"].get("finished_at_ms").is_none());
         assert!(!fake.registered("big"), "not registered while importing");
 
         // Other repos keep serving while the import is parked on the blocking pool.
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/alpha/head",
             "reader-tok",
@@ -4486,7 +4218,7 @@ mod import_route_tests {
         ] {
             let (status, body) = send(
                 &app,
-                &fake,
+                &fake.backend,
                 "POST",
                 "/v1/repos",
                 "admin-tok",
@@ -4497,7 +4229,7 @@ mod import_route_tests {
         }
 
         fake.release();
-        let body = wait_for_state(&app, &fake, "big", "reader-tok", "succeeded").await;
+        let body = wait_for_state(&app, &fake.backend, "big", "reader-tok", "succeeded").await;
         assert_eq!(body["import"]["symbols"], json!(7));
         assert_eq!(body["import"]["containers"], json!(3));
         assert_eq!(body["import"]["commit_id"], json!("c_root_big"));
@@ -4508,12 +4240,12 @@ mod import_route_tests {
     #[tokio::test]
     async fn backends_without_import_support_answer_501() {
         let root = roots("unsupported");
-        let fake = ImportFake::new(false);
-        let app = router::<ImportFake>();
+        let fake = ImportHarness::new(false);
+        let app = router::<MockRestBackend>();
         let payload = import_body("g", &root, "ok", "import");
         let (status, body) = send(
             &app,
-            &fake,
+            &fake.backend,
             "POST",
             "/v1/repos",
             "admin-tok",
@@ -4524,7 +4256,7 @@ mod import_route_tests {
         assert!(!fake.registered("g"));
         let (status, _) = send(
             &app,
-            &fake,
+            &fake.backend,
             "GET",
             "/v1/repos/g/import-status",
             "admin-tok",
@@ -4535,7 +4267,7 @@ mod import_route_tests {
         // Plain registration is unaffected.
         let (status, _) = send(
             &app,
-            &fake,
+            &fake.backend,
             "POST",
             "/v1/repos",
             "admin-tok",

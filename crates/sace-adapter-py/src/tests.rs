@@ -529,7 +529,7 @@ fn extracts_python_boundary_contracts() {
 
 #[test]
 fn partial_import_preserves_ids_for_colliding_path_slugs() {
-    let directory = tempfile::tempdir().expect("temporary repository");
+    let directory = sace_host::ScratchDir::new("sace-py-test").expect("temporary repository");
     let root = directory.path();
     std::fs::create_dir(root.join("a")).expect("nested directory");
     std::fs::write(root.join("a/b.py"), "VALUE = 1\n").expect("nested module");
@@ -645,7 +645,7 @@ fn projection_is_byte_exact_with_or_without_final_newline() {
 
 #[test]
 fn python_stubs_import_and_resolve_in_full_and_partial_imports() {
-    let directory = tempfile::tempdir().expect("temporary repository");
+    let directory = sace_host::ScratchDir::new("sace-py-test").expect("temporary repository");
     let root = directory.path();
     std::fs::write(root.join("api.pyi"), "def ping() -> int: ...\n").expect("stub");
     std::fs::write(
@@ -705,7 +705,7 @@ fn ambiguous_bare_modules_do_not_link_to_an_arbitrary_file() {
 
 #[test]
 fn empty_git_file_list_does_not_fall_back_to_a_walk() {
-    let directory = tempfile::tempdir().expect("temporary repository");
+    let directory = sace_host::ScratchDir::new("sace-py-test").expect("temporary repository");
     let git_root = directory.path();
     assert!(
         sace_host::command("git")
@@ -731,7 +731,7 @@ fn empty_git_file_list_does_not_fall_back_to_a_walk() {
 
 #[test]
 fn pyproject_source_roots_resolve_custom_package_layouts() {
-    let directory = tempfile::tempdir().expect("temporary repository");
+    let directory = sace_host::ScratchDir::new("sace-py-test").expect("temporary repository");
     let root = directory.path();
     for (path, text) in [
         (

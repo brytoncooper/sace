@@ -68,12 +68,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("sace_gitbridge_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let canon = fs::canonicalize(&dir).unwrap();
-    // Windows: drop the verbatim `\\?\` prefix, which Node tools (`tsgo -p`) cannot read.
-    match canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(plain) if cfg!(windows) => PathBuf::from(plain),
-        _ => canon,
-    }
+    sace_host::canonical_plain(&dir).unwrap()
 }
 
 fn write(dir: &Path, rel: &str, text: &str) {

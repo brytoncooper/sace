@@ -24,14 +24,14 @@
 
 use crate::adapter_pin::{PinState, entry_pin_reports};
 use crate::auth::Role;
-use crate::proxy::{HttpMcpClient, ProxyConfig};
+use crate::http_client::{
+    HttpClient, HttpClientConfig, HttpClientError, SGP_ROLE_HEADER, SGP_SERVER_VERSION_HEADER,
+};
 use crate::registry::{RepoEntry, RepoRegistry};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Inputs of [`run_runtime_checks`].
@@ -52,8 +52,6 @@ pub struct DoctorConfig {
     pub remote: String,
     /// `run_tests` command (`None` skips the check); default `git --version`.
     pub test_command: Option<Vec<String>>,
-    /// The `sace-server` binary spawned as the fresh proxy (normally this executable).
-    pub proxy_exe: PathBuf,
     /// Upper bound of every single network or subprocess step.
     pub step_timeout: Duration,
     /// How long the `run_tests` check waits for the server's reply. Longer than `step_timeout`
@@ -177,7 +175,7 @@ impl DoctorReport {
 /// Run every runtime check against the server at `cfg.url`.
 pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
     let mut checks = Vec::new();
-    let http = ProxyConfig {
+    let http = HttpClientConfig {
         endpoint_url: cfg.url.clone(),
         bearer_token: cfg.token.clone(),
         ca_pem: cfg.ca_pem.clone(),
@@ -192,8 +190,8 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
         .map(|dir| local_entry(dir, &cfg.repo));
 
     if server_up {
-        let mcp = run_mcp_session(cfg).await;
-        checks.extend(mcp);
+        let sgp = run_mcp_session(cfg).await;
+        checks.extend(sgp);
         let git_status = fetch_git_status(&http, cfg).await;
         let repo_root = match &entry {
             Some(Ok(entry)) => entry.repo_root.clone(),
@@ -227,7 +225,7 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
             },
         });
     } else {
-        for name in ["mcp", "token", "git", "repo_root", "run_tests"] {
+        for name in ["sgp", "token", "git", "repo_root", "run_tests"] {
             checks.push(Check::skip(name, "server is not reachable"));
         }
     }
@@ -269,8 +267,8 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
     }
 }
 
-async fn check_server(http: &ProxyConfig, timeout: Duration) -> Check {
-    let client = match HttpMcpClient::new(http) {
+async fn check_server(http: &HttpClientConfig, timeout: Duration) -> Check {
+    let client = match HttpClient::new(http) {
         Ok(client) => client,
         Err(e) => {
             return Check::fail("server", format!("cannot build an HTTP client: {e}"))
@@ -278,13 +276,19 @@ async fn check_server(http: &ProxyConfig, timeout: Duration) -> Check {
         }
     };
     let probe = async {
-        let health = client
-            .request_json(&join(&http.endpoint_url, "/healthz"), None)
-            .await?;
-        let ready = client
-            .request_json(&join(&http.endpoint_url, "/readyz"), None)
-            .await?;
-        Ok::<_, crate::proxy::ProxyError>((health, ready))
+        let (hs, _, _) = crate::http_client::request_json_with_tls(
+            &client,
+            &join(&http.endpoint_url, "/healthz"),
+            None,
+        )
+        .await?;
+        let (rs, ready, negotiated_tls) = crate::http_client::request_json_with_tls(
+            &client,
+            &join(&http.endpoint_url, "/readyz"),
+            None,
+        )
+        .await?;
+        Ok::<_, HttpClientError>((hs, rs, ready, negotiated_tls))
     };
     match tokio::time::timeout(timeout, probe).await {
         Err(_) => Check::fail(
@@ -294,19 +298,25 @@ async fn check_server(http: &ProxyConfig, timeout: Duration) -> Check {
         .hint("start the server (`sace-server serve`) or fix --url"),
         Ok(Err(e)) => Check::fail("server", format!("{}: {e}", http.endpoint_url))
             .hint("start the server (`sace-server serve`), or fix --url / --ca"),
-        Ok(Ok(((hs, _), (rs, ready)))) if hs.is_success() && rs.is_success() => Check::ok(
-            "server",
-            format!(
-                "{} healthy ({} repo(s), {} token(s))",
-                http.endpoint_url,
-                ready.get("repo_count").and_then(Value::as_u64).unwrap_or(0),
-                ready
-                    .get("token_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            ),
-        ),
-        Ok(Ok(((hs, _), (rs, body)))) => {
+        Ok(Ok((hs, rs, ready, negotiated_tls))) if hs.is_success() && rs.is_success() => {
+            let repo_count = ready.get("repo_count").and_then(Value::as_u64).unwrap_or(0);
+            let token_count = ready
+                .get("token_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let detail = match negotiated_tls {
+                Some(tls) => format!(
+                    "{} healthy ({tls}; {repo_count} repo(s), {token_count} token(s))",
+                    http.endpoint_url,
+                ),
+                None => format!(
+                    "{} healthy ({repo_count} repo(s), {token_count} token(s))",
+                    http.endpoint_url,
+                ),
+            };
+            Check::ok("server", detail)
+        }
+        Ok(Ok((hs, rs, body, _))) => {
             Check::fail("server", format!("/healthz {hs}, /readyz {rs}: {body}")).hint(
                 "read the server log; `/readyz` fails while the token store or registry is broken",
             )
@@ -318,7 +328,7 @@ fn join(base: &str, path: &str) -> String {
     format!("{}{path}", base.trim_end_matches('/'))
 }
 
-async fn fetch_git_status(http: &ProxyConfig, cfg: &DoctorConfig) -> Result<Value, String> {
+async fn fetch_git_status(http: &HttpClientConfig, cfg: &DoctorConfig) -> Result<Value, String> {
     let request = crate::git_client::GitStatusRequest {
         repo: cfg.repo.clone(),
         target_ref: cfg.target_ref.clone(),
@@ -922,18 +932,6 @@ fn pin_label(state: PinState) -> &'static str {
     }
 }
 
-/// The token's role as `tools/list` (full profile) reveals it: it lists exactly the tools the
-/// caller may call, so `export_git` means admin, `commit` means commit, otherwise read.
-pub fn role_from_tools(tools: &[String]) -> Role {
-    if tools.iter().any(|t| t == "export_git") {
-        Role::Admin
-    } else if tools.iter().any(|t| t == "commit") {
-        Role::Commit
-    } else {
-        Role::Read
-    }
-}
-
 /// The `token` check.
 pub fn evaluate_role(role: Role, min_role: Role, repo: &str) -> Check {
     let detail = format!("role {} on `{repo}`", role_name(role));
@@ -957,122 +955,126 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-/// `mcp`, `token` and `run_tests` over ONE fresh `sace-server proxy` child process.
+/// `sgp`, `token` and `run_tests` directly over `POST /v1/repos/{repo}/sgp`.
 async fn run_mcp_session(cfg: &DoctorConfig) -> Vec<Check> {
-    let cfg = cfg.clone();
-    tokio::task::spawn_blocking(move || mcp_session_blocking(&cfg))
-        .await
-        .unwrap_or_else(|e| vec![Check::fail("mcp", format!("doctor task failed: {e}"))])
-}
-
-fn mcp_session_blocking(cfg: &DoctorConfig) -> Vec<Check> {
-    let mut proxy = match ProxyChild::spawn(cfg) {
-        Ok(proxy) => proxy,
+    let endpoint_url = join(
+        &cfg.url,
+        &format!(
+            "/v1/repos/{}/sgp",
+            crate::git_client::encode_component(&cfg.repo)
+        ),
+    );
+    let http = HttpClientConfig {
+        endpoint_url,
+        bearer_token: cfg.token.clone(),
+        ca_pem: cfg.ca_pem.clone(),
+        max_retries: 0,
+    };
+    let client = match HttpClient::new(&http) {
+        Ok(c) => c,
         Err(e) => {
             return vec![
-                Check::fail("mcp", e).hint("is the `sace-server` binary on disk and runnable?"),
-                Check::skip("token", "no MCP session"),
-                Check::skip("run_tests", "no MCP session"),
+                Check::fail("sgp", format!("HTTP client error: {e}"))
+                    .hint("check --url, --token, and --ca"),
+                Check::skip("token", "no SGP session"),
+                Check::skip("run_tests", "no SGP session"),
             ];
         }
     };
-    let mut checks = Vec::new();
-    let init = proxy.call(
-        1,
-        "initialize",
-        &json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "sace-doctor", "version": env!("CARGO_PKG_VERSION") },
-        }),
-    );
-    let init = match init {
-        Ok(reply) if reply.get("result").is_some() => reply,
-        other => {
-            let why = match other {
-                Ok(reply) => reply.get("error").cloned().unwrap_or(reply).to_string(),
-                Err(e) => e,
-            };
-            let stderr = proxy.stderr_tail();
+    let probe_body = json!({ "steps": [{ "op": "branch", "action": "list" }] });
+    let probe = tokio::time::timeout(
+        cfg.step_timeout,
+        client.post_sgp(&probe_body, Some("sace-doctor"), None, Some("sace-doctor")),
+    )
+    .await;
+    let (status, headers, reply) = match probe {
+        Err(_) => {
             return vec![
-                Check::fail("mcp", format!("initialize through a fresh proxy failed: {why}{stderr}"))
-                    .hint("a 401/403 means a bad or revoked token (`sace-server token list`); a 404 an unregistered repo"),
-                Check::skip("token", "no MCP session"),
-                Check::skip("run_tests", "no MCP session"),
+                Check::fail(
+                    "sgp",
+                    format!(
+                        "POST /v1/repos/{}/sgp timed out after {:?}",
+                        cfg.repo, cfg.step_timeout
+                    ),
+                )
+                .hint("check server logs and --timeout-ms"),
+                Check::skip("token", "SGP probe timed out"),
+                Check::skip("run_tests", "SGP probe timed out"),
             ];
         }
+        Ok(Err(e)) => {
+            return vec![
+                Check::fail("sgp", format!("POST /v1/repos/{}/sgp failed: {e}", cfg.repo))
+                    .hint("a 401/403 means a bad or revoked token (`sace-server token list`); a 404 an unregistered repo"),
+                Check::skip("token", "SGP probe failed"),
+                Check::skip("run_tests", "SGP probe failed"),
+            ];
+        }
+        Ok(Ok(res)) => res,
     };
-    proxy.notify("notifications/initialized");
-    let server_version = init
-        .pointer("/result/serverInfo/version")
-        .and_then(Value::as_str)
-        .unwrap_or("?")
-        .to_string();
-    let branches = proxy.call(
-        2,
-        "tools/call",
-        &json!({ "name": "list_branches", "arguments": {} }),
-    );
-    let mcp = match branches.and_then(|r| tool_outcome(&r)) {
-        Ok(_) if server_version == env!("CARGO_PKG_VERSION") => Check::ok(
-            "mcp",
-            format!("initialize + list_branches through a fresh proxy (server {server_version})"),
-        ),
-        Ok(_) => Check::warn(
-            "mcp",
+    if !status.is_success() || reply["ok"] != true {
+        let detail = reply
+            .pointer("/error/message")
+            .or_else(|| reply.pointer("/result/error/reason"))
+            .and_then(Value::as_str)
+            .map_or_else(|| reply.to_string(), ToOwned::to_owned);
+        return vec![
+            Check::fail("sgp", format!("HTTP {status}: {detail}"))
+                .hint("a 401/403 means a bad or revoked token (`sace-server token list`); a 404 an unregistered repo"),
+            Check::skip("token", "SGP round trip failed"),
+            Check::skip("run_tests", "SGP round trip failed"),
+        ];
+    }
+    let server_version = headers
+        .get(SGP_SERVER_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("?");
+    let sgp_check = if server_version == env!("CARGO_PKG_VERSION") {
+        Check::ok(
+            "sgp",
+            format!(
+                "POST /v1/repos/{}/sgp branch list ok (server {server_version})",
+                cfg.repo
+            ),
+        )
+    } else {
+        Check::warn(
+            "sgp",
             format!(
                 "round trip works, but the server runs {server_version} and this binary is {}",
                 env!("CARGO_PKG_VERSION")
             ),
         )
-        .hint("upgrade so the server, proxies and CLI run one version (`sace-server upgrade`)"),
-        Err(e) => Check::fail("mcp", format!("list_branches failed: {e}"))
-            .hint("read the server log for the failing tool call"),
+        .hint("upgrade so the server and CLI run one version (`sace-server upgrade`)")
     };
-    let mcp_ok = mcp.status != CheckStatus::Fail;
-    checks.push(mcp);
-
-    let role = proxy
-        .call(3, "tools/list", &json!({}))
-        .ok()
-        .and_then(|reply| {
-            reply
-                .pointer("/result/tools")
-                .and_then(Value::as_array)
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .filter_map(|t| {
-                            t.get("name")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                        })
-                        .collect::<Vec<_>>()
-                })
-        });
-    let role = role.map(|tools| role_from_tools(&tools));
-    checks.push(match role {
+    let role = headers
+        .get(SGP_ROLE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<Role>().ok());
+    let token_check = match role {
         Some(role) => evaluate_role(role, cfg.min_role, &cfg.repo),
-        None => Check::fail("token", "tools/list failed").hint("read the server log"),
-    });
-
-    checks.push(match (&cfg.test_command, role) {
+        None => Check::fail("token", "server did not return X-Sace-Role header")
+            .hint("upgrade the server so it emits X-Sace-Role"),
+    };
+    let run_tests = match (&cfg.test_command, role) {
         (None, _) => Check::skip("run_tests", "disabled (--no-run-tests)"),
-        (_, _) if !mcp_ok => Check::skip("run_tests", "MCP round trip failed"),
         (_, Some(Role::Read) | None) => Check::skip("run_tests", "needs a commit or admin token"),
-        (Some(command), Some(_)) => run_tests_check(
-            &mut proxy,
-            command,
-            &cfg.target_ref,
-            cfg.step_timeout,
-            cfg.run_tests_timeout,
-        ),
-    });
-    checks
+        (Some(command), Some(_)) => {
+            run_tests_check(
+                &client,
+                command,
+                &cfg.target_ref,
+                cfg.step_timeout,
+                cfg.run_tests_timeout,
+            )
+            .await
+        }
+    };
+    vec![sgp_check, token_check, run_tests]
 }
 
-fn run_tests_check(
-    proxy: &mut ProxyChild,
+async fn run_tests_check(
+    client: &HttpClient,
     command: &[String],
     target_ref: &str,
     timeout: Duration,
@@ -1085,223 +1087,103 @@ fn run_tests_check(
     let timeout_ms = u64::try_from(timeout.as_millis())
         .unwrap_or(u64::MAX)
         .clamp(1_000, 300_000);
-    let reply = proxy.call_within(
+    let pipeline = json!({
+        "tx": { "ref": target_ref },
+        "steps": [{
+            "op": "test",
+            "command": program,
+            "args": args,
+            "timeout_ms": timeout_ms,
+        }]
+    });
+    let res = tokio::time::timeout(
         reply_timeout.max(timeout),
-        4,
-        "tools/call",
-        &json!({
-            "name": "run_tests",
-            "arguments": { "command": program, "args": args, "ref": target_ref, "timeout_ms": timeout_ms },
-        }),
-    );
-    match reply.and_then(|r| tool_outcome(&r)) {
-        Err(e) => Check::fail("run_tests", format!("`{shown}` could not run: {e}")).hint(
+        client.post_sgp(&pipeline, Some("sace-doctor"), None, Some("sace-doctor")),
+    )
+    .await;
+    let (status, _, body) = match res {
+        Err(_) => {
+            return Check::fail(
+                "run_tests",
+                format!("`{shown}` timed out after {:?}", reply_timeout.max(timeout)),
+            )
+            .hint("check the run_tests sandbox (test slots, disk space) in the server log; a cold sandbox on a large repo can need a longer --run-tests-timeout-ms");
+        }
+        Ok(Err(e)) => {
+            return Check::fail("run_tests", format!("`{shown}` could not run: {e}"))
+                .hint("check the run_tests sandbox (test slots, disk space) in the server log");
+        }
+        Ok(Ok(r)) => r,
+    };
+    let step_res = body.pointer("/result/steps/0/result");
+    if !status.is_success() || step_res.is_none() {
+        let detail = body
+            .pointer("/result/error/detail")
+            .or_else(|| body.pointer("/result/error/reason"))
+            .or_else(|| body.pointer("/error/message"))
+            .cloned()
+            .unwrap_or(body);
+        if detail.get("passed").and_then(Value::as_bool) == Some(false) {
+            let stderr: String = detail
+                .get("stderr")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect();
+            return Check::fail(
+                "run_tests",
+                format!(
+                    "`{shown}` failed in the sandbox (exit {}, timed out {}): {stderr}",
+                    detail.get("exit_code").map_or_else(|| "?".to_string(), Value::to_string),
+                    detail.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+                ),
+            )
+            .hint("install the missing tool / dependency on the server host, or pick another --test-command");
+        }
+        return Check::fail("run_tests", format!("`{shown}` could not run: {detail}")).hint(
             "check the run_tests sandbox (test slots, disk space) in the server log; a cold sandbox on a large repo can need a longer --run-tests-timeout-ms",
-        ),
-        Ok(result) => {
-            let passed = result
-                .get("passed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ms = result
-                .get("duration_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if passed {
-                Check::ok(
-                    "run_tests",
-                    format!("`{shown}` passed in the sandbox ({ms} ms)"),
-                )
-            } else {
-                let stderr: String = result
-                    .get("stderr")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .chars()
-                    .take(300)
-                    .collect();
-                Check::fail(
-                    "run_tests",
-                    format!(
-                        "`{shown}` failed in the sandbox (exit {}, timed out {}): {stderr}",
-                        result.get("exit_code").map_or_else(|| "?".to_string(), Value::to_string),
-                        result.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
-                    ),
-                )
-                .hint("install the missing tool / dependency on the server host, or pick another --test-command")
-            }
-        }
-    }
-}
-
-/// The tool's own `result` from a `tools/call` reply, or why the call failed.
-fn tool_outcome(reply: &Value) -> Result<Value, String> {
-    if let Some(error) = reply.get("error") {
-        return Err(error.to_string());
-    }
-    let text = reply
-        .pointer("/result/content/0/text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("unexpected reply {reply}"))?;
-    let body: Value = serde_json::from_str(text).map_err(|e| format!("{e}: {text}"))?;
-    if reply.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
-        || body.get("ok").and_then(Value::as_bool) == Some(false)
-    {
-        return Err(body.get("error").cloned().unwrap_or(body).to_string());
-    }
-    Ok(body.get("result").cloned().unwrap_or(Value::Null))
-}
-
-/// A `sace-server proxy` child speaking newline-delimited JSON-RPC on stdio.
-struct ProxyChild {
-    child: Child,
-    lines: mpsc::Receiver<String>,
-    stderr: std::thread::JoinHandle<Vec<u8>>,
-    timeout: Duration,
-}
-
-/// `true` for the unified `sace` CLI, whose server commands live under `sace server`.
-pub fn is_unified_cli(exe: &Path) -> bool {
-    let name = exe
-        .to_string_lossy()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    name.strip_suffix(".exe").unwrap_or(&name) == "sace"
-}
-
-/// The stdio proxy subcommand of `exe`: `sace server proxy` or `sace-server proxy`.
-pub fn proxy_subcommand(exe: &Path) -> &'static [&'static str] {
-    if is_unified_cli(exe) {
-        &["server", "proxy"]
-    } else {
-        &["proxy"]
-    }
-}
-
-impl ProxyChild {
-    fn spawn(cfg: &DoctorConfig) -> Result<Self, String> {
-        let url = format!(
-            "{}/v1/repos/{}/mcp?profile=full",
-            cfg.url.trim_end_matches('/'),
-            cfg.repo
         );
-        let mut cmd = sace_host::command(&cfg.proxy_exe);
-        cmd.args(proxy_subcommand(&cfg.proxy_exe))
-            .args(["--url", &url, "--max-retries", "0"])
-            // The token travels in the environment, never on a command line.
-            .env("SACE_TOKEN", &cfg.token)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(ca) = &cfg.ca_pem {
-            cmd.arg("--ca").arg(ca);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot spawn `{} proxy`: {e}", cfg.proxy_exe.display()))?;
-        let stdout = child.stdout.take();
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            if let Some(stdout) = stdout {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        let stderr = drain(child.stderr.take());
-        Ok(Self {
-            child,
-            lines,
-            stderr,
-            timeout: cfg.step_timeout,
-        })
     }
-
-    fn send(&mut self, message: &Value) -> Result<(), String> {
-        let stdin = self.child.stdin.as_mut().ok_or("proxy stdin closed")?;
-        writeln!(stdin, "{message}")
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("proxy exited: {e}"))
-    }
-
-    fn notify(&mut self, method: &str) {
-        let _ = self.send(&json!({ "jsonrpc": "2.0", "method": method }));
-    }
-
-    /// Send one request and wait for the reply with the same id.
-    fn call(&mut self, id: u64, method: &str, params: &Value) -> Result<Value, String> {
-        self.call_within(self.timeout, id, method, params)
-    }
-
-    /// [`Self::call`] waiting up to `timeout` for each reply line instead of the step timeout.
-    fn call_within(
-        &mut self,
-        timeout: Duration,
-        id: u64,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value, String> {
-        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        recv_reply_within(&self.lines, timeout, id, method)
-    }
-
-    /// The proxy's stderr after it was stopped, as a `: ...` suffix (empty when silent).
-    fn stderr_tail(&mut self) -> String {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let handle = std::mem::replace(&mut self.stderr, std::thread::spawn(Vec::new));
-        let text = String::from_utf8_lossy(&handle.join().unwrap_or_default())
-            .trim()
-            .to_string();
-        if text.is_empty() {
-            String::new()
-        } else {
-            format!(" (proxy: {})", text.chars().take(400).collect::<String>())
-        }
-    }
-}
-
-impl Drop for ProxyChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Read lines from the proxy until the JSON-RPC reply for `id` (or an unattributed error)
-/// arrives, waiting up to `timeout` for each line.
-fn recv_reply_within(
-    lines: &mpsc::Receiver<String>,
-    timeout: Duration,
-    id: u64,
-    method: &str,
-) -> Result<Value, String> {
-    loop {
-        let line = lines
-            .recv_timeout(timeout)
-            .map_err(|_| format!("no reply to `{method}` within {timeout:?}"))?;
-        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        // A refusal the server could not tie to a request (401 / 403 / 404) carries
-        // `"id": null`: it answers this call too.
-        let unattributed_error =
-            reply.get("id").is_none_or(Value::is_null) && reply.get("error").is_some();
-        if reply.get("id") == Some(&json!(id)) || unattributed_error {
-            return Ok(reply);
-        }
+    let result = step_res.unwrap_or(&Value::Null);
+    let passed = result
+        .get("passed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ms = result
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if passed {
+        Check::ok(
+            "run_tests",
+            format!("`{shown}` passed in the sandbox ({ms} ms)"),
+        )
+    } else {
+        let stderr: String = result
+            .get("stderr")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        Check::fail(
+            "run_tests",
+            format!(
+                "`{shown}` failed in the sandbox (exit {}, timed out {}): {stderr}",
+                result.get("exit_code").map_or_else(|| "?".to_string(), Value::to_string),
+                result.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+            ),
+        )
+        .hint("install the missing tool / dependency on the server host, or pick another --test-command")
     }
 }
 
 /// Name of the `diagnostics` check (issue #304).
 const DIAGNOSTICS: &str = "diagnostics";
 
-async fn fetch_diagnostics(http: &ProxyConfig, timeout: Duration) -> Result<Value, String> {
-    let client = HttpMcpClient::new(http).map_err(|e| format!("HTTP client: {e}"))?;
+async fn fetch_diagnostics(http: &HttpClientConfig, timeout: Duration) -> Result<Value, String> {
+    let client = HttpClient::new(http).map_err(|e| format!("HTTP client: {e}"))?;
     let url = join(&http.endpoint_url, "/v1/health/diagnostics");
     match tokio::time::timeout(timeout, client.request_json(&url, None)).await {
         Err(_) => Err(format!(
@@ -1536,17 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn token_role_comes_from_the_tools_the_role_may_call() {
-        let names = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(
-            role_from_tools(&names(&["head", "read_symbol"])),
-            Role::Read
-        );
-        assert_eq!(role_from_tools(&names(&["head", "commit"])), Role::Commit);
-        assert_eq!(
-            role_from_tools(&names(&["commit", "export_git"])),
-            Role::Admin
-        );
+    fn evaluate_role_enforces_minimum_role() {
         assert_eq!(
             evaluate_role(Role::Commit, Role::Commit, "r").status,
             CheckStatus::Ok
@@ -1747,37 +1619,6 @@ mod tests {
     }
 
     #[test]
-    fn recv_reply_within_skips_notifications_and_times_out_when_silent() {
-        // Non-JSON lines and notifications before the matching reply are skipped.
-        let (tx, rx) = mpsc::channel();
-        tx.send("not json".to_string()).unwrap();
-        tx.send(json!({ "jsonrpc": "2.0", "method": "notifications/progress" }).to_string())
-            .unwrap();
-        tx.send(json!({ "jsonrpc": "2.0", "id": 4, "result": { "ok": true } }).to_string())
-            .unwrap();
-        let reply = recv_reply_within(&rx, Duration::from_secs(5), 4, "tools/call").unwrap();
-        assert_eq!(reply["id"], json!(4));
-
-        // An unattributed JSON-RPC error (`id: null`) answers the call immediately.
-        let (tx, rx) = mpsc::channel();
-        tx.send(
-            json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32000, "message": "401" } })
-                .to_string(),
-        )
-        .unwrap();
-        let reply = recv_reply_within(&rx, Duration::from_secs(5), 4, "tools/call").unwrap();
-        assert!(reply.get("error").is_some());
-
-        // Silence past `timeout` fails with the configured deadline in the message.
-        let (_tx, rx) = mpsc::channel::<String>();
-        let err = recv_reply_within(&rx, Duration::from_millis(50), 4, "tools/call").unwrap_err();
-        assert!(
-            err.contains("no reply to `tools/call` within 50ms"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn diagnostics_check_summarizes_healthy_and_warns_on_degraded() {
         let healthy = evaluate_diagnostics(&Ok(json!({
             "ok": true,
@@ -1853,5 +1694,75 @@ mod tests {
         let err = evaluate_diagnostics(&Err("404 not found".to_owned()));
         assert_eq!(err.status, CheckStatus::Warn);
         assert!(err.hint.is_some());
+    }
+
+    #[tokio::test]
+    async fn check_server_reports_tls13_and_pq_kx_group_over_https() {
+        use axum::{Router, routing::get};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let leaf_cert = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&leaf_key, &issuer)
+            .unwrap();
+
+        let scratch = sace_host::ScratchDir::new("sace-doctor-tls").unwrap();
+        let ca_pem = scratch.path().join("ca.pem");
+        let cert_pem = scratch.path().join("server.pem");
+        let key_pem = scratch.path().join("server.key");
+        std::fs::write(&ca_pem, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_pem, leaf_cert.pem()).unwrap();
+        std::fs::write(&key_pem, leaf_key.serialize_pem()).unwrap();
+
+        let server_tls = crate::tls::load_server_config(&crate::tls::TlsConfig {
+            cert_pem,
+            key_pem,
+            client_ca_pem: None,
+            require_pq: false,
+        })
+        .unwrap();
+        let app = Router::new()
+            .route("/healthz", get(|| async { r#"{"ok":true}"# }))
+            .route(
+                "/readyz",
+                get(|| async { r#"{"ok":true,"repo_count":1,"token_count":2}"# }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(crate::tls::serve_https(listener, server_tls, app, async {
+            let _ = rx.await;
+        }));
+
+        let http = HttpClientConfig {
+            endpoint_url: format!("https://localhost:{port}"),
+            bearer_token: "sace_test_token".to_owned(),
+            ca_pem: Some(ca_pem),
+            max_retries: 0,
+        };
+        let check = check_server(&http, Duration::from_secs(5)).await;
+        assert_eq!(check.status, CheckStatus::Ok, "{check:?}");
+        assert!(
+            check.detail.contains("TLSv1.3 / X25519MLKEM768"),
+            "doctor server check must report negotiated TLS 1.3 + X25519MLKEM768: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("1 repo(s), 2 token(s)"),
+            "{}",
+            check.detail
+        );
+
+        let _ = tx.send(());
+        handle.await.unwrap().unwrap();
     }
 }

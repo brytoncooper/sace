@@ -1015,8 +1015,9 @@ fn text_containers_run_tests_warm_cargo_target_dir_keeps_repo_root_immutable() {
         target.display()
     );
     assert!(target.is_dir(), "target dir must persist after the run");
-    let exe = fs::canonicalize(printed(&cold, "SACE_E2E_TEST_EXE=")).unwrap();
-    let real_target = fs::canonicalize(&target).unwrap();
+    let exe =
+        sace_host::canonical_plain(&PathBuf::from(printed(&cold, "SACE_E2E_TEST_EXE="))).unwrap();
+    let real_target = sace_host::canonical_plain(&target).unwrap();
     assert!(
         exe.starts_with(&real_target),
         "test binary built outside the target dir: {}",
@@ -1065,7 +1066,7 @@ fn text_containers_run_tests_warm_cargo_target_dir_keeps_repo_root_immutable() {
         target
     );
     assert!(
-        fs::canonicalize(printed(&warm, "SACE_E2E_TEST_EXE="))
+        sace_host::canonical_plain(&PathBuf::from(printed(&warm, "SACE_E2E_TEST_EXE=")))
             .unwrap()
             .starts_with(&real_target)
     );

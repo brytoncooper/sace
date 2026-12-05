@@ -267,8 +267,7 @@ pub(crate) fn import_paths<'a>(
     root: &Path,
     paths: impl Iterator<Item = &'a str>,
 ) -> Result<Snapshot, String> {
-    let root = root
-        .canonicalize()
+    let root = sace_host::canonical_plain(root)
         .map_err(|error| format!("cannot open `{}`: {error}", root.display()))?;
     let mut symbols = BTreeMap::new();
     let mut containers = BTreeMap::new();
@@ -286,10 +285,7 @@ pub(crate) fn import_paths<'a>(
         if !absolute.is_file() {
             continue;
         }
-        if !absolute
-            .canonicalize()
-            .is_ok_and(|file| file.starts_with(&root))
-        {
+        if !sace_host::canonical_plain(&absolute).is_ok_and(|file| file.starts_with(&root)) {
             return Err(format!("SFC import path escapes root: `{path}`"));
         }
         let source = fs::read_to_string(&absolute)

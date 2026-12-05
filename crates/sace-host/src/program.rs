@@ -304,4 +304,40 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn pathext_ignores_blank_entries_and_command_strips_verbatim_prefix() {
+        let fs = files(&["/bin/tool.bat", "/bin/tool.com", "/bin/upper.CMD"]);
+        let path = path_var(&["/bin"]);
+        let find = |name: &str, pathext: Option<&str>| {
+            find_program(name, None, Some(&path), pathext, true, |p| fs.contains(p))
+        };
+        assert_eq!(
+            find("tool", Some(" ; ; .BAT ; .COM ")),
+            Some(PathBuf::from("/bin/tool.bat"))
+        );
+        assert_eq!(
+            find("tool", None),
+            Some(PathBuf::from("/bin/tool.com")),
+            "default PATHEXT tries .COM before .BAT"
+        );
+        assert_eq!(
+            find("tool", Some("   ")),
+            Some(PathBuf::from("/bin/tool.com")),
+            "whitespace-only PATHEXT falls back to DEFAULT_PATHEXT"
+        );
+        assert_eq!(
+            find("upper.CMD", Some(".cmd")),
+            Some(PathBuf::from("/bin/upper.CMD")),
+            "case-insensitive PATHEXT suffix match keeps caller name"
+        );
+
+        let cmd = super::command(r"\\?\C:\tools\rustc.exe");
+        let expected = if cfg!(windows) {
+            r"C:\tools\rustc.exe"
+        } else {
+            r"\\?\C:\tools\rustc.exe"
+        };
+        assert_eq!(cmd.get_program(), expected);
+    }
 }

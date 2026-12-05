@@ -910,4 +910,213 @@ theorem uncommitted_preparation_preserves_cursor (head storedCursor attempted : 
     recoverPreparedCursor head storedCursor (some attempted) = storedCursor := by
   simp [recoverPreparedCursor, h]
 
+/-! ### Fail-closed surgical export & stale hidden-ref safety (#307) -/
+
+/-- Disk state of one file relative to the surgical export base snapshot. -/
+inductive FileVer where
+  | absent
+  | base
+  | drifted
+  | exported
+  deriving DecidableEq
+
+/-- State of fail-closed surgical export over an arbitrary file-path domain `F`. -/
+structure SurgicalState (F : Type) where
+  headSha : Nat
+  baseSha : Nat
+  isNewFile : F → Prop
+  disk : F → FileVer
+  ownedByNewer : F → Prop
+  clobberedNewer : F → Prop
+  baseShaViolation : Prop
+
+/-- Whether a file can be written by fail-closed surgical export without clobbering drift. -/
+def FileCanWrite {F : Type} (s : SurgicalState F) (f : F) : Prop :=
+  (s.isNewFile f ∧ (s.disk f = .absent ∨ s.disk f = .exported)) ∨
+  (¬ s.isNewFile f ∧ (s.disk f = .base ∨ s.disk f = .exported))
+
+/-- Every state transition of fail-closed surgical export (`export_surgical_verified` +
+    `export_branch_anchored`), for arbitrary file-path sets `changed : F → Prop`. -/
+inductive SurgicalStep {F : Type} [DecidableEq F] :
+    SurgicalState F → SurgicalState F → Prop where
+  /-- A newer Git commit advances `HEAD` and writes file `f` on disk. -/
+  | gitCommitNewer (s : SurgicalState F) (f : F) :
+      SurgicalStep s
+        { s with
+          headSha := s.headSha + 1
+          disk := upd s.disk f .drifted
+          ownedByNewer := fun x => s.ownedByNewer x ∨ x = f }
+  /-- An uncommitted human edit modifies `f` on disk without advancing `HEAD`. -/
+  | humanEdit (s : SurgicalState F) (f : F) :
+      SurgicalStep s
+        { s with
+          disk := upd s.disk f .drifted
+          ownedByNewer := fun x => s.ownedByNewer x ∨ x = f }
+  /-- Two-phase surgical export succeeds only when `HEAD = baseSha` AND every changed file
+      passes `FileCanWrite`. -/
+  | surgicalExportOk (s : SurgicalState F) (changed : F → Prop) [DecidablePred changed]
+      (hsha : s.headSha = s.baseSha)
+      (hfiles : ∀ f, changed f → FileCanWrite s f) :
+      SurgicalStep s
+        { s with
+          disk := fun f => if changed f then .exported else s.disk f
+          clobberedNewer := fun f => s.clobberedNewer f ∨ (changed f ∧ s.ownedByNewer f)
+          baseShaViolation := s.baseShaViolation ∨ s.headSha ≠ s.baseSha }
+  /-- Base-SHA mismatch: fail closed with ZERO disk writes. -/
+  | surgicalExportRefuseSha (s : SurgicalState F) (hsha : s.headSha ≠ s.baseSha) :
+      SurgicalStep s s
+  /-- Splice miss or unexpected existing file on any changed file: fail closed with ZERO disk writes. -/
+  | surgicalExportRefuseConflict (s : SurgicalState F) (changed : F → Prop)
+      (hmiss : ∃ f, changed f ∧ ¬ FileCanWrite s f) :
+      SurgicalStep s s
+  /-- Base-anchored branch export runs in an isolated temp worktree at `baseSha` and never
+      mutates the caller checkout. -/
+  | anchoredBranchExport (s : SurgicalState F) (changed : F → Prop) :
+      SurgicalStep s s
+
+structure SurgicalInit {F : Type} (s : SurgicalState F) : Prop where
+  head_eq_base : s.headSha = s.baseSha
+  disk_matches_base : ∀ f, (s.isNewFile f → s.disk f = .absent) ∧ (¬ s.isNewFile f → s.disk f = .base)
+  no_newer : ∀ f, ¬ s.ownedByNewer f
+  no_clobber : ∀ f, ¬ s.clobberedNewer f
+  no_sha_violation : ¬ s.baseShaViolation
+
+inductive SurgicalReachable {F : Type} [DecidableEq F] : SurgicalState F → Prop where
+  | init (s : SurgicalState F) : SurgicalInit s → SurgicalReachable s
+  | step (s s' : SurgicalState F) :
+      SurgicalReachable s → SurgicalStep s s' → SurgicalReachable s'
+
+structure SurgicalInv {F : Type} (s : SurgicalState F) : Prop where
+  newer_is_drifted : ∀ f, s.ownedByNewer f → s.disk f = .drifted
+  no_clobber : ∀ f, ¬ s.clobberedNewer f
+  no_sha_violation : ¬ s.baseShaViolation
+
+theorem surgicalInv_init {F : Type} {s : SurgicalState F} (h : SurgicalInit s) :
+    SurgicalInv s where
+  newer_is_drifted f hf := absurd hf (h.no_newer f)
+  no_clobber := h.no_clobber
+  no_sha_violation := h.no_sha_violation
+
+theorem surgicalInv_step {F : Type} [DecidableEq F] {s s' : SurgicalState F}
+    (hi : SurgicalInv s) (hst : SurgicalStep s s') : SurgicalInv s' := by
+  cases hst with
+  | gitCommitNewer f =>
+    refine ⟨?_, hi.no_clobber, hi.no_sha_violation⟩
+    intro x hx
+    by_cases hxf : x = f
+    · subst hxf; exact upd_same _ _ _
+    · show upd s.disk f .drifted x = .drifted
+      rw [upd_other _ _ hxf]
+      rcases hx with hx | hx
+      · exact hi.newer_is_drifted x hx
+      · exact absurd hx hxf
+  | humanEdit f =>
+    refine ⟨?_, hi.no_clobber, hi.no_sha_violation⟩
+    intro x hx
+    by_cases hxf : x = f
+    · subst hxf; exact upd_same _ _ _
+    · show upd s.disk f .drifted x = .drifted
+      rw [upd_other _ _ hxf]
+      rcases hx with hx | hx
+      · exact hi.newer_is_drifted x hx
+      · exact absurd hx hxf
+  | surgicalExportOk changed hsha hfiles =>
+    have hdisj : ∀ f, changed f → ¬ s.ownedByNewer f := by
+      intro f hchg hnew
+      have hdrift := hi.newer_is_drifted f hnew
+      have hok := hfiles f hchg
+      rcases hok with ⟨_, h1 | h2⟩ | ⟨_, h1 | h2⟩
+      · rw [h1] at hdrift; cases hdrift
+      · rw [h2] at hdrift; cases hdrift
+      · rw [h1] at hdrift; cases hdrift
+      · rw [h2] at hdrift; cases hdrift
+    refine ⟨?_, ?_, ?_⟩
+    · intro f hnew
+      have hnot : ¬ changed f := fun hchg => hdisj f hchg hnew
+      simp [hnot, hi.newer_is_drifted f hnew]
+    · intro f hclob
+      rcases hclob with hprev | ⟨hchg, hnew⟩
+      · exact hi.no_clobber f hprev
+      · exact hdisj f hchg hnew
+    · intro hviol
+      rcases hviol with hprev | hne
+      · exact hi.no_sha_violation hprev
+      · exact hne hsha
+  | surgicalExportRefuseSha _ => exact hi
+  | surgicalExportRefuseConflict _ _ => exact hi
+  | anchoredBranchExport _ => exact hi
+
+theorem surgicalInv_reachable {F : Type} [DecidableEq F] {s : SurgicalState F}
+    (h : SurgicalReachable s) : SurgicalInv s := by
+  induction h with
+  | init _ hs => exact surgicalInv_init hs
+  | step _ _ _ hst ih => exact surgicalInv_step ih hst
+
+/-- **Theorem 5 (#307 — No clobber of newer disk commits/edits).** In every reachable state
+    (for arbitrary file-path domains and arbitrary multi-file edits), fail-closed surgical
+    export never overwrites any file holding a newer Git commit or drifted human edit. -/
+theorem surgical_no_clobber_newer {F : Type} [DecidableEq F] {s : SurgicalState F}
+    (h : SurgicalReachable s) : ∀ f, ¬ s.clobberedNewer f :=
+  (surgicalInv_reachable h).no_clobber
+
+/-- **Theorem 6 (#307 — Base-SHA soundness).** In every reachable state, surgical export never
+    writes to a Git worktree whose `HEAD` differs from `base_ref` recorded Git SHA. -/
+theorem surgical_base_sha_sound {F : Type} [DecidableEq F] {s : SurgicalState F}
+    (h : SurgicalReachable s) : ¬ s.baseShaViolation :=
+  (surgicalInv_reachable h).no_sha_violation
+
+/-- **Planted bug (#307): falling back to full-file overwrite on splice miss clobbers newer work.** -/
+def buggyFallbackExport {F : Type} (s : SurgicalState F) (changed : F → Prop) [DecidablePred changed] :
+    SurgicalState F :=
+  { s with
+    disk := fun f => if changed f then .exported else s.disk f
+    clobberedNewer := fun f => s.clobberedNewer f ∨ (changed f ∧ s.ownedByNewer f) }
+
+theorem bug_fallback_overwrite_clobbers_newer {F : Type} [DecidableEq F]
+    (s : SurgicalState F) (f : F) (hnew : s.ownedByNewer f) :
+    (buggyFallbackExport s (fun x => x = f)).clobberedNewer f :=
+  Or.inr ⟨rfl, hnew⟩
+
+/-- **Planted bug (#307): skipping the base-SHA check writes when `HEAD ≠ baseSha`.** -/
+def buggySkipBaseShaExport {F : Type} (s : SurgicalState F) : SurgicalState F :=
+  { s with baseShaViolation := s.baseShaViolation ∨ s.headSha ≠ s.baseSha }
+
+theorem bug_skip_base_sha_violates_soundness {F : Type}
+    (s : SurgicalState F) (hne : s.headSha ≠ s.baseSha) :
+    (buggySkipBaseShaExport s).baseShaViolation :=
+  Or.inr hne
+
+/-- **Theorem 7 (#307 / Postmortem #15 — Stale hidden ref never shadows descendant).**
+    Modeling `import_merge_base` candidate selection with an arbitrary decidable ancestor
+    predicate `anc`, whenever a stale hidden `refs/sace/remotes/*` commit `sace` is an ancestor
+    of `refs/remotes/*` commit `remote`, `selectImportBase` always returns `remote`. -/
+def selectImportBase {C : Type} (anc : C → C → Bool) (remote sace : Option C) (localRef head : C) : C :=
+  match remote, sace with
+  | some r, some sc =>
+      if anc sc r then r
+      else if anc r sc then sc
+      else r
+  | some r, none => r
+  | none, some sc =>
+      if anc sc localRef then localRef
+      else if anc sc head then head
+      else sc
+  | none, none => localRef
+
+theorem import_merge_base_no_stale_shadow_remote {C : Type} (anc : C → C → Bool)
+    (remote sace localRef head : C) (hstale : anc sace remote = true) :
+    selectImportBase anc (some remote) (some sace) localRef head = remote := by
+  simp [selectImportBase, hstale]
+
+theorem import_merge_base_no_stale_shadow_local {C : Type} (anc : C → C → Bool)
+    (sace localRef head : C) (hstale : anc sace localRef = true) :
+    selectImportBase anc none (some sace) localRef head = localRef := by
+  simp [selectImportBase, hstale]
+
+theorem import_merge_base_prefers_newer_sace_ref {C : Type} (anc : C → C → Bool)
+    (remote sace localRef head : C)
+    (hnot : anc sace remote = false) (hnewer : anc remote sace = true) :
+    selectImportBase anc (some remote) (some sace) localRef head = sace := by
+  simp [selectImportBase, hnot, hnewer]
+
 end SACE.GitExportSafety

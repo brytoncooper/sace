@@ -394,7 +394,7 @@ pub(super) fn pull_on_runtime(
         );
     }
     if let Some(commit) = &report.merge_commit {
-        crate::mcp_http::McpEnv::publish_commit(
+        crate::sgp_http::SgpEnv::publish_commit(
             state,
             repo_id,
             &commit.commit_id,
@@ -485,9 +485,8 @@ mod tests {
     //! Route, RBAC and status/conflict mapping against a fake backend whose `git_status` reads a
     //! real in-memory commit DAG.
     use super::*;
-    use crate::auth::AgentClaims;
-    use crate::rest::{BeginTxRequest, Readiness, RegisterRepoRequest, RepoSummary, router};
-    use crate::tx_store::DurableTxMeta;
+    use crate::rest::mock::MockRestBackend;
+    use crate::rest::router;
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, header};
@@ -500,144 +499,88 @@ mod tests {
 
     type PullCall = (String, String, GitPullParams);
 
-    #[derive(Clone, Default)]
-    struct GitFake {
+    #[derive(Clone)]
+    struct GitHarness {
+        backend: MockRestBackend,
         store: Arc<Mutex<MemoryStore>>,
         pulls: Arc<Mutex<Vec<PullCall>>>,
         exports: Arc<Mutex<Vec<sace_git::pr::ExportPrRequest>>>,
     }
 
-    impl GitFake {
+    impl Default for GitHarness {
+        fn default() -> Self {
+            let store = Arc::new(Mutex::new(MemoryStore::default()));
+            let pulls = Arc::new(Mutex::new(Vec::new()));
+            let exports = Arc::new(Mutex::new(Vec::new()));
+            let store_h = Arc::clone(&store);
+            let pulls_h = Arc::clone(&pulls);
+            let exports_h = Arc::clone(&exports);
+            let backend = MockRestBackend::default();
+            backend.with(|s| {
+                for (tok, agent, role) in [
+                    ("reader-tok", "reader", Role::Read),
+                    ("committer-tok", "agent-a", Role::Commit),
+                    ("admin-tok", "admin", Role::Admin),
+                ] {
+                    s.tokens.insert(
+                        tok.to_string(),
+                        MockRestBackend::claims(agent, role, &["alpha"]),
+                    );
+                }
+                s.on_git_status = Some(Arc::new(move |_repo_id, target_ref, tracking_ref| {
+                    let guard = store_h.lock().unwrap();
+                    status_from_store(&*guard, target_ref, tracking_ref)
+                }));
+                s.on_git_pull = Some(Arc::new(move |repo_id, claims, params| {
+                    pulls_h.lock().unwrap().push((
+                        repo_id.to_string(),
+                        claims.agent_id.clone(),
+                        params.clone(),
+                    ));
+                    if params.branch == "conflicted" {
+                        Ok(json!({
+                            "fetched": params.fetch,
+                            "sync": { "git_to": "b".repeat(40) },
+                            "merged": false,
+                            "merge_commit": null,
+                            "conflicts": [{ "symbol_id": "sym_x", "kind": "symbol" }],
+                        }))
+                    } else {
+                        Ok(json!({
+                            "fetched": params.fetch,
+                            "sync": { "git_to": "b".repeat(40) },
+                            "merged": true,
+                            "merge_commit": "c9",
+                            "conflicts": [],
+                        }))
+                    }
+                }));
+                s.on_git_pr = Some(Arc::new(move |repo_id, request| {
+                    assert_eq!(repo_id, "alpha");
+                    exports_h.lock().unwrap().push(request.clone());
+                    Ok(sace_git::pr::ExportPrReport {
+                        base_git_sha: "a".repeat(40),
+                        base_commit_id: "base".to_string(),
+                        target_commit_id: "target".to_string(),
+                        dry_run: request.dry_run,
+                        pushed: false,
+                        receipts_recorded: 0,
+                        slices: Vec::new(),
+                    })
+                }));
+            });
+            Self {
+                backend,
+                store,
+                pulls,
+                exports,
+            }
+        }
+    }
+
+    impl GitHarness {
         fn pulls(&self) -> Vec<PullCall> {
             self.pulls.lock().unwrap().clone()
-        }
-    }
-
-    fn claims(agent_id: &str, role: Role) -> AgentClaims {
-        AgentClaims {
-            agent_id: agent_id.to_string(),
-            role,
-            repos: vec!["alpha".to_string()],
-            allow_paths: Vec::new(),
-            deny_paths: Vec::new(),
-            allow_protected: false,
-        }
-    }
-
-    impl RestBackend for GitFake {
-        fn authenticate(&self, bearer_token: &str) -> Option<AgentClaims> {
-            match bearer_token {
-                "reader-tok" => Some(claims("reader", Role::Read)),
-                "committer-tok" => Some(claims("agent-a", Role::Commit)),
-                "admin-tok" => Some(claims("admin", Role::Admin)),
-                _ => None,
-            }
-        }
-
-        fn readiness(&self) -> Result<Readiness, RestError> {
-            Ok(Readiness {
-                repo_count: 1,
-                token_count: 3,
-            })
-        }
-
-        fn list_repos(&self) -> Vec<RepoSummary> {
-            Vec::new()
-        }
-
-        fn register_repo(&self, _request: &RegisterRepoRequest) -> Result<RepoSummary, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn call_tool(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            _tool: &str,
-            _params: &Value,
-        ) -> Result<Value, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn begin_tx(
-            &self,
-            _repo_id: &str,
-            _claims: &AgentClaims,
-            _request: &BeginTxRequest,
-        ) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::forbidden("not in this fake"))
-        }
-
-        fn get_tx(&self, _repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            Err(RestError::not_found(format!(
-                "transaction not found: {tx_id}"
-            )))
-        }
-
-        fn heartbeat_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
-
-        fn abort_tx(&self, repo_id: &str, tx_id: &str) -> Result<DurableTxMeta, RestError> {
-            self.get_tx(repo_id, tx_id)
-        }
-
-        fn git_status(
-            &self,
-            _repo_id: &str,
-            target_ref: &str,
-            tracking_ref: &str,
-        ) -> Result<GitStatus, RestError> {
-            let store = self.store.lock().unwrap();
-            status_from_store(&*store, target_ref, tracking_ref)
-        }
-
-        fn git_pull(
-            &self,
-            repo_id: &str,
-            claims: &AgentClaims,
-            params: &GitPullParams,
-        ) -> Result<Value, RestError> {
-            self.pulls.lock().unwrap().push((
-                repo_id.to_string(),
-                claims.agent_id.clone(),
-                params.clone(),
-            ));
-            if params.branch == "conflicted" {
-                Ok(json!({
-                    "fetched": params.fetch,
-                    "sync": { "git_to": "b".repeat(40) },
-                    "merged": false,
-                    "merge_commit": null,
-                    "conflicts": [{ "symbol_id": "sym_x", "kind": "symbol" }],
-                }))
-            } else {
-                Ok(json!({
-                    "fetched": params.fetch,
-                    "sync": { "git_to": "b".repeat(40) },
-                    "merged": true,
-                    "merge_commit": "c9",
-                    "conflicts": [],
-                }))
-            }
-        }
-
-        fn git_pr(
-            &self,
-            repo_id: &str,
-            request: &sace_git::pr::ExportPrRequest,
-        ) -> Result<sace_git::pr::ExportPrReport, RestError> {
-            assert_eq!(repo_id, "alpha");
-            self.exports.lock().unwrap().push(request.clone());
-            Ok(sace_git::pr::ExportPrReport {
-                base_git_sha: "a".repeat(40),
-                base_commit_id: "base".to_string(),
-                target_commit_id: "target".to_string(),
-                dry_run: request.dry_run,
-                pushed: false,
-                receipts_recorded: 0,
-                slices: Vec::new(),
-            })
         }
     }
 
@@ -648,8 +591,8 @@ mod tests {
     }
 
     /// `c1 <- c2 <- c3` on `main`, `origin-main` at `c1`, `diverged` at `side` (child of `c1`).
-    fn history() -> (GitFake, [String; 4]) {
-        let fake = GitFake::default();
+    fn history() -> (GitHarness, [String; 4]) {
+        let fake = GitHarness::default();
         let ids = {
             let mut store = fake.store.lock().unwrap();
             let c1 = commit(&mut store, &[], 1);
@@ -694,8 +637,8 @@ mod tests {
 
     #[tokio::test]
     async fn git_pr_route_requires_commit_and_returns_export_report() {
-        let fake = GitFake::default();
-        let app = router::<GitFake>().with_state(fake.clone());
+        let fake = GitHarness::default();
+        let app = router::<MockRestBackend>().with_state(fake.backend.clone());
         let uri = "/v1/repos/alpha/git/pr";
         let (status, _) = send(&app, "POST", uri, Some("reader-tok"), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -867,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn git_status_route_needs_read_and_degrades_to_nulls() {
         let (fake, [c1, _c2, c3, side]) = history();
-        let app = router::<GitFake>().with_state(fake);
+        let app = router::<MockRestBackend>().with_state(fake.backend);
         let base = "/v1/repos/alpha/git/status";
 
         let (status, _) = send(&app, "GET", base, None, None).await;
@@ -943,8 +886,8 @@ mod tests {
 
     #[tokio::test]
     async fn git_pull_route_needs_commit_and_maps_conflicts_to_409() {
-        let fake = GitFake::default();
-        let app = router::<GitFake>().with_state(fake.clone());
+        let fake = GitHarness::default();
+        let app = router::<MockRestBackend>().with_state(fake.backend.clone());
         let url = "/v1/repos/alpha/git/pull";
 
         let (status, _) = send(&app, "POST", url, None, None).await;

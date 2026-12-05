@@ -587,8 +587,8 @@ fn prepare_pr_checkout(
     )?;
     let base_git_sha = rev_parse_str(&work, &base)?;
     git(&work, &["checkout", "--quiet", "--detach", &base_git_sha])?;
-    let work_root = fs::canonicalize(work.join(&subdir))?;
-    if !work_root.starts_with(fs::canonicalize(&work)?) {
+    let work_root = sace_host::canonical_plain(&work.join(&subdir))?;
+    if !work_root.starts_with(sace_host::canonical_plain(&work)?) {
         return Err(GitBridgeError::Invalid(
             "Git checkout root escapes the export workspace".into(),
         ));
@@ -986,7 +986,7 @@ pub fn export_pr_with_host<T>(
     let mode = if request.stack { "stack" } else { "pr" };
     let target_commit_id = host.with_store(|store| store.get_ref(target_ref))?;
     let exporter = exporter.or(request.agent.as_deref()).unwrap_or("local");
-    let workspace_path = fs::canonicalize(repo)?;
+    let workspace_path = sace_host::canonical_plain(repo)?;
     let mut owner_bytes = workspace_path.as_os_str().as_encoded_bytes().to_vec();
     owner_bytes.push(0);
     owner_bytes.extend_from_slice(exporter.as_bytes());
@@ -1318,7 +1318,7 @@ pub fn pull_with_host(
     opts: &crate::PullOptions<'_>,
     backed_ref: Option<&str>,
 ) -> Result<crate::PullReport, GitBridgeError> {
-    let repo = fs::canonicalize(repo)?;
+    let repo = sace_host::canonical_plain(repo)?;
     check_pull_target(&repo, opts)?;
     let tip = if opts.fetch {
         fetch_branch(&repo, opts.remote, opts.remote_branch, |url, command| {
@@ -1507,16 +1507,50 @@ pub(crate) fn git_line(dir: &Path, args: &[&str]) -> Result<String, GitBridgeErr
 }
 
 /// Find the common Git commit with the configured branch for a clean registration.
+///
+/// Prefers the newest descendant between `refs/remotes/<remote>/<branch>` and
+/// `refs/sace/remotes/<remote>/<branch>` (never letting a stale hidden
+/// `refs/sace/remotes/*` ref shadow a descendant `refs/remotes/*`, `refs/heads/<branch>`,
+/// or `HEAD`, #307).
 pub fn import_merge_base(repo: &Path, target: &GitTarget, head: &str) -> Option<String> {
     let head = rev_parse_str(repo, head).ok()?;
-    let refs = [
-        format!("refs/sace/remotes/{}/{}", target.remote, target.branch),
-        format!("refs/remotes/{}/{}", target.remote, target.branch),
-        format!("refs/heads/{}", target.branch),
-    ];
-    let branch = refs
-        .iter()
-        .find_map(|name| rev_parse_str(repo, name).ok())?;
+    let remote_ref = format!("refs/remotes/{}/{}", target.remote, target.branch);
+    let sace_ref = format!("refs/sace/remotes/{}/{}", target.remote, target.branch);
+    let local_ref = format!("refs/heads/{}", target.branch);
+
+    let remote_sha = rev_parse_str(repo, &remote_ref).ok();
+    let sace_sha = rev_parse_str(repo, &sace_ref).ok();
+    let local_sha = rev_parse_str(repo, &local_ref).ok();
+
+    let is_ancestor = |older: &str, newer: &str| {
+        older == newer || git_ok(repo, &["merge-base", "--is-ancestor", older, newer])
+    };
+
+    let branch = match (remote_sha, sace_sha) {
+        (Some(remote), Some(sace)) => {
+            if is_ancestor(&sace, &remote) {
+                remote
+            } else if is_ancestor(&remote, &sace) {
+                sace
+            } else {
+                // Diverged (e.g. upstream force-push): trust the standard remote-tracking ref.
+                remote
+            }
+        }
+        (Some(remote), None) => remote,
+        (None, Some(sace)) => {
+            // No standard `refs/remotes/*` exists: do not let a stale hidden `refs/sace/remotes/*`
+            // shadow a descendant `refs/heads/<branch>` or `HEAD`.
+            if let Some(local) = local_sha.filter(|local| is_ancestor(&sace, local)) {
+                local
+            } else if is_ancestor(&sace, &head) {
+                head.clone()
+            } else {
+                sace
+            }
+        }
+        (None, None) => local_sha?,
+    };
     git(repo, &["merge-base", &head, &branch])
         .ok()
         .map(|sha| sha.trim().to_owned())

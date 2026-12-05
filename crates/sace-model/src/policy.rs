@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Repository-wide rules for staged writes.
+/// Repository-wide rules for staged writes and opt-in symbol-graph bloat prevention.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RepoPolicy {
@@ -14,6 +14,21 @@ pub struct RepoPolicy {
     pub forbid_imports: Vec<ForbidImportRule>,
     #[serde(alias = "forbid_pattern")]
     pub forbid_patterns: Vec<ForbidPatternRule>,
+    /// Enforcement mode for bloat guardrails (`"warn"` | `"error"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<PolicyEnforcement>,
+    /// Flag newly introduced helper symbols that overlap existing repo symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_helpers: Option<bool>,
+    /// Flag newly orphaned non-exported callable symbols via the live call graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_symbols: Option<bool>,
+    /// Optional container line-count growth ratchet (growing above limit flags; shrinking passes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_container_lines: Option<usize>,
+    /// Optional symbol line-count growth ratchet (growing above limit flags; shrinking passes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_symbol_lines: Option<usize>,
 }
 
 /// Prohibits dependency prefixes in matching repository-relative paths.
@@ -76,5 +91,64 @@ impl fmt::Display for PolicyViolation {
             "policy_denied [{}] {}: {}. {}",
             self.rule_id, self.path, self.reason, self.fix_hint
         )
+    }
+}
+
+/// Enforcement mode for opt-in symbol-graph bloat guardrails (`[policy]` in `sace.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyEnforcement {
+    /// Emit advisory warnings without blocking commits (default).
+    #[default]
+    Warn,
+    /// Fail-closed: reject commits that violate active bloat guardrails.
+    Error,
+}
+
+impl RepoPolicy {
+    /// Whether any symbol-graph bloat guardrail key is explicitly configured in `[policy]`.
+    #[must_use]
+    pub const fn bloat_policy_enabled(&self) -> bool {
+        self.enforcement.is_some()
+            || self.duplicate_helpers.is_some()
+            || self.orphan_symbols.is_some()
+            || self.max_container_lines.is_some()
+            || self.max_symbol_lines.is_some()
+    }
+
+    /// Effective enforcement mode for bloat guardrails (`Warn` unless configured as `Error`).
+    #[must_use]
+    pub const fn effective_enforcement(&self) -> PolicyEnforcement {
+        match self.enforcement {
+            Some(mode) => mode,
+            None => PolicyEnforcement::Warn,
+        }
+    }
+
+    /// Whether whole-repo duplicate-helper detection is enabled under this policy.
+    #[must_use]
+    pub const fn duplicate_helpers_enabled(&self) -> bool {
+        match self.duplicate_helpers {
+            Some(enabled) => enabled,
+            None => self.bloat_policy_enabled(),
+        }
+    }
+
+    /// Whether call-graph orphan-symbol detection is enabled under this policy.
+    #[must_use]
+    pub const fn orphan_symbols_enabled(&self) -> bool {
+        match self.orphan_symbols {
+            Some(enabled) => enabled,
+            None => self.bloat_policy_enabled(),
+        }
+    }
+
+    /// Whether at least one bloat check is active under this policy.
+    #[must_use]
+    pub const fn has_active_bloat_checks(&self) -> bool {
+        self.duplicate_helpers_enabled()
+            || self.orphan_symbols_enabled()
+            || self.max_container_lines.is_some()
+            || self.max_symbol_lines.is_some()
     }
 }

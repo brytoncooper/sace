@@ -6,7 +6,6 @@ use sace_engine::MemoryStore;
 use sace_mcp::scratch_gc::{
     LEGACY_TARGET_ROOT, ScratchGcConfig, TARGET_ROOT, remove_dir_all_forced,
 };
-use sace_mcp::tool_profiles::ToolProfile;
 use sace_mcp::{McpServer, ToolRequest, ToolResponse};
 use serde_json::json;
 use std::fs;
@@ -50,7 +49,7 @@ fn gc_sweep_reaps_dead_owner_targets_only_once_opted_in() {
     remove_dir_all_forced(&root).unwrap();
     let dead = target_with_payload(&root, exited_child_pid().unwrap()).unwrap();
     let own = target_with_payload(&root, std::process::id()).unwrap();
-    let mut server = McpServer::new(2, 10).with_tool_profile(ToolProfile::Full);
+    let mut server = McpServer::new(2, 10);
     let mut store = MemoryStore::new();
 
     // Not opted in: the reply has no `scratch` section and nothing on disk is touched.
@@ -65,7 +64,7 @@ fn gc_sweep_reaps_dead_owner_targets_only_once_opted_in() {
         Some(root.as_path())
     );
     // Another server in the same process is unaffected.
-    let mut other = McpServer::new(2, 10).with_tool_profile(ToolProfile::Full);
+    let mut other = McpServer::new(2, 10);
     assert!(
         gc_sweep(&mut other, &mut store)
             .result
@@ -123,9 +122,7 @@ fn gc_sweep_reaps_compact_and_legacy_targets_across_the_scratch_and_temp_roots()
             .join(format!("01234567-p{}", std::process::id())),
     );
     let gc = ScratchGcConfig::new(temp.clone()).with_extra_root(short.clone());
-    let mut server = McpServer::new(2, 10)
-        .with_tool_profile(ToolProfile::Full)
-        .with_scratch_gc(Some(gc));
+    let mut server = McpServer::new(2, 10).with_scratch_gc(Some(gc));
     let mut store = MemoryStore::new();
 
     let reply = gc_sweep(&mut server, &mut store);

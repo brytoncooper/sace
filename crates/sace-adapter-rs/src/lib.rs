@@ -151,7 +151,7 @@ impl RustAdapter {
 
     /// Record an import root (canonical, most recent last).
     fn note_root(&self, root: &Path) {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = sace_host::canonical_plain(root).unwrap_or_else(|_| root.to_path_buf());
         let mut roots = lock(&self.roots);
         roots.retain(|r| r != &root);
         roots.push(root);

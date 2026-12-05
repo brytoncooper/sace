@@ -490,8 +490,7 @@ pub(crate) fn import(
 ) -> Result<Snapshot, String> {
     const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     let mut snapshot = Snapshot::default();
-    let root = root
-        .canonicalize()
+    let root = sace_host::canonical_plain(root)
         .map_err(|error| format!("cannot open {}: {error}", root.display()))?;
     // The shared workspace walk: Git's view of the work tree, symlinks and nested repositories
     // (submodule / vendored checkouts) refused, non-UTF-8 files and case aliases reported.

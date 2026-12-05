@@ -33,9 +33,6 @@ const CLAUDE_SESSION_ENV: &str = "CLAUDE_SESSION_ID";
 /// Directory (under the sace home) holding one sticky-session file per session key.
 const SESSIONS_DIR: &str = "sgp-sessions";
 
-/// The JSON-RPC error code of an unknown or expired MCP session.
-const SESSION_NOT_FOUND: i64 = crate::mcp_http::rpc_code::SESSION_NOT_FOUND;
-
 /// Lines of test output shown after a pass/fail verdict.
 const TEST_TAIL_LINES: usize = 40;
 
@@ -45,13 +42,21 @@ const USAGE_EXIT: u8 = 2;
 const USAGE: &str = "\
 sgp <command> [options]   Plain-text Symbol Graph Protocol client for a SACE daemon
 
+Workflow (main-first + slice_pr):
+  Work directly on SACE `main` (zero-config default; no Git worktrees or routine feature branches).
+  Read only needed symbols, edit, run affected tests, commit small compiling slices to `main`,
+  then cut clean, compiling PRs off `main` with `sgp pr` / `slice_pr`.
+  Only branch (`--ref`) for 4 rare cases: (1) throwaway experiments / A/B bake-offs,
+  (2) multi-step breaking migrations, (3) shipped release maintenance (`release/v0.1`), or
+  (4) quarantined / untrusted runs.
+
 Read:
   grep <pattern> [--prefix <p>]                     Regex over symbol bodies
   search <query> [--prefix <p>] [--kind <k>]        Find symbols by name
   list [--prefix <p>] [--paths-only] [--limit <n>]  List files (containers)
   callers <target>                                  Who references a symbol
   read <target>... [--no-bodies] [--scope file|symbol]
-Write (staged in the sticky transaction):
+Write (staged in the sticky transaction on `main` by default):
   edit <target> [--old <s> --new <s> | --body <s> | --file <p> | stdin]
   write-file <path> [--file <p> | stdin] [--overwrite]
   move <from> <to> [--dry-run]
@@ -60,7 +65,7 @@ Review and land:
   preview                                           Diff + full pre-commit validation
   test [--suite <s> | -- <cmd>...] [--impacted-only]
   commit [-m <msg>]
-  pr [--stack] [--draft] [--dry-run] [--title <t>]
+  pr [--stack] [--draft] [--dry-run] [--title <t>]  Slice & export clean PRs off `main` (`slice_pr`)
   export-git --out <dir> [--branch <b>] [--surgical]
 Other:
   run [--file <p> | --json <pipeline> | stdin]      Raw JSON SGP pipeline
@@ -68,8 +73,8 @@ Other:
   hook-guard                                        PreToolUse guard (reads the hook on stdin)
 
 Global options:
-  --json              Print the raw JSON reply
-  --ref <branch>      Branch for reads and new transactions (sticky)
+  --json              Print the raw JSON reply (hoists top-level `seam_signals` on `diff`)
+  --ref <branch>      Target SACE ref (default: `main`; sticky; use only for the 4 rare branch cases)
   --tx <id>           Use this transaction instead of the sticky one
   --no-tx             Ignore (and do not record) the sticky transaction
   --repo <id>         Repository (default: the one containing the current directory)
@@ -189,6 +194,7 @@ const WRITE_FILE_OPTS: &[Opt] = &[
     Opt::flag("overwrite"),
     Opt::flag("validate"),
 ];
+
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
 const TEST_OPTS: &[Opt] = &[Opt::value("suite"), Opt::flag("impacted-only")];
@@ -641,7 +647,7 @@ fn explicit_token(global: &Global) -> Result<Option<String>> {
         .filter(|token| !token.is_empty()))
 }
 
-/// `scheme://authority` of `server`, and the repository named by a `/v1/repos/<id>/mcp` path.
+/// `scheme://authority` of `server`, and the repository named by a `/v1/repos/<id>/sgp` path.
 fn split_server(server: &str) -> Result<(String, Option<String>)> {
     let uri: http::Uri = server
         .parse()
@@ -657,13 +663,13 @@ fn split_server(server: &str) -> Result<(String, Option<String>)> {
     if let Some(id) = uri
         .path()
         .strip_prefix("/v1/repos/")
-        .and_then(|path| path.strip_suffix("/mcp"))
+        .and_then(|path| path.strip_suffix("/sgp"))
     {
         return Ok((origin, Some(id.to_string())));
     }
     if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
         return Err(usage(
-            "--server must be a server origin or a repository MCP URL",
+            "--server must be a server origin or a repository SGP URL",
         ));
     }
     Ok((origin, None))
@@ -695,7 +701,7 @@ async fn resolve_target(home: &Path, global: &Global) -> Result<Target> {
         crate::registry::validate_repo_id(&repo)?;
         return Ok(Target {
             endpoint: Endpoint::Remote {
-                url: format!("{origin}/v1/repos/{repo}/mcp"),
+                url: format!("{origin}/v1/repos/{repo}/sgp"),
                 token,
                 ca,
             },
@@ -723,26 +729,6 @@ async fn resolve_target(home: &Path, global: &Global) -> Result<Target> {
     })
 }
 
-/// Whether `reply` is the server's `SESSION_NOT_FOUND` refusal.
-fn is_session_not_found(reply: &Value) -> bool {
-    reply.pointer("/error/code").and_then(Value::as_i64) == Some(SESSION_NOT_FOUND)
-}
-
-/// The reply answering request `id`, else the first JSON-RPC error (a transport-level refusal
-/// such as `SESSION_NOT_FOUND` may carry a null id).
-fn pick_reply(replies: Vec<Value>, id: u64) -> Result<Value> {
-    let mut fallback = None;
-    for reply in replies {
-        if reply["id"].as_u64() == Some(id) {
-            return Ok(reply);
-        }
-        if fallback.is_none() && reply.get("error").is_some() {
-            fallback = Some(reply);
-        }
-    }
-    fallback.ok_or_else(|| "server did not return an MCP response".into())
-}
-
 /// A sticky MCP session on one repository endpoint.
 #[derive(Debug)]
 struct McpSession {
@@ -754,32 +740,25 @@ struct McpSession {
 }
 
 impl McpSession {
-    /// Restore the saved session for `(origin, repo, key)`, or initialize a new one.
-    async fn open(home: &Path, target: Target, key: &str) -> Result<Self> {
+    /// Load the saved sticky session state for `(origin, repo, key)` with zero handshake.
+    fn open(home: &Path, target: Target, key: &str) -> Result<Self> {
         let path = session_path(home, &target.origin, &target.repo, key);
-        let state = SessionState::load(&path).unwrap_or_else(|| SessionState {
+        let mut state = SessionState::load(&path).unwrap_or_else(|| SessionState {
             repo_id: target.repo.clone(),
             origin: target.origin.clone(),
             session_key: key.to_string(),
             ..SessionState::default()
         });
-        let mut session = Self {
+        if state.session_id.as_deref().is_none_or(str::is_empty) {
+            state.session_id = Some(key.to_string());
+        }
+        Ok(Self {
             client: target.endpoint.client()?,
             endpoint: target.endpoint,
             state,
             path,
             next_id: fresh_request_id(),
-        };
-        match session.state.session_id.clone().filter(|id| !id.is_empty()) {
-            Some(id) => {
-                let version = session.state.protocol_version.clone();
-                session.client.http_mut().restore_session(id, version);
-            }
-            None => {
-                let _ = session.initialize().await?;
-            }
-        }
-        Ok(session)
+        })
     }
 
     fn next_id(&mut self) -> u64 {
@@ -789,38 +768,7 @@ impl McpSession {
         id
     }
 
-    /// Start a fresh MCP session (a new client carries no stale `Mcp-Session-Id`) and persist
-    /// it. The old session's transaction is not ours any more, so its `tx_id` is dropped and
-    /// returned to the caller.
-    async fn initialize(&mut self) -> Result<Option<u64>> {
-        self.client = self.endpoint.client()?;
-        let id = self.next_id();
-        let request = super::sgp_cmd::initialize_request(id, "sgp");
-        let reply = pick_reply(self.client.send(&request).await?, id)?;
-        if let Some(message) = reply.pointer("/error/message").and_then(Value::as_str) {
-            return Err(format!("initialize failed: {message}").into());
-        }
-        self.client
-            .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-            .await?;
-        let http = self.client.http_mut();
-        let session_id = http
-            .session_id()
-            .ok_or("the server did not assign an MCP session")?
-            .to_string();
-        self.state.protocol_version = http.protocol_version().map(str::to_string);
-        self.state.session_id = Some(session_id);
-        let dropped_tx = self.state.tx_id.take();
-        if let Some(tx_id) = dropped_tx {
-            eprintln!("sgp: warning: tx {tx_id} belonged to the expired session; starting over");
-        }
-        self.state.save(&self.path)?;
-        Ok(dropped_tx)
-    }
-
-    /// Call the `sgp` tool with the pipeline `build` makes from the current state, recovering
-    /// once from `SESSION_NOT_FOUND`. Returns the decoded `{ok, result, warnings}` body and
-    /// whether the pipeline passed.
+    /// POST the pipeline `build` makes from the current state directly to `/v1/repos/{repo}/sgp`.
     async fn call(
         &mut self,
         build: &dyn Fn(&SessionState) -> Result<Value>,
@@ -829,53 +777,63 @@ impl McpSession {
         allow_retry_without_tx: bool,
         command: &str,
     ) -> Result<(Value, bool)> {
+        let _ = &self.endpoint;
         for attempt in 0..2 {
             let payload = build(&self.state)?;
-            let id = self.next_id();
-            let request = json!({
-                "jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": {"name": "sgp", "arguments": payload},
-            });
-            let reply = pick_reply(
-                send_with_progress(&mut self.client, &request, command).await?,
-                id,
-            )?;
-            if is_session_not_found(&reply) {
-                if attempt > 0 {
-                    break;
-                }
-                eprintln!("sgp: MCP session expired; starting a new one");
-                let sent_tx = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
-                let dropped_tx = self.initialize().await?;
-                if let Some(old_tx) = dropped_tx.or(sent_tx)
-                    && !allow_retry_without_tx
-                {
-                    return Err(format!(
-                        "MCP session expired and tx {old_tx} was discarded; a fresh session has been saved — re-stage your edits before running `sgp {command}`"
-                    )
-                    .into());
-                }
-                continue;
-            }
-            if reply.get("error").is_some_and(Value::is_object) {
+            let req_id = self.next_id();
+            let idem_key = format!("sgp-{command}-{req_id}");
+            let session_header = self
+                .state
+                .session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.state.session_key)
+                .to_owned();
+            let (status, _headers, reply) =
+                send_with_progress(&self.client, &payload, &session_header, &idem_key, command)
+                    .await?;
+            if reply.get("error").is_some_and(Value::is_object) && reply.get("result").is_none() {
                 let error = &reply["error"];
+                let code = error.get("code").and_then(Value::as_str).unwrap_or("");
+                let sent_tx = payload.pointer("/tx/tx_id").and_then(Value::as_u64);
+                let stale_tx = sent_tx.is_some()
+                    && matches!(status, http::StatusCode::GONE | http::StatusCode::FORBIDDEN)
+                    && matches!(code, "lease_expired" | "forbidden");
+                if stale_tx && attempt == 0 {
+                    let old_tx = self.state.tx_id.take().or(sent_tx);
+                    let _ = self.state.save(&self.path);
+                    if let Some(old_tx) = old_tx {
+                        if !allow_retry_without_tx {
+                            return Err(format!(
+                                "tx {old_tx} was discarded (expired or unknown); re-stage your edits before running `sgp {command}`"
+                            )
+                            .into());
+                        }
+                        eprintln!("sgp: tx {old_tx} expired; retrying without transaction");
+                        continue;
+                    }
+                }
                 if record_tx
-                    && error.pointer("/data/tx_alive") == Some(&json!(true))
-                    && let Some(id) = error.pointer("/data/tx_id").and_then(Value::as_u64)
+                    && (error.pointer("/data/tx_alive") == Some(&json!(true))
+                        || error.get("tx_alive") == Some(&json!(true)))
+                    && let Some(id) = error
+                        .pointer("/data/tx_id")
+                        .or_else(|| error.get("tx_id"))
+                        .and_then(Value::as_u64)
                 {
                     self.state.tx_id = Some(id);
                     let _ = self.state.save(&self.path);
                 }
                 return Err(format_rpc_error(error, self.state.tx_id).into());
             }
-            let (body, passed) = super::sgp_cmd::decode_reply(&reply["result"])?;
+            let (body, passed) = super::sgp_cmd::decode_reply(&reply)?;
             if record_tx {
                 self.state.absorb(&payload, &body, record_ref);
             }
             self.state.save(&self.path)?;
             return Ok((body, passed));
         }
-        Err("the server keeps refusing new MCP sessions".into())
+        Err("SGP request failed after retrying".into())
     }
 }
 
@@ -1371,6 +1329,7 @@ fn render_diff(result: &Value, out: &mut String) -> bool {
     }
     if let Some(signals) = result
         .get("seam_signals")
+        .or_else(|| result.pointer("/value/seam_signals"))
         .filter(|signals| !signals.is_null())
     {
         let _ = writeln!(
@@ -1483,7 +1442,30 @@ fn render(command: &str, body: &Value, passed: bool, json_output: bool) -> Rende
     };
     render_warnings(body, &mut rendered.stderr);
     if json_output {
-        rendered.stdout = format!("{body}\n");
+        let mut owned = None;
+        if command == "diff"
+            && body.is_object()
+            && body.get("seam_signals").is_none()
+            && let Some(signals) = body
+                .pointer("/result/steps")
+                .and_then(Value::as_array)
+                .and_then(|steps| {
+                    steps.iter().rev().find_map(|step| {
+                        let res = &step["result"];
+                        res.get("seam_signals")
+                            .or_else(|| res.pointer("/value/seam_signals"))
+                            .filter(|signals| !signals.is_null())
+                    })
+                })
+        {
+            let mut top = body.clone();
+            if let Some(map) = top.as_object_mut() {
+                map.insert("seam_signals".into(), signals.clone());
+            }
+            owned = Some(top);
+        }
+        let printed = owned.as_ref().unwrap_or(body);
+        rendered.stdout = format!("{printed}\n");
         if !passed {
             render_error(command, &body["result"], &mut rendered);
         }
@@ -1649,7 +1631,7 @@ async fn run(parsed: &Parsed) -> Result<bool> {
             "use either --branch or --ref with `sgp export-git`, not both",
         ));
     }
-    let mut session = McpSession::open(&home, target, &key).await?;
+    let mut session = McpSession::open(&home, target, &key)?;
     let has_tx = !global.no_tx && (global.tx.is_some() || session.state.tx_id.is_some());
     let plan = plan(parsed, has_tx, &read_stdin_input)?;
     let build = |state: &SessionState| -> Result<Value> {
@@ -1874,36 +1856,36 @@ where
 }
 
 async fn send_with_progress(
-    client: &mut LocalDaemonClient,
-    request: &Value,
+    client: &LocalDaemonClient,
+    payload: &Value,
+    session_id: &str,
+    idempotency_key: &str,
     command: &str,
-) -> Result<Vec<Value>> {
+) -> Result<(http::StatusCode, http::HeaderMap, Value)> {
     const HEARTBEAT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
     const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
-    let explicit_validate = request.pointer("/params/arguments/validate") == Some(&json!(true))
-        || request.pointer("/params/arguments/tx/validate") == Some(&json!(true))
-        || request
-            .pointer("/params/arguments/steps")
+    let explicit_validate = payload.get("validate") == Some(&json!(true))
+        || payload.pointer("/tx/validate") == Some(&json!(true))
+        || payload
+            .get("steps")
             .and_then(Value::as_array)
             .is_some_and(|steps| {
                 steps
                     .iter()
                     .any(|s| s.get("validate") == Some(&json!(true)))
             });
+    let fut = client.post_sgp(
+        payload,
+        Some(session_id),
+        Some(idempotency_key),
+        Some("sgp"),
+    );
     if !should_emit_heartbeat(command) && !explicit_validate {
-        return client.send(request).await;
+        return fut.await;
     }
-    let mut req = request.clone();
-    let id = req["id"].as_u64().unwrap_or(0);
-    if let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) {
-        params.insert(
-            "_meta".into(),
-            json!({ "progressToken": format!("sgp-{command}-{id}") }),
-        );
-    }
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
     await_with_heartbeats(
-        client::send_with_notifications(client, &req, &tx),
+        fut,
         rx,
         command,
         HEARTBEAT_INITIAL_DELAY,
@@ -2404,7 +2386,7 @@ mod tests {
             ("http://127.0.0.1:9".into(), None)
         );
         assert_eq!(
-            split_server("https://sace.example:8443/v1/repos/demo/mcp")?,
+            split_server("https://sace.example:8443/v1/repos/demo/sgp")?,
             ("https://sace.example:8443".into(), Some("demo".into()))
         );
         for bad in ["ftp://x", "http://x/other", "not a url", "http://x/?q=1"] {
@@ -2877,5 +2859,61 @@ mod tests {
                 .any(|line| line.contains("cargo nextest running")),
             "expected server progress notification in heartbeats: {slow_lines:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ux_307_tests {
+    use super::{USAGE, render};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn diff_json_hoists_seam_signals_from_direct_and_truncated_value_envelopes() {
+        let signals = json!({
+            "needs_consolidation": true,
+            "symbol_ids": ["sym_a"],
+            "container_paths": ["src/lib.rs"]
+        });
+        let direct = json!({
+            "ok": true,
+            "result": {
+                "steps": [{"op": "diff", "result": {"unified_diff": "+x\n", "seam_signals": signals}}]
+            }
+        });
+        let rendered = render("diff", &direct, true, true);
+        let parsed: Value = serde_json::from_str(&rendered.stdout).unwrap();
+        assert_eq!(parsed["seam_signals"]["needs_consolidation"], true);
+
+        let wrapped = json!({
+            "ok": true,
+            "result": {
+                "steps": [{"op": "diff", "result": {"_truncated": true, "value": {"seam_signals": signals}}}]
+            }
+        });
+        let rendered_wrapped = render("diff", &wrapped, true, true);
+        let parsed_wrapped: Value = serde_json::from_str(&rendered_wrapped.stdout).unwrap();
+        assert_eq!(parsed_wrapped["seam_signals"]["needs_consolidation"], true);
+        assert_eq!(
+            parsed_wrapped["seam_signals"]["symbol_ids"],
+            json!(["sym_a"])
+        );
+
+        let plain = render("diff", &wrapped, true, false);
+        assert!(plain.stdout.contains("# seam signals"), "{}", plain.stdout);
+        assert!(
+            plain.stdout.contains("needs_consolidation"),
+            "{}",
+            plain.stdout
+        );
+    }
+
+    #[test]
+    fn usage_teaches_main_first_slice_pr_and_four_rare_branch_cases() {
+        assert!(USAGE.contains("main-first + slice_pr"));
+        assert!(USAGE.contains("slice_pr"));
+        assert!(USAGE.contains("throwaway experiments"));
+        assert!(USAGE.contains("multi-step breaking migrations"));
+        assert!(USAGE.contains("release/v0.1"));
+        assert!(USAGE.contains("quarantined"));
     }
 }

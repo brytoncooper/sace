@@ -564,8 +564,6 @@ pub enum CommitOutcome {
     },
     /// The tx is invalid (on its base or after an auto-rebase onto `HEAD`).
     Rejected(CommitError),
-    /// A one-shot edit's client observations changed before the commit's writer boundary.
-    ReadConflict(sace_mcp::apply_edits::ApplyConflict),
     /// The merged post-commit `sace.toml` (#142) is invalid or names a path the result lacks,
     /// checked under the writer lock against the head the commit would land on. Nothing was
     /// written; the tx stays open.
@@ -595,7 +593,6 @@ enum Checked {
 
 /// Phase 2 outcome of either store kind ([`Phase2Outcome`] / [`Phase2DeltaOutcome`]).
 enum Landing {
-    ReadConflict(sace_mcp::apply_edits::ApplyConflict),
     ConfigRefused(Vec<sace_mcp::repo_config::ConfigIssue>),
     PreconditionFailed(PreconditionFailed),
     Landed {
@@ -764,7 +761,7 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        self.two_phase_commit_mode(tx, meta, false, None, None, &CommitPreconditions::default())
+        self.two_phase_commit_mode(tx, meta, false, None, &CommitPreconditions::default())
             .await
     }
 
@@ -785,7 +782,6 @@ impl RepoCommitter {
             meta,
             true,
             None,
-            None,
             &CommitPreconditions::default(),
         ))
     }
@@ -797,21 +793,13 @@ impl RepoCommitter {
         runtime: &tokio::runtime::Handle,
         tx: &TxHandle,
         meta: &CommitMeta,
-        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
         policy: (
             &sace_model::policy::CallerPolicyScope,
             &crate::registry::RepoEntry,
         ),
         preconditions: &CommitPreconditions,
     ) -> Result<CommitOutcome, CompilerPoolError> {
-        runtime.block_on(self.two_phase_commit_mode(
-            tx,
-            meta,
-            true,
-            reads,
-            Some(policy),
-            preconditions,
-        ))
+        runtime.block_on(self.two_phase_commit_mode(tx, meta, true, Some(policy), preconditions))
     }
 
     /// What a locked re-validation checks against: `HEAD`'s snapshot id on a delta store (Phase 1
@@ -940,7 +928,6 @@ impl RepoCommitter {
         tx: &TxHandle,
         meta: &CommitMeta,
         inline: bool,
-        reads: Option<&sace_mcp::apply_edits::ApplyReadSet>,
         policy: Option<(
             &sace_model::policy::CallerPolicyScope,
             &crate::registry::RepoEntry,
@@ -1079,11 +1066,6 @@ impl RepoCommitter {
                     None => self.lock_commit().await,
                 };
                 let landed = self.with_store(|store| {
-                    if let Some(reads) = reads
-                        && let Some(conflict) = reads.conflict(store, &reanalyzed)?
-                    {
-                        return Ok(Landing::ReadConflict(conflict));
-                    }
                     // `sace.toml` (#142) on the merged view at the head this lands on, under the
                     // same lock as the CAS: no commit can change the file in between.
                     if let Err(issues) =
@@ -1129,9 +1111,6 @@ impl RepoCommitter {
                 }
                 Ok(Landing::PreconditionFailed(failed)) => {
                     return Ok(CommitOutcome::PreconditionFailed(failed));
-                }
-                Ok(Landing::ReadConflict(conflict)) => {
-                    return Ok(CommitOutcome::ReadConflict(conflict));
                 }
                 Ok(Landing::Landed {
                     commit,
@@ -1488,7 +1467,6 @@ mod tests {
                 &handle,
                 &tx,
                 &CommitMeta::default(),
-                None,
                 (
                     &sace_model::policy::CallerPolicyScope::unrestricted_admin(),
                     &entry,
@@ -1543,7 +1521,6 @@ mod tests {
                     &handle,
                     &tx,
                     &CommitMeta::default(),
-                    None,
                     (&admin, &entry),
                     &super::CommitPreconditions {
                         required_tested_snapshot: Some(required.to_owned()),
