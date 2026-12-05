@@ -2508,7 +2508,11 @@ mod blob_store_cli_tests {
             assert!(!text.contains(SECRET), "secret leaked: {text}");
         }
         let local = BlobStoreConfig::default_local(Path::new("/data"));
-        assert_eq!(describe_blob_store(&local), "local (dir /data/blobs)");
+        let expected_dir = Path::new("/data").join("blobs");
+        assert_eq!(
+            describe_blob_store(&local),
+            format!("local (dir {})", expected_dir.display())
+        );
         assert!(
             blob_store_not_ready(&local, &BlobError::Io("denied".into()))
                 .to_string()
