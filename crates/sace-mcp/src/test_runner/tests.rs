@@ -175,7 +175,7 @@ mod windows_kill_tests {
             cwd: None,
             config: super::TestRunConfig::default(),
             deps_workspace: None,
-            sandbox: super::SandboxConfig::default(),
+            sandbox: Default::default(),
         };
         let outcome = spawn_and_wait(&spec, dir.path(), None).unwrap();
         assert!(outcome.timed_out, "{}", outcome.stderr);
