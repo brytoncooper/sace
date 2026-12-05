@@ -1,0 +1,252 @@
+#cloud-config
+ssh_pwauth: false
+disable_root: true
+users:
+  - default
+  - name: bench-runner
+    lock_passwd: true
+    shell: /usr/sbin/nologin
+  - name: bench-agent
+    lock_passwd: true
+    shell: /usr/sbin/nologin
+  - name: bench-server
+    system: true
+    lock_passwd: true
+    shell: /usr/sbin/nologin
+
+write_files:
+  - path: /etc/sace-bench.conf
+    permissions: '0644'
+    content: |
+      AWS_REGION='${region}'
+      SSM_SECRET_PREFIX='${secret_prefix}'
+      RESULTS_URI='${results_uri}'
+      AWS_PAGER=''
+      export AWS_REGION AWS_PAGER
+  - path: /usr/local/libexec/sace-bench/mount-nvme
+    permissions: '0755'
+    encoding: b64
+    content: ${mount_script}
+  - path: /usr/local/libexec/sace-bench/sys-sampler
+    permissions: '0755'
+    encoding: b64
+    content: ${sampler_script}
+  - path: /usr/local/sbin/run-benchmark
+    permissions: '0755'
+    encoding: b64
+    content: ${benchmark_script}
+  - path: /etc/systemd/system/sace-bench-autoshutdown.timer
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Terminate benchmark instance at the runtime limit
+
+      [Timer]
+      OnBootSec=${max_runtime_hours}h
+      # On a reboot, also check the original provisioning deadline.
+      OnCalendar=minutely
+      AccuracySec=1s
+
+      [Install]
+      WantedBy=timers.target
+  - path: /etc/systemd/system/sace-bench-autoshutdown.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Export benchmark artifacts and terminate EC2
+
+      [Service]
+      Type=oneshot
+      TimeoutStartSec=120
+      ExecStart=/usr/local/libexec/sace-bench/expire
+  - path: /usr/local/libexec/sace-bench/expire
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      read -r shutdown_at < /var/lib/sace-bench/deadline
+      if (( $(date +%s) < shutdown_at )); then
+          exit 0
+      fi
+      # Stop any in-flight run before reading its output. Cap export time.
+      timeout -k 2s 15s systemctl stop sace-bench-run.service || true
+      systemctl stop sace-sys-sampler.service || true
+      timeout -k 5s 75s /usr/local/sbin/run-benchmark --export-only || true
+      systemctl --no-block poweroff
+  - path: /etc/systemd/system/sace-bench-storage.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Prepare EC2 instance storage
+      After=local-fs.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/libexec/sace-bench/mount-nvme
+  - path: /etc/systemd/system/sace-bench-boundary.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Block benchmark agent and server access to EC2 metadata
+      Before=sace-standalone.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/libexec/sace-bench/block-imds
+  - path: /usr/local/libexec/sace-bench/block-imds
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      # Replace our table atomically without touching host firewall rules.
+      nft -f - <<RULES
+      add table inet sace_bench
+      delete table inet sace_bench
+      table inet sace_bench {
+          chain output {
+              type filter hook output priority filter; policy accept;
+              meta skuid { $(id -u bench-agent), $(id -u bench-server) } ip daddr 169.254.169.254 reject
+              meta skuid { $(id -u bench-agent), $(id -u bench-server) } ip6 daddr fd00:ec2::254 reject
+          }
+      }
+      RULES
+  - path: /etc/systemd/system/sace-standalone.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=SACE standalone benchmark server
+      Requires=sace-bench-storage.service sace-bench-boundary.service
+      After=sace-bench-storage.service sace-bench-boundary.service
+      ConditionPathExists=/usr/local/bin/sace-server
+
+      [Service]
+      User=bench-server
+      Group=bench-server
+      UMask=0077
+      WorkingDirectory=/opt/sace-bench/server
+      Environment=CARGO_HOME=/opt/sace-bench/server/cargo
+      Environment=SACE_SCRATCH_ROOT=/opt/sace-bench/server/scratch
+      Environment=SACE_TELEMETRY_PATH=/opt/sace-bench/server/agent-metrics.jsonl
+      Environment=RUSTUP_HOME=/opt/sace-bench/toolchain/rustup
+      Environment=PATH=/opt/sace-bench/toolchain/cargo/bin:/usr/local/bin:/usr/bin:/bin
+      ExecStart=/usr/local/bin/sace-server serve --insecure-http --bind 127.0.0.1:8443 --data-dir /opt/sace-bench/server/data --test-slots ${test_slots}
+      MemoryMax=infinity
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      RestrictNamespaces=yes
+      ReadWritePaths=/opt/sace-bench/server
+      PrivateTmp=yes
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/sace-sys-sampler.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Sample benchmark host resources every 15 seconds
+      Requires=sace-bench-storage.service
+      After=sace-bench-storage.service sace-standalone.service
+
+      [Service]
+      User=bench-runner
+      Group=bench-runner
+      UMask=0077
+      NoNewPrivileges=yes
+      ExecStart=/usr/local/libexec/sace-bench/sys-sampler --interval 15
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/libexec/sace-bench/bootstrap
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      install -d -m 0700 /var/lib/sace-bench
+      if [[ ! -s /var/lib/sace-bench/deadline ]]; then
+          boot_seconds=$(awk '$1 == "btime" {print $2}' /proc/stat)
+          printf '%s\n' "$((boot_seconds + ${max_runtime_hours} * 3600))" >/var/lib/sace-bench/deadline
+      fi
+      systemctl daemon-reload
+      systemctl enable --now sace-bench-autoshutdown.timer
+      apt-get update
+      apt-get install -y build-essential ca-certificates cmake curl git jq libclang-dev libssl-dev \
+          mdadm nftables openssl pkg-config python3 ripgrep unzip xz-utils
+      systemctl start sace-bench-storage.service sace-bench-boundary.service
+
+      base=/opt/sace-bench
+      install -d -o bench-runner -g bench-runner -m 0700 "$base/results" "$base/oracles" "$base/work"
+      install -d -o bench-agent -g bench-agent -m 0700 "$base/agent"
+      install -d -o bench-server -g bench-server -m 0700 "$base/server" "$base/server/scratch"
+      install -d -m 0755 "$base/toolchain"
+      scratch=$(mktemp -d)
+      trap 'rm -rf "$scratch"' EXIT
+      curl -fsSL --retry 4 https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$scratch/aws.zip"
+      unzip -q "$scratch/aws.zip" -d "$scratch"
+      "$scratch/aws/install"
+
+      # Resolve the Node 24 LTS patch release and verify the published SHA-256.
+      curl -fsSL --retry 4 https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt -o "$scratch/node.sha256"
+      awk '$2 ~ /^node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz$/ {print}' "$scratch/node.sha256" > "$scratch/node-x64.sha256"
+      node_archive=$(awk '{print $2}' "$scratch/node-x64.sha256")
+      [[ "$node_archive" =~ ^node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz$ ]]
+      curl -fsSL --retry 4 "https://nodejs.org/dist/latest-v24.x/$node_archive" -o "$scratch/$node_archive"
+      (cd "$scratch" && sha256sum -c node-x64.sha256)
+      tar -xJf "$scratch/$node_archive" -C /usr/local --strip-components=1
+      if [[ '${claude_version}' != '-' ]]; then
+          npm install --global --ignore-scripts '@anthropic-ai/claude-code@${claude_version}'
+      fi
+
+      # Build as an unprivileged disposable user. Keep source and all graders off the agent's PATH.
+      useradd --system --create-home --shell /usr/sbin/nologin bench-build
+      install -d -o bench-build -g bench-build -m 0700 "$base/src"
+      install -d -o bench-build -g bench-build -m 0755 "$base/toolchain/rustup" "$base/toolchain/cargo"
+      runuser -u bench-build -- git -C "$base/src" init -q
+      runuser -u bench-build -- git -C "$base/src" fetch --depth=1 https://github.com/sace-dev/sace.git '${git_ref}'
+      runuser -u bench-build -- git -C "$base/src" checkout --detach FETCH_HEAD
+      export RUSTUP_HOME="$base/toolchain/rustup" CARGO_HOME="$base/toolchain/cargo"
+      export PATH="$CARGO_HOME/bin:$PATH"
+      curl -fsSL --retry 4 https://sh.rustup.rs -o "$scratch/rustup.sh"
+      chmod 0755 "$scratch"
+      chmod 0644 "$scratch/rustup.sh"
+      (
+          cd "$base/src"
+          export HOME=/home/bench-build
+          runuser -u bench-build --preserve-environment -- sh "$scratch/rustup.sh" -y --profile minimal \
+              --default-toolchain none --no-modify-path
+          runuser -u bench-build --preserve-environment -- rustup show
+          runuser -u bench-build --preserve-environment -- cargo install --locked cargo-nextest --version 0.9.114
+          runuser -u bench-build --preserve-environment -- cargo build --locked --release -p sace-server \
+              --bin sace --bin sgp --bin sace-server
+      )
+      install -m 0755 "$base/src/target/release/"{sace,sgp,sace-server} "$CARGO_HOME/bin/cargo-nextest" /usr/local/bin/
+      # Set a shared default for calls made from generated fixtures outside the source checkout.
+      toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' "$base/src/rust-toolchain.toml")
+      runuser -u bench-build --preserve-environment -- env HOME=/home/bench-build rustup default "$toolchain"
+      chown -R root:root "$base/src" "$base/toolchain"
+      chmod 0700 "$base/src"
+      chgrp -R bench-runner "$base/src"
+      chmod -R g+rX "$base/src"
+      chmod -R go-w "$base/src" "$base/toolchain"
+      chown root:bench-runner "$base/src"
+      chmod 0750 "$base/src"
+
+      runuser -u bench-server -- sace-server token create --data-dir "$base/server/data" \
+          --agent bench-runner --role admin --repo "*" | runuser -u bench-runner -- bash -c \
+          'umask 077; jq -er .token > /opt/sace-bench/work/sace.token'
+      runuser -u bench-runner -- bash -c '
+          umask 077
+          touch /opt/sace-bench/results/sys.jsonl
+          openssl genpkey -algorithm ED25519 -out /opt/sace-bench/work/signing.key
+          openssl pkey -in /opt/sace-bench/work/signing.key -pubout -out /opt/sace-bench/results/signing.pub
+      '
+      systemctl enable --now sace-standalone.service sace-sys-sampler.service
+      touch /var/lib/sace-bench/ready
+
+runcmd:
+  - ["/usr/local/libexec/sace-bench/bootstrap"]

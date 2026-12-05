@@ -1,0 +1,8 @@
+name             = "sace-bench"
+location         = "ash"
+server_type      = "ccx53"
+ssh_key_id       = 123456
+allowed_ssh_cidrs = ["198.51.100.23/32"]
+sace_git_ref      = "0123456789abcdef0123456789abcdef01234567"
+sace_test_slots   = 4
+max_runtime_hours = 6
