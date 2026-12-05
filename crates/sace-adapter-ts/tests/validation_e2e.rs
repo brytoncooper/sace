@@ -468,7 +468,7 @@ mod parity {
         let files = [
             (
                 "tsconfig.base.json",
-                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","baseUrl":".","paths":{"@org/pkg/subpath":["libs/pkg/src/subpath.ts"]}}}"#,
+                r#"{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","paths":{"@org/pkg/subpath":["./libs/pkg/src/subpath.ts"]}}}"#,
             ),
             (
                 "libs/app/tsconfig.json",

@@ -72,7 +72,7 @@
 #   for the pool to drain and holds it until it finishes.
 set -u
 cd "$(dirname "$0")"
-mkdir -p logs
+mkdir -p logs _apalache-out/server
 self="$PWD/$(basename "$0")"
 failed=0
 start_all=$(date +%s)
