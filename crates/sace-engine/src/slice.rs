@@ -870,11 +870,22 @@ pub fn splice_projection(
                         && plan
                             .region_targets(segments.clone(), last)
                             .all(|t| target[t].symbol_id.is_none());
-                    let merged = rename_in_place(human, &before, &after).or_else(|| {
-                        container_owned
-                            .then(|| merge_lines(human, &before, &after))
-                            .flatten()
-                    });
+                    let merged = rename_in_place(human, &before, &after)
+                        .or_else(|| {
+                            // A synthesized container-owned header absent from disk (e.g. a TS
+                            // re-export barrel whose adapter projects an `import` line that the
+                            // human file does not carry): a pure identifier rename of that absent
+                            // header has no human bytes to rewrite or clobber.
+                            (container_owned
+                                && human.trim().is_empty()
+                                && identifier_rename(&before, &after).is_some())
+                            .then(|| human.to_string())
+                        })
+                        .or_else(|| {
+                            container_owned
+                                .then(|| merge_lines(human, &before, &after))
+                                .flatten()
+                        });
                     let Some(text) = merged else {
                         // A drifted region whose SACE edit could not be merged cleanly into
                         // the human bytes (neither in-place identifier rename nor whole-line
@@ -2054,6 +2065,28 @@ mod tests {
             text.replace("{ rows }", "{ dashboardRows }")
                 .replace("rows()", "dashboardRows()")
         );
+    }
+
+    #[test]
+    fn splice_keeps_absent_synthesized_header_empty_on_pure_rename() {
+        let mk = |sym: Option<&str>, text: &str| ProjectedSegment {
+            symbol_id: sym.map(str::to_string),
+            text: text.to_string(),
+        };
+        let base_text = "export { addTax } from \"./money.js\";\n";
+        let base = vec![
+            mk(None, "import { addTax } from \"./money.js\";\n\n"),
+            mk(Some("s1"), "export { addTax } from \"./money.js\";\n"),
+            mk(None, "\n"),
+        ];
+        let target = vec![
+            mk(None, "import { applyTax } from \"./money.js\";\n\n"),
+            mk(Some("s1"), "export { applyTax } from \"./money.js\";\n"),
+            mk(None, "\n"),
+        ];
+        let out =
+            splice_projection(base_text, &base, &target).expect("absent synthesized header rename");
+        assert_eq!(out, "export { applyTax } from \"./money.js\";\n");
     }
 
     #[test]
