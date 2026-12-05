@@ -444,9 +444,11 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
             (format!("quint-shard@{ci}"), EdgeKind::References),
         ])
     );
+    assert_eq!(job_refs(&snap, ci, "rust-build"), changes);
     assert_eq!(
         job_refs(&snap, ci, "rust-test"),
         BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
             (format!("rust-build@{ci}"), EdgeKind::References),
             (
                 "scripts@adapters/ts/package.json".to_string(),
@@ -457,22 +459,31 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
     assert_eq!(
         job_refs(&snap, ci, "rust"),
         BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
             (format!("rust-lint@{ci}"), EdgeKind::References),
             (format!("rust-build@{ci}"), EdgeKind::References),
             (format!("rust-test@{ci}"), EdgeKind::References),
+        ])
+    );
+    assert_eq!(
+        job_refs(&snap, ci, "windows-check"),
+        BTreeSet::from([
+            (format!("changes@{ci}"), EdgeKind::References),
+            (
+                "scripts@adapters/ts/package.json".to_string(),
+                EdgeKind::Calls,
+            ),
         ])
     );
     assert_eq!(job_refs(&snap, ci, "ts-adapter"), ts_adapter_refs);
     assert!(job_refs(&snap, ci, "changes").is_empty());
     for job in [
         "rust-lint",
-        "rust-build",
         "rs-adapter",
         "py-adapter",
         "php-adapter",
         "fuzz-lib",
         "macos-check",
-        "windows-check",
     ] {
         assert!(job_refs(&snap, ci, job).is_empty(), "{job}");
     }
@@ -491,7 +502,11 @@ fn repo_ci_workflow_jobs_link_needs_and_package_scripts() {
         .collect();
     assert_eq!(
         callers,
-        BTreeSet::from(["rust-test".into(), "ts-adapter".into()])
+        BTreeSet::from([
+            "rust-test".into(),
+            "ts-adapter".into(),
+            "windows-check".into(),
+        ])
     );
 }
 
