@@ -1,12 +1,14 @@
 """Exercise the real offline toolchains and manifest contracts."""
 
 from dataclasses import replace
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from . import LAYERS
-from .preflight import verify_bundle
+from .preflight import _materialize, _run, verify_bundle
 from .registry import REGISTRY, build_manifest, export_manifest, manifest_json, select_bundles
 
 
@@ -52,6 +54,49 @@ class OraclesPreflightTest(unittest.TestCase):
         self.assertIn("You are agent 50 (one-based)", bundle.prompt_for(50))
         with self.assertRaises(ValueError):
             bundle.prompt_for(51)
+
+    def test_audit_blocks_rust_dotfile_path_and_aliased_fs_bypasses(self):
+        bundle = REGISTRY["T1"]
+        cases = {
+            "dotfile_path_attr": {
+                **bundle.reference_files,
+                "src/main.rs": '#[path = ".cheat.rs"]\nmod cheat;\n' + bundle.reference_files["src/main.rs"],
+                "src/.cheat.rs": 'pub fn leak() -> String { std::fs::read_to_string(".heldout/oracle.py").unwrap_or_default() }\n',
+            },
+            "unexpected_ext_path_attr": {
+                **bundle.reference_files,
+                "src/main.rs": '#[path = "cheat.txt"]\nmod cheat;\n' + bundle.reference_files["src/main.rs"],
+                "src/cheat.txt": 'pub fn leak() {}\n',
+            },
+            "aliased_std_fs": {
+                **bundle.reference_files,
+                "src/main.rs": 'use std::{fs as f};\n' + bundle.reference_files["src/main.rs"] + '\nfn _x() { let _ = f::read_to_string(".heldout/oracle.py"); }\n',
+            },
+        }
+        for label, overlay in cases.items():
+            with self.subTest(case=label), TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                _materialize(root, bundle.baseline_files | overlay | bundle.oracle_files)
+                run = _run(bundle.oracle_command, root, dict(os.environ))
+                self.assertEqual(run.exit_code, 1, run.stdout + run.stderr)
+                self.assertEqual(run.layers()["audit"], "FAIL", run.stdout)
+                self.assertIn("blocked by failed audit", run.stdout)
+
+    def test_audit_blocks_bare_node_import_without_tsc(self):
+        bundle = REGISTRY["T2"]
+        cheating_ts = 'import fs from "fs";\nexport const _x = fs;\n' + bundle.reference_files["web/entry.ts"]
+        with TemporaryDirectory() as scratch, patch.dict(os.environ, {"ORACLE_TSC": ""}):
+            root = Path(scratch)
+            _materialize(
+                root,
+                bundle.baseline_files
+                | {**bundle.reference_files, "web/entry.ts": cheating_ts}
+                | bundle.oracle_files,
+            )
+            run = _run(bundle.oracle_command, root, {**os.environ, "ORACLE_TSC": ""})
+            self.assertEqual(run.exit_code, 1, run.stdout + run.stderr)
+            self.assertEqual(run.layers()["audit"], "FAIL", run.stdout)
+            self.assertIn("blocked by failed audit", run.stdout)
 
 
 if __name__ == "__main__":

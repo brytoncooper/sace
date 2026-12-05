@@ -12,18 +12,6 @@ users:
 disable_root: true
 ssh_pwauth: false
 
-packages:
-  - build-essential
-  - ca-certificates
-  - curl
-  - git
-  - jq
-  - libssl-dev
-  - pkg-config
-  - python3
-  - python3-venv
-  - xz-utils
-
 write_files:
   - path: /etc/tmpfiles.d/sace-bench.conf
     permissions: "0644"
@@ -126,12 +114,20 @@ write_files:
       #!/bin/bash
       set -euo pipefail
 
-      install -d -m 0755 /opt/sace-bench
+      install -d -m 0755 /opt/sace-bench /opt/sace-bench/bin
       install -d -m 0700 -o bench-runner -g bench-runner /opt/sace-bench/{oracles,results}
       install -d -m 0700 -o bench-agent -g bench-agent /opt/sace-bench/work
       systemd-tmpfiles --create /etc/tmpfiles.d/sace-bench.conf
       systemctl daemon-reload
       systemctl enable --now sace-bench-poweroff.timer sace-bench-sample.timer
+
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git jq libssl-dev pkg-config python3 python3-venv xz-utils
+
+      grep -qxF 'RUSTUP_HOME=/opt/sace-bench/rustup' /etc/environment || \
+        printf 'RUSTUP_HOME=/opt/sace-bench/rustup\n' >> /etc/environment
 
       build_dir=$(mktemp -d)
       trap 'rm -rf -- "$build_dir"' EXIT
@@ -152,7 +148,9 @@ write_files:
       tar -xzf nextest.tar.gz -C /usr/local/bin cargo-nextest
       rustup component add --toolchain 1.96.0 clippy rustfmt rust-analyzer
       for tool in cargo cargo-clippy cargo-fmt clippy-driver rust-analyzer rustc rustdoc rustfmt rustup; do
-        install -m 0755 "$CARGO_HOME/bin/$tool" "/usr/local/bin/$tool"
+        install -m 0755 "$CARGO_HOME/bin/$tool" "/opt/sace-bench/bin/$tool"
+        printf '#!/bin/sh\nif [ -z "$RUSTUP_HOME" ]; then export RUSTUP_HOME=/opt/sace-bench/rustup; fi\nexec /opt/sace-bench/bin/%s "$@"\n' "$tool" > "/usr/local/bin/$tool"
+        chmod 0755 "/usr/local/bin/$tool"
       done
 
       git init -q source

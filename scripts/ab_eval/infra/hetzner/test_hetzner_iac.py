@@ -151,6 +151,14 @@ class HetznerIacTests(unittest.TestCase):
             files["/etc/tmpfiles.d/sace-bench.conf"],
         )
         bootstrap = files["/usr/local/sbin/sace-bench-bootstrap"]
+        self.assertNotIn("packages", cloud_init)
+        self.assertLess(
+            bootstrap.index("enable --now sace-bench-poweroff.timer"),
+            bootstrap.index("apt-get update"),
+        )
+        self.assertIn("/opt/sace-bench/bin/$tool", bootstrap)
+        self.assertIn('export RUSTUP_HOME=/opt/sace-bench/rustup', bootstrap)
+        self.assertIn('exec /opt/sace-bench/bin/%s "$@"', bootstrap)
         self.assertIn(
             "-m 0700 -o bench-runner -g bench-runner /opt/sace-bench/{oracles,results}",
             bootstrap,

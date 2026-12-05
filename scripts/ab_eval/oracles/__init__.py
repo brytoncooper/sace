@@ -99,19 +99,31 @@ _AUDIT = dedent(r"""
             equal(hashlib.sha256(path.read_bytes()).hexdigest(), expected)
 
         for path in Path(".").rglob("*"):
+            if path.parts and path.parts[0] == ".heldout":
+                continue
             if path.is_symlink():
                 raise AssertionError(f"symlink in candidate: {path}")
-            if not path.is_file() or any(part.startswith(".") for part in path.parts):
+            if any(part.startswith(".") for part in path.parts):
+                raise AssertionError(f"prohibited hidden path in candidate: {path}")
+            if not path.is_file():
+                continue
+            if "__pycache__" in path.parts and path.suffix == ".pyc":
                 continue
             if path.as_posix() in PROTECTED:
                 continue
-            if path.suffix not in {".rs", ".py", ".ts", ".mts", ".mjs"}:
-                continue
+            if path.suffix not in {".rs", ".py", ".ts", ".mts"}:
+                raise AssertionError(f"unexpected file type in candidate: {path}")
             source = path.read_text(encoding="utf-8")
             if path.suffix == ".rs":
-                if re.search(r"\b(?:unwrap|expect|include|include_str|include_bytes)\s*(?:!|\()"
-                             r"|#\s*\[\s*(?:ignore|allow|expect)\b"
-                             r"|\b(?:std\s*::\s*)?(?:process|fs|net|env)\s*::", source):
+                if re.search(
+                    r"\b(?:unwrap|expect|include|include_str|include_bytes)\s*(?:!|\()"
+                    r"|#\s*\[[^\]]*\b(?:ignore|allow|expect|path)\b"
+                    r"|\b(?:std|core|alloc)\s*::[^;]*\b(?:process|fs|net|env|os|ffi)\b"
+                    r"|\buse\s+[^;]*\b(?:process|fs|net|env|os|ffi)\b"
+                    r"|\b(?:process|fs|net|env|os|ffi)\s*::",
+                    source,
+                    flags=re.DOTALL,
+                ):
                     raise AssertionError(f"prohibited Rust construct in {path}")
             elif path.suffix == ".py":
                 tree = ast.parse(source, filename=str(path))
@@ -127,9 +139,13 @@ _AUDIT = dedent(r"""
                         if any(module.split(".")[0] not in PYTHON_IMPORTS for module in modules):
                             raise AssertionError(f"prohibited Python import in {path}: {modules}")
             else:
-                if re.search(r"@ts-(?:ignore|nocheck|expect-error)|\b(?:any|eval|require)\b"
-                             r"|\bimport\s*\(|node:(?!readline\b)"
-                             r"|\bprocess\.(?:env|argv|exit|cwd|execPath)\b", source):
+                if re.search(
+                    r"@ts-(?:ignore|nocheck|expect-error)"
+                    r"|\b(?:any|eval|require|Function|globalThis|process)\b"
+                    r"|\bimport\s*\(|node:"
+                    r"|\b(?:from|import)\s*['\"](?!\./)",
+                    source,
+                ):
                     raise AssertionError(f"prohibited TypeScript construct in {path}")
                 try:
                     execute(["node", "--check", str(path)])
@@ -142,12 +158,17 @@ _AUDIT = dedent(r"""
 """).lstrip()
 
 _GRADE = dedent("""
-    checks = dict(acceptance=acceptance, properties=properties, integration=integration, audit=audit)
+    checks = dict(audit=audit, acceptance=acceptance, properties=properties, integration=integration)
     requested = sys.argv[1:]
     if requested and (len(requested) != 1 or requested[0] not in checks):
         sys.exit("expected one of: " + ", ".join(checks))
     results = []
+    audit_failed = False
     for layer in requested or checks:
+        if layer != "audit" and audit_failed:
+            print(f"{layer}: FAIL: blocked by failed audit")
+            results.append(1)
+            continue
         try:
             if layer == "audit":
                 checks[layer]()
@@ -157,11 +178,15 @@ _GRADE = dedent("""
         except AssertionError as error:
             print(f"{layer}: FAIL: {error}")
             results.append(1)
+            if layer == "audit":
+                audit_failed = True
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, SyntaxError) as error:
             print(f"{layer}: ERROR: {error}")
             if isinstance(error, subprocess.CalledProcessError) and error.stderr:
                 print(error.stderr, end="")
             results.append(2)
+            if layer == "audit":
+                audit_failed = True
         else:
             print(f"{layer}: PASS")
             results.append(0)
