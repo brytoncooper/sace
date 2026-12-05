@@ -150,13 +150,18 @@ fn file_names(name: &str, pathext: Option<&str>, windows: bool) -> Vec<String> {
 }
 
 /// Finds Python in the nearest project's virtual environment, then on PATH.
+///
+/// On Windows, non-Store installations are preferred over zero-byte `Microsoft\WindowsApps`
+/// App Execution Aliases. If only a `WindowsApps` alias is present, it is probed to distinguish a
+/// legitimately installed Microsoft Store Python from the uninstalled Store redirector stub.
 pub fn resolve_python(project: Option<ProjectBins<'_>>) -> Option<PathBuf> {
-    find_python(
+    find_python_with_probe(
         project,
         std::env::var_os("PATH").as_deref(),
         std::env::var("PATHEXT").ok().as_deref(),
         cfg!(windows),
         Path::is_file,
+        probe_python_executable,
     )
     .map(|path| plain_path(&std::path::absolute(&path).unwrap_or(path)))
 }
@@ -166,6 +171,7 @@ pub fn python_command(project: Option<ProjectBins<'_>>) -> Option<Command> {
     resolve_python(project).map(command)
 }
 
+#[cfg(test)]
 fn find_python(
     project: Option<ProjectBins<'_>>,
     path_var: Option<&OsStr>,
@@ -173,9 +179,20 @@ fn find_python(
     windows: bool,
     exists: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    find_python_with_probe(project, path_var, pathext, windows, exists, |_| false)
+}
+
+fn find_python_with_probe(
+    project: Option<ProjectBins<'_>>,
+    path_var: Option<&OsStr>,
+    pathext: Option<&str>,
+    windows: bool,
+    exists: impl Fn(&Path) -> bool,
+    probe_alias: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let venv_bin = if windows { "Scripts" } else { "bin" };
     let names = ["python3", "python"];
-    project
+    if let Some(venv) = project
         .into_iter()
         .flat_map(ProjectBins::dirs)
         .find_map(|dir| {
@@ -186,11 +203,40 @@ fn find_python(
                 .map(|name| bin.join(name))
                 .find(|path| exists(path))
         })
-        .or_else(|| {
-            names
-                .iter()
-                .find_map(|name| find_program(name, None, path_var, pathext, windows, &exists))
-        })
+    {
+        return Some(venv);
+    }
+    if let Some(non_alias) = names
+        .iter()
+        .find_map(|name| find_program(name, None, path_var, pathext, windows, &exists))
+    {
+        return Some(non_alias);
+    }
+    if !windows {
+        return None;
+    }
+    let path_dirs: Vec<PathBuf> = path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    names.iter().find_map(|name| {
+        let candidates = file_names(name, pathext, true);
+        path_dirs
+            .iter()
+            .flat_map(|dir| candidates.iter().map(move |candidate| dir.join(candidate)))
+            .find(|path| exists(path) && is_windows_app_alias(path) && probe_alias(path))
+    })
+}
+
+fn probe_python_executable(path: &Path) -> bool {
+    let mut cmd = command(path);
+    cmd.args(["-c", "import sys; raise SystemExit(0)"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::spawn_bounded(&mut cmd, std::time::Duration::from_secs(5))
+        .is_ok_and(|exit| !exit.timed_out && exit.status.success())
 }
 
 // Windows exposes Store install prompts as zero-byte Python executables.
@@ -243,7 +289,18 @@ mod tests {
         let find = || find_python(None, Some(&path), None, true, Path::is_file);
         assert_eq!(find(), Some(python3.clone()));
         std::fs::remove_file(python3).unwrap();
-        assert_eq!(find(), Some(python));
+        assert_eq!(find(), Some(python.clone()));
+        // When only a 0-byte WindowsApps alias exists, an uninstalled Store stub returns None,
+        // while a working installed Microsoft Store Python alias is accepted.
+        std::fs::remove_file(python).unwrap();
+        assert_eq!(
+            super::find_python_with_probe(None, Some(&path), None, true, Path::is_file, |_| false),
+            None
+        );
+        assert_eq!(
+            super::find_python_with_probe(None, Some(&path), None, true, Path::is_file, |_| true),
+            Some(alias.clone())
+        );
         std::fs::write(&alias, b"interpreter").unwrap();
         assert_eq!(find(), Some(alias));
     }

@@ -1137,31 +1137,81 @@ fn raw_rest_canonicalize(src: &RustSource) -> Vec<Finding> {
         return Vec::new();
     }
     let code: Vec<char> = src.views.code.chars().collect();
-    char_word_positions(&code, "canonicalize")
-        .into_iter()
-        .filter(|&pos| {
-            let mut before = code[..pos]
-                .iter()
-                .rev()
-                .copied()
-                .skip_while(|c| c.is_whitespace());
-            let qualified = match before.next() {
-                Some('.') => true,
-                Some(':') => before.next() == Some(':'),
-                _ => false,
-            };
-            qualified && match_token(&code, pos + "canonicalize".len(), "(").is_some()
-        })
-        .map(|pos| source_line(&code, pos))
-        .filter(|&line| !src.is_test_line(line))
-        .map(|line| {
-            Finding::new(
-                line,
-                "canonicalize",
-                "use the validated REST path boundary instead of raw canonicalize".into(),
-            )
-        })
-        .collect()
+    let allowed_fn_range = find_fn_body_char_range(&code, "canonical_repo_root");
+    let mut findings = Vec::new();
+    for pos in char_word_positions(&code, "canonicalize") {
+        let mut before = code[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .skip_while(|c| c.is_whitespace());
+        let qualified = match before.next() {
+            Some('.') => true,
+            Some(':') => before.next() == Some(':'),
+            _ => false,
+        };
+        if qualified && match_token(&code, pos + "canonicalize".len(), "(").is_some() {
+            let line = source_line(&code, pos);
+            if !src.is_test_line(line) {
+                findings.push(Finding::new(
+                    line,
+                    "canonicalize",
+                    "use the validated REST path boundary instead of raw canonicalize".into(),
+                ));
+            }
+        }
+    }
+    for pos in char_word_positions(&code, "canonical_plain") {
+        if allowed_fn_range
+            .as_ref()
+            .is_some_and(|range| range.contains(&pos))
+        {
+            continue;
+        }
+        if match_token(&code, pos + "canonical_plain".len(), "(").is_some() {
+            let line = source_line(&code, pos);
+            if !src.is_test_line(line) {
+                findings.push(Finding::new(
+                    line,
+                    "canonical_plain",
+                    "use canonical_repo_root (with validate_lexical_path) instead of raw canonical_plain in REST handlers".into(),
+                ));
+            }
+        }
+    }
+    findings.sort_by_key(|f| f.line);
+    findings
+}
+
+fn find_fn_body_char_range(code: &[char], fn_name: &str) -> Option<std::ops::Range<usize>> {
+    for pos in char_word_positions(code, fn_name) {
+        let before = code[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .skip_while(|c| c.is_whitespace())
+            .take(2)
+            .collect::<Vec<_>>();
+        if before != ['n', 'f'] {
+            continue;
+        }
+        let open = code[pos + fn_name.len()..]
+            .iter()
+            .position(|&c| c == '{')
+            .map(|offset| pos + fn_name.len() + offset)?;
+        let mut depth = 0usize;
+        for (offset, &ch) in code[open..].iter().enumerate() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open..(open + offset + 1));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// This rule also applies inside test-only modules and integration tests.
@@ -1557,16 +1607,25 @@ fn probe() { sace_host::command("python3"); }
     #[test]
     fn rule_j_flags_raw_calls_in_rest_production() {
         let source = r#"
+fn canonical_repo_root(path: &Path) {
+    sace_host::validate_lexical_path(path);
+    sace_host::canonical_plain(path);
+}
 fn handler() {
     std::fs::canonicalize(path);
     fs::canonicalize(path);
     path
         .canonicalize();
+    sace_host::canonical_plain(path);
+    canonical_plain(path);
     canonical_repo_root(path);
     let example = "path.canonicalize()";
 }
 #[cfg(test)]
-fn fixture() { path.canonicalize(); }
+fn fixture() {
+    path.canonicalize();
+    sace_host::canonical_plain(path);
+}
 "#;
         let findings = |path| {
             super::raw_rest_canonicalize(&RustSource::parse(path, source))
@@ -1574,10 +1633,13 @@ fn fixture() { path.canonicalize(); }
                 .map(|finding| finding.line)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(findings("crates/sace-server/src/rest.rs"), vec![3, 4, 6]);
+        assert_eq!(
+            findings("crates/sace-server/src/rest.rs"),
+            vec![7, 8, 10, 11, 12]
+        );
         assert_eq!(
             findings("crates/sace-server/src/rest/upload_stream.rs"),
-            vec![3, 4, 6]
+            vec![7, 8, 10, 11, 12]
         );
         assert!(findings("crates/sace-server/src/rest_client.rs").is_empty());
     }

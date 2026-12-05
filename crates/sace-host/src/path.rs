@@ -47,10 +47,10 @@ pub fn validate_lexical_path(path: &Path) -> io::Result<()> {
             "must not contain NUL",
         ));
     }
-    if path
-        .components()
-        .any(|component| component == std::path::Component::ParentDir)
-    {
+    if path.components().any(|component| {
+        matches!(component, std::path::Component::ParentDir)
+            || matches!(component, std::path::Component::Normal(part) if part == "..")
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "must not contain `..` components",

@@ -261,19 +261,34 @@ pub fn validate_git_url(url: &str) -> Result<GitUrlKind, String> {
 // File URLs use URI path syntax regardless of the server's host path syntax.
 // Also accept the legacy Git for Windows spelling without a leading slash.
 fn valid_file_url_path(path: &str) -> bool {
-    let drive_absolute = matches!(
-        path.as_bytes(),
-        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
-    );
-    if !(path.starts_with('/') || drive_absolute) || path.contains(['?', '#']) {
+    if path.contains(['?', '#']) {
         return false;
     }
-    decode_file_url_path(path).is_some_and(|decoded| {
-        !decoded.chars().any(char::is_control)
-            && !decoded
-                .split(['/', '\\'])
-                .any(|component| component == "..")
-    })
+    let Some(decoded) = decode_file_url_path(path) else {
+        return false;
+    };
+    if decoded.chars().any(char::is_control) {
+        return false;
+    }
+    let has_drive_prefix = |s: &str| matches!(s.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
+    let is_drive_absolute = |s: &str| {
+        matches!(
+            s.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+        )
+    };
+    let valid_root = if let Some(after_slash) = decoded.strip_prefix('/') {
+        // Reject UNC/SMB authority paths (`file:////host/share`, `file:///\\host\share`,
+        // raw or percent-encoded) and drive-relative paths (`file:///C:relative`, `file:///C:..`).
+        !after_slash.starts_with(['/', '\\'])
+            && (!has_drive_prefix(after_slash) || is_drive_absolute(after_slash))
+    } else {
+        is_drive_absolute(&decoded)
+    };
+    valid_root
+        && !decoded
+            .split(['/', '\\'])
+            .any(|component| component == "..")
 }
 
 // Git decodes percent escapes before accessing the filesystem.
@@ -702,6 +717,14 @@ mod tests {
             "file://relative/path",
             "file:///srv/../etc",
             "file://C:relative.git",
+            "file:///C:relative.git",
+            "file:///C:../secret.git",
+            "file:///C:%2e%2e/secret.git",
+            "file:///C%3A../secret.git",
+            "file:////evil.example/share/repo.git",
+            "file:///%2f/evil.example/share/repo.git",
+            "file:///\\\\evil.example\\share\\repo.git",
+            "file:///%5c%5cevil.example/share/repo.git",
             "file:///C:/git/../repo.git",
             "file:///C:/git\\..\\repo.git",
             "file:///srv/%2e%2e/repo.git",
