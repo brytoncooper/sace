@@ -39,7 +39,7 @@ slow-timeout = { period = "120s", terminate-after = 3 }
 
 # Wall-clock latency assertions must run exclusively so parallel shard load cannot skew them.
 [[profile.default.overrides]]
-filter = "test(/lands_under_/)"
+filter = "test(/lands_under_|_under_20ms/)"
 threads-required = "num-test-threads"
 
 # Multi-threaded DST spawns up to 4 internal worker threads across its 30 independent seeds.
@@ -66,7 +66,7 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 
 # Wall-clock latency assertions must run exclusively so parallel shard load cannot skew them.
 [[profile.ci.overrides]]
-filter = "test(/lands_under_/)"
+filter = "test(/lands_under_|_under_20ms/)"
 threads-required = "num-test-threads"
 
 # Multi-threaded DST spawns up to 4 internal worker threads across its 30 independent seeds.

@@ -83,10 +83,14 @@ struct Job {
 
 impl Job {
     fn expired(&self) -> bool {
+        self.expired_at(monotonic_now())
+    }
+
+    fn expired_at(&self, now: Instant) -> bool {
         match self.status {
-            Status::Queued => monotonic_now().duration_since(self.key.created) >= MAX_PENDING_AGE,
+            Status::Queued => now.saturating_duration_since(self.key.created) >= MAX_PENDING_AGE,
             Status::Running => false,
-            _ => monotonic_now().duration_since(self.updated) >= MAX_RESULT_AGE,
+            _ => now.saturating_duration_since(self.updated) >= MAX_RESULT_AGE,
         }
     }
 
@@ -913,7 +917,8 @@ mod tests {
 
     #[test]
     fn queued_expiry_does_not_shorten_a_running_job_or_its_result() {
-        let now = monotonic_now();
+        let start = monotonic_now();
+        let after_pending = start + MAX_PENDING_AGE;
         let mut job = Job {
             key: JobKey {
                 id: "job".into(),
@@ -921,19 +926,19 @@ mod tests {
                 revision: "revision".into(),
                 owner: "session".into(),
                 request: "tests".into(),
-                created: now.checked_sub(MAX_PENDING_AGE).unwrap(),
+                created: start,
             },
             status: Status::Queued,
             test: None,
-            updated: now,
+            updated: after_pending,
         };
-        assert!(job.expired());
+        assert!(!job.expired_at(start));
+        assert!(job.expired_at(after_pending));
         job.status = Status::Running;
-        assert!(!job.expired());
+        assert!(!job.expired_at(after_pending));
         job.status = Status::Passed;
-        assert!(!job.expired());
-        job.updated = now.checked_sub(MAX_RESULT_AGE).unwrap();
-        assert!(job.expired());
+        assert!(!job.expired_at(after_pending));
+        assert!(job.expired_at(after_pending + MAX_RESULT_AGE));
     }
 
     #[cfg(unix)]
