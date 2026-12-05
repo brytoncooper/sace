@@ -222,7 +222,14 @@ impl LocalDaemonClient {
 
     /// The repository listing (`GET /v1/repos`), failing fast if the daemon hangs.
     pub(super) async fn probe(&self) -> Result<Value> {
-        self.probe_within(PROBE_TIMEOUT).await
+        // Winsock may take over two seconds to refuse a closed loopback port.
+        let timeout = match self.target {
+            Target::Local(addr) if cfg!(windows) && addr.ip().is_loopback() => {
+                Duration::from_secs(5)
+            }
+            _ => PROBE_TIMEOUT,
+        };
+        self.probe_within(timeout).await
     }
 
     async fn probe_within(&self, timeout: Duration) -> Result<Value> {

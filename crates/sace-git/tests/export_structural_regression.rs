@@ -147,11 +147,14 @@ fn py() -> Py {
 
 /// Byte-compile `text` with `python3` when one is available.
 fn assert_python_compiles(text: &str) {
+    let Some(mut python) = sace_host::python_command(None) else {
+        return;
+    };
     let dir = scratch("py-compile");
     write(&dir, "check.py", text);
-    let Ok(out) = sace_host::command("python3")
+    let Ok(out) = python
         .arg("-c")
-        .arg("import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')")
+        .arg("import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')")
         .arg(dir.join("check.py"))
         .output()
     else {
@@ -371,11 +374,12 @@ fn symbol_id(snapshot: &Snapshot, name: &str) -> String {
 
 /// Python's own view of `text`'s module docstring (`None` when `python3` is unavailable).
 fn python_docstring(text: &str) -> Option<String> {
+    let mut python = sace_host::python_command(None)?;
     let dir = scratch("py-doc");
     write(&dir, "m.py", text);
-    let out = sace_host::command("python3")
-        .arg("-c")
-        .arg("import ast, sys; print(repr(ast.get_docstring(ast.parse(open(sys.argv[1]).read()))))")
+    let out = python
+        .args(["-X", "utf8", "-c"])
+        .arg("import ast, sys; print(repr(ast.get_docstring(ast.parse(open(sys.argv[1], 'rb').read()))))")
         .arg(dir.join("m.py"))
         .output()
         .ok();

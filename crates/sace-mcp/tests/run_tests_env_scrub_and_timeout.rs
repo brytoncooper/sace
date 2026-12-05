@@ -119,7 +119,14 @@ fn env_map(stdout: &str) -> BTreeMap<String, String> {
         .lines()
         .filter_map(|line| line.split_once('='))
         .filter(|(k, _)| !k.is_empty() && !k.contains(char::is_whitespace))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(key, value)| {
+            let key = if cfg!(windows) {
+                key.to_ascii_uppercase()
+            } else {
+                key.to_string()
+            };
+            (key, value.to_string())
+        })
         .collect()
 }
 
@@ -184,7 +191,7 @@ fn assert_public_passes(label: &str, stdout: &str, explicit: bool) {
 }
 
 /// Runs only as the re-exec'd child of [`run_tests_child_never_sees_server_secrets`], whose
-/// environment holds [`SECRETS`] and [`PUBLIC_INHERITED`]: spawns `env` through the MCP
+/// environment holds [`SECRETS`] and [`PUBLIC_INHERITED`]: launches an environment probe through the MCP
 /// `run_tests` tool and through the public `test_runner::run_tests` API and checks its output.
 #[test]
 #[ignore = "re-exec'd probe child of run_tests_child_never_sees_server_secrets"]
@@ -200,13 +207,16 @@ fn scrub_probe_child() {
         );
     }
 
+    let exe = std::env::current_exe().expect("current test binary");
+    let args = ["--exact", "print_environment_probe", "--nocapture"];
+
     // 1. Through the MCP tool, exactly as an agent calls it.
     let mut store = empty_store();
     let mut server = McpServer::new(2, 10);
     let req = ToolRequest {
         session_id: "s".into(),
         tool: "run_tests".into(),
-        params: json!({ "command": "env", "ref": "main", "timeout_ms": 30_000 }),
+        params: json!({ "command": exe, "args": args, "ref": "main", "timeout_ms": 30_000 }),
     };
     let resp = server.handle(&mut store, &OpenAdapter, &req);
     assert!(resp.ok, "run_tests tool failed: {}", resp.result);
@@ -218,7 +228,12 @@ fn scrub_probe_child() {
     // 2. Through the public API with an explicit non-secret var on the spec.
     let head = store.get_ref("main").unwrap();
     let commit = store.get_commit(&head).unwrap();
-    let mut spec = TestRunSpec::new("env", vec![], Some(30_000), None);
+    let mut spec = TestRunSpec::new(
+        exe.to_str().unwrap(),
+        args.map(String::from).to_vec(),
+        Some(30_000),
+        None,
+    );
     spec.env
         .push((PUBLIC_EXPLICIT.0.to_string(), PUBLIC_EXPLICIT.1.to_string()));
     let report = test_runner::run_tests(
@@ -236,8 +251,12 @@ fn scrub_probe_child() {
     assert_scrubbed("test_runner::run_tests", &report.stdout, &[]);
     assert_public_passes("test_runner::run_tests", &report.stdout, true);
 
-    // 3. A nested shell (`sh -c env`) sees the same scrubbed environment.
-    let nested = TestRunSpec::new("sh", vec!["-c".into(), "env".into()], Some(30_000), None);
+    // 3. A nested shell sees the same scrubbed environment.
+    #[cfg(windows)]
+    let (shell, args) = ("cmd.exe", vec!["/D".into(), "/C".into(), "set".into()]);
+    #[cfg(not(windows))]
+    let (shell, args) = ("sh", vec!["-c".into(), "env".into()]);
+    let nested = TestRunSpec::new(shell, args, Some(30_000), None);
     let head = store.get_ref("main").unwrap();
     let commit = store.get_commit(&head).unwrap();
     let report = test_runner::run_tests(
@@ -250,10 +269,10 @@ fn scrub_probe_child() {
         },
         &nested,
     )
-    .expect("test_runner::run_tests (sh -c env)");
+    .expect("test_runner::run_tests (nested shell)");
     assert!(report.passed, "{report:?}");
-    assert_scrubbed("sh -c env", &report.stdout, &[]);
-    assert_public_passes("sh -c env", &report.stdout, false);
+    assert_scrubbed("nested shell", &report.stdout, &[]);
+    assert_public_passes("nested shell", &report.stdout, false);
 
     println!("SACE97_SCRUB_PROBE_OK");
 }
@@ -373,7 +392,7 @@ fn default_timeout_knob_is_honoured_and_clamped_to_the_ceiling() {
 }
 
 /// Runs only as the re-exec'd child of [`run_timeout_probe`], whose environment holds the
-/// timeout knobs under test: a `sleep 30` with `timeout_ms` omitted must be killed at
+/// timeout knobs under test: a 30-second probe with `timeout_ms` omitted must be killed at
 /// [`EXPECT_TIMEOUT_ENV`] ms, through the MCP `run_tests` tool and the public API.
 #[test]
 #[ignore = "re-exec'd probe child of the run_tests_*_default_timeout_* tests"]
@@ -384,7 +403,14 @@ fn timeout_probe_child() {
     let expected: u64 = expected.parse().expect("expected timeout_ms");
 
     // The spec every agent call gets (`TestRunSpec::new` reads the process env).
-    let spec = TestRunSpec::new("sleep", vec!["30".into()], None, None);
+    let exe = std::env::current_exe().expect("current test binary");
+    let args = ["--exact", "slow_command_probe"];
+    let spec = TestRunSpec::new(
+        exe.to_str().unwrap(),
+        args.map(String::from).to_vec(),
+        None,
+        None,
+    );
     assert_eq!(
         spec.timeout_ms, expected,
         "env knobs -> default timeout_ms ({:?})",
@@ -397,7 +423,7 @@ fn timeout_probe_child() {
     let req = ToolRequest {
         session_id: "s".into(),
         tool: "run_tests".into(),
-        params: json!({ "command": "sleep", "args": ["30"], "ref": "main" }),
+        params: json!({ "command": exe, "args": args, "ref": "main" }),
     };
     let resp = server.handle(&mut store, &OpenAdapter, &req);
     assert!(resp.ok, "run_tests tool failed: {}", resp.result);
@@ -477,4 +503,21 @@ fn run_tests_honours_env_default_timeout_when_timeout_ms_is_omitted() {
 #[test]
 fn run_tests_clamps_env_default_timeout_to_the_max_ceiling() {
     run_timeout_probe(&[(MAX_KEY, "2000"), (DEFAULT_KEY, "900000")], 2_000);
+}
+
+#[test]
+fn print_environment_probe() {
+    if std::env::args().any(|arg| arg == "--exact") {
+        println!();
+        for (key, value) in std::env::vars_os() {
+            println!("{}={}", key.to_string_lossy(), value.to_string_lossy());
+        }
+    }
+}
+
+#[test]
+fn slow_command_probe() {
+    if std::env::args().any(|arg| arg == "--exact") {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
 }

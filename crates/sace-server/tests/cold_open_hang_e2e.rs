@@ -56,7 +56,10 @@ impl Fixture {
         config.compiler.max_workers = 1;
         let registry = RepoRegistry::open(config, Arc::new(sace_mcp::SystemClock)).unwrap();
         let adapter = vec![
-            "python3".to_string(),
+            sace_host::resolve_python(None)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             "-u".to_string(),
             "-c".to_string(),
             ADAPTER.to_string(),

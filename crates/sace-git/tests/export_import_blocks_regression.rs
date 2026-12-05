@@ -90,11 +90,14 @@ fn import_py(rel: &str, text: &str) -> Snapshot {
 /// Byte-compile `text` with `python3` when one is available (the exact-bytes assertions already
 /// pin the output; this guards the syntax claim independently).
 fn assert_python_compiles(rel: &str, text: &str) {
+    let Some(mut python) = sace_host::python_command(None) else {
+        return;
+    };
     let dir = scratch("py-compile");
     write(&dir, rel, text);
-    let Ok(out) = sace_host::command("python3")
+    let Ok(out) = python
         .arg("-c")
-        .arg("import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')")
+        .arg("import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')")
         .arg(dir.join(rel))
         .output()
     else {

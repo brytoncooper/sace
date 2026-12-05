@@ -3317,9 +3317,12 @@ mod tests {
     fn passthrough(language: &str, mangle: bool) -> AdapterSpec {
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough_adapter.py");
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = sace_host::resolve_python(None)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let mut argv = vec![
-            python.to_string(),
+            python,
             script.display().to_string(),
             "--language".to_string(),
             language.to_string(),

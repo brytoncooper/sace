@@ -35,6 +35,30 @@ pub fn canonical_plain(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path).map(|p| plain_path(&p))
 }
 
+/// Reject parent-directory components and NUL before resolving an untrusted host path.
+///
+/// # Errors
+///
+/// Returns an invalid-input error if either is present.
+pub fn validate_lexical_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "must not contain NUL",
+        ));
+    }
+    if path.components().any(|component| {
+        matches!(component, std::path::Component::ParentDir)
+            || matches!(component, std::path::Component::Normal(part) if part == "..")
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "must not contain `..` components",
+        ));
+    }
+    Ok(())
+}
+
 /// RFC 8089 `file:` URI of `path`, percent-encoded.
 ///
 /// On Windows a drive path becomes `file:///C:/...` and a UNC path `file://server/share/...`,
@@ -103,6 +127,19 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn lexical_path_rejects_parent_components_and_nul() {
+        let mut invalid = vec!["workspace/missing/../repo", "workspace/re\0po"];
+        if cfg!(windows) {
+            invalid.push(r"C:\workspace/missing\../repo");
+        }
+        for path in invalid {
+            let error = super::validate_lexical_path(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path:?}");
+        }
+        assert!(super::validate_lexical_path(Path::new("workspace/./repo..")).is_ok());
+    }
 
     #[test]
     fn verbatim_drive_paths_are_recognised_and_others_are_not() {

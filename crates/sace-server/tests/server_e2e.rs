@@ -562,8 +562,10 @@ fn python_adapters() -> Vec<(String, Vec<String>)> {
     vec![(
         "python".to_string(),
         vec![
-            // `python3` on Windows is the Microsoft Store placeholder, not Python.
-            if cfg!(windows) { "python" } else { "python3" }.to_string(),
+            sace_host::resolve_python(None)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
             "-B".to_string(),
             script.display().to_string(),
         ],
@@ -2239,18 +2241,21 @@ async fn run_tests_runs_its_command_without_holding_the_repo_locks() {
     let reader = server.token("rt-reader", auth::Role::Read, &["repo-a"]);
     let runner = Arc::new(server.mcp("repo-a", &runner).await);
     let reader = server.mcp("repo-a", &reader).await;
-    let (denied, rpc) = reader
-        .call_raw("run_tests", &json!({ "command": "true" }), None)
-        .await;
+    let probe = json!({
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--exact", "run_tests_sleep_probe"],
+        "timeout_ms": 30_000,
+    });
+    let (denied, rpc) = reader.call_raw("run_tests", &probe, None).await;
     assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
     assert!(
         rpc.get("error").is_some() || rpc.pointer("/result/error").is_some(),
         "{rpc}"
     );
     let tx_id = runner.ok("begin_tx", json!({})).await["tx_id"].clone();
-    let sleep = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000 });
-    let staged = json!({ "command": "sleep", "args": ["2"], "timeout_ms": 30_000, "tx_id": tx_id });
-    for (form, args) in [("ref", sleep), ("tx", staged)] {
+    let mut staged = probe.clone();
+    staged["tx_id"] = tx_id.clone();
+    for (form, args) in [("ref", probe), ("tx", staged)] {
         let run = {
             let runner = Arc::clone(&runner);
             tokio::spawn(async move { runner.tool("run_tests", args).await })
@@ -2286,7 +2291,7 @@ async fn run_tests_runs_its_command_without_holding_the_repo_locks() {
 /// Issue #65 / #82: concurrent Cargo `run_tests` calls on ONE repo queue once its Cargo test
 /// slots are all taken (here `test_slots_per_repo = 1`: two Cargo runs in one target dir would
 /// run each other's test binaries), while reads on that repo still answer during both runs.
-/// The command is Cargo-classified (`cargo` is a word of the script) without running cargo.
+/// The probe executable is named `cargo` so it uses a Cargo slot without running a build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
     let server = boot_server_with("run-tests-slot", &["repo-a"], false, |config| {
@@ -2295,15 +2300,24 @@ async fn concurrent_run_tests_on_one_repo_queue_while_reads_stay_unblocked() {
     .await;
     let reader = server.token("slot-reader", auth::Role::Read, &["repo-a"]);
     let reader = server.mcp("repo-a", &reader).await;
+    let cargo = server
+        .dir
+        .join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(std::env::current_exe().unwrap(), &cargo).unwrap();
     let started = tokio::time::Instant::now();
     let mut runs = Vec::new();
     for agent in ["slot-runner-1", "slot-runner-2"] {
         let token = server.token(agent, auth::Role::Commit, &["repo-a"]);
         let mcp = server.mcp("repo-a", &token).await;
+        let cargo = cargo.clone();
         runs.push(tokio::spawn(async move {
             mcp.tool(
                 "run_tests",
-                json!({ "command": "sh", "args": ["-c", "command -v cargo >/dev/null; sleep 1"], "timeout_ms": 30_000 }),
+                json!({
+                    "command": cargo,
+                    "args": ["--exact", "cargo_slot_sleep_probe"],
+                    "timeout_ms": 30_000,
+                }),
             )
             .await
         }));
@@ -2795,17 +2809,20 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
         .await;
     }
     assert_eq!(head_commit(&mcp).await, base);
+    let exe = std::env::current_exe().unwrap();
     let staged = mcp
         .ok(
             "run_tests",
-            json!({"tx_id": tx, "command": "cat", "args": ["Spec.tla", "lib.rs"]}),
+            json!({
+                "tx_id": tx,
+                "command": exe,
+                "args": ["--exact", "--nocapture", "projected_bytes_probe", "--", "Spec.tla", "lib.rs"],
+            }),
         )
         .await;
     assert_eq!(staged["passed"], true, "{staged}");
-    assert_eq!(
-        staged["stdout"],
-        "\u{feff}---- MODULE Updated ----\r\n====pub fn value() -> u8 { 2 }\n"
-    );
+    let expected = "\u{feff}---- MODULE Updated ----\r\n====pub fn value() -> u8 { 2 }\n";
+    assert_projected_bytes(&staged, expected.as_bytes());
     mcp.ok("commit", json!({"tx_id": tx})).await;
     assert_ne!(head_commit(&mcp).await, base);
 
@@ -2845,11 +2862,14 @@ async fn post_repo_default_text_edits_and_promotes_a_mixed_repo_byte_exact() {
     let run = mcp
         .ok(
             "run_tests",
-            json!({"command": "cat", "args": ["schema.sql"]}),
+            json!({
+                "command": exe,
+                "args": ["--exact", "--nocapture", "projected_bytes_probe", "--", "schema.sql"],
+            }),
         )
         .await;
     assert_eq!(run["passed"], true, "{run}");
-    assert_eq!(run["stdout"], files[4].1);
+    assert_projected_bytes(&run, files[4].1.as_bytes());
 
     let mut disabled = register("opt-out");
     disabled["adapters"] = json!(["sql=builtin"]);
@@ -3390,6 +3410,7 @@ fn seed_git_remote(server: &TestServer, repo_id: &str) -> (PathBuf, String) {
     let root = server.dir.join("src").join(repo_id);
     write_fixture_repo(&root);
     run_git(&root, &["init", "--quiet"]);
+    run_git(&root, &["config", "core.autocrlf", "false"]);
     run_git(&root, &["add", "-A"]);
     run_git(&root, &["commit", "--quiet", "-m", "seed"]);
     let seed_sha = run_git(&root, &["rev-parse", "HEAD"]);
@@ -3415,6 +3436,8 @@ fn seed_git_remote(server: &TestServer, repo_id: &str) -> (PathBuf, String) {
         &[
             "clone",
             "--quiet",
+            "--config",
+            "core.autocrlf=false",
             origin.to_str().unwrap(),
             teammate.to_str().unwrap(),
         ],
@@ -3671,15 +3694,19 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
     );
 
     // run_tests overlays main's snapshot onto repo_root: it sees commit B's unadapted file.
+    let exe = std::env::current_exe().unwrap();
     let mcp = server.mcp("gitroot", &committer).await;
     let run = mcp
         .ok(
             "run_tests",
-            json!({ "command": "cat", "args": ["proofs/pulled.lean"] }),
+            json!({
+                "command": exe,
+                "args": ["--exact", "--nocapture", "projected_bytes_probe", "--", "proofs/pulled.lean"],
+            }),
         )
         .await;
     assert_eq!(run["exit_code"], json!(0), "{run}");
-    assert_eq!(run["stdout"], json!(lean_b), "{run}");
+    assert_projected_bytes(&run, lean_b.as_bytes());
 
     // The admin MCP tool pointed at the server's own repo_root advances it the same way.
     let sha_c = push_lean(lean_c, 4, 444);
@@ -3706,10 +3733,13 @@ async fn git_pull_fast_forwards_repo_root_so_run_tests_sees_unadapted_files() {
     let run = mcp
         .ok(
             "run_tests",
-            json!({ "command": "cat", "args": ["proofs/pulled.lean"] }),
+            json!({
+                "command": exe,
+                "args": ["--exact", "--nocapture", "projected_bytes_probe", "--", "proofs/pulled.lean"],
+            }),
         )
         .await;
-    assert_eq!(run["stdout"], json!(lean_c), "{run}");
+    assert_projected_bytes(&run, lean_c.as_bytes());
     let _ = std::fs::remove_dir_all(&server.dir);
 }
 
@@ -3839,9 +3869,12 @@ async fn git_cli_status_and_pull_against_the_real_rest_router_exit_0_then_2_on_c
 fn passthrough_adapter(language: &str, mangle: bool) -> (String, Vec<String>) {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/passthrough_adapter.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    let python = sace_host::resolve_python(None)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let mut argv = vec![
-        python.to_string(),
+        python,
         script.display().to_string(),
         "--language".to_string(),
         language.to_string(),
@@ -4608,7 +4641,7 @@ export const real = "café";
         r#"{"steps":[{"op":"read","scope":"file","target":"PATH","bodies":true}]}"#;
     /// Direct SGP `export_git`, surgical, into `OUT` against `BASE`.
     const EXPORT: &str =
-        r#"{"steps":[{"op":"export_git","out_dir":"OUT","surgical":true,"base_ref":"BASE"}]}"#;
+        r#"{"steps":[{"op":"export_git","out_dir":OUT,"surgical":true,"base_ref":"BASE"}]}"#;
 
     /// Expands every `%U` placeholder into a backslash and `u` (see the module docs).
     fn fx(template: &str) -> String {
@@ -5041,9 +5074,8 @@ export const real = "café";
         );
 
         // ── Surgical export_git over HTTP writes those exact bytes to disk ──
-        let out = root.to_str().unwrap();
-        assert!(!out.contains(['"', '\\']), "wire-unsafe path: {out}");
-        let rep = http.tool(&wire(EXPORT, &[("OUT", out), ("BASE", &root_cid)]));
+        let out = serde_json::to_string(&root).unwrap();
+        let rep = http.tool(&wire(EXPORT, &[("BASE", &root_cid), ("OUT", &out)]));
         eprintln!("[#66] HTTP surgical export: {rep}");
         assert_eq!(
             paths(&rep["files_written"]),
@@ -5311,7 +5343,10 @@ async fn sgp_http_rbac_and_inline_error_cleanup() {
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
 
     for keep in [false, true] {
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = sace_host::resolve_python(None)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let failed = writer
             .tool(
                 "sgp",
@@ -5617,7 +5652,7 @@ async fn post_repos_clones_a_git_url_into_a_managed_checkout_and_rejects_hostile
             bare.to_str().unwrap(),
         ],
     );
-    let url = format!("file://{}", bare.display());
+    let url = sace_host::path_to_uri(&bare);
     let checkouts = server.dir.join("data").join("checkouts");
 
     for (body, why) in [
@@ -5707,11 +5742,8 @@ async fn post_repos_clones_a_git_url_into_a_managed_checkout_and_rejects_hostile
 
     let checkout = sace_host::canonical_plain(&checkouts.join("cloned")).unwrap();
     assert!(checkout.join("app.py").is_file());
-    let config = std::fs::read_to_string(checkout.join(".git").join("config")).unwrap();
-    assert!(
-        config.contains(&url),
-        "origin must point at the git_url: {config}"
-    );
+    let origin = run_git(&checkout, &["config", "--get", "remote.origin.url"]);
+    assert_eq!(origin, url);
     let repos = server.client.get("/v1/repos", Some(&admin)).await.json();
     let cloned = repos["repos"]
         .as_array()
@@ -5742,7 +5774,7 @@ async fn post_repos_clones_a_git_url_into_a_managed_checkout_and_rejects_hostile
     assert!(checkout.join("app.py").is_file());
 
     // A failing clone (no such remote) is reported and leaves no checkout behind.
-    let missing = format!("file://{}", server.dir.join("nope.git").display());
+    let missing = sace_host::path_to_uri(&server.dir.join("nope.git"));
     let failed = post_repo(
         &server,
         &admin,
@@ -6452,4 +6484,45 @@ async fn metrics_reports_current_compiler_queue_and_workers_without_maintenance(
     let scrape = server.client.get("/metrics", None).await.text();
     assert_eq!(sample(&scrape, "sace_compiler_queue_depth"), 0);
     assert_eq!(sample(&scrape, "sace_compiler_active_workers"), 0);
+}
+
+#[test]
+fn run_tests_sleep_probe() {
+    if std::env::args().any(|arg| arg == "--exact") {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn cargo_slot_sleep_probe() {
+    if std::env::args().any(|arg| arg == "--exact") {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn projected_bytes_probe() {
+    let files: Vec<_> = std::env::args_os()
+        .skip_while(|arg| arg != "--")
+        .skip(1)
+        .collect();
+    if !files.is_empty() {
+        let mut bytes = Vec::new();
+        for file in files {
+            bytes.extend(std::fs::read(file).unwrap());
+        }
+        println!("\nprojected bytes: {bytes:?}");
+    }
+}
+
+fn assert_projected_bytes(report: &Value, expected: &[u8]) {
+    let expected = format!("projected bytes: {expected:?}");
+    assert!(
+        report["stdout"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == expected),
+        "{report}"
+    );
 }

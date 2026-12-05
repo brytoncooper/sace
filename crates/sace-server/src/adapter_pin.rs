@@ -996,11 +996,14 @@ mod registry_pinning {
     }
 
     fn spec(language: &str, script: &Path) -> (String, Vec<String>) {
-        let python = if cfg!(windows) { "python" } else { "python3" };
+        let python = sace_host::resolve_python(None)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         (
             language.to_string(),
             vec![
-                python.to_string(),
+                python,
                 script.display().to_string(),
                 "--language".to_string(),
                 language.to_string(),

@@ -3603,7 +3603,10 @@ mod tests {
         vec![(
             "python".to_string(),
             vec![
-                if cfg!(windows) { "python" } else { "python3" }.to_string(),
+                sace_host::resolve_python(None)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
                 "-B".to_string(),
                 script.display().to_string(),
             ],

@@ -130,8 +130,7 @@ pub(crate) fn ts_adapter(repo: &Path) -> StdioAdapter {
 
 fn py_adapter() -> StdioAdapter {
     let script = workspace_root().join("adapters/py/sace_adapter_py.py");
-    let python =
-        std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python().to_string());
+    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| crate::default_python());
     StdioAdapter::spawn(
         "python",
         SoundnessMode::DynamicPartial,
@@ -189,9 +188,16 @@ fn pytest_python() -> String {
         if let Ok(p) = std::env::var("SACE_PYTEST_PYTHON") {
             candidates.push(p);
         }
-        for c in ["python3", "python3.13", "python3.12", "python3.11", "python"] {
-            candidates.push(c.to_string());
-        }
+        candidates.extend(
+            sace_host::resolve_python(None)
+                .into_iter()
+                .chain(
+                    ["python3.13", "python3.12", "python3.11", "python"]
+                        .into_iter()
+                        .filter_map(|name| sace_host::resolve_program(name, None)),
+                )
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
         candidates
             .into_iter()
             .find(|py| {

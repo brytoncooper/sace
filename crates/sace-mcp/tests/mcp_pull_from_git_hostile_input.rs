@@ -178,10 +178,13 @@ fn unconfigured_remotes_and_hostile_ref_names_are_refused() {
         McpServer::new(2, 16).with_repo_root(&work),
         &[("notes.txt", "notes\n")],
     );
-    let origin_path = base.join("origin.git");
-    for remote in ["upstream", origin_path.to_str().unwrap()] {
+    for (remote, expected) in [
+        ("upstream", "not configured"),
+        ("../origin.git", "not configured"),
+        (r"C:\Users\fixture\origin.git", "invalid remote"),
+    ] {
         let err = h.failed_pull(json!({ "repo": work, "remote": remote }));
-        assert!(err.contains("not configured"), "{remote}: {err}");
+        assert!(err.contains(expected), "{remote}: {err}");
     }
     let err = h.failed_pull(json!({ "repo": work, "remote_branch": "--upload-pack=sh" }));
     assert!(err.contains("invalid branch"), "{err}");
@@ -202,17 +205,29 @@ fn bridges_git_hostile_remote_is_refused_at_commit_and_never_executed() {
         &[("sace.toml", "[bridges.git]\nremote = \"origin\"\n")],
     );
     let (sym, body) = h.config_symbol("remote");
-    for value in [hostile.as_str(), "ext::sh", "evil.example:repo"] {
+    // JSON string literals also work as TOML basic strings once DEL is escaped.
+    let toml_string = |value: &str| {
+        serde_json::to_string(value)
+            .unwrap()
+            .replace('\u{7f}', "\\u007f")
+    };
+    for value in [
+        hostile.as_str(),
+        "ext::sh",
+        "evil.example:repo",
+        r"C:\Users\fixture\origin.git",
+    ] {
         let tx = h.ok("begin_tx", json!({}))["tx_id"].as_u64().unwrap();
-        let edited = body.replace("\"origin\"", &format!("\"{value}\""));
+        let edited = body.replace("\"origin\"", &toml_string(value));
         h.ok(
             "write_symbol",
             json!({ "tx_id": tx, "symbol_id": sym, "body": edited }),
         );
         let (ok, result) = h.tool("commit", json!({ "tx_id": tx }));
         assert!(!ok, "{value}: {result}");
+        let error = result.to_string();
         assert!(
-            result.to_string().contains("bridges.git.remote"),
+            error.contains("bridges.git.remote") && error.contains("plain Git name"),
             "{value}: {result}"
         );
     }
@@ -223,7 +238,7 @@ fn bridges_git_hostile_remote_is_refused_at_commit_and_never_executed() {
         McpServer::new(2, 16).with_repo_root(&work),
         &[(
             "sace.toml",
-            &format!("[bridges.git]\nremote = \"{hostile}\"\n"),
+            &format!("[bridges.git]\nremote = {}\n", toml_string(&hostile)),
         )],
     );
     let err = h.failed_pull(json!({ "repo": work }));

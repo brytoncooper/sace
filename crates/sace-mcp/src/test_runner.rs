@@ -391,7 +391,10 @@ impl TestRunSpec {
     /// dir) unless `env` already names a `CARGO_TARGET_DIR` of the caller's own.
     #[must_use]
     pub fn with_default_cargo_target_dir(mut self, dir: &Path) -> Self {
-        if !self.env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+        if !self.env.iter().any(|(key, _)| {
+            key == "CARGO_TARGET_DIR"
+                || (cfg!(windows) && key.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
+        }) {
             self.env.push((
                 "CARGO_TARGET_DIR".to_string(),
                 dir.to_string_lossy().into_owned(),
@@ -1331,7 +1334,11 @@ pub fn cargo_target_dir(spec: &TestRunSpec, repo_root: Option<&Path>) -> PathBuf
     spec.env
         .iter()
         .rev()
-        .find(|(k, v)| k == "CARGO_TARGET_DIR" && !v.is_empty())
+        .find(|(key, value)| {
+            !value.is_empty()
+                && (key == "CARGO_TARGET_DIR"
+                    || (cfg!(windows) && key.eq_ignore_ascii_case("CARGO_TARGET_DIR")))
+        })
         .map(|(_, v)| PathBuf::from(v))
         .filter(|dir| target_dir_outside_repo(dir, repo_root))
         .unwrap_or_else(|| isolated_cargo_target_dir(repo_root))

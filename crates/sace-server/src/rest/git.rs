@@ -1003,7 +1003,7 @@ mod tests {
         /// Commit A (adapted `README.md` + unadapted `proofs/pulled.lean`) cloned into
         /// `mirror` and imported into a `MemoryStore` with `main` and `origin-main` at A and
         /// the Git cursor recorded, as `sace-server repo add --import` leaves it.
-        fn new(tag: &str) -> Self {
+        fn new(tag: &str, autocrlf: bool) -> Self {
             use sace_engine::LanguageAdapter as _;
             let root = std::env::temp_dir().join(format!(
                 "sace-server-pull-worktree-{tag}-{}",
@@ -1015,6 +1015,7 @@ mod tests {
             let mirror = root.join("mirror");
             std::fs::create_dir_all(seed.join("proofs")).unwrap();
             git_in(&seed, &["init", "--quiet", "--initial-branch=main"]);
+            git_in(&seed, &["config", "core.autocrlf", "false"]);
             std::fs::write(seed.join("README.md"), "# Notes\n\nAlpha.\n").unwrap();
             std::fs::write(seed.join("proofs/pulled.lean"), LEAN_A).unwrap();
             git_in(&seed, &["add", "-A"]);
@@ -1026,7 +1027,17 @@ mod tests {
             );
             git_in(&root, &["clone", "--quiet", "--bare", seed_s, origin_s]);
             git_in(&seed, &["remote", "add", "origin", origin_s]);
-            git_in(&root, &["clone", "--quiet", origin_s, mirror_s]);
+            git_in(
+                &root,
+                &[
+                    "clone",
+                    "--quiet",
+                    "--config",
+                    &format!("core.autocrlf={autocrlf}"),
+                    origin_s,
+                    mirror_s,
+                ],
+            );
             let sha_a = git_in(&mirror, &["rev-parse", "HEAD"]);
 
             let adapter = <sace_adapter_md::MarkdownAdapter as Default>::default();
@@ -1084,7 +1095,7 @@ mod tests {
 
     #[test]
     fn pull_fast_forwards_a_stale_repo_root_so_unadapted_files_match_the_pulled_commit() {
-        let mut fx = MirrorFixture::new("ff");
+        let mut fx = MirrorFixture::new("ff", false);
         let sha_b = fx.teammate_pushes_b();
 
         // #95: the bare Git bridge lands B in SACE but leaves repo_root's files at A.
@@ -1131,24 +1142,33 @@ mod tests {
 
     #[test]
     fn pull_advances_a_clean_repo_root_in_the_same_call() {
-        let mut fx = MirrorFixture::new("same-call");
-        let sha_b = fx.teammate_pushes_b();
-        let report = fx.pull();
-        assert!(report.merged, "{report:?}");
-        assert!(
-            matches!(
-                report.worktree,
-                Some(sace_git::WorktreeSync::Advanced { .. })
+        for (tag, autocrlf, expected) in [
+            ("same-call-lf", false, LEAN_B),
+            (
+                "same-call-crlf",
+                true,
+                "theorem pulled : True := trivial -- commit B\r\n",
             ),
-            "{report:?}"
-        );
-        assert_eq!(fx.mirror_head(), sha_b);
-        assert_eq!(fx.mirror_lean(), LEAN_B);
+        ] {
+            let mut fx = MirrorFixture::new(tag, autocrlf);
+            let sha_b = fx.teammate_pushes_b();
+            let report = fx.pull();
+            assert!(report.merged, "{report:?}");
+            assert!(
+                matches!(
+                    report.worktree,
+                    Some(sace_git::WorktreeSync::Advanced { .. })
+                ),
+                "{report:?}"
+            );
+            assert_eq!(fx.mirror_head(), sha_b);
+            assert_eq!(fx.mirror_lean(), expected);
+        }
     }
 
     #[test]
     fn pull_never_clobbers_uncommitted_edits_in_repo_root() {
-        let mut fx = MirrorFixture::new("dirty");
+        let mut fx = MirrorFixture::new("dirty", false);
         let sha_b = fx.teammate_pushes_b();
         let human = "theorem wip : True := trivial -- uncommitted human edit\n";
         std::fs::write(fx.mirror.join("proofs/pulled.lean"), human).unwrap();

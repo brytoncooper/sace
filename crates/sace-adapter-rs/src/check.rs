@@ -665,8 +665,10 @@ fn workspace_root_of(state: &mut MetaCache, pkg_dir: &Path) -> Result<PathBuf, S
         return Ok(hit);
     }
     let meta = metadata(state, pkg_dir)?;
-    let canon =
-        |p: &str| sace_host::canonical_plain(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p));
+    let canon = |p: &str| {
+        let path = Path::new(p);
+        sace_host::canonical_plain(path).unwrap_or_else(|_| path.components().collect())
+    };
     let ws = canon(meta["workspace_root"].as_str().unwrap_or(""));
     for pkg in meta["packages"].as_array().into_iter().flatten() {
         if let Some(dir) = pkg["manifest_path"]
@@ -787,7 +789,8 @@ fn find_manifest_dir(root: &Path) -> Option<PathBuf> {
     let mut cur = Some(root);
     while let Some(d) = cur {
         if d.join("Cargo.toml").is_file() {
-            return Some(d.to_path_buf());
+            // Rebuild from components so a slash-separated snapshot path uses native separators.
+            return Some(d.components().collect());
         }
         cur = d.parent();
     }
@@ -3615,6 +3618,16 @@ mod tests {
     }
 
     #[test]
+    fn nested_workspace_manifest_dir_uses_native_separators() {
+        let root = scratch("native-manifest-path");
+        write(&root, "tools/x/Cargo.toml", "[workspace]\n");
+        let native = root.join("tools").join("x");
+        let found = find_manifest_dir(&root.join("tools/x/src")).unwrap();
+        assert_eq!(found.as_os_str(), native.as_os_str());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn detects_test_only_code() {
         for yes in [
             "#[cfg(test)]\nmod tests {}",
@@ -4051,7 +4064,7 @@ mod tests {
         assert!(v.diagnostics.is_empty(), "{:?}", v.diagnostics);
         assert_eq!(
             v.manifest_dirs,
-            vec![dir.join("tools/x").to_string_lossy().into_owned()]
+            vec![dir.join("tools").join("x").to_string_lossy().into_owned()]
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5542,7 +5555,12 @@ mod nested_path_dep_tests {
         assert!(v.diagnostics.is_empty(), "{:?}", v.to_json());
         assert_eq!(
             v.manifest_dirs,
-            vec![dir.join("workspaces/wq").to_string_lossy().into_owned()]
+            vec![
+                dir.join("workspaces")
+                    .join("wq")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
         );
         let _ = fs::remove_dir_all(&dir);
     }

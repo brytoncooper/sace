@@ -213,6 +213,7 @@ fn run_bridge_command_within(
     const ERROR_BYTES: u64 = 8192;
 
     let scratch = scratch_dir("git-output");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -513,6 +514,7 @@ fn prepare_pr_checkout(
     let url = url.trim();
     let push_url = git(repo, &["remote", "get-url", "--push", "--", &target.remote])?;
     let scratch = scratch_dir("export-pr");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

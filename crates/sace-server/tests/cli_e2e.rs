@@ -31,7 +31,12 @@ impl Fixture {
     }
 
     fn cli_output(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<Output> {
-        Ok(sace_host::command(env!("CARGO_BIN_EXE_sace"))
+        // File-backed capture lets us wait for the CLI without waiting for pipe EOF
+        // from a background process that outlives it.
+        let stdout_path = self.root.join("cli.stdout");
+        let stderr_path = self.root.join("cli.stderr");
+        let mut command = sace_host::command(env!("CARGO_BIN_EXE_sace"));
+        command
             .current_dir(root)
             .env("SACE_HOME", self.root.join(home))
             .env("SACE_LOCAL_BIND", &self.bind)
@@ -39,7 +44,18 @@ impl Fixture {
             .env_remove("SACE_TELEMETRY")
             .env_remove("SACE_TELEMETRY_PATH")
             .args(args)
-            .output()?)
+            .stdout(fs::File::create(&stdout_path)?)
+            .stderr(fs::File::create(&stderr_path)?);
+        let exit = sace_host::spawn_bounded(&mut command, std::time::Duration::from_mins(2))?;
+        if exit.timed_out {
+            let subcommand = args.first().copied().unwrap_or_default();
+            return Err(format!("sace {subcommand} timed out").into());
+        }
+        Ok(Output {
+            status: exit.status,
+            stdout: fs::read(stdout_path)?,
+            stderr: fs::read(stderr_path)?,
+        })
     }
 
     fn cli(&self, root: &Path, home: &str, args: &[&str]) -> TestResult<String> {
@@ -70,8 +86,29 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = self.cli(&self.root, "owner", &["down"]);
-        let _ = fs::remove_dir_all(&self.root);
+        use sace_server::upgrade::SERVE_STATE_FILE;
+        use std::time::Duration;
+
+        let owner = self.root.join("owner");
+        let state = owner.join("data").join(SERVE_STATE_FILE);
+        if state.is_file() {
+            let _ = self.cli(&self.root, "owner", &["down"]);
+            if state.is_file() {
+                // The daemon also watches this file when its HTTP endpoint is unresponsive.
+                let _ = fs::write(owner.join("stop"), b"stop");
+                for _ in 0..50 {
+                    if !state.is_file() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        if state.is_file() {
+            eprintln!("SACE test daemon did not shut down in {}", owner.display());
+        } else {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 

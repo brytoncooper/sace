@@ -35,7 +35,12 @@ fn native_and_sidecar_preserve_python_source() {
 
     let sidecar_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/py/sace_adapter_py.py");
-    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = std::env::var("SACE_PYTHON").unwrap_or_else(|_| {
+        sace_host::resolve_python(None)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
     let sidecar = StdioAdapter::spawn(
         "python",
         SoundnessMode::DynamicPartial,
