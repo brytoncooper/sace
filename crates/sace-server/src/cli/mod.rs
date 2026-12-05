@@ -18,6 +18,8 @@ mod project;
 pub mod sgp_cli;
 mod sgp_cmd;
 mod share;
+
+#[cfg(feature = "experimental-ui")]
 mod ui;
 pub use share::serve_shared;
 
@@ -131,13 +133,24 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
         "pr" => pr(&home, args).await?,
         "diff" => diff(&home, args).await?,
         "ui" | "dashboard" => {
-            let options = Options::parse(
-                args,
-                &["no-open", "copy", "json"],
-                &["url", "data-dir", "token"],
-                0,
-            )?;
-            ui::ui(&home, &options).await?;
+            #[cfg(feature = "experimental-ui")]
+            {
+                let options = Options::parse(
+                    args,
+                    &["no-open", "copy", "json"],
+                    &["url", "data-dir", "token"],
+                    0,
+                )?;
+                ui::ui(&home, &options).await?;
+            }
+            #[cfg(not(feature = "experimental-ui"))]
+            {
+                let _ = (&home, args);
+                println!(
+                    "The SACE Web UI is deferred to v0.2 and is not included in this build.\n\
+                     Use `sace status` or `sgp` for CLI inspection, or rebuild with `--features experimental-ui`."
+                );
+            }
         }
         "stats" => stats(&home, args)?,
         "share" => {
@@ -184,13 +197,19 @@ async fn run(command: &str, args: &[String]) -> Result<()> {
                 .map_or_else(std::env::current_dir, |path| Ok(PathBuf::from(*path)))?;
             let report = detection::detect(&root, &home)?;
             report.show_missing();
-            let live = daemon::status(&home).await.is_ok();
+            let daemon_status = daemon::status(&home).await.ok();
+            let live = daemon_status.is_some();
+            let diagnostics = daemon_status
+                .as_ref()
+                .and_then(|status| status.get("diagnostics"))
+                .cloned();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "project": report,
                     "test_suites": detection::test_suites(&root),
                     "daemon_live": live,
+                    "diagnostics": diagnostics,
                 }))?
             );
         }

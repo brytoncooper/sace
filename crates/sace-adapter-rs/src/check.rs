@@ -240,7 +240,128 @@ struct RaSlot {
     daemon: RaDaemon,
 }
 
-#[derive(Default)]
+/// Upper bound on entries in [`CheckState::parse_memo`] (each entry stores only a 32-byte
+/// SHA-256 digest + optional syntax error instead of the full source text, issue #301).
+const MAX_PARSE_MEMO_ENTRIES: usize = 4096;
+
+/// Upper bound on remembered container paths in [`CheckState::ctr_paths`] (issue #301).
+const MAX_CTR_PATHS_ENTRIES: usize = 16_384;
+
+/// Upper bound on per-mirror maps in [`CheckState`] and [`MetaCache`] (issue #301).
+const MAX_MIRROR_CACHE_ENTRIES: usize = 64;
+
+/// Upper bound on cached `cargo metadata` JSON trees in [`MetaCache::metadata`] (issue #301).
+const MAX_META_CACHE_ENTRIES: usize = 64;
+
+/// Upper bound on cached workspace-root entries in [`MetaCache::ws_of`] (issue #301).
+const MAX_WS_OF_ENTRIES: usize = 512;
+
+/// 32-byte SHA-256 digest for compact parse-memo deduplication (issue #301).
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+/// Deterministic, bounded O(log N) LRU cache backed by `BTreeMap` (issue #301).
+#[derive(Debug)]
+struct BoundedLru<K, V> {
+    entries: BTreeMap<K, (u64, V)>,
+    by_tick: BTreeMap<u64, K>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl<K: Ord + Clone, V> BoundedLru<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            by_tick: BTreeMap::new(),
+            tick: 0,
+            max_entries,
+        }
+    }
+
+    fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let (owned_key, old_tick) = {
+            let (k, (t, _)) = self.entries.get_key_value(key)?;
+            (k.clone(), *t)
+        };
+        self.by_tick.remove(&old_tick);
+        self.tick = self.tick.wrapping_add(1);
+        self.by_tick.insert(self.tick, owned_key);
+        let (t, v) = self.entries.get_mut(key)?;
+        *t = self.tick;
+        Some(v)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some((old_tick, _)) = self.entries.remove(&key) {
+            self.by_tick.remove(&old_tick);
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some((_, oldest)) = self.by_tick.pop_first() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.by_tick.insert(self.tick, key.clone());
+        self.entries.insert(key, (self.tick, value));
+    }
+
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let (old_tick, v) = self.entries.remove(key)?;
+        self.by_tick.remove(&old_tick);
+        Some(v)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, (_, v))| (k, v))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Cached whole-file `syn` parse result: `(sha256(text), optional (line, error))`.
+type ParseMemoEntry = ([u8; 32], Option<(u32, String)>);
+
 pub(crate) struct CheckState {
     /// Import roots and the `cargo metadata` cache of the `cargo check` side. The AST side
     /// (import, analysis, move planning) keeps its OWN [`MetaCache`], so it never waits on this
@@ -252,35 +373,54 @@ pub(crate) struct CheckState {
     /// Explicit Cargo target root of this adapter instance, else `SACE_RS_TARGET_DIR`, else a
     /// shared temp dir.
     pub(crate) target_dir: Option<PathBuf>,
-    /// `container_id` -> `path_meta` of every Rust container seen, so a container deleted from
-    /// a later snapshot (`delete_container`) can still be routed and removed from the mirror.
-    ctr_paths: BTreeMap<String, String>,
+    /// `container_id` -> `path_meta` of every Rust container seen (bounded LRU), so a container
+    /// deleted from a later snapshot (`delete_container`) can still be routed and removed from
+    /// the mirror.
+    ctr_paths: BoundedLru<String, String>,
     /// Per-process scratch parent directories created when `SACE_RS_SCRATCH_DIR` is unset;
     /// removed on drop so concurrent adapter processes stay isolated without leaking temp space.
     owned_scratches: BTreeSet<PathBuf>,
-    /// Overlay paths written into each scratch dir on the previous run.
-    last_overlay: BTreeMap<PathBuf, BTreeSet<String>>,
-    /// Cargo manifests found when the scratch tree was seeded, keyed by the mirror root.
-    mirrored_manifests: BTreeMap<PathBuf, BTreeSet<String>>,
-    /// Last overlay checksums and the original source roots of snapshot mirrors.
-    snapshot_mirrors: BTreeMap<PathBuf, SnapshotMirrorFiles>,
-    /// Hash of the workspace `Cargo.lock` last copied into each scratch dir. Cargo trims that copy
-    /// to the mirrored package on every run; re-copying it each call would make every check
-    /// re-resolve and every direct-rustc fingerprint stale.
-    lock_source: BTreeMap<PathBuf, String>,
-    /// Last whole-file `syn` verdict per projected path (`None` = parses), reused while the text
-    /// is byte-identical so only edited files are re-parsed.
-    parse_memo: BTreeMap<String, (String, Option<(u32, String)>)>,
+    /// Overlay paths written into each scratch dir on the previous run (bounded LRU).
+    last_overlay: BoundedLru<PathBuf, BTreeSet<String>>,
+    /// Cargo manifests found when the scratch tree was seeded, keyed by the mirror root (bounded LRU).
+    mirrored_manifests: BoundedLru<PathBuf, BTreeSet<String>>,
+    /// Last overlay checksums and the original source roots of snapshot mirrors (bounded LRU).
+    snapshot_mirrors: BoundedLru<PathBuf, SnapshotMirrorFiles>,
+    /// Hash of the workspace `Cargo.lock` last copied into each scratch dir (bounded LRU).
+    lock_source: BoundedLru<PathBuf, String>,
+    /// Last whole-file `syn` verdict per projected path (`None` = parses), keyed by 32-byte
+    /// SHA-256 digest of the projected text (bounded LRU, issue #301).
+    parse_memo: BoundedLru<String, ParseMemoEntry>,
     /// Captured direct-`rustc` flags (bounded LRU).
     flags: FlagCache,
     /// The (single) warm rust-analyzer daemon.
     ra: Option<RaSlot>,
-    /// Mtime watermark per mirror root (#296): when the latest `cargo check` over that mirror
-    /// finished (persisted beside it, see [`mirror_watermark_path`], so a restart keeps it).
-    /// Cargo stamps a unit with its build start and re-runs rustc only for sources strictly
-    /// newer, so a changed file of this mirror must land past it; other mirrors, slots and
-    /// repositories never move it.
-    mirror_mtimes: BTreeMap<PathBuf, SystemTime>,
+    /// Mtime watermark per mirror root (#296, bounded LRU): when the latest `cargo check` over
+    /// that mirror finished (persisted beside it, see [`mirror_watermark_path`], so a restart
+    /// keeps it). Cargo stamps a unit with its build start and re-runs rustc only for sources
+    /// strictly newer, so a changed file of this mirror must land past it; other mirrors, slots
+    /// and repositories never move it.
+    mirror_mtimes: BoundedLru<PathBuf, SystemTime>,
+}
+
+impl Default for CheckState {
+    fn default() -> Self {
+        Self {
+            meta: MetaCache::default(),
+            scratch_dir: None,
+            target_dir: None,
+            ctr_paths: BoundedLru::new(MAX_CTR_PATHS_ENTRIES),
+            owned_scratches: BTreeSet::new(),
+            last_overlay: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+            mirrored_manifests: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+            snapshot_mirrors: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+            lock_source: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+            parse_memo: BoundedLru::new(MAX_PARSE_MEMO_ENTRIES),
+            flags: FlagCache::default(),
+            ra: None,
+            mirror_mtimes: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+        }
+    }
 }
 
 impl std::fmt::Debug for CheckState {
@@ -351,19 +491,34 @@ impl CheckState {
 /// Import roots plus the `cargo metadata` / workspace-membership cache. Cheap to keep twice:
 /// the `cargo check` side owns one inside [`CheckState`], the AST side owns another, so a
 /// parse, an analysis or a move plan never waits for a running `cargo check`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct MetaCache {
     /// Import roots seen by this adapter (canonical), most recent last.
     pub(crate) roots: Vec<PathBuf>,
-    /// `cargo metadata` per manifest dir, keyed by the [`membership_key`] of its manifests.
-    metadata: BTreeMap<PathBuf, (String, Value)>,
+    /// `cargo metadata` per manifest dir (bounded LRU, shared via `Arc` to avoid deep cloning
+    /// multi-MB JSON trees across callers, issue #301), keyed by the [`membership_key`] of its
+    /// manifests.
+    metadata: BoundedLru<PathBuf, (String, std::sync::Arc<Value>)>,
     /// Package dir -> (its Cargo workspace root (canonical), [`membership_key`] at the time),
-    /// learned from `cargo metadata`: one metadata call answers every member of that workspace,
-    /// and an edited `members` / `exclude` (or a new outer `[workspace]`) invalidates the entry.
-    ws_of: BTreeMap<PathBuf, (PathBuf, String)>,
+    /// learned from `cargo metadata` (bounded LRU): one metadata call answers every member of
+    /// that workspace, and an edited `members` / `exclude` (or a new outer `[workspace]`)
+    /// invalidates the entry.
+    ws_of: BoundedLru<PathBuf, (PathBuf, String)>,
     /// Snapshot-mirror root -> the build-inputs key of its graph-backed manifests
-    /// ([`SnapshotMirrorFiles::build_inputs_key`]), part of every [`membership_key`] below it.
-    mirror_keys: BTreeMap<PathBuf, String>,
+    /// ([`SnapshotMirrorFiles::build_inputs_key`]), part of every [`membership_key`] below it
+    /// (bounded LRU).
+    mirror_keys: BoundedLru<PathBuf, String>,
+}
+
+impl Default for MetaCache {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            metadata: BoundedLru::new(MAX_META_CACHE_ENTRIES),
+            ws_of: BoundedLru::new(MAX_WS_OF_ENTRIES),
+            mirror_keys: BoundedLru::new(MAX_MIRROR_CACHE_ENTRIES),
+        }
+    }
 }
 
 impl MetaCache {
@@ -501,10 +656,12 @@ fn has_manifest_ancestor(root: &Path, file: &Path) -> bool {
 /// Canonical Cargo workspace root of the package in `pkg_dir`, exactly as Cargo resolves it
 /// (`members` globs, `exclude`, a standalone `[workspace]`, `package.workspace`).
 fn workspace_root_of(state: &mut MetaCache, pkg_dir: &Path) -> Result<PathBuf, String> {
-    if let Some((ws, key)) = state.ws_of.get(pkg_dir)
+    if let Some((ws, key)) = state.ws_of.peek(pkg_dir)
         && *key == membership_key(state, pkg_dir, ws)
     {
-        return Ok(ws.clone());
+        let hit = ws.clone();
+        let _ = state.ws_of.get(pkg_dir);
+        return Ok(hit);
     }
     let meta = metadata(state, pkg_dir)?;
     let canon = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
@@ -734,12 +891,18 @@ pub(crate) fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Comman
 }
 
 /// `cargo metadata --no-deps` of `manifest_dir`, cached until any manifest that decides its
-/// workspace changes ([`membership_key`]).
-pub(crate) fn metadata(state: &mut MetaCache, manifest_dir: &Path) -> Result<Value, String> {
-    if let Some((key, v)) = state.metadata.get(manifest_dir)
+/// workspace changes ([`membership_key`]). Shared via `Arc` so repeated callers do not deep-clone
+/// the JSON tree (issue #301).
+pub(crate) fn metadata(
+    state: &mut MetaCache,
+    manifest_dir: &Path,
+) -> Result<std::sync::Arc<Value>, String> {
+    if let Some((key, v)) = state.metadata.peek(manifest_dir)
         && *key == metadata_key(state, manifest_dir, v)
     {
-        return Ok(v.clone());
+        let hit = std::sync::Arc::clone(v);
+        let _ = state.metadata.get(manifest_dir);
+        return Ok(hit);
     }
     let out = cargo_cmd()
         .args([
@@ -761,10 +924,11 @@ pub(crate) fn metadata(state: &mut MetaCache, manifest_dir: &Path) -> Result<Val
     }
     let v: Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("bad cargo metadata JSON: {e}"))?;
+    let v = std::sync::Arc::new(v);
     let key = metadata_key(state, manifest_dir, &v);
     state
         .metadata
-        .insert(manifest_dir.to_path_buf(), (key, v.clone()));
+        .insert(manifest_dir.to_path_buf(), (key, std::sync::Arc::clone(&v)));
     Ok(v)
 }
 
@@ -1478,7 +1642,7 @@ impl PackageScope {
         // An edited external path package can break any member that depends on it.
         let source_root = state
             .snapshot_mirrors
-            .get(&ctx.root)
+            .peek(&ctx.root)
             .map_or(ctx.root.as_path(), |m| m.source_root.as_path());
         if mirror.external_edited(source_root, ctx.projections, ctx.deleted) {
             return None;
@@ -1587,7 +1751,7 @@ fn sync_mirror(
         } else {
             external_path_packages(state, root, manifest_dir, &meta)?
         };
-        if let Some(files) = state.snapshot_mirrors.get(root) {
+        if let Some(files) = state.snapshot_mirrors.peek(root) {
             external.extend(possible_dependency_packages(
                 root,
                 root,
@@ -1701,7 +1865,7 @@ fn sync_mirror(
     }
 
     sync_base_tree(state, source, manifest_dir, mirror_root, &overlay, &gone)?;
-    if let Some(manifests) = state.mirrored_manifests.get(mirror_root) {
+    if let Some(manifests) = state.mirrored_manifests.peek(mirror_root) {
         external.extend(possible_dependency_packages(
             root,
             source,
@@ -1714,7 +1878,7 @@ fn sync_mirror(
         if rel == "Cargo.lock" && !workspace_mode {
             let src = sha256_hex(bytes);
             let dst = mirror_root.join(rel);
-            if state.lock_source.get(&scratch) == Some(&src) && dst.is_file() {
+            if state.lock_source.peek(&scratch) == Some(&src) && dst.is_file() {
                 continue;
             }
             write_if_changed(&dst, bytes, watermark)?;
@@ -2439,7 +2603,7 @@ fn ra_engine(
     // analysed at its on-disk version and could fast-reject a correct edit.
     let source_root = state
         .snapshot_mirrors
-        .get(&ctx.root)
+        .peek(&ctx.root)
         .map_or(ctx.root.as_path(), |m| m.source_root.as_path());
     if mirror.external_edited(source_root, ctx.projections, ctx.deleted) {
         return Err(RaError::Unsuitable(
@@ -2452,7 +2616,7 @@ fn ra_engine(
             "compile-time input `{input}` differs from rust-analyzer's on-disk view; rustc checks it"
         )));
     }
-    let manifest_hash = state.snapshot_mirrors.get(&ctx.root).map_or_else(
+    let manifest_hash = state.snapshot_mirrors.peek(&ctx.root).map_or_else(
         || sha256_hex(&fs::read(root.join("Cargo.toml")).unwrap_or_default()),
         |mirror| mirror.build_inputs_key.clone(),
     );
@@ -2662,9 +2826,6 @@ fn validate_inner(
     let mut ctr_of_path: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
     let by_container = snap.symbols_by_container();
-    // Bounded, but never below the crate's own file count: a memo smaller than the crate would be
-    // cleared on every call and re-parse every file of a large crate on every validate.
-    let memo_cap = 4096usize.max(2 * snap.containers.len());
     for c in rust_containers(snap) {
         let syms = by_container
             .get(c.container_id.as_str())
@@ -2673,18 +2834,14 @@ fn validate_inner(
         match project_with(snap, &c.container_id, syms) {
             Ok(mut p) => {
                 p.path = compiler_path(&p.path);
-                let verdict = match state.parse_memo.get(&p.path) {
-                    Some((text, v)) if *text == p.text => v.clone(),
+                let digest = sha256_bytes(p.text.as_bytes());
+                let verdict = match state.parse_memo.get(p.path.as_str()) {
+                    Some((cached, v)) if *cached == digest => v.clone(),
                     _ => {
                         let v = syn::parse_file(&p.text)
                             .err()
                             .map(|e| (line_u32(e.span().start().line), e.to_string()));
-                        if state.parse_memo.len() >= memo_cap {
-                            state.parse_memo.clear();
-                        }
-                        state
-                            .parse_memo
-                            .insert(p.path.clone(), (p.text.clone(), v.clone()));
+                        state.parse_memo.insert(p.path.clone(), (digest, v.clone()));
                         v
                     }
                 };
@@ -2775,7 +2932,7 @@ fn validate_inner(
     let test_only = test_only_containers(snap);
     for c in rust_containers(snap) {
         let path = compiler_path(&c.path_meta);
-        if state.ctr_paths.get(&c.container_id) != Some(&path) {
+        if state.ctr_paths.peek(&c.container_id) != Some(&path) {
             state.ctr_paths.insert(c.container_id.clone(), path);
         }
     }
@@ -3395,7 +3552,7 @@ fn sync_ancestor_config(
 /// `delete_container`): remembered from an earlier snapshot, else found on disk by its import id
 /// (`ctr_<path slug>`).
 fn deleted_container_path(state: &CheckState, root: &Path, container_id: &str) -> Option<String> {
-    if let Some(p) = state.ctr_paths.get(container_id) {
+    if let Some(p) = state.ctr_paths.peek(container_id) {
         return Some(compiler_path(p));
     }
     import::walk_rs_files(root).ok()?.into_iter().find(|rel| {
@@ -5558,8 +5715,8 @@ fn sync_base_tree(
     deleted: &BTreeSet<String>,
 ) -> Result<(), String> {
     let watermark = state.mirror_mtime_floor(mirror);
-    if let Some(manifests) = state.mirrored_manifests.get(mirror) {
-        let previous = state.last_overlay.get(mirror).into_iter().flatten();
+    if let Some(manifests) = state.mirrored_manifests.peek(mirror) {
+        let previous = state.last_overlay.peek(mirror).into_iter().flatten();
         for relative in previous.chain(manifests) {
             if overlay.contains_key(relative) || deleted.contains(relative) {
                 continue;
@@ -5794,4 +5951,105 @@ fn sync_snapshot_mirror(
         },
     );
     Ok(SnapshotMirror { root, _lock: lock })
+}
+
+#[cfg(test)]
+mod cache_bounds_tests {
+    use super::{
+        BoundedLru, CheckState, MAX_META_CACHE_ENTRIES, MAX_MIRROR_CACHE_ENTRIES,
+        MAX_PARSE_MEMO_ENTRIES, MAX_WS_OF_ENTRIES, MetaCache, Path, PathBuf, json, sha256_bytes,
+    };
+
+    #[test]
+    fn bounded_lru_evicts_least_recently_used_and_never_exceeds_cap() {
+        let mut lru: BoundedLru<String, u32> = BoundedLru::new(3);
+        lru.insert("a".into(), 1);
+        lru.insert("b".into(), 2);
+        lru.insert("c".into(), 3);
+        assert_eq!(lru.len(), 3);
+
+        // Touch `a` so `b` becomes least recently used.
+        assert_eq!(lru.get("a"), Some(&1));
+        lru.insert("d".into(), 4);
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.peek("b"), None);
+        assert_eq!(lru.peek("a"), Some(&1));
+        assert_eq!(lru.peek("c"), Some(&3));
+        assert_eq!(lru.peek("d"), Some(&4));
+
+        // Updating an existing key keeps len bounded and refreshes its recency.
+        lru.insert("c".into(), 30);
+        lru.insert("e".into(), 5);
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.peek("a"), None);
+        assert_eq!(lru.peek("c"), Some(&30));
+        assert_eq!(lru.peek("d"), Some(&4));
+        assert_eq!(lru.peek("e"), Some(&5));
+    }
+
+    #[test]
+    fn parse_memo_stores_32_byte_sha256_digests_and_bounds_entries() {
+        let mut state = CheckState::default();
+        assert_eq!(state.parse_memo.max_entries, MAX_PARSE_MEMO_ENTRIES);
+        let big_source = "pub fn f() -> u32 { 42 }
+"
+        .repeat(4000);
+        let digest = sha256_bytes(big_source.as_bytes());
+        assert_eq!(size_of_val(&digest), 32);
+
+        state
+            .parse_memo
+            .insert("src/big.rs".to_string(), (digest, None));
+        assert_eq!(state.parse_memo.get("src/big.rs"), Some(&(digest, None)));
+
+        let modified = format!(
+            "{big_source}
+pub fn g() {{}}
+"
+        );
+        let modified_digest = sha256_bytes(modified.as_bytes());
+        assert_ne!(digest, modified_digest);
+        assert_ne!(
+            state.parse_memo.get("src/big.rs").map(|(d, _)| *d),
+            Some(modified_digest)
+        );
+
+        // Saturate well past MAX_PARSE_MEMO_ENTRIES and prove upper bound holds strictly.
+        for i in 0..(MAX_PARSE_MEMO_ENTRIES + 128) {
+            let key = format!("src/f_{i}.rs");
+            let d = sha256_bytes(key.as_bytes());
+            state.parse_memo.insert(key, (d, None));
+        }
+        assert_eq!(state.parse_memo.len(), MAX_PARSE_MEMO_ENTRIES);
+        assert_eq!(state.parse_memo.peek("src/big.rs"), None);
+    }
+
+    #[test]
+    fn meta_cache_shares_arc_metadata_and_enforces_upper_bounds() {
+        let mut cache = MetaCache::default();
+        assert_eq!(cache.metadata.max_entries, MAX_META_CACHE_ENTRIES);
+        assert_eq!(cache.ws_of.max_entries, MAX_WS_OF_ENTRIES);
+        assert_eq!(cache.mirror_keys.max_entries, MAX_MIRROR_CACHE_ENTRIES);
+
+        let shared = std::sync::Arc::new(json!({"workspace_root": "/tmp/ws", "packages": []}));
+        cache.metadata.insert(
+            PathBuf::from("/tmp/ws"),
+            ("k0".to_string(), std::sync::Arc::clone(&shared)),
+        );
+        let hit = cache
+            .metadata
+            .get(Path::new("/tmp/ws"))
+            .map(|(_, v)| std::sync::Arc::clone(v))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&shared, &hit));
+
+        for i in 0..(MAX_META_CACHE_ENTRIES + 32) {
+            cache.metadata.insert(
+                PathBuf::from(format!("/tmp/ws-{i}")),
+                (format!("k{i}"), std::sync::Arc::new(json!({"i": i}))),
+            );
+        }
+        assert_eq!(cache.metadata.len(), MAX_META_CACHE_ENTRIES);
+        assert_eq!(cache.metadata.peek(Path::new("/tmp/ws")), None);
+    }
 }

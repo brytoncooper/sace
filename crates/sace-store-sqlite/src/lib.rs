@@ -241,46 +241,120 @@ fn merge_legacy_manifest(json: &str, out: &mut BTreeMap<String, String>) -> Resu
 /// served directly from `SQLite` WAL indexes + FTS5 + OS mmap!
 const MAX_CACHED_SNAP_SYMS: usize = 2_000;
 
+/// Default RAM byte budget for [`BoundedSnapshotCache`] (32 MiB, issue #301).
+pub const DEFAULT_SNAPSHOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Kind of symbol change between two snapshots returned by [`SqliteStore::diff_symbol_changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolDiffKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// Conservative estimate of a [`Snapshot`]'s heap footprint in bytes for byte-budgeted LRU
+/// eviction in [`BoundedSnapshotCache`] (issue #301).
+fn estimate_snapshot_bytes(snap: &Snapshot) -> usize {
+    let mut total = size_of::<Snapshot>().saturating_add(snap.snapshot_id.len());
+    for (sid, sv) in &snap.symbols {
+        let sym_bytes = size_of::<SymbolVersion>()
+            .saturating_add(64)
+            .saturating_add(sid.len())
+            .saturating_add(sv.symbol_id.len())
+            .saturating_add(sv.language.len())
+            .saturating_add(sv.kind.len())
+            .saturating_add(sv.display_name.len())
+            .saturating_add(sv.namespace.len())
+            .saturating_add(sv.container_id.len())
+            .saturating_add(sv.parent_id.as_ref().map_or(0, String::len))
+            .saturating_add(sv.visibility.len())
+            .saturating_add(sv.body.len())
+            .saturating_add(sv.doc.len())
+            .saturating_add(sv.contract.surface.len())
+            .saturating_add(sv.contract.contract_hash.len())
+            .saturating_add(sv.body_hash.len())
+            .saturating_add(sv.version_hash.len())
+            .saturating_add(
+                sv.refs
+                    .len()
+                    .saturating_mul(size_of::<sace_model::DependencyEdge>().saturating_add(32)),
+            );
+        total = total.saturating_add(sym_bytes);
+    }
+    for (cid, ctr) in &snap.containers {
+        let members_bytes: usize = ctr
+            .members
+            .iter()
+            .map(String::len)
+            .fold(0, usize::saturating_add);
+        let imports_bytes: usize = ctr
+            .external_imports
+            .iter()
+            .map(String::len)
+            .fold(0, usize::saturating_add);
+        let ctr_bytes = size_of::<Container>()
+            .saturating_add(64)
+            .saturating_add(cid.len())
+            .saturating_add(ctr.container_id.len())
+            .saturating_add(ctr.language.len())
+            .saturating_add(ctr.kind.len())
+            .saturating_add(ctr.path_meta.len())
+            .saturating_add(ctr.container_hash.len())
+            .saturating_add(members_bytes)
+            .saturating_add(imports_bytes);
+        total = total.saturating_add(ctr_bytes);
+    }
+    total
+}
+
 #[derive(Debug)]
 struct BoundedSnapshotCache {
     capacity: usize,
+    max_bytes: usize,
+    used_bytes: usize,
     order: VecDeque<SnapshotId>,
-    entries: BTreeMap<SnapshotId, Snapshot>,
+    entries: BTreeMap<SnapshotId, (usize, Snapshot)>,
 }
 
 impl BoundedSnapshotCache {
     fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::new(),
-            entries: BTreeMap::new(),
-        }
+        Self::with_max_bytes(capacity, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES)
     }
 
     fn get(&mut self, id: &str) -> Option<Snapshot> {
-        let snap = self.entries.get(id)?.clone();
+        let snap = self.entries.get(id)?.1.clone();
         self.touch(id);
         Some(snap)
     }
 
     fn insert(&mut self, id: SnapshotId, snap: Snapshot) {
-        if self.capacity == 0 || snap.symbols.len() > MAX_CACHED_SNAP_SYMS {
+        if self.capacity == 0 || self.max_bytes == 0 || snap.symbols.len() > MAX_CACHED_SNAP_SYMS {
             return;
         }
-        if self.entries.contains_key(&id) {
-            self.entries.insert(id.clone(), snap);
-            self.touch(&id);
+        let bytes = estimate_snapshot_bytes(&snap);
+        if bytes > self.max_bytes {
             return;
         }
-        while self.entries.len() >= self.capacity {
+        if let Some((old_bytes, _)) = self.entries.remove(&id) {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+            if let Some(pos) = self.order.iter().position(|x| x == &id) {
+                let _ = self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= self.capacity
+            || self.used_bytes.saturating_add(bytes) > self.max_bytes
+        {
             if let Some(victim) = self.order.pop_front() {
-                self.entries.remove(&victim);
+                if let Some((evicted_bytes, _)) = self.entries.remove(&victim) {
+                    self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
+                }
             } else {
                 break;
             }
         }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.order.push_back(id.clone());
-        self.entries.insert(id, snap);
+        self.entries.insert(id, (bytes, snap));
     }
 
     fn touch(&mut self, id: &str) {
@@ -294,6 +368,11 @@ impl BoundedSnapshotCache {
     fn retain_only(&mut self, keep: &BTreeSet<SnapshotId>) {
         self.entries.retain(|k, _| keep.contains(k));
         self.order.retain(|k| keep.contains(k));
+        self.used_bytes = self
+            .entries
+            .values()
+            .map(|(bytes, _)| *bytes)
+            .fold(0, usize::saturating_add);
     }
 
     fn len(&self) -> usize {
@@ -418,7 +497,7 @@ impl SqliteStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA cache_size = -16384;
-            PRAGMA mmap_size = 268435456;
+            PRAGMA mmap_size = 67108864;
             PRAGMA temp_store = MEMORY;
 
             -- Deduplicated immutable content-addressed blobs (written ONCE per unique hash)
@@ -5580,6 +5659,236 @@ impl SqliteStore {
     }
 }
 
+impl BoundedSnapshotCache {
+    fn with_max_bytes(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity,
+            max_bytes,
+            used_bytes: 0,
+            order: VecDeque::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+}
+
+impl ReadPool {
+    /// Ask `SQLite` to release as much cached page memory as possible on every pooled reader.
+    fn shrink_memory(&self) {
+        for slot in &self.slots {
+            let conn = lock(slot);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+    }
+}
+
+impl SqliteStore {
+    /// Release cached snapshots and ask `SQLite` to free page-cache memory on the writer and every
+    /// pooled reader connection (issue #301).
+    pub fn shrink_memory(&self) {
+        self.cache().clear();
+        {
+            let conn = self.conn();
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        self.readers.shrink_memory();
+    }
+
+    /// Resolve a single symbol's live `version_hash` along an already-loaded delta chain
+    /// (`[snapshot_id, ..., base_snapshot_id]`) without loading or decompressing any blob.
+    fn resolve_alive_version_hash(
+        conn: &Connection,
+        chain: &[SnapshotId],
+        symbol_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let (base_id, deltas) = chain
+            .split_last()
+            .ok_or_else(|| StoreError::SnapshotNotFound(symbol_id.to_string()))?;
+        let mut delta_stmt = conn
+            .prepare_cached(
+                "SELECT version_hash, alive FROM snapshot_sym_deltas                  WHERE snapshot_id = ?1 AND symbol_id = ?2",
+            )
+            .map_err(backend)?;
+        for d_sid in deltas {
+            if let Some((hash, alive)) = delta_stmt
+                .query_row(params![d_sid, symbol_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                })
+                .optional()
+                .map_err(backend)?
+            {
+                return Ok(alive.then_some(hash));
+            }
+        }
+        let base_row = conn
+            .query_row(
+                "SELECT version_hash, alive FROM snapshot_symbols                  WHERE snapshot_id = ?1 AND symbol_id = ?2",
+                params![base_id, symbol_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()
+            .map_err(backend)?;
+        Ok(base_row.and_then(|(hash, alive)| alive.then_some(hash)))
+    }
+
+    /// Materialize only `(symbol_id -> live version_hash)` from `SQLite` index rows for a snapshot
+    /// chain (zero blob decompression; fallback when two snapshots have no shared delta ancestor).
+    fn alive_symbol_hashes(
+        conn: &Connection,
+        chain: &[SnapshotId],
+    ) -> Result<BTreeMap<SymbolId, String>, StoreError> {
+        let (base_id, deltas) = chain
+            .split_last()
+            .ok_or_else(|| StoreError::SnapshotNotFound("empty delta chain".into()))?;
+        let mut map: BTreeMap<SymbolId, String> = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT symbol_id, version_hash FROM snapshot_symbols                      WHERE snapshot_id = ?1 AND alive != 0",
+                )
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map(params![base_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(backend)?;
+            for row in rows {
+                let (sid, hash) = row.map_err(backend)?;
+                map.insert(sid, hash);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT symbol_id, version_hash, alive FROM snapshot_sym_deltas                      WHERE snapshot_id = ?1",
+                )
+                .map_err(backend)?;
+            for d_sid in deltas.iter().rev() {
+                let rows = stmt
+                    .query_map(params![d_sid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)? != 0,
+                        ))
+                    })
+                    .map_err(backend)?;
+                for row in rows {
+                    let (sid, hash, alive) = row.map_err(backend)?;
+                    if alive {
+                        map.insert(sid, hash);
+                    } else {
+                        map.remove(&sid);
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Compute exact `(symbol_id, Added|Modified|Removed)` differences between two snapshots in
+    /// deterministic `SymbolId` order without loading full [`Snapshot`]s or decompressing symbol
+    /// blobs (issue #301). When `before_snapshot_id` and `after_snapshot_id` share a delta-chain
+    /// ancestor, runs in O(k) over only the symbols touched since their LCA.
+    /// Strip the optional `~<16hex>` blob-key disambiguator written by `symbol_blob_key`
+    /// when two `SymbolVersion`s share a semantic `version_hash` but differ in unhashed metadata.
+    fn semantic_version_hash(blob_key: &str) -> &str {
+        blob_key.split_once('~').map_or(blob_key, |(hash, _)| hash)
+    }
+
+    pub fn diff_symbol_changes(
+        &self,
+        before_snapshot_id: &str,
+        after_snapshot_id: &str,
+    ) -> Result<Vec<(SymbolId, SymbolDiffKind)>, StoreError> {
+        if before_snapshot_id == after_snapshot_id {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_conn();
+        let before_chain = Self::delta_chain(&conn, before_snapshot_id)?;
+        let after_chain = Self::delta_chain(&conn, after_snapshot_id)?;
+
+        let before_set: BTreeSet<&str> = before_chain.iter().map(String::as_str).collect();
+        if let Some(after_lca_idx) = after_chain
+            .iter()
+            .position(|id| before_set.contains(id.as_str()))
+        {
+            let lca_id = &after_chain[after_lca_idx];
+            let before_lca_idx = before_chain
+                .iter()
+                .position(|id| id == lca_id)
+                .unwrap_or(before_chain.len());
+            let mut candidates: BTreeSet<SymbolId> = BTreeSet::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT symbol_id FROM snapshot_sym_deltas WHERE snapshot_id = ?1",
+                    )
+                    .map_err(backend)?;
+                for snap_id in before_chain[..before_lca_idx]
+                    .iter()
+                    .chain(after_chain[..after_lca_idx].iter())
+                {
+                    let rows = stmt
+                        .query_map(params![snap_id], |r| r.get::<_, String>(0))
+                        .map_err(backend)?;
+                    for row in rows {
+                        candidates.insert(row.map_err(backend)?);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for sid in candidates {
+                let old = Self::resolve_alive_version_hash(&conn, &before_chain, &sid)?;
+                let new = Self::resolve_alive_version_hash(&conn, &after_chain, &sid)?;
+                match (old, new) {
+                    (None, Some(_)) => out.push((sid, SymbolDiffKind::Added)),
+                    (Some(_), None) => out.push((sid, SymbolDiffKind::Removed)),
+                    (Some(a), Some(b))
+                        if Self::semantic_version_hash(&a) != Self::semantic_version_hash(&b) =>
+                    {
+                        out.push((sid, SymbolDiffKind::Modified));
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(out);
+        }
+
+        let before_map = Self::alive_symbol_hashes(&conn, &before_chain)?;
+        let after_map = Self::alive_symbol_hashes(&conn, &after_chain)?;
+        let all_ids: BTreeSet<&str> = before_map
+            .keys()
+            .chain(after_map.keys())
+            .map(String::as_str)
+            .collect();
+        let mut out = Vec::new();
+        for sid in all_ids {
+            match (before_map.get(sid), after_map.get(sid)) {
+                (None, Some(_)) => out.push((sid.to_owned(), SymbolDiffKind::Added)),
+                (Some(_), None) => out.push((sid.to_owned(), SymbolDiffKind::Removed)),
+                (Some(a), Some(b))
+                    if Self::semantic_version_hash(a) != Self::semantic_version_hash(b) =>
+                {
+                    out.push((sid.to_owned(), SymbolDiffKind::Modified));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Serialize heavy multi-thousand-symbol stress tests against the `< 20 ms` graph-audit latency
 /// test so 2-vCPU CI runners do not starve the latency measurement.
 #[cfg(test)]
@@ -5640,8 +5949,8 @@ impl ReadPool {
                 r"
                 PRAGMA query_only = ON;
                 PRAGMA temp_store = MEMORY;
-                PRAGMA cache_size = -16000;
-                PRAGMA mmap_size = 268435456;
+                PRAGMA cache_size = -16384;
+                PRAGMA mmap_size = 67108864;
                 ",
             )
             .map_err(backend)?;
@@ -8518,5 +8827,300 @@ mod git_sync_atomic_tests {
             p.push(suffix);
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_budget_tests {
+    use super::{
+        BoundedSnapshotCache, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES, ObjectStore, Snapshot, SqliteStore,
+        SymbolDiffKind, SymbolVersion, estimate_snapshot_bytes,
+    };
+    use sace_model::{Commit, Container, Contract};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn make_sym(id: &str, body: &str, alive: bool) -> SymbolVersion {
+        let mut sv = SymbolVersion {
+            symbol_id: id.into(),
+            alive,
+            language: "rust".into(),
+            kind: "function".into(),
+            display_name: id.into(),
+            namespace: "value".into(),
+            container_id: "ctr_a".into(),
+            parent_id: None,
+            visibility: "pub".into(),
+            body: body.into(),
+            doc: String::new(),
+            contract: Contract::new("rust", format!("pub fn {id}();")),
+            refs: BTreeSet::new(),
+            order_rank: 1,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 1,
+            source_line: None,
+        };
+        sv.rehash();
+        sv
+    }
+
+    fn make_snap(syms: Vec<SymbolVersion>) -> Snapshot {
+        let mut ctr = Container::new("ctr_a", "rust", "file", "src/lib.rs", false);
+        ctr.members = syms.iter().map(|s| s.symbol_id.clone()).collect();
+        ctr.rehash();
+        Snapshot::from_maps(
+            syms.into_iter().map(|s| (s.symbol_id.clone(), s)).collect(),
+            BTreeMap::from([(ctr.container_id.clone(), ctr)]),
+        )
+    }
+
+    #[test]
+    fn bounded_snapshot_cache_evicts_lru_by_byte_budget() {
+        let s1 = make_snap(vec![make_sym("a", &"x".repeat(2048), true)]);
+        let s2 = make_snap(vec![make_sym("b", &"y".repeat(2048), true)]);
+        let s3 = make_snap(vec![make_sym("c", &"z".repeat(2048), true)]);
+        let single_bytes = estimate_snapshot_bytes(&s1);
+        assert!(single_bytes > 2048);
+
+        // Allow up to 2 snapshots by byte budget, even though entry capacity is 10.
+        let mut cache = BoundedSnapshotCache::with_max_bytes(10, single_bytes * 2 + 64);
+        cache.insert(s1.snapshot_id.clone(), s1.clone());
+        cache.insert(s2.snapshot_id.clone(), s2.clone());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.used_bytes() <= single_bytes * 2 + 64);
+
+        // Touch s1 so s2 is evicted when s3 is inserted.
+        assert!(cache.get(&s1.snapshot_id).is_some());
+        cache.insert(s3.snapshot_id.clone(), s3.clone());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&s2.snapshot_id).is_none());
+        assert!(cache.get(&s1.snapshot_id).is_some());
+        assert!(cache.get(&s3.snapshot_id).is_some());
+
+        // Single oversized snapshot is never cached.
+        let huge = make_snap(vec![make_sym("h", &"w".repeat(16_384), true)]);
+        cache.insert(huge.snapshot_id.clone(), huge.clone());
+        assert!(cache.get(&huge.snapshot_id).is_none());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(DEFAULT_SNAPSHOT_CACHE_MAX_BYTES, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sqlite_store_shrink_memory_and_pragma_caps() {
+        let path =
+            std::env::temp_dir().join(format!("sace-sqlite-mem-budget-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = SqliteStore::open_with_pool(&path, 64, 2).unwrap();
+        let snap = make_snap(vec![make_sym("a", "pub fn a() {}", true)]);
+        store.put_snapshot(snap).unwrap();
+        assert_eq!(store.cache().len(), 1);
+
+        let (cache_size, mmap_size): (i64, Option<i64>) = {
+            let conn = store.conn();
+            let c: i64 = conn
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .unwrap();
+            let m: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "PRAGMA mmap_size;",
+                [],
+                |r| r.get(0),
+            ))
+            .unwrap();
+            (c, m)
+        };
+        assert_eq!(cache_size, -16384);
+        if let Some(m) = mmap_size {
+            assert!(m <= 67_108_864, "mmap_size={m}");
+        }
+
+        store.shrink_memory();
+        assert_eq!(store.cache().len(), 0);
+        assert_eq!(store.cache().used_bytes(), 0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn diff_symbol_changes_handles_linear_and_diverged_delta_chains() {
+        let mut store = SqliteStore::open_in_memory(64).unwrap();
+        let base = make_snap(vec![
+            make_sym("keep", "pub fn keep() {}", true),
+            make_sym("edit", "pub fn edit() { 1 }", true),
+            make_sym("drop_me", "pub fn drop_me() {}", true),
+        ]);
+        let base_id = store.put_snapshot(base.clone()).unwrap();
+        let root_commit = Commit::new(vec![], base_id.clone(), "init", 0, BTreeSet::new());
+        let root_cid = store.put_commit(root_commit).unwrap();
+        store.cas_ref("main", None, root_cid.clone()).unwrap();
+        store.cas_ref("feat", None, root_cid.clone()).unwrap();
+
+        let branch_syms = vec![
+            make_sym("keep", "pub fn keep() {}", true),
+            make_sym("edit", "pub fn edit() { 2 }", true),
+            make_sym("drop_me", "pub fn drop_me() {}", false),
+            make_sym("added", "pub fn added() {}", true),
+        ];
+        let branch = make_snap(branch_syms.clone());
+        let branch_delta: BTreeMap<_, _> = branch_syms
+            .into_iter()
+            .filter(|s| s.symbol_id != "keep")
+            .map(|s| (s.symbol_id.clone(), s))
+            .collect();
+        let feat_commit = Commit::new(
+            vec![root_cid.clone()],
+            branch.snapshot_id.clone(),
+            "agent",
+            1,
+            BTreeSet::new(),
+        );
+        store
+            .commit_delta(
+                "feat",
+                &root_cid,
+                &base_id,
+                branch.snapshot_id.clone(),
+                feat_commit,
+                &branch_delta,
+                &branch.containers,
+            )
+            .unwrap();
+
+        let linear = store
+            .diff_symbol_changes(&base_id, &branch.snapshot_id)
+            .unwrap();
+        assert_eq!(
+            linear,
+            vec![
+                ("added".to_string(), SymbolDiffKind::Added),
+                ("drop_me".to_string(), SymbolDiffKind::Removed),
+                ("edit".to_string(), SymbolDiffKind::Modified),
+            ]
+        );
+
+        // Diverged main branch from the same base: main adds `main_only`, branch adds `added`.
+        let main_only = make_sym("main_only", "pub fn main_only() {}", true);
+        let main_next = make_snap(vec![
+            make_sym("keep", "pub fn keep() {}", true),
+            make_sym("edit", "pub fn edit() { 1 }", true),
+            make_sym("drop_me", "pub fn drop_me() {}", true),
+            main_only.clone(),
+        ]);
+        let main_commit = Commit::new(
+            vec![root_cid.clone()],
+            main_next.snapshot_id.clone(),
+            "agent",
+            2,
+            BTreeSet::new(),
+        );
+        store
+            .commit_delta(
+                "main",
+                &root_cid,
+                &base_id,
+                main_next.snapshot_id.clone(),
+                main_commit,
+                &BTreeMap::from([(main_only.symbol_id.clone(), main_only)]),
+                &main_next.containers,
+            )
+            .unwrap();
+
+        let diverged = store
+            .diff_symbol_changes(&main_next.snapshot_id, &branch.snapshot_id)
+            .unwrap();
+        assert_eq!(
+            diverged,
+            vec![
+                ("added".to_string(), SymbolDiffKind::Added),
+                ("drop_me".to_string(), SymbolDiffKind::Removed),
+                ("edit".to_string(), SymbolDiffKind::Modified),
+                ("main_only".to_string(), SymbolDiffKind::Removed),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_symbol_changes_ignores_disambiguated_blob_key_suffix_after_revert() {
+        use sace_engine::{CommitPins, DeltaCommit};
+        let mut store = SqliteStore::open_in_memory(16).unwrap();
+        let make_ver = |body: &str, ver: u64, commit: &str| {
+            let mut sv = make_sym("a", body, true);
+            sv.sym_ver = ver;
+            sv.body_commit = commit.to_owned();
+            sv.meta_commit = commit.to_owned();
+            sv.last_commit = commit.to_owned();
+            sv.rehash();
+            sv
+        };
+
+        let s0 = make_snap(vec![make_ver("pub fn a() -> u32 { 1 }", 1, "c0")]);
+        let sid0 = store.put_snapshot(s0).unwrap();
+        let c0 = Commit::new(vec![], sid0.clone(), "a", 0, BTreeSet::new());
+        let cid0 = store.put_commit(c0).unwrap();
+        store.cas_ref("main", None, cid0.clone()).unwrap();
+
+        let sv1 = make_ver("pub fn a() -> u32 { 2 }", 2, "c1");
+        let mut d1 = BTreeMap::new();
+        d1.insert(sv1.symbol_id.clone(), sv1.clone());
+        let s1 = make_snap(vec![sv1]);
+        let c1 = Commit::new(
+            vec![cid0.clone()],
+            s1.snapshot_id.clone(),
+            "a",
+            1,
+            BTreeSet::new(),
+        );
+        let cid1 = store
+            .commit_delta_full(DeltaCommit {
+                ref_name: "main",
+                expected_parent_commit: &cid0,
+                parent_snapshot_id: &sid0,
+                new_snapshot_id: &s1.snapshot_id,
+                commit: &c1,
+                delta_symbols: &d1,
+                delta_containers: &BTreeMap::new(),
+                deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
+            })
+            .unwrap();
+
+        // Revert to original body with bumped sym_ver/last_commit -> stores `<hash>~<16hex>`.
+        let sv2 = make_ver("pub fn a() -> u32 { 1 }", 3, "c2");
+        let mut d2 = BTreeMap::new();
+        d2.insert(sv2.symbol_id.clone(), sv2.clone());
+        let s2 = make_snap(vec![sv2]);
+        let c2 = Commit::new(
+            vec![cid1.clone()],
+            s2.snapshot_id.clone(),
+            "a",
+            2,
+            BTreeSet::new(),
+        );
+        store
+            .commit_delta_full(DeltaCommit {
+                ref_name: "main",
+                expected_parent_commit: &cid1,
+                parent_snapshot_id: &s1.snapshot_id,
+                new_snapshot_id: &s2.snapshot_id,
+                commit: &c2,
+                delta_symbols: &d2,
+                delta_containers: &BTreeMap::new(),
+                deleted_containers: &BTreeSet::new(),
+                pins: CommitPins::NONE,
+            })
+            .unwrap();
+
+        let changes = store.diff_symbol_changes(&sid0, &s2.snapshot_id).unwrap();
+        assert!(
+            changes.is_empty(),
+            "reverted symbol must report 0 changes, got {changes:?}"
+        );
     }
 }

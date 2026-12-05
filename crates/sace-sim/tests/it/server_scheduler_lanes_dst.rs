@@ -450,3 +450,166 @@ fn server_scheduler_lanes_pressure_loop_dst() {
     assert!(red_rejections > 0);
     assert!(yellow_sheds > 0, "Yellow never shed a Test");
 }
+
+/// Issue #305 DST: heavy Rust build page-cache churn filling cgroup `memory.current` to 92–99.8%
+/// of `memory.max` with reclaimable `inactive_file + slab_reclaimable` must NEVER deadlock
+/// admission in `pressure_red (0/0 MiB)`, while a genuine anonymous working-set spike still trips
+/// `Red` and recovers cleanly even while clean page cache remains pinned at 98% of `memory.max`.
+#[test]
+fn server_scheduler_lanes_page_cache_churn_never_deadlocks_dst() {
+    use sace_server::pressure::{
+        CgroupMemoryMax, CgroupMemoryStat, MemInfo, cgroup_working_set_bytes, combine_sample,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    const CGROUP_LIMIT_MB: u64 = 8_192;
+    let host = MemInfo {
+        total_mb: 32_768,
+        available_mb: 24_576,
+    };
+    let cgroup_max = Some(CgroupMemoryMax::Bytes(CGROUP_LIMIT_MB * MIB));
+
+    let mut churn_admitted = 0_u64;
+    let mut genuine_red_rejections = 0_u64;
+    let mut post_spike_admitted = 0_u64;
+
+    for seed in 0..16_u64 {
+        let s = Arc::new(LaneScheduler::new(BUDGET_MB, SLOTS).with_retry_seed(seed));
+        let sampler = FakePressureSampler::default();
+        let mut controller = PressureController::new(BUDGET_MB);
+        let mut rng = Rng(seed ^ 0x3050_CACA);
+        let mut held: Vec<BudgetPermit> = Vec::new();
+
+        // Phase 0 (24 ticks): heavy build page-cache churn (92–99.8% raw `memory.current`,
+        //   only 10–40% true working set) -> must stay Green and keep admitting heavy work.
+        // Phase 1 (6 ticks): genuine anonymous working-set spike (88–95% anon) -> must trip Red.
+        // Phase 2 (32 ticks): working set drops to 15% while clean page cache stays pinned at
+        //   98% of `memory.max` -> must recover smoothly to full `BUDGET_MB` with zero deadlock.
+        for tick in 0..62_usize {
+            let ctx = format!("seed {seed} tick {tick}");
+            let (raw_current_bytes, stat, expect_red) = if tick < 24 {
+                let raw_pct_tenths = 920 + (rng.next() % 79); // 92.0% ..= 99.8%
+                let raw_bytes = CGROUP_LIMIT_MB * MIB * raw_pct_tenths / 1000;
+                let ws_pct = 10 + (rng.next() % 31); // 10% ..= 40% working set
+                let ws_bytes = CGROUP_LIMIT_MB * MIB * ws_pct / 100;
+                // Occasionally overshoot reclaimable by a few MiB to model racy kernel snapshots.
+                let reclaimable = if rng.pick(8) == 0 {
+                    raw_bytes.saturating_add(16 * MIB)
+                } else {
+                    raw_bytes.saturating_sub(ws_bytes)
+                };
+                let slab = reclaimable / 10;
+                let inactive_file = reclaimable.saturating_sub(slab);
+                (
+                    raw_bytes,
+                    CgroupMemoryStat {
+                        inactive_file_bytes: inactive_file,
+                        slab_reclaimable_bytes: slab,
+                    },
+                    false,
+                )
+            } else if tick < 30 {
+                let anon_pct = 88 + (rng.next() % 8); // 88% ..= 95% working set
+                let ws_bytes = CGROUP_LIMIT_MB * MIB * anon_pct / 100;
+                let reclaimable = 128 * MIB;
+                (
+                    ws_bytes.saturating_add(reclaimable),
+                    CgroupMemoryStat {
+                        inactive_file_bytes: 96 * MIB,
+                        slab_reclaimable_bytes: 32 * MIB,
+                    },
+                    true,
+                )
+            } else {
+                // Clean page cache stays stuck at 98% raw usage, real working set is 15%.
+                let raw_bytes = CGROUP_LIMIT_MB * MIB * 98 / 100;
+                let ws_bytes = CGROUP_LIMIT_MB * MIB * 15 / 100;
+                let reclaimable = raw_bytes.saturating_sub(ws_bytes);
+                let slab = reclaimable / 8;
+                (
+                    raw_bytes,
+                    CgroupMemoryStat {
+                        inactive_file_bytes: reclaimable.saturating_sub(slab),
+                        slab_reclaimable_bytes: slab,
+                    },
+                    false,
+                )
+            };
+
+            let working_set = cgroup_working_set_bytes(raw_current_bytes, Some(stat));
+            let sample = combine_sample(host, cgroup_max, Some(working_set), 0, 0);
+            sampler.set(Some(sample));
+            let level = controller.tick_and_apply(sampler.sample().as_ref(), &s);
+
+            if expect_red {
+                assert_eq!(
+                    level,
+                    PressureLevel::Red,
+                    "{ctx}: real anon spike must trip Red"
+                );
+                assert_eq!(controller.effective_budget_mb(), 0, "{ctx}");
+            } else {
+                assert_eq!(
+                    level,
+                    PressureLevel::Green,
+                    "{ctx}: reclaimable page cache must never trip Yellow/Red (sample={sample:?})"
+                );
+                if tick < 24 {
+                    assert_eq!(
+                        controller.effective_budget_mb(),
+                        BUDGET_MB,
+                        "{ctx}: budget must not shrink under page-cache churn"
+                    );
+                }
+            }
+
+            for _ in 0..4 {
+                drop(s.admit_fast());
+                let compile = rng.pick(2) == 0;
+                let res = admit_heavy(&s, compile, CLASSES[rng.pick(3)]);
+                if expect_red {
+                    let err = res.expect_err("heavy work admitted under genuine anon Red");
+                    assert_eq!(err.reason, RejectReason::PressureRed, "{ctx}");
+                    genuine_red_rejections += 1;
+                } else if let Ok(permit) = res {
+                    if tick < 24 {
+                        churn_admitted += 1;
+                    } else {
+                        post_spike_admitted += 1;
+                    }
+                    held.push(permit);
+                }
+                if !held.is_empty() && rng.pick(3) == 0 {
+                    let permit = held.swap_remove(rng.pick(held.len()));
+                    end_job(permit, EXITS[rng.pick(EXITS.len())]);
+                }
+                check_invariants(&s, &held, &ctx);
+            }
+        }
+
+        assert_eq!(
+            controller.effective_budget_mb(),
+            BUDGET_MB,
+            "seed {seed}: must fully recover while clean page cache remains at 98%"
+        );
+        while !held.is_empty() {
+            let permit = held.swap_remove(rng.pick(held.len()));
+            end_job(permit, EXITS[rng.pick(EXITS.len())]);
+        }
+        check_invariants(&s, &held, &format!("seed {seed} drained"));
+        assert!(s.snapshot().is_drained());
+    }
+
+    assert!(
+        churn_admitted > 0,
+        "builds must be admitted during page-cache churn"
+    );
+    assert!(
+        genuine_red_rejections > 0,
+        "genuine anon spike must reject heavy work"
+    );
+    assert!(
+        post_spike_admitted > 0,
+        "builds must resume after spike despite 98% page cache"
+    );
+}

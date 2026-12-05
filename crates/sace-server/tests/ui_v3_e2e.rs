@@ -15,6 +15,7 @@ use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::{AppState, ServerConfig, build_router};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
+#[cfg(feature = "experimental-ui")]
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -171,6 +172,7 @@ async fn json_response(response: Response, expected: StatusCode) -> Value {
     serde_json::from_slice(&body).expect("parse dashboard JSON response")
 }
 
+#[cfg(feature = "experimental-ui")]
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -220,6 +222,7 @@ fn seed_rust_repo(server: &TestServer) -> (SqliteStore, String, String) {
     )
 }
 
+#[cfg(feature = "experimental-ui")]
 #[tokio::test]
 async fn ui_v3_serves_apollo_workbench_with_sticky_graph_and_strict_csp() {
     let server = TestServer::new();

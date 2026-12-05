@@ -246,6 +246,7 @@ impl RemoteWorkerPool {
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .max_blocking_threads(32)
             .thread_name("sace-remote-worker-client")
             .enable_all()
             .build()

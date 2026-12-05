@@ -1616,15 +1616,19 @@ async fn status(
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/status", get(status))
+    let router = Router::new().route("/v1/status", get(status));
+    #[cfg(feature = "experimental-ui")]
+    let router = router
         .route("/favicon.svg", get(favicon))
         .route("/", get(dashboard))
-        .route("/ui", get(dashboard))
+        .route("/ui", get(dashboard));
+    router
 }
 
+#[cfg(feature = "experimental-ui")]
 const FAVICON_SVG: &str = include_str!("../../../assets/logo/sace-apollo-favicon-adaptive.svg");
 
+#[cfg(feature = "experimental-ui")]
 async fn dashboard() -> Response {
     (
         [
@@ -1638,6 +1642,7 @@ async fn dashboard() -> Response {
         .into_response()
 }
 
+#[cfg(feature = "experimental-ui")]
 async fn favicon() -> Response {
     (
         [
@@ -1652,19 +1657,24 @@ async fn favicon() -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "experimental-ui")]
+    use super::FAVICON_SVG;
     use super::{
-        FAVICON_SVG, LIVE_AGENT_WINDOW_MS, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches,
+        LIVE_AGENT_WINDOW_MS, MAX_RECENT_CLIENTS, StatusRuntime, collect_branches,
         collect_recent_commits, is_loopback_bind, merge_active_agents, summarize_telemetry,
         sync_state,
     };
     use crate::telemetry::MetricEvent;
+    #[cfg(feature = "experimental-ui")]
     use crate::ui_v3::{csp_header, rendered_html, script_body};
     use sace_engine::ObjectStore;
     use sace_model::{Commit, Snapshot};
     use sace_store_sqlite::SqliteStore;
+    #[cfg(feature = "experimental-ui")]
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
 
+    #[cfg(feature = "experimental-ui")]
     fn base64_std(bytes: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1739,6 +1749,7 @@ mod tests {
         assert!(!StatusRuntime::valid_sub_agent("shared", &"a".repeat(49)));
     }
 
+    #[cfg(feature = "experimental-ui")]
     #[test]
     fn dashboard_csp_matches_inline_script_sha256() {
         let rendered = rendered_html();
@@ -1763,6 +1774,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-ui")]
     #[test]
     fn dashboard_template_has_no_raw_hex_colors() {
         let tokens = include_str!("../../../assets/design-tokens/tokens.css");
@@ -1799,6 +1811,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-ui")]
     #[test]
     fn dashboard_renders_canonical_tokens_favicon_and_hash_login() {
         let rendered = rendered_html();
@@ -1859,6 +1872,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "experimental-ui")]
     #[test]
     fn dashboard_ships_two_tab_onboarding_machines_and_live_travelers() {
         for needle in [

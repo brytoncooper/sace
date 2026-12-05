@@ -183,6 +183,7 @@ struct Failure {
     reason: String,
     fix_hint: &'static str,
     detail: Option<Box<Value>>,
+    retry_after_ms: Option<u64>,
 }
 
 impl Failure {
@@ -192,6 +193,7 @@ impl Failure {
             reason: reason.into(),
             fix_hint,
             detail: None,
+            retry_after_ms: None,
         }
     }
 
@@ -208,73 +210,116 @@ impl Failure {
             .as_str()
             .or_else(|| detail.pointer("/error/message").and_then(Value::as_str))
             .unwrap_or("the operation returned an unsuccessful result");
-        let (code, hint) = match detail["code"].as_str() {
+        let (code, hint, retry_after_ms, formatted_reason) = match detail["code"].as_str() {
             _ if detail.get("hot_symbol").is_some() => (
                 "conflict",
                 "Repeated write conflicts on a hot symbol: inspect detail.hot_symbol.head_diff_preview, land a smaller slice, or split the hot symbol before retrying.",
+                None,
+                None,
             ),
             _ if has_conflicts(&detail) => (
                 "conflict",
                 "Inspect the conflicting symbols or containers in detail before retrying.",
+                None,
+                None,
             ),
             _ if clean_base_drift(&detail) => (
                 "needs_rebase",
                 "Refresh the transaction base and retry commit.",
+                None,
+                None,
             ),
             Some("test_pending") => (
                 "test_pending",
                 "Poll the queued test with test_status before committing this transaction.",
+                None,
+                None,
             ),
             Some("test_gate_failed") => (
                 "test_gate_failed",
                 "Fix the failure and run tests again in the retained transaction.",
+                None,
+                None,
             ),
             Some("test_stale") => (
                 "test_stale",
                 "Rebase the retained transaction and rerun tests before committing.",
+                None,
+                None,
             ),
             Some("test_job_not_found") => (
                 "test_job_not_found",
                 "Run tests again in the retained transaction if this job cannot be resumed.",
+                None,
+                None,
             ),
             Some("test_queue_full") => (
                 "test_queue_full",
                 "Retry the test later in the retained transaction.",
+                extract_retry_after_ms(&detail),
+                None,
             ),
             Some("forbidden") => (
                 "forbidden",
                 "Use credentials with the required role and a transaction owned by your session.",
+                None,
+                None,
             ),
             Some("lease_expired") => (
                 "lease_expired",
                 "Open a new transaction and retry the operation.",
+                None,
+                None,
             ),
             Some("write_conflict" | "stale_read_conflict") => (
                 "conflict",
                 "Read the fresh symbols in detail, resolve the conflicting changes and retry.",
+                None,
+                None,
             ),
             _ if tool == "run_tests" && reason.starts_with("no test suite `") => (
                 "unknown_test_suite",
                 "Use a configured suite name or supply command: cargo with args: [test, -p, crate].",
+                None,
+                None,
             ),
             _ if tool == "run_tests" && detail["passed"] == false => (
                 "test_failed",
                 "Inspect the test output, fix the staged code, then rerun the pipeline.",
+                None,
+                None,
             ),
+            _ if classify_transient_backpressure(&detail, reason).is_some() => {
+                let (code, ms) = classify_transient_backpressure(&detail, reason)
+                    .unwrap_or(("transient_backpressure", 1_000));
+                (
+                    code,
+                    "Transient backpressure: staged transaction kept alive (tx_alive: true). Wait retry_after_ms and retry using the returned tx_id.",
+                    Some(ms),
+                    Some(format!(
+                        "transient backpressure ({code}): {reason}; staged transaction kept alive, retry after {ms}ms"
+                    )),
+                )
+            }
             _ if tool == "begin_tx" || reason.contains("ref not found") => (
                 "invalid_ref",
                 "Check tx.ref and use an existing branch for a new transaction.",
+                None,
+                None,
             ),
             _ => (
                 "step_failed",
                 "Inspect detail for the canonical tool's error and correct the step.",
+                None,
+                None,
             ),
         };
         Self {
             code,
-            reason: reason.to_owned(),
+            reason: formatted_reason.unwrap_or_else(|| reason.to_owned()),
             fix_hint: hint,
             detail: Some(Box::new(detail)),
+            retry_after_ms,
         }
     }
 }
@@ -584,18 +629,21 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         let ok = error.is_none();
         let mut result = json!({ "steps": std::mem::take(&mut self.results) });
         if let Some((index, op, failure)) = error {
-            result["error"] = json!({
+            let keeps_tx = keeps_tx_alive(failure.code, failure.retry_after_ms);
+            let mut err_obj = json!({
                 "code": failure.code, "step_index": index, "op": op,
                 "reason": failure.reason, "fix_hint": failure.fix_hint,
                 "valid_ops": Op::NAMES, "detail": failure.detail,
             });
+            if let Some(retry_after_ms) = failure.retry_after_ms {
+                err_obj["retryable"] = json!(true);
+                err_obj["retry_after_ms"] = json!(retry_after_ms);
+            }
+            result["error"] = err_obj;
             if self.tx.auto_abort_on_error
                 && op != "test_status"
                 && !self.tx.keep_tx_on_error
-                && !matches!(
-                    failure.code,
-                    "test_pending" | "test_gate_failed" | "test_stale" | "test_queue_full"
-                )
+                && !keeps_tx
                 && let Some(id) = self.tx.tx_id
             {
                 let reply = self.invoke("abort", json!({ "tx_id": id }));
@@ -3261,6 +3309,143 @@ mod hosted_queue_tests {
         assert!(resumed.ok, "{:?}", resumed.result);
         assert_eq!(resumed.result["tx_alive"], false);
     }
+
+    #[test]
+    fn transient_backpressure_errors_never_auto_abort_staged_tx() {
+        let cases = [
+            (
+                "budget_full",
+                json!({
+                    "code": "budget_full",
+                    "error": "heavy lane memory budget exhausted",
+                    "retry_after_secs": 2,
+                    "http_status": 429,
+                }),
+                "budget_full",
+                2_000_u64,
+            ),
+            (
+                "pressure_red",
+                json!({
+                    "reason": "pressure_red",
+                    "error": "host memory pressure red",
+                    "retry_after_ms": 5_000,
+                }),
+                "pressure_red",
+                5_000_u64,
+            ),
+            (
+                "sqlite_busy",
+                json!({
+                    "error": "SQLITE_BUSY: database is locked",
+                }),
+                "sqlite_busy",
+                1_000_u64,
+            ),
+            (
+                "http_503",
+                json!({
+                    "error": "service unavailable",
+                    "http_status": 503,
+                    "retry_after_ms": 1_500,
+                }),
+                "transient_backpressure",
+                1_500_u64,
+            ),
+            (
+                "http_429_nested_data",
+                json!({
+                    "error": {"message": "too many requests", "data": {"http_status": 429, "retry_after_secs": 3}},
+                }),
+                "transient_backpressure",
+                3_000_u64,
+            ),
+        ];
+
+        for (label, err_detail, expected_code, expected_retry_ms) in cases {
+            let mut aborted = false;
+            let response = hosted(
+                &json!({
+                    "tx": {"tx_id": 42, "auto_abort_on_error": true},
+                    "steps": [
+                        {"op": "edit", "target": "sym_demo", "old": "old", "new": "new"},
+                        {"op": "commit"}
+                    ]
+                }),
+                |tool, _| match tool {
+                    "replace_in_symbol" => reply(true, json!({"staged": true})),
+                    "commit" => reply(false, err_detail.clone()),
+                    "abort" => {
+                        aborted = true;
+                        reply(true, json!({"aborted": true}))
+                    }
+                    unexpected => panic!("{label}: unexpected tool {unexpected}"),
+                },
+            );
+            assert!(!response.ok, "{label}: should report error");
+            assert!(
+                !aborted,
+                "{label}: transient backpressure must never call abort"
+            );
+            assert_eq!(
+                response.result["tx_alive"], true,
+                "{label}: staged tx must survive transient backpressure"
+            );
+            assert_eq!(response.result["tx_id"], 42, "{label}: tx_id must remain");
+            assert_eq!(
+                response.result["error"]["code"], expected_code,
+                "{label}: unexpected error code: {:?}",
+                response.result["error"]
+            );
+            assert_eq!(
+                response.result["error"]["retryable"], true,
+                "{label}: must mark retryable"
+            );
+            assert_eq!(
+                response.result["error"]["retry_after_ms"], expected_retry_ms,
+                "{label}: must report retry_after_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn real_validation_and_syntax_errors_still_respect_auto_abort_on_error() {
+        for (label, err_detail) in [
+            (
+                "syntax_error",
+                json!({"error": "syntax error: expected `;` at line 4"}),
+            ),
+            (
+                "validation_error",
+                json!({"code": "validation_error", "error": "invalid symbol body"}),
+            ),
+        ] {
+            let mut aborted = false;
+            let response = hosted(
+                &json!({
+                    "tx": {"tx_id": 99, "auto_abort_on_error": true},
+                    "steps": [
+                        {"op": "edit", "target": "sym_demo", "old": "old", "new": "new"},
+                    ]
+                }),
+                |tool, _| match tool {
+                    "replace_in_symbol" => reply(false, err_detail.clone()),
+                    "abort" => {
+                        aborted = true;
+                        reply(true, json!({"aborted": true}))
+                    }
+                    unexpected => panic!("{label}: unexpected tool {unexpected}"),
+                },
+            );
+            assert!(!response.ok, "{label}: should fail");
+            assert!(aborted, "{label}: real error must still auto-abort");
+            assert_eq!(response.result["tx_alive"], false, "{label}: tx aborted");
+            assert!(
+                response.result["error"].get("retry_after_ms").is_none(),
+                "{label}: real error should not carry retry_after_ms"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3342,5 +3527,249 @@ mod zero_arg_test_regression {
         assert!(reply.ok, "{reply:?}");
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "run_tests");
+    }
+}
+
+fn extract_retry_after_ms(detail: &Value) -> Option<u64> {
+    for ptr in [
+        "/retry_after_ms",
+        "/data/retry_after_ms",
+        "/error/retry_after_ms",
+        "/error/data/retry_after_ms",
+    ] {
+        if let Some(ms) = detail.pointer(ptr).and_then(Value::as_u64) {
+            return Some(ms);
+        }
+    }
+    for ptr in [
+        "/retry_after_secs",
+        "/data/retry_after_secs",
+        "/error/retry_after_secs",
+        "/error/data/retry_after_secs",
+    ] {
+        if let Some(secs) = detail.pointer(ptr).and_then(Value::as_u64) {
+            return Some(secs.saturating_mul(1_000));
+        }
+    }
+    None
+}
+
+fn classify_transient_backpressure(detail: &Value, reason: &str) -> Option<(&'static str, u64)> {
+    const DEFAULT_MS: u64 = 1_000;
+    const PRESSURE_RED_MS: u64 = 5_000;
+    let match_tag = |value: &str| -> Option<&'static str> {
+        if value.eq_ignore_ascii_case("budget_full")
+            || value.eq_ignore_ascii_case("no_free_compile_slot")
+            || value.eq_ignore_ascii_case("test_shed_under_pressure")
+        {
+            Some("budget_full")
+        } else if value.eq_ignore_ascii_case("pressure_red") {
+            Some("pressure_red")
+        } else if value.eq_ignore_ascii_case("sqlite_busy")
+            || value.eq_ignore_ascii_case("sqlite_locked")
+        {
+            Some("sqlite_busy")
+        } else if value.eq_ignore_ascii_case("overloaded")
+            || value.eq_ignore_ascii_case("rate_limited")
+            || value.eq_ignore_ascii_case("unavailable")
+            || value.eq_ignore_ascii_case("service_unavailable")
+            || value.eq_ignore_ascii_case("too_many_requests")
+            || value.eq_ignore_ascii_case("transient_backpressure")
+        {
+            Some("transient_backpressure")
+        } else {
+            None
+        }
+    };
+    let explicit_retry_ms = extract_retry_after_ms(detail);
+    let structured_tag = [
+        "/code",
+        "/reason",
+        "/data/reason",
+        "/error/code",
+        "/error/data/reason",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        detail
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .and_then(match_tag)
+    });
+    let reason_tag = || {
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("sqlite_busy")
+            || lower.contains("sqlite_locked")
+            || lower.contains("database is locked")
+            || lower.contains("database table is locked")
+            || lower.contains("database is busy")
+        {
+            Some("sqlite_busy")
+        } else if lower.contains("pressure_red") {
+            Some("pressure_red")
+        } else if lower.contains("budget_full")
+            || lower.contains("no_free_compile_slot")
+            || lower.contains("test_shed_under_pressure")
+        {
+            Some("budget_full")
+        } else if lower.contains("http 429")
+            || lower.contains("status 429")
+            || lower.contains("429 too many requests")
+            || lower.contains("too many requests")
+            || lower.contains("http 503")
+            || lower.contains("status 503")
+            || lower.contains("503 service unavailable")
+            || lower.contains("service unavailable")
+            || lower.contains("compiler pool overloaded")
+        {
+            Some("transient_backpressure")
+        } else {
+            None
+        }
+    };
+    let http_transient = [
+        "/http_status",
+        "/status",
+        "/data/http_status",
+        "/error/http_status",
+        "/error/data/http_status",
+    ]
+    .into_iter()
+    .filter_map(|ptr| detail.pointer(ptr).and_then(Value::as_u64))
+    .any(|status| matches!(status, 429 | 503));
+    // JSON-RPC -32004 is SACE's canonical `rpc_code::OVERLOADED` admission rejection.
+    let rpc_overloaded = detail.pointer("/error/code").and_then(Value::as_i64) == Some(-32004);
+    // Real compiler/adapter validation errors carry `diagnostics` and may quote source code
+    // mentioning backpressure tokens like `budget_full`; never match substrings on those.
+    let has_diagnostics = detail.get("diagnostics").is_some_and(|v| !v.is_null());
+    let tag = structured_tag.or_else(|| (!has_diagnostics).then(reason_tag).flatten());
+    if tag.is_none() && !http_transient && !rpc_overloaded && explicit_retry_ms.is_none() {
+        return None;
+    }
+    let code = tag.unwrap_or("transient_backpressure");
+    let default_ms = if code == "pressure_red" {
+        PRESSURE_RED_MS
+    } else {
+        DEFAULT_MS
+    };
+    Some((code, explicit_retry_ms.unwrap_or(default_ms)))
+}
+
+fn keeps_tx_alive(code: &str, retry_after_ms: Option<u64>) -> bool {
+    retry_after_ms.is_some()
+        || matches!(
+            code,
+            "test_pending"
+                | "test_gate_failed"
+                | "test_stale"
+                | "test_queue_full"
+                | "budget_full"
+                | "pressure_red"
+                | "sqlite_busy"
+                | "transient_backpressure"
+        )
+}
+
+#[cfg(test)]
+mod red_team_backpressure_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overloaded_rpc_with_data_preserves_tx_and_retry_after_secs() {
+        let mut aborted = false;
+        let reply = run(
+            &json!({
+                "tx": {"auto_abort_on_error": true},
+                "steps": [
+                    {"op": "commit", "message": "test"}
+                ]
+            }),
+            |tool, _args| match tool {
+                "begin_tx" => ToolResponse {
+                    ok: true,
+                    result: json!({"tx_id": 7}),
+                    warnings: WarningDelivery::default(),
+                },
+                "commit" => ToolResponse {
+                    ok: false,
+                    result: json!({
+                        "code": "no_free_compile_slot",
+                        "error": {
+                            "code": -32004,
+                            "message": "compile lane over its memory budget (no_free_compile_slot); retry after 3s",
+                            "data": {"reason": "no_free_compile_slot", "retry_after_secs": 3, "http_status": 429}
+                        }
+                    }),
+                    warnings: WarningDelivery::default(),
+                },
+                "abort" => {
+                    aborted = true;
+                    ToolResponse {
+                        ok: true,
+                        result: json!({}),
+                        warnings: WarningDelivery::default(),
+                    }
+                }
+                _ => ToolResponse {
+                    ok: true,
+                    result: json!({}),
+                    warnings: WarningDelivery::default(),
+                },
+            },
+        );
+        assert!(!reply.ok);
+        assert!(!aborted, "no_free_compile_slot must never abort staged tx");
+        assert_eq!(reply.result["tx_alive"], json!(true));
+        assert_eq!(reply.result["error"]["retryable"], json!(true));
+        assert_eq!(reply.result["error"]["retry_after_ms"], json!(3000));
+    }
+
+    #[test]
+    fn compiler_diagnostics_quoting_budget_full_are_not_misclassified_as_backpressure() {
+        let mut aborted = false;
+        let reply = run(
+            &json!({
+                "tx": {"auto_abort_on_error": true},
+                "steps": [
+                    {"op": "commit", "message": "bad syntax"}
+                ]
+            }),
+            |tool, _args| match tool {
+                "begin_tx" => ToolResponse {
+                    ok: true,
+                    result: json!({"tx_id": 8}),
+                    warnings: WarningDelivery::default(),
+                },
+                "commit" => ToolResponse {
+                    ok: false,
+                    result: json!({
+                        "error": "type mismatch near `budget_full` in sgp.rs",
+                        "diagnostics": [{"message": "expected u64, found &str near budget_full"}]
+                    }),
+                    warnings: WarningDelivery::default(),
+                },
+                "abort" => {
+                    aborted = true;
+                    ToolResponse {
+                        ok: true,
+                        result: json!({}),
+                        warnings: WarningDelivery::default(),
+                    }
+                }
+                _ => ToolResponse {
+                    ok: true,
+                    result: json!({}),
+                    warnings: WarningDelivery::default(),
+                },
+            },
+        );
+        assert!(!reply.ok);
+        assert!(
+            aborted,
+            "real compiler diagnostic quoting budget_full must still auto-abort"
+        );
+        assert_eq!(reply.result["tx_alive"], json!(false));
+        assert_eq!(reply.result["error"]["code"], json!("step_failed"));
     }
 }

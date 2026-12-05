@@ -177,6 +177,7 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
             "repo_config",
             "path_headroom",
             "test_suites",
+            "diagnostics",
             "run_tests"
         ]
     );
@@ -189,6 +190,7 @@ async fn healthy_server_passes_every_runtime_check_through_a_fresh_proxy() {
         "adapters",
         "repo_config",
         "path_headroom",
+        "diagnostics",
         "run_tests",
     ] {
         assert_eq!(status_of(&report, name), "ok", "{name}: {report:#}");
