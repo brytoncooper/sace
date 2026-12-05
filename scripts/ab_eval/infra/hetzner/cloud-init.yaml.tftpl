@@ -1,0 +1,170 @@
+#cloud-config
+users:
+  - default
+  - name: bench-runner
+    system: true
+    lock_passwd: true
+    shell: /bin/bash
+  - name: bench-agent
+    system: true
+    lock_passwd: true
+    shell: /bin/bash
+disable_root: true
+ssh_pwauth: false
+
+write_files:
+  - path: /etc/tmpfiles.d/sace-bench.conf
+    permissions: "0644"
+    content: |
+      d /run/sace-bench 0700 bench-runner bench-runner -
+  - path: /etc/profile.d/sace-bench-rust.sh
+    permissions: "0644"
+    content: |
+      export RUSTUP_HOME=/opt/sace-bench/rustup
+  - path: /etc/systemd/system/sace-standalone.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=SACE standalone benchmark server
+      After=network.target
+
+      [Service]
+      DynamicUser=yes
+      StateDirectory=sace-standalone
+      WorkingDirectory=/var/lib/sace-standalone
+      Environment=HOME=/var/lib/sace-standalone
+      Environment=RUSTUP_HOME=/opt/sace-bench/rustup
+      Environment=PATH=/usr/local/bin:/usr/bin:/bin
+      ExecStart=/usr/local/bin/sace-server serve --insecure-http --bind 127.0.0.1:7878 --data-dir /var/lib/sace-standalone --test-slots ${sace_test_slots}
+      MemoryMax=infinity
+      NoNewPrivileges=yes
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/libexec/sace-bench-sample
+    permissions: "0755"
+    content: |
+      #!/usr/bin/python3
+      import json
+      import os
+      import shutil
+      import time
+      from pathlib import Path
+
+      root = Path("/opt/sace-bench")
+      sample = {
+          "timestamp": time.time(),
+          "load_avg": os.getloadavg(),
+          "cpu": Path("/proc/stat").read_text().splitlines()[0],
+          "memory": Path("/proc/meminfo").read_text(),
+          "disk_free_bytes": shutil.disk_usage(root).free,
+      }
+      with (root / "results/sys.jsonl").open("a") as output:
+          output.write(json.dumps(sample) + "\n")
+  - path: /etc/systemd/system/sace-bench-sample.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Record benchmark host resource counters
+
+      [Service]
+      Type=oneshot
+      User=bench-runner
+      UMask=0077
+      ExecStart=/usr/local/libexec/sace-bench-sample
+  - path: /etc/systemd/system/sace-bench-sample.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Sample benchmark host resources every 15 seconds
+
+      [Timer]
+      OnActiveSec=1s
+      OnUnitActiveSec=15s
+      AccuracySec=1s
+
+      [Install]
+      WantedBy=timers.target
+  - path: /etc/systemd/system/sace-bench-poweroff.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Power off expired SACE benchmark host
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/logger -p daemon.warning "Benchmark runtime expired. Hetzner still bills this server until tofu destroy."
+      ExecStart=/usr/bin/systemctl --no-block poweroff
+  - path: /etc/systemd/system/sace-bench-poweroff.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Limit benchmark host uptime
+
+      [Timer]
+      OnBootSec=${max_runtime_hours}h
+      AccuracySec=1s
+
+      [Install]
+      WantedBy=timers.target
+  - path: /usr/local/sbin/sace-bench-bootstrap
+    permissions: "0700"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      install -d -m 0755 /opt/sace-bench /opt/sace-bench/bin
+      install -d -m 0700 -o bench-runner -g bench-runner /opt/sace-bench/{oracles,results}
+      install -d -m 0700 -o bench-agent -g bench-agent /opt/sace-bench/work
+      systemd-tmpfiles --create /etc/tmpfiles.d/sace-bench.conf
+      systemctl daemon-reload
+      systemctl enable --now sace-bench-poweroff.timer sace-bench-sample.timer
+
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git jq libssl-dev pkg-config python3 python3-venv xz-utils
+
+      grep -qxF 'RUSTUP_HOME=/opt/sace-bench/rustup' /etc/environment || \
+        printf 'RUSTUP_HOME=/opt/sace-bench/rustup\n' >> /etc/environment
+
+      build_dir=$(mktemp -d)
+      trap 'rm -rf -- "$build_dir"' EXIT
+      cd "$build_dir"
+
+      node_archive=node-v24.16.0-linux-x64.tar.xz
+      curl -fsSLO "https://nodejs.org/dist/v24.16.0/$node_archive"
+      echo "d804845d34eddc21dc1092b519d643ef40b1f58ec5dec5c22b1f4bd8fabde6c9  $node_archive" | sha256sum --check -
+      tar -xJf "$node_archive" --strip-components=1 -C /usr/local
+
+      export CARGO_HOME="$build_dir/cargo"
+      export RUSTUP_HOME=/opt/sace-bench/rustup
+      export PATH="$CARGO_HOME/bin:$PATH"
+      curl -fsS https://sh.rustup.rs -o rustup-init.sh
+      sh rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain 1.96.0
+      curl -fsSL https://get.nexte.st/0.9.150/x86_64-unknown-linux-gnu.tar.gz -o nextest.tar.gz
+      echo "b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f  nextest.tar.gz" | sha256sum --check -
+      tar -xzf nextest.tar.gz -C /usr/local/bin cargo-nextest
+      rustup component add --toolchain 1.96.0 clippy rustfmt rust-analyzer
+      for tool in cargo cargo-clippy cargo-fmt clippy-driver rust-analyzer rustc rustdoc rustfmt rustup; do
+        install -m 0755 "$CARGO_HOME/bin/$tool" "/opt/sace-bench/bin/$tool"
+        printf '#!/bin/sh\nif [ -z "$RUSTUP_HOME" ]; then export RUSTUP_HOME=/opt/sace-bench/rustup; fi\nexec /opt/sace-bench/bin/%s "$@"\n' "$tool" > "/usr/local/bin/$tool"
+        chmod 0755 "/usr/local/bin/$tool"
+      done
+
+      git init -q source
+      git -C source fetch --depth=1 https://github.com/sace-dev/sace.git "${sace_git_ref}"
+      git -C source checkout --detach FETCH_HEAD
+      test "$(git -C source rev-parse HEAD)" = "${sace_git_ref}"
+      cd source
+      cargo +1.96.0 build --locked --release -p sace-server --bin sace --bin sgp --bin sace-server
+      install -m 0755 target/release/{sace,sgp,sace-server} /usr/local/bin/
+      cargo +1.96.0 build --locked --release --manifest-path adapters/rs/Cargo.toml
+      install -m 0755 adapters/rs/target/release/sace-adapter-rs /usr/local/bin/
+
+      runuser -u bench-runner -- sh -c 'umask 077 && printf "%s\n" "$1" > /opt/sace-bench/results/sace_git_ref' sh "${sace_git_ref}"
+      systemctl enable --now sace-standalone.service
+
+runcmd:
+  - [/usr/local/sbin/sace-bench-bootstrap]

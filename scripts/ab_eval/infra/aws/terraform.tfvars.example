@@ -1,0 +1,20 @@
+aws_region = "us-east-1"
+vpc_id     = "vpc-REPLACE"
+subnet_id  = "subnet-REPLACE"
+
+# Choose a reachable subnet with NAT when disabling the public IP.
+associate_public_ip_address = true
+instance_type              = "c6id.8xlarge"
+use_spot                   = false
+max_runtime_hours           = 6
+
+# For replay, pin the commit and the AMI ID recorded from the prior run.
+sace_git_ref = "main"
+# ami_id = "ami-REPLACE"
+
+# No SSH ingress or key pair is required for Session Manager.
+allowed_ssh_cidrs = []
+
+create_results_bucket = true
+results_prefix        = "benchmarks"
+ssm_secret_prefix     = "sace-bench/secrets"
