@@ -24,5 +24,7 @@ Fixes #<!-- or "Part of #N" if partial; make sure you claimed the issue by comme
 
 <!-- List exact commands that ran and passed, plus anything that did NOT run. Never report an unrun check as passed. -->
 
+- [ ] Developed via SACE (`sgp`) on `main` (or justified rare branch per `AGENTS.md` §1.2)
+- [ ] Fresh-Context Red-Team Gate passed (`AGENTS.md` §2.6 / `REVIEW.md` §2, or trivial docs/typo N/A)
 - [ ] `cargo xtask ci`
 - [ ] Touched adapter suite(s) (`adapters/rs`, `adapters/ts`, `adapters/py`, `adapters/php`)

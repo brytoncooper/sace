@@ -60,7 +60,8 @@ Do not write code and hope it works. SACE is a concurrent database and protocol 
    - **Quint model + planted bug** (`models/*.qnt`, passing `./models/check.sh`) verifying state-machine invariants and proving the planted bug triggers a violation.
    - **Lean 4 unbounded proof** (`proofs/SACE/*.lean`, passing `lake build` and `cargo xtask check-sorry` with zero `sorry`, `admit`, or custom axioms).
    - **Deterministic Simulation Test (DST) or property test** (`crates/sace-sim/tests/it/`).
-2. **Bug fixes MUST add a regression test** that fails without the fix. Parser, decoder, or crash fixes must also add their trigger input to hostile-input or fuzz tests (`fuzz/`).
-3. **Real-world layout corpus:** Every real-world layout bug must add a sample repo to the layout corpus (`crates/sace-server/tests/layout_corpus_*.rs`) alongside the fix, exercising import, comment-only validation on an untouched symbol (zero false diagnostics), symbol edit/commit, and surgical `export_git` with a byte-exact `git diff`.
-4. **Never weaken or skip tests:** Never delete, weaken, or `#[ignore]` an existing test to make a check pass. Never report a check that did not run as passed.
-5. **No silent stubs:** Never present partial or placeholder behavior as working. If something is out of scope, fail explicitly with a clear error and state what remains in the PR description.
+2. **SACE-native development & Red-Team Gate:** Non-trivial PRs should be developed via SACE (`sgp`) and pass the Fresh-Context Red-Team Gate (`AGENTS.md` §2.6 / `REVIEW.md` §2) before requesting merge.
+3. **Bug fixes MUST add a regression test** that fails without the fix. Parser, decoder, or crash fixes must also add their trigger input to hostile-input or fuzz tests (`fuzz/`).
+4. **Real-world layout corpus:** Every real-world layout bug must add a sample repo to the layout corpus (`crates/sace-server/tests/layout_corpus_*.rs`) alongside the fix, exercising import, comment-only validation on an untouched symbol (zero false diagnostics), symbol edit/commit, and surgical `export_git` with a byte-exact `git diff`.
+5. **Never weaken or skip tests:** Never delete, weaken, or `#[ignore]` an existing test to make a check pass. Never report a check that did not run as passed.
+6. **No silent stubs:** Never present partial or placeholder behavior as working. If something is out of scope, fail explicitly with a clear error and state what remains in the PR description.

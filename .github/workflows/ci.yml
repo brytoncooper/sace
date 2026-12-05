@@ -25,7 +25,7 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  # Decide which path-filtered jobs must run (formal suites: lean4, quint).
+  # Decide which path-filtered jobs must run (formal suites: lean4, quint; Rust & Windows scope).
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -33,6 +33,8 @@ jobs:
       proofs: ${{ steps.filter.outputs.proofs }}
       models: ${{ steps.filter.outputs.models }}
       quint_models: ${{ steps.filter.outputs.quint_models }}
+      rust_scope: ${{ steps.filter.outputs.rust_scope }}
+      windows: ${{ steps.filter.outputs.windows }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,6 +42,7 @@ jobs:
       - id: filter
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base_sha="${{ github.event.pull_request.base.sha }}"
           elif [[ "${{ github.event_name }}" == "merge_group" ]]; then
@@ -49,14 +52,34 @@ jobs:
             echo "proofs=true" >> "$GITHUB_OUTPUT"
             echo "models=true" >> "$GITHUB_OUTPUT"
             echo "quint_models=all" >> "$GITHUB_OUTPUT"
+            echo "rust_scope=full" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git diff --name-only "$base_sha" "${{ github.sha }}")
           has() { grep -qE "$1" <<<"$changed" && echo true || echo false; }
           proofs=$(has '^proofs/')
           models=$(has '^models/')
+          if [[ "${{ github.event_name }}" == "merge_group" ]]; then
+            # Merge queue always runs the full workspace --profile ci sweep (#295).
+            rust_scope="full"
+            windows="true"
+          elif [[ $(has '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.config/nextest\.toml|\.cargo/|\.github/(workflows/|ISSUE_TEMPLATE/)|sace\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|mutants\.toml|\.gitignore|fuzz/Cargo\.toml|assets/|adapters/)') == "true" ]]; then
+            # Global inputs, embedded assets, repo configs tested by sace-adapter-config, and
+            # external adapter sidecars always trigger the full workspace Rust suite.
+            rust_scope="full"
+            windows="true"
+          elif [[ $(has '^(crates/|xtask/)') == "true" ]]; then
+            rust_scope="impacted"
+            windows="true"
+          else
+            rust_scope="none"
+            windows="false"
+          fi
           echo "proofs=$proofs" >> "$GITHUB_OUTPUT"
           echo "models=$models" >> "$GITHUB_OUTPUT"
+          echo "rust_scope=$rust_scope" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
           if [[ "$models" != "true" ]]; then
             echo "quint_models=" >> "$GITHUB_OUTPUT"
             exit 0
@@ -113,14 +136,20 @@ jobs:
       - name: doctests
         run: cargo test --workspace --doc --locked
 
-  # Compile all workspace test binaries ONCE with mold + cargo-nextest archive, then fan out.
+  # Compile workspace (or impacted PR) test binaries ONCE with mold + cargo-nextest archive, then fan out.
   rust-build:
+    needs: changes
+    if: needs.changes.outputs.rust_scope != 'none'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ needs.changes.outputs.rust_scope == 'impacted' && 0 || 1 }}
       - name: Install mold linker
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - name: Install pinned toolchain
@@ -130,18 +159,139 @@ jobs:
           shared-key: rust-build-mold
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
+      - name: Cache SACE impact graph (.sace/impact.db)
+        if: needs.changes.outputs.rust_scope == 'impacted'
+        uses: actions/cache@v6
+        with:
+          path: .sace
+          key: sace-impact-v1-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
+          restore-keys: |
+            sace-impact-v1-${{ runner.os }}-
+      - name: Select impacted Rust tests via SACE (#295)
+        id: plan
+        env:
+          RUST_SCOPE: ${{ needs.changes.outputs.rust_scope }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          scope = os.environ.get("RUST_SCOPE", "full")
+          base_sha = os.environ.get("BASE_SHA", "")
+          gh_out = os.environ["GITHUB_OUTPUT"]
+
+          def write_plan(mode, archive_args, run_args, reason):
+              with open("/tmp/impact-args.json", "w") as f:
+                  json.dump({"mode": mode, "archive_args": archive_args, "run_args": run_args, "reason": reason}, f)
+              with open(gh_out, "a") as f:
+                  f.write(f"mode={mode}\n")
+              print(f"Rust test plan: mode={mode} archive_args={archive_args} reason={reason}")
+
+          if scope != "impacted" or not base_sha:
+              write_plan("full", ["--workspace"], [], f"scope={scope}")
+              raise SystemExit(0)
+
+          # Build sace CLI (reuses Swatinem/rust-cache) and query SACE's symbol impact graph.
+          try:
+              subprocess.run(["cargo", "build", "--locked", "--bin", "sace"], check=True)
+              proc = subprocess.run(
+                  ["./target/debug/sace", "impacted-tests", "--base", base_sha, "--suite", "rust", "--json"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              report = json.loads(proc.stdout)
+              if not isinstance(report, dict):
+                  raise ValueError(f"expected JSON object, got {type(report).__name__}")
+              raw_suites = report.get("suites")
+              if not isinstance(raw_suites, list):
+                  raise ValueError("missing suites list in impact report")
+              suites = [s for s in raw_suites if isinstance(s, dict) and s.get("name") == "rust"]
+          except Exception as exc:
+              print(f"::warning::sace impacted-tests fell back to full suite: {exc}")
+              write_plan("full", ["--workspace"], [], f"impact-error: {exc}")
+              raise SystemExit(0)
+
+          if not suites:
+              # `rust_scope == "impacted"` only runs when `crates/` or `xtask/` changed;
+              # fail closed to full workspace rather than silently skipping Rust tests.
+              write_plan("full", ["--workspace"], [], "empty rust suite selection (fail-closed)")
+              raise SystemExit(0)
+
+          suite = suites[0]
+          argv = suite.get("argv")
+          if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
+              write_plan("full", ["--workspace"], [], "malformed argv in impact report")
+              raise SystemExit(0)
+          if argv[:3] == ["cargo", "nextest", "run"]:
+              tail = argv[3:]
+          else:
+              write_plan("full", ["--workspace"], [], "unrecognized runner command")
+              raise SystemExit(0)
+
+          if "--workspace" in tail:
+              write_plan("full", ["--workspace"], [], suite.get("reason") or "workspace fallback")
+              raise SystemExit(0)
+
+          # Extract package flags for narrowed archive compilation, and keep only
+          # archive-compatible filterset flags (-E / --filterset) for nextest run --archive-file.
+          archive_args = []
+          run_args = []
+          i = 0
+          while i < len(tail):
+              tok = tail[i]
+              if tok in ("-p", "--package") and i + 1 < len(tail):
+                  archive_args.extend(["-p", tail[i + 1]])
+                  i += 2
+              elif tok in ("-E", "--filterset") and i + 1 < len(tail):
+                  run_args.extend(["-E", tail[i + 1]])
+                  i += 2
+              elif tok.startswith("--filterset="):
+                  run_args.append(tok)
+                  i += 1
+              elif tok == "--":
+                  run_args.extend(tail[i:])
+                  break
+              elif not tok.startswith("-"):
+                  run_args.append(tok)
+                  i += 1
+              else:
+                  # Unrecognized Cargo build-time flag: fail closed to full workspace.
+                  write_plan("full", ["--workspace"], [], f"unsupported flag {tok}")
+                  raise SystemExit(0)
+
+          if not archive_args:
+              write_plan("full", ["--workspace"], [], "no package scope in narrowed command")
+              raise SystemExit(0)
+
+          write_plan("impacted", archive_args, run_args, suite.get("reason") or "symbol-impacted")
+          PY
       - name: Build nextest archive
-        run: cargo nextest archive --workspace --locked --archive-file /tmp/tests.tar.zst
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess
+          plan = json.load(open("/tmp/impact-args.json"))
+          cmd = ["cargo", "nextest", "archive", *plan["archive_args"], "--locked", "--archive-file", "/tmp/tests.tar.zst"]
+          print("Running:", " ".join(cmd))
+          subprocess.run(cmd, check=True)
+          PY
       - uses: actions/upload-artifact@v7
+        if: steps.plan.outputs.mode != 'skip'
         with:
           name: rust-nextest-archive
-          path: /tmp/tests.tar.zst
+          path: |
+            /tmp/tests.tar.zst
+            /tmp/impact-args.json
           retention-days: 1
           compression-level: 0
 
-  # Fan out workspace unit + integration + E2E tests across 6 parallel 4-vCPU runners.
+  # Fan out workspace (or impacted PR) unit + integration + E2E tests across 6 parallel 4-vCPU runners.
   rust-test:
-    needs: rust-build
+    needs: [changes, rust-build]
+    if: needs.changes.outputs.rust_scope != 'none' && needs.rust-build.outputs.mode != 'skip'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -200,27 +350,66 @@ jobs:
       - name: Install pytest for Python E2E tests
         run: python3 -m pip install --quiet pytest
       - name: Run test shard ${{ matrix.shard }}/6
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          cargo nextest run \
-            --profile ci \
-            --archive-file /tmp/tests.tar.zst \
-            --workspace-remap . \
-            --extract-to . \
-            --extract-overwrite \
-            --partition hash:${{ matrix.shard }}/6 \
-            --no-fail-fast
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          plan = json.load(open("/tmp/impact-args.json"))
+          shard = os.environ["SHARD"]
+          cmd = [
+              "cargo", "nextest", "run",
+              "--profile", "ci",
+              "--archive-file", "/tmp/tests.tar.zst",
+              "--workspace-remap", ".",
+              "--extract-to", ".",
+              "--extract-overwrite",
+              "--partition", f"hash:{shard}/6",
+              "--no-fail-fast",
+          ]
+          if plan.get("mode") == "impacted":
+              cmd.append("--no-tests=pass")
+              cmd.extend(plan.get("run_args", []))
+          print("Running:", " ".join(cmd))
+          raise SystemExit(subprocess.run(cmd).returncode)
+          PY
 
   # Required-check aggregator preserving the `rust` status context for branch protection.
   rust:
-    needs: [rust-lint, rust-build, rust-test]
+    needs: [changes, rust-lint, rust-build, rust-test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify all Rust CI jobs succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_SCOPE: ${{ needs.changes.outputs.rust_scope }}
+          RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_BUILD_RESULT: ${{ needs.rust-build.result }}
+          RUST_BUILD_MODE: ${{ needs.rust-build.outputs.mode }}
+          RUST_TEST_RESULT: ${{ needs.rust-test.result }}
         run: |
-          if [[ "${{ needs.rust-lint.result }}" != "success" || "${{ needs.rust-build.result }}" != "success" || "${{ needs.rust-test.result }}" != "success" ]]; then
-            echo "::error::rust-lint=${{ needs.rust-lint.result }} rust-build=${{ needs.rust-build.result }} rust-test=${{ needs.rust-test.result }}"
+          set -euo pipefail
+          if [[ "$CHANGES_RESULT" != "success" || "$RUST_LINT_RESULT" != "success" ]]; then
+            echo "::error::changes=$CHANGES_RESULT rust-lint=$RUST_LINT_RESULT"
+            exit 1
+          fi
+          if [[ "$RUST_SCOPE" == "none" ]]; then
+            echo "Non-Rust PR: rust-lint passed and rust-build/rust-test cleanly skipped."
+            exit 0
+          fi
+          if [[ "$RUST_BUILD_RESULT" != "success" ]]; then
+            echo "::error::rust-build=$RUST_BUILD_RESULT"
+            exit 1
+          fi
+          if [[ "$RUST_BUILD_MODE" == "skip" && "$RUST_TEST_RESULT" == "skipped" ]]; then
+            echo "No Rust suite impacted: rust-lint passed and rust-test cleanly skipped."
+            exit 0
+          fi
+          if [[ "$RUST_TEST_RESULT" != "success" ]]; then
+            echo "::error::rust-test=$RUST_TEST_RESULT"
             exit 1
           fi
 
@@ -320,8 +509,10 @@ jobs:
           cargo test -p sace-server --lib blob_store --locked
 
   windows-check:
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned toolchain
@@ -331,14 +522,41 @@ jobs:
         with:
           shared-key: windows-check
           cache-on-failure: true
-      - name: Workspace check (Windows)
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            adapters/ts/package-lock.json
+            adapters/sfc/package-lock.json
+      - name: Build TS adapter
+        working-directory: adapters/ts
         shell: bash
-        run: cargo check --workspace --all-targets --locked
-      - name: Host & TLS tests (Windows)
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Expose pinned tsgo/tsc on PATH for TS LSP/validation tests
         shell: bash
-        run: |
-          cargo test -p sace-host --locked
-          cargo test -p sace-server --lib blob_store --locked
+        run: cygpath -w "$PWD/adapters/ts/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Build SFC adapter
+        working-directory: adapters/sfc
+        shell: bash
+        run: npm ci --no-audit --no-fund && npm run build
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install pytest for Python E2E tests
+        shell: bash
+        run: python -m pip install --quiet pytest
+      - name: Full Rust workspace test suite (Windows, #134)
+        shell: bash
+        run: cargo nextest run --workspace --exclude sace-sim --locked --no-fail-fast
+      - name: TS adapter unit tests (Windows, #134)
+        working-directory: adapters/ts
+        shell: bash
+        run: npm test
+      - name: Python adapter unit tests (Windows, #134)
+        shell: bash
+        run: python -B -m unittest adapters/py/test_sace_adapter_py.py
 
   lean4:
     needs: changes
