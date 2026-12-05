@@ -1077,11 +1077,14 @@ impl McpServer {
                 .map_or(default_limit, usize_param),
         };
 
-        let limit = filter.limit;
+        let limit = filter.limit.min(MAX_RESULT_LIMIT);
         let count_results = params["count_results"] == true;
-        if count_results {
-            filter.limit = usize::MAX;
-        }
+        let count_cap = limit.max(MAX_COUNT_SCAN);
+        filter.limit = if count_results {
+            count_cap.saturating_add(1)
+        } else {
+            limit
+        };
         let snap_id = Self::head_snapshot_id(store, ref_name)?;
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
@@ -1101,7 +1104,8 @@ impl McpServer {
             }
         }
 
-        let total = ranked.len();
+        let total_capped = count_results && ranked.len() > count_cap;
+        let total = ranked.len().min(count_cap);
         ranked.truncate(limit);
         let refs: Vec<&SymbolVersion> = ranked.iter().map(|(sv, _)| sv).collect();
         let locs = Self::hit_locations(store, adapter, &snap_id, &refs)?;
@@ -1124,7 +1128,10 @@ impl McpServer {
         if count_results {
             result["returned"] = json!(hits.len());
             result["total"] = json!(total);
-            result["truncated"] = json!(hits.len() < total);
+            result["truncated"] = json!(total_capped || hits.len() < total);
+            if total_capped {
+                result["total_capped"] = json!(true);
+            }
         }
         self.attach_dep_hits(store, params, &queries, result)
     }
@@ -3421,6 +3428,11 @@ fn grep_hits(
         .collect()
 }
 
+/// Hard ceiling on decoded symbols for `count_results` scans (bounds memory/decompression).
+const MAX_COUNT_SCAN: usize = 500;
+/// Hard ceiling on a single `search_symbols` / `grep_graph` response limit.
+const MAX_RESULT_LIMIT: usize = 2_000;
+
 fn grep_graph_at(
     store: &dyn ObjectStore,
     adapter: &dyn LanguageAdapter,
@@ -3436,14 +3448,20 @@ fn grep_graph_at(
     let snap_id = McpServer::head_snapshot_id(store, ref_name)?;
     let Some(patterns) = batch else {
         let pattern = str_param(params, "pattern").unwrap_or_default();
-        let limit = limit.unwrap_or(100);
+        let limit = limit.unwrap_or(100).min(MAX_RESULT_LIMIT);
         let count_results = params["count_results"] == true;
-        let fetch_limit = if count_results { usize::MAX } else { limit };
+        let count_cap = limit.max(MAX_COUNT_SCAN);
+        let fetch_limit = if count_results {
+            count_cap.saturating_add(1)
+        } else {
+            limit
+        };
         let mut matched = grep_candidates(store, &snap_id, pattern, path_prefix, fetch_limit)?;
         if count_results {
             matched.retain(|symbol| symbol.body.lines().any(|line| line.contains(pattern)));
         }
-        let total = matched.len();
+        let total_capped = count_results && matched.len() > count_cap;
+        let total = matched.len().min(count_cap);
         matched.truncate(limit);
         let refs: Vec<&SymbolVersion> = matched.iter().collect();
         let locs = McpServer::hit_locations(store, adapter, &snap_id, &refs)?;
@@ -3452,7 +3470,10 @@ fn grep_graph_at(
         if count_results {
             result["returned"] = json!(hits.len());
             result["total"] = json!(total);
-            result["truncated"] = json!(hits.len() < total);
+            result["truncated"] = json!(total_capped || hits.len() < total);
+            if total_capped {
+                result["total_capped"] = json!(true);
+            }
         }
         return Ok(result);
     };

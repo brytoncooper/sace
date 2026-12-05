@@ -1570,9 +1570,13 @@ fn render(command: &str, body: &Value, passed: bool, json_output: bool) -> Rende
         && last["truncated"] == true
         && let (Some(returned), Some(total)) = (last["returned"].as_u64(), last["total"].as_u64())
     {
-        let _ = write!(out, "... showing {returned} of {total} total");
+        let capped = last["total_capped"] == true;
+        let plus = if capped { "+" } else { "" };
+        let _ = write!(out, "... showing {returned} of {total}{plus} total");
         if last.get("continuation_hint").is_some() {
             let _ = writeln!(out, " (response budget; narrow with --prefix <dir>)");
+        } else if capped {
+            let _ = writeln!(out, " (narrow with --prefix <dir>)");
         } else {
             let _ = writeln!(out, " (pass --limit {total} or narrow with --prefix <dir>)");
         }
@@ -2985,6 +2989,19 @@ mod ux_307_tests {
             rendered
                 .stdout
                 .contains("showing 1 of 3 total (pass --limit 3")
+        );
+
+        let capped = json!({"result": {"steps": [{"result": {
+            "matches": [{"name": "a", "kind": "fn", "path": "src/lib.rs"}],
+            "returned": 1, "total": 500, "total_capped": true, "truncated": true
+        }}]}});
+        let rendered_capped = render("search", &capped, true, false);
+        assert!(
+            rendered_capped
+                .stdout
+                .contains("showing 1 of 500+ total (narrow with --prefix <dir>)"),
+            "{}",
+            rendered_capped.stdout
         );
     }
 

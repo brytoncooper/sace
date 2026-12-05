@@ -755,7 +755,8 @@ fn normalize_targets<D: FnMut(&str, Value) -> ToolResponse>(
             && !target.starts_with("sym_")
             && !target.starts_with("dep:")
             && !target.contains("::")
-            && !looks_like_container_path(target)
+            && !target.contains('/')
+            && !target.contains('\\')
         {
             args.insert("resolve_name".into(), json!(true));
         }
@@ -4520,6 +4521,231 @@ mod target_resolution_314_tests {
             json!(["sym_1"])
         );
     }
+
+    #[test]
+    fn add_inventory_stats_omits_physical_lines_when_projection_fails() {
+        use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode};
+        use sace_model::{
+            Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot, SymbolId,
+            SymbolVersion,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        struct RejectProjectAdapter;
+        impl LanguageAdapter for RejectProjectAdapter {
+            fn language(&self) -> &'static str {
+                "reject"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::StaticSound
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Identical
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Err("unsupported language".into())
+            }
+        }
+
+        let mut store = MemoryStore::new();
+        let mut snap = Snapshot::default();
+        let mut ctr = Container::new("ctr_1", "unknown-lang", "file", "notes/custom.xyz", false);
+        ctr.members = vec!["sym_1".into(), "sym_2".into()];
+        ctr.rehash();
+        snap.containers.insert("ctr_1".into(), ctr.clone());
+        let mk = |id: &str, kind: &str| SymbolVersion {
+            symbol_id: id.into(),
+            alive: true,
+            language: "unknown-lang".into(),
+            kind: kind.into(),
+            display_name: id.into(),
+            namespace: "value".into(),
+            container_id: "ctr_1".into(),
+            parent_id: None,
+            visibility: "public".into(),
+            body: "x".into(),
+            doc: String::new(),
+            contract: Contract::new("unknown-lang", ""),
+            refs: BTreeSet::new(),
+            order_rank: 1,
+            body_hash: String::new(),
+            version_hash: String::new(),
+            body_commit: String::new(),
+            meta_commit: String::new(),
+            last_commit: String::new(),
+            sym_ver: 1,
+            source_line: None,
+        };
+        snap.symbols.insert("sym_1".into(), mk("sym_1", "function"));
+        snap.symbols.insert("sym_2".into(), mk("sym_2", "trivia"));
+        snap.snapshot_id = "inv-snap".into();
+        let snap_id = store.put_snapshot(snap).expect("put snapshot");
+
+        let mut item = json!({ "path": "notes/custom.xyz" });
+        super::add_inventory_stats(&store, &RejectProjectAdapter, &snap_id, &ctr, &mut item)
+            .expect("inventory stats must not fail when projection fails");
+        assert_eq!(item["entries"], 2);
+        assert_eq!(item["declarations"], 1);
+        assert_eq!(item["synthetic"], 1);
+        assert!(item.get("physical_lines").is_none());
+    }
+
+    #[test]
+    fn count_results_is_bounded_and_sets_total_capped_above_scan_ceiling() {
+        use sace_engine::{CompatClass, LanguageAdapter, MemoryStore, ObjectStore, SoundnessMode};
+        use sace_model::{
+            Commit, Container, ContainerId, Contract, Diagnostic, ProjectedContainer, Snapshot,
+            SymbolId, SymbolVersion,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        struct StubAdapter;
+        impl LanguageAdapter for StubAdapter {
+            fn language(&self) -> &'static str {
+                "stub"
+            }
+            fn soundness_mode(&self) -> SoundnessMode {
+                SoundnessMode::StaticSound
+            }
+            fn compute_derived_writes(
+                &self,
+                _: &Snapshot,
+                _: &BTreeMap<SymbolId, SymbolVersion>,
+            ) -> BTreeMap<SymbolId, SymbolVersion> {
+                BTreeMap::new()
+            }
+            fn classify_compat(&self, _: &Contract, _: &Contract) -> CompatClass {
+                CompatClass::Identical
+            }
+            fn impacted(&self, _: &Snapshot, _: &SymbolId) -> BTreeSet<SymbolId> {
+                BTreeSet::new()
+            }
+            fn validate_scoped(
+                &self,
+                _: &Snapshot,
+                _: &BTreeSet<SymbolId>,
+            ) -> Result<(), Vec<Diagnostic>> {
+                Ok(())
+            }
+            fn project_container(
+                &self,
+                _: &Snapshot,
+                _: &ContainerId,
+            ) -> Result<ProjectedContainer, String> {
+                Ok(ProjectedContainer {
+                    files: BTreeMap::new(),
+                    maps: BTreeMap::new(),
+                })
+            }
+        }
+
+        let mut store = MemoryStore::new();
+        let mut snap = Snapshot::default();
+        let mut members = Vec::new();
+        for i in 0..520usize {
+            let sid = format!("sym_{i:04}");
+            members.push(sid.clone());
+            snap.symbols.insert(
+                sid.clone(),
+                SymbolVersion {
+                    symbol_id: sid,
+                    alive: true,
+                    language: "rust".into(),
+                    kind: "function".into(),
+                    display_name: format!("alpha_{i:04}"),
+                    namespace: "value".into(),
+                    container_id: "ctr_1".into(),
+                    parent_id: None,
+                    visibility: "public".into(),
+                    body: format!("fn alpha_{i:04}() {{ /* needle */ }}"),
+                    doc: String::new(),
+                    contract: Contract::new("rust", ""),
+                    refs: BTreeSet::new(),
+                    order_rank: i as u64,
+                    body_hash: String::new(),
+                    version_hash: String::new(),
+                    body_commit: String::new(),
+                    meta_commit: String::new(),
+                    last_commit: String::new(),
+                    sym_ver: 1,
+                    source_line: None,
+                },
+            );
+        }
+        let mut ctr = Container::new("ctr_1", "rust", "file", "src/lib.rs", false);
+        ctr.members = members;
+        ctr.rehash();
+        snap.containers.insert("ctr_1".into(), ctr);
+        snap.snapshot_id = "count-snap".into();
+        let snap_id = store.put_snapshot(snap).expect("put snapshot");
+        let commit = Commit::new(vec![], snap_id.clone(), "test", 0, BTreeSet::new());
+        store.put_commit(commit.clone()).expect("commit");
+        store.cas_ref("main", None, commit.commit_id).expect("ref");
+
+        let mut server = crate::McpServer::new(2, 16);
+        let adapter = StubAdapter;
+        let search_reply = server.handle(
+            &mut store,
+            &adapter,
+            &crate::ToolRequest {
+                tool: "search_symbols".into(),
+                params: json!({ "query": "alpha_", "limit": 5, "count_results": true, "ref": "main" }),
+                session_id: "test".into(),
+            },
+        );
+        assert!(search_reply.ok, "{}", search_reply.result);
+        assert_eq!(search_reply.result["returned"], 5);
+        assert_eq!(search_reply.result["total"], 500);
+        assert_eq!(search_reply.result["total_capped"], true);
+        assert_eq!(search_reply.result["truncated"], true);
+
+        let grep_reply = server.handle(
+            &mut store,
+            &adapter,
+            &crate::ToolRequest {
+                tool: "grep_graph".into(),
+                params: json!({ "pattern": "needle", "limit": 5, "count_results": true, "ref": "main" }),
+                session_id: "test".into(),
+            },
+        );
+        assert!(grep_reply.ok, "{}", grep_reply.result);
+        assert_eq!(grep_reply.result["returned"], 5);
+        assert_eq!(grep_reply.result["total"], 500);
+        assert_eq!(grep_reply.result["total_capped"], true);
+        assert_eq!(grep_reply.result["truncated"], true);
+
+        // Bare caller resolution must fail closed when candidate scan hits cap instead of
+        // silently picking an incomplete subset or scanning unboundedly.
+        let err = super::resolve_caller_name(
+            &store,
+            &snap_id,
+            None,
+            &json!({ "symbol_id": "alpha_", "resolve_name": true }),
+        )
+        .expect_err("capped scan must refuse");
+        assert!(err.contains("too many symbols"), "{err}");
+    }
 }
 
 fn is_synthetic_entry(kind: &str) -> bool {
@@ -4541,20 +4767,20 @@ pub(crate) fn add_inventory_stats(
         .iter()
         .filter(|member| is_synthetic_entry(&member.kind))
         .count();
-    let projected =
-        crate::tx_reads::project_members(store, adapter, snapshot, None, container, &members)?;
-    let source = projected.files.get(&container.path_meta).ok_or_else(|| {
-        format!(
-            "projection did not return source for {}",
-            container.path_meta
-        )
-    })?;
     item["entries"] = json!(entries);
     item["declarations"] = json!(entries - synthetic);
     item["synthetic"] = json!(synthetic);
-    item["physical_lines"] = json!(source.lines().count());
+    if let Ok(projected) =
+        crate::tx_reads::project_members(store, adapter, snapshot, None, container, &members)
+        && let Some(source) = projected.files.get(&container.path_meta)
+    {
+        item["physical_lines"] = json!(source.lines().count());
+    }
     Ok(())
 }
+
+/// Hard ceiling on candidate symbols decoded while resolving a bare `callers` display name.
+const MAX_CALLER_NAME_SCAN: usize = 256;
 
 pub(crate) fn resolve_caller_name(
     store: &dyn ObjectStore,
@@ -4582,10 +4808,11 @@ pub(crate) fn resolve_caller_name(
             &sace_engine::search::SearchFilter {
                 path_prefix: None,
                 kind: None,
-                limit: usize::MAX,
+                limit: MAX_CALLER_NAME_SCAN,
             },
         )
         .map_err(|error| error.to_string())?;
+    let scan_capped = base.len() >= MAX_CALLER_NAME_SCAN;
     let mut matches: Vec<_> = base
         .iter()
         .filter(|symbol| tx.is_none_or(|tx| !tx.writes.contains_key(&symbol.symbol_id)))
@@ -4598,6 +4825,11 @@ pub(crate) fn resolve_caller_name(
         })
         .collect();
     match matches.as_slice() {
+        [] | [_] if scan_capped => {
+            return Err(format!(
+                "too many symbols matching `{name}` to resolve uniquely; retry with path::{name} or a symbol ID"
+            ));
+        }
         [] => return Err(format!("no live declaration named `{name}`")),
         [symbol] => return Ok(symbol.symbol_id.clone()),
         _ => {}
@@ -4640,8 +4872,11 @@ pub(crate) fn resolve_caller_name(
 }
 
 fn update_returned_count(result: &mut Value, field: &str) {
-    if result["total"].is_u64() {
+    if let Some(total) = result["total"].as_u64() {
         let returned = result[field].as_array().map_or(0, Vec::len);
         result["returned"] = json!(returned);
+        if (returned as u64) < total || result["total_capped"] == true {
+            result["truncated"] = json!(true);
+        }
     }
 }
