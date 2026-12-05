@@ -42,6 +42,7 @@ jobs:
       - id: filter
         shell: bash
         run: |
+          set -euo pipefail
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             base_sha="${{ github.event.pull_request.base.sha }}"
           elif [[ "${{ github.event_name }}" == "merge_group" ]]; then
@@ -63,10 +64,12 @@ jobs:
             # Merge queue always runs the full workspace --profile ci sweep (#295).
             rust_scope="full"
             windows="true"
-          elif [[ $(has '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.config/nextest\.toml|\.cargo/|\.github/workflows/ci\.yml|sace\.toml)$') == "true" ]]; then
+          elif [[ $(has '^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.config/nextest\.toml|\.cargo/|\.github/(workflows/|ISSUE_TEMPLATE/)|sace\.toml|clippy\.toml|deny\.toml|rustfmt\.toml|mutants\.toml|\.gitignore|fuzz/Cargo\.toml|assets/|adapters/)') == "true" ]]; then
+            # Global inputs, embedded assets, repo configs tested by sace-adapter-config, and
+            # external adapter sidecars always trigger the full workspace Rust suite.
             rust_scope="full"
             windows="true"
-          elif [[ $(has '^(crates/|xtask/|adapters/(ts|py|rs|sfc|quint)/)') == "true" ]]; then
+          elif [[ $(has '^(crates/|xtask/)') == "true" ]]; then
             rust_scope="impacted"
             windows="true"
           else
@@ -199,18 +202,28 @@ jobs:
                   check=True,
               )
               report = json.loads(proc.stdout)
+              if not isinstance(report, dict):
+                  raise ValueError(f"expected JSON object, got {type(report).__name__}")
+              raw_suites = report.get("suites")
+              if not isinstance(raw_suites, list):
+                  raise ValueError("missing suites list in impact report")
+              suites = [s for s in raw_suites if isinstance(s, dict) and s.get("name") == "rust"]
           except Exception as exc:
               print(f"::warning::sace impacted-tests fell back to full suite: {exc}")
               write_plan("full", ["--workspace"], [], f"impact-error: {exc}")
               raise SystemExit(0)
 
-          suites = [s for s in report.get("suites", []) if s.get("name") == "rust"]
           if not suites:
-              write_plan("skip", [], [], "no rust suite impacted")
+              # `rust_scope == "impacted"` only runs when `crates/` or `xtask/` changed;
+              # fail closed to full workspace rather than silently skipping Rust tests.
+              write_plan("full", ["--workspace"], [], "empty rust suite selection (fail-closed)")
               raise SystemExit(0)
 
           suite = suites[0]
-          argv = suite.get("argv", [])
+          argv = suite.get("argv")
+          if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
+              write_plan("full", ["--workspace"], [], "malformed argv in impact report")
+              raise SystemExit(0)
           if argv[:3] == ["cargo", "nextest", "run"]:
               tail = argv[3:]
           else:
@@ -370,25 +383,33 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Verify all Rust CI jobs succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_SCOPE: ${{ needs.changes.outputs.rust_scope }}
+          RUST_LINT_RESULT: ${{ needs.rust-lint.result }}
+          RUST_BUILD_RESULT: ${{ needs.rust-build.result }}
+          RUST_BUILD_MODE: ${{ needs.rust-build.outputs.mode }}
+          RUST_TEST_RESULT: ${{ needs.rust-test.result }}
         run: |
-          if [[ "${{ needs.changes.result }}" != "success" || "${{ needs.rust-lint.result }}" != "success" ]]; then
-            echo "::error::changes=${{ needs.changes.result }} rust-lint=${{ needs.rust-lint.result }}"
+          set -euo pipefail
+          if [[ "$CHANGES_RESULT" != "success" || "$RUST_LINT_RESULT" != "success" ]]; then
+            echo "::error::changes=$CHANGES_RESULT rust-lint=$RUST_LINT_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.changes.outputs.rust_scope }}" == "none" ]]; then
+          if [[ "$RUST_SCOPE" == "none" ]]; then
             echo "Non-Rust PR: rust-lint passed and rust-build/rust-test cleanly skipped."
             exit 0
           fi
-          if [[ "${{ needs.rust-build.result }}" != "success" ]]; then
-            echo "::error::rust-build=${{ needs.rust-build.result }}"
+          if [[ "$RUST_BUILD_RESULT" != "success" ]]; then
+            echo "::error::rust-build=$RUST_BUILD_RESULT"
             exit 1
           fi
-          if [[ "${{ needs.rust-build.outputs.mode }}" == "skip" && "${{ needs.rust-test.result }}" == "skipped" ]]; then
+          if [[ "$RUST_BUILD_MODE" == "skip" && "$RUST_TEST_RESULT" == "skipped" ]]; then
             echo "No Rust suite impacted: rust-lint passed and rust-test cleanly skipped."
             exit 0
           fi
-          if [[ "${{ needs.rust-test.result }}" != "success" ]]; then
-            echo "::error::rust-test=${{ needs.rust-test.result }}"
+          if [[ "$RUST_TEST_RESULT" != "success" ]]; then
+            echo "::error::rust-test=$RUST_TEST_RESULT"
             exit 1
           fi
 
@@ -535,7 +556,7 @@ jobs:
         run: npm test
       - name: Python adapter unit tests (Windows, #134)
         shell: bash
-        run: python -I -B -m unittest adapters/py/test_sace_adapter_py.py
+        run: python -B -m unittest adapters/py/test_sace_adapter_py.py
 
   lean4:
     needs: changes
