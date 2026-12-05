@@ -20,9 +20,17 @@ pub(super) fn lock(home: &Path) -> super::Result<File> {
     Ok(file)
 }
 
-/// The local daemon's repository listing, or why it is not reachable.
+/// The local daemon's repository listing and runtime diagnostics, or why it is not reachable.
 pub(super) async fn status(home: &Path) -> super::Result<Value> {
-    LocalDaemonClient::local(home)?.probe().await
+    let client = LocalDaemonClient::local(home)?;
+    let mut reply = client.probe().await?;
+    if let Ok(Ok(diagnostics)) =
+        tokio::time::timeout(Duration::from_secs(5), client.get("/v1/health/diagnostics")).await
+        && let Some(obj) = reply.as_object_mut()
+    {
+        obj.insert("diagnostics".into(), diagnostics);
+    }
+    Ok(reply)
 }
 
 pub(super) async fn down(home: &Path) -> super::Result<()> {

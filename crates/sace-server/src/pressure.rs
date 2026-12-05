@@ -86,6 +86,186 @@ pub fn parse_cgroup_memory_current(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok()
 }
 
+/// Complete OS and cgroup memory breakdown for diagnostics and pressure sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    /// Host `/proc/meminfo` reading, when available.
+    pub host: Option<MemInfo>,
+    /// Binding cgroup memory breakdown, when running under a cgroup memory controller.
+    pub cgroup: Option<CgroupMemorySnapshot>,
+    /// Combined pressure sample derived from `host`, `cgroup`, and PSI, when `host` is readable.
+    pub sample: Option<PressureSample>,
+}
+
+impl MemorySnapshot {
+    /// Capture a complete host + cgroup memory breakdown from `sampler` for diagnostics
+    /// (e.g. `/v1/health/diagnostics`).
+    #[must_use]
+    pub fn capture(sampler: &SystemPressureSampler) -> Self {
+        let host = sampler.read_meminfo();
+        let cgroup = sampler.read_cgroup_memory();
+        let sample = host.map(|mem| {
+            combine_sample_with_cgroup(
+                mem,
+                cgroup,
+                sampler.read_psi("memory"),
+                sampler.read_psi("cpu"),
+            )
+        });
+        Self {
+            host,
+            cgroup,
+            sample,
+        }
+    }
+}
+
+/// Structured breakdown of the binding cgroup's memory accounting (bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupMemorySnapshot {
+    /// Whether the reading came from cgroup v2 or cgroup v1.
+    pub version: CgroupVersion,
+    /// Hard limit (`memory.max` on v2, `memory.limit_in_bytes` on v1).
+    pub memory_max: CgroupMemoryMax,
+    /// Soft/throttle limit (`memory.high` on v2; `None` on v1 or when absent).
+    pub memory_high: Option<CgroupMemoryMax>,
+    /// Tighter effective limit combining `memory_max` and `memory_high`.
+    pub effective_limit: CgroupMemoryMax,
+    /// Raw current usage (`memory.current` on v2, `memory.usage_in_bytes` on v1), bytes.
+    pub current_bytes: Option<u64>,
+    /// Reclaimable counters parsed from `memory.stat`, when readable.
+    pub stat: Option<CgroupMemoryStat>,
+    /// Effective working-set memory (`current_bytes - reclaimable_bytes`), bytes.
+    pub working_set_bytes: Option<u64>,
+}
+
+/// Combine cgroup v2 `memory.max` and optional `memory.high` into the tighter effective limit.
+///
+/// A `memory.high` of `Unlimited` (`"max"`), `0`, or `None` never overrides `memory.max`. When
+/// `memory.max` is `Unlimited` and `memory.high` is a positive byte limit, `memory.high` governs
+/// so kernel throttling pressure is visible before OOM.
+#[must_use]
+pub const fn effective_cgroup_limit(
+    memory_max: CgroupMemoryMax,
+    memory_high: Option<CgroupMemoryMax>,
+) -> CgroupMemoryMax {
+    match (memory_max, memory_high) {
+        (CgroupMemoryMax::Bytes(max), Some(CgroupMemoryMax::Bytes(high))) if high > 0 => {
+            if high < max {
+                CgroupMemoryMax::Bytes(high)
+            } else {
+                CgroupMemoryMax::Bytes(max)
+            }
+        }
+        (CgroupMemoryMax::Unlimited, Some(CgroupMemoryMax::Bytes(high))) if high > 0 => {
+            CgroupMemoryMax::Bytes(high)
+        }
+        (limit, _) => limit,
+    }
+}
+
+/// Compute cgroup working-set memory in bytes: `current_bytes` minus reclaimable page cache and
+/// slab (`inactive_file + slab_reclaimable`), clamped at `0` via `saturating_sub`.
+///
+/// Matches Linux `MemAvailable` and Kubernetes `container_memory_working_set_bytes` so clean
+/// build page cache never triggers false memory pressure. When `stat` is `None`, falls back
+/// monotonically to `current_bytes`.
+#[must_use]
+pub const fn cgroup_working_set_bytes(current_bytes: u64, stat: Option<CgroupMemoryStat>) -> u64 {
+    match stat {
+        Some(stat) => current_bytes.saturating_sub(stat.reclaimable_bytes()),
+        None => current_bytes,
+    }
+}
+
+/// Parse reclaimable page cache from cgroup v1 `memory.stat` (bytes): prefers the hierarchical
+/// `total_inactive_file` counter and falls back to `inactive_file` when absent. Malformed lines
+/// are skipped and missing keys default to `0`.
+#[must_use]
+pub fn parse_cgroup_v1_memory_stat(text: &str) -> CgroupMemoryStat {
+    let mut total_inactive_file = None;
+    let mut inactive_file = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        match key {
+            "total_inactive_file" => {
+                if let Ok(bytes) = value.parse::<u64>() {
+                    total_inactive_file = Some(bytes);
+                }
+            }
+            "inactive_file" => {
+                if let Ok(bytes) = value.parse::<u64>() {
+                    inactive_file = Some(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    CgroupMemoryStat {
+        inactive_file_bytes: total_inactive_file.or(inactive_file).unwrap_or(0),
+        slab_reclaimable_bytes: 0,
+    }
+}
+
+/// Parse reclaimable counters (`inactive_file` and `slab_reclaimable`, bytes) from cgroup v2
+/// `memory.stat`. Malformed lines are skipped and missing keys default to `0`.
+#[must_use]
+pub fn parse_cgroup_v2_memory_stat(text: &str) -> CgroupMemoryStat {
+    let mut stat = CgroupMemoryStat::default();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        match key {
+            "inactive_file" => {
+                if let Ok(bytes) = value.parse::<u64>() {
+                    stat.inactive_file_bytes = bytes;
+                }
+            }
+            "slab_reclaimable" => {
+                if let Ok(bytes) = value.parse::<u64>() {
+                    stat.slab_reclaimable_bytes = bytes;
+                }
+            }
+            _ => {}
+        }
+    }
+    stat
+}
+
+impl CgroupMemoryStat {
+    /// Total reclaimable bytes (`inactive_file + slab_reclaimable`), saturating on overflow.
+    #[must_use]
+    pub const fn reclaimable_bytes(self) -> u64 {
+        self.inactive_file_bytes
+            .saturating_add(self.slab_reclaimable_bytes)
+    }
+}
+
+/// Reclaimable page-cache and slab counters parsed from cgroup `memory.stat` (bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupMemoryStat {
+    /// Reclaimable inactive file-backed page cache (`inactive_file` on v2; `total_inactive_file`
+    /// falling back to `inactive_file` on v1).
+    pub inactive_file_bytes: u64,
+    /// Kernel reclaimable slab (`slab_reclaimable` on v2; `0` on v1).
+    pub slab_reclaimable_bytes: u64,
+}
+
+/// Which Linux cgroup hierarchy produced a [`CgroupMemorySnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupVersion {
+    /// Unified cgroup v2 hierarchy (`memory.max`, `memory.high`, `memory.current`, `memory.stat`).
+    V2,
+    /// Legacy cgroup v1 `memory` controller (`memory.limit_in_bytes`, `memory.usage_in_bytes`,
+    /// `memory.stat`).
+    V1,
+}
+
 /// The `some avg10` value of a PSI file (`/proc/pressure/memory`, `/proc/pressure/cpu`) in
 /// hundredths of a percent (`some avg10=12.34 ...` -> `1234`), capped at
 /// [`MAX_PSI_HUNDREDTHS`]. `None` without a parseable `some` line.
@@ -137,8 +317,8 @@ impl PressureSample {
     }
 }
 
-/// Combine the host reading with the cgroup v2 limit: a cgroup limit below the host RAM becomes
-/// the total, and its headroom (`memory.max - memory.current`) caps the available memory.
+/// Combine the host reading with the cgroup limit: a positive cgroup limit at or below host RAM
+/// becomes the total, and its working-set headroom (`limit - working_set`) caps available memory.
 pub fn combine_sample(
     host: MemInfo,
     cgroup_max: Option<CgroupMemoryMax>,
@@ -150,10 +330,11 @@ pub fn combine_sample(
     let mut available_mb = host.available_mb;
     if let Some(CgroupMemoryMax::Bytes(limit_bytes)) = cgroup_max {
         let limit_mb = limit_bytes / MIB;
-        if limit_mb < total_mb {
+        if limit_mb > 0 && limit_mb <= total_mb {
             total_mb = limit_mb;
-            let used_mb = cgroup_current_bytes.unwrap_or(0) / MIB;
-            available_mb = available_mb.min(limit_mb.saturating_sub(used_mb));
+            let used_bytes = cgroup_current_bytes.unwrap_or(0);
+            let headroom_mb = limit_bytes.saturating_sub(used_bytes) / MIB;
+            available_mb = available_mb.min(headroom_mb);
         }
     }
     PressureSample {
@@ -162,6 +343,24 @@ pub fn combine_sample(
         mem_psi_hundredths,
         cpu_psi_hundredths,
     }
+}
+
+/// Combine the host reading with a [`CgroupMemorySnapshot`] (using its `effective_limit` and
+/// reclaimable-adjusted `working_set_bytes`) and PSI readings.
+#[must_use]
+pub fn combine_sample_with_cgroup(
+    host: MemInfo,
+    cgroup: Option<CgroupMemorySnapshot>,
+    mem_psi_hundredths: u32,
+    cpu_psi_hundredths: u32,
+) -> PressureSample {
+    combine_sample(
+        host,
+        cgroup.map(|snap| snap.effective_limit),
+        cgroup.and_then(|snap| snap.working_set_bytes),
+        mem_psi_hundredths,
+        cpu_psi_hundredths,
+    )
 }
 
 /// Default `--memory-budget-mb`: `min(70% of host RAM, 80% of the cgroup v2 memory.max)`, the one
@@ -255,32 +454,72 @@ impl SystemPressureSampler {
 
     /// The memory limit binding this process (the tightest of its cgroup and ancestors).
     pub fn read_cgroup_max(&self) -> Option<CgroupMemoryMax> {
-        self.read_cgroup_memory().map(|(max, _)| max)
+        self.read_cgroup_memory().map(|snap| snap.effective_limit)
     }
 
-    /// `(limit, bytes in use)` of the cgroup whose limit binds this process: the tightest byte
-    /// limit among its cgroup v2 dir and ancestors, else among the v1 `memory` ones; `Unlimited`
-    /// when the files exist but set no limit; `None` without any cgroup memory file.
-    fn read_cgroup_memory(&self) -> Option<(CgroupMemoryMax, Option<u64>)> {
+    /// Structured memory breakdown of the cgroup whose effective limit binds this process: the
+    /// tightest limit among its cgroup v2 dir and ancestors (combining `memory.max` and
+    /// `memory.high` and subtracting `inactive_file + slab_reclaimable` from `memory.current`),
+    /// else among the v1 `memory` controller dirs (subtracting `total_inactive_file` or
+    /// `inactive_file` from `memory.usage_in_bytes`); `Unlimited` when files exist without a
+    /// limit; `None` without any cgroup memory files.
+    #[must_use]
+    pub fn read_cgroup_memory(&self) -> Option<CgroupMemorySnapshot> {
         let cgroups = read_text(&self.proc_root.join("self").join("cgroup"))
             .map(|text| parse_proc_self_cgroup(&text))
             .unwrap_or_default();
         let v2 = cgroup_dirs(&self.cgroup_root, cgroups.v2.as_deref())
             .into_iter()
             .filter_map(|dir| {
-                let max = parse_cgroup_memory_max(&read_text(&dir.join("memory.max"))?)?;
-                let current = read_text(&dir.join("memory.current"))
+                let memory_max = read_text(&dir.join("memory.max"))
+                    .and_then(|text| parse_cgroup_memory_max(&text));
+                let memory_high = read_text(&dir.join("memory.high"))
+                    .and_then(|text| parse_cgroup_memory_max(&text));
+                let memory_max = match (memory_max, memory_high) {
+                    (Some(max), _) => max,
+                    (None, Some(CgroupMemoryMax::Bytes(high))) if high > 0 => {
+                        CgroupMemoryMax::Unlimited
+                    }
+                    (None, _) => return None,
+                };
+                let effective_limit = effective_cgroup_limit(memory_max, memory_high);
+                let current_bytes = read_text(&dir.join("memory.current"))
                     .and_then(|text| parse_cgroup_memory_current(&text));
-                Some((max, current))
+                let stat = read_text(&dir.join("memory.stat"))
+                    .map(|text| parse_cgroup_v2_memory_stat(&text));
+                let working_set_bytes =
+                    current_bytes.map(|current| cgroup_working_set_bytes(current, stat));
+                Some(CgroupMemorySnapshot {
+                    version: CgroupVersion::V2,
+                    memory_max,
+                    memory_high,
+                    effective_limit,
+                    current_bytes,
+                    stat,
+                    working_set_bytes,
+                })
             });
         let v1_mount = self.cgroup_root.join("memory");
         let v1 = cgroup_dirs(&v1_mount, cgroups.v1_memory.as_deref())
             .into_iter()
             .filter_map(|dir| {
-                let max = parse_cgroup_v1_limit(&read_text(&dir.join("memory.limit_in_bytes"))?)?;
-                let current = read_text(&dir.join("memory.usage_in_bytes"))
+                let memory_max =
+                    parse_cgroup_v1_limit(&read_text(&dir.join("memory.limit_in_bytes"))?)?;
+                let current_bytes = read_text(&dir.join("memory.usage_in_bytes"))
                     .and_then(|text| parse_cgroup_memory_current(&text));
-                Some((max, current))
+                let stat = read_text(&dir.join("memory.stat"))
+                    .map(|text| parse_cgroup_v1_memory_stat(&text));
+                let working_set_bytes =
+                    current_bytes.map(|current| cgroup_working_set_bytes(current, stat));
+                Some(CgroupMemorySnapshot {
+                    version: CgroupVersion::V1,
+                    memory_max,
+                    memory_high: None,
+                    effective_limit: memory_max,
+                    current_bytes,
+                    stat,
+                    working_set_bytes,
+                })
             });
         tightest(v2).or_else(|| tightest(v1))
     }
@@ -295,13 +534,10 @@ impl SystemPressureSampler {
 impl PressureSampler for SystemPressureSampler {
     fn sample(&self) -> Option<PressureSample> {
         let host = self.read_meminfo()?;
-        let (max, current) = self
-            .read_cgroup_memory()
-            .map_or((None, None), |(max, current)| (Some(max), current));
-        Some(combine_sample(
+        let cgroup = self.read_cgroup_memory();
+        Some(combine_sample_with_cgroup(
             host,
-            max,
-            current,
+            cgroup,
             self.read_psi("memory"),
             self.read_psi("cpu"),
         ))
@@ -587,15 +823,19 @@ fn cgroup_dirs(mount: &Path, relative: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The reading with the lowest byte limit, else the first (unlimited) one.
-fn tightest(
-    readings: impl Iterator<Item = (CgroupMemoryMax, Option<u64>)>,
-) -> Option<(CgroupMemoryMax, Option<u64>)> {
-    readings.reduce(|best, next| match (best.0, next.0) {
-        (CgroupMemoryMax::Unlimited, CgroupMemoryMax::Bytes(_)) => next,
-        (CgroupMemoryMax::Bytes(a), CgroupMemoryMax::Bytes(b)) if b < a => next,
-        _ => best,
-    })
+/// The cgroup snapshot with the lowest effective byte limit (>= 1 MiB), else the first reading.
+fn tightest(readings: impl Iterator<Item = CgroupMemorySnapshot>) -> Option<CgroupMemorySnapshot> {
+    readings.reduce(
+        |best, next| match (best.effective_limit, next.effective_limit) {
+            (CgroupMemoryMax::Unlimited, CgroupMemoryMax::Bytes(b)) if b >= MIB => next,
+            (CgroupMemoryMax::Bytes(a), CgroupMemoryMax::Bytes(b))
+                if b >= MIB && (a < MIB || b < a) =>
+            {
+                next
+            }
+            _ => best,
+        },
+    )
 }
 
 /// Host RAM on Windows (bytes from CIM's `Win32_ComputerSystem`), read once at startup through
@@ -661,11 +901,14 @@ mod loop_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CgroupMemoryMax, FALLBACK_STATIC_BUDGET_MB, FakePressureSampler, MIB, MemInfo,
-        PressureController, PressureLevel, PressureSample, PressureSampler, PressureThresholds,
-        ProcCgroups, SystemPressureSampler, auto_static_budget_mb, combine_sample,
-        detect_static_budget_mb, parse_cgroup_memory_current, parse_cgroup_memory_max,
-        parse_cgroup_v1_limit, parse_meminfo, parse_proc_self_cgroup, parse_psi_some_avg10,
+        CgroupMemoryMax, CgroupMemoryStat, CgroupVersion, FALLBACK_STATIC_BUDGET_MB,
+        FakePressureSampler, MIB, MemInfo, MemorySnapshot, PressureController, PressureLevel,
+        PressureSample, PressureSampler, PressureThresholds, ProcCgroups, SystemPressureSampler,
+        auto_static_budget_mb, cgroup_working_set_bytes, combine_sample,
+        combine_sample_with_cgroup, detect_static_budget_mb, effective_cgroup_limit,
+        parse_cgroup_memory_current, parse_cgroup_memory_max, parse_cgroup_v1_limit,
+        parse_cgroup_v1_memory_stat, parse_cgroup_v2_memory_stat, parse_meminfo,
+        parse_proc_self_cgroup, parse_psi_some_avg10,
     };
     use crate::scheduler::{LaneScheduler, TestClass};
     use std::sync::Arc;
@@ -997,5 +1240,326 @@ mod tests {
         assert_eq!(fake.sample(), Some(s));
         let boxed: Box<dyn PressureSampler> = Box::new(fake);
         assert_eq!(boxed.sample(), Some(s));
+    }
+
+    #[test]
+    fn pressure_cgroup_v2_reclaimable_page_cache_never_triggers_red() {
+        let root = std::env::temp_dir().join(format!(
+            "sace-pressure-v2-cache-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+        std::fs::write(proc_root.join("meminfo"), MEMINFO).unwrap();
+        // 8 GiB cgroup limit, 99% current usage (8110 MiB), of which 76% is inactive_file
+        // and 8% is slab_reclaimable -> 15% working set (1228 MiB), ~85% available -> Green.
+        let limit_bytes = 8192 * MIB;
+        let current_bytes = 8110 * MIB;
+        let inactive_file_bytes = 6226 * MIB;
+        let slab_reclaimable_bytes = 656 * MIB;
+        std::fs::write(cgroup_root.join("memory.max"), format!("{limit_bytes}\n")).unwrap();
+        std::fs::write(
+            cgroup_root.join("memory.current"),
+            format!("{current_bytes}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            cgroup_root.join("memory.stat"),
+            format!(
+                "anon 1287651328\nfile 6800000000\ninactive_file {inactive_file_bytes}\nslab_reclaimable {slab_reclaimable_bytes}\nslab_unreclaimable 10485760\n"
+            ),
+        )
+        .unwrap();
+
+        let sampler = SystemPressureSampler::with_roots(&proc_root, &cgroup_root);
+        let got = sampler.sample().unwrap();
+        assert_eq!(got.mem_total_mb, 8192);
+        // Working set = 8110 - (6226 + 656) = 1228 MiB -> cgroup headroom = 6964 MiB (~85%).
+        assert_eq!(got.mem_available_mb, 6964);
+        assert_eq!(
+            PressureThresholds::default().classify(&got),
+            PressureLevel::Green,
+            "clean build page cache must never trigger pressure_red"
+        );
+        let snap = MemorySnapshot::capture(&sampler);
+        let cg = snap.cgroup.unwrap();
+        assert_eq!(cg.version, CgroupVersion::V2);
+        assert_eq!(cg.current_bytes, Some(current_bytes));
+        assert_eq!(cg.working_set_bytes, Some(1228 * MIB));
+        assert_eq!(snap.sample, Some(got));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pressure_cgroup_v2_high_anonymous_working_set_triggers_red() {
+        let root = std::env::temp_dir().join(format!(
+            "sace-pressure-v2-anon-red-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+        std::fs::write(proc_root.join("meminfo"), MEMINFO).unwrap();
+        // 8 GiB cgroup limit, 7680 MiB used, only 128 MiB reclaimable -> 7552 MiB working set
+        // (~92% used, ~7.8% available < 15% red threshold).
+        let limit_bytes = 8192 * MIB;
+        let current_bytes = 7680 * MIB;
+        let inactive_file_bytes = 100 * MIB;
+        let slab_reclaimable_bytes = 28 * MIB;
+        std::fs::write(cgroup_root.join("memory.max"), format!("{limit_bytes}\n")).unwrap();
+        std::fs::write(
+            cgroup_root.join("memory.current"),
+            format!("{current_bytes}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            cgroup_root.join("memory.stat"),
+            format!(
+                "anon {}\ninactive_file {inactive_file_bytes}\nslab_reclaimable {slab_reclaimable_bytes}\n",
+                7500 * MIB
+            ),
+        )
+        .unwrap();
+
+        let sampler = SystemPressureSampler::with_roots(&proc_root, &cgroup_root);
+        let got = sampler.sample().unwrap();
+        assert_eq!(got.mem_total_mb, 8192);
+        assert_eq!(got.mem_available_mb, 640);
+        assert_eq!(
+            PressureThresholds::default().classify(&got),
+            PressureLevel::Red
+        );
+
+        let scheduler = Arc::new(LaneScheduler::new(4096, 2));
+        let mut controller = PressureController::new(4096);
+        assert_eq!(
+            controller.tick_and_apply(Some(&got), &scheduler),
+            PressureLevel::Red
+        );
+        assert_eq!(controller.effective_budget_mb(), 0);
+        assert_eq!(
+            scheduler.try_admit_compile().unwrap_err().reason,
+            crate::scheduler::RejectReason::PressureRed
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pressure_cgroup_v1_total_inactive_file_and_stat_fallbacks() {
+        let root = std::env::temp_dir().join(format!(
+            "sace-pressure-v1-stat-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        let v1_mem = cgroup_root.join("memory");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(&v1_mem).unwrap();
+        std::fs::write(proc_root.join("meminfo"), MEMINFO).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "4:memory:/docker/abc\n").unwrap();
+
+        // 4 GiB limit, 4000 MiB raw usage (~97.6%).
+        let limit_bytes = 4096 * MIB;
+        let usage_bytes = 4000 * MIB;
+        std::fs::write(
+            v1_mem.join("memory.limit_in_bytes"),
+            format!("{limit_bytes}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            v1_mem.join("memory.usage_in_bytes"),
+            format!("{usage_bytes}\n"),
+        )
+        .unwrap();
+
+        // 1) Prefers hierarchical `total_inactive_file` (3300 MiB) over local `inactive_file`.
+        std::fs::write(
+            v1_mem.join("memory.stat"),
+            format!(
+                "inactive_file {}\ntotal_inactive_file {}\nrss {}\n",
+                200 * MIB,
+                3300 * MIB,
+                600 * MIB
+            ),
+        )
+        .unwrap();
+        let sampler = SystemPressureSampler::with_roots(&proc_root, &cgroup_root);
+        let snap = MemorySnapshot::capture(&sampler);
+        let cg = snap.cgroup.unwrap();
+        assert_eq!(cg.version, CgroupVersion::V1);
+        assert_eq!(cg.working_set_bytes, Some(700 * MIB));
+        let got = snap.sample.unwrap();
+        assert_eq!(got.mem_total_mb, 4096);
+        assert_eq!(got.mem_available_mb, 3396);
+        assert_eq!(
+            PressureThresholds::default().classify(&got),
+            PressureLevel::Green
+        );
+
+        // 2) Falls back to `inactive_file` when `total_inactive_file` is absent.
+        std::fs::write(
+            v1_mem.join("memory.stat"),
+            format!("inactive_file {}\nrss {}\n", 3000 * MIB, 900 * MIB),
+        )
+        .unwrap();
+        let fallback_local = sampler.sample().unwrap();
+        assert_eq!(fallback_local.mem_available_mb, 3096);
+        assert_eq!(
+            PressureThresholds::default().classify(&fallback_local),
+            PressureLevel::Green
+        );
+
+        // 3) Malformed `memory.stat` degrades monotonically to raw `usage_in_bytes`.
+        std::fs::write(
+            v1_mem.join("memory.stat"),
+            "total_inactive_file not_a_number\ninactive_file -5\ngarbage_only\n",
+        )
+        .unwrap();
+        let malformed = sampler.sample().unwrap();
+        assert_eq!(malformed.mem_available_mb, 96);
+        assert_eq!(
+            PressureThresholds::default().classify(&malformed),
+            PressureLevel::Red
+        );
+
+        // 4) Missing `memory.stat` degrades monotonically to raw `usage_in_bytes`.
+        std::fs::remove_file(v1_mem.join("memory.stat")).unwrap();
+        let missing_stat = MemorySnapshot::capture(&sampler);
+        assert_eq!(missing_stat.cgroup.unwrap().stat, None);
+        assert_eq!(
+            missing_stat.cgroup.unwrap().working_set_bytes,
+            Some(usage_bytes)
+        );
+        assert_eq!(missing_stat.sample.unwrap().mem_available_mb, 96);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pressure_cgroup_v2_memory_high_unlimited_and_saturation_edge_cases() {
+        let overflow_stat = CgroupMemoryStat {
+            inactive_file_bytes: u64::MAX,
+            slab_reclaimable_bytes: 4096,
+        };
+        assert_eq!(overflow_stat.reclaimable_bytes(), u64::MAX);
+        assert_eq!(cgroup_working_set_bytes(1024 * MIB, Some(overflow_stat)), 0);
+        assert_eq!(cgroup_working_set_bytes(1024 * MIB, None), 1024 * MIB);
+        assert_eq!(
+            parse_cgroup_v2_memory_stat("inactive_file bad\nslab_reclaimable 4096\n"),
+            CgroupMemoryStat {
+                inactive_file_bytes: 0,
+                slab_reclaimable_bytes: 4096,
+            }
+        );
+        assert_eq!(
+            parse_cgroup_v1_memory_stat("total_inactive_file 2048\ninactive_file 1024\n"),
+            CgroupMemoryStat {
+                inactive_file_bytes: 2048,
+                slab_reclaimable_bytes: 0,
+            }
+        );
+
+        assert_eq!(
+            effective_cgroup_limit(
+                CgroupMemoryMax::Unlimited,
+                Some(CgroupMemoryMax::Bytes(4096 * MIB))
+            ),
+            CgroupMemoryMax::Bytes(4096 * MIB)
+        );
+        assert_eq!(
+            effective_cgroup_limit(
+                CgroupMemoryMax::Bytes(8192 * MIB),
+                Some(CgroupMemoryMax::Bytes(4096 * MIB))
+            ),
+            CgroupMemoryMax::Bytes(4096 * MIB)
+        );
+        assert_eq!(
+            effective_cgroup_limit(
+                CgroupMemoryMax::Bytes(8192 * MIB),
+                Some(CgroupMemoryMax::Bytes(0))
+            ),
+            CgroupMemoryMax::Bytes(8192 * MIB)
+        );
+        assert_eq!(
+            effective_cgroup_limit(CgroupMemoryMax::Unlimited, Some(CgroupMemoryMax::Unlimited)),
+            CgroupMemoryMax::Unlimited
+        );
+
+        let host = MemInfo {
+            total_mb: 16_384,
+            available_mb: 12_000,
+        };
+        let zero_limit = combine_sample(host, Some(CgroupMemoryMax::Bytes(0)), Some(0), 0, 0);
+        assert_eq!(zero_limit.mem_total_mb, 16_384);
+        assert_eq!(zero_limit.mem_available_mb, 12_000);
+
+        // Monotonicity: increasing reclaimable page cache never reduces available memory.
+        let mut prev_avail = 0_u64;
+        for reclaimable_mb in (0..=8192_u64).step_by(256) {
+            let ws = cgroup_working_set_bytes(
+                8000 * MIB,
+                Some(CgroupMemoryStat {
+                    inactive_file_bytes: reclaimable_mb * MIB,
+                    slab_reclaimable_bytes: 0,
+                }),
+            );
+            let s = combine_sample(
+                host,
+                Some(CgroupMemoryMax::Bytes(8192 * MIB)),
+                Some(ws),
+                0,
+                0,
+            );
+            assert!(
+                s.mem_available_mb >= prev_avail,
+                "available_mb must be monotonic as reclaimable cache grows"
+            );
+            prev_avail = s.mem_available_mb;
+        }
+
+        // End-to-end `memory.max == "max"` with tighter `memory.high` + snapshot race.
+        let root = std::env::temp_dir().join(format!(
+            "sace-pressure-v2-high-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+        std::fs::write(proc_root.join("meminfo"), MEMINFO).unwrap();
+        std::fs::write(cgroup_root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(cgroup_root.join("memory.high"), format!("{}\n", 4096 * MIB)).unwrap();
+        std::fs::write(
+            cgroup_root.join("memory.current"),
+            format!("{}\n", 3900 * MIB),
+        )
+        .unwrap();
+        // Kernel snapshot skew: reclaimable > current -> working set saturates at 0.
+        std::fs::write(
+            cgroup_root.join("memory.stat"),
+            format!(
+                "inactive_file {}\nslab_reclaimable {}\n",
+                3500 * MIB,
+                600 * MIB
+            ),
+        )
+        .unwrap();
+        let sampler = SystemPressureSampler::with_roots(&proc_root, &cgroup_root);
+        let snap = MemorySnapshot::capture(&sampler);
+        let cg = snap.cgroup.unwrap();
+        assert_eq!(cg.memory_max, CgroupMemoryMax::Unlimited);
+        assert_eq!(cg.memory_high, Some(CgroupMemoryMax::Bytes(4096 * MIB)));
+        assert_eq!(cg.effective_limit, CgroupMemoryMax::Bytes(4096 * MIB));
+        assert_eq!(cg.working_set_bytes, Some(0));
+        let combined = combine_sample_with_cgroup(host, Some(cg), 0, 0);
+        assert_eq!(combined.mem_total_mb, 4096);
+        assert_eq!(combined.mem_available_mb, 4096);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

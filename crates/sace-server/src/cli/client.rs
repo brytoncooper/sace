@@ -356,6 +356,20 @@ fn refusal(status: StatusCode, reply: &Value) -> Box<dyn std::error::Error + Sen
     format!("{status}: {message}").into()
 }
 
+/// `POST` one MCP JSON-RPC message and stream `notifications/progress` frames to `notifications`
+/// as they arrive (see [`HttpMcpClient::send_with_notifications`]).
+pub(super) async fn send_with_notifications(
+    client: &mut LocalDaemonClient,
+    message: &Value,
+    notifications: &tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Result<Vec<Value>> {
+    let result = client
+        .http
+        .send_with_notifications(message, notifications)
+        .await;
+    result.map_err(|error| client.translate(error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LocalDaemonClient, Remote, Target, read_admin_token, resolve_token};

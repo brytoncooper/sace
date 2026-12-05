@@ -827,7 +827,10 @@ impl McpSession {
                 "jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": {"name": "sgp", "arguments": payload},
             });
-            let reply = pick_reply(self.client.send(&request).await?, id)?;
+            let reply = pick_reply(
+                send_with_progress(&mut self.client, &request, command).await?,
+                id,
+            )?;
             if is_session_not_found(&reply) {
                 if attempt > 0 {
                     break;
@@ -845,8 +848,16 @@ impl McpSession {
                 }
                 continue;
             }
-            if let Some(message) = reply.pointer("/error/message").and_then(Value::as_str) {
-                return Err(message.to_string().into());
+            if reply.get("error").is_some_and(Value::is_object) {
+                let error = &reply["error"];
+                if record_tx
+                    && error.pointer("/data/tx_alive") == Some(&json!(true))
+                    && let Some(id) = error.pointer("/data/tx_id").and_then(Value::as_u64)
+                {
+                    self.state.tx_id = Some(id);
+                    let _ = self.state.save(&self.path);
+                }
+                return Err(format_rpc_error(error, self.state.tx_id).into());
             }
             let (body, passed) = super::sgp_cmd::decode_reply(&reply["result"])?;
             if record_tx {
@@ -1546,6 +1557,12 @@ fn render_error(command: &str, result: &Value, rendered: &mut Rendered) {
         error["code"].as_str().unwrap_or("error"),
         error["reason"].as_str().unwrap_or("the pipeline failed")
     );
+    if let Some(retry_ms) = error["retry_after_ms"].as_u64() {
+        let _ = writeln!(
+            err,
+            "retryable: wait {retry_ms}ms and retry (retry_after_ms={retry_ms})"
+        );
+    }
     if let Some(hint) = error["fix_hint"].as_str() {
         let _ = writeln!(err, "hint: {hint}");
     }
@@ -1695,12 +1712,187 @@ pub fn sgp_entry(args: &[String]) -> ExitCode {
     }
 }
 
+fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> String {
+    const DEFAULT_MS: u64 = 1_000;
+    const PRESSURE_RED_MS: u64 = 5_000;
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("server returned an MCP error");
+    let retry_after_ms = ["/retry_after_ms", "/data/retry_after_ms"]
+        .into_iter()
+        .find_map(|ptr| error.pointer(ptr).and_then(Value::as_u64))
+        .or_else(|| {
+            ["/retry_after_secs", "/data/retry_after_secs"]
+                .into_iter()
+                .find_map(|ptr| error.pointer(ptr).and_then(Value::as_u64))
+                .map(|secs| secs.saturating_mul(1_000))
+        });
+    let reason = error
+        .pointer("/data/reason")
+        .and_then(Value::as_str)
+        .or_else(|| error["code"].as_str());
+    let http_status = error.pointer("/data/http_status").and_then(Value::as_u64);
+    let lower = message.to_ascii_lowercase();
+    let is_transient = retry_after_ms.is_some()
+        || matches!(http_status, Some(429 | 503))
+        || reason.is_some_and(|tag| {
+            tag.eq_ignore_ascii_case("budget_full")
+                || tag.eq_ignore_ascii_case("pressure_red")
+                || tag.eq_ignore_ascii_case("no_free_compile_slot")
+                || tag.eq_ignore_ascii_case("test_shed_under_pressure")
+                || tag.eq_ignore_ascii_case("sqlite_busy")
+                || tag.eq_ignore_ascii_case("sqlite_locked")
+                || tag.eq_ignore_ascii_case("overloaded")
+                || tag.eq_ignore_ascii_case("rate_limited")
+                || tag.eq_ignore_ascii_case("unavailable")
+                || tag.eq_ignore_ascii_case("transient_backpressure")
+        })
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database is busy")
+        || lower.contains("budget_full")
+        || lower.contains("pressure_red")
+        || lower.contains("http 429")
+        || lower.contains("http 503")
+        || lower.contains("too many requests")
+        || lower.contains("service unavailable")
+        || lower.contains("compiler pool overloaded");
+    if is_transient {
+        let retry_ms = retry_after_ms.unwrap_or_else(|| {
+            if reason.is_some_and(|tag| tag.eq_ignore_ascii_case("pressure_red")) {
+                PRESSURE_RED_MS
+            } else {
+                DEFAULT_MS
+            }
+        });
+        let tx_id = error
+            .pointer("/data/tx_id")
+            .and_then(Value::as_u64)
+            .or(active_tx_id);
+        let tx_note = match tx_id {
+            Some(id) => format!("; tx {id} is still open"),
+            None => "; staged transaction kept alive".to_owned(),
+        };
+        return format!("transient backpressure (retry_after_ms={retry_ms}{tx_note}): {message}");
+    }
+    message.to_owned()
+}
+
+fn should_emit_heartbeat(command: &str) -> bool {
+    matches!(command, "test" | "preview" | "commit")
+}
+
+fn progress_notification_detail(notification: &Value) -> Option<String> {
+    if notification["method"].as_str() != Some("notifications/progress") {
+        return None;
+    }
+    let params = notification.get("params")?;
+    if let Some(message) = params["message"].as_str() {
+        let trimmed = one_line(message);
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    match (params["progress"].as_u64(), params["total"].as_u64()) {
+        (Some(progress), Some(total)) if total > 0 => Some(format!("progress {progress}/{total}")),
+        (Some(progress), _) => Some(format!("progress {progress}")),
+        _ => None,
+    }
+}
+
+fn format_heartbeat_line(
+    command: &str,
+    elapsed: std::time::Duration,
+    detail: Option<&str>,
+) -> String {
+    let secs = elapsed.as_secs();
+    match detail.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(detail) => format!("sgp: still waiting on {command} ({secs}s elapsed): {detail}"),
+        None => format!("sgp: still waiting on {command} ({secs}s elapsed)..."),
+    }
+}
+
+async fn await_with_heartbeats<F, T, E>(
+    fut: F,
+    mut notifications: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    command: &str,
+    initial_delay: std::time::Duration,
+    interval: std::time::Duration,
+    mut emit: E,
+) -> T
+where
+    F: Future<Output = T>,
+    E: FnMut(String),
+{
+    let start = tokio::time::Instant::now();
+    let mut next_tick = tokio::time::interval_at(start + initial_delay, interval);
+    next_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_detail: Option<String> = None;
+    let mut channel_open = true;
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            result = &mut fut => return result,
+            maybe_note = notifications.recv(), if channel_open => {
+                if let Some(note) = maybe_note {
+                    if let Some(detail) = progress_notification_detail(&note) {
+                        last_detail = Some(detail);
+                        if start.elapsed() >= initial_delay {
+                            emit(format_heartbeat_line(command, start.elapsed(), last_detail.as_deref()));
+                            next_tick.reset();
+                        }
+                    }
+                } else {
+                    channel_open = false;
+                }
+            }
+            _ = next_tick.tick() => {
+                emit(format_heartbeat_line(command, start.elapsed(), last_detail.as_deref()));
+            }
+        }
+    }
+}
+
+async fn send_with_progress(
+    client: &mut LocalDaemonClient,
+    request: &Value,
+    command: &str,
+) -> Result<Vec<Value>> {
+    const HEARTBEAT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(6);
+    const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
+    if !should_emit_heartbeat(command) {
+        return client.send(request).await;
+    }
+    let mut req = request.clone();
+    let id = req["id"].as_u64().unwrap_or(0);
+    if let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) {
+        params.insert(
+            "_meta".into(),
+            json!({ "progressToken": format!("sgp-{command}-{id}") }),
+        );
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    await_with_heartbeats(
+        client::send_with_notifications(client, &req, &tx),
+        rx,
+        command,
+        HEARTBEAT_INITIAL_DELAY,
+        HEARTBEAT_INTERVAL,
+        |line| eprintln!("{line}"),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Global, Parsed, Plan, SessionState, UsageError, can_retry_after_tx_loss, command_index,
-        fresh_request_id, is_file_target, parse, plan, read_input, render, render_tx_status,
-        session_digest, session_key, session_path, split_server, tail, tx_block,
+        Global, Parsed, Plan, SessionState, UsageError, await_with_heartbeats,
+        can_retry_after_tx_loss, command_index, format_heartbeat_line, format_rpc_error,
+        fresh_request_id, is_file_target, parse, plan, progress_notification_detail, read_input,
+        render, render_tx_status, session_digest, session_key, session_path, should_emit_heartbeat,
+        split_server, tail, tx_block,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -2424,5 +2616,177 @@ mod tests {
         assert!(!can_retry_after_tx_loss(&parse_one(&["tx", "rebase"])?));
         assert!(!can_retry_after_tx_loss(&parse_one(&["preview"])?));
         Ok(())
+    }
+
+    #[test]
+    fn transient_rpc_backpressure_error_reports_retry_after_ms_and_keeps_tx() {
+        let budget_err = json!({
+            "code": -32004,
+            "message": "heavy lane memory budget exhausted",
+            "data": {
+                "reason": "budget_full",
+                "retry_after_secs": 3,
+                "http_status": 429,
+                "tx_id": 17,
+                "tx_alive": true,
+            }
+        });
+        let formatted = format_rpc_error(&budget_err, Some(17));
+        assert!(formatted.contains("retry_after_ms=3000"), "{formatted}");
+        assert!(formatted.contains("tx 17 is still open"), "{formatted}");
+
+        let busy_err = json!({"message": "SQLITE_BUSY: database is locked"});
+        let busy_formatted = format_rpc_error(&busy_err, Some(17));
+        assert!(
+            busy_formatted.contains("retry_after_ms=1000"),
+            "{busy_formatted}"
+        );
+        assert!(
+            busy_formatted.contains("tx 17 is still open"),
+            "{busy_formatted}"
+        );
+
+        let non_transient = json!({"message": "unknown symbol"});
+        assert_eq!(format_rpc_error(&non_transient, Some(17)), "unknown symbol");
+    }
+
+    #[test]
+    fn render_error_surfaces_retry_after_ms_and_open_tx_on_backpressure() {
+        let body = json!({
+            "ok": false,
+            "result": {
+                "tx_id": 42,
+                "tx_alive": true,
+                "error": {
+                    "op": "commit",
+                    "code": "budget_full",
+                    "reason": "transient backpressure (budget_full): budget full; staged transaction kept alive, retry after 2000ms",
+                    "retryable": true,
+                    "retry_after_ms": 2_000,
+                    "fix_hint": "Wait retry_after_ms and retry.",
+                }
+            }
+        });
+        let rendered = render("commit", &body, false, false);
+        assert!(!rendered.ok);
+        assert!(rendered.stdout.is_empty(), "stdout must stay clean");
+        assert!(
+            rendered.stderr.contains("retry_after_ms=2000"),
+            "{}",
+            rendered.stderr
+        );
+        assert!(
+            rendered.stderr.contains("tx 42 is still open"),
+            "{}",
+            rendered.stderr
+        );
+    }
+
+    #[test]
+    fn heartbeat_formatting_scope_and_json_stdout_purity() {
+        assert!(should_emit_heartbeat("test"));
+        assert!(should_emit_heartbeat("preview"));
+        assert!(should_emit_heartbeat("commit"));
+        assert!(!should_emit_heartbeat("read"));
+        assert!(!should_emit_heartbeat("grep"));
+        assert!(!should_emit_heartbeat("edit"));
+
+        assert_eq!(
+            format_heartbeat_line("test", std::time::Duration::from_secs(16), None),
+            "sgp: still waiting on test (16s elapsed)..."
+        );
+        assert_eq!(
+            format_heartbeat_line(
+                "test",
+                std::time::Duration::from_secs(14),
+                Some("run_tests running (14s)")
+            ),
+            "sgp: still waiting on test (14s elapsed): run_tests running (14s)"
+        );
+
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": "tok", "progress": 2, "message": "compiling\nsace-server"}
+        });
+        assert_eq!(
+            progress_notification_detail(&note).as_deref(),
+            Some("compiling sace-server")
+        );
+        let numeric = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": "tok", "progress": 3, "total": 10}
+        });
+        assert_eq!(
+            progress_notification_detail(&numeric).as_deref(),
+            Some("progress 3/10")
+        );
+        let non_progress = json!({"jsonrpc": "2.0", "method": "notifications/message"});
+        assert!(progress_notification_detail(&non_progress).is_none());
+
+        // --json stdout must stay strictly valid JSON with no heartbeat noise.
+        let body = reply(&[json!({"passed": true, "stdout": "ok\n"})], false);
+        let rendered = render("test", &body, true, true);
+        assert!(rendered.ok);
+        let parsed_stdout: Value = serde_json::from_str(&rendered.stdout).unwrap();
+        assert_eq!(parsed_stdout, body);
+        assert!(!rendered.stdout.contains("still waiting"));
+    }
+
+    #[tokio::test]
+    async fn heartbeats_emit_for_slow_calls_and_stay_silent_for_fast_calls() {
+        let (_tx_fast, rx_fast) = tokio::sync::mpsc::unbounded_channel();
+        let mut fast_lines = Vec::new();
+        let fast_val = await_with_heartbeats(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                42_u64
+            },
+            rx_fast,
+            "commit",
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(200),
+            |line| fast_lines.push(line),
+        )
+        .await;
+        assert_eq!(fast_val, 42);
+        assert!(fast_lines.is_empty(), "fast call should emit no heartbeats");
+
+        let (tx_slow, rx_slow) = tokio::sync::mpsc::unbounded_channel();
+        let mut slow_lines = Vec::new();
+        let slow_val = await_with_heartbeats(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                let _ = tx_slow.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progress": 1, "message": "cargo nextest running"}
+                }));
+                tokio::time::sleep(std::time::Duration::from_millis(65)).await;
+                "done"
+            },
+            rx_slow,
+            "test",
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_millis(35),
+            |line| slow_lines.push(line),
+        )
+        .await;
+        assert_eq!(slow_val, "done");
+        assert!(
+            slow_lines.len() >= 2,
+            "expected periodic heartbeats, got: {slow_lines:?}"
+        );
+        assert!(
+            slow_lines[0].starts_with("sgp: still waiting on test ("),
+            "{slow_lines:?}"
+        );
+        assert!(
+            slow_lines
+                .iter()
+                .any(|line| line.contains("cargo nextest running")),
+            "expected server progress notification in heartbeats: {slow_lines:?}"
+        );
     }
 }

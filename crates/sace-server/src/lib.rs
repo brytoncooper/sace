@@ -35,7 +35,10 @@ mod status_ui;
 pub mod telemetry;
 pub mod tls;
 pub mod tx_store;
+
+#[cfg(feature = "experimental-ui")]
 pub(crate) mod ui_v3;
+
 pub mod upgrade;
 
 use axum::Router;
@@ -448,6 +451,7 @@ fn tracked_client_repo<'a>(method: &http::Method, path: &'a str) -> Option<&'a s
     .then_some(repo_id)
 }
 
+#[cfg(feature = "hammer")]
 pub mod hammer;
 
 /// Background Git synchronization for registered repositories.
@@ -461,3 +465,5 @@ pub mod blob_store;
 
 /// Startup, periodic and shutdown cleanup for server scratch directories.
 pub mod scratch_maintenance;
+
+pub mod server_cli;

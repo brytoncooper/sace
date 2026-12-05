@@ -657,7 +657,7 @@ fn child_paths(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Sum of file lengths under `root`, never following symlinks.
-fn tree_size(root: &Path) -> u64 {
+pub(crate) fn tree_size(root: &Path) -> u64 {
     let mut total = 0_u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -724,6 +724,36 @@ mod platform {
             let _best_effort = fs::set_permissions(path, permissions);
         }
     }
+}
+
+/// Reap dead-PID `<base>/sace-t/*-p<dead_pid>` (and legacy `sace-test-target/*-p<dead_pid>`)
+/// target directories under `base` using the OS PID probe (issue #301).
+#[must_use]
+pub fn reap_dead_targets_in(base: &Path) -> ScratchSweepReport {
+    reap_dead_targets_with(base, std::process::id(), &SystemPidProbe)
+}
+
+/// [`reap_dead_targets_in`] with an injected `self_pid` and [`PidProbe`] for deterministic tests.
+#[must_use]
+pub fn reap_dead_targets_with(
+    base: &Path,
+    self_pid: u32,
+    probe: &dyn PidProbe,
+) -> ScratchSweepReport {
+    let mut config = ScratchSweepConfig::new(std::time::UNIX_EPOCH);
+    config.self_pid = self_pid;
+    let cancel = AtomicBool::new(false);
+    let mut report = ScratchSweepReport::default();
+    for target_root in TARGET_ROOTS {
+        sweep_target_root(
+            &base.join(target_root),
+            &config,
+            probe,
+            &cancel,
+            &mut report,
+        );
+    }
+    report
 }
 
 #[cfg(test)]

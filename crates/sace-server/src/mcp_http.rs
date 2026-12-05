@@ -1946,17 +1946,32 @@ fn run_sgp_step<E: McpEnv>(ctx: &CallCtx<E>, tool: &str, args: &Value) -> sace_m
     let code = match error["code"].as_i64() {
         Some(rpc_code::FORBIDDEN) => "forbidden",
         Some(rpc_code::LEASE_EXPIRED) => "lease_expired",
+        Some(rpc_code::OVERLOADED) => error
+            .pointer("/data/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("overloaded"),
         _ => "rpc_error",
     };
+    let mut err_obj = Map::new();
+    err_obj.insert("code".into(), error["code"].clone());
+    err_obj.insert(
+        "message".into(),
+        Value::String(
+            error["message"]
+                .as_str()
+                .unwrap_or("tool returned no response")
+                .to_owned(),
+        ),
+    );
+    if !error["data"].is_null() {
+        err_obj.insert("data".into(), error["data"].clone());
+    }
     sace_mcp::ToolResponse {
         ok: false,
         warnings: sace_engine::WarningDelivery::default(),
         result: json!({
             "code": code,
-            "error": {
-                "code": error["code"],
-                "message": error["message"].as_str().unwrap_or("tool returned no response"),
-            },
+            "error": Value::Object(err_obj),
         }),
     }
 }

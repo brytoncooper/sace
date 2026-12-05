@@ -15,7 +15,9 @@ use sace_server::registry::{RegistryConfig, RepoRegistry};
 use sace_server::{AppState, ServerConfig, build_router};
 use sace_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
+#[cfg(feature = "experimental-ui")]
 use sha2::{Digest as _, Sha256};
+#[cfg(feature = "experimental-ui")]
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -215,6 +217,7 @@ async fn json_response(response: Response, expected: StatusCode) -> Value {
     serde_json::from_slice(&body).expect("parse dashboard JSON response")
 }
 
+#[cfg(feature = "experimental-ui")]
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -489,6 +492,7 @@ async fn status_reports_branch_diff_stats_and_branch_diff_endpoint() {
     );
 }
 
+#[cfg(feature = "experimental-ui")]
 #[tokio::test]
 async fn dashboard_html_includes_v2_assets_and_valid_csp() {
     let server = TestServer::new();

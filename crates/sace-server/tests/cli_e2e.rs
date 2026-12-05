@@ -340,6 +340,7 @@ async fn stats_summarizes_private_mcp_telemetry() -> TestResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-ui")]
 #[tokio::test]
 async fn ui_command_mints_read_only_token_and_authenticates_status_only() -> TestResult<()> {
     use sace_server::proxy::{HttpMcpClient, ProxyConfig};
@@ -530,5 +531,25 @@ fn daemon_commands_share_friendly_stopped_daemon_and_bad_token_errors() -> TestR
     }
     fs::write(&token_path, token)?;
     fixture.cli(&repo, "owner", &["status"])?;
+    Ok(())
+}
+
+#[cfg(not(feature = "experimental-ui"))]
+#[tokio::test]
+async fn ui_command_explains_web_ui_is_deferred_to_v0_2() -> TestResult<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.repo("alpha")?;
+    for subcmd in ["ui", "dashboard"] {
+        let out = fixture.cli(&repo, "owner", &[subcmd])?;
+        assert!(out.contains("v0.2"), "{subcmd} output missing v0.2: {out}");
+        assert!(
+            out.contains("sace status") && out.contains("sgp"),
+            "{subcmd} output missing CLI alternatives: {out}"
+        );
+        assert!(
+            out.contains("--features experimental-ui"),
+            "{subcmd} output missing feature hint: {out}"
+        );
+    }
     Ok(())
 }

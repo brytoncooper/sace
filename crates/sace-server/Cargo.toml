@@ -19,9 +19,7 @@ path = "src/main.rs"
 [[bin]]
 name = "sace-hammer"
 path = "src/bin/sace_hammer.rs"
-
-
-
+required-features = ["hammer"]
 [[bin]]
 name = "sace"
 path = "src/bin/sace.rs"
@@ -78,3 +76,7 @@ rcgen = "0.14"
 
 [lints]
 workspace = true
+[features]
+default = []
+experimental-ui = []
+hammer = []

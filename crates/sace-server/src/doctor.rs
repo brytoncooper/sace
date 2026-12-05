@@ -253,6 +253,11 @@ pub async fn run_runtime_checks(cfg: &DoctorConfig) -> DoctorReport {
         Some(Err(_)) => Check::skip(TEST_SUITES, "the repo entry could not be read"),
         Some(Ok(entry)) => check_test_suites(entry),
     });
+    checks.push(if server_up {
+        evaluate_diagnostics(&fetch_diagnostics(&http, cfg.step_timeout).await)
+    } else {
+        Check::skip(DIAGNOSTICS, "server is not reachable")
+    });
     // Keep the documented order: run_tests last.
     if let Some(pos) = checks.iter().position(|c| c.name == "run_tests") {
         let run_tests = checks.remove(pos);
@@ -1292,6 +1297,105 @@ fn recv_reply_within(
     }
 }
 
+/// Name of the `diagnostics` check (issue #304).
+const DIAGNOSTICS: &str = "diagnostics";
+
+async fn fetch_diagnostics(http: &ProxyConfig, timeout: Duration) -> Result<Value, String> {
+    let client = HttpMcpClient::new(http).map_err(|e| format!("HTTP client: {e}"))?;
+    let url = join(&http.endpoint_url, "/v1/health/diagnostics");
+    match tokio::time::timeout(timeout, client.request_json(&url, None)).await {
+        Err(_) => Err(format!(
+            "/v1/health/diagnostics timed out after {timeout:?}"
+        )),
+        Ok(Err(e)) => Err(format!("/v1/health/diagnostics: {e}")),
+        Ok(Ok((status, body))) if status.is_success() => Ok(body),
+        Ok(Ok((status, body))) => Err(format!("/v1/health/diagnostics {status}: {body}")),
+    }
+}
+
+/// Summarize `GET /v1/health/diagnostics` into a runtime doctor check (#304).
+pub fn evaluate_diagnostics(result: &Result<Value, String>) -> Check {
+    let diag = match result {
+        Ok(diag) => diag,
+        Err(err) => {
+            return Check::warn(DIAGNOSTICS, err.clone())
+                .hint("verify GET /v1/health/diagnostics is reachable with a Role::Read token");
+        }
+    };
+    let rss = diag
+        .pointer("/process/rss_mb")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "n/a".to_owned(), |mb| format!("{mb} MiB"));
+    let host_avail = diag
+        .pointer("/memory/host_available_mb")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "n/a".to_owned(), |mb| format!("{mb} MiB"));
+    let cgroup_ws = diag
+        .pointer("/memory/cgroup_working_set_mb")
+        .and_then(Value::as_u64)
+        .map(|mb| format!(", cgroup ws {mb} MiB"))
+        .unwrap_or_default();
+    let pressure = diag
+        .pointer("/memory/pressure_level")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let used_mb = diag
+        .pointer("/memory/budget_used_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let eff_mb = diag
+        .pointer("/memory/budget_effective_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let compile_q = diag
+        .pointer("/queues/compile_queue_depth")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let active_txs = diag
+        .pointer("/queues/active_txs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_repos = diag
+        .pointer("/repos/total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let healthy_repos = diag
+        .pointer("/repos/healthy")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let degraded_repos = diag
+        .pointer("/repos/degraded")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let degraded_adapters = diag
+        .pointer("/repos/degraded_adapters")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let failed_syncs = diag
+        .pointer("/repos/failed_syncs")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let summary = format!(
+        "rss {rss}, host avail {host_avail}{cgroup_ws}, pressure {pressure}, budget {used_mb}/{eff_mb} MiB, compile queue {compile_q}, active txs {active_txs}, repos {healthy_repos}/{total_repos} healthy"
+    );
+    let unhealthy = matches!(pressure, "yellow" | "red")
+        || degraded_repos > 0
+        || degraded_adapters > 0
+        || failed_syncs > 0
+        || diag["status"].as_str() == Some("degraded");
+    if unhealthy {
+        Check::warn(
+            DIAGNOSTICS,
+            format!(
+                "{summary} ({degraded_adapters} degraded adapter(s), {failed_syncs} failed sync(s))"
+            ),
+        )
+        .hint("inspect GET /v1/health/diagnostics for memory pressure, degraded adapters, or failed git syncs")
+    } else {
+        Check::ok(DIAGNOSTICS, summary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,5 +1775,83 @@ mod tests {
             err.contains("no reply to `tools/call` within 50ms"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn diagnostics_check_summarizes_healthy_and_warns_on_degraded() {
+        let healthy = evaluate_diagnostics(&Ok(json!({
+            "ok": true,
+            "status": "healthy",
+            "process": { "rss_mb": 48 },
+            "memory": {
+                "host_available_mb": 4096,
+                "cgroup_working_set_mb": 512,
+                "pressure_level": "green",
+                "budget_used_mb": 128,
+                "budget_effective_mb": 2048,
+            },
+            "queues": { "compile_queue_depth": 0, "active_txs": 2 },
+            "repos": {
+                "total": 1,
+                "healthy": 1,
+                "degraded": 0,
+                "degraded_adapters": [],
+                "failed_syncs": [],
+            },
+        })));
+        assert_eq!(healthy.name, "diagnostics");
+        assert_eq!(healthy.status, CheckStatus::Ok);
+        assert!(healthy.detail.contains("rss 48 MiB"), "{}", healthy.detail);
+        assert!(
+            healthy.detail.contains("cgroup ws 512 MiB"),
+            "{}",
+            healthy.detail
+        );
+        assert!(
+            healthy.detail.contains("pressure green"),
+            "{}",
+            healthy.detail
+        );
+        assert!(
+            healthy.detail.contains("active txs 2"),
+            "{}",
+            healthy.detail
+        );
+
+        let degraded = evaluate_diagnostics(&Ok(json!({
+            "ok": true,
+            "status": "degraded",
+            "process": { "rss_mb": null },
+            "memory": {
+                "host_available_mb": 512,
+                "pressure_level": "red",
+                "budget_used_mb": 0,
+                "budget_effective_mb": 0,
+            },
+            "queues": { "compile_queue_depth": 3, "active_txs": 1 },
+            "repos": {
+                "total": 1,
+                "healthy": 0,
+                "degraded": 1,
+                "degraded_adapters": [{"repo_id": "a", "language": "ts", "health": "restarting"}],
+                "failed_syncs": [{"repo_id": "a", "error": "timeout"}],
+            },
+        })));
+        assert_eq!(degraded.status, CheckStatus::Warn);
+        assert!(
+            degraded.detail.contains("1 degraded adapter(s)"),
+            "{}",
+            degraded.detail
+        );
+        assert!(
+            degraded.detail.contains("1 failed sync(s)"),
+            "{}",
+            degraded.detail
+        );
+        assert!(degraded.hint.is_some());
+
+        let err = evaluate_diagnostics(&Err("404 not found".to_owned()));
+        assert_eq!(err.status, CheckStatus::Warn);
+        assert!(err.hint.is_some());
     }
 }

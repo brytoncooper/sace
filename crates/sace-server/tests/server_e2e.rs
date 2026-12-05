@@ -4967,35 +4967,50 @@ async fn apply_edits_concurrent_same_file_requests_use_the_two_phase_pool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_dashboard_is_embedded_and_reports_registered_repos() {
     let server = boot_server("status-dashboard", &["observed"]).await;
-    for path in ["/", "/ui"] {
-        let page = server.client.get(path, None).await;
-        assert_eq!(page.status, StatusCode::OK);
+    #[cfg(feature = "experimental-ui")]
+    {
+        for path in ["/", "/ui"] {
+            let page = server.client.get(path, None).await;
+            assert_eq!(page.status, StatusCode::OK);
+            assert_eq!(
+                page.headers[http::header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            assert!(
+                page.headers
+                    .contains_key(http::header::CONTENT_SECURITY_POLICY)
+            );
+            assert!(
+                page.text()
+                    .contains("<title>SACE — Apollo Workbench</title>")
+            );
+            assert!(page.text().contains("/v1/status"));
+            assert!(page.text().contains("/favicon.svg"));
+            assert!(page.text().contains("--sace-bg-canvas"));
+            assert!(page.text().contains("sessionStorage"));
+            assert!(!page.text().contains("<script src="));
+        }
+
+        let favicon = server.client.get("/favicon.svg", None).await;
+        assert_eq!(favicon.status, StatusCode::OK);
         assert_eq!(
-            page.headers[http::header::CONTENT_TYPE],
-            "text/html; charset=utf-8"
+            favicon.headers[http::header::CONTENT_TYPE],
+            "image/svg+xml; charset=utf-8"
         );
-        assert!(
-            page.headers
-                .contains_key(http::header::CONTENT_SECURITY_POLICY)
-        );
-        assert!(
-            page.text()
-                .contains("<title>SACE — Apollo Workbench</title>")
-        );
-        assert!(page.text().contains("/v1/status"));
-        assert!(page.text().contains("/favicon.svg"));
-        assert!(page.text().contains("--sace-bg-canvas"));
-        assert!(page.text().contains("sessionStorage"));
-        assert!(!page.text().contains("<script src="));
+        assert!(favicon.text().trim_start().starts_with("<svg"));
     }
 
-    let favicon = server.client.get("/favicon.svg", None).await;
-    assert_eq!(favicon.status, StatusCode::OK);
-    assert_eq!(
-        favicon.headers[http::header::CONTENT_TYPE],
-        "image/svg+xml; charset=utf-8"
-    );
-    assert!(favicon.text().trim_start().starts_with("<svg"));
+    #[cfg(not(feature = "experimental-ui"))]
+    {
+        for path in ["/", "/ui", "/favicon.svg"] {
+            let resp = server.client.get(path, None).await;
+            assert_eq!(
+                resp.status,
+                StatusCode::NOT_FOUND,
+                "UI route {path} must not be served without experimental-ui"
+            );
+        }
+    }
 
     let status = server.client.get("/v1/status", None).await;
     assert_eq!(status.status, StatusCode::OK);
@@ -5117,7 +5132,10 @@ async fn status_dashboard_enforces_read_scope_and_reports_live_leases() {
     let pki = mint_pki();
     let addr = serve_https(build_router(state), server_tls_config(&pki, &server.dir)).await;
     let client = HttpsClient::new(addr, &pki.ca_der);
+    #[cfg(feature = "experimental-ui")]
     assert_eq!(client.get("/", None).await.status, StatusCode::OK);
+    #[cfg(not(feature = "experimental-ui"))]
+    assert_eq!(client.get("/", None).await.status, StatusCode::NOT_FOUND);
     for token in [None, Some("invalid")] {
         let response = client.get("/v1/status", token).await;
         assert_eq!(response.status, StatusCode::UNAUTHORIZED);

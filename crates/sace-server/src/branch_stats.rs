@@ -1,7 +1,7 @@
 use sace_engine::{ObjectStore, StoreError};
 use sace_mcp::tx_diff::unified_diff;
-use sace_model::{Snapshot, SymbolVersion};
-use sace_store_sqlite::SqliteStore;
+use sace_model::{Container, SymbolVersion};
+use sace_store_sqlite::{SqliteStore, SymbolDiffKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,40 +93,16 @@ pub(crate) fn compute_branch_stats(
     let Ok(base) = store.get_commit(base_commit) else {
         return stats;
     };
-    if let (Ok(before), Ok(after)) = (
-        store.get_snapshot(&base.snapshot_id),
-        store.get_snapshot(&tip.snapshot_id),
-    ) {
-        for (_, old, new) in changed_symbols(&before, &after) {
-            match (old, new) {
-                (None, Some(_)) => stats.symbols_added += 1,
-                (Some(_), None) => stats.symbols_removed += 1,
-                (Some(_), Some(_)) => stats.symbols_modified += 1,
-                (None, None) => {}
+    if let Ok(changes) = store.diff_symbol_changes(&base.snapshot_id, &tip.snapshot_id) {
+        for (_, kind) in changes {
+            match kind {
+                SymbolDiffKind::Added => stats.symbols_added += 1,
+                SymbolDiffKind::Modified => stats.symbols_modified += 1,
+                SymbolDiffKind::Removed => stats.symbols_removed += 1,
             }
         }
     }
     stats
-}
-
-fn changed_symbols<'a>(
-    before: &'a Snapshot,
-    after: &'a Snapshot,
-) -> impl Iterator<
-    Item = (
-        &'a str,
-        Option<&'a SymbolVersion>,
-        Option<&'a SymbolVersion>,
-    ),
-> {
-    let ids: BTreeSet<_> = before.symbols.keys().chain(after.symbols.keys()).collect();
-    ids.into_iter().filter_map(move |id| {
-        let old = before.symbols.get(id).filter(|symbol| symbol.alive);
-        let new = after.symbols.get(id).filter(|symbol| symbol.alive);
-        let old_hash = old.map(|symbol| &symbol.version_hash);
-        let new_hash = new.map(|symbol| &symbol.version_hash);
-        (old_hash != new_hash).then_some((id.as_str(), old, new))
-    })
 }
 
 pub(crate) fn compute_branch_diff(
@@ -137,15 +113,46 @@ pub(crate) fn compute_branch_diff(
     branch_commit: &str,
     max_symbols: usize,
 ) -> Result<Value, StoreError> {
-    let before = store.get_snapshot(&store.get_commit(base_commit)?.snapshot_id)?;
-    let after = store.get_snapshot(&store.get_commit(branch_commit)?.snapshot_id)?;
-    let mut total_changes = 0;
-    let mut changes = Vec::new();
-    for (id, old, new) in changed_symbols(&before, &after) {
-        total_changes += 1;
-        if changes.len() < max_symbols
-            && let Some(entry) = diff_entry(id, old, new, &before, &after)
-        {
+    let base_snapshot_id = store.get_commit(base_commit)?.snapshot_id;
+    let branch_snapshot_id = store.get_commit(branch_commit)?.snapshot_id;
+    let all_changes = store.diff_symbol_changes(&base_snapshot_id, &branch_snapshot_id)?;
+    let total_changes = all_changes.len();
+    let selected_ids: BTreeSet<String> = all_changes
+        .iter()
+        .take(max_symbols)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let before_syms = if selected_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        store.get_symbols_in_snapshot(&base_snapshot_id, &selected_ids)?
+    };
+    let after_syms = if selected_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        store.get_symbols_in_snapshot(&branch_snapshot_id, &selected_ids)?
+    };
+    let container_ids: BTreeSet<String> = before_syms
+        .values()
+        .chain(after_syms.values())
+        .filter(|symbol| symbol.alive)
+        .map(|symbol| symbol.container_id.clone())
+        .collect();
+    let before_ctrs = if container_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        store.get_containers_in_snapshot(&base_snapshot_id, &container_ids)?
+    };
+    let after_ctrs = if container_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        store.get_containers_in_snapshot(&branch_snapshot_id, &container_ids)?
+    };
+    let mut changes = Vec::with_capacity(selected_ids.len());
+    for (id, _) in all_changes.iter().take(max_symbols) {
+        let old = before_syms.get(id).filter(|symbol| symbol.alive);
+        let new = after_syms.get(id).filter(|symbol| symbol.alive);
+        if let Some(entry) = diff_entry(id, old, new, &before_ctrs, &after_ctrs) {
             changes.push(entry);
         }
     }
@@ -164,15 +171,15 @@ fn diff_entry(
     id: &str,
     old: Option<&SymbolVersion>,
     new: Option<&SymbolVersion>,
-    before: &Snapshot,
-    after: &Snapshot,
+    before_ctrs: &BTreeMap<String, Container>,
+    after_ctrs: &BTreeMap<String, Container>,
 ) -> Option<Value> {
     let symbol = new.or(old)?;
     let old_path = old
-        .and_then(|symbol| before.containers.get(&symbol.container_id))
+        .and_then(|symbol| before_ctrs.get(&symbol.container_id))
         .map(|container| container.path_meta.as_str());
     let new_path = new
-        .and_then(|symbol| after.containers.get(&symbol.container_id))
+        .and_then(|symbol| after_ctrs.get(&symbol.container_id))
         .map(|container| container.path_meta.as_str());
     let label = |side: &str, path: Option<&str>, symbol: Option<&SymbolVersion>| {
         symbol.map_or_else(
@@ -354,6 +361,27 @@ mod tests {
         assert_eq!(limited["total_changes"], 3);
         assert_eq!(limited["truncated"], true);
         assert_eq!(limited["changes"].as_array().map(Vec::len), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn branch_stats_and_diff_work_via_ok_sql_without_loading_full_snapshots()
+    -> Result<(), StoreError> {
+        let (store, base, branch) = fixture()?;
+        store.shrink_memory();
+        let stats = compute_branch_stats(&store, &branch, Some(&base));
+        assert_eq!(
+            (
+                stats.symbols_added,
+                stats.symbols_modified,
+                stats.symbols_removed
+            ),
+            (1, 1, 1)
+        );
+        let diff = compute_branch_diff(&store, "feature", "main", &base, &branch, 2)?;
+        assert_eq!(diff["total_changes"], 3);
+        assert_eq!(diff["truncated"], true);
+        assert_eq!(diff["changes"].as_array().map(Vec::len), Some(2));
         Ok(())
     }
 }

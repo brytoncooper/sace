@@ -1336,6 +1336,16 @@ fn execute(
     };
     let materialize_ms = elapsed_ms(started);
 
+    // Only prune an exclusively-owned per-process SACE Cargo slot target dir (`<per_process>/slot-*`),
+    // never a cross-process shared `SACE_CARGO_TARGET_DIR`, user-supplied `CARGO_TARGET_DIR`, or
+    // non-Cargo test run (#301).
+    if workspace_slot.is_some() {
+        let target_dir = cargo_target_dir(spec, repo_root);
+        if is_owned_slot_target_dir(&target_dir, repo_root) {
+            let _ = prune_target_dir_if_over_budget(&target_dir, spec.config.slot_target_max_bytes);
+        }
+    }
+
     let run_dir = working_directory(&ws, spec.cwd.as_deref())?;
     let (outcome, commands) = match batch {
         Some(batch) => {
@@ -2054,6 +2064,10 @@ fn spawn_and_wait(
             thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
         ),
     );
+    // Disable DWARF debuginfo for scratch dev/test builds unless the caller opted in (#301).
+    for (key, value) in cargo_profile_debug_defaults(spec, &|k| std::env::var_os(k)) {
+        cmd.env(key, value);
+    }
     // Opt-in fast Rust dev builds (`SACE_RS_FAST_LINK`, `SACE_RS_CODEGEN_BACKEND`).
     if let Some(flags) = fast_rust_flags(
         std::env::var("SACE_RS_FAST_LINK").ok().as_deref(),
@@ -4090,6 +4104,161 @@ mod build_budget_spawn_tests {
         let max_nice = if cfg!(target_os = "macos") { 20 } else { 19 };
         assert_eq!(level, (base + bump).min(max_nice));
     }
+
+    #[test]
+    fn cargo_profile_debug_defaults_to_zero_unless_explicitly_set() {
+        let bare = TestRunSpec::new("cargo", vec!["test".to_string()], None, None);
+        assert_eq!(
+            super::cargo_profile_debug_defaults(&bare, &|_| None),
+            vec![
+                ("CARGO_PROFILE_DEV_DEBUG", "0"),
+                ("CARGO_PROFILE_TEST_DEBUG", "0"),
+            ]
+        );
+        assert_eq!(
+            super::cargo_profile_debug_defaults(&bare, &|k| {
+                (k == "CARGO_PROFILE_DEV_DEBUG").then(|| std::ffi::OsString::from("2"))
+            }),
+            vec![("CARGO_PROFILE_TEST_DEBUG", "0")]
+        );
+        let mut explicit = bare.clone();
+        explicit
+            .env
+            .push(("CARGO_PROFILE_TEST_DEBUG".to_string(), "1".to_string()));
+        assert_eq!(
+            super::cargo_profile_debug_defaults(&explicit, &|_| None),
+            vec![("CARGO_PROFILE_DEV_DEBUG", "0")]
+        );
+
+        let out = sh(
+            r#"printf "%s|%s" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG""#,
+            &[],
+        )
+        .unwrap();
+        assert!(out.success, "{}", out.stderr);
+        let want_dev = std::env::var("CARGO_PROFILE_DEV_DEBUG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "0".to_string());
+        let want_test = std::env::var("CARGO_PROFILE_TEST_DEBUG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "0".to_string());
+        assert_eq!(out.stdout, format!("{want_dev}|{want_test}"));
+
+        let overridden = sh(
+            r#"printf "%s|%s" "$CARGO_PROFILE_DEV_DEBUG" "$CARGO_PROFILE_TEST_DEBUG""#,
+            &[
+                ("CARGO_PROFILE_DEV_DEBUG", "2"),
+                ("CARGO_PROFILE_TEST_DEBUG", "line-tables-only"),
+            ],
+        )
+        .unwrap();
+        assert!(overridden.success, "{}", overridden.stderr);
+        assert_eq!(overridden.stdout, "2|line-tables-only");
+    }
+
+    #[test]
+    fn slot_target_max_bytes_config_and_prune_enforces_disk_cap() {
+        let default_cfg = super::TestRunConfig::from_lookup(|_| None);
+        assert_eq!(
+            default_cfg.slot_target_max_bytes,
+            super::DEFAULT_TEST_SLOT_MAX_BYTES
+        );
+        let custom_cfg = super::TestRunConfig::from_lookup(|k| {
+            (k == "SACE_TEST_SLOT_MAX_BYTES").then(|| "1_048_576".to_string())
+        });
+        assert_eq!(custom_cfg.slot_target_max_bytes, 1_048_576);
+        let zero_cfg = super::TestRunConfig::from_lookup(|k| {
+            (k == "SACE_TEST_SLOT_MAX_BYTES").then(|| "0".to_string())
+        });
+        assert_eq!(
+            zero_cfg.slot_target_max_bytes,
+            super::DEFAULT_TEST_SLOT_MAX_BYTES
+        );
+
+        let dir = ScratchDir::create().unwrap();
+        let target = dir.path().join("slot-0");
+        assert_eq!(
+            super::prune_target_dir_if_over_budget(&target, 1024),
+            super::TargetPruneAction::NotPresent
+        );
+
+        let deps = target.join("debug").join("deps");
+        let build = target.join("debug").join("build");
+        let preserved_ws = target.join(crate::scratch_gc::slot_workspace_name("repo", 42, 0));
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::create_dir_all(&preserved_ws).unwrap();
+        std::fs::write(deps.join("heavy.o"), vec![0x78_u8; 2048]).unwrap();
+        std::fs::write(build.join("keep.bin"), vec![0x79_u8; 256]).unwrap();
+        std::fs::write(preserved_ws.join("src.rs"), vec![0x7a_u8; 4096]).unwrap();
+
+        assert_eq!(
+            super::prune_target_dir_if_over_budget(&target, 4096),
+            super::TargetPruneAction::UnderBudget { bytes: 2304 }
+        );
+        assert!(deps.exists());
+
+        assert_eq!(
+            super::prune_target_dir_if_over_budget(&target, 512),
+            super::TargetPruneAction::PrunedDeps {
+                before_bytes: 2304,
+                after_bytes: 256,
+            }
+        );
+        assert!(!deps.exists());
+        assert!(build.join("keep.bin").exists());
+        assert!(preserved_ws.join("src.rs").exists());
+
+        assert_eq!(
+            super::prune_target_dir_if_over_budget(&target, 100),
+            super::TargetPruneAction::ResetTargetDir {
+                before_bytes: 256,
+                after_bytes: 0,
+            }
+        );
+        assert!(!build.exists());
+        assert!(preserved_ws.join("src.rs").exists());
+    }
+
+    #[test]
+    fn slot_init_orphan_reaper_removes_dead_pid_target_dirs_and_keeps_live_ones() {
+        struct FakeProbe {
+            dead: u32,
+        }
+        impl crate::scratch_gc::PidProbe for FakeProbe {
+            fn liveness(&self, pid: u32) -> crate::scratch_gc::PidLiveness {
+                if pid == self.dead {
+                    crate::scratch_gc::PidLiveness::Dead
+                } else {
+                    crate::scratch_gc::PidLiveness::Alive
+                }
+            }
+        }
+
+        let base = ScratchDir::create().unwrap();
+        let target_root = base.path().join(crate::scratch_gc::TARGET_ROOT);
+        let dead_dir = target_root.join("deadbeef-p999001");
+        let live_dir = target_root.join("cafebabe-p999002");
+        let own_dir = target_root.join("12345678-p999003");
+        for dir in [&dead_dir, &live_dir, &own_dir] {
+            std::fs::create_dir_all(dir.join("slot-0")).unwrap();
+            std::fs::write(dir.join("slot-0").join("artifact"), b"payload").unwrap();
+        }
+        let slot_ws = own_dir.join(crate::scratch_gc::slot_workspace_name("repo", 999_003, 0));
+        assert_eq!(super::slot_target_base_for(&slot_ws), Some(base.path()));
+
+        let report = crate::scratch_gc::reap_dead_targets_with(
+            base.path(),
+            999_003,
+            &FakeProbe { dead: 999_001 },
+        );
+        assert_eq!(report.removed.len(), 1);
+        assert!(!dead_dir.exists());
+        assert!(live_dir.exists());
+        assert!(own_dir.exists());
+    }
 }
 
 /// Upper bound of the opt-in `run_tests` timeout ceiling (`SACE_RUN_TESTS_MAX_TIMEOUT_MS`): the
@@ -4180,6 +4349,9 @@ pub struct TestRunConfig {
     pub default_timeout_ms: u64,
     /// `RUSTC_WRAPPER` policy (`SACE_RUSTC_WRAPPER`).
     pub rustc_wrapper: RustcWrapper,
+    /// Per-slot Cargo target-directory disk cap in bytes (`SACE_TEST_SLOT_MAX_BYTES`; default
+    /// [`DEFAULT_TEST_SLOT_MAX_BYTES`]).
+    pub slot_target_max_bytes: u64,
 }
 
 impl Default for TestRunConfig {
@@ -4189,6 +4361,7 @@ impl Default for TestRunConfig {
             max_timeout_ms: MAX_TIMEOUT_MS,
             default_timeout_ms: DEFAULT_TIMEOUT_MS,
             rustc_wrapper: RustcWrapper::Inherit,
+            slot_target_max_bytes: DEFAULT_TEST_SLOT_MAX_BYTES,
         }
     }
 }
@@ -4239,6 +4412,8 @@ impl TestRunConfig {
             max_timeout_ms,
             default_timeout_ms,
             rustc_wrapper: RustcWrapper::parse(get("SACE_RUSTC_WRAPPER").as_deref()),
+            slot_target_max_bytes: num("SACE_TEST_SLOT_MAX_BYTES")
+                .unwrap_or(defaults.slot_target_max_bytes),
         }
     }
 }
@@ -6031,6 +6206,8 @@ fn materialize_slot(
             sync,
         });
     }
+    // Cold slot init: reap stale `sace-t/*-p<dead_pid>` dirs belonging to dead PIDs (#301).
+    reap_dead_slot_targets_for(&workspace);
     // A compact sibling (`.st-<pid>-<seq>`), never `.<slot name>.staging-<pid>-<seq>`: the
     // staging copy holds the whole projection, so every char of its name counts against
     // Windows' `MAX_PATH` on deep repositories (issue #282).
@@ -7491,4 +7668,176 @@ fn copy_tracked_build_inputs(
         return Err("Git failed while reading tracked build inputs".into());
     }
     Ok(())
+}
+
+/// Default per-slot Cargo target-directory disk cap (4 GiB, issue #301). When a test slot's
+/// target directory exceeds this budget between runs, SACE prunes `debug/deps` (and resets the
+/// slot's target directory if it is still over budget) so long-running daemons cannot fill `/tmp`
+/// with stale incremental artifacts. Override with `SACE_TEST_SLOT_MAX_BYTES`.
+pub const DEFAULT_TEST_SLOT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Cargo debuginfo env vars defaulted to `"0"` for scratch `run_tests` runs so test slots do not
+/// accumulate multi-gigabyte DWARF objects unless the caller explicitly opted into debuginfo
+/// (issue #301).
+const CARGO_PROFILE_DEBUG_ENV_KEYS: [&str; 2] =
+    ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"];
+
+/// Cargo debuginfo defaults (`"0"`) to inject when neither the run's `spec.env` nor the server's
+/// inherited environment already sets the variable.
+fn cargo_profile_debug_defaults(
+    spec: &TestRunSpec,
+    inherited: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, &'static str)> {
+    CARGO_PROFILE_DEBUG_ENV_KEYS
+        .into_iter()
+        .filter(|key| {
+            spec_env_value(spec, key).is_none()
+                && inherited(key).is_none_or(|v| v.to_string_lossy().trim().is_empty())
+        })
+        .map(|key| (key, "0"))
+        .collect()
+}
+
+/// Result of enforcing [`TestRunConfig::slot_target_max_bytes`] on a Cargo target directory
+/// between runs (issue #301).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPruneAction {
+    /// Target directory does not exist (or is not a real directory).
+    NotPresent,
+    /// Target directory is within the configured byte budget.
+    UnderBudget { bytes: u64 },
+    /// Pruned `<target_dir>/debug/deps` to bring the directory back within budget.
+    PrunedDeps { before_bytes: u64, after_bytes: u64 },
+    /// Reset the target directory's Cargo artifacts because pruning `debug/deps` alone was not
+    /// enough to get back within budget.
+    ResetTargetDir { before_bytes: u64, after_bytes: u64 },
+}
+
+/// Children of a target directory that belong to SACE slot workspaces/staging or sibling slots
+/// and must never be counted toward or removed by a single slot's artifact prune.
+fn is_preserved_slot_child(name: &str) -> bool {
+    crate::scratch_gc::parse_slot_workspace_pid(name).is_some()
+        || crate::scratch_gc::parse_slot_staging_pid(name).is_some()
+        || name.starts_with("slot-")
+}
+
+/// Apparent size in bytes of Cargo build artifacts directly inside `target_dir`, excluding SACE
+/// slot workspace/staging/nested-slot directories and never following symlinks.
+#[must_use]
+pub fn target_artifact_bytes(target_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| !is_preserved_slot_child(&entry.file_name().to_string_lossy()))
+        .map(|entry| crate::scratch_gc::tree_size(&entry.path()))
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// Enforce `max_bytes` on a Cargo `target_dir` between runs (issue #301): if its Cargo artifacts
+/// exceed `max_bytes`, first prune `debug/deps`, and if it is still over budget, clear the
+/// remaining Cargo artifact entries in `target_dir` (never following symlinks and preserving any
+/// sibling SACE slot workspace/staging directories).
+/// True iff `target_dir` is a direct `slot-*` child of this process's own isolated target root
+/// (`per_process_target_dir(repo_root, std::process::id())`), guaranteeing no other process or
+/// user-configured external `CARGO_TARGET_DIR` can be pruned concurrently.
+#[must_use]
+pub(crate) fn is_owned_slot_target_dir(target_dir: &Path, repo_root: Option<&Path>) -> bool {
+    let expected_parent = per_process_target_dir(repo_root, std::process::id());
+    target_dir.parent() == Some(expected_parent.as_path())
+        && target_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("slot-"))
+}
+
+pub fn prune_target_dir_if_over_budget(target_dir: &Path, max_bytes: u64) -> TargetPruneAction {
+    if !fs::symlink_metadata(target_dir).is_ok_and(|m| m.is_dir()) {
+        return TargetPruneAction::NotPresent;
+    }
+    let before_bytes = target_artifact_bytes(target_dir);
+    if before_bytes <= max_bytes {
+        return TargetPruneAction::UnderBudget {
+            bytes: before_bytes,
+        };
+    }
+    let deps = target_dir.join("debug").join("deps");
+    if fs::symlink_metadata(&deps).is_ok_and(|m| m.is_dir()) {
+        let _ = crate::scratch_gc::remove_dir_all_forced(&deps);
+    }
+    let after_deps = target_artifact_bytes(target_dir);
+    if after_deps <= max_bytes {
+        return TargetPruneAction::PrunedDeps {
+            before_bytes,
+            after_bytes: after_deps,
+        };
+    }
+    if let Ok(entries) = fs::read_dir(target_dir) {
+        for entry in entries.flatten() {
+            if is_preserved_slot_child(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = crate::scratch_gc::remove_dir_all_forced(&path);
+            } else {
+                let _ = remove_entry(&path);
+            }
+        }
+    }
+    let after_bytes = target_artifact_bytes(target_dir);
+    TargetPruneAction::ResetTargetDir {
+        before_bytes,
+        after_bytes,
+    }
+}
+
+/// If `path` lives inside a SACE `sace-t/<hash>-p<pid>` (or legacy `sace-test-target/...`)
+/// directory tree, return the scratch base directory above `sace-t` so dead sibling PID target
+/// directories can be reaped on cold slot init (issue #301).
+fn slot_target_base_for(path: &Path) -> Option<&Path> {
+    let mut cur = path.parent();
+    for _ in 0..3 {
+        let dir = cur?;
+        if dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| crate::scratch_gc::TARGET_ROOTS.contains(&name))
+        {
+            return dir.parent();
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Reap dead-PID `sace-t/*-p<dead_pid>` orphan target directories in the scratch base owning
+/// `slot_path`, delegating to [`crate::scratch_gc::reap_dead_targets_in`].
+fn reap_dead_slot_targets_for(slot_path: &Path) {
+    if let Some(base) = slot_target_base_for(slot_path) {
+        let _ = crate::scratch_gc::reap_dead_targets_in(base);
+    }
+}
+
+#[cfg(test)]
+mod slot_target_ownership_tests {
+    use super::*;
+
+    #[test]
+    fn only_direct_per_process_slot_children_are_prunable() {
+        let repo = Path::new("/tmp/sace-ownership-repo");
+        let parent = per_process_target_dir(Some(repo), std::process::id());
+        assert!(is_owned_slot_target_dir(&parent.join("slot-0"), Some(repo)));
+        assert!(!is_owned_slot_target_dir(&parent, Some(repo)));
+        assert!(!is_owned_slot_target_dir(&parent.join("w-abc"), Some(repo)));
+        assert!(!is_owned_slot_target_dir(
+            Path::new("/tmp/user-shared-cargo-target"),
+            Some(repo)
+        ));
+        assert!(!is_owned_slot_target_dir(
+            &per_process_target_dir(Some(repo), std::process::id().wrapping_add(1)).join("slot-0"),
+            Some(repo)
+        ));
+    }
 }
