@@ -2,7 +2,6 @@
 //! leaves its normal module directory, using `#[path]` to express the new physical layout.
 
 use crate::model::Snapshot;
-use crate::model::SnapshotExt as _;
 use crate::resolve::{ModKey, flatten_use, manifest_lib_name, module_key_for_path};
 use proc_macro2::Span;
 use sace_engine::{
@@ -854,7 +853,10 @@ pub(crate) fn plan(
         .collect();
     let paths = containers.iter().map(|c| c.path_meta.as_str()).collect();
     let renames = expand(&paths, moves)?;
-    let by_container = snapshot.symbols_by_container();
+    let mut by_container = snapshot.live_symbols_by_container();
+    for symbols in by_container.values_mut() {
+        symbols.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+    }
     let mut old_explicit_path = BTreeSet::new();
     let mut parents = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();

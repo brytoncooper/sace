@@ -10,7 +10,6 @@
 //! comments in impl bodies must re-import those containers (`sync_from_git` or a re-promotion);
 //! their legacy comments would otherwise project as ordinary text.
 
-use crate::model::SnapshotExt as _;
 use crate::model::{ProjectedContainer, Snapshot, SymbolMapEntry, SymbolVersion};
 use std::collections::BTreeMap;
 
@@ -22,7 +21,10 @@ pub(crate) struct Projection {
 }
 
 pub(crate) fn project(snap: &Snapshot, container_id: &str) -> Result<Projection, String> {
-    project_with(snap, container_id, &snap.container_symbols(container_id))
+    // Validation overlays can contain newly staged symbols before member reconciliation.
+    let mut grouped = snap.live_symbols_by_container();
+    let symbols = grouped.remove(container_id).unwrap_or_default();
+    project_with(snap, container_id, &symbols)
 }
 
 fn append_mapped(
@@ -123,7 +125,7 @@ fn impl_text(parent: &SymbolVersion, children: &[&SymbolVersion]) -> String {
 }
 
 /// [`project`] with the container's live symbols already grouped (see
-/// [`Snapshot::symbols_by_container`]), so projecting every container stays `O(S log S)`.
+/// [`Snapshot::live_symbols_by_container`]), so projecting every container stays `O(S log S)`.
 pub(crate) fn project_with(
     snap: &Snapshot,
     container_id: &str,
@@ -141,6 +143,10 @@ pub(crate) fn project_with(
         } else {
             roots.push(symbol);
         }
+    }
+    roots.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+    for members in children.values_mut() {
+        members.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
     }
     let elements = layout(&ctr.external_imports, &roots);
     let mut text = String::new();

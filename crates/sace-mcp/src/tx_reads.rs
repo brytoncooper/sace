@@ -451,11 +451,9 @@ impl McpServer {
         params: &Value,
         reads: &mut BTreeSet<SymbolId>,
     ) -> Result<Value, String> {
-        let sid = str_param(params, "symbol_id")
-            .unwrap_or_default()
-            .to_string();
         let depth = callers_depth(params)?;
         let base = &tx.base_snapshot_id;
+        let sid = crate::sgp::resolve_caller_name(store, base, Some(tx), params)?;
         let (traced, truncated) = trace_callers(&sid, depth, |callee| {
             let at_base = store
                 .reverse_callers_in_snapshot(base, callee)

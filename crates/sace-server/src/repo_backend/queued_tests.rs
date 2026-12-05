@@ -132,6 +132,7 @@ struct State {
 pub(crate) struct GatePass {
     pub(crate) job_id: String,
     pub(crate) tested_snapshot: String,
+    pub(crate) tested_impact: Option<crate::TestedImpact>,
 }
 
 /// One repo's queued test jobs plus its durable gates (`tx_test_gates` in the repo DB).
@@ -191,9 +192,15 @@ impl Queue {
         revision: String,
         base_snapshot: &str,
         request: String,
+        tested_impact: Option<&crate::TestedImpact>,
     ) -> Result<JobKey, sace_engine::StoreError> {
         let mut state = self.lock();
-        self.gates.set_tx_test_gate(tx_id, base_snapshot)?;
+        let scope = tested_impact
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| sace_engine::StoreError::Backend(error.to_string()))?;
+        self.gates
+            .set_scoped_tx_test_gate(tx_id, base_snapshot, scope.as_deref())?;
         state.jobs_by_tx.retain(|_, job| !job.expired());
         state.next_id += 1;
         let id = sace_model::content_hash(&(
@@ -291,7 +298,7 @@ impl Queue {
 
     /// May `tx_id` (staged `revision` on `base_snapshot`) commit? `Ok(None)`: ungated.
     /// `Ok(Some(pass))`: gated and its passing test covers exactly this revision and base;
-    /// the commit must then land on `pass.tested_snapshot` (checked atomically in Phase 2).
+    /// Phase 2 checks the tested base and any certified disjoint ancestry under the commit lock.
     /// `Err`: a `test_pending` / `test_stale` / `test_gate_failed` refusal.
     pub(super) fn commit_gate(
         &self,
@@ -300,7 +307,7 @@ impl Queue {
         base_snapshot: &str,
     ) -> Result<Option<GatePass>, Value> {
         let state = self.lock();
-        let gate = self.gates.get_tx_test_gate(tx_id).map_err(|error| {
+        let gate = self.gates.get_scoped_tx_test_gate(tx_id).map_err(|error| {
             json!({
                 "code":"test_gate_failed", "tx_id":tx_id, "tx_alive":true,
                 "error":format!("Could not read the test gate: {error}")
@@ -322,10 +329,13 @@ impl Queue {
             "test_pending"
         } else if job.status == Status::Passed {
             match gate {
-                Some(tested_snapshot) if tested_snapshot == base_snapshot => {
+                Some((tested_snapshot, scope)) if tested_snapshot == base_snapshot => {
                     return Ok(Some(GatePass {
                         job_id: job.key.id.clone(),
                         tested_snapshot,
+                        tested_impact: scope
+                            .as_deref()
+                            .and_then(|scope| serde_json::from_str(scope).ok()),
                     }));
                 }
                 // A gate for another base (or none left): fail closed.
@@ -668,7 +678,8 @@ pub(super) fn schedule(
                 json!({"code":"test_stale", "error":"The staged transaction is no longer open."}),
             );
         };
-        let revision = sace_model::content_hash(tx);
+        let tx = tx.clone();
+        let revision = sace_model::content_hash(&tx);
         let base_snapshot = tx.base_snapshot_id.clone();
         if let Some(job) = queue.existing(tx_id, session, &revision, &request) {
             return super::tool_reply(call.id.clone(), true, super::no_warnings(), job);
@@ -712,7 +723,25 @@ pub(super) fn schedule(
         if immediate.is_none() && !queue.has_room() {
             return queue_full(call, tx_id);
         }
-        let key = match queue.register(tx_id, session, revision, &base_snapshot, request) {
+        let tested_impact = {
+            let store = runtime.store_lock();
+            let words: Vec<_> = pending.command_words().collect();
+            let explicit_command = call.args.get("command").is_some()
+                && call.args.get("commands").is_none()
+                && call.args.get("suite").is_none();
+            explicit_command
+                .then(|| crate::TestedImpact::capture(&*store, &tx))
+                .flatten()
+                .filter(|impact| impact.covers_command(&*store, &base_snapshot, &words))
+        };
+        let key = match queue.register(
+            tx_id,
+            session,
+            revision,
+            &base_snapshot,
+            request,
+            tested_impact.as_ref(),
+        ) {
             Ok(key) => key,
             Err(error) => {
                 return super::tool_reply(
@@ -817,7 +846,7 @@ mod tests {
         let queue = Queue::new(Arc::new(SqliteStore::open(&db, 4)?));
         assert_eq!(queue.commit_gate(7, "same", "base"), Ok(None));
         assert!(!queue.has_gate(7));
-        let job = queue.register(7, "owner", "same".into(), "base", "request".into())?;
+        let job = queue.register(7, "owner", "same".into(), "base", "request".into(), None)?;
         assert!(
             queue.has_gate(7),
             "the durable gate is written before the ack"
@@ -852,6 +881,7 @@ mod tests {
             Ok(Some(GatePass {
                 job_id: job.id.clone(),
                 tested_snapshot: "base".into(),
+                tested_impact: None,
             }))
         );
         // Same revision but another base (a rebase without re-testing): fail closed.

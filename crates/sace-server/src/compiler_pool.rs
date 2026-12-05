@@ -502,9 +502,10 @@ pub enum Phase2Path {
 /// the commit lock against the head it would land on (Model `test_gate.qnt`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitPreconditions {
-    /// A queued test passed on exactly this snapshot (the tx's base): the commit may only land
-    /// on it, i.e. while the branch head is still that snapshot. Never auto-rebased past.
+    /// The base of the staged revision a queued test passed on.
     pub required_tested_snapshot: Option<String>,
+    /// With a complete scope, a bounded disjoint ancestry suffix can also be accepted.
+    pub tested_impact: Option<crate::TestedImpact>,
     /// GC pins the committing tx owns and the landed commit releases atomically (the engine
     /// tx's pin, #284): a refused commit keeps them.
     pub release_pins: Vec<String>,
@@ -840,6 +841,7 @@ impl RepoCommitter {
             Option<&std::path::Path>,
         )>,
         pins: CommitPins<'_>,
+        tested_parent: Option<&CommitId>,
     ) -> Result<Landing, CommitError> {
         let adapter = self.guard_adapter.as_ref();
         let phase2_delta = |store: &mut dyn ObjectStore, checked: &CheckedDeltaTx| {
@@ -852,7 +854,17 @@ impl RepoCommitter {
                     meta,
                     caller,
                     pins,
-                    |store, snapshot_id| {
+                    |store, snapshot_id, head_commit| {
+                        if let Some(expected) = tested_parent
+                            && expected != head_commit
+                        {
+                            return Err(StoreError::CasFailed {
+                                ref_name: tx.target_ref.clone(),
+                                expected: Some(expected.clone()),
+                                actual: Some(head_commit.clone()),
+                            }
+                            .into());
+                        }
                         sace_mcp::McpServer::load_repo_policy_at_snapshot(
                             store,
                             snapshot_id,
@@ -1075,18 +1087,30 @@ impl RepoCommitter {
                     }
                     // Explicit preconditions (a passing queued test's snapshot) against the head
                     // this lands on, under the same lock as the CAS: nothing can move it between.
-                    if preconditions.required_tested_snapshot.is_some() {
+                    let tested_parent = if preconditions.required_tested_snapshot.is_some() {
                         let landing = store.get_ref(&reanalyzed.target_ref)?;
-                        let landing_snapshot = store.get_commit(&landing)?.snapshot_id;
-                        if let Err(failed) = preconditions.check(&landing, &landing_snapshot) {
+                        let tip_commit = store.get_commit(&landing)?;
+                        if let Err(failed) = preconditions.check_with_store(store, &tip_commit) {
                             return Ok(Landing::PreconditionFailed(failed));
                         }
-                    }
+                        Some(landing)
+                    } else {
+                        None
+                    };
                     let pins = CommitPins {
                         release: &preconditions.release_pins,
                         exclude: &preconditions.exclude_pins,
                     };
-                    self.phase2(store, &reanalyzed, &base, &checked, meta, policy, pins)
+                    self.phase2(
+                        store,
+                        &reanalyzed,
+                        &base,
+                        &checked,
+                        meta,
+                        policy,
+                        pins,
+                        tested_parent.as_ref(),
+                    )
                 })?;
                 match &landed {
                     Err(CommitError::Store(e))
@@ -1551,6 +1575,93 @@ mod tests {
             matches!(landed, CommitOutcome::Committed { .. }),
             "{landed:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn queued_test_disjoint_receipt_lands_on_the_intervening_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("sace-disjoint-receipt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock: Arc<dyn sace_engine::Clock> = Arc::new(sace_engine::SimClock::new(1));
+        let registry = crate::registry::RepoRegistry::open(
+            crate::registry::RegistryConfig::new(&dir),
+            Arc::clone(&clock),
+        )
+        .unwrap();
+        let entry = registry.new_entry("disjoint", None, Vec::new()).unwrap();
+        let seed = repo(
+            &["a", "b"],
+            vec![
+                sym("fa", "a", "old", "fn()", &[]),
+                sym("fb", "b", "old", "fn()", &[]),
+            ],
+        );
+        let snapshot = head_snapshot(&seed).1;
+        let mut containers = snapshot.containers;
+        for pkg in ["a", "b"] {
+            let code = containers.get_mut(pkg).unwrap();
+            code.path_meta = format!("{pkg}/src/lib.rs");
+            code.rehash();
+            let manifest = format!("{pkg}-manifest");
+            containers.insert(
+                manifest.clone(),
+                Container::new(manifest, "toml", "file", format!("{pkg}/Cargo.toml"), false),
+            );
+        }
+        let mut sqlite = sace_store_sqlite::SqliteStore::open(&entry.db_path, 1).unwrap();
+        sqlite
+            .ensure_root(Snapshot::from_maps(snapshot.symbols, containers), "main")
+            .unwrap();
+        drop(sqlite);
+        let adapter: Arc<dyn LanguageAdapter> = Arc::new(TestAdapter::default());
+        let pool = CompilerPool::with_shared_adapter(CompilerPoolConfig::default(), &adapter);
+        let runtime =
+            crate::repo_backend::McpRuntime::open(&entry, &pool, &adapter, &clock, 60_000, 100, 0)
+                .unwrap();
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let committer = runtime.committer();
+            let tested = tx_on_head(
+                committer.store(),
+                1,
+                vec![sym("fa", "a", "new", "fn()", &[])],
+            );
+            let foreign = tx_on_head(
+                committer.store(),
+                2,
+                vec![sym("fb", "b", "new", "fn()", &[])],
+            );
+            let scope =
+                crate::TestedImpact::capture(&*committer.store().lock().unwrap(), &tested).unwrap();
+            let admin = sace_model::policy::CallerPolicyScope::unrestricted_admin();
+            let pass = super::CommitPreconditions {
+                required_tested_snapshot: Some(tested.base_snapshot_id.clone()),
+                tested_impact: Some(scope),
+                ..super::CommitPreconditions::default()
+            };
+            let commit = |tx, guard| {
+                committer
+                    .two_phase_commit_scoped(
+                        &handle,
+                        tx,
+                        &CommitMeta::default(),
+                        (&admin, &entry),
+                        guard,
+                    )
+                    .unwrap()
+            };
+            let untested = super::CommitPreconditions::default();
+            let CommitOutcome::Committed { commit: other, .. } = commit(&foreign, &untested) else {
+                panic!("foreign transaction did not commit");
+            };
+            let CommitOutcome::Committed { commit: landed, .. } = commit(&tested, &pass) else {
+                panic!("gated transaction did not commit across the disjoint change");
+            };
+            assert_eq!(landed.parents, vec![other.commit_id]);
+        })
+        .await
+        .unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

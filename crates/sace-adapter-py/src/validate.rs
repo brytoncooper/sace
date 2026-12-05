@@ -2,6 +2,7 @@ use sace_adapter_config::ConfigAdapter;
 use sace_adapter_config::toml::{Value as TomlValue, parse_table};
 use sace_engine::LanguageAdapter;
 use sace_engine::adapter::{VALIDATION_INPUT_KIND, matches_validation_auxiliary_file};
+use sace_engine::overlay::{self, ContainerOverlay, OverlayContainer};
 use sace_host::{
     ProjectBins, ScratchDir, canonical_plain, link_any, plain_path, resolve_program, spawn_bounded,
     timeout_from_env,
@@ -115,28 +116,15 @@ pub(crate) fn validate_scoped(
     };
     let check_all = checked_config.is_some();
     let on_error = |message| vec![diagnostic(anchor, 1, message)];
-    let live_containers: BTreeSet<&str> = snapshot
-        .live_symbols()
-        .map(|(_, sv)| sv.container_id.as_str())
-        .collect();
-    let targets: BTreeSet<&str> = if check_all {
-        snapshot
-            .containers
-            .values()
-            .filter(|c| {
-                c.language == adapter.language()
-                    && live_containers.contains(c.container_id.as_str())
-            })
-            .map(|c| c.container_id.as_str())
-            .collect()
-    } else {
-        checked_by_ctr.keys().copied().collect()
-    };
+    let overlay = validation_containers(snapshot, adapter.language(), &auxiliary);
+    let is_target =
+        |entry: &OverlayContainer<'_>| check_all || checked_by_ctr.contains_key(entry.id.as_str());
     let mut files = BTreeMap::new();
     let mut diagnostics = Vec::new();
-    for id in &targets {
+    for entry in overlay.sources.iter().filter(|entry| is_target(entry)) {
+        let id = entry.id.as_str();
         let projected =
-            project(adapter, snapshot, id, checked_by_ctr.get(id).copied()).map_err(on_error)?;
+            project(adapter, snapshot, entry, checked_by_ctr.get(id).copied()).map_err(on_error)?;
         for (path, file) in projected {
             let parsed = ruff_python_parser::parse_unchecked(
                 &file.source,
@@ -195,15 +183,8 @@ pub(crate) fn validate_scoped(
     if inputs.is_empty() {
         return Ok(());
     }
-    for container in snapshot.containers.values() {
-        if container.language == adapter.language()
-            && !targets.contains(container.container_id.as_str())
-            && live_containers.contains(container.container_id.as_str())
-        {
-            files.extend(
-                project(adapter, snapshot, &container.container_id, None).map_err(on_error)?,
-            );
-        }
+    for entry in overlay.sources.iter().filter(|entry| !is_target(entry)) {
+        files.extend(project(adapter, snapshot, entry, None).map_err(on_error)?);
     }
     let scratch = ScratchDir::new("sace-py-check").map_err(|error| {
         on_error(format!(
@@ -213,7 +194,7 @@ pub(crate) fn validate_scoped(
     for (path, file) in &files {
         write_input(&scratch, path, &file.source).map_err(on_error)?;
     }
-    let configs = projected_configs(snapshot).map_err(on_error)?;
+    let configs = projected_configs(snapshot, &overlay.configs).map_err(on_error)?;
     for (path, contents) in &configs {
         write_input(&scratch, path, contents).map_err(on_error)?;
     }
@@ -285,15 +266,11 @@ pub(crate) fn validate_scoped(
 fn project(
     adapter: &impl LanguageAdapter,
     snapshot: &Snapshot,
-    id: &str,
+    entry: &OverlayContainer<'_>,
     checked: Option<&str>,
 ) -> Result<BTreeMap<String, FileProjection>, String> {
-    let mut projection = adapter.project_container(snapshot, &id.to_owned())?;
-    let roots: BTreeSet<SymbolId> = snapshot
-        .live_symbols()
-        .filter(|(_, sv)| sv.container_id == id && sv.kind == "import")
-        .map(|(sid, _)| sid.clone())
-        .collect();
+    let mut projection = adapter.project_container(snapshot, entry.id)?;
+    let roots = entry.root_ids(|symbol| symbol.kind == "import");
     Ok(projection
         .files
         .into_iter()
@@ -424,30 +401,33 @@ fn lines_before(source: &str, offset: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX).saturating_add(1)
 }
 
-fn projected_configs(snapshot: &Snapshot) -> Result<BTreeMap<String, String>, String> {
+fn validation_containers<'a>(
+    snapshot: &'a Snapshot,
+    language: &str,
+    auxiliary: &[String],
+) -> ContainerOverlay<'a> {
+    overlay::collect(
+        snapshot,
+        |container| matches_validation_auxiliary_file(&container.path_meta, auxiliary),
+        |container| container.language == language,
+    )
+}
+
+fn projected_configs(
+    snapshot: &Snapshot,
+    configs: &[OverlayContainer<'_>],
+) -> Result<BTreeMap<String, String>, String> {
     let config = ConfigAdapter;
-    let auxiliary: Vec<String> = AUXILIARY_FILES.into_iter().map(str::to_owned).collect();
-    let live_containers: BTreeSet<&str> = snapshot
-        .live_symbols()
-        .map(|(_, sv)| sv.container_id.as_str())
-        .collect();
     let mut files = BTreeMap::new();
-    for container in snapshot.containers.values() {
-        let path = &container.path_meta;
-        if !matches_validation_auxiliary_file(path, &auxiliary)
-            || !live_containers.contains(container.container_id.as_str())
-        {
+    for entry in configs {
+        let Some(first) = entry.symbols.first() else {
             continue;
-        }
+        };
+        let container = entry.container;
         if container.kind == VALIDATION_INPUT_KIND || container.language == "text" {
-            let text = snapshot
-                .live_symbols()
-                .find(|(_, sv)| sv.container_id == container.container_id)
-                .map(|(_, sv)| sv.body.clone())
-                .ok_or_else(|| format!("validation input {path:?} has no body"))?;
-            files.insert(path.clone(), text);
+            files.insert(container.path_meta.clone(), first.body.clone());
         } else {
-            let projection = config.project_container(snapshot, &container.container_id)?;
+            let projection = config.project_container(snapshot, entry.id)?;
             files.extend(projection.files);
         }
     }
@@ -997,11 +977,69 @@ mod snapshot_boundary_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, reason = "unit test setup")]
 
     use super::{
-        BTreeMap, BTreeSet, FileProjection, Finding, ScratchDir, checker_error_with_fallback,
-        link_host_venv, projected_configs,
+        AUXILIARY_FILES, BTreeMap, BTreeSet, FileProjection, Finding, ScratchDir,
+        checker_error_with_fallback, link_host_venv, projected_configs, validation_containers,
     };
     use sace_model::{Container, Contract, Snapshot, SymbolMapEntry, SymbolVersion};
     use std::fs;
+
+    #[test]
+    fn validation_overlay_scales_to_fifty_thousand_symbols() {
+        use std::time::{Duration, Instant};
+
+        let language = "python";
+        let mut snapshot = Snapshot::default();
+        for file in 0..5_000 {
+            let container_id = format!("container_{file:04}");
+            let path = format!("src/file_{file:04}.py");
+            let container = Container::new(&container_id, language, "file", &path, false);
+            snapshot.containers.insert(container_id.clone(), container);
+            for index in 0..10 {
+                let symbol_id = format!("symbol_{file:04}_{index}");
+                let symbol = SymbolVersion {
+                    symbol_id: symbol_id.clone(),
+                    alive: true,
+                    language: language.into(),
+                    kind: if index == 0 { "import" } else { "function" }.into(),
+                    display_name: symbol_id.clone(),
+                    namespace: "value".into(),
+                    container_id: container_id.clone(),
+                    parent_id: None,
+                    visibility: "public".into(),
+                    body: String::new(),
+                    doc: String::new(),
+                    contract: Contract::new(language, ""),
+                    refs: BTreeSet::new(),
+                    order_rank: index,
+                    body_hash: String::new(),
+                    version_hash: String::new(),
+                    body_commit: String::new(),
+                    meta_commit: String::new(),
+                    last_commit: String::new(),
+                    sym_ver: 0,
+                    source_line: None,
+                };
+                snapshot.symbols.insert(symbol_id, symbol);
+            }
+        }
+        let auxiliary = vec!["pyproject.toml".into()];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the scale regression measures wall-clock time in the test harness"
+        )]
+        let start = Instant::now();
+        let overlay = validation_containers(&snapshot, language, &auxiliary);
+        let roots: usize = overlay
+            .sources
+            .iter()
+            .map(|entry| entry.root_ids(|symbol| symbol.kind == "import").len())
+            .sum();
+        let elapsed = start.elapsed();
+        eprintln!("{language} overlay: {elapsed:?}");
+        assert_eq!(overlay.sources.len(), 5_000);
+        assert_eq!(roots, 5_000);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
 
     #[test]
     fn projected_configs_reads_text_and_newly_staged_config_containers() {
@@ -1035,7 +1073,9 @@ mod snapshot_boundary_tests {
             BTreeMap::from([("sym_pyproj".into(), sym)]),
             BTreeMap::from([("ctr_pyproj".into(), ctr)]),
         );
-        let configs = projected_configs(&snap).unwrap();
+        let auxiliary: Vec<String> = AUXILIARY_FILES.into_iter().map(str::to_owned).collect();
+        let overlay = validation_containers(&snap, "python", &auxiliary);
+        let configs = projected_configs(&snap, &overlay.configs).unwrap();
         assert_eq!(
             configs.get("pyproject.toml").map(String::as_str),
             Some("[project]\nname = \"demo\"\n")

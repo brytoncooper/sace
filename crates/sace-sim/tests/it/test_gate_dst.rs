@@ -348,3 +348,97 @@ fn a_restart_keeps_the_gate_and_only_recovery_of_dead_txs_prunes_it() {
     world.restart();
     assert_eq!(world.store.get_tx_test_gate(orphan).unwrap(), None);
 }
+
+#[test]
+fn test_gate_dst_checks_the_whole_intervening_ancestry() {
+    use sace_engine::{CommitEngine, ObjectStore};
+    use sace_model::{Commit, Container, Snapshot};
+    use sace_server::TestedImpact;
+
+    let mut world = World::new(42);
+    let mut base = Snapshot::default();
+    for (id, path) in [
+        ("tested", "app/src/lib.rs"),
+        ("neighbor", "app/src/neighbor.rs"),
+        ("app-manifest", "app/Cargo.toml"),
+        ("disjoint", "tool/src/lib.rs"),
+        ("tool-manifest", "tool/Cargo.toml"),
+    ] {
+        let container = Container::new(id, "rust", "file", path, false);
+        base.containers.insert(id.into(), container);
+    }
+    base.snapshot_id = "test-gate-base".into();
+    let original = world.store.put_snapshot(base.clone()).unwrap();
+    let root = Commit::new(vec![], original.clone(), "import", 0, BTreeSet::new());
+    world.store.put_commit(root.clone()).unwrap();
+    world
+        .store
+        .cas_ref("main", None, root.commit_id.clone())
+        .unwrap();
+
+    let mut engine = CommitEngine::new(2);
+    let tx_id = engine
+        .begin_tx(&mut world.store, "tested-agent", "main")
+        .unwrap();
+    let mut tx = engine.active_tx(tx_id).unwrap().clone();
+    tx.order_touched.insert("tested".into());
+    let impact = TestedImpact::capture(&world.store, &tx).unwrap();
+    world.begin(0);
+    let gate_id = world.id(0);
+    let scope = serde_json::to_string(&impact).unwrap();
+    world
+        .store
+        .set_scoped_tx_test_gate(gate_id, &original, Some(&scope))
+        .unwrap();
+    world.restart();
+    let (snapshot, persisted) = world
+        .store
+        .get_scoped_tx_test_gate(gate_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.as_deref(), Some(scope.as_str()));
+    let preconditions = CommitPreconditions {
+        required_tested_snapshot: Some(snapshot),
+        tested_impact: persisted.map(|json| serde_json::from_str(&json).unwrap()),
+        ..CommitPreconditions::default()
+    };
+
+    for (changed, expected) in [
+        ("disjoint", true),
+        ("tested", false),
+        ("neighbor", false),
+        ("tool-manifest", false),
+    ] {
+        let mut parent = root.clone();
+        let mut next = base.clone();
+        // Always put a disjoint commit at the tip. Any earlier unsafe commit must still refuse.
+        for (index, id) in [changed, "disjoint"].into_iter().enumerate() {
+            let container = next.containers.get_mut(id).unwrap();
+            container.external_imports.push(format!("change-{index}"));
+            container.rehash();
+            next.snapshot_id = format!("test-gate-{changed}-{index}");
+            let snapshot = world.store.put_snapshot(next.clone()).unwrap();
+            let commit = Commit::new(
+                vec![parent.commit_id],
+                snapshot,
+                "other-agent",
+                u64::try_from(index).unwrap() + 1,
+                BTreeSet::new(),
+            );
+            world.store.put_commit(commit.clone()).unwrap();
+            parent = commit;
+        }
+        let result = preconditions.check_with_store(&world.store, &parent);
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "intervening change to {changed}: {result:?}"
+        );
+        if !expected {
+            assert!(matches!(
+                result,
+                Err(PreconditionFailed::TestedSnapshotMoved { .. })
+            ));
+        }
+    }
+}

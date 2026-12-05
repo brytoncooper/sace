@@ -8,7 +8,7 @@
 //! (1..=5) walks callers of callers breadth-first, cycle-safe, each caller carrying its `hop`
 //! and `call_path`; every expanded hop's language and unresolved-name matches count too.
 
-use crate::{McpServer, str_param};
+use crate::McpServer;
 use sace_engine::{LanguageAdapter, ObjectStore, SoundnessMode};
 use sace_model::{SymbolId, SymbolVersion};
 use serde_json::{Value, json};
@@ -264,11 +264,9 @@ impl McpServer {
         ref_name: &str,
         reads: &mut BTreeSet<SymbolId>,
     ) -> Result<Value, String> {
-        let sid = str_param(params, "symbol_id")
-            .unwrap_or_default()
-            .to_string();
         let depth = callers_depth(params)?;
         let snap_id = Self::head_snapshot_id(store, ref_name)?;
+        let sid = crate::sgp::resolve_caller_name(store, &snap_id, None, params)?;
         // Observed-runtime / directive-declared callers per callee (`graph_audit.rs`, #39).
         let mut observed: BTreeMap<SymbolId, BTreeMap<SymbolId, BTreeSet<&'static str>>> =
             BTreeMap::new();

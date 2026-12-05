@@ -58,6 +58,7 @@ pub use store::{
 pub use warnings::{StaleItem, WarningCursor, WarningDelivery};
 
 pub mod adapter;
+pub mod bloat_guard;
 pub mod bridges;
 pub mod commit;
 pub mod cross_lang;
@@ -66,8 +67,8 @@ pub mod graph_audit;
 pub mod impact;
 pub mod merge;
 pub mod merge3;
+pub mod overlay;
 
-pub mod bloat_guard;
 pub mod policy;
 pub mod rename;
 pub mod router;

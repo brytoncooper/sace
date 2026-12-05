@@ -15,7 +15,6 @@
 
 use crate::extract::{parse_single_item, surface_for};
 use crate::import;
-use crate::model::SnapshotExt as _;
 use crate::model::{Diagnostic, Snapshot, sha256_hex};
 use crate::project::{Projection, locate, project_with};
 use crate::ra_daemon::{self, RaConfig, RaDaemon, RaError};
@@ -2830,7 +2829,10 @@ fn validate_inner(
     let mut projections: BTreeMap<String, Projection> = BTreeMap::new();
     let mut ctr_of_path: BTreeMap<String, String> = BTreeMap::new();
     let mut out = Vec::new();
-    let by_container = snap.symbols_by_container();
+    let mut by_container = snap.live_symbols_by_container();
+    for symbols in by_container.values_mut() {
+        symbols.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+    }
     for c in rust_containers(snap) {
         let syms = by_container
             .get(c.container_id.as_str())

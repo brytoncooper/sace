@@ -453,7 +453,10 @@ pub mod hammer;
 pub mod auto_sync;
 
 pub mod cli;
+mod test_gate_impact;
 mod tls_pin;
+
+pub use test_gate_impact::TestedImpact;
 
 /// Content-addressed blob store for large / binary uploads (#177): local disk or S3.
 pub mod blob_store;

@@ -98,14 +98,14 @@ type MemberKey<'a> = (&'a str, u64, &'a str, &'a str, &'a str, &'a str);
 /// `(order_rank, symbol_id)` (projection order). ONE `O(S log S)` pass over the snapshot, so
 /// per-container lookups afterwards are `O(log C)` instead of an `O(S)` scan each.
 pub fn group_live_members(snap: &Snapshot) -> BTreeMap<&ContainerId, Vec<&SymbolVersion>> {
-    let mut out: BTreeMap<&ContainerId, Vec<&SymbolVersion>> = BTreeMap::new();
-    for sv in snap.symbols.values().filter(|sv| sv.alive) {
-        out.entry(&sv.container_id).or_default().push(sv);
-    }
-    for members in out.values_mut() {
-        members.sort_by(|a, b| (a.order_rank, &a.symbol_id).cmp(&(b.order_rank, &b.symbol_id)));
-    }
-    out
+    snap.live_symbols_by_container()
+        .into_values()
+        .filter_map(|mut members| {
+            let container_id = &members.first()?.container_id;
+            members.sort_by_key(|symbol| (symbol.order_rank, &symbol.symbol_id));
+            Some((container_id, members))
+        })
+        .collect()
 }
 
 /// Every symbol record (live AND tombstoned) of `snap` grouped by `container_id` (one `O(S)`

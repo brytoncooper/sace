@@ -50,16 +50,15 @@ pub const DEFAULT_SNAPSHOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Governs the repository store only; the separate external dependency cache ([`dep_index`])
 /// versions its own cache files via [`dep_index::DEP_INDEX_FORMAT`].
 ///
-/// - `0`: legacy pre-versioning databases (upgraded in place to `1` on writer open).
-/// - `1`: baseline schema version covering all tables initialized by [`SqliteStore`] and
-///   [`durable_tx`].
+/// - `0`: legacy pre-versioning databases.
+/// - `1`: baseline schema, which may still contain legacy member markers.
+/// - `2`: symbol bodies checked for compatibility with structural member slots.
 /// - `> SCHEMA_VERSION`: created by a newer version of SACE; refused fail-closed without
 ///   mutating the database.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
-/// Read `PRAGMA user_version` from `conn` and fail closed if the database was created by a newer
-/// (or invalid negative) schema version. Returns the validated version (`0..=SCHEMA_VERSION`)
-/// without mutating the database.
+/// Validate `PRAGMA user_version` and scan older schemas for incompatible member markers.
+/// Returns the validated version (`0..=SCHEMA_VERSION`) without mutating the database.
 pub(crate) fn check_schema_version(conn: &Connection) -> Result<u32, StoreError> {
     let raw: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -74,7 +73,52 @@ pub(crate) fn check_schema_version(conn: &Connection) -> Result<u32, StoreError>
             "database was created by a newer version of SACE (schema v{raw}, this binary supports up to v{SCHEMA_VERSION}); upgrade SACE to open this database"
         )));
     }
-    u32::try_from(raw).map_err(backend)
+    let version = u32::try_from(raw).map_err(backend)?;
+    if version < 2 {
+        check_legacy_projection(conn)?;
+    }
+    Ok(version)
+}
+
+fn check_legacy_projection(conn: &Connection) -> Result<(), StoreError> {
+    let has_blobs: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'symbol_blobs')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    if !has_blobs {
+        return Ok(());
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT payload FROM symbol_blobs")
+        .map_err(backend)?;
+    let mut rows = stmt.query([]).map_err(backend)?;
+    while let Some(row) = rows.next().map_err(backend)? {
+        let payload = row
+            .get_ref(0)
+            .map_err(backend)?
+            .as_blob()
+            .map_err(backend)?;
+        let symbol: SymbolVersion = decode_blob(payload)?;
+        let legacy_marker = match symbol.kind.as_str() {
+            "class" => {
+                symbol.body.contains("/*__sace_ts_method:")
+                    || symbol.body.contains("# sace:python-method=")
+            }
+            "impl" => symbol.body.contains("/*__sace_impl_member:"),
+            _ => false,
+        };
+        if legacy_marker {
+            return Err(StoreError::Backend(
+                "database was indexed with the pre-member_slots projection format; re-import the repository into a fresh SACE database"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ── Blob codec ──────────────────────────────────────────────────────────────

@@ -412,6 +412,7 @@ impl RepoHandle {
         // pinned read index of the base alive.
         let preconditions = CommitPreconditions {
             required_tested_snapshot: queued_test.map(|pass| pass.tested_snapshot.clone()),
+            tested_impact: queued_test.and_then(|pass| pass.tested_impact.clone()),
             release_pins: vec![self.mcp().tx_pin_key(tx_id)],
             exclude_pins: self
                 .mcp()
@@ -466,8 +467,7 @@ impl RepoHandle {
                 head_snapshot,
                 head_commit,
             })) => {
-                // Checked under the commit lock (Model `test_gate.qnt`): the branch moved since
-                // the passing queued test, so landing would ship an untested merge.
+                // The branch moved and the guard could not certify a disjoint linear history.
                 let mut extra = Map::new();
                 extra.insert("code".into(), Value::from("test_stale"));
                 if let Some(pass) = queued_test {

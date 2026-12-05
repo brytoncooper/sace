@@ -204,12 +204,8 @@ impl LanguageAdapter for SfcAdapter {
             .containers
             .get(container_id)
             .ok_or_else(|| format!("container `{container_id}` not found"))?;
-        let mut members: Vec<_> = container
-            .members
-            .iter()
-            .filter_map(|id| snapshot.symbols.get(id))
-            .filter(|symbol| symbol.alive && symbol.kind != "vue_slot")
-            .collect();
+        let mut members = snapshot.live_symbols_in_container(container_id);
+        members.retain(|symbol| symbol.kind != "vue_slot");
         members.sort_unstable_by(|left, right| {
             (left.order_rank, &left.symbol_id).cmp(&(right.order_rank, &right.symbol_id))
         });
