@@ -181,9 +181,14 @@ const EDIT_OPTS: &[Opt] = &[
     Opt::value("new"),
     Opt::value("body"),
     Opt::value("file").short('f'),
+    Opt::flag("validate"),
 ];
 
-const WRITE_FILE_OPTS: &[Opt] = &[Opt::value("file").short('f'), Opt::flag("overwrite")];
+const WRITE_FILE_OPTS: &[Opt] = &[
+    Opt::value("file").short('f'),
+    Opt::flag("overwrite"),
+    Opt::flag("validate"),
+];
 const MOVE_OPTS: &[Opt] = &[Opt::flag("dry-run")];
 const DIFF_OPTS: &[Opt] = &[Opt::flag("seam-signals"), PREFIX];
 const TEST_OPTS: &[Opt] = &[Opt::value("suite"), Opt::flag("impacted-only")];
@@ -202,7 +207,11 @@ const EXPORT_OPTS: &[Opt] = &[
     Opt::flag("surgical"),
 ];
 
-const RUN_OPTS: &[Opt] = &[Opt::value("file").short('f'), Opt::value("json")];
+const RUN_OPTS: &[Opt] = &[
+    Opt::value("file").short('f'),
+    Opt::value("json"),
+    Opt::flag("validate"),
+];
 
 const COMMANDS: &[Command] = &[
     command("grep", PREFIX_OPTS, 1, 1),
@@ -1064,6 +1073,9 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
                 }
                 _ => return Err(usage("--old and --new go together")),
             }
+            if parsed.flag("validate") {
+                put("validate", json!(true));
+            }
         }
         "write-file" => {
             let content = input("write-file", None, parsed.value("file"))?;
@@ -1072,6 +1084,9 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
             put("content", json!(content));
             if parsed.flag("overwrite") {
                 put("overwrite", json!(true));
+            }
+            if parsed.flag("validate") {
+                put("validate", json!(true));
             }
         }
         "move" => {
@@ -1166,10 +1181,13 @@ fn plan(parsed: &Parsed, has_tx: bool, input: &InputSource<'_>) -> Result<Plan> 
                 return Err(usage("choose one of --file, --json and stdin"));
             }
             let text = input("run", parsed.value("json"), parsed.value("file"))?;
-            let payload: Value = serde_json::from_str(&text)
+            let mut payload: Value = serde_json::from_str(&text)
                 .map_err(|error| format!("the pipeline is not valid JSON: {error}"))?;
-            if !payload.is_object() {
+            let Some(obj) = payload.as_object_mut() else {
                 return Err("the pipeline must be a JSON object".into());
+            };
+            if parsed.flag("validate") {
+                obj.insert("validate".into(), json!(true));
             }
             return Ok(Plan::Raw(payload));
         }
@@ -1365,7 +1383,7 @@ fn render_diff(result: &Value, out: &mut String) -> bool {
 }
 
 fn render_diagnostics(result: &Value, err: &mut String) {
-    for key in ["diagnostics", "head_diagnostics"] {
+    for key in ["diagnostics", "head_diagnostics", "advisory_diagnostics"] {
         for item in result[key].as_array().into_iter().flatten() {
             let message = item["message"]
                 .as_str()
@@ -1781,7 +1799,7 @@ fn format_rpc_error(error: &Value, active_tx_id: Option<u64>) -> String {
 }
 
 fn should_emit_heartbeat(command: &str) -> bool {
-    matches!(command, "test" | "preview" | "commit")
+    matches!(command, "test" | "preview" | "commit" | "run")
 }
 
 fn progress_notification_detail(notification: &Value) -> Option<String> {
@@ -1860,9 +1878,19 @@ async fn send_with_progress(
     request: &Value,
     command: &str,
 ) -> Result<Vec<Value>> {
-    const HEARTBEAT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(6);
+    const HEARTBEAT_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
     const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
-    if !should_emit_heartbeat(command) {
+    let explicit_validate = request.pointer("/params/arguments/validate") == Some(&json!(true))
+        || request.pointer("/params/arguments/tx/validate") == Some(&json!(true))
+        || request
+            .pointer("/params/arguments/steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|s| s.get("validate") == Some(&json!(true)))
+            });
+    if !should_emit_heartbeat(command) && !explicit_validate {
         return client.send(request).await;
     }
     let mut req = request.clone();
@@ -2683,10 +2711,71 @@ mod tests {
     }
 
     #[test]
+    fn validate_flag_plans_for_edit_write_file_and_run() {
+        let no_input = |_: &str, inline: Option<&str>, _: Option<&str>| {
+            Ok(inline.unwrap_or("body").to_string())
+        };
+        let edit_parsed = parse(&[
+            "edit".into(),
+            "@s1".into(),
+            "--old".into(),
+            "a".into(),
+            "--new".into(),
+            "b".into(),
+            "--validate".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&edit_parsed, true, &no_input).unwrap(),
+            Plan::Steps(vec![json!({
+                "op": "edit",
+                "target": "@s1",
+                "old": "a",
+                "new": "b",
+                "validate": true
+            })])
+        );
+
+        let wf_parsed = parse(&[
+            "write-file".into(),
+            "src/a.rs".into(),
+            "--overwrite".into(),
+            "--validate".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&wf_parsed, true, &no_input).unwrap(),
+            Plan::Steps(vec![json!({
+                "op": "write_file",
+                "path": "src/a.rs",
+                "content": "body",
+                "overwrite": true,
+                "validate": true
+            })])
+        );
+
+        let run_parsed = parse(&[
+            "run".into(),
+            "--json".into(),
+            "{\"steps\":[{\"op\":\"head\"}]}".into(),
+            "--validate".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            plan(&run_parsed, false, &no_input).unwrap(),
+            Plan::Raw(json!({
+                "steps": [{"op": "head"}],
+                "validate": true
+            }))
+        );
+    }
+
+    #[test]
     fn heartbeat_formatting_scope_and_json_stdout_purity() {
         assert!(should_emit_heartbeat("test"));
         assert!(should_emit_heartbeat("preview"));
         assert!(should_emit_heartbeat("commit"));
+        assert!(should_emit_heartbeat("run"));
         assert!(!should_emit_heartbeat("read"));
         assert!(!should_emit_heartbeat("grep"));
         assert!(!should_emit_heartbeat("edit"));

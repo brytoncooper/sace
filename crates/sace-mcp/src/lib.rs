@@ -1625,31 +1625,30 @@ impl McpServer {
         req: &ToolRequest,
     ) -> ToolResponse {
         if req.tool == "sgp" {
-            if !self.standalone_sgp {
-                return sgp::host_dispatch_required();
-            }
-            // Standalone sessions keep their `@sN` handles and active ref across calls (#240)
-            // on the session's bounded cursor (`max_sessions`, oldest session evicted first).
-            let mut state = std::mem::take(&mut self.session_cursor(&req.session_id).sgp);
-            let response = sgp::run_with_session(&req.params, &mut state, |tool, params| {
-                self.handle(
-                    store,
-                    adapter,
-                    &ToolRequest {
-                        session_id: req.session_id.clone(),
-                        tool: tool.into(),
-                        params,
-                    },
-                )
-            });
-            self.session_cursor(&req.session_id).sgp = state;
-            return response;
+            return self.handle_sgp(store, adapter, req);
         }
         if req.tool == "stage_batch" {
             return self.stage_batch(store, adapter, req);
         }
         if req.tool == "apply_edits" {
             return self.apply_edits(store, adapter, req);
+        }
+        if sgp::is_deferred_stage_tool(&req.tool) {
+            match req.params.get("validate") {
+                Some(Value::Bool(false))
+                    if self.commit_engine.stage_mode() == sace_engine::StageMode::Validate =>
+                {
+                    return self.handle_deferred_stage_tool(store, adapter, req);
+                }
+                None | Some(Value::Null | Value::Bool(_)) => {}
+                Some(_) => {
+                    return ToolResponse {
+                        ok: false,
+                        warnings: WarningDelivery::default(),
+                        result: json!({ "error": "`validate` must be a boolean" }),
+                    };
+                }
+            }
         }
         if tool_registry::ToolDescriptor::of(&req.tool).requires_repo_policy
             && let Some(tx) = self.commit_engine.active_tx(tx_param(&req.params))
@@ -3372,7 +3371,7 @@ fn grep_graph_at(
 }
 
 pub(crate) fn sgp_tool_schema() -> Value {
-    json!({"name":"sgp","description":"Symbol-first pipeline on one shared SACE branch. Ref defaults to the session’s active ref, then main. Start with read(target) or search(query) then read(targets). Use symbol IDs, persistent @sN handles or path::Type::method. Use list(prefix,limit) for paths, grep(pattern,prefix) for text and read(scope:container) for outlines. $step.field binds earlier results. Use edit(target,body or old+new), edit(path,old,new), write_file(path,content), test(cmd or commands or suite), commit(message), pr and merge(commits). Also move(moves,dry_run), preview, impacted(targets), export_git(out_dir). For queued hosted tests, reuse tx.tx_id and poll test_status(job_id,wait_ms) before commit. If stale, rebase and retest. Create branches with branch(action:create,name,from_ref). For conflicts set tx.keep_tx_on_error and inspect diff.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false}}},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
+    json!({"name":"sgp","description":"Symbol-first pipeline on one shared SACE branch. Ref defaults to the session’s active ref, then main. Start with read(target) or search(query) then read(targets). Use symbol IDs, persistent @sN handles or path::Type::method. Use list(prefix,limit) for paths, grep(pattern,prefix) for text and read(scope:container) for outlines. $step.field binds earlier results. Use edit(target,body or old+new), edit(path,old,new), write_file(path,content), test(cmd or commands or suite), commit(message), pr and merge(commits). Also move(moves,dry_run), preview, impacted(targets), export_git(out_dir). For queued hosted tests, reuse tx.tx_id and poll test_status(job_id,wait_ms) before commit. If stale, rebase and retest. Create branches with branch(action:create,name,from_ref). For conflicts set tx.keep_tx_on_error and inspect diff.","inputSchema":{"type":"object","additionalProperties":false,"required":["steps"],"properties":{"tx":{"type":"object","additionalProperties":false,"properties":{"ref":{"type":"string"},"tx_id":{"type":"integer","minimum":0},"intent":{"type":"string"},"auto_rebase":{"type":"boolean","default":true},"auto_abort_on_error":{"type":"boolean","default":true},"keep_tx_on_error":{"type":"boolean","default":false},"validate":{"type":"boolean","default":false}}},"validate":{"type":"boolean","default":false},"steps":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"properties":{"id":{"type":"string"},"op":{"enum":sgp::Op::NAMES}}}}}}})
 }
 
 pub mod apply_edits;

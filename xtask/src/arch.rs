@@ -188,6 +188,21 @@ pub(crate) fn check_architecture(root: &Path) -> Result<usize> {
             .errors
             .push(format!("models/check.sh:{}: [D] {}", f.line, f.message));
     }
+    let mut saw_sgp = false;
+    for src in core
+        .iter()
+        .filter(|s| s.path == "crates/sace-mcp/src/sgp.rs")
+    {
+        saw_sgp = true;
+        report.add('E', src, sgp_deferred_staging(src), &[]);
+    }
+    if !saw_sgp {
+        report.errors.push(
+            "crates/sace-mcp/src/sgp.rs:1: [E] missing SGP pipeline file; Rule E cannot verify \
+             deferred staging (#313)"
+                .into(),
+        );
+    }
     report.stale('A', LANGUAGE_HEURISTIC_ALLOWLIST);
     report.stale('C', GLOBAL_STATIC_ALLOWLIST);
     if report.errors.is_empty() {
@@ -805,11 +820,48 @@ fn char_word_positions(chars: &[char], word: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Rule E (#313): `crates/sace-mcp/src/sgp.rs` production code must wire deferred staging
+/// (`begin_deferred` and `StageMode::Deferred`) so SGP pipelines never regress back to running
+/// per-step compiler validation.
+pub(crate) fn sgp_deferred_staging(src: &RustSource) -> Vec<Finding> {
+    let mut has_begin_deferred = false;
+    let mut has_stage_mode_deferred = false;
+    for (idx, line) in src.views.code.lines().enumerate() {
+        if src.is_test_line(idx + 1) {
+            continue;
+        }
+        if !word_positions(line, "begin_deferred").is_empty() {
+            has_begin_deferred = true;
+        }
+        if line.contains("StageMode::Deferred") {
+            has_stage_mode_deferred = true;
+        }
+    }
+    let mut out = Vec::new();
+    if !has_begin_deferred {
+        out.push(Finding::new(
+            1,
+            "begin_deferred",
+            "SGP staging must call `begin_deferred` in production code so multi-step pipelines \
+             never run N sequential compiler validations (#313)"
+                .into(),
+        ));
+    }
+    if !has_stage_mode_deferred {
+        out.push(Finding::new(
+            1,
+            "StageMode::Deferred",
+            "SGP staging must wire `StageMode::Deferred` in production code (#313)".into(),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         RustSource, blocking_sleeps, global_statics, language_boundary, quint_tautologies,
-        shell_words,
+        sgp_deferred_staging, shell_words,
     };
 
     fn lines<F: Fn(&RustSource) -> Vec<super::Finding>>(scan: F, src: &str) -> Vec<usize> {
@@ -911,6 +963,34 @@ fn leak() -> &'static str { "import ." }"#;
                      sim $f \"sim6 stress\" sim6 \"a and b\" 10000 18 ok\n\
                      tlc $f \"real\" real3 \"rules\" ok\n";
         assert!(quint_tautologies(clean).is_empty());
+    }
+
+    #[test]
+    fn rule_e_requires_deferred_staging_in_sgp_production_code() {
+        let wired = "fn stage(e: &mut Engine, tx: u64) {\n    let _s = e.begin_deferred(tx);\n    debug_assert_eq!(e.stage_mode(), StageMode::Deferred);\n}\n";
+        assert!(
+            sgp_deferred_staging(&RustSource::parse("crates/sace-mcp/src/sgp.rs", wired))
+                .is_empty()
+        );
+
+        let missing = "fn stage() {}\n";
+        let missing_keys: Vec<String> =
+            sgp_deferred_staging(&RustSource::parse("crates/sace-mcp/src/sgp.rs", missing))
+                .into_iter()
+                .map(|f| f.key)
+                .collect();
+        assert_eq!(missing_keys, vec!["begin_deferred", "StageMode::Deferred"]);
+
+        let comments_and_tests_only = "// begin_deferred + StageMode::Deferred\n\
+            #[cfg(test)]\nmod tests {\n    fn t(e: &mut E) { let _ = e.begin_deferred(1); let _ = StageMode::Deferred; }\n}\n";
+        let fake_keys: Vec<String> = sgp_deferred_staging(&RustSource::parse(
+            "crates/sace-mcp/src/sgp.rs",
+            comments_and_tests_only,
+        ))
+        .into_iter()
+        .map(|f| f.key)
+        .collect();
+        assert_eq!(fake_keys, vec!["begin_deferred", "StageMode::Deferred"]);
     }
 
     #[test]

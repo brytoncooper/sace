@@ -571,3 +571,45 @@ fn deferred_units_check_policy_once_and_roll_back_on_denial() {
         Err(sace_engine::CommitError::PolicyDenied(_))
     ));
 }
+
+/// #313: [`sace_engine::DeferredStageGuard`] guarantees `stage_mode` restoration and checkpoint
+/// rollback on drop (early return / error), while `.finish(..., false)` skips advisory validation.
+#[test]
+fn deferred_stage_guard_restores_mode_on_drop_and_early_return() {
+    let (mut store, mut engine, adapter, seen, sv) = recording_engine();
+    let tx = engine
+        .begin_tx(&mut store, "agent", "main")
+        .expect("begin_tx");
+    // Dropping without finish rolls back and restores StageMode::Validate with 0 checks.
+    {
+        let mut guard = sace_engine::DeferredStageGuard::enter(&mut engine, tx).expect("enter");
+        assert_eq!(guard.stage_mode(), StageMode::Deferred);
+        let mut edited = sv.clone();
+        edited.body = "pub fn f() -> u32 { 77 }".into();
+        guard
+            .stage_write(&store, &adapter, tx, edited, BTreeSet::new())
+            .expect("deferred write");
+        assert_eq!(guard.active_tx(tx).expect("open").writes.len(), 1);
+    }
+    assert_eq!(engine.stage_mode(), StageMode::Validate);
+    assert!(
+        engine.active_tx(tx).expect("open").writes.is_empty(),
+        "dropped guard must roll back staged writes"
+    );
+    assert!(seen.lock().expect("lock").is_empty());
+
+    // Finishing with validate = false keeps staged writes, restores mode, and runs 0 checks.
+    let mut guard = sace_engine::DeferredStageGuard::enter(&mut engine, tx).expect("enter");
+    let mut edited = sv;
+    edited.body = "pub fn f() -> u32 { 88 }".into();
+    guard
+        .stage_write(&store, &adapter, tx, edited, BTreeSet::new())
+        .expect("deferred write");
+    let diags = guard
+        .finish(&store, &adapter, false)
+        .expect("finish deferred");
+    assert_eq!(diags, None);
+    assert_eq!(engine.stage_mode(), StageMode::Validate);
+    assert_eq!(engine.active_tx(tx).expect("open").writes.len(), 1);
+    assert!(seen.lock().expect("lock").is_empty());
+}

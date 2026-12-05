@@ -4383,3 +4383,87 @@ pub fn phase2_cas_delta_with_policy(
         fast_forward,
     })
 }
+
+/// RAII guard for a [`StageMode::Deferred`] staging unit opened via
+/// [`CommitEngine::begin_deferred`] (#313).
+///
+/// Dropping the guard without calling [`Self::finish`] automatically calls
+/// [`CommitEngine::abandon_deferred`], guaranteeing that [`CommitEngine::stage_mode`] is
+/// restored and the transaction is rolled back to its pre-unit checkpoint even on early
+/// return or panic.
+#[derive(Debug)]
+pub struct DeferredStageGuard<'a> {
+    engine: &'a mut CommitEngine,
+    stage: Option<DeferredStage>,
+}
+
+impl<'a> DeferredStageGuard<'a> {
+    /// Open a [`StageMode::Deferred`] staging unit on `tx_id` wrapped in an RAII guard.
+    ///
+    /// # Errors
+    /// `TxNotFound`.
+    pub fn enter(engine: &'a mut CommitEngine, tx_id: TxId) -> Result<Self, CommitError> {
+        let stage = engine.begin_deferred(tx_id)?;
+        Ok(Self {
+            engine,
+            stage: Some(stage),
+        })
+    }
+
+    /// Access the underlying [`CommitEngine`].
+    #[must_use]
+    pub fn engine(&mut self) -> &mut CommitEngine {
+        self.engine
+    }
+
+    /// Finish the deferred staging unit, checking policy once and optionally validating once
+    /// (see [`CommitEngine::finish_deferred`]).
+    ///
+    /// # Errors
+    /// `PolicyDenied`, `TxNotFound`, or a store error.
+    pub fn finish(
+        mut self,
+        store: &dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        validate: bool,
+    ) -> Result<Option<Vec<Diagnostic>>, CommitError> {
+        let Some(stage) = self.stage.take() else {
+            return Ok(None);
+        };
+        self.engine.finish_deferred(store, adapter, stage, validate)
+    }
+
+    /// Abandon the deferred staging unit, rolling back the tx and restoring the outer stage mode
+    /// (see [`CommitEngine::abandon_deferred`]).
+    ///
+    /// # Errors
+    /// `TxNotFound` when the tx is no longer open.
+    pub fn abandon(mut self) -> Result<(), CommitError> {
+        let Some(stage) = self.stage.take() else {
+            return Ok(());
+        };
+        self.engine.abandon_deferred(stage)
+    }
+}
+
+impl std::ops::DerefMut for DeferredStageGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.engine
+    }
+}
+
+impl std::ops::Deref for DeferredStageGuard<'_> {
+    type Target = CommitEngine;
+
+    fn deref(&self) -> &Self::Target {
+        self.engine
+    }
+}
+
+impl Drop for DeferredStageGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(stage) = self.stage.take() {
+            let _ = self.engine.abandon_deferred(stage);
+        }
+    }
+}

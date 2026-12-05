@@ -1,14 +1,17 @@
 //! Declarative orchestration over canonical MCP tools.
 
+use crate::ToolRequest;
 use crate::sgp_session::{HandleLookup, SgpSessionState};
 use crate::{McpServer, ToolResponse, stage_batch::merge_warnings};
 use sace_engine::WarningDelivery;
+use sace_engine::{DeferredStage, LanguageAdapter, ObjectStore, StageMode};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 struct TxOptions {
     #[serde(rename = "ref")]
     ref_name: Option<String>,
@@ -17,6 +20,7 @@ struct TxOptions {
     auto_rebase: bool,
     auto_abort_on_error: bool,
     keep_tx_on_error: bool,
+    validate: bool,
 }
 
 impl Default for TxOptions {
@@ -28,6 +32,7 @@ impl Default for TxOptions {
             auto_rebase: true,
             auto_abort_on_error: true,
             keep_tx_on_error: false,
+            validate: false,
         }
     }
 }
@@ -37,6 +42,8 @@ impl Default for TxOptions {
 struct Request {
     #[serde(default)]
     tx: TxOptions,
+    #[serde(default)]
+    validate: bool,
     steps: Vec<Value>,
 }
 
@@ -380,6 +387,7 @@ struct Pipeline<'session, D> {
     session: &'session mut SgpSessionState,
     active_ref: String,
     created_branch: bool,
+    staged_since_validation: bool,
     prior: BTreeMap<String, usize>,
     schemas: Value,
     results: Vec<Value>,
@@ -501,6 +509,9 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
                 .or_insert_with(|| json!(self.active_ref));
         }
         validate_args(tool, schema, &args)?;
+        if is_deferred_stage_tool(tool) && !args.contains_key("validate") {
+            args.insert("validate".into(), json!(false));
+        }
         Ok((tool, Value::Object(args)))
     }
 
@@ -541,12 +552,23 @@ impl<D: FnMut(&str, Value) -> ToolResponse> Pipeline<'_, D> {
         {
             args.remove("bodies");
         }
+        let step_validated = params.get("validate").and_then(Value::as_bool) == Some(true);
         let mut result = if op == Op::Commit {
             self.commit(&params)?
         } else {
             let reply = self.invoke(tool, params);
             check_reply(tool, reply)?
         };
+        if matches!(op, Op::Preview | Op::Commit | Op::Abort) {
+            self.staged_since_validation = false;
+        } else if !step_validated
+            && (matches!(
+                op,
+                Op::Edit | Op::Create | Op::Delete | Op::Rename | Op::Imports | Op::WriteFile
+            ) || (op == Op::Move && tool == "move_containers"))
+        {
+            self.staged_since_validation = true;
+        }
         limit_list_reply(&mut result, list_limit);
         if let Some(id) = routed_id {
             result["handle"] = json!(self.session.insert_handle(&id));
@@ -832,6 +854,10 @@ fn validate_args(tool: &str, schema: &Value, args: &Map<String, Value>) -> Resul
         if tool == "read_symbols" && key == "bodies" {
             if !value.is_boolean() {
                 return Err(Failure::input("bodies must be boolean"));
+            }
+        } else if is_deferred_stage_tool(tool) && key == "validate" {
+            if !value.is_boolean() {
+                return Err(Failure::input("validate must be boolean"));
             }
         } else if !schema["properties"]
             .get(key)
@@ -1346,10 +1372,12 @@ fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
             "Use edit(path, old, new) for a targeted replacement or write_file for a whole-file write.",
         ));
     }
-    if let Some(field) = args
-        .keys()
-        .find(|field| !matches!(field.as_str(), "path" | "old" | "new" | "include_refs"))
-    {
+    if let Some(field) = args.keys().find(|field| {
+        !matches!(
+            field.as_str(),
+            "path" | "old" | "new" | "include_refs" | "validate"
+        )
+    }) {
         return Err(Failure::input(format!("file edit: unknown field {field}")));
     }
     let path = required_string("path")?;
@@ -1361,6 +1389,10 @@ fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
     let include_refs = args.get("include_refs");
     if include_refs.is_some_and(|value| !value.is_boolean()) {
         return Err(Failure::input("include_refs must be boolean"));
+    }
+    let validate = args.get("validate");
+    if validate.is_some_and(|value| !value.is_boolean()) {
+        return Err(Failure::input("validate must be boolean"));
     }
     let tx_id = pipeline
         .tx
@@ -1389,7 +1421,11 @@ fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
     match matches.as_slice() {
         [entry] => {
             let mut params = json!({
-                "tx_id": tx_id, "symbol_id": entry["symbol_id"], "old": old, "new": new,
+                "tx_id": tx_id,
+                "symbol_id": entry["symbol_id"],
+                "old": old,
+                "new": new,
+                "validate": validate.cloned().unwrap_or(Value::Bool(false)),
             });
             if let Some(include_refs) = include_refs {
                 params["include_refs"] = include_refs.clone();
@@ -1397,7 +1433,8 @@ fn prepare_file_edit<D: FnMut(&str, Value) -> ToolResponse>(
             Ok(("replace_in_symbol", params))
         }
         [] => {
-            if let Some(params) = import_replacement(&container, path, tx_id, old, new) {
+            if let Some(mut params) = import_replacement(&container, path, tx_id, old, new) {
+                params["validate"] = validate.cloned().unwrap_or(Value::Bool(false));
                 return Ok(("update_container_imports", params));
             }
             let symbols: Vec<_> = outline
@@ -1558,6 +1595,157 @@ fn split_test_cmd(cmd: &str) -> Result<Vec<String>, &'static str> {
     }
     argv.extend(word);
     Ok(argv)
+}
+
+/// Canonical single-step staging tools whose compiler-backed advisory validation
+/// (`validate_scoped`) is deferred via [`StageMode::Deferred`] under SGP pipelines unless
+/// the step explicitly sets `"validate": true` (#313).
+pub(crate) const DEFERRED_STAGE_TOOLS: &[&str] = &[
+    "write_symbol",
+    "replace_in_symbol",
+    "create_symbol",
+    "delete_symbol",
+    "move_symbol",
+    "rename_symbol",
+    "delete_container",
+    "update_container_imports",
+];
+
+/// RAII drop guard restoring [`StageMode`] and rolling back the per-step checkpoint when a
+/// deferred staging call fails, returns early, or panics (#313).
+struct DeferredMcpStage<'a> {
+    server: &'a mut McpServer,
+    stage: Option<DeferredStage>,
+}
+
+/// Run ONE end-of-pipeline validation (`preview_tx`) when `validate: true` was requested and
+/// deferred staging steps ran without a subsequent `preview` or `commit` (#313).
+fn finish_deferred_validation<D: FnMut(&str, Value) -> ToolResponse>(
+    pipeline: &mut Pipeline<'_, D>,
+    validate_pipeline: bool,
+) -> Result<Option<Value>, Failure> {
+    if !validate_pipeline || !pipeline.staged_since_validation {
+        return Ok(None);
+    }
+    let Some(tx_id) = pipeline.tx.tx_id else {
+        return Ok(None);
+    };
+    let reply = pipeline.invoke("preview_tx", json!({ "tx_id": tx_id }));
+    let preview = check_reply("preview_tx", reply)?;
+    pipeline.staged_since_validation = false;
+    Ok(Some(preview))
+}
+
+impl Drop for DeferredMcpStage<'_> {
+    fn drop(&mut self) {
+        if let Some(stage) = self.stage.take() {
+            let _ = self.server.commit_engine.abandon_deferred(stage);
+        }
+    }
+}
+
+impl McpServer {
+    /// Execute a standalone `sgp` pipeline request on this server (#313).
+    pub(crate) fn handle_sgp(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        if !self.standalone_sgp {
+            return host_dispatch_required();
+        }
+        // Standalone sessions keep their `@sN` handles and active ref across calls (#240)
+        // on the session's bounded cursor (`max_sessions`, oldest session evicted first).
+        let mut state = std::mem::take(&mut self.session_cursor(&req.session_id).sgp);
+        let response = run_with_session(&req.params, &mut state, |tool, params| {
+            self.handle(
+                store,
+                adapter,
+                &ToolRequest {
+                    session_id: req.session_id.clone(),
+                    tool: tool.into(),
+                    params,
+                },
+            )
+        });
+        self.session_cursor(&req.session_id).sgp = state;
+        response
+    }
+
+    /// Execute one staging tool call with `validate: false` inside [`StageMode::Deferred`] via
+    /// `begin_deferred` / `finish_deferred(..., false)` with RAII drop restoration (#313).
+    ///
+    /// AST/parse/ref/contract extraction (`analyze_symbol`) and repository policy admission
+    /// (`check_staged_policy`) still run immediately and fail fast on denial, while
+    /// compiler-backed `validate_scoped` is skipped.
+    pub(crate) fn handle_deferred_stage_tool(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        let tx_id = crate::tx_param(&req.params);
+        if self.commit_engine.active_tx(tx_id).is_none() {
+            return self.handle_canonical_deferred_bypass(store, adapter, req);
+        }
+        let stage = match self.commit_engine.begin_deferred(tx_id) {
+            Ok(stage) => stage,
+            Err(error) => {
+                return ToolResponse {
+                    ok: false,
+                    warnings: WarningDelivery::default(),
+                    result: json!({ "error": error.to_string() }),
+                };
+            }
+        };
+        debug_assert_eq!(self.commit_engine.stage_mode(), StageMode::Deferred);
+        let mut guard = DeferredMcpStage {
+            server: self,
+            stage: Some(stage),
+        };
+        let mut response = guard.server.handle(store, adapter, req);
+        if !response.ok {
+            return response;
+        }
+        let Some(stage) = guard.stage.take() else {
+            return response;
+        };
+        if let Err(error) = guard
+            .server
+            .commit_engine
+            .finish_deferred(store, adapter, stage, false)
+        {
+            let mut detail = None;
+            let msg = Self::policy_tool_error(&mut detail, &error);
+            let mut result = json!({ "error": msg });
+            if let (Some(Value::Object(extra)), Value::Object(obj)) = (detail, &mut result) {
+                obj.extend(extra);
+            }
+            response.ok = false;
+            response.result = result;
+        }
+        response
+    }
+
+    fn handle_canonical_deferred_bypass(
+        &mut self,
+        store: &mut dyn ObjectStore,
+        adapter: &dyn LanguageAdapter,
+        req: &ToolRequest,
+    ) -> ToolResponse {
+        let mut stripped = req.clone();
+        if let Some(obj) = stripped.params.as_object_mut() {
+            obj.remove("validate");
+        }
+        self.handle(store, adapter, &stripped)
+    }
+}
+
+/// Whether `tool` supports deferred advisory validation via [`StageMode::Deferred`] (#313).
+#[must_use]
+pub(crate) fn is_deferred_stage_tool(tool: &str) -> bool {
+    DEFERRED_STAGE_TOOLS.contains(&tool)
 }
 
 #[cfg(test)]
@@ -2403,6 +2591,7 @@ mod tests {
             session: &mut session,
             active_ref: "main".into(),
             created_branch: false,
+            staged_since_validation: false,
             prior: BTreeMap::new(),
             schemas: json!([{
                 "name": "write_file",
@@ -2814,6 +3003,7 @@ fn run_pipeline(
         session,
         active_ref,
         created_branch: false,
+        staged_since_validation: false,
         prior: BTreeMap::new(),
         schemas: McpServer::tool_schemas(),
         results: Vec::new(),
@@ -2831,6 +3021,7 @@ fn run_pipeline(
             return pipeline.finish(Some((0, "pipeline", Failure::input(error.to_string()))));
         }
     };
+    let validate_pipeline = request.validate || request.tx.validate;
     pipeline.tx = request.tx;
     if let Err((index, op, failure)) = preflight_step_layout(&request.steps) {
         pipeline.tx.auto_abort_on_error = false;
@@ -2885,7 +3076,30 @@ fn run_pipeline(
     {
         pipeline.session.set_active_ref(ref_name);
     }
+    let validated_preview = if barrier.is_none() {
+        match finish_deferred_validation(&mut pipeline, validate_pipeline) {
+            Ok(preview) => preview,
+            Err(failure) => return pipeline.finish(Some((step_count, "validate", failure))),
+        }
+    } else {
+        None
+    };
     let mut response = pipeline.finish(None);
+    if let Some(preview) = validated_preview {
+        response.result["validated"] = json!(true);
+        response.result["would_commit"] = preview["would_commit"].clone();
+        response.result["advisory_diagnostics"] = preview["diagnostics"].clone();
+        if preview
+            .get("head_diagnostics")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        {
+            response.result["head_diagnostics"] = preview["head_diagnostics"].clone();
+        }
+        if preview.get("base_stale") == Some(&json!(true)) {
+            response.result["base_stale"] = json!(true);
+        }
+    }
     if let Some(barrier) = barrier {
         response.result["test_barrier"] = barrier;
     }
