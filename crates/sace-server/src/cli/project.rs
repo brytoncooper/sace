@@ -36,8 +36,11 @@ sgp test -- <cmd> && sgp commit -m ""  # run affected checks and land on SACE ma
 - After a parallel wave, run `sgp diff <from>..<to> --seam-signals` before `sgp pr` / `slice_pr`. If `needs_consolidation` is true, have one agent review and update the flagged symbols and their callers. Export to Git via `sgp pr` / `slice_pr` when opening a pull request.
 {END}"#
     );
-    for file in ["AGENTS.md", "CLAUDE.md"] {
-        let path = root.join(file);
+    let paths = [
+        reject_managed_symlink(root, Path::new("AGENTS.md"))?,
+        reject_managed_symlink(root, Path::new("CLAUDE.md"))?,
+    ];
+    for path in paths {
         let text = read_text(&path)?;
         super::write_private(&path, replace_block(&text, BEGIN, END, &block)?.as_bytes())?;
     }
@@ -45,6 +48,7 @@ sgp test -- <cmd> && sgp commit -m ""  # run affected checks and land on SACE ma
 }
 
 fn read_text(path: &Path) -> super::Result<String> {
+    reject_symlink(path)?;
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -99,8 +103,8 @@ pub(super) fn install_platform_hooks(root: &Path) -> super::Result<()> {
 }
 
 fn install_claude_hooks(root: &Path) -> super::Result<()> {
-    let path = root.join(".claude").join("settings.json");
-    let existed = path.is_file();
+    let path = reject_managed_symlink(root, Path::new(".claude/settings.json"))?;
+    let existed = fs::symlink_metadata(&path).is_ok();
     let mut doc = read_json_object(&path)?;
     let hooks = ensure_json_object(&mut doc, "hooks", &path)?;
     let pre_tool = ensure_json_array(hooks, "PreToolUse", &path)?;
@@ -123,8 +127,8 @@ fn install_claude_hooks(root: &Path) -> super::Result<()> {
 }
 
 fn install_cursor_hooks(root: &Path) -> super::Result<()> {
-    let path = root.join(".cursor").join("hooks.json");
-    let existed = path.is_file();
+    let path = reject_managed_symlink(root, Path::new(".cursor/hooks.json"))?;
+    let existed = fs::symlink_metadata(&path).is_ok();
     let mut doc = read_json_object(&path)?;
     let mut changed = !existed;
     if !doc.contains_key("version") {
@@ -208,6 +212,28 @@ fn write_pretty_json(path: &Path, value: &serde_json::Value) -> super::Result<()
     let mut rendered = serde_json::to_string_pretty(value)?;
     rendered.push('\n');
     super::write_private(path, rendered.as_bytes())
+}
+
+fn reject_symlink(path: &Path) -> super::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing to follow symlink: {}", path.display()).into())
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Rejects symlinks on every path component below `root` (parent directories and target file)
+/// before any read or write.
+fn reject_managed_symlink(root: &Path, relative: &Path) -> super::Result<std::path::PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        reject_symlink(&current)?;
+    }
+    Ok(current)
 }
 
 #[cfg(test)]
@@ -423,6 +449,93 @@ mod tests {
         fs::write(&claude_path, "{ not valid json")?;
         assert!(configure(&root.0, false).is_err());
         assert_eq!(fs::read_to_string(&claude_path)?, "{ not valid json");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_hook_parent_dirs_without_touching_outside() -> Result<()> {
+        for (dir_name, file_name) in [(".claude", "settings.json"), (".cursor", "hooks.json")] {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(file_name);
+            fs::write(&outside_file, "{\"outside\": true}")?;
+            let link = root.0.join(dir_name);
+            sace_host::link_any(&outside.0, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err =
+                configure(&root.0, false).expect_err("symlinked hook directory must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{dir_name}: unexpected error {err}"
+            );
+            assert_eq!(fs::read_to_string(&outside_file)?, "{\"outside\": true}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_symlinked_hook_and_agent_doc_files_without_reading_or_writing_outside() -> Result<()>
+    {
+        let hook_cases = [
+            (".claude", "settings.json", "{\"secret\": true}"),
+            (".cursor", "hooks.json", "{\"secret\": true}"),
+        ];
+        for (dir_name, file_name, sentinel) in hook_cases {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(file_name);
+            fs::write(&outside_file, sentinel)?;
+            fs::create_dir_all(root.0.join(dir_name))?;
+            let link = root.0.join(dir_name).join(file_name);
+            sace_host::link_any(&outside_file, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err = configure(&root.0, false).expect_err("symlinked hook file must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{dir_name}/{file_name}: unexpected error {err}"
+            );
+            assert_eq!(fs::read_to_string(&outside_file)?, sentinel);
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        }
+
+        for doc_name in ["AGENTS.md", "CLAUDE.md"] {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let outside_file = outside.0.join(doc_name);
+            fs::write(&outside_file, "OUTSIDE_SECRET_CONTENT\n")?;
+            let link = root.0.join(doc_name);
+            sace_host::link_any(&outside_file, &link)?;
+            if !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+                continue;
+            }
+            let err = configure(&root.0, true).expect_err("symlinked agent doc must be rejected");
+            assert!(
+                err.to_string().contains("symlink"),
+                "{doc_name}: unexpected error {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_file)?,
+                "OUTSIDE_SECRET_CONTENT\n"
+            );
+            assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+        }
+
+        // Dangling symlinks must also be rejected without creating targets outside the repo.
+        #[cfg(unix)]
+        {
+            let root = Scratch::new()?;
+            let outside = Scratch::new()?;
+            let missing_outside = outside.0.join("dangling.md");
+            let link = root.0.join("AGENTS.md");
+            sace_host::link_any(&missing_outside, &link)?;
+            let err = configure(&root.0, true).expect_err("dangling symlink must be rejected");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(!missing_outside.exists());
+        }
         Ok(())
     }
 }

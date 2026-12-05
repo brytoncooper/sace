@@ -3893,6 +3893,265 @@ mod warm_slot_tests {
             "empty source_paths must not prune disk files"
         );
     }
+
+    #[test]
+    fn ghost_pruner_preserves_symlinks_gitignored_hidden_and_oversized_scaffold_files() {
+        let shared = ScratchDir::create().unwrap();
+        put(
+            shared.path(),
+            "tsconfig.base.json",
+            "{\"compilerOptions\":{}}\n",
+        )
+        .unwrap();
+        put(shared.path(), "jest.config.js", "module.exports = {};\n").unwrap();
+
+        let make_repo = |init_git: bool| {
+            let repo = ScratchDir::create().unwrap();
+            for (rel, text) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+                ),
+                ("src/live.rs", "pub fn live() -> i32 { 1 }\n"),
+                ("src/ghost.rs", "pub fn ghost() -> i32 { 0 }\n"),
+                (
+                    ".gitignore",
+                    "config.local.json\nlocal.toml\nprisma/generated.ts\n",
+                ),
+                ("config.local.json", "{\"secret\":true}\n"),
+                ("local.toml", "debug = true\n"),
+                ("prisma/generated.ts", "export const prisma = 1;\n"),
+                (".claude/settings.json", "{\"theme\":\"dark\"}\n"),
+                ("package-lock.json", "{\"lockfileVersion\":3}\n"),
+            ] {
+                put(repo.path(), rel, text).unwrap();
+            }
+            // Oversized JSON fixture (> 8 MiB): never imported by ConfigAdapter.
+            let huge = repo.path().join("fixtures/huge.json");
+            fs::create_dir_all(huge.parent().unwrap()).unwrap();
+            let f = fs::File::create(&huge).unwrap();
+            f.set_len(super::warm_slot::GHOST_MAX_FILE_BYTES + 1)
+                .unwrap();
+            drop(f);
+
+            // Symlinks matching adapter extensions (`config`, `typescript`): never imported.
+            sace_host::link_any(
+                &shared.path().join("tsconfig.base.json"),
+                &repo.path().join("tsconfig.base.json"),
+            )
+            .unwrap();
+            sace_host::link_any(
+                &shared.path().join("jest.config.js"),
+                &repo.path().join("jest.config.js"),
+            )
+            .unwrap();
+
+            if init_git {
+                // Also test nested `.gitignore` under a real Git work tree.
+                put(repo.path(), "prisma/.gitignore", "nested_gen.ts\n").unwrap();
+                put(repo.path(), "prisma/nested_gen.ts", "export const n = 1;\n").unwrap();
+                let status = sace_host::command("git")
+                    .current_dir(repo.path())
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git init failed");
+            }
+            repo
+        };
+
+        let router = sace_engine::RouterAdapter::new()
+            .with("rust", Box::new(StubLangAdapter("rust")))
+            .with("typescript", Box::new(StubLangAdapter("typescript")))
+            .with("config", Box::new(StubLangAdapter("config")));
+        let sandbox = crate::repo_config::SandboxSection::default();
+        let opts = super::warm_slot::OverlayOpts {
+            caps: ScaffoldCaps::default(),
+            sandbox: &sandbox,
+            deps_workspace: None,
+            adapter: Some(&router),
+        };
+
+        for init_git in [false, true] {
+            let repo = make_repo(init_git);
+            let mut plan = Materialization::full(Snapshot::default(), &BTreeSet::new());
+            plan.source_paths = BTreeSet::from([
+                "Cargo.toml".to_string(),
+                "src/live.rs".to_string(),
+                // Touch `prisma/`, `fixtures/`, and `.claude/` so walk_overlay enters them.
+                "prisma/schema.ts".to_string(),
+                "fixtures/keep.rs".to_string(),
+                ".claude/keep.rs".to_string(),
+            ]);
+            let files = BTreeMap::from([
+                (
+                    "src/live.rs".to_string(),
+                    "pub fn live() -> i32 { 2 }\n".to_string(),
+                ),
+                (
+                    "prisma/schema.ts".to_string(),
+                    "export const s = 1;\n".to_string(),
+                ),
+                (
+                    "fixtures/keep.rs".to_string(),
+                    "pub fn k() {}\n".to_string(),
+                ),
+                (".claude/keep.rs".to_string(), "pub fn c() {}\n".to_string()),
+            ]);
+            let no_deleted = BTreeSet::new();
+
+            let check_ws = |ws: &Path, label: &str| {
+                assert!(
+                    fs::symlink_metadata(ws.join("tsconfig.base.json"))
+                        .is_ok_and(|m| m.file_type().is_symlink()),
+                    "{label} (git={init_git}): tsconfig.base.json symlink must survive"
+                );
+                assert!(
+                    fs::symlink_metadata(ws.join("jest.config.js"))
+                        .is_ok_and(|m| m.file_type().is_symlink()),
+                    "{label} (git={init_git}): jest.config.js symlink must survive"
+                );
+                assert!(
+                    ws.join("config.local.json").is_file(),
+                    "{label} (git={init_git}): gitignored config.local.json must survive"
+                );
+                assert!(
+                    ws.join("local.toml").is_file(),
+                    "{label} (git={init_git}): gitignored local.toml must survive"
+                );
+                assert!(
+                    ws.join("prisma/generated.ts").is_file(),
+                    "{label} (git={init_git}): gitignored prisma/generated.ts must survive"
+                );
+                if init_git {
+                    assert!(
+                        ws.join("prisma/nested_gen.ts").is_file(),
+                        "{label}: nested-gitignored prisma/nested_gen.ts must survive"
+                    );
+                }
+                assert!(
+                    ws.join(".claude/settings.json").is_file(),
+                    "{label} (git={init_git}): hidden-dir .claude/settings.json must survive"
+                );
+                assert!(
+                    ws.join("fixtures/huge.json").is_file(),
+                    "{label} (git={init_git}): oversized fixtures/huge.json must survive"
+                );
+                assert!(
+                    ws.join("package-lock.json").is_file(),
+                    "{label} (git={init_git}): package-lock.json must survive"
+                );
+                assert!(
+                    gone(&ws.join("src/ghost.rs")),
+                    "{label} (git={init_git}): deleted src/ghost.rs must still be pruned"
+                );
+            };
+
+            // Cold + warm slot runs.
+            let slots = ScratchDir::create().unwrap();
+            let slot = slots.path().join("slot");
+            let warm = WarmSlot::default();
+            let cold = materialize_slot(
+                &slot,
+                Some(repo.path()),
+                &plan,
+                &files,
+                &no_deleted,
+                opts,
+                Some(&warm),
+            )
+            .unwrap();
+            assert_eq!(cold.sync.state, "cold");
+            check_ws(&cold.workspace, "cold");
+
+            let warm_run = materialize_slot(
+                &slot,
+                Some(repo.path()),
+                &plan,
+                &files,
+                &no_deleted,
+                opts,
+                Some(&warm),
+            )
+            .unwrap();
+            assert_eq!(warm_run.sync.state, "warm");
+            check_ws(&warm_run.workspace, "warm");
+
+            // Ephemeral workspace run.
+            let eph = ScratchDir::create().unwrap();
+            let proj = super::warm_slot::Projection {
+                plan: &plan,
+                files: &files,
+                deleted: &no_deleted,
+                adapter: Some(&router),
+            };
+            super::warm_slot::materialize_with_adapter(
+                Some(repo.path()),
+                &proj,
+                eph.path(),
+                &BTreeSet::new(),
+                super::Overlay::default(),
+            )
+            .unwrap();
+            check_ws(eph.path(), "ephemeral");
+        }
+    }
+
+    #[test]
+    fn committed_reference_paths_recovers_deletions_from_surviving_ancestor_frontier() {
+        use sace_engine::{MemoryStore, ObjectStore as _};
+        use sace_model::{Commit, Container};
+
+        let make_snap = |paths: &[&str]| {
+            let mut containers = BTreeMap::new();
+            for p in paths {
+                let cid = format!("ctr_{}", p.replace(['/', '.'], "_"));
+                containers.insert(
+                    cid.clone(),
+                    Container::new(cid, "rust", "module", *p, false),
+                );
+            }
+            Snapshot::from_maps(BTreeMap::new(), containers)
+        };
+
+        let (mut store, c0_id) =
+            MemoryStore::init_with_root(make_snap(&["src/a.rs", "src/b.rs"]), "main");
+        let c0 = store.get_commit(&c0_id).unwrap();
+
+        let s1 = store
+            .put_snapshot(make_snap(&["src/a.rs", "src/b.rs", "src/c.rs"]))
+            .unwrap();
+        let c1 = Commit::new(vec![c0_id.clone()], s1.clone(), "t", 1, BTreeSet::new());
+        let c1_id = store.put_commit(c1).unwrap();
+
+        let s2 = store
+            .put_snapshot(make_snap(&["src/a.rs", "src/c.rs"]))
+            .unwrap();
+        let c2 = Commit::new(vec![c1_id], s2, "t", 2, BTreeSet::new());
+        let c2_id = store.put_commit(c2).unwrap();
+
+        let s3 = store
+            .put_snapshot(make_snap(&["src/a.rs", "src/c.rs", "src/d.rs"]))
+            .unwrap();
+        let c3 = Commit::new(vec![c2_id], s3, "t", 3, BTreeSet::new());
+        let c3_id = store.put_commit(c3.clone()).unwrap();
+        store.cas_ref("main", Some(&c0_id), c3_id).unwrap();
+
+        // Pin c1 snapshot so GC reclaims c0 (the root) while c1 survives as the frontier.
+        store.pin_snapshot("keep-c1", s1.clone()).unwrap();
+        store.gc_sweep();
+        assert!(
+            !store.has_snapshot(&c0.snapshot_id),
+            "c0 snapshot should be GCd"
+        );
+        assert!(store.has_snapshot(&s1), "c1 snapshot should survive");
+
+        let refs = super::committed_reference_paths(&store, &c3);
+        assert!(
+            refs.contains("src/b.rs"),
+            "surviving ancestor frontier must recover src/b.rs deleted in c2: {refs:?}"
+        );
+    }
 }
 
 mod slot_target_ownership_tests {

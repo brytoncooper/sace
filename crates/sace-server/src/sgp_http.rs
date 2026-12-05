@@ -353,6 +353,7 @@ struct TxOwner {
 struct IdempotencyScope {
     repo_id: String,
     agent_id: String,
+    session_id: String,
     key: String,
 }
 
@@ -550,9 +551,10 @@ impl ClaimGuard {
         self.settled = true;
         if let Some(log) = self.backend.idempotency_log() {
             let stored = json!({ "status": status.as_u16(), "body": body });
+            let durable_key = self.scope.durable_key();
             log.finish(
                 &self.scope.agent_id,
-                &self.scope.key,
+                &durable_key,
                 &self.fingerprint,
                 &stored,
             );
@@ -564,22 +566,28 @@ impl ClaimGuard {
 
     fn abandon(mut self) {
         self.settled = true;
-        self.release();
-    }
-
-    fn release(&self) {
-        if let Some(log) = self.backend.idempotency_log() {
-            log.abandon(&self.scope.agent_id, &self.scope.key, &self.fingerprint);
-        } else {
-            self.table.abandon_idempotent(&self.scope);
-        }
+        release_claim(&self.backend, &self.table, &self.scope, &self.fingerprint);
     }
 }
 
 impl Drop for ClaimGuard {
     fn drop(&mut self) {
-        if !self.settled {
-            self.release();
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let backend = Arc::clone(&self.backend);
+        let table = Arc::clone(&self.table);
+        let scope = self.scope.clone();
+        let fingerprint = self.fingerprint.clone();
+        // Off-worker drop (#296): never run synchronous SQLite `log.abandon` (which may
+        // sleep on `SQLITE_BUSY`) inline on a Tokio async worker thread.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn_blocking(move || {
+                release_claim(&backend, &table, &scope, &fingerprint);
+            }));
+        } else {
+            release_claim(&backend, &table, &scope, &fingerprint);
         }
     }
 }
@@ -954,7 +962,7 @@ async fn handle_sgp<E: SgpEnv>(
     initial_seen.now_ms = ctx.env.now_ms();
     ctx.env.record_sgp_session(&initial_seen);
 
-    let fingerprint = sha256_hex(&body);
+    let fingerprint = idempotency_fingerprint(&ctx.claims, &body);
     let pipeline = parsed;
 
     let prep_ctx = ctx.clone();
@@ -1030,11 +1038,15 @@ async fn handle_sgp<E: SgpEnv>(
         }
 
         if let Some(claim) = claim {
-            if is_transient {
-                claim.abandon();
-            } else {
-                claim.finish(status, &body_val);
-            }
+            let settle_body = body_val.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if is_transient {
+                    claim.abandon();
+                } else {
+                    claim.finish(status, &settle_body);
+                }
+            })
+            .await;
         }
 
         (status, body_val, retry_after_secs, tool_error)
@@ -1166,11 +1178,13 @@ fn prepare_sgp_request<E: SgpEnv>(
     let scope = idempotency_key.map(|key| IdempotencyScope {
         repo_id: ctx.repo_id.clone(),
         agent_id: ctx.claims.agent_id.clone(),
+        session_id: ctx.scoped_session_id.clone(),
         key: key.to_owned(),
     });
     if let Some(scope) = &scope {
         if let Some(log) = ctx.backend.idempotency_log() {
-            match log.claim(&scope.agent_id, &scope.key, fingerprint) {
+            let durable_key = scope.durable_key();
+            match log.claim(&scope.agent_id, &durable_key, fingerprint) {
                 IdempotencyClaim::Fresh => {}
                 IdempotencyClaim::Replay(stored) => {
                     return Err(Box::new(replay_stored_response(stored)));
@@ -1720,6 +1734,46 @@ fn branch_context<E: SgpEnv>(ctx: &SgpCallCtx<E>, ref_name: &str) -> Option<Valu
     Some(context)
 }
 
+impl IdempotencyScope {
+    /// Durable `SQLite` idempotency key namespaced by protocol (`sgp`) and session so SGP
+    /// retries never collide with REST idempotency keys or sibling sessions sharing the
+    /// same Bearer token (Model 20 `invNoCrossSessionAliasing`).
+    fn durable_key(&self) -> String {
+        format!("sgp\u{1f}{}\u{1f}{}", self.session_id, self.key)
+    }
+}
+
+/// Canonical idempotency fingerprint binding both the request payload and the caller's
+/// authorization claims (`role`, `allow_paths`, `deny_paths`, `allow_protected`) so a
+/// lower-privilege token for the same `agent_id` cannot replay a higher-privilege reply
+/// before step-level RBAC or path policy checks run (#215).
+fn idempotency_fingerprint(claims: &AgentClaims, body: &[u8]) -> String {
+    let body_hash = sha256_hex(body);
+    let canonical = json!({
+        "v": 1,
+        "role": claims.role,
+        "allow_paths": &claims.allow_paths,
+        "deny_paths": &claims.deny_paths,
+        "allow_protected": claims.allow_protected,
+        "body_sha256": body_hash,
+    });
+    sha256_hex(canonical.to_string().as_bytes())
+}
+
+fn release_claim(
+    backend: &Arc<dyn SgpBackend>,
+    table: &Arc<SgpSessionTable>,
+    scope: &IdempotencyScope,
+    fingerprint: &str,
+) {
+    if let Some(log) = backend.idempotency_log() {
+        let durable_key = scope.durable_key();
+        log.abandon(&scope.agent_id, &durable_key, fingerprint);
+    } else {
+        table.abandon_idempotent(scope);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,5 +2013,395 @@ mod tests {
         assert_eq!(b429["ok"], false);
         assert_eq!(b429["result"]["error"]["code"], "budget_full");
         assert_eq!(b429["result"]["error"]["retry_after_ms"], 2000);
+    }
+
+    #[derive(Default)]
+    struct RecordingLogState {
+        entries: BTreeMap<(String, String), (String, Option<Value>)>,
+        recorded_keys: Vec<String>,
+        finish_threads: Vec<std::thread::ThreadId>,
+        abandon_threads: Vec<std::thread::ThreadId>,
+    }
+
+    struct RecordingLog {
+        state: Mutex<RecordingLogState>,
+        abandon_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, std::thread::ThreadId)>>,
+    }
+
+    impl RecordingLog {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(RecordingLogState::default()),
+                abandon_tx: None,
+            }
+        }
+
+        fn with_abandon_notifier(
+            tx: tokio::sync::mpsc::UnboundedSender<(String, std::thread::ThreadId)>,
+        ) -> Self {
+            Self {
+                state: Mutex::new(RecordingLogState::default()),
+                abandon_tx: Some(tx),
+            }
+        }
+    }
+
+    impl IdempotencyLog for RecordingLog {
+        fn claim(&self, agent_id: &str, key: &str, fingerprint: &str) -> IdempotencyClaim {
+            let mut g = self.state.lock().unwrap();
+            g.recorded_keys.push(key.to_owned());
+            let map_key = (agent_id.to_owned(), key.to_owned());
+            if let Some((fp, stored)) = g.entries.get(&map_key) {
+                if fp != fingerprint {
+                    return IdempotencyClaim::Mismatch;
+                }
+                return match stored {
+                    Some(v) => IdempotencyClaim::Replay(v.clone()),
+                    None => IdempotencyClaim::InFlight,
+                };
+            }
+            g.entries.insert(map_key, (fingerprint.to_owned(), None));
+            IdempotencyClaim::Fresh
+        }
+
+        fn finish(&self, agent_id: &str, key: &str, fingerprint: &str, response: &Value) {
+            let mut g = self.state.lock().unwrap();
+            g.finish_threads.push(std::thread::current().id());
+            g.entries.insert(
+                (agent_id.to_owned(), key.to_owned()),
+                (fingerprint.to_owned(), Some(response.clone())),
+            );
+        }
+
+        fn abandon(&self, agent_id: &str, key: &str, _fingerprint: &str) {
+            let tid = std::thread::current().id();
+            {
+                let mut g = self.state.lock().unwrap();
+                g.abandon_threads.push(tid);
+                g.entries.remove(&(agent_id.to_owned(), key.to_owned()));
+            }
+            if let Some(tx) = &self.abandon_tx {
+                let _ = tx.send((key.to_owned(), tid));
+            }
+        }
+    }
+
+    struct DurableBackend {
+        calls: AtomicUsize,
+        overloaded: bool,
+        log: Option<RecordingLog>,
+    }
+
+    impl SgpBackend for DurableBackend {
+        fn handle_jsonrpc(&self, _session_key: &str, msg: &Value) -> Option<Value> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let tool = msg["params"]["name"].as_str()?;
+            if self.overloaded {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": rpc_code::OVERLOADED,
+                        "message": "memory budget full",
+                        "data": {
+                            "reason": "budget_full",
+                            "retry_after_secs": 1,
+                            "retry_after_ms": 1000,
+                            "pressure_level": "yellow",
+                            "tx_alive": true,
+                        }
+                    }
+                }));
+            }
+            let result = json!({ "tool": tool, "call_seq": n });
+            let body = json!({ "ok": true, "result": result });
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "result": {
+                    "isError": false,
+                    "content": [{ "type": "text", "text": body.to_string() }]
+                }
+            }))
+        }
+
+        fn idempotency_log(&self) -> Option<&dyn IdempotencyLog> {
+            self.log.as_ref().map(|l| {
+                let log: &dyn IdempotencyLog = l;
+                log
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct MultiClaimsEnv {
+        backend: Arc<DurableBackend>,
+    }
+
+    impl SgpEnv for MultiClaimsEnv {
+        fn authenticate(&self, bearer: &str) -> Option<AgentClaims> {
+            let base = |role, allow_paths, deny_paths, allow_protected| AgentClaims {
+                agent_id: "agent-a".into(),
+                role,
+                repos: vec!["*".into()],
+                allow_paths,
+                deny_paths,
+                allow_protected,
+            };
+            match bearer {
+                "tok-admin" => Some(base(Role::Admin, Vec::new(), Vec::new(), true)),
+                "tok-read" => Some(base(Role::Read, Vec::new(), Vec::new(), false)),
+                "tok-narrow" => Some(base(
+                    Role::Admin,
+                    vec!["src/public/**".into()],
+                    Vec::new(),
+                    true,
+                )),
+                "tok-deny" => Some(base(
+                    Role::Admin,
+                    Vec::new(),
+                    vec!["src/secret/**".into()],
+                    true,
+                )),
+                "tok-unprotected" => Some(base(Role::Admin, Vec::new(), Vec::new(), false)),
+                _ => None,
+            }
+        }
+
+        fn repo_backend(&self, repo_id: &str) -> Option<Arc<dyn SgpBackend>> {
+            if repo_id == "demo" {
+                let cloned = Arc::clone(&self.backend);
+                let backend: Arc<dyn SgpBackend> = cloned;
+                Some(backend)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Regression test for #215: a lower-privilege or narrower-path token for the same
+    /// `agent_id` MUST NOT replay a higher-privilege reply via `Idempotency-Key`.
+    #[tokio::test]
+    async fn idempotency_replay_rejects_downgraded_role_and_narrowed_paths() {
+        for durable in [false, true] {
+            let backend = Arc::new(DurableBackend {
+                calls: AtomicUsize::new(0),
+                overloaded: false,
+                log: durable.then(RecordingLog::new),
+            });
+            let app = router::<MultiClaimsEnv>().with_state(MultiClaimsEnv {
+                backend: Arc::clone(&backend),
+            });
+            let payload = json!({ "steps": [{ "op": "head" }] });
+            let hdrs = [
+                (SGP_SESSION_HEADER, "sess-priv"),
+                (IDEMPOTENCY_KEY_HEADER, "k-priv"),
+            ];
+
+            let (s1, _, b1) = post_json(
+                &app,
+                "/v1/repos/demo/sgp",
+                Some("tok-admin"),
+                &hdrs,
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(s1, StatusCode::OK, "durable={durable}: {b1}");
+            let after_first = backend.calls.load(Ordering::SeqCst);
+            assert!(after_first > 0);
+
+            // Same claims replay cleanly without re-executing.
+            let (s_same, _, b_same) = post_json(
+                &app,
+                "/v1/repos/demo/sgp",
+                Some("tok-admin"),
+                &hdrs,
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(s_same, StatusCode::OK, "durable={durable}: {b_same}");
+            assert_eq!(b1, b_same);
+            assert_eq!(backend.calls.load(Ordering::SeqCst), after_first);
+
+            // Any downgrade in role, allow_paths, deny_paths, or allow_protected must be
+            // rejected with 409 idempotency_conflict — never replayed.
+            for downgraded in ["tok-read", "tok-narrow", "tok-deny", "tok-unprotected"] {
+                let (status, _, body) = post_json(
+                    &app,
+                    "/v1/repos/demo/sgp",
+                    Some(downgraded),
+                    &hdrs,
+                    payload.clone(),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::CONFLICT,
+                    "durable={durable} token={downgraded} must not replay admin reply: {body}"
+                );
+                assert_eq!(body["error"]["code"], "idempotency_conflict");
+                assert_eq!(backend.calls.load(Ordering::SeqCst), after_first);
+            }
+        }
+    }
+
+    /// Regression test for Model 20 `invNoCrossSessionAliasing`: sibling sessions sharing a
+    /// Bearer token and `Idempotency-Key` on single-shot pipelines (no `tx_id`) must not replay
+    /// or collide with each other, and durable `SQLite` keys must be namespaced by `sgp\x1f<session>\x1f<key>`.
+    #[tokio::test]
+    async fn cross_session_idempotency_is_isolated_and_durable_keys_are_namespaced() {
+        for durable in [false, true] {
+            let backend = Arc::new(DurableBackend {
+                calls: AtomicUsize::new(0),
+                overloaded: false,
+                log: durable.then(RecordingLog::new),
+            });
+            let app = router::<MultiClaimsEnv>().with_state(MultiClaimsEnv {
+                backend: Arc::clone(&backend),
+            });
+
+            let body_a = json!({ "steps": [{ "op": "head" }] });
+            let (status_first, _, reply_first) = post_json(
+                &app,
+                "/v1/repos/demo/sgp",
+                Some("tok-admin"),
+                &[
+                    (SGP_SESSION_HEADER, "sess-a"),
+                    (IDEMPOTENCY_KEY_HEADER, "k-shared"),
+                ],
+                body_a.clone(),
+            )
+            .await;
+            assert_eq!(
+                status_first,
+                StatusCode::OK,
+                "durable={durable}: {reply_first}"
+            );
+            let after_first = backend.calls.load(Ordering::SeqCst);
+            assert!(after_first > 0);
+
+            // Session B with same token + same Idempotency-Key (even different body!) executes
+            // independently without replaying or colliding with Session A.
+            let body_other = json!({ "steps": [{ "op": "branch", "action": "list" }] });
+            let (status_other, _, reply_other) = post_json(
+                &app,
+                "/v1/repos/demo/sgp",
+                Some("tok-admin"),
+                &[
+                    (SGP_SESSION_HEADER, "sess-b"),
+                    (IDEMPOTENCY_KEY_HEADER, "k-shared"),
+                ],
+                body_other,
+            )
+            .await;
+            assert_eq!(
+                status_other,
+                StatusCode::OK,
+                "durable={durable}: {reply_other}"
+            );
+            let after_other = backend.calls.load(Ordering::SeqCst);
+            assert!(after_other > after_first);
+            assert_ne!(reply_first, reply_other);
+
+            // Session A retrying its own key still gets an exact replay.
+            let (status_replay, _, reply_replay) = post_json(
+                &app,
+                "/v1/repos/demo/sgp",
+                Some("tok-admin"),
+                &[
+                    (SGP_SESSION_HEADER, "sess-a"),
+                    (IDEMPOTENCY_KEY_HEADER, "k-shared"),
+                ],
+                body_a,
+            )
+            .await;
+            assert_eq!(
+                status_replay,
+                StatusCode::OK,
+                "durable={durable}: {reply_replay}"
+            );
+            assert_eq!(reply_first, reply_replay);
+            assert_eq!(backend.calls.load(Ordering::SeqCst), after_other);
+
+            if let Some(log) = &backend.log {
+                let keys = log.state.lock().unwrap().recorded_keys.clone();
+                assert_eq!(
+                    keys,
+                    vec![
+                        "sgp\u{1f}sgp:demo:agent-a:sess-a\u{1f}k-shared".to_owned(),
+                        "sgp\u{1f}sgp:demo:agent-a:sess-b\u{1f}k-shared".to_owned(),
+                        "sgp\u{1f}sgp:demo:agent-a:sess-a\u{1f}k-shared".to_owned(),
+                    ]
+                );
+            }
+        }
+    }
+
+    /// Regression test for #296: dropping an unsettled `ClaimGuard` on a Tokio async worker
+    /// hands `SQLite` `log.abandon` to `spawn_blocking` instead of blocking the worker thread,
+    /// and `handle_sgp` settles `log.finish`/`log.abandon` off async workers too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unsettled_claim_dropped_on_an_async_worker_is_abandoned_off_it() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend_concrete = Arc::new(DurableBackend {
+            calls: AtomicUsize::new(0),
+            overloaded: false,
+            log: Some(RecordingLog::with_abandon_notifier(tx)),
+        });
+        let backend_cloned = Arc::clone(&backend_concrete);
+        let backend: Arc<dyn SgpBackend> = backend_cloned;
+        let table = Arc::new(SgpSessionTable::default());
+        let scope = IdempotencyScope {
+            repo_id: "demo".into(),
+            agent_id: "agent-a".into(),
+            session_id: "sgp:demo:agent-a:sess-drop".into(),
+            key: "k-drop".into(),
+        };
+
+        let worker_tid = std::thread::current().id();
+        let guard = ClaimGuard::new(backend, table, scope.clone(), "fp-drop".into());
+        drop(guard);
+
+        let (abandoned_key, abandon_tid) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("drop must schedule off-worker abandon")
+                .expect("abandon channel open");
+        assert_eq!(abandoned_key, scope.durable_key());
+        assert_ne!(
+            abandon_tid, worker_tid,
+            "unsettled ClaimGuard drop must abandon off the Tokio async worker"
+        );
+
+        // Also verify `handle_sgp` finishes durable claims off the async worker thread.
+        let app = router::<MultiClaimsEnv>().with_state(MultiClaimsEnv {
+            backend: Arc::clone(&backend_concrete),
+        });
+        let (status, _, body) = post_json(
+            &app,
+            "/v1/repos/demo/sgp",
+            Some("tok-admin"),
+            &[
+                (SGP_SESSION_HEADER, "sess-finish"),
+                (IDEMPOTENCY_KEY_HEADER, "k-finish"),
+            ],
+            json!({ "steps": [{ "op": "head" }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_threads = backend_concrete
+            .log
+            .as_ref()
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .finish_threads
+            .clone();
+        assert_eq!(finish_threads.len(), 1);
+        assert_ne!(
+            finish_threads[0], worker_tid,
+            "handle_sgp must settle durable claims off the Tokio async worker"
+        );
     }
 }

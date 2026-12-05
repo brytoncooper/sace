@@ -1,7 +1,7 @@
 //! Warm workspace slot delta-sync, manifest tracking, tracked build-input copies, and dead-slot
 //! target reaping.
 
-use super::overlay::{WalkScope, walk_overlay};
+use super::overlay::{GhostCandidate, WalkScope, walk_overlay};
 use super::{
     BUILD_OUTPUT_DIRS, COPY_MAX_BYTES, Materialization, Overlay, PACKAGE_MANIFESTS, SKIP_DIRS,
     SLOT_STAGING_PREFIX, ScaffoldCaps, ScratchDir, SlotSync, WarmSlot, is_store_file, package_root,
@@ -62,32 +62,88 @@ pub(super) struct Projection<'a> {
     pub(super) adapter: Option<&'a dyn LanguageAdapter>,
 }
 
-/// Generated lockfiles that config adapters skip during import even when a router's extension
-/// table routes `.json` / `.yaml` to them: never prune them as deleted tracked sources.
-fn is_generated_lockfile(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml"
-    )
+/// Maximum file size built-in adapters import (`sace-adapter-config`, `text`, `ts`).
+/// Disk files larger than this were never imported into a snapshot and must never be pruned
+/// as deleted tracked sources.
+pub(super) const GHOST_MAX_FILE_BYTES: u64 = sace_adapter_config::ConfigAdapter::MAX_FILE_BYTES;
+
+/// Whether any parent directory component of repo-relative `rel` is hidden (starts with `.`),
+/// such as `.claude/settings.json` or `.vscode/settings.json`.
+fn has_hidden_dir_component(rel: &str) -> bool {
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_some() && part.starts_with('.') {
+            return true;
+        }
+    }
+    false
 }
 
-/// Whether `rel` on disk is an adapter-owned source path absent from `plan.source_paths`
-/// (deleted in an earlier commit, e.g. after GC reclaimed the imported root snapshot).
-fn is_ghost_source(
+/// Fast O(1) pre-filter for regular disk files that *may* be deleted tracked sources.
+///
+/// Never flags:
+/// - runs without an adapter or with empty `plan.source_paths` (`Snapshot::default()` in tests),
+/// - live snapshot containers (`plan.source_paths`) or projected `files`,
+/// - files larger than `max_file_bytes` (never imported by adapters),
+/// - files under hidden dot-directories (e.g. `.claude/settings.json`),
+/// - files skipped by `ConfigAdapter`'s own [`sace_adapter_config::Format::for_path`] (such as
+///   generated lockfiles) even when a router's extension table routes `.json` to `config`.
+fn is_ghost_candidate(
     adapter: Option<&dyn LanguageAdapter>,
     plan: &Materialization,
     files: &BTreeMap<String, String>,
     rel: &str,
+    len: u64,
+    max_file_bytes: u64,
 ) -> bool {
     let Some(adapter) = adapter else {
         return false;
     };
-    !plan.source_paths.is_empty()
-        && !plan.source_paths.contains(rel)
-        && !files.contains_key(rel)
-        && !is_generated_lockfile(rel)
-        && adapter.language_for_path(rel).is_some()
+    if plan.source_paths.is_empty()
+        || len > max_file_bytes
+        || plan.source_paths.contains(rel)
+        || files.contains_key(rel)
+        || has_hidden_dir_component(rel)
+    {
+        return false;
+    }
+    let Some(lang) = adapter.language_for_path(rel) else {
+        return false;
+    };
+    if lang == sace_adapter_config::LANGUAGE && sace_adapter_config::Format::for_path(rel).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolve ghost candidates in ONE batched [`sace_host::WorkspaceDiscovery::check`]:
+/// candidates that discovery would NOT import (gitignored files, nested repos, skipped or
+/// hidden dirs, files behind symlinked ancestors) are legitimate scaffold files and get
+/// placed via [`Overlay::place_file`]; candidates discovery WOULD import are pruned.
+fn place_non_ghost_candidates(
+    root: &Path,
+    candidates: Vec<GhostCandidate>,
+    overlay: &mut Overlay,
+) -> Result<(), String> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<String> = candidates.iter().map(|c| c.rel.clone()).collect();
+    let importable: BTreeSet<String> = sace_host::WorkspaceDiscovery::new(root)
+        .skip_dirs(SKIP_DIRS)
+        .skip_hidden_dirs(true)
+        .root_gitignore(true)
+        .check(&paths)
+        .paths
+        .into_iter()
+        .collect();
+    for cand in candidates {
+        if !importable.contains(&cand.rel) {
+            overlay.place_file(&cand.src, &cand.dst, &cand.meta, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// Materialize a run with `overlay` (its caps, and the [`SlotRecorder`] of a workspace slot)
@@ -211,7 +267,10 @@ pub(super) fn materialize_with_adapter(
         if overlay.final_ws.is_none() {
             overlay.final_ws = Some(ws.to_path_buf());
         }
-        let is_ghost = |rel: &str| is_ghost_source(adapter, plan, files, rel);
+        let mut ghost_candidates = Vec::new();
+        let is_ghost_candidate = |rel: &str, len: u64| {
+            is_ghost_candidate(adapter, plan, files, rel, len, GHOST_MAX_FILE_BYTES)
+        };
         walk_overlay(
             &mut overlay,
             root,
@@ -221,9 +280,11 @@ pub(super) fn materialize_with_adapter(
                 touched: &touched,
                 owned: &owned,
                 sources: &mirrored,
-                is_ghost: &is_ghost,
+                is_ghost_candidate: &is_ghost_candidate,
             },
+            &mut ghost_candidates,
         )?;
+        place_non_ghost_candidates(root, ghost_candidates, &mut overlay)?;
         copy_tracked_build_inputs(root, ws, &tracked_inputs, &owned, &mut overlay)?;
         overlay.copy_prebuilt_dirs()?;
     } else if let Some(deps_ws) = overlay.deps_workspace.clone() {

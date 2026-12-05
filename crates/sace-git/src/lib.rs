@@ -567,6 +567,49 @@ fn export_changed_containers(
     candidates: Option<&BTreeSet<ContainerId>>,
     ledger: &ExportLedger,
 ) -> Result<Vec<PlannedExportOp>, GitBridgeError> {
+    fn verify_safe_remove(
+        adapter: &dyn LanguageAdapter,
+        base_idx: &MemberIndex<'_>,
+        cid: &ContainerId,
+        old_path: &str,
+        base_dir: &Path,
+        out_dir: &Path,
+        ledger: &ExportLedger,
+    ) -> Result<(), GitBridgeError> {
+        let out_path = checked_export_path(out_dir, old_path)?;
+        let disk_text = match effective_base_file(base_dir, out_dir, old_path, ledger)? {
+            Some(text) => Some(text),
+            None if out_dir != base_dir && out_path.is_file() => {
+                Some(fs::read_to_string(&out_path)?)
+            }
+            None => None,
+        };
+        let Some(disk_text) = disk_text else {
+            return Ok(());
+        };
+        let base_proj = base_idx
+            .project(adapter, cid)
+            .map_err(GitBridgeError::Adapter)?;
+        let matches_base = base_proj.files.get(old_path).is_some_and(|base_projected| {
+            let stripped = strip_banner(base_projected);
+            match_checkout_line_endings(stripped.clone(), &disk_text) == disk_text
+                || match_checkout_line_endings(base_projected.clone(), &disk_text) == disk_text
+                || git_clean_blob_matches_head(base_dir, old_path, &stripped)
+                || git_clean_blob_matches_head(base_dir, old_path, base_projected)
+        });
+        if !matches_base {
+            return Err(GitBridgeError::Invalid(format!(
+                "refusing surgical export removal of existing file `{old_path}`: \
+                 the file on disk drifted from base snapshot `{}`. Zero files were modified or \
+                 deleted. Sync & symbol-merge newer Git changes first (`pull_from_git` / \
+                 `sync_from_git`), export to a base-anchored branch (`export_branch_anchored` / \
+                 `slice_pr`), or use explicit non-surgical export (`surgical: false`).",
+                base_idx.snapshot.snapshot_id
+            )));
+        }
+        Ok(())
+    }
+
     let mut ops = Vec::new();
     let base_idx = MemberIndex::new(base);
     let target_idx = MemberIndex::new(target);
@@ -579,11 +622,20 @@ fn export_changed_containers(
     for cid in text_changed_indexed(&base_idx, &target_idx, candidates) {
         let base_ctr = base.containers.get(&cid);
         let Some(target_ctr) = target.containers.get(&cid) else {
-            // Container removed (or renamed away): delete its file unless another container owns the path.
+            // Container removed (or renamed away): delete its file unless another container owns
+            // the path, after verifying disk bytes have not drifted from `base` (#307).
             if let Some(bc) = base_ctr
                 && !target_paths.contains(bc.path_meta.as_str())
             {
-                let _ = checked_export_path(out_dir, &bc.path_meta)?;
+                verify_safe_remove(
+                    adapter,
+                    &base_idx,
+                    &cid,
+                    &bc.path_meta,
+                    base_dir,
+                    out_dir,
+                    ledger,
+                )?;
                 ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
             }
             continue;
@@ -593,7 +645,15 @@ fn export_changed_containers(
             && bc.path_meta != path
             && !target_paths.contains(bc.path_meta.as_str())
         {
-            let _ = checked_export_path(out_dir, &bc.path_meta)?;
+            verify_safe_remove(
+                adapter,
+                &base_idx,
+                &cid,
+                &bc.path_meta,
+                base_dir,
+                out_dir,
+                ledger,
+            )?;
             ops.push(PlannedExportOp::Remove(bc.path_meta.clone()));
         }
 

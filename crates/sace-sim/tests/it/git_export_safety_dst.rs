@@ -767,3 +767,168 @@ fn dst_seeded_schedule_preserves_fail_closed_surgical_export_invariants() {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+/// #307 (2a + 2b): End-to-end DST regressions for Red-Team Round 1 blockers:
+/// - (2a) Inserting a new function `a2` between human-edited `a` and `b` (while `c` is verbatim)
+///   must fail closed atomically instead of clobbering `a` and `b` on disk.
+/// - (2b) Deleting OR renaming container `foo.py` while `foo.py` has uncommitted human edits on
+///   disk (`HEAD == base_sha`) must fail closed with `GitBridgeError::Invalid` and zero files
+///   touched.
+#[test]
+fn dst_insertion_in_drifted_region_and_drifted_remove_or_rename_fail_closed() {
+    use sace_git::GitBridgeError;
+
+    // --- (2a) Insertion inside drifted human-edited symbol region ---
+    let (root_a, repo_a, base_sha_a) = init_py_repo(
+        "drift-insert-2a",
+        &[
+            ("other.py", "def other():\n    return 0\n"),
+            (
+                "mod.py",
+                "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n",
+            ),
+        ],
+    );
+    let adapter = MultiSymAdapter;
+    let base_a = adapter.import_repo(repo_a.to_str().unwrap()).unwrap();
+    // SACE edits `other.py` and inserts `a2` between `a` and `b` in `mod.py`.
+    let target_a = build_py_snapshot(
+        &adapter,
+        &root_a,
+        "target_a",
+        &[
+            ("other.py", "def other():\n    return 9\n"),
+            (
+                "mod.py",
+                "def a():\n    return 1\n\ndef a2():\n    return 15\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n",
+            ),
+        ],
+    );
+    // Human edits `a` and `b` on disk while leaving `c` verbatim (`HEAD == base_sha_a`).
+    let human_mod =
+        "def a():\n    return 100\n\ndef b():\n    return 200\n\ndef c():\n    return 3\n";
+    fs::write(repo_a.join("mod.py"), human_mod).unwrap();
+    let before_a = snapshot_tree(&repo_a, &["other.py", "mod.py"]);
+
+    let err = export_surgical_verified(
+        &adapter,
+        &base_a,
+        &target_a,
+        &repo_a,
+        &repo_a,
+        None,
+        std::slice::from_ref(&base_sha_a),
+        "origin-main",
+    )
+    .expect_err("insertion inside drifted human-edited region must fail closed");
+    assert!(matches!(err, GitBridgeError::Invalid(_)), "{err:?}");
+    assert!(err.to_string().contains("mod.py"), "{err}");
+    assert_eq!(
+        snapshot_tree(&repo_a, &["other.py", "mod.py"]),
+        before_a,
+        "zero files must be touched when mod.py fails closed"
+    );
+    let _ = fs::remove_dir_all(&root_a);
+
+    // --- (2b) Container delete and container rename with uncommitted human edit on disk ---
+    let (root_b, repo_b, base_sha_b) = init_py_repo(
+        "drift-remove-2b",
+        &[
+            ("keep.py", "def keep():\n    return 1\n"),
+            ("foo.py", "def foo():\n    return 2\n"),
+        ],
+    );
+    let base_b = adapter.import_repo(repo_b.to_str().unwrap()).unwrap();
+    let foo_cid = base_b
+        .containers
+        .iter()
+        .find(|(_, c)| c.path_meta == "foo.py")
+        .map(|(cid, _)| cid.clone())
+        .unwrap();
+
+    // Target delete: edits keep.py and deletes foo.py.
+    let target_del = build_py_snapshot(
+        &adapter,
+        &root_b,
+        "target_del",
+        &[("keep.py", "def keep():\n    return 10\n")],
+    );
+    // Target rename: edits keep.py and renames foo.py -> bar.py (same container id).
+    let mut target_ren = build_py_snapshot(
+        &adapter,
+        &root_b,
+        "target_ren",
+        &[
+            ("keep.py", "def keep():\n    return 10\n"),
+            ("foo.py", "def foo():\n    return 2\n"),
+        ],
+    );
+    let foo_ctr = target_ren.containers.get_mut(&foo_cid).unwrap();
+    foo_ctr.path_meta = "bar.py".to_owned();
+    foo_ctr.rehash();
+    target_ren.compute_id();
+
+    let human_foo = "def foo():\n    return 999\n";
+    fs::write(repo_b.join("foo.py"), human_foo).unwrap();
+    let before_b = snapshot_tree(&repo_b, &["keep.py", "foo.py", "bar.py"]);
+
+    let err_del = export_surgical_verified(
+        &adapter,
+        &base_b,
+        &target_del,
+        &repo_b,
+        &repo_b,
+        None,
+        std::slice::from_ref(&base_sha_b),
+        "origin-main",
+    )
+    .expect_err("deleting human-edited foo.py must fail closed");
+    assert!(matches!(err_del, GitBridgeError::Invalid(_)), "{err_del:?}");
+    assert!(err_del.to_string().contains("foo.py"), "{err_del}");
+    assert_eq!(
+        snapshot_tree(&repo_b, &["keep.py", "foo.py", "bar.py"]),
+        before_b,
+        "zero files must be touched on delete refusal"
+    );
+
+    let err_ren = export_surgical_verified(
+        &adapter,
+        &base_b,
+        &target_ren,
+        &repo_b,
+        &repo_b,
+        None,
+        std::slice::from_ref(&base_sha_b),
+        "origin-main",
+    )
+    .expect_err("renaming human-edited foo.py must fail closed");
+    assert!(matches!(err_ren, GitBridgeError::Invalid(_)), "{err_ren:?}");
+    assert!(err_ren.to_string().contains("foo.py"), "{err_ren}");
+    assert_eq!(
+        snapshot_tree(&repo_b, &["keep.py", "foo.py", "bar.py"]),
+        before_b,
+        "zero files must be touched on rename refusal"
+    );
+
+    // Reverting foo.py to base allows clean delete.
+    fs::write(repo_b.join("foo.py"), "def foo():\n    return 2\n").unwrap();
+    let rep = export_surgical_verified(
+        &adapter,
+        &base_b,
+        &target_del,
+        &repo_b,
+        &repo_b,
+        None,
+        std::slice::from_ref(&base_sha_b),
+        "origin-main",
+    )
+    .expect("clean delete of unmodified foo.py should succeed");
+    assert_eq!(rep.files_deleted, ["foo.py"]);
+    assert!(!repo_b.join("foo.py").exists());
+    assert!(
+        fs::read_to_string(repo_b.join("keep.py"))
+            .unwrap()
+            .contains("return 10")
+    );
+    let _ = fs::remove_dir_all(&root_b);
+}

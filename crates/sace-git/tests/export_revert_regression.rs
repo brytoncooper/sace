@@ -2343,3 +2343,112 @@ fn fail_closed_surgical_export_refuses_drift_and_anchored_branch_succeeds() {
     assert_eq!(co.read("a.txt"), A_BASE);
     assert_eq!(co.read("d.txt"), "newer git commit on d\n");
 }
+
+/// #307 (2b): surgical export must refuse BOTH pure container delete AND container rename when
+/// the file being removed has uncommitted human edits on disk, returning `GitBridgeError::Invalid`
+/// with zero files modified, created, or deleted; once clean on disk, both succeed.
+#[test]
+fn fail_closed_surgical_export_refuses_delete_and_rename_of_human_edited_file() {
+    use sace_git::{GitBridgeError, export_surgical_verified};
+
+    let mut co = Checkout::new("fail-closed-remove-307");
+    let base_sha = git(&co.repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let d_cid = co
+        .base
+        .containers
+        .iter()
+        .find(|(_, c)| c.path_meta == "d.txt")
+        .map(|(cid, _)| cid.clone())
+        .expect("d.txt container must exist in base");
+
+    // Target 1: SACE cleanly edits `a.txt` AND deletes `d.txt`.
+    let target_delete = co.sace_commit(&tree(&[("a.txt", "sace edit a\n")], &["d.txt"]));
+
+    // Target 2: SACE cleanly edits `a.txt` AND renames `d.txt` -> `d_renamed.txt` (same cid).
+    let mut target_rename = co.sace_commit(&tree(&[("a.txt", "sace edit a\n")], &[]));
+    let d_ctr = target_rename
+        .containers
+        .get_mut(&d_cid)
+        .expect("d.txt container must exist");
+    d_ctr.path_meta = "d_renamed.txt".to_owned();
+    d_ctr.rehash();
+    target_rename.compute_id();
+
+    // Uncommitted human edit to `d.txt` while HEAD == base_sha.
+    let human_d = "human uncommitted edit 999\n";
+    write_files(&co.repo, &[("d.txt", human_d)]);
+
+    // 1. Pure delete must fail closed with GitBridgeError::Invalid and zero files touched.
+    let err = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_delete,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect_err("deleting a human-edited file must fail closed");
+    assert!(
+        matches!(err, GitBridgeError::Invalid(_)),
+        "expected GitBridgeError::Invalid, got {err:?}"
+    );
+    assert!(err.to_string().contains("d.txt"), "{err}");
+    assert_eq!(co.read("a.txt"), A_BASE, "a.txt must stay untouched");
+    assert_eq!(
+        co.read("d.txt"),
+        human_d,
+        "human-edited d.txt must not be deleted"
+    );
+
+    // 2. Rename-removal must ALSO fail closed with GitBridgeError::Invalid and zero files touched.
+    let err = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_rename,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect_err("renaming away a human-edited file must fail closed");
+    assert!(
+        matches!(err, GitBridgeError::Invalid(_)),
+        "expected GitBridgeError::Invalid, got {err:?}"
+    );
+    assert!(err.to_string().contains("d.txt"), "{err}");
+    assert_eq!(
+        co.read("a.txt"),
+        A_BASE,
+        "a.txt must stay untouched on rename refusal"
+    );
+    assert_eq!(
+        co.read("d.txt"),
+        human_d,
+        "human-edited d.txt must stay intact on rename refusal"
+    );
+    assert!(
+        !co.exists("d_renamed.txt"),
+        "d_renamed.txt must NOT be created when removing d.txt fails"
+    );
+
+    // 3. Once `d.txt` matches base on disk, clean rename succeeds.
+    write_files(&co.repo, &[("d.txt", D_BASE)]);
+    let rep = export_surgical_verified(
+        &co.adapter,
+        &co.base,
+        &target_rename,
+        &co.repo,
+        &co.repo,
+        None,
+        std::slice::from_ref(&base_sha),
+        "origin-main",
+    )
+    .expect("clean rename should succeed");
+    assert_eq!(rep.files_deleted, ["d.txt"]);
+    assert!(!co.exists("d.txt"));
+    assert_eq!(co.read("d_renamed.txt"), D_BASE);
+    assert_eq!(co.read("a.txt"), "sace edit a\n");
+}

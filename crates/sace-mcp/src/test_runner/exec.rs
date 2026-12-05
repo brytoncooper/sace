@@ -22,30 +22,47 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Container paths a committed snapshot may have deleted relative to the files in `repo_root`:
-/// those of its parent commits and of its root (imported) ancestors.
-pub(super) fn committed_reference_paths(
+/// those of its immediate parents and of the oldest surviving ancestor snapshots (root commits
+/// when intact, or the earliest surviving snapshots whose parents were reclaimed by GC).
+pub(crate) fn committed_reference_paths(
     store: &dyn ObjectStore,
     commit: &Commit,
 ) -> BTreeSet<String> {
     let mut snaps: BTreeSet<String> = BTreeSet::new();
     for p in &commit.parents {
-        if let Ok(c) = store.get_commit(p) {
+        if let Ok(c) = store.get_commit(p)
+            && store.has_snapshot(&c.snapshot_id)
+        {
             snaps.insert(c.snapshot_id);
         }
     }
     if let Ok(ancestors) = store.ancestors(&commit.commit_id) {
+        let mut commits: BTreeMap<String, Commit> = BTreeMap::new();
+        let mut alive: BTreeMap<String, bool> = BTreeMap::new();
         for a in ancestors {
-            if let Ok(c) = store.get_commit(&a)
-                && c.parents.is_empty()
-            {
-                snaps.insert(c.snapshot_id);
+            if let Ok(c) = store.get_commit(&a) {
+                let has = store.has_snapshot(&c.snapshot_id);
+                alive.insert(a.clone(), has);
+                commits.insert(a, c);
+            }
+        }
+        for (cid, c) in &commits {
+            if !alive.get(cid).copied().unwrap_or(false) {
+                continue;
+            }
+            let is_frontier = c.parents.is_empty()
+                || c.parents
+                    .iter()
+                    .any(|p| !alive.get(p).copied().unwrap_or(false));
+            if is_frontier {
+                snaps.insert(c.snapshot_id.clone());
             }
         }
     }
     let mut out = BTreeSet::new();
     for sid in snaps {
-        if let Ok(ctrs) = store.list_containers_in_snapshot(&sid, "") {
-            out.extend(ctrs.into_iter().map(|c| c.path_meta));
+        if let Ok(paths) = store.container_paths_in_snapshot(&sid) {
+            out.extend(paths);
         }
     }
     out

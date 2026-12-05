@@ -42,7 +42,7 @@ pub async fn entry(args: &[String]) -> ExitCode {
         "impacted-tests" => return impacted::entry(args.to_vec()).await,
         "down" if args.is_empty() => {}
         "doctor" | "status" | "stats" | "up" | "init" | "connect" | "pr" | "diff" | "share"
-        | "join" | "mcp" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" | "agent" => {}
+        | "join" | "service" | "new" | "deps" | "ui" | "dashboard" | "sgp" | "agent" => {}
         _ => {
             eprintln!("sace: unknown command or arguments. See sace --help.");
             return ExitCode::from(2);

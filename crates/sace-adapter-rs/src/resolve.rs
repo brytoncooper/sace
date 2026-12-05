@@ -408,6 +408,10 @@ pub(crate) struct CrateIndex {
     legacy_impls: BTreeSet<String>,
     /// Crate key -> extern crate name -> the library's root module.
     ext: BTreeMap<String, BTreeMap<String, ModKey>>,
+    /// Container ID -> sibling crate-root containers in the same Cargo package (star topology),
+    /// emitted in `dep_order` with `side_effect_only: true` so closure slices pull in every
+    /// target declared by the package's `Cargo.toml` (#137).
+    pkg_siblings: BTreeMap<String, Vec<String>>,
     /// `(module, name, preference)` -> lookup result, for every lookup that hit no cycle cut.
     /// Repeated lookups of the same name (`String`, `Option`, a missing std name, ...) from the
     /// same module are answered once per index.
@@ -448,6 +452,7 @@ impl CrateIndex {
             trait_impls: BTreeSet::new(),
             legacy_impls: BTreeSet::new(),
             ext: BTreeMap::new(),
+            pkg_siblings: BTreeMap::new(),
             memo: RefCell::new(BTreeMap::new()),
             #[cfg(test)]
             probes: std::cell::Cell::new(0),
@@ -636,6 +641,7 @@ impl CrateIndex {
             info.globs = globs;
         }
         idx.resolve_glob_targets();
+        idx.pkg_siblings = build_pkg_siblings(snap, root, &idx.mods);
 
         // Pass 3: impl blocks indexed by their self type (for `Type::assoc` edges).
         for c in snap.containers.values().filter(|c| c.language == "rust") {
@@ -905,6 +911,11 @@ impl CrateIndex {
                 if let Some(cid) = self.mods.get(library).and_then(|info| info.ctr.as_deref()) {
                     push(cid, true, &mut out);
                 }
+            }
+        }
+        if let Some(siblings) = self.pkg_siblings.get(container_id) {
+            for cid in siblings {
+                push(cid, true, &mut out);
             }
         }
         out
@@ -2173,4 +2184,231 @@ fn with_receiver_bindings(
     }
     walk(visitor);
     visitor.receiver_bindings = previous;
+}
+
+/// Parent directory (`""` for root) of a Cargo manifest path (`Cargo.toml` or `.../Cargo.toml`).
+pub(crate) fn cargo_manifest_dir(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    if normalized == "Cargo.toml" {
+        Some(String::new())
+    } else {
+        normalized.strip_suffix("/Cargo.toml").map(str::to_owned)
+    }
+}
+
+/// Deepest directory in `manifest_dirs` that encloses `path` (where `""` matches everything).
+pub(crate) fn enclosing_manifest_dir<'a>(
+    path: &str,
+    manifest_dirs: &'a BTreeSet<String>,
+) -> Option<&'a str> {
+    let mut dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    loop {
+        if let Some(found) = manifest_dirs.get(dir) {
+            return Some(found.as_str());
+        }
+        if dir.is_empty() {
+            return None;
+        }
+        dir = dir.rsplit_once('/').map_or("", |(d, _)| d);
+    }
+}
+
+/// Package directory inferred from a Rust source path when no `Cargo.toml` manifest is present.
+fn inferred_package_dir(path_meta: &str) -> String {
+    let key = module_key_for_path(path_meta);
+    if let Some(pkg) = aux_package(&key.krate) {
+        return pkg;
+    }
+    if key.krate == "src" {
+        return String::new();
+    }
+    if let Some(pkg) = key.krate.strip_suffix("/src") {
+        return pkg.to_owned();
+    }
+    if path_meta == "build.rs" {
+        return String::new();
+    }
+    if let Some(pkg) = path_meta.strip_suffix("/build.rs") {
+        return pkg.to_owned();
+    }
+    path_meta
+        .rsplit_once('/')
+        .map_or_else(String::new, |(d, _)| d.to_owned())
+}
+
+/// Cargo manifest directories visible to `snap`: taken strictly from `Cargo.toml` containers in
+/// `snap` when any exist, falling back to checking `root` on disk only when `snap` has none
+/// (Rust-only unit tests without a config adapter).
+pub(crate) fn collect_manifest_dirs(snap: &Snapshot, root: Option<&Path>) -> BTreeSet<String> {
+    let mut dirs: BTreeSet<String> = snap
+        .containers
+        .values()
+        .filter_map(|c| cargo_manifest_dir(&c.path_meta))
+        .collect();
+    if dirs.is_empty()
+        && let Some(root) = root
+    {
+        for c in snap.containers.values().filter(|c| c.language == "rust") {
+            let mut rel = c.path_meta.rsplit_once('/').map_or("", |(d, _)| d);
+            loop {
+                let candidate = if rel.is_empty() {
+                    root.join("Cargo.toml")
+                } else {
+                    root.join(rel).join("Cargo.toml")
+                };
+                if candidate.is_file() {
+                    dirs.insert(rel.to_owned());
+                    break;
+                }
+                if rel.is_empty() {
+                    break;
+                }
+                rel = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            }
+        }
+    }
+    dirs
+}
+
+/// Cargo package directory of a Rust container `path_meta` given `manifest_dirs`.
+pub(crate) fn rust_package_dir(path_meta: &str, manifest_dirs: &BTreeSet<String>) -> String {
+    let normalized = path_meta.replace('\\', "/");
+    if let Some(dir) = enclosing_manifest_dir(&normalized, manifest_dirs) {
+        return dir.to_owned();
+    }
+    inferred_package_dir(&normalized)
+}
+
+/// Link all un-parented crate roots in the same Cargo package (`[lib]`, `[[bin]]`, `[[test]]`,
+/// `[[bench]]`, `[[example]]`, `build.rs`, and custom target paths) in a star topology so every
+/// closure slice touching a package carries all of its declared targets from the snapshot (#137).
+fn build_pkg_siblings(
+    snap: &Snapshot,
+    root: Option<&Path>,
+    mods: &BTreeMap<ModKey, ModInfo>,
+) -> BTreeMap<String, Vec<String>> {
+    let declared_children: BTreeSet<&str> = mods
+        .values()
+        .flat_map(|info| info.child_order.iter().map(String::as_str))
+        .collect();
+    let manifest_dirs = collect_manifest_dirs(snap, root);
+    let mut by_pkg: BTreeMap<String, Vec<(bool, String, String)>> = BTreeMap::new();
+    for c in snap.containers.values().filter(|c| c.language == "rust") {
+        if declared_children.contains(c.container_id.as_str()) {
+            continue;
+        }
+        let pkg = rust_package_dir(&c.path_meta, &manifest_dirs);
+        let normalized = c.path_meta.replace('\\', "/");
+        let is_not_lib = if pkg.is_empty() {
+            normalized != "src/lib.rs"
+        } else {
+            normalized != format!("{pkg}/src/lib.rs")
+        };
+        by_pkg
+            .entry(pkg)
+            .or_default()
+            .push((is_not_lib, normalized, c.container_id.clone()));
+    }
+    let mut siblings = BTreeMap::new();
+    for mut roots in by_pkg.into_values() {
+        if roots.len() < 2 {
+            continue;
+        }
+        roots.sort();
+        let hub = roots[0].2.clone();
+        let others: Vec<String> = roots.into_iter().skip(1).map(|(_, _, cid)| cid).collect();
+        for other in &others {
+            siblings.insert(other.clone(), vec![hub.clone()]);
+        }
+        siblings.insert(hub, others);
+    }
+    siblings
+}
+
+#[cfg(test)]
+mod pkg_siblings_tests {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn dep_order_links_sibling_targets_within_same_cargo_package_only() {
+        let dir = std::env::temp_dir().join(format!("sace-rs-pkg-siblings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/app\", \"crates/other\"]\n",
+            ),
+            (
+                "crates/app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n                 [[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n                 [[bin]]\nname = \"custom\"\npath = \"cli/custom.rs\"\n",
+            ),
+            (
+                "crates/app/src/lib.rs",
+                "pub mod util;\npub fn lib_fn() -> i32 { util::val() }\n",
+            ),
+            ("crates/app/src/util.rs", "pub fn val() -> i32 { 1 }\n"),
+            ("crates/app/src/main.rs", "fn main() { let _ = 1; }\n"),
+            ("crates/app/src/bin/tool.rs", "fn main() { let _ = 2; }\n"),
+            ("crates/app/cli/custom.rs", "fn main() { let _ = 3; }\n"),
+            (
+                "crates/other/Cargo.toml",
+                "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "crates/other/src/lib.rs",
+                "pub fn unrelated() -> i32 { 0 }\n",
+            ),
+        ] {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let snap = crate::import::import_repo(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let closure_paths = |seed_path: &str| -> BTreeSet<String> {
+            let seed = snap
+                .containers
+                .values()
+                .find(|c| c.path_meta == seed_path)
+                .unwrap()
+                .container_id
+                .clone();
+            let mut visited = BTreeSet::new();
+            let mut stack = vec![seed];
+            while let Some(cid) = stack.pop() {
+                if !visited.insert(cid.clone()) {
+                    continue;
+                }
+                if let Some(c) = snap.containers.get(&cid) {
+                    for d in &c.dep_order {
+                        stack.push(d.container_id.clone());
+                    }
+                }
+            }
+            visited
+                .into_iter()
+                .filter_map(|cid| snap.containers.get(&cid).map(|c| c.path_meta.clone()))
+                .collect()
+        };
+
+        let expected: BTreeSet<String> = [
+            "crates/app/src/lib.rs",
+            "crates/app/src/util.rs",
+            "crates/app/src/main.rs",
+            "crates/app/src/bin/tool.rs",
+            "crates/app/cli/custom.rs",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        assert_eq!(closure_paths("crates/app/src/util.rs"), expected);
+        assert_eq!(closure_paths("crates/app/src/main.rs"), expected);
+        assert_eq!(closure_paths("crates/app/cli/custom.rs"), expected);
+        assert_eq!(
+            closure_paths("crates/other/src/lib.rs"),
+            BTreeSet::from(["crates/other/src/lib.rs".to_owned()])
+        );
+    }
 }

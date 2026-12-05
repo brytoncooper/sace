@@ -63,6 +63,7 @@ pub use crate::runner_port::{
 };
 use crate::runner_port::{full_run, with_local_runner};
 use crate::{McpServer, ToolResponse, str_param, string_list, to_json};
+pub(crate) use exec::committed_reference_paths;
 use sace_engine::slice::text_changed_containers;
 use sace_engine::{LanguageAdapter, ObjectStore, WarningDelivery};
 use sace_model::{Commit, ContainerId, Snapshot};
@@ -872,7 +873,7 @@ pub fn prepare_tests(
                     .get_snapshot(&commit.snapshot_id)
                     .map_err(|e| e.to_string())?;
                 let mut plan =
-                    Materialization::full(snapshot, &exec::committed_reference_paths(st, &commit));
+                    Materialization::full(snapshot, &committed_reference_paths(st, &commit));
                 if wants_delta {
                     plan.note = Some(DELTA_FALLBACK_NOTE.to_string());
                 }

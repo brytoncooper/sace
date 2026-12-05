@@ -543,8 +543,9 @@ pub fn container_line_count(snapshot: &Snapshot, container_id: &str) -> usize {
     let body_lines: usize = snapshot
         .live_symbols()
         .filter(|(_, sv)| sv.container_id == container_id)
-        .map(|(_, sv)| line_count(&sv.body))
-        .sum();
+        .fold(0usize, |acc, (_, sv)| {
+            acc.saturating_add(line_count(&sv.body))
+        });
     imports.saturating_add(body_lines)
 }
 
@@ -584,14 +585,20 @@ fn is_test_name(name: &str) -> bool {
 
 fn is_test_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower
+    if lower
         .split(['/', '\\'])
         .any(|segment| matches!(segment, "test" | "tests" | "__tests__" | "spec" | "specs"))
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_test.go")
-        || lower.ends_with("_test.py")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
+    {
+        return true;
+    }
+    let file_name = lower.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+    stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || stem.starts_with("test_")
+        || stem
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| matches!(suffix, "test" | "spec"))
 }
 
 fn is_test_symbol(
@@ -834,7 +841,7 @@ fn detect_orphan_symbols(
     signals
 }
 
-/// Detector 3: Container and symbol line-count growth ratchets.
+/// Detector 3: Container and symbol line-count growth ratchets (`O(C + S)`).
 ///
 /// Growing a container/symbol above its configured limit fires; leaving it unchanged or shrinking
 /// an already-oversized container/symbol always passes.
@@ -844,20 +851,42 @@ fn detect_growth_guardrails(
     options: &BloatPolicyOptions,
     severity: BloatSeverity,
 ) -> Vec<BloatSignal> {
+    fn container_body_lines(snapshot: &Snapshot) -> BTreeMap<&str, usize> {
+        let mut lines_by_container: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, sv) in snapshot.live_symbols() {
+            let entry = lines_by_container
+                .entry(sv.container_id.as_str())
+                .or_insert(0);
+            *entry = entry.saturating_add(line_count(&sv.body));
+        }
+        lines_by_container
+    }
+
     let mut signals = Vec::new();
 
     if let Some(limit) = options.max_container_lines {
+        let after_body_lines = container_body_lines(after);
+        let mut before_body_lines: Option<BTreeMap<&str, usize>> = None;
+
         for (cid, container) in &after.containers {
             let path = container.path_meta.as_str();
             if !matches_prefix(path, &options.path_prefix) {
                 continue;
             }
-            let after_lines = container_line_count(after, cid);
+            let after_lines = container
+                .external_imports
+                .len()
+                .saturating_add(after_body_lines.get(cid.as_str()).copied().unwrap_or(0));
             if after_lines <= limit {
                 continue;
             }
-            let before_lines = if before.containers.contains_key(cid) {
-                container_line_count(before, cid)
+            let before_lines = if let Some(before_container) = before.containers.get(cid) {
+                let before_map =
+                    before_body_lines.get_or_insert_with(|| container_body_lines(before));
+                before_container
+                    .external_imports
+                    .len()
+                    .saturating_add(before_map.get(cid.as_str()).copied().unwrap_or(0))
             } else {
                 0
             };
@@ -1247,5 +1276,134 @@ mod tests {
         let shrunk_report = analyze_snapshots(&before, &shrunk, None, &options);
         assert!(!shrunk_report.blocked);
         assert!(shrunk_report.signals.is_empty(), "{shrunk_report:?}");
+    }
+
+    #[test]
+    fn is_test_path_matches_extension_agnostic_test_paths() {
+        for test_path in [
+            "src/foo_test.ts",
+            "pkg/test_bar.py",
+            "app/baz_spec.rb",
+            "crates/app/src/qux_test.rs",
+            "pkg/handler_test.go",
+            "ui/button.test.tsx",
+            "ui/button.spec.js",
+            "src/tests/helpers.rs",
+            "src/test/Util.java",
+            "web/__tests__/store.ts",
+            "ruby/spec/model.rb",
+            "ruby/specs/model.rb",
+            "pkg\\windows_test.go",
+            "src/foo_test",
+        ] {
+            assert!(
+                is_test_path(test_path),
+                "expected `{test_path}` to be classified as a test path"
+            );
+        }
+
+        for non_test_path in [
+            "src/foo.rs",
+            "src/contest.rs",
+            "src/latest.go",
+            "src/testing_helpers.py",
+            "src/inspector.ts",
+            "src/spec_builder.rb",
+            "src/protest_handler.ts",
+            "",
+        ] {
+            assert!(
+                !is_test_path(non_test_path),
+                "expected `{non_test_path}` NOT to be classified as a test path"
+            );
+        }
+    }
+
+    #[test]
+    fn growth_guardrails_scales_linearly_across_many_containers_and_symbols() {
+        let container_count = 500usize;
+        let symbols_per_container = 4usize;
+        let small_body = "let a = 1;\nlet b = 2;";
+        let oversized_before_body =
+            "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;\nlet x = 6;";
+        let shrunk_after_body = "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;";
+        let grown_after_body =
+            "let x = 1;\nlet x = 2;\nlet x = 3;\nlet x = 4;\nlet x = 5;\nlet x = 6;\nlet x = 7;";
+
+        let mut before_containers = Vec::with_capacity(container_count);
+        let mut after_containers = Vec::with_capacity(container_count);
+        let mut before_symbols = Vec::with_capacity(container_count * symbols_per_container);
+        let mut after_symbols = Vec::with_capacity(container_count * symbols_per_container);
+
+        for c_idx in 0..container_count {
+            let cid = format!("ctr_{c_idx:04}");
+            let path = format!("src/mod_{c_idx:04}");
+            let mut member_ids = Vec::with_capacity(symbols_per_container);
+
+            for s_idx in 0..symbols_per_container {
+                let sid = format!("sym_{c_idx:04}_{s_idx}");
+                let (before_body, after_body) = match c_idx {
+                    0 => (oversized_before_body, shrunk_after_body),
+                    1 => (oversized_before_body, grown_after_body),
+                    _ => (small_body, small_body),
+                };
+                before_symbols.push(make_symbol(
+                    &sid,
+                    &cid,
+                    "fn",
+                    &format!("fn_{c_idx}_{s_idx}"),
+                    "private",
+                    before_body,
+                    &[],
+                ));
+                after_symbols.push(make_symbol(
+                    &sid,
+                    &cid,
+                    "fn",
+                    &format!("fn_{c_idx}_{s_idx}"),
+                    "private",
+                    after_body,
+                    &[],
+                ));
+                member_ids.push(sid);
+            }
+
+            let member_refs: Vec<&str> = member_ids.iter().map(String::as_str).collect();
+            let mut before_c = make_container(&cid, &path, &member_refs);
+            let mut after_c = make_container(&cid, &path, &member_refs);
+            if c_idx == 1 {
+                before_c.external_imports = vec!["dep_a".into(), "dep_b".into()];
+                before_c.rehash();
+                after_c.external_imports = vec!["dep_a".into(), "dep_b".into()];
+                after_c.rehash();
+            }
+            before_containers.push(before_c);
+            after_containers.push(after_c);
+        }
+
+        let before = snapshot_from(before_containers, before_symbols);
+        let after = snapshot_from(after_containers, after_symbols);
+
+        assert_eq!(container_line_count(&before, "ctr_0001"), 26);
+        assert_eq!(container_line_count(&after, "ctr_0001"), 30);
+
+        let options = BloatPolicyOptions {
+            enforcement: PolicyEnforcement::Error,
+            max_container_lines: Some(16),
+            ..BloatPolicyOptions::default()
+        };
+
+        let report = analyze_snapshots(&before, &after, None, &options);
+        assert!(report.blocked);
+        assert_eq!(report.counts.container_growth, 1);
+        assert_eq!(report.signals.len(), 1);
+        let signal = &report.signals[0];
+        assert_eq!(signal.kind, BloatSignalKind::ContainerGrowth);
+        assert_eq!(signal.container_paths, vec!["src/mod_0001".to_owned()]);
+        assert!(
+            signal.summary.contains("from 26 to 30 lines"),
+            "{}",
+            signal.summary
+        );
     }
 }

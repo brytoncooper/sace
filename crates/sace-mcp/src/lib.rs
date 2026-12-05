@@ -562,12 +562,12 @@ impl McpServer {
             .commit_engine
             .tx_overlay_snapshot(store, tx_id)
             .map_err(|e| e.to_string())?;
-        let reference_paths: BTreeSet<String> = store
-            .list_containers_in_snapshot(&tx.base_snapshot_id, "")
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|c| c.path_meta)
-            .collect();
+        let mut reference_paths = store
+            .container_paths_in_snapshot(&tx.base_snapshot_id)
+            .map_err(|e| e.to_string())?;
+        if let Ok(base_commit) = store.get_commit(&tx.base_commit) {
+            reference_paths.extend(test_runner::committed_reference_paths(store, &base_commit));
+        }
         let mut plan = Materialization::full(snapshot, &reference_paths);
         if delta {
             plan.note = Some(test_runner::DELTA_FALLBACK_NOTE.to_string());

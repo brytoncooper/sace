@@ -59,26 +59,38 @@ pub(super) fn copy_prebuilt_tree(
     Ok(Some((files.len(), bytes)))
 }
 
+/// Disk file in a touched directory that looks like a deleted adapter-owned source file
+/// pending a batched [`sace_host::WorkspaceDiscovery::check`] verification.
+pub(super) struct GhostCandidate {
+    pub(super) rel: String,
+    pub(super) src: PathBuf,
+    pub(super) dst: PathBuf,
+    pub(super) meta: fs::Metadata,
+}
+
 /// Path-classification inputs for [`walk_overlay`].
 pub(super) struct WalkScope<'a> {
     pub(super) touched: &'a BTreeSet<String>,
     pub(super) owned: &'a BTreeSet<&'a str>,
     pub(super) sources: &'a BTreeSet<&'a str>,
-    /// Disk file paths owned by the active language adapter yet absent from the snapshot's
-    /// live `source_paths` (deleted in an earlier commit): skipped just like `owned`.
-    pub(super) is_ghost: &'a dyn Fn(&str) -> bool,
+    /// Fast pre-filter for regular files `(rel, byte_len)` that may be deleted tracked sources.
+    /// Matching files are collected into `ghost_candidates` for ONE batched discovery check so
+    /// gitignored files, nested repos, and non-importable paths are never falsely pruned.
+    pub(super) is_ghost_candidate: &'a dyn Fn(&str, u64) -> bool,
 }
 
 /// Mirror `root/rel` into `ws/rel` using `scope`: touched subdirs recurse, untouched subdirs
 /// become ONE symlink, build outputs are queued for safe copying or omitted, untouched files
-/// are copied as independent inodes ([`Overlay::place_file`]), and `owned` or ghost paths
-/// (tracked source files absent from the snapshot) are skipped.
+/// are copied as independent inodes ([`Overlay::place_file`]), `owned` paths are skipped, and
+/// regular files matching `scope.is_ghost_candidate` are collected into `ghost_candidates`
+/// (symlinks are never treated as ghost sources because discovery never imports symlinks).
 pub(super) fn walk_overlay(
     overlay: &mut Overlay,
     root: &Path,
     rel: &str,
     ws: &Path,
     scope: &WalkScope<'_>,
+    ghost_candidates: &mut Vec<GhostCandidate>,
 ) -> Result<(), String> {
     let dir = root.join(rel);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -127,7 +139,7 @@ pub(super) fn walk_overlay(
             } else if !has_owned && overlay.is_reused(&child, &name) {
                 overlay.link_or_mirror_dep_dir(root, &child, &name, &src, &dst, ws)?;
             } else if scope.touched.contains(&child) || (is_composer_pkg && name == "bin") {
-                walk_overlay(overlay, root, &child, ws, scope)?;
+                walk_overlay(overlay, root, &child, ws, scope, ghost_candidates)?;
             } else if overlay.is_isolated(&child, &name) {
                 overlay.isolated_build_dirs += 1;
                 if overlay.prebuilt_packages.contains(rel) {
@@ -137,7 +149,7 @@ pub(super) fn walk_overlay(
                 overlay.link_or_mirror_dep_dir(root, &child, &name, &src, &dst, ws)?;
             }
         } else if meta.file_type().is_symlink() {
-            if scope.owned.contains(child.as_str()) || (scope.is_ghost)(child.as_str()) {
+            if scope.owned.contains(child.as_str()) {
                 continue;
             }
             if overlay.is_isolated(&child, &name) {
@@ -152,10 +164,16 @@ pub(super) fn walk_overlay(
                 })?;
             }
         } else if meta.is_file() {
-            if scope.owned.contains(child.as_str())
-                || is_store_file(&name)
-                || (scope.is_ghost)(child.as_str())
-            {
+            if scope.owned.contains(child.as_str()) || is_store_file(&name) {
+                continue;
+            }
+            if (scope.is_ghost_candidate)(child.as_str(), meta.len()) {
+                ghost_candidates.push(GhostCandidate {
+                    rel: child,
+                    src,
+                    dst,
+                    meta,
+                });
                 continue;
             }
             overlay.place_file(&src, &dst, &meta, scope.sources.contains(child.as_str()))?;
@@ -259,6 +277,7 @@ impl Overlay {
         owned: &BTreeSet<&str>,
         sources: &BTreeSet<&str>,
     ) -> Result<(), String> {
+        let mut candidates = Vec::new();
         walk_overlay(
             self,
             root,
@@ -268,8 +287,9 @@ impl Overlay {
                 touched,
                 owned,
                 sources,
-                is_ghost: &|_| false,
+                is_ghost_candidate: &|_, _| false,
             },
+            &mut candidates,
         )
     }
 

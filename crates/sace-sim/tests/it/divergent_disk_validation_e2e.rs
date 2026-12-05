@@ -620,3 +620,188 @@ fn sqlite_delta_drift_past_256_commits_never_drops_snapshot_only_modules() {
         "commit past 256 history hops must see SACE-only leaf::secret_bonus(): {landed:?}"
     );
 }
+
+/// Red-team regression test (#137): a multi-target Cargo package declaring `[lib]` alongside
+/// explicit `[[bin]]` targets (`src/main.rs`, `src/bin/tool.rs`) must validate cleanly on a
+/// delta `SqliteStore` in BOTH directions — editing `[lib]` AND editing a `[[bin]]` that never
+/// calls `[lib]` — even when every tracked source/manifest on disk is corrupted or deleted and
+/// an untracked broken binary sits in `src/bin/`.
+#[test]
+fn rust_multitarget_package_divergent_disk_lib_and_bin_parity() {
+    let ws = TempWorkspace::new("rs_multitarget");
+    let repo = ws.path().join("repo");
+    let scratch = ws.path().join("scratch");
+    let target_dir = ws.path().join("target");
+    write_tree(
+        &repo,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"multi_target_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [lib]\npath = \"src/lib.rs\"\n\
+                 [[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n\
+                 [[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn lib_helper(x: i32) -> i32 {\n    x + 1\n}\n",
+            ),
+            (
+                "src/main.rs",
+                "fn bin_helper(x: i32) -> i32 {\n    x * 2\n}\n\nfn main() {\n    let _ = bin_helper(3);\n}\n",
+            ),
+            ("src/bin/tool.rs", "fn main() {\n    let _ = 7i32;\n}\n"),
+        ],
+    );
+
+    let adapter = RouterAdapter::new()
+        .with(
+            "rust",
+            Box::new(RustAdapter::new(
+                Some(&repo),
+                Some(scratch),
+                Some(target_dir),
+            )),
+        )
+        .with("config", Box::new(ConfigAdapter::new()));
+    let root_snapshot = adapter.import_repo(repo.to_str().unwrap()).unwrap();
+
+    let lib_scenario = DivergentDiskScenario {
+        language: "rust",
+        target_symbol_name: "lib_helper",
+        valid_body: "pub fn lib_helper(x: i32) -> i32 {\n    x + 10\n}",
+        invalid_body: "pub fn lib_helper(x: i32) -> i32 {\n    \"not-an-int\"\n}",
+        comment_only_body: "pub fn lib_helper(x: i32) -> i32 {\n    // comment-only edit\n    x + 1\n}",
+        expected_error_marker: "mismatched types",
+    };
+    let bin_scenario = DivergentDiskScenario {
+        language: "rust",
+        target_symbol_name: "bin_helper",
+        valid_body: "fn bin_helper(x: i32) -> i32 {\n    x * 4\n}",
+        invalid_body: "fn bin_helper(x: i32) -> i32 {\n    \"bad-bin-type\"\n}",
+        comment_only_body: "fn bin_helper(x: i32) -> i32 {\n    // comment-only bin edit\n    x * 2\n}",
+        expected_error_marker: "mismatched types",
+    };
+
+    let lib_sym = find_symbol(&root_snapshot, "rust", lib_scenario.target_symbol_name);
+    let bin_sym = find_symbol(&root_snapshot, "rust", bin_scenario.target_symbol_name);
+
+    // 1. Matching-disk baselines for both `[lib]` and `[[bin]]` targets.
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &lib_sym, lib_scenario.valid_body),
+        Verdict::Committed,
+        "matching-disk baseline: editing [lib] must commit"
+    );
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &bin_sym, bin_scenario.valid_body),
+        Verdict::Committed,
+        "matching-disk baseline: editing [[bin]] without calling [lib] must commit"
+    );
+
+    // 2. Diverge disk aggressively: corrupt tracked sources + manifest + drop untracked broken bin.
+    let diverge = |disk: &Path| {
+        fs::write(disk.join("src/lib.rs"), "CORRUPTED LIB ON DISK {{{").unwrap();
+        fs::write(disk.join("src/main.rs"), "CORRUPTED MAIN ON DISK {{{").unwrap();
+        fs::write(disk.join("src/bin/tool.rs"), "CORRUPTED TOOL ON DISK {{{").unwrap();
+        fs::write(disk.join("Cargo.toml"), "[package\nbroken toml").unwrap();
+        fs::write(
+            disk.join("src/bin/untracked_broken.rs"),
+            "fn main() { {{{ broken untracked bin }\n",
+        )
+        .unwrap();
+    };
+
+    // Record matching-disk invalid-edit baselines before diverging disk.
+    let lib_base_inv = run_single_edit(
+        &root_snapshot,
+        &adapter,
+        &lib_sym,
+        lib_scenario.invalid_body,
+    );
+    let bin_base_inv = run_single_edit(
+        &root_snapshot,
+        &adapter,
+        &bin_sym,
+        bin_scenario.invalid_body,
+    );
+    assert!(
+        matches!(&lib_base_inv, Verdict::ValidationFailed { messages, .. }
+            if messages.iter().any(|m| m.contains(lib_scenario.expected_error_marker))),
+        "baseline invalid [lib] edit must fail with type mismatch, got: {lib_base_inv:?}"
+    );
+    assert!(
+        matches!(&bin_base_inv, Verdict::ValidationFailed { messages, .. }
+            if messages.iter().any(|m| m.contains(bin_scenario.expected_error_marker))),
+        "baseline invalid [[bin]] edit must fail with type mismatch, got: {bin_base_inv:?}"
+    );
+
+    diverge(&repo);
+
+    // Diverged disk: valid, comment-only, and invalid edits on `[lib]`.
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &lib_sym, lib_scenario.valid_body),
+        Verdict::Committed,
+        "diverged disk: valid [lib] edit must commit"
+    );
+    assert_eq!(
+        run_single_edit(
+            &root_snapshot,
+            &adapter,
+            &lib_sym,
+            lib_scenario.comment_only_body
+        ),
+        Verdict::Committed,
+        "diverged disk: comment-only [lib] edit must commit with zero diagnostics"
+    );
+    assert_eq!(
+        run_single_edit(
+            &root_snapshot,
+            &adapter,
+            &lib_sym,
+            lib_scenario.invalid_body
+        ),
+        lib_base_inv,
+        "diverged disk: invalid [lib] edit must match baseline verdict"
+    );
+
+    // Diverged disk: valid, comment-only, and invalid edits on `[[bin]]` (independent of `[lib]`).
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &bin_sym, bin_scenario.valid_body),
+        Verdict::Committed,
+        "diverged disk: valid [[bin]] edit must commit"
+    );
+    assert_eq!(
+        run_single_edit(
+            &root_snapshot,
+            &adapter,
+            &bin_sym,
+            bin_scenario.comment_only_body
+        ),
+        Verdict::Committed,
+        "diverged disk: comment-only [[bin]] edit must commit with zero diagnostics"
+    );
+    assert_eq!(
+        run_single_edit(
+            &root_snapshot,
+            &adapter,
+            &bin_sym,
+            bin_scenario.invalid_body
+        ),
+        bin_base_inv,
+        "diverged disk: invalid [[bin]] edit must match baseline verdict"
+    );
+
+    // 3. Delete `Cargo.toml` and `src/main.rs` on disk completely: both targets still validate from snapshot.
+    fs::remove_file(repo.join("Cargo.toml")).unwrap();
+    fs::remove_file(repo.join("src/main.rs")).unwrap();
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &lib_sym, lib_scenario.valid_body),
+        Verdict::Committed,
+        "missing Cargo.toml + src/main.rs on disk: [lib] edit must still commit"
+    );
+    assert_eq!(
+        run_single_edit(&root_snapshot, &adapter, &bin_sym, bin_scenario.valid_body),
+        Verdict::Committed,
+        "missing Cargo.toml + src/main.rs on disk: [[bin]] edit must still commit"
+    );
+}
